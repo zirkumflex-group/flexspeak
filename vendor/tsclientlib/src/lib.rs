@@ -465,6 +465,7 @@ impl Connection {
 			name: "TeamSpeakUser".into(),
 			version: Version::Windows_3_X_X__1,
 			hardware_id: "923f136fb1e22ae6ce95e60255529c00,d13231b1bc33edfecfb9169cc7a63bcc".into(),
+			metadata: "".into(),
 			channel: None,
 			channel_password: None,
 			password: None,
@@ -636,7 +637,7 @@ impl Connection {
 			default_channel: Cow::Borrowed(options.channel.as_deref().unwrap_or_default()),
 			default_channel_password: Cow::Borrowed(default_channel_password.as_ref()),
 			password: Cow::Borrowed(password.as_ref()),
-			metadata: "".into(),
+			metadata: Cow::Borrowed(options.metadata.as_ref()),
 			version_sign: Cow::Borrowed(client_version_sign.as_ref()),
 			client_key_offset: counter,
 			phonetic_name: "".into(),
@@ -1876,6 +1877,7 @@ pub struct ConnectOptions {
 	name: Cow<'static, str>,
 	version: Version,
 	hardware_id: Cow<'static, str>,
+	metadata: Cow<'static, str>,
 	channel: Option<Cow<'static, str>>,
 	channel_password: Option<Cow<'static, str>>,
 	password: Option<Cow<'static, str>>,
@@ -2013,6 +2015,16 @@ impl ConnectOptions {
 	#[inline]
 	pub fn version(mut self, version: Version) -> Self {
 		self.version = version;
+		self
+	}
+
+	/// The client's metadata (`client_meta_data`), which other clients can read.
+	///
+	/// # Default
+	/// Empty
+	#[inline]
+	pub fn metadata<S: Into<Cow<'static, str>>>(mut self, metadata: S) -> Self {
+		self.metadata = metadata.into();
 		self
 	}
 

@@ -196,6 +196,7 @@ pub const SCENES: &[Scene] = &[
     ("member-menu-restricted", member_menu_restricted),
     ("member-stats", member_stats),
     ("member-stats-loading", member_stats_loading),
+    ("member-stats-flexspeak", member_stats_flexspeak),
     ("member-groups", member_groups),
     ("member-groups-selection", member_groups_selection),
     ("member-channel-group", member_channel_group),
@@ -2751,6 +2752,14 @@ fn member_stats(s: &mut App) {
             },
         ),
     );
+}
+
+/// The Stats page for someone on Flexspeak, whose build came from their metadata.
+fn member_stats_flexspeak(s: &mut App) {
+    member_stats(s);
+    if let Some((_, stats)) = s.server_mut().member_stats.get_mut(&2) {
+        stats.version = Some("Flexspeak build 412".into());
+    }
 }
 
 /// The Stats page before the server has answered.
