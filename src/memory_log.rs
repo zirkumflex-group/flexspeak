@@ -1,10 +1,11 @@
 //! The process's memory in the log: a line every minute, at once when it jumps or a watch or
-//! share starts or ends, and where the big blocks are once it gets large. In November 2026 a
+//! share starts or ends, and where the big blocks are while it is large. In November 2026 a
 //! session grew to 3+ GB held natively (libwebrtc, dav1d, capture or the GPU driver, not the Rust
-//! heap), and the log had no figures to say when or alongside what; these lines are for that.
+//! heap), one 16,576,512-byte block at a time, and the log had no figures to say when or alongside
+//! what; these lines are for that.
 //!
-//! Everything here is cheap: the per-second check reads one counter, and the walk over the
-//! address space runs only when memory crosses a mark.
+//! The per-second check reads one counter. The full sample and the walk over the address space
+//! run only when a line is written: once a minute, or on a jump, at most every few seconds.
 
 use std::{
     sync::atomic::{AtomicU32, Ordering},
@@ -15,32 +16,32 @@ const TARGET: &str = "flexspeak::memory";
 const MIB: u64 = 1 << 20;
 /// A line at least this often.
 const EVERY: Duration = Duration::from_secs(60);
-/// A line at once when committed memory moved this much since the last one.
+/// Above this much committed memory the app is past its usual size: jumps count from one leaked
+/// block, and the big blocks are mapped with every line.
+const LARGE: u64 = 256 * MIB;
+/// A line at once when committed memory moved this much since the last one; the smaller step
+/// applies above [`LARGE`], under the 16 MB block the November growth came in.
 const JUMP: u64 = 64 * MIB;
-/// Where the big blocks are, first at this much committed memory, then every step above it.
-const FIRST_MAP: u64 = 1024 * MIB;
-const MAP_STEP: u64 = 512 * MIB;
-/// Below this, a jump doesn't also map the blocks; starting up alone passes it.
-const MAP_ON_JUMP: u64 = 512 * MIB;
+const LARGE_JUMP: u64 = 12 * MIB;
+/// Jump lines at most this often.
+const JUMP_GAP: Duration = Duration::from_secs(10);
+/// Blocks smaller than this are counted together; only larger sizes are listed.
+const BLOCK: u64 = 4 * MIB;
 
-/// Quick-share source checks since the last line, and how many of them failed. Each one opens
-/// screen capture, which on some systems fails over and over.
+/// Quick-share source checks since the last line. Each one opens screen capture, which on some
+/// systems fails inside libwebrtc every time (its DXGI warnings in the log) and falls back.
 static QUICK_CHECKS: AtomicU32 = AtomicU32::new(0);
-static QUICK_FAILURES: AtomicU32 = AtomicU32::new(0);
 
-pub fn quick_check(ok: bool) {
+pub fn quick_check() {
     QUICK_CHECKS.fetch_add(1, Ordering::Relaxed);
-    if !ok {
-        QUICK_FAILURES.fetch_add(1, Ordering::Relaxed);
-    }
 }
 
 /// What the app is doing, logged with the figures. No names or titles, only what kind of thing.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Activity {
-    /// Each watched stream: codec, decoder, size and frame rate.
+    /// Each watched stream: its phase, codec, decoder, size and frame rate.
     pub watches: Vec<String>,
-    /// Each running share: its kind and status, such as "Screen · Hardware AV1 · Fast capture".
+    /// Each running share: its kind and status, such as "screen · Public · Hardware AV1".
     pub shares: Vec<String>,
     /// The window is in the tray or minimized.
     pub unseen: bool,
@@ -48,18 +49,22 @@ pub struct Activity {
 
 pub struct Watch {
     next: Instant,
+    last: Option<Instant>,
     logged_commit: Option<u64>,
-    next_map: u64,
     counts: (usize, usize),
+    /// The thread that samples and writes; a full sample takes tens of milliseconds, too long
+    /// for the window's thread.
+    lines: Option<std::sync::mpsc::Sender<(&'static str, Activity)>>,
 }
 
 impl Watch {
     pub fn new(now: Instant) -> Self {
         Self {
             next: now,
+            last: None,
             logged_commit: None,
-            next_map: FIRST_MAP,
             counts: (0, 0),
+            lines: spawn_writer(),
         }
     }
 
@@ -67,12 +72,21 @@ impl Watch {
     pub fn tick(&mut self, now: Instant, activity: &Activity) {
         let commit = commit();
         let counts = (activity.watches.len(), activity.shares.len());
+        let jumped = |logged: u64, commit: u64| {
+            let step = if commit.max(logged) >= LARGE {
+                LARGE_JUMP
+            } else {
+                JUMP
+            };
+            commit.abs_diff(logged) >= step
+        };
         let reason = if self.logged_commit.is_none() {
             "start"
         } else if counts != self.counts {
             "activity"
         } else if let (Some(commit), Some(logged)) = (commit, self.logged_commit)
-            && commit.abs_diff(logged) >= JUMP
+            && jumped(logged, commit)
+            && self.last.is_none_or(|last| now >= last + JUMP_GAP)
         {
             "jump"
         } else if now >= self.next {
@@ -82,19 +96,36 @@ impl Watch {
         };
         self.counts = counts;
         self.next = now + EVERY;
-        let figures = Figures::sample();
-        self.logged_commit = figures.commit.or(commit).or(Some(0));
-        log(reason, &figures, activity);
-        if let Some(commit) = figures.commit {
-            let crossed = commit >= self.next_map;
-            if crossed || (reason == "jump" && commit >= MAP_ON_JUMP) {
-                map(reason);
-            }
-            if crossed {
-                self.next_map = (commit / MAP_STEP + 1) * MAP_STEP;
-            }
+        self.last = Some(now);
+        self.logged_commit = commit.or(Some(0));
+        if let Some(lines) = &self.lines {
+            let _ = lines.send((reason, activity.clone()));
         }
     }
+}
+
+fn spawn_writer() -> Option<std::sync::mpsc::Sender<(&'static str, Activity)>> {
+    let (tx, rx) = std::sync::mpsc::channel::<(&'static str, Activity)>();
+    std::thread::Builder::new()
+        .name("flexspeak-memory".into())
+        .spawn(move || {
+            // The block sizes the last map listed, so an unchanged map isn't written again.
+            let mut mapped = Vec::new();
+            while let Ok((reason, activity)) = rx.recv() {
+                let figures = Figures::sample();
+                log(reason, &figures, &activity);
+                if figures.commit.is_some_and(|commit| commit >= LARGE)
+                    && let Some(map) = Map::walk()
+                    && map.largest != mapped
+                {
+                    log_map(reason, &map);
+                    mapped = map.largest;
+                }
+            }
+        })
+        .inspect_err(|error| tracing::warn!(target: TARGET, "No memory lines: {error}"))
+        .ok()?;
+    Some(tx)
 }
 
 fn mib(bytes: u64) -> u64 {
@@ -122,18 +153,14 @@ fn log(reason: &str, figures: &Figures, activity: &Activity) {
         shares = activity.shares.join("; "),
         unseen = activity.unseen,
         quick_checks = QUICK_CHECKS.swap(0, Ordering::Relaxed),
-        quick_failures = QUICK_FAILURES.swap(0, Ordering::Relaxed),
         "memory"
     );
 }
 
 /// Where committed memory sits: private, mapped (GPU shared memory shows here) and loaded
-/// modules, and the sizes of the largest private blocks with how many of each. A block size
-/// that keeps coming back in growing numbers is what leaks.
-fn map(reason: &str) {
-    let Some(map) = Map::walk() else {
-        return;
-    };
+/// modules, and the sizes of the largest private blocks with how many of each. Written when
+/// that list changes, so a block size whose count keeps rising is what leaks.
+fn log_map(reason: &str, map: &Map) {
     let largest = map
         .largest
         .iter()
@@ -175,19 +202,20 @@ struct Map {
     private: u64,
     mapped: u64,
     image: u64,
-    /// Private blocks under 1 MiB, together.
+    /// Private blocks under [`BLOCK`], together.
     small: u64,
-    /// The private block sizes of 1 MiB and more holding the most memory, largest total first.
+    /// The private block sizes from [`BLOCK`] up holding the most memory, largest total first.
     largest: Vec<(u64, u32)>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl Map {
-    /// The busiest block sizes from (size, count) pairs, at most eight.
+    /// Small blocks' total, and the busiest larger block sizes with counts, at most eight.
     fn largest(blocks: impl IntoIterator<Item = u64>) -> (u64, Vec<(u64, u32)>) {
         let mut small = 0;
         let mut sizes = std::collections::HashMap::<u64, u32>::new();
         for size in blocks {
-            if size < MIB {
+            if size < BLOCK {
                 small += size;
             } else {
                 *sizes.entry(size).or_default() += 1;
@@ -415,14 +443,14 @@ mod tests {
             16_576_512,
             33_554_432,
             4096,
-            8192,
             2 * MIB,
+            6 * MIB,
         ];
         let (small, largest) = Map::largest(blocks);
-        assert_eq!(small, 12288);
+        assert_eq!(small, 4096 + 2 * MIB);
         assert_eq!(
             largest,
-            vec![(16_576_512, 3), (33_554_432, 1), (2 * MIB, 1)]
+            vec![(16_576_512, 3), (33_554_432, 1), (6 * MIB, 1)]
         );
     }
 
@@ -447,11 +475,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_process_has_figures_and_a_map() {
+        let started = Instant::now();
         let figures = Figures::sample();
+        let sampled = started.elapsed();
+        let map = Map::walk().unwrap();
+        // It runs on the UI thread with each line.
+        eprintln!("sample {sampled:?}, map {:?}", started.elapsed() - sampled);
         assert!(figures.commit.is_some_and(|bytes| bytes > 0));
         assert!(figures.threads.is_some_and(|threads| threads > 0));
         assert!(figures.handles.is_some_and(|handles| handles > 0));
-        let map = Map::walk().unwrap();
         assert!(map.private > 0 && map.image > 0);
     }
 }

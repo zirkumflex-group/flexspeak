@@ -4961,7 +4961,7 @@ impl App {
                 }
             }
             Message::QuickSources(result) => {
-                memory_log::quick_check(result.is_ok());
+                memory_log::quick_check();
                 self.ui.quick_checking = false;
                 self.ui.quick_sources = result.unwrap_or_default();
             }
