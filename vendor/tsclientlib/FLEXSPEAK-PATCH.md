@@ -15,6 +15,8 @@ Local changes:
   capped at 128 KiB. Ordinary client updates still pass through bookkeeping.
 - Streaming discovery reads the raw optional flag, avoiding changes to generated
   protocol declarations or unrelated handshake/crypto behavior.
+- `ConnectOptions::metadata` sets `client_meta_data` in `clientinit` (upstream always sends
+  it empty), so Flexspeak can name its build to other Flexspeak clients.
 - Keep the stable upstream formatting options and allow five pre-existing Clippy
   lint categories only in this vendored crate; application lints remain strict.
 

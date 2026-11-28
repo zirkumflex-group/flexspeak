@@ -283,7 +283,47 @@ fn member_stats(client: &tsclientlib::data::Client, asked: &StatsRequest) -> Mem
         stats.month_down = Some(data.bytes_downloaded_month);
         stats.month_up = Some(data.bytes_uploaded_month);
     }
+    // The signed version every Flexspeak sends reads "3.?.?"; its own build rides in the metadata.
+    if let Some(version) = flexspeak_version(&client.metadata) {
+        stats.version = Some(version);
+    }
     stats
+}
+
+/// What Flexspeak puts in `client_meta_data`, so other Flexspeak clients can name its build:
+/// "flexspeak/0.1.0+412", or "flexspeak/0.1.0" for a development build.
+fn own_metadata() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    match option_env!("NATIVE_VOICE_BUILD_NUMBER") {
+        Some(build) => format!("{METADATA_PREFIX}{version}+{build}"),
+        None => format!("{METADATA_PREFIX}{version}"),
+    }
+}
+
+const METADATA_PREFIX: &str = "flexspeak/";
+
+/// The Flexspeak build another client announced in its metadata, as the Stats page shows it:
+/// "Flexspeak build 412". Anything else in the field is someone else's.
+fn flexspeak_version(metadata: &str) -> Option<String> {
+    let rest = metadata.trim().strip_prefix(METADATA_PREFIX)?;
+    let token: String = rest
+        .split_whitespace()
+        .next()?
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-'))
+        .take(32)
+        .collect();
+    let (version, build) = match token.split_once('+') {
+        Some((version, build)) => (version, Some(build).filter(|build| !build.is_empty())),
+        None => (token.as_str(), None),
+    };
+    if version.is_empty() {
+        return None;
+    }
+    Some(match build {
+        Some(build) => format!("Flexspeak build {build}"),
+        None => format!("Flexspeak {version}"),
+    })
 }
 
 /// A client version without its build: "6.0.0-beta3 [Build: 1749...]" reads "6.0.0-beta3".
@@ -1445,6 +1485,7 @@ async fn run_connection(
         .name(config.nickname)
         .identity(load_identity()?)
         .password(config.password)
+        .metadata(own_metadata())
         .input_muted(true);
     if let Some((channel, password)) = config.channel {
         options = options.channel_id(ChannelId(channel));
@@ -2212,6 +2253,28 @@ mod tests {
         );
         assert_eq!(version_name("3.6.2"), "3.6.2");
         assert_eq!(version_name(" "), "");
+    }
+
+    #[test]
+    fn flexspeak_names_its_build_in_the_metadata() {
+        assert!(own_metadata().starts_with(METADATA_PREFIX));
+        assert_eq!(
+            flexspeak_version(&own_metadata())
+                .as_deref()
+                .map(|v| v.starts_with("Flexspeak ")),
+            Some(true)
+        );
+        assert_eq!(
+            flexspeak_version("flexspeak/0.1.0+412").as_deref(),
+            Some("Flexspeak build 412")
+        );
+        assert_eq!(
+            flexspeak_version("flexspeak/0.1.0").as_deref(),
+            Some("Flexspeak 0.1.0")
+        );
+        assert_eq!(flexspeak_version(""), None);
+        assert_eq!(flexspeak_version("some plugin data"), None);
+        assert_eq!(flexspeak_version("flexspeak/"), None);
     }
 
     #[test]

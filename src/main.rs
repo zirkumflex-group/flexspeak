@@ -16,6 +16,7 @@ mod icons;
 mod install;
 mod leveler;
 mod memory;
+mod memory_log;
 mod monster;
 mod monster_api;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -336,6 +337,8 @@ struct App {
     /// What the Settings search field holds; empty shows the chosen category.
     settings_query: String,
     heap_usage: memory::HeapUsage,
+    /// Writes the process's memory to the log; see [`memory_log`].
+    memory_log: memory_log::Watch,
     audio_buffer_bytes: usize,
     /// What became of incoming voice, refreshed with the other usage figures.
     voice_playback: audio::VoicePlayback,
@@ -1761,6 +1764,7 @@ impl App {
             settings_recent: SettingsPage::Server,
             settings_query: String::new(),
             heap_usage: memory::snapshot(),
+            memory_log: memory_log::Watch::new(Instant::now()),
             audio_buffer_bytes: 0,
             voice_playback: Default::default(),
             recording: None,
@@ -1904,6 +1908,48 @@ impl App {
     }
 
     /// Whether the window is on a server you're connected to.
+    /// What the memory line says the app is doing: watches and shares on every server, by kind
+    /// and format only.
+    fn memory_activity(&self) -> memory_log::Activity {
+        let mut activity = memory_log::Activity {
+            unseen: self.ui.unseen,
+            ..Default::default()
+        };
+        for session in &self.sessions {
+            let streaming = &session.streaming;
+            activity.watches.extend(
+                streaming
+                    .watching
+                    .iter()
+                    .filter(|watch| watch.own.is_none())
+                    .map(|watch| {
+                        let stats = &watch.stats;
+                        format!(
+                            "{:?} {} {} {}x{} {:.0} fps",
+                            watch.phase,
+                            stats.codec.trim_start_matches("video/"),
+                            stats.decoder,
+                            stats.width,
+                            stats.height,
+                            stats.fps
+                        )
+                    }),
+            );
+            activity
+                .shares
+                .extend(streaming.sharing.shares.iter().map(|share| {
+                    let kind = match share.kind {
+                        Some(streaming::publishing::SourceKind::Screen(_)) => "screen",
+                        Some(streaming::publishing::SourceKind::Window(_)) => "window",
+                        Some(streaming::publishing::SourceKind::Camera(_)) => "camera",
+                        None => "starting",
+                    };
+                    format!("{kind} · {}", share.detail)
+                }));
+        }
+        activity
+    }
+
     fn live(&self) -> bool {
         self.server().connected && !self.loopback && !self.server().stopping
     }
@@ -4915,6 +4961,7 @@ impl App {
                 }
             }
             Message::QuickSources(result) => {
+                memory_log::quick_check();
                 self.ui.quick_checking = false;
                 self.ui.quick_sources = result.unwrap_or_default();
             }
@@ -5090,6 +5137,8 @@ impl App {
                     self.process_usage.memory_bytes.map(|bytes| bytes as f64),
                 );
                 self.heap_usage = memory::snapshot();
+                let activity = self.memory_activity();
+                self.memory_log.tick(now, &activity);
                 let (upload, download) = self.sessions.iter().fold((0.0, 0.0), |sum, session| {
                     (
                         sum.0 + session.network_usage.upload_per_second,
