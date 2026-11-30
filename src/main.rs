@@ -2965,8 +2965,8 @@ impl App {
         task
     }
 
-    /// Tells the channel about the card just opened, once: the whole server for a Mythic or
-    /// Legendary. Only when the account has the identity you're connected with linked.
+    /// Tells your channel about the card just opened, once, whatever its rarity. Only when the
+    /// account has the identity you're connected with linked.
     fn announce_card(&mut self) -> Task {
         let Some(card) = self.announce.take() else {
             return Task::none();
@@ -2993,11 +2993,8 @@ impl App {
         if !linked {
             return Task::none();
         }
-        let target = if card.server_wide() {
-            client::ChatTarget::Server
-        } else {
-            client::ChatTarget::Channel
-        };
+        // Every card goes to your channel: most servers don't let people write to server chat.
+        let target = client::ChatTarget::Channel;
         if !self.command(client::Command::Chat(target, card.announcement())) {
             return Task::none();
         }
@@ -10633,7 +10630,7 @@ mod tests {
     }
 
     #[test]
-    fn an_opened_card_is_told_after_its_reveal_where_its_rarity_reaches() {
+    fn an_opened_card_is_told_in_your_channel_after_its_reveal() {
         let (mut app, mut commands) = collecting(true);
         let _ = app.update(Message::MonsterAdd(0));
         assert!(app.monster.reveal.is_some());
@@ -10647,12 +10644,8 @@ mod tests {
             panic!("The card should have been told");
         };
         assert_eq!(monster::Unboxed::parse(&text), Some(card.clone()));
-        let wide = matches!(target, client::ChatTarget::Server);
-        assert_eq!(wide, card.server_wide());
-        assert!(matches!(
-            target,
-            client::ChatTarget::Server | client::ChatTarget::Channel
-        ));
+        // Never server chat, whatever the rarity: most people may not write there.
+        assert!(matches!(target, client::ChatTarget::Channel));
         // Your own row lights up at once, and only once is it told.
         assert!(app.server().unboxed.contains_key(&1));
     }

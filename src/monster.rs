@@ -541,8 +541,8 @@ pub struct Unboxed {
 const ANNOUNCE: &str = "\u{1F96B} opened ";
 
 impl Unboxed {
-    /// Mythic and Legendary go to the whole server; the rest stay in the channel.
-    pub fn server_wide(&self) -> bool {
+    /// Mythic and Legendary: the row of the person who opened one glows longer, and pulses.
+    pub fn rare(&self) -> bool {
         self.rarity >= Rarity::Mythic
     }
 
@@ -598,7 +598,7 @@ impl Lit {
 
     /// How long the row stays lit; the rarer cards a little longer.
     fn life(&self) -> StdDuration {
-        StdDuration::from_secs(if self.card.server_wide() { 10 } else { 7 })
+        StdDuration::from_secs(if self.card.rare() { 10 } else { 7 })
     }
 
     /// How strongly the row glows `elapsed` after the card was opened, or `None` once it's
@@ -612,7 +612,7 @@ impl Lit {
             return Some(0.0);
         }
         let beat = elapsed.as_millis() / PULSE.as_millis();
-        Some(if self.card.server_wide() && beat % 2 == 1 {
+        Some(if self.card.rare() && beat % 2 == 1 {
             0.45
         } else {
             1.0
@@ -1977,7 +1977,7 @@ mod tests {
     }
 
     #[test]
-    fn rare_cards_reach_the_server_and_pulse_while_the_rest_stay_and_glow() {
+    fn rare_cards_pulse_and_glow_longer_while_the_rest_just_glow() {
         let lit = |rarity| {
             Lit::new(Unboxed {
                 rarity,
@@ -1987,14 +1987,14 @@ mod tests {
         };
         let ms = StdDuration::from_millis;
         let common = lit(Rarity::Common);
-        assert!(!common.card.server_wide());
+        assert!(!common.card.rare());
         assert_eq!(common.glow(ms(0)), Some(1.0));
         assert_eq!(common.glow(ms(700)), Some(1.0));
         assert_eq!(common.glow(ms(6_500)), Some(0.0));
         assert_eq!(common.glow(ms(7_000)), None);
         let legendary = lit(Rarity::Legendary);
-        assert!(legendary.card.server_wide() && lit(Rarity::Mythic).card.server_wide());
-        assert!(!lit(Rarity::Rare).card.server_wide());
+        assert!(legendary.card.rare() && lit(Rarity::Mythic).card.rare());
+        assert!(!lit(Rarity::Rare).card.rare());
         assert_eq!(legendary.glow(ms(0)), Some(1.0));
         assert_eq!(legendary.glow(ms(700)), Some(0.45));
         assert_eq!(legendary.glow(ms(9_500)), Some(0.0));
