@@ -128,6 +128,8 @@ pub const SCENES: &[Scene] = &[
         "monster-sign-in-identity-linked",
         monster_sign_in_identity_linked,
     ),
+    ("monster-reel", monster_reel),
+    ("monster-reel-landed", monster_reel_landed),
     ("monster-reveal-back", monster_reveal_back),
     ("monster-reveal-uncommon", monster_reveal_uncommon),
     ("monster-reveal-rare", monster_reveal_rare),
@@ -2207,8 +2209,29 @@ fn revealing_at(s: &mut App, beat: crate::monster::Beat) {
         .iter()
         .position(|(at, _)| *at == beat)
         .unwrap_or(0);
+    reveal.reel = None;
     s.monster.reveal = Some(reveal);
     s.monster.notice = Some(Notice::Added(Rarity::Legendary));
+}
+
+/// A Rare spinning on the reel; `--at` picks the moment (it stops at 5.2 s).
+fn monster_reel(s: &mut App) {
+    use crate::monster::Rarity;
+    stocked(s);
+    s.monster.start_reveal(can_rolling(Rarity::Rare));
+}
+
+/// The reel stopped on a Rare, resting there before the card turns.
+fn monster_reel_landed(s: &mut App) {
+    monster_reel(s);
+    if let Some(reel) = s
+        .monster
+        .reveal
+        .as_mut()
+        .and_then(|reveal| reveal.reel.as_mut())
+    {
+        reel.landed = true;
+    }
 }
 
 fn monster_reveal_back(s: &mut App) {
@@ -5758,15 +5781,14 @@ mod tests {
         assert_eq!(added.flavour, "khaotic");
         assert!(added.at > 0, "saved with when it was drunk");
         assert!(rt.state.monster.reveal.is_some(), "it opens");
-        // While it opens, another tap waits, and asks nothing.
-        click(&mut rt, "monster-flavour-khaotic");
-        settle(&mut rt);
-        assert!(rt.find("add-can-confirm").is_none());
+        // It spins on the reel, which stands where the flavours were: nothing more to tap.
+        assert!(rt.find("monster-reel").is_some());
+        assert!(rt.find("monster-flavour-khaotic").is_none());
         assert_eq!(rt.state.monster.cans.len(), before + 1);
         // Skipped here, since a test has no timers to carry it through its beats.
-        let shown = format!("showcase-{}", added.identity());
-        click(&mut rt, &shown);
+        click(&mut rt, "monster-reel");
         settle(&mut rt);
+        assert!(rt.find("monster-reel").is_none());
         assert!(rt.state.monster.reveal.is_none());
         assert!(rt.find(&format!("card-{}", added.identity())).is_some());
 

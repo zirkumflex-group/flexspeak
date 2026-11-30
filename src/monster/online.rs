@@ -1180,6 +1180,7 @@ mod tests {
             identity: "can-1".into(),
             rarity: Rarity::Common,
             step: 0,
+            reel: None,
         });
         assert!(t.add_online(0).is_empty());
     }
