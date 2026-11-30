@@ -3026,6 +3026,23 @@ impl App {
         let Some(reveal) = self.monster.start_reveal(identity) else {
             return Task::none();
         };
+        if let Some(reel) = reveal.reel.as_ref() {
+            // With animations off the reel would only stand still; go straight to the card.
+            if self.appearance.disable_animations {
+                if let Some(reveal) = self.monster.reveal.as_mut() {
+                    reveal.reel = None;
+                }
+            } else {
+                let spin = monster::REEL_SPIN.as_millis() as f32;
+                let ticks: Vec<u32> = reel.ticks().iter().map(|at| (at * spin) as u32).collect();
+                self.reveal_sound = Some(reveal_sound::play_reel(
+                    &ticks,
+                    self.output.clone(),
+                    self.playback_volume.percent(),
+                ));
+                return Self::reveal_after(reveal.id, monster::REEL_SPIN);
+            }
+        }
         self.reveal_sound = Some(reveal_sound::play(
             reveal.rarity,
             self.output.clone(),
@@ -4432,8 +4449,21 @@ impl App {
                     .reveal
                     .as_ref()
                     .is_some_and(|reveal| reveal.id == id);
+                // The reel has rested on the card: its own reveal, and its sound, start now.
+                let opening = self.monster.reveal.as_ref().is_some_and(|reveal| {
+                    reveal.id == id && reveal.reel.as_ref().is_some_and(|reel| reel.landed)
+                });
                 return match self.monster.advance_reveal(id) {
-                    Some(delay) => Self::reveal_after(id, delay),
+                    Some(delay) => {
+                        if opening && let Some(reveal) = self.monster.reveal.as_ref() {
+                            self.reveal_sound = Some(reveal_sound::play(
+                                reveal.rarity,
+                                self.output.clone(),
+                                self.playback_volume.percent(),
+                            ));
+                        }
+                        Self::reveal_after(id, delay)
+                    }
                     None if ongoing => self.announce_card(),
                     None => Task::none(),
                 };

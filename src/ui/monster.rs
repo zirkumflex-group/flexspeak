@@ -20,7 +20,7 @@ use super::widgets::{
 };
 use super::{icons, send};
 use crate::monster::{
-    self, Action, Beat, Board, CARDS, Can, FLAVOURS, Flavour, Gate, Notice, Ranking, Rarity,
+    self, Action, Beat, Board, CARDS, Can, FLAVOURS, Flavour, Gate, Notice, Ranking, Rarity, Reel,
     Reveal, Section, Standing,
 };
 use crate::{App, Message, settings};
@@ -997,12 +997,14 @@ fn overview(
 ) -> Vec<El> {
     let board = Board::new(&s.monster.cans, today, |at| local_date(at).unwrap_or(today));
     vec![
-        row()
-            .w_full()
-            .gap(20.0)
-            .flex_wrap()
-            .child(showcase(s, reduced))
-            .child(add_panel(s, t, k)),
+        reel_or(s, None, reduced, || {
+            row()
+                .w_full()
+                .gap(20.0)
+                .flex_wrap()
+                .child(showcase(s, reduced))
+                .child(add_panel(s, t, k))
+        }),
         profile(
             s,
             t,
@@ -1217,6 +1219,141 @@ fn revealing(reveal: &Reveal, can: &Can, reduced: bool) -> El {
             );
     }
     back
+}
+
+/// A card on the reel, the room each takes, and the reel's height.
+const REEL_CARD: f32 = 150.0;
+const REEL_SLOT: f32 = 176.0;
+const REEL_TILE: f32 = REEL_CARD * CARD_RATIO + 16.0;
+
+/// The reel in place of the page's top row while a card spins on it, or the row from `top`.
+/// `only` limits it to a card shown there: a flavour page shows it only for its own card.
+/// Reduce Motion goes without the reel, and the card's back waits in the row instead.
+fn reel_or(s: &App, only: Option<&str>, reduced: bool, top: impl FnOnce() -> El) -> El {
+    let spinning = s.monster.reveal.as_ref().and_then(|reveal| {
+        let shown = only.is_none_or(|identity| identity == reveal.identity);
+        reveal
+            .reel
+            .as_ref()
+            .filter(|_| shown && !reduced)
+            .map(|reel| (reveal, reel))
+    });
+    match spinning {
+        Some((reveal, reel)) => reel_view(reveal, reel, reduced),
+        None => top(),
+    }
+}
+
+/// The reel of face-down cards a card is opened on, spinning past the marker in the middle.
+fn reel_view(reveal: &Reveal, reel: &Reel, reduced: bool) -> El {
+    let count = reel.cans.len() as f32;
+    let spin = monster::REEL_SPIN.as_secs_f64();
+    // The strip's left end starts at the marker; the slide is in fractions of its own width.
+    let strip = row()
+        .key(format!("reel-strip-{}", reveal.id))
+        .absolute(0.0, 0.0)
+        .size(count * REEL_SLOT, REEL_TILE)
+        .looping(
+            rune::LoopSpec::slide(
+                spin,
+                [-monster::REEL_START / count, 0.0],
+                [-reel.end() / count, 0.0],
+            )
+            .easing(monster::REEL_EASING),
+        )
+        .loop_times(1)
+        .children(reel.cans.iter().enumerate().map(|(index, rarity)| {
+            reel_card(*rarity, reel.landed, index == monster::REEL_STOP, reduced)
+        }));
+    let window = el()
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .clip_fade(200.0, 0.0, 200.0, 0.0)
+        .center()
+        .child(el().size(0.0, REEL_TILE).child(strip));
+    let marker = el().absolute(0.0, 0.0).w_full().h_full().center().child(
+        el().size(3.0, REEL_TILE + 28.0)
+            .radius(1.5)
+            .fill(Color::WHITE)
+            .shadow(0.0, 12.0, Color::WHITE.alpha(0.7)),
+    );
+    let skip = el()
+        .absolute(0.0, LARGE_CARD * CARD_RATIO + 20.0)
+        .w_full()
+        .center()
+        .child(
+            text("Click or press Esc to skip")
+                .font(ty::CAPTION)
+                .color(Color::WHITE.alpha(0.6)),
+        );
+    cabinet()
+        .key("monster-reel")
+        .role("img")
+        .label("Opening a card")
+        .w_full()
+        .h(LARGE_CARD * CARD_RATIO + 56.0)
+        .clip_rounded(radius::CARD)
+        .transition(Transition::opacity())
+        .motion(motion::SETTLE)
+        .cursor(rune::Cursor::Pointer)
+        .on_press_tx(send(Message::MonsterRevealSkip))
+        .child(window)
+        .child(marker)
+        .child(skip)
+}
+
+/// One card on the reel: a face-down back with the white can on it, lit as the card's own back
+/// is when its reveal reaches `rarity` (a Common stays plain). Once the reel has stopped, the
+/// card it stopped on steps forward and the rest dim.
+fn reel_card(rarity: Rarity, landed: bool, card: bool, reduced: bool) -> El {
+    let (w, h) = (REEL_CARD, REEL_CARD * CARD_RATIO);
+    let corner = w * 0.075;
+    let layer = |part: CardFx, rung: Rarity| {
+        card_fx(part, 0, rung, 100, reduced)
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .radius(corner)
+            .a11y_hidden()
+    };
+    // Once it has stopped, only the card it stopped on stays lit.
+    let dimmed = landed && !card;
+    let ink = rgb(rarity.color());
+    let rarity = if dimmed { Rarity::Common } else { rarity };
+    let rung = (rarity > Rarity::Common).then_some(rarity);
+    let mut back = el().size(w, h).radius(corner);
+    if rarity == Rarity::Legendary {
+        back = back.child(layer(CardFx::RevealFire, rarity));
+    }
+    if let Some(rung) = rung {
+        back = back.child(layer(CardFx::RevealGlow, rung));
+    }
+    let [x, y, box_w, box_h] = can_box(w, h);
+    back = back.child(layer(CardFx::Back, Rarity::Common)).child(
+        can3d::mystery(None, 0.0, reduced)
+            .absolute(x, y)
+            .size(box_w, box_h)
+            .a11y_hidden(),
+    );
+    if rarity >= Rarity::Rare {
+        back = back.child(layer(CardFx::RevealSparkles, rarity));
+    }
+    if rarity >= Rarity::Mythic {
+        back = back.child(layer(CardFx::RevealElectric, rarity));
+    }
+    el().size(REEL_SLOT, REEL_TILE)
+        .center()
+        .opacity(if dimmed { 0.35 } else { 1.0 })
+        .scale(if landed && card { 1.1 } else { 1.0 })
+        .motion(motion::SETTLE)
+        .child(back)
+        .child(
+            el().absolute((REEL_SLOT - w) / 2.0 + 10.0, REEL_TILE - 4.0)
+                .size(w - 20.0, 4.0)
+                .radius(2.0)
+                .fill(ink),
+        )
 }
 
 /// A card shown large on the cabinet, or `empty` in its place.
@@ -2733,17 +2870,19 @@ fn flavour_page(s: &App, t: &Theme, index: usize, today: NaiveDate, reduced: boo
     };
 
     vec![
-        row()
-            .w_full()
-            .gap(20.0)
-            .flex_wrap()
-            .child(large_card(
-                hero,
-                tracker.reveal.as_ref(),
-                "None of these yet",
-                reduced,
-            ))
-            .child(facts),
+        reel_or(s, selected, reduced, || {
+            row()
+                .w_full()
+                .gap(20.0)
+                .flex_wrap()
+                .child(large_card(
+                    hero,
+                    tracker.reveal.as_ref(),
+                    "None of these yet",
+                    reduced,
+                ))
+                .child(facts)
+        }),
         rarity_breakdown(
             t,
             &cans,

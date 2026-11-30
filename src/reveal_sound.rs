@@ -101,6 +101,23 @@ impl Mix {
         self.lay(at_ms, &samples);
     }
 
+    /// The reel's tick as a can passes the marker: a short knock with a little click on top.
+    fn tick(&mut self, at_ms: usize, gain: f32) {
+        let length = 30 * RATE / 1000;
+        let mut random = 4_242_u32;
+        let samples: Vec<f32> = (0..length)
+            .map(|i| {
+                let t = i as f32 / RATE as f32;
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = (random >> 8) as f32 / 8_388_608.0 - 1.0;
+                let knock = (std::f32::consts::TAU * 1900.0 * t).sin() * (-t / 0.008).exp();
+                let click = white * (-t / 0.0015).exp() * 0.5;
+                (knock + click) * gain
+            })
+            .collect();
+        self.lay(at_ms, &samples);
+    }
+
     fn finish(mut self) -> Vec<f32> {
         let loudest = self.0.iter().fold(0.0_f32, |max, s| max.max(s.abs()));
         if loudest > PEAK {
@@ -168,6 +185,15 @@ pub fn render(rarity: Rarity) -> Vec<f32> {
     mix.finish()
 }
 
+/// The reel spinning: a tick at each of `ticks`, in milliseconds from its start.
+pub fn reel(ticks: &[u32]) -> Vec<f32> {
+    let mut mix = Mix::default();
+    for at in ticks {
+        mix.tick(*at as usize, 0.06);
+    }
+    mix.finish()
+}
+
 /// The short sound of someone else opening a card: the can cracking, then the rarity's payoff
 /// from the reveal, quieter than your own.
 pub fn chime(rarity: Rarity) -> Vec<f32> {
@@ -212,6 +238,11 @@ impl Drop for Playing {
 /// the audio device.
 pub fn play(rarity: Rarity, output: Option<DeviceChoice>, volume_percent: u8) -> Playing {
     play_score(render(rarity), output, volume_percent)
+}
+
+/// Starts the [`reel`]'s ticks.
+pub fn play_reel(ticks: &[u32], output: Option<DeviceChoice>, volume_percent: u8) -> Playing {
+    play_score(reel(ticks), output, volume_percent)
 }
 
 /// Starts someone else's card [`chime`].
@@ -386,6 +417,17 @@ mod tests {
                 "{rarity:?} rings for {seconds} s"
             );
         }
+    }
+
+    #[test]
+    fn the_reel_ticks_quietly_and_ends_with_its_spin() {
+        let reel = crate::monster::Reel::new(Rarity::Rare, 3);
+        let spin = crate::monster::REEL_SPIN.as_millis() as f32;
+        let ticks: Vec<u32> = reel.ticks().iter().map(|at| (at * spin) as u32).collect();
+        let samples = super::reel(&ticks);
+        let loudest = samples.iter().fold(0.0_f32, |max, s| max.max(s.abs()));
+        assert!(loudest > 0.01 && loudest <= PEAK + f32::EPSILON);
+        assert!(samples.len() as f32 / RATE as f32 <= spin / 1000.0 + 0.1);
     }
 
     #[test]
