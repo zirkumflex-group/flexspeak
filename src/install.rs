@@ -64,16 +64,23 @@ pub fn offer() -> Option<Offer> {
     plan(std::env::consts::OS, &exe, &Places::current())
 }
 
+/// Where Windows keeps the installed copy: `%LOCALAPPDATA%\Programs\Flexspeak\Flexspeak.exe`.
+fn windows_copy(places: &Places) -> Option<PathBuf> {
+    Some(
+        places
+            .local_data
+            .as_ref()?
+            .join("Programs")
+            .join("Flexspeak")
+            .join("Flexspeak.exe"),
+    )
+}
+
 /// Decides whether `exe` is installed, and where it would go otherwise.
 pub fn plan(os: &str, exe: &Path, places: &Places) -> Option<Offer> {
     match os {
         "windows" => {
-            let to = places
-                .local_data
-                .as_ref()?
-                .join("Programs")
-                .join("Flexspeak")
-                .join("Flexspeak.exe");
+            let to = windows_copy(places)?;
             let same = exe.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase();
             (!same).then(|| Offer {
                 from: exe.to_path_buf(),
@@ -249,10 +256,11 @@ foreach ($name in $values.Keys) { New-ItemProperty -Path $key -Name $name -Value
 New-ItemProperty -Path $key -Name NoModify -Value 1 -PropertyType DWord -Force | Out-Null
 New-ItemProperty -Path $key -Name NoRepair -Value 1 -PropertyType DWord -Force | Out-Null
 "#;
-    powershell(SCRIPT, exe)
+    powershell(SCRIPT, &[("FLEXSPEAK_EXE", exe.as_os_str())])
 }
 
-fn powershell(script: &str, exe: &Path) -> Result<(), String> {
+/// Runs `script` in Windows PowerShell with `env` set, and this process's id in `FLEXSPEAK_PID`.
+fn powershell(script: &str, env: &[(&str, &std::ffi::OsStr)]) -> Result<(), String> {
     let mut command = Command::new("powershell.exe");
     command
         .args([
@@ -263,7 +271,7 @@ fn powershell(script: &str, exe: &Path) -> Result<(), String> {
             "-Command",
             script,
         ])
-        .env("FLEXSPEAK_EXE", exe)
+        .envs(env.iter().copied())
         .env("FLEXSPEAK_PID", std::process::id().to_string());
     #[cfg(windows)]
     {
@@ -295,25 +303,81 @@ pub fn desktop_entry(exe: &Path) -> String {
     )
 }
 
+/// What `--uninstall` deletes on Windows: the installed copy's folder, which may not be the
+/// running copy's. A copy run from Downloads must never delete the folder it sits in.
+#[derive(Debug, PartialEq, Eq)]
+struct Removal {
+    /// `%LOCALAPPDATA%\Programs\Flexspeak`.
+    folder: PathBuf,
+    /// The installed copy is the one running, so its files can go only once this process exits.
+    wait: bool,
+}
+
+fn removal(exe: &Path, places: &Places) -> Option<Removal> {
+    let installed = windows_copy(places)?;
+    Some(Removal {
+        folder: installed.parent()?.to_path_buf(),
+        wait: plan("windows", exe, places).is_none(),
+    })
+}
+
 /// `--uninstall`, as Windows' Installed apps runs it: removes the shortcut and the entry, then
-/// the program folder once this process has exited. Settings and the identity stay.
+/// the installed copy's files once this process has exited, and its folder if nothing else is
+/// left in it. Run from another copy (one still in Downloads, say), it removes the installed
+/// copy the same way and leaves the running one where it is. Settings and the identity stay.
 pub fn uninstall() -> anyhow::Result<()> {
     if !cfg!(windows) {
         anyhow::bail!(
             "Uninstall Flexspeak with your package manager, or delete the app; settings stay."
         );
     }
+    // Only the files Flexspeak puts there are deleted (the updater's `.new` and `.old`, the
+    // installer's `.install`), and the folder only when that leaves it empty. The cleanup gets
+    // the folder through the environment and its script as -EncodedCommand, so no path or
+    // quote can change what it runs.
     const SCRIPT: &str = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 Remove-Item -Path (Join-Path ([Environment]::GetFolderPath('Programs')) 'Flexspeak.lnk') -Force
 Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Flexspeak' -Recurse -Force
 Remove-Item -Path 'HKCU:\Software\Classes\AppUserModelId\io.venator.flexspeak' -Recurse -Force
-$folder = Split-Path $env:FLEXSPEAK_EXE
-Start-Process -WindowStyle Hidden -FilePath powershell.exe -ArgumentList @('-NoProfile', '-Command', "Wait-Process -Id $env:FLEXSPEAK_PID; Remove-Item -LiteralPath '$($folder -replace "'", "''")' -Recurse -Force")
+if ($env:FLEXSPEAK_FOLDER) {
+  $cleanup = {
+    $ErrorActionPreference = 'SilentlyContinue'
+    if ($env:FLEXSPEAK_WAIT -eq '1') { Wait-Process -Id $env:FLEXSPEAK_PID }
+    foreach ($name in 'Flexspeak.exe', 'Flexspeak.exe.old', 'Flexspeak.exe.new', 'Flexspeak.install') {
+      Remove-Item -LiteralPath (Join-Path $env:FLEXSPEAK_FOLDER $name) -Force
+    }
+    try { [IO.Directory]::Delete($env:FLEXSPEAK_FOLDER) } catch {}
+  }
+  $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cleanup.ToString()))
+  Start-Process -WindowStyle Hidden -FilePath powershell.exe -ArgumentList @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)
+}
 "#;
     let exe = std::env::current_exe()?;
-    powershell(SCRIPT, &exe).map_err(anyhow::Error::msg)?;
-    println!("Flexspeak was removed. Your settings and identity were kept.");
+    let removal = removal(&exe, &Places::current());
+    let (folder, wait) = match &removal {
+        Some(removal) => (
+            removal.folder.as_os_str(),
+            if removal.wait { "1" } else { "0" },
+        ),
+        None => (std::ffi::OsStr::new(""), "0"),
+    };
+    powershell(
+        SCRIPT,
+        &[
+            ("FLEXSPEAK_FOLDER", folder),
+            ("FLEXSPEAK_WAIT", wait.as_ref()),
+        ],
+    )
+    .map_err(anyhow::Error::msg)?;
+    match removal {
+        Some(Removal { wait: false, .. }) => println!(
+            "The installed Flexspeak was removed. This copy at {} was left as it is; delete it \
+             yourself if you no longer need it. Your settings and identity were kept.",
+            exe.display()
+        ),
+        _ => println!("Flexspeak was removed. Your settings and identity were kept."),
+    }
     Ok(())
 }
 
@@ -342,6 +406,34 @@ mod tests {
         assert!(plan("windows", &installed, &places()).is_none());
         let shouting = PathBuf::from(installed.to_string_lossy().to_uppercase());
         assert!(plan("windows", &shouting, &places()).is_none());
+    }
+
+    #[test]
+    fn uninstalling_from_downloads_removes_the_installed_copy_and_never_the_downloads_folder() {
+        let folder = PathBuf::from(r"C:\Users\alex\AppData\Local")
+            .join("Programs")
+            .join("Flexspeak");
+        let installed = folder.join("Flexspeak.exe");
+        assert_eq!(
+            removal(&installed, &places()),
+            Some(Removal {
+                folder: folder.clone(),
+                wait: true
+            })
+        );
+        let downloaded = PathBuf::from(r"C:\Users\alex\Downloads\Flexspeak.exe");
+        assert_eq!(
+            removal(&downloaded, &places()),
+            Some(Removal {
+                folder,
+                wait: false
+            })
+        );
+        let unknown = Places {
+            local_data: None,
+            ..places()
+        };
+        assert_eq!(removal(&downloaded, &unknown), None);
     }
 
     #[test]
