@@ -176,6 +176,12 @@ impl Caffeine {
         self
     }
 
+    /// The same cans and one more, opened at `at`: what a can about to be added would make.
+    pub fn and_opened(mut self, at: i64) -> Self {
+        self.opened.push(at);
+        self
+    }
+
     /// When each can that still counts was opened.
     pub fn opened(&self) -> &[i64] {
         &self.opened
@@ -1809,6 +1815,20 @@ mod tests {
             None,
             "one can never gets there"
         );
+    }
+
+    #[test]
+    fn a_can_about_to_be_added_pushes_the_fall_back() {
+        let hour = 3600;
+        let now = 100 * hour;
+        let caffeine = Caffeine::new(&on_days(&[now - 2 * hour]), now);
+        let before = caffeine.falls_below(50.0, now).unwrap();
+        let more = caffeine.clone().and_opened(now);
+        assert_eq!(more.opened(), [now - 2 * hour, now]);
+        assert!(more.falls_below(50.0, now).unwrap() > before);
+        // Nothing in the system yet: the can alone sets when it's under again.
+        let fresh = Caffeine::new(&[], now).and_opened(now);
+        assert!(fresh.falls_below(50.0, now).unwrap() > now + 3 * hour);
     }
 
     #[test]

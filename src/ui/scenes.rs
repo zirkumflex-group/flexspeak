@@ -62,6 +62,11 @@ pub const SCENES: &[Scene] = &[
     ("monster-empty", monster_empty),
     ("monster-board", monster_board),
     ("monster-add-confirm", monster_add_confirm),
+    ("monster-add-confirm-caffeine", monster_add_confirm_caffeine),
+    (
+        "monster-add-confirm-caffeine-light",
+        monster_add_confirm_caffeine_light,
+    ),
     ("monster-add-all", monster_add_all),
     ("monster-caffeine", monster_caffeine),
     ("monster-caffeine-light", monster_caffeine_light),
@@ -1675,6 +1680,20 @@ fn monster_add_confirm(s: &mut App) {
     stocked(s);
     let (khaotic, _) = crate::monster::flavour_by_id("khaotic").unwrap();
     s.monster.confirming = Some(khaotic);
+}
+
+/// Asked again with three cans already today: the prompt says how far this one would push
+/// sleep-ready back.
+fn monster_add_confirm_caffeine(s: &mut App) {
+    monster_caffeine(s);
+    let (khaotic, _) = crate::monster::flavour_by_id("khaotic").unwrap();
+    s.monster.confirming = Some(khaotic);
+}
+
+fn monster_add_confirm_caffeine_light(s: &mut App) {
+    monster_add_confirm_caffeine(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+    s.appearance.light_theme = settings::ThemeName::Ocean;
 }
 
 /// Show More pressed: every flavour is listed under the favourites.
@@ -5773,6 +5792,10 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.monster.cans.len(), before, "it asks first");
         assert!(rt.find("add-can-confirm").is_some());
+        assert!(
+            rt.find("add-can-sleep").is_some(),
+            "it says where sleep-ready goes"
+        );
         click(&mut rt, "add-can-confirm");
         settle(&mut rt);
         assert!(rt.find("add-can-confirm").is_none());
