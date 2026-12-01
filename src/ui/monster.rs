@@ -1707,7 +1707,7 @@ const CAFFEINE_KEY_STEP: i64 = 15 * 60;
 const CAFFEINE_TIP: (f32, f32) = (136.0, 38.0);
 
 /// A moment on the chart as the clock shows it, with the day when it isn't today's.
-fn clock(at: i64, now: i64) -> String {
+pub(super) fn clock(at: i64, now: i64) -> String {
     let (Some(time), Some(today)) = (
         Local.timestamp_opt(at, 0).earliest(),
         Local.timestamp_opt(now, 0).earliest(),
@@ -1724,7 +1724,7 @@ fn clock(at: i64, now: i64) -> String {
 }
 
 /// How far a moment is from now, in words: "in 3 h 5 min", "40 min ago", "now".
-fn from_now(at: i64, now: i64) -> String {
+pub(super) fn from_now(at: i64, now: i64) -> String {
     let minutes = (at - now).abs() / 60;
     let span = match (minutes / 60, minutes % 60) {
         (0, 0) => return "now".to_owned(),

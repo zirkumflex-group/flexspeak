@@ -2,7 +2,7 @@
 //! Rune modals: the window behind them is inert, Tab stays inside, Escape closes them and Return
 //! presses the default button. Problems never open one; they go to the notice strip.
 
-use rune::{El, col, el, row, text};
+use rune::{El, col, el, icon, row, text};
 use rune_kit::{Checkbox, Dialog, Kit, SegmentedControl};
 
 use super::UserVolumeTarget;
@@ -296,7 +296,47 @@ fn disconnect_prompt(t: &Theme, k: &Kit, layer: &mut Vec<El>) {
 }
 
 /// A flavour picked on the Monster page: a can, once added, can't be taken back.
-fn add_can_prompt(t: &Theme, k: &Kit, layer: &mut Vec<El>, (index, flavour): (usize, &Flavour)) {
+fn add_can_prompt(
+    s: &App,
+    t: &Theme,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    (index, flavour): (usize, &Flavour),
+) {
+    // Where this can would put sleep-ready, beside where it is now, as the chart reckons it.
+    let now = chrono::Utc::now().timestamp();
+    let sleep = crate::monster::CAFFEINE_SLEEP_MG as f32;
+    let own = s.own_caffeine(now);
+    let before = own.falls_below(sleep, now);
+    let after = own.and_opened(now).falls_below(sleep, now);
+    let pushed = after.map(|at| {
+        let to = super::monster::clock(at, now);
+        let line = match before {
+            Some(was_at) => {
+                // "from 00:36 to 05:28 tomorrow": the day is said once when both share it.
+                let was = super::monster::clock(was_at, now);
+                let from = match (was.split_once(' '), to.split_once(' ')) {
+                    (Some((hour, day)), Some((_, to_day))) if day == to_day => hour.to_owned(),
+                    _ => was,
+                };
+                // "in 4 h 52 min", counted from the old time, reads as how much later.
+                let later = super::monster::from_now(at, was_at);
+                let later = later.strip_prefix("in ").unwrap_or(&later);
+                format!("Sleep-ready moves from {from} to {to}, {later} later.")
+            }
+            None => format!(
+                "You're sleep-ready now. With this can, around {to} ({}).",
+                super::monster::from_now(at, now)
+            ),
+        };
+        row()
+            .key("add-can-sleep")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(icon(&icons::MOON, 14.0).color(t.muted))
+            .child(muted(t, line).grow(1.0).min_w(0.0).wrap())
+    });
     let body = col()
         .w_full()
         .px(16.0)
@@ -309,6 +349,7 @@ fn add_can_prompt(t: &Theme, k: &Kit, layer: &mut Vec<El>, (index, flavour): (us
                 .w_full()
                 .wrap(),
         )
+        .children(pushed)
         .child(
             row()
                 .w_full()
@@ -795,7 +836,7 @@ pub fn build(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .confirming
         .and_then(|index| FLAVOURS.get(index).map(|f| (index, f)))
     {
-        add_can_prompt(t, k, layer, flavour);
+        add_can_prompt(s, t, k, layer, flavour);
         return;
     }
     if let Some(target) = &s.ui.user_volume {
