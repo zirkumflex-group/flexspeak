@@ -11,7 +11,7 @@ import sys
 import bpy
 
 args = sys.argv[sys.argv.index("--") + 1:]
-shader = pathlib.Path(__file__).parent.parent / "src/ui/can3d.wgsl"
+shader = pathlib.Path(__file__).parent.parent / "apps/desktop/src/ui/can3d.wgsl"
 table = re.search(r"PROFILE:.*?= array<vec2<f32>, \d+>\((.*?)\n\);", shader.read_text(), re.S)
 profile = [(float(r), float(y)) for r, y in re.findall(r"vec2<f32>\(([\d.]+), ([\d.]+)\)", table[1])]
 

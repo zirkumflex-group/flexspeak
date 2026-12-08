@@ -11,22 +11,24 @@ esac
 
 app="dist/Flexspeak.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp assets/lucide/LICENSE "$app/Contents/Resources/Lucide-LICENSE.txt"
-cp assets/webrtc/LICENSE.md "$app/Contents/Resources/WebRTC-LICENSE.txt"
-cp assets/webrtc/NOTICE.txt "$app/Contents/Resources/WebRTC-NOTICE.txt"
+cp apps/desktop/assets/lucide/LICENSE "$app/Contents/Resources/Lucide-LICENSE.txt"
+cp apps/desktop/assets/webrtc/LICENSE.md "$app/Contents/Resources/WebRTC-LICENSE.txt"
+cp apps/desktop/assets/webrtc/NOTICE.txt "$app/Contents/Resources/WebRTC-NOTICE.txt"
 cp vendor/tsclientlib/LICENSE-MIT "$app/Contents/Resources/tsclientlib-LICENSE-MIT.txt"
 cp vendor/tsclientlib/LICENSE-APACHE "$app/Contents/Resources/tsclientlib-LICENSE-APACHE.txt"
+cp vendor/tsproto/LICENSE-MIT "$app/Contents/Resources/tsproto-LICENSE-MIT.txt"
+cp vendor/tsproto/LICENSE-APACHE "$app/Contents/Resources/tsproto-LICENSE-APACHE.txt"
 # Preserve the mapped executable of an already-running voice session.
 cp "target/$profile/flexspeak" "$app/Contents/MacOS/flexspeak.new"
 mv -f "$app/Contents/MacOS/flexspeak.new" "$app/Contents/MacOS/flexspeak"
 # Always ship the Finder/Dock fallback (16–1024 px, rendered from the Icon Composer icon).
 # CI's actool can exit 0 without writing anything, which shipped build 16 with no icon.
-cp assets/icon/Flexspeak.icns "$app/Contents/Resources/Flexspeak.icns"
+cp apps/desktop/assets/icon/Flexspeak.icns "$app/Contents/Resources/Flexspeak.icns"
 # Icon Composer adds Liquid Glass on macOS 26 and newer, and needs Xcode 26 on macOS 26 to build.
 # Compiling elsewhere keeps actool's own Flexspeak.icns, which stops at 256 px, from replacing
 # the fallback above.
 icon_build="$(mktemp -d)"
-if xcrun actool assets/icon/Flexspeak.icon --compile "$icon_build" \
+if xcrun actool apps/desktop/assets/icon/Flexspeak.icon --compile "$icon_build" \
     --output-format human-readable-text --errors --app-icon Flexspeak --include-all-app-icons \
     --output-partial-info-plist "$icon_build/info.plist" \
     --enable-on-demand-resources NO --development-region en --target-device mac \
@@ -35,7 +37,7 @@ if xcrun actool assets/icon/Flexspeak.icon --compile "$icon_build" \
     mv "$icon_build/Assets.car" "$app/Contents/Resources/Assets.car"
 else
     cat "$icon_build/log" >&2
-    echo "actool could not compile assets/icon/Flexspeak.icon; using assets/icon/Flexspeak.icns" >&2
+    echo "actool could not compile apps/desktop/assets/icon/Flexspeak.icon; using apps/desktop/assets/icon/Flexspeak.icns" >&2
     rm -f "$app/Contents/Resources/Assets.car"
 fi
 rm -rf "$icon_build"

@@ -1,6 +1,6 @@
 # Unbox reveal research
 
-Date: **2026-11-09**. Research only; no source code changed. The durations, synthesis numbers and effect choices in section 5 are my design proposal. No study or shipped game specifies them, and none has been built or play-tested.
+Date: **2026-11-09**. Research only; no source code changed. The durations, synthesis numbers and effect choices in section 5 are my design proposal. No study or shipped game specifies them, and none has been built or play-tested. It describes the app as it was then; the roll has since moved to the backend with a secret only it knows (see the [server plan](monster-server-plan.md)).
 
 Evidence labels used below:
 
@@ -34,23 +34,23 @@ The word "addictive" needs one honest correction. In most games the repeated act
 
 These facts come from the `feature/monster-tracker` branch.
 
-- Rarity comes only from SHA-256 of the can's identity, so retyping can't reroll it. The odds per 1000 are 600, 250, 100, 40 and 10 (`roll`, `Rarity::from_roll` in `src/monster.rs`). The app already shows these odds.
+- Rarity comes only from SHA-256 of the can's identity, so retyping can't reroll it. The odds per 1000 are 600, 250, 100, 40 and 10 (`Rarity::from_roll`, now in `packages/api/src/monster.rs`). The app already shows these odds.
 - `Tracker::add` saves the can before setting `Notice::Added(rarity)`. A skipped animation therefore can't lose a card.
-- The app counts a **Current Streak** and **Longest Streak** by calendar day (`streaks` in `src/monster.rs`, shown in `src/ui/monster.rs`), and a lifetime **Caffeine** total at a flat 160 mg per can (`CAFFEINE_MG_PER_CAN`).
-- Each flavour page shows a dot for each rarity pulled (`src/ui/monster.rs`), which is already a light completion mechanic.
+- The app counts a **Current Streak** and **Longest Streak** by calendar day (`streaks` in `apps/desktop/src/monster.rs`, shown in `apps/desktop/src/ui/monster.rs`), and a lifetime **Caffeine** total at a flat 160 mg per can (`CAFFEINE_MG_PER_CAN`).
+- Each flavour page shows a dot for each rarity pulled (`apps/desktop/src/ui/monster.rs`), which is already a light completion mechanic.
 
 *My arithmetic, from those odds and the 27 entries in `FLAVOURS`:* one can in 6.7 is Rare or better, one in 20 is Mythic or better, and one in 100 is Legendary. If flavours were equally likely, collecting all 27 Legendaries would take about 10,500 cans (2700 × H₂₇), or about 29 years at one can a day and 1.7 kg of caffeine. Completing the grid is not a reachable goal, and the app should never present it as one.
 
 Rune and rune-fx facts checked at the pinned revision (`dece2af`, `crates/rune-fx/src`):
 
 - One-shot effects exist: `SparkleParams.burst`, `PulseStyle::Ripple` with `t0` and `duration`, `DistortParams::Shockwave`, and `ElectricParams.zap` (0.5 s). `Heat` eases a light on and off, and `Phase` changes speed without a jump.
-- `Fx::Distort` reads the backdrop, and the app's compositor currently passes `backdrop: None` (`src/ui/fx.rs`). **Shockwave needs `set_layer_backdrop` wiring first.**
+- `Fx::Distort` reads the backdrop, and the app's compositor currently passes `backdrop: None` (`apps/desktop/src/ui/fx.rs`). **Shockwave needs `set_layer_backdrop` wiring first.**
 - Card layers are drawn with `.at(time + seed % 97)`. A one-shot's `t0` must use the same offset, or it will fire at the wrong moment.
 
 Two app constraints that shape the design, both found while reading the code:
 
-- **`AudioHub::play` is silent unless a server has opened the audio device.** Its own comment says so (`src/hub.rs`). A reveal while disconnected would make no sound without a separate output path.
-- **`AudioEngine::play` replaces the current sound** (`self.chime = samples.into()` in `src/audio.rs`). Each reveal must be one pre-mixed buffer, not several calls.
+- **`AudioHub::play` is silent unless a server has opened the audio device.** Its own comment says so (`apps/desktop/src/hub.rs`). A reveal while disconnected would make no sound without a separate output path.
+- **`AudioEngine::play` replaces the current sound** (`self.chime = samples.into()` in `apps/desktop/src/audio.rs`). Each reveal must be one pre-mixed buffer, not several calls.
 
 Access limits: EFSA's journal page and TouchArcade returned HTTP 403, the European Parliament's text returned an empty page, and Fandom and wiki.gg refused automated reads. I used EFSA's own topic page and brochure in place of the journal text. I could not watch video, so conference talks are cited only for what their listings or written coverage state.
 
@@ -116,11 +116,11 @@ Timing limits: 0.1 s feels instant, 1 s keeps flow, and 10 s is the limit of att
 
 *Inferred for this app:* every can yields a card, so the risk is celebrating everything equally. A Common should sound like a small, honest result. There is no money at stake to misjudge, so the risky-choice findings carry over only loosely.
 
-**How to build the escalation.** Rising pitch for positive events is a strong convention, and the repo already follows it ("Rising means on and falling means off", `src/audio.rs`). **I found no study testing rising stingers for rewards**, so treat it as craft. Musical anticipation then release has the neuroscience above behind it.
+**How to build the escalation.** Rising pitch for positive events is a strong convention, and the repo already follows it ("Rising means on and falling means off", `apps/desktop/src/audio.rs`). **I found no study testing rising stingers for rewards**, so treat it as craft. Musical anticipation then release has the neuroscience above behind it.
 
 **Practical synthesis, no licensed assets:**
 
-- Reuse `soft_note` and `Voice` in `src/audio.rs`. They are 48 kHz additive voices with an exponential decay per partial.
+- Reuse `soft_note` and `Voice` in `apps/desktop/src/audio.rs`. They are 48 kHz additive voices with an exponential decay per partial.
 - `Voice::Bell` already follows Risset's observation that higher partials decay faster: ratios 1, 2.76 and 5.4 with decays 5, 9 and 18. [CCRMA][ccrma]
 - Only two things are missing: filtered noise for a riser and a low sine thump. Each is a few lines.
 - Peak level should stay at or below 0.28, matching the app's loudest cue (`Cue::Poke`). The Soft pack sits at 0.07 to 0.16.

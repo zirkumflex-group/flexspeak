@@ -11,16 +11,21 @@ on:
       - '!docs/**'
       - '!**.md'
       - README.md # in every package
-      - CHANGELOG.md # compiled into the app, shown under Settings → Updates
+      - apps/desktop/CHANGELOG.md # compiled into the app, shown under Settings → Updates
       - docs/releases.md # becomes the Homebrew tap's README
-      - assets/webrtc/LICENSE.md # part of THIRD-PARTY-LICENSES.txt
-      # The collection server ships as a container, not in the app. What the app shares
-      # with it, crates/monster-core, still counts.
-      - '!server/**'
+      - apps/desktop/assets/webrtc/LICENSE.md # part of THIRD-PARTY-LICENSES.txt
+      # The backend ships as a container, not in the app. What the app shares
+      # with it, packages/api, still counts.
+      - '!packages/backend/**'
       - '!.dockerignore'
-      - '!.github/workflows/server.yml'
+      - '!.github/workflows/backend.yml'
       # The Beelink runner's setup lives on the Beelink, not in the app.
       - '!.github/runner/**'
+      # The iOS app isn't released from here (yet).
+      - '!apps/ios/**'
+      # The update mirror runs on the Beelink and is built there, not shipped in the app.
+      - '!infra/**'
+      - '!.github/workflows/mirror.yml'
   workflow_dispatch:
 
 permissions:
@@ -129,7 +134,7 @@ jobs:
           GIT_HTTP_LOW_SPEED_TIME: '60'
         run: cargo fetch --locked
       - working-directory: ${{ env.DEV_DRIVE_WORKSPACE || github.workspace }}
-        run: cargo test --locked -p flexspeak -p monster-core
+        run: cargo test --locked -p flexspeak -p flexspeak-api
 
   # Builds run alongside the tests; nothing publishes unless both pass.
   build:
@@ -262,7 +267,7 @@ jobs:
         id: release
         shell: bash
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("apps/desktop/Cargo.toml", "rb"))["package"]["version"])')
           tag="v${version}-build.${GITHUB_RUN_NUMBER}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           python3 scripts/release.py checksums

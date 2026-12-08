@@ -1,0 +1,30 @@
+//! The Flexspeak voice session behind a small C interface for the SwiftUI app.
+//!
+//! The session itself is the desktop app's code, compiled here unchanged. Commands arrive as
+//! JSON and events leave as JSON, so Swift never sees a Rust type.
+#![allow(dead_code, unused_imports)]
+
+#[path = "../../../desktop/src/alerts.rs"]
+mod alerts;
+#[path = "../../../desktop/src/audio.rs"]
+mod audio;
+#[path = "../../../desktop/src/audio_processing.rs"]
+mod audio_processing;
+#[path = "../../../desktop/src/client.rs"]
+mod client;
+#[path = "../../../desktop/src/command_flow.rs"]
+mod command_flow;
+#[path = "../../../desktop/src/hub.rs"]
+mod hub;
+#[path = "../../../desktop/src/memory.rs"]
+mod memory;
+#[path = "../../../desktop/src/profiler.rs"]
+mod profiler;
+#[path = "../../../desktop/src/streaming/mod.rs"]
+mod streaming;
+#[path = "../../../desktop/src/transmission.rs"]
+mod transmission;
+#[path = "../../../desktop/src/usage.rs"]
+mod usage;
+
+mod bridge;

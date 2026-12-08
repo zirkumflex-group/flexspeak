@@ -1,0 +1,45 @@
+# What Flexspeak does
+
+Flexspeak is a native Rust desktop client for TeamSpeak voice servers. The UI uses [Rune](https://github.com/anomalyco/rune) and rune-kit, pinned in `apps/desktop/Cargo.toml`; audio uses CPAL and native libopus; connectivity and incoming jitter buffering use a vendored [ReSpeak/tsclientlib](https://github.com/ReSpeak/tsclientlib) based on `ee3bc6f45a7137db7793ba5593a321df400d53e5`, with a narrow TS6 streaming-notification hook (see [streaming](streaming.md#protocol-patch-and-builds)).
+
+## Features
+
+- Saved servers with address, nickname and optional server password. Connect to several at once; a rail down the left shows them all. You hear every server you haven't deafened, and your microphone goes only to the one on screen.
+- Native microphone and playback device selection, and a local microphone-to-speaker test that makes no server connection.
+- Opus microphone transmission and incoming voice playback, in continuous, push-to-talk or speech-triggered mode, with release-delay and voice-threshold controls. Speech detection needs Mac or Windows; global push-to-talk also works on Linux X11.
+- Opt-in WebRTC noise suppression, automatic gain and experimental echo cancellation on Mac and Windows, and typing suppression everywhere.
+- A channel and client tree with health dots, mute and deafen icons, clickable channel headings and password prompts.
+- Mute, deafen, a microphone level meter and an app-only playback volume, with editable global mute, deafen and push-to-talk shortcuts.
+- A notification-area icon (menu bar on macOS) like TeamSpeak's: a ring while your microphone is on that lights up while you talk, and a struck microphone or headphones while muted or deafened. Click it to bring the window forward; its menu mutes, deafens or quits. Switch it off in **Settings → Appearance**. Not on Linux yet.
+- **Text chat** beside the stage for your channel, the whole server and single people, as tabs or as one feed. Hide it behind the window's right edge with ⇧⌘C; a new message then pops up at the top right. Pokes are kept in the conversation, and conversations are saved on this computer. See [text chat](controls-and-settings.md#text-chat).
+- Right-click anyone in the channel tree to **poke** them or **move** them to another channel (with the server's move permission). ⌘/Ctrl-click selects several people; drag a person or the selection onto a channel to move them, or yourself to join it. A poke you receive plays a short chime, shows a system notification and opens a dialog with its message.
+- Screen, window and camera sharing and watching up to five streams at once, on Mac and Windows. See [streaming](streaming.md).
+- A searchable Settings window (⌘,) backed by a portable JSON file. **Settings → Settings File → Run Setup** walks through first-run setup again over your saved profile; Cancel keeps everything as it was.
+- A Statistics page with CPU and RAM history, connection metrics, on-demand traces and a memory breakdown, and connection health and resource readings in the footer. See [statistics](statistics.md).
+- Notices for connection, audio, command and streaming problems, with duplicate suppression and adaptive server-command pacing. See [error handling](error-handling.md).
+- A release opened from Downloads, a disk image or an unpacked ZIP offers to **install itself**, so updates replace the installed copy, and in-app updates from GitHub Releases. See [releases](releases.md#installing-from-a-download).
+- A persistent local TeamSpeak identity. Temporary network interruptions use the protocol library's reconnect behavior.
+
+The prefilled server address is `ts.zirkumflex.io`; it stays editable. The microphone starts muted on every connection. Audio effects default to off. See [audio controls and platform limits](controls-and-settings.md#audio-processing-options).
+
+## First voice session
+
+A missing settings file opens setup for your username, one saved server, permissions, devices, the chat layout and global shortcuts. Finish saves the profile; existing valid settings go straight to your saved servers.
+
+1. In **Settings → Audio**, select your microphone and headphones or speakers.
+2. Choose **Test Microphone**, approve microphone permission, speak, and check the input activity bar. Stop the test.
+3. On the home screen, use the saved server's **Connect** button. Click a channel heading in the sidebar to join; protected channels prompt for a password.
+4. Click **Unmute microphone** to speak.
+5. **Deafen** stops playback and transmission. **Disconnect** releases the audio devices.
+
+Microphone input is downmixed to mono; incoming Opus Music can play in stereo. Only Opus Voice and Music channels are supported.
+
+If AirPods or other Bluetooth headphones are missing, connect them to the computer first and check that they appear in the operating system's sound output list. Then use **Settings → Audio → Refresh Devices** and choose them under Playback. The app keeps its selected output until you change it; changing the system default alone does not reroute it. If other people's voices arrive but playback is silent, check the selected device's system volume and mute setting, then use the local microphone test to check the output path.
+
+On macOS, click **Allow** when asked for microphone access. If it was denied, enable Flexspeak in System Settings → Privacy & Security → Microphone and restart the app. When running from a terminal, the permission may belong to that terminal instead; the app bundle from `scripts/macos-app.sh` avoids that.
+
+## Data and scope
+
+The app stores a TeamSpeak identity under the operating system's per-user application-data directory (`--identity-path` shows the location). It is a private key, saved with owner-only file permissions on Unix. Back it up to keep the same server identity. Windows uses the account's inherited application-data permissions. Audio is neither recorded nor stored on disk.
+
+Flexspeak covers voice, screen sharing and text chat. It does not implement myTeamSpeak, file transfers, or full TS6 audio-processing parity. Server acceptance also depends on minimum client-version rules and permissions, so the protocol library's compatibility must be tested against each target server.

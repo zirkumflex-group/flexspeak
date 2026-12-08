@@ -1,5 +1,13 @@
 # Agent notes
 
+## Layout
+
+- `apps/desktop`: the desktop app (crate `flexspeak`). The root `Cargo.toml` is its workspace, with `packages/api` and the vendored protocol crates, so its commands run from the root. Checks: `cargo test --locked -p flexspeak -p flexspeak-api`, `cargo clippy --locked -p flexspeak -p flexspeak-api --all-targets -- -D warnings`, `cargo fmt --check`, and `python3 -m unittest discover -s scripts -p 'test_*.py'` for the release scripts. [`docs/development.md`](docs/development.md) has the source map.
+- `packages/backend`: the backend, a Cargo workspace of its own with its own lock file. Run and check it from that folder: `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`. Its CI is `.github/workflows/backend.yml`; a change only there releases no app.
+- `packages/api`: the contract between the app and the backend (crate `flexspeak-api`). A new or changed call, or a change to the shared Monster rules, goes here once, and needs both the app's and the backend's checks.
+- `apps/ios`: work in progress; it doesn't build yet and nothing checks it.
+- `vendor/` holds the patched TeamSpeak protocol crates, `scripts/` the release packaging, `infra/mirror/` the update mirror (its own Cargo project, built on the server it runs on), `docs/` notes per feature.
+
 ## UI changes
 
 When a change adds, removes or alters visible UI, show the result inline in the thread before finishing: render every affected screen and state with `cargo run --release --locked --features tooling -- --snap <file>.png --scene <name>` (`--list-scenes` names them, and a new state gets a new scene; shipped builds leave the tooling out), then embed each PNG in your reply with Markdown image syntax and an absolute path. Done means each changed state is visible in the thread, including one that was removed from the UI.
@@ -22,11 +30,11 @@ Settings → Updates and the GitHub release notes are built by `scripts/release.
 
 - In the PR description, write one line per change starting `New:`, `Fixed:` or `Changed:`, in plain language for people using the app.
 - When merging, squash and pass those lines as the commit body, so they reach `main`: `gh pr merge <number> --squash --body-file <notes>`. A merge commit drops them.
-- Don't add build entries to `CHANGELOG.md` by hand; the release build adds them. Edit it only to reword an entry.
+- Don't add build entries to `apps/desktop/CHANGELOG.md` by hand; the release build adds them. Edit it only to reword an entry.
 
 ## Logs
 
-Every run of the client writes a log, kept on the user's computer (`src/diagnostics.rs`). Read it before guessing at what happened.
+Every run of the client writes a log, kept on the user's computer (`apps/desktop/src/diagnostics.rs`). Read it before guessing at what happened.
 
 - Where: `%LOCALAPPDATA%\Venator\TeamSpeakNative\data\logs` on Windows; Settings → Diagnostics → Open Folder shows it. `NATIVE_VOICE_LOGS` moves it, for test runs.
 - Files: `flexspeak-<YYYYMMDD-HHMMSS>-<part>.jsonl` for the running app, gzipped to `.jsonl.gz` once that run is over. Name order is time order. Read a gzipped one with `gzip -dc <file> | jq …` (or Python's `gzip` module).

@@ -1,100 +1,21 @@
-[package]
-name = "flexspeak"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.99"
-description = "A minimal native TeamSpeak voice client"
-
-# The app and the rules it shares with the collection server. The server (`server/`) is a
-# workspace of its own, with its own lock file, so its image builds without the app.
+# The Cargo workspace for the desktop app (apps/desktop) and the rules it shares with the
+# backend (packages/api). One lock file and one target/ for both.
+#
+# Not members:
+#   packages/backend   the backend server, a workspace of its own with its own lock file,
+#                      so its image builds without the app
+#   apps/ios/rust      the iOS app's Rust library (work in progress, see apps/ios/HANDOFF.md)
+#   infra/mirror       the update mirror's sync job, built on the Beelink, with its own lock file
+#
+# The vendored TeamSpeak protocol crates are members, as they were when the app sat at the
+# root (a root package's path dependencies join its workspace): the lock file keeps their
+# dev-dependencies and `cargo fmt` covers them.
 [workspace]
-members = [".", "crates/monster-core"]
-exclude = ["vendor/tsclientlib", "vendor/tsproto", "server"]
-
-[features]
-# Rune's headless agent tooling (--snap, --scene, --list-scenes, --tree, ...) in a release build.
-# Shipped builds leave it out; screenshots use `cargo run --release --locked --features tooling`.
-tooling = ["rune/tooling"]
-
-[dependencies]
-anyhow = "1"
-audiopus = "0.3.0-rc.0"
-audiopus_sys = { version = "0.2.2", features = ["static"] }
-cpal = "0.18.2"
-cpu-time = "1"
-crossbeam-queue = "0.3"
-directories = "6"
-futures = "0.3"
-global-hotkey = "0.10"
-# Update checks and downloads. TLS through rustls on ring: no extra C toolchain on any platform.
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
-rune-fx = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
-# No default features: they are rune-kit's code highlighter (80 lexers), and nothing here draws code.
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d", default-features = false }
-# The video compositor and rune-fx need wgpu's types; the same version and features Rune already builds.
-# Cargo.lock holds wgpu, wgpu-core, wgpu-types and wgpu-naga-bridge at 30.0.1, the release Rune's
-# own lock file and its patched wgpu-hal and naga are on; after `cargo update`, put them back with
-# `cargo update -p <crate> --precise 30.0.1`.
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
-rubato = { version = "5.0.1", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.11"
-# The Monster page's card rolls; the version the tree already builds.
-getrandom = "0.4"
-monster-core = { path = "crates/monster-core" }
-sysinfo = { version = "0.40.3", default-features = false, features = ["system"] }
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# Names the `log` crate's records by their own crate in the log file (src/diagnostics.rs).
-tracing-log = "0.2"
-time = { version = "0.3", default-features = false }
-tsclientlib = { path = "vendor/tsclientlib", default-features = false, features = ["audio"] }
-# Unpacks the Windows update ZIP (less than half the size of the bare executable). The version
-# and backend webrtc-sys-build already builds.
-zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-# Gzips finished log files (src/diagnostics.rs), on the backend zip already builds.
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-tsproto-packets = { git = "https://github.com/ReSpeak/tsclientlib", rev = "ee3bc6f45a7137db7793ba5593a321df400d53e5" }
-# For saved identities that tsclientlib cannot load back (see `recover_identity`).
-tsproto-types = { git = "https://github.com/ReSpeak/tsclientlib", rev = "ee3bc6f45a7137db7793ba5593a321df400d53e5" }
-base64 = "0.23"
-nnnoiseless = { version = "0.5.2", default-features = false }
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
-# The tray icon's SVG renderer. Keep it on the version Rune builds (crates/rune/Cargo.toml),
-# so the tree carries one resvg/usvg/tiny-skia, not two.
-resvg = { version = "0.45.1", default-features = false }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
-block2 = "0.6.2"
-objc2 = "0.6.5"
-objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "AVAudioApplication", "block2"] }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGWindow"] }
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSError", "NSString"] }
-objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNUserNotificationCenter"] }
-# The menu bar icon (src/tray.rs). Windows uses Rune's own tray.
-tray-icon = { version = "0.26.1", default-features = false }
-
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-libwebrtc = "=0.4.2"
-# Named only to switch off libaom's software AV1 encoder: AV1 is then offered only
-# when a hardware encoder (NVENC) provides it, and sharing otherwise stays on VP8.
-webrtc-sys = { version = "=0.3.55", features = ["no-software-av1-encoder"] }
-
-[target.'cfg(windows)'.dependencies]
-# Experimental fast capture (src/streaming/wgc.rs): Windows Graphics Capture and the D3D11
-# video processor. Also shared system audio without the app's own sound
-# (src/streaming/process_audio.rs). The same version Rune, wgpu and cpal already build.
-windows = { version = "0.62", features = ["Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture"] }
-# Named for `#[implement]`, which expands to paths in it (process_audio's completion handler).
-windows-core = "0.62"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Com", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+resolver = "3"
+members = ["apps/desktop", "packages/api", "vendor/tsclientlib", "vendor/tsproto"]
+# `cargo run`, `cargo build` and `--features tooling` from the root mean the app.
+default-members = ["apps/desktop"]
+exclude = ["packages/backend", "apps/ios/rust", "infra/mirror"]
 
 [profile.release]
 # No cross-crate LTO: thin LTO made every release rebuild of this crate ~4x slower
@@ -106,17 +27,8 @@ strip = "debuginfo"
 # Keep build-time plugins loadable; the application remains optimized and stripped.
 strip = "none"
 
-[build-dependencies]
-cc = "1"
-embed-resource = "3"
-# Keep this aligned with the helper used by the pinned libwebrtc dependency.
-webrtc-sys-build = "=0.3.21"
-
-# webrtc-sys with the NVENC hardware encoders built on Windows, from
-# zirkumflex-group/rust-sdks, branch flexspeak/windows-nvenc-0.3.55 (based on webrtc-sys v0.3.55).
-# The rev is also tagged flexspeak/webrtc-sys-v0.3.55-nvenc.1 there, so it stays fetchable.
 [patch.crates-io]
-# Rune's own patched copies of these, from the same rev as rune above. A dependency's [patch]
+# Rune's own patched copies of these, from the same rev as rune in apps/desktop/Cargo.toml. A dependency's [patch]
 # doesn't reach the app that builds it, so each app repeats them; without winit's, macOS doesn't
 # build at all. Keep the rev in step with rune's when it is bumped.
 winit = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
@@ -127,9 +39,12 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "4918969f04
 naga = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+# webrtc-sys with the NVENC hardware encoders built on Windows, from
+# zirkumflex-group/rust-sdks, branch flexspeak/windows-nvenc-0.3.55 (based on webrtc-sys v0.3.55).
+# The rev is also tagged flexspeak/webrtc-sys-v0.3.55-nvenc.1 there, so it stays fetchable.
 webrtc-sys = { git = "https://github.com/zirkumflex-group/rust-sdks", rev = "2647243225ea09e049216b238dbe3fac7537427a" }
 webrtc-sys-build = { git = "https://github.com/zirkumflex-group/rust-sdks", rev = "2647243225ea09e049216b238dbe3fac7537427a" }
 # cpal 0.18.2 with one change: the macOS loopback tap leaves the app's own sound out, so
 # shared system audio does not echo the call back to viewers. Windows does the same in
-# src/streaming/process_audio.rs.
+# apps/desktop/src/streaming/process_audio.rs.
 cpal = { git = "https://github.com/zirkumflex-group/cpal", rev = "bbde53916e936766b6b7bb7fb781fe760c3b4633" }

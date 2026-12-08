@@ -1,12 +1,14 @@
 # Monster collection: server-side plan
 
-Date: **2026-11-12**. The design the server in `server/` was built from. The shape: a Rust server in a container, one SQLite file on a volume, sign-in by email without a password, then a passkey, then optionally linking TeamSpeak identities. A can is added by picking the flavour just drunk; nothing is scanned. A leaderboard ranks collections, and anyone on it can open another person's board. Choices marked **Assumed** were assumptions and can change.
+Date: **2026-11-12**. The design the backend (`packages/backend`, first built as `server/`) was built from. The shape: a Rust server in a container, one SQLite file on a volume, sign-in by email without a password, then a passkey, then optionally linking TeamSpeak identities. A can is added by picking the flavour just drunk; nothing is scanned. A leaderboard ranks collections, and anyone on it can open another person's board. Choices marked **Assumed** were assumptions and can change.
 
 ## Status
 
-**Built:** the server (`server/`, see its README), the rules shared with the app (`crates/monster-core`, whose `api` module is the contract and wins where this document differs), and the app's side: a collection server address built into the app (`FLEXSPEAK_COLLECTION_SERVER` in `.cargo/config.toml`), sign-in by email code, a passkey made on a page the server hosts while the app waits, linking Flexspeak's own identity, the collection, the one-time upload of cans kept on the computer, the leaderboard and other people's boards.
+**Built:** the server (now `packages/backend`, see its README), the rules shared with the app (now `packages/api`, crate `flexspeak-api`: the crate root is the contract and wins where this document differs, the rules are its `monster` module), and the app's side: a collection server address built into the app (`FLEXSPEAK_BACKEND_URL` in `.cargo/config.toml`), sign-in by email code, a passkey made on a page the server hosts while the app waits, linking Flexspeak's own identity, the collection, the one-time upload of cans kept on the computer, the leaderboard and other people's boards.
 
-**Not built yet:** the sign-in link in the email (the code only), invites, review flags and the events table, the offline queue and "unopened" cans, finding TeamSpeak 3 and 6 identities, removing a passkey or unlinking an identity from the page, the nightly backup, and a deployment. Passkeys go through the browser on every system; the system dialogs described under Passkey are not used.
+**Not built yet:** the sign-in link in the email (the code only), invites, review flags and the events table, the offline queue and "unopened" cans, finding TeamSpeak 3 and 6 identities, removing a passkey or unlinking an identity from the page, Passkeys go through the browser on every system; the system dialogs described under Passkey are not used.
+
+**Added since:** settings sync (`/v1/settings`), so an account is no longer only for the Monster page, and a production setup with dated backups in `packages/backend/deploy` (see `packages/backend/DEPLOY.md`).
 
 **Never run:** sending a real email, a passkey in a real browser, and the Windows build of the app's side.
 
@@ -35,10 +37,10 @@ One small Rust server process with one SQLite file on a persistent volume. To si
 | Language | Rust | Same as the app, so both use one shared crate for the rules they must agree on |
 | HTTP | axum on tokio | The app already runs tokio |
 | Database | One SQLite file through `rusqlite`, WAL mode | The app already bundles `rusqlite` |
-| Shared crate | `monster-core`: flavours, the odds table, the roll, the reveal ladder, the leaderboard's rankings | One definition of each, not two |
+| Shared crate | `monster-core` (now `packages/api`, crate `flexspeak-api`): flavours, the odds table, the roll, the reveal ladder, the leaderboard's rankings | One definition of each, not two |
 | Email | An email service's HTTP API, called with `reqwest` | **Assumed: Resend.** Needs a sending domain you control. The server can't deliver mail itself: Railway disables outbound SMTP below its Pro plan, and mail sent straight from a cloud server's address is mostly treated as spam |
 | Host | One Railway service with a volume mounted at `/data` | **Assumed.** Any host with a persistent disk works |
-| Code | A `server/` crate in this repository | **Assumed.** It needs the shared crate. The release workflow must then ignore server-only changes, because a push to `main` publishes an app release today |
+| Code | A `server/` crate in this repository (now `packages/backend`) | **Assumed.** It needs the shared crate. The release workflow must then ignore server-only changes, because a push to `main` publishes an app release today |
 
 There is no ready-made sign-in library here as Better Auth would have been for TypeScript, so sign-in is a small amount of our own code. Passwordless email keeps it small: there are no passwords to hash, store or reset.
 
@@ -140,7 +142,7 @@ TeamSpeak's files are opened read-only, and only when Link is pressed. A private
 For each identity being linked:
 
 1. The app asks for a challenge: `POST /v1/identities/challenge`.
-2. It signs `"flexspeak-monster-link-v1:" + challenge` with that identity's key (`EccKeyPrivP256::sign`) and sends the signature, public key and where it was found: `POST /v1/identities`.
+2. It signs `"flexspeak-link-v1:" + challenge` (apps from before the backend's rename sign `"flexspeak-monster-link-v1:"`, which the server still accepts) with that identity's key (`EccKeyPrivP256::sign`) and sends the signature, public key and where it was found: `POST /v1/identities`.
 3. The server verifies the signature (`EccKeyPubP256::verify`) and stores the public key and uid on the account. The signature is what stops someone claiming an identity they don't hold.
 
 What the links are for: a TeamSpeak server shows each person's identity uid, so Flexspeak could later show a channel member's board next to their name, whichever client they connect with. That is opt-in and not in the first version.
@@ -237,7 +239,7 @@ The server learns: an email address, a display name, passkey public keys, linked
 
 1. Done: `Can` stores its rarity and seed, rolled once when it's added.
 2. `Tracker` talks to the server through one store, which keeps the existing local SQLite file as its cache.
-3. The shared rules move into `monster-core`.
+3. The shared rules move into `monster-core` (now `packages/api`).
 4. The Monster page is gated: signed out, it shows only the sign-in steps. Their screens exist already as preview scenes (`ui::monster::sign_in`, `monster::Gate`); they need wiring to the server. The token goes in the credential store. A sign-out button on the page.
 5. The passkey dialog for each operating system, and optional identity linking.
 6. A new "unopened" state for cans waiting on the server.
