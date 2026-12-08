@@ -1,0 +1,25 @@
+[package]
+name = "flexspeak-mirror"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Copies the latest Flexspeak release from GitHub to the update mirror"
+
+# Its own workspace and lock file, built on the Beelink and nowhere else (see README.md).
+# The root workspace lists this directory under `exclude`.
+[workspace]
+
+[dependencies]
+# A blocking HTTP client: no async runtime for a job that makes a handful of requests. TLS is
+# rustls with aws-lc-rs (ureq's default, and the only rustls provider with post-quantum key
+# exchange; the ring one is deprecated) and Mozilla's roots compiled in (webpki-roots), so the
+# binary doesn't depend on the box's certificate store. No gzip: the files are compressed
+# already, and the bytes checked are exactly the bytes sent.
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
+# SHA-256 of every file, from the same library that does ureq's TLS, so it adds no code.
+aws-lc-rs = "1.19.0"
+# GitHub's release JSON, read as untyped values: only a few fields are used, each checked.
+serde_json = "1.0.154"
+
+[profile.release]
+strip = "debuginfo"

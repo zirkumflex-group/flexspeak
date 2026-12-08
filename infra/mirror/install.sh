@@ -1,17 +1,28 @@
 #!/bin/sh
-# Installs or updates the Flexspeak update mirror on the Beelink. Run from this directory:
-#   sudo ./install.sh
+# Installs or updates the Flexspeak update mirror on the Beelink. Build and test first, as
+# yourself (not root), then install, from this directory:
+#   cargo test --locked && cargo build --release --locked && sudo ./install.sh
 # Safe to run again. DNS (updates.zirkumflex.io, proxied) is set up separately; see README.md.
 set -eu
 cd "$(dirname "$0")"
 
-python3 -B -m unittest -q test_sync
+binary=target/release/flexspeak-mirror
+if [ ! -x "$binary" ]; then
+    echo "No $binary: run 'cargo build --release --locked' first (as yourself, not root)." >&2
+    exit 1
+fi
+if [ -n "$(find src Cargo.toml Cargo.lock -newer "$binary" | head -n 1)" ]; then
+    echo "$binary is older than the source: run 'cargo build --release --locked' again." >&2
+    exit 1
+fi
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 backup=/srv/backups/host-updates/flexspeak-mirror-install-$stamp
 install -d -m 700 "$backup"
-for f in /srv/flexspeak-updates/sync.py /etc/systemd/system/flexspeak-mirror.service \
-         /etc/systemd/system/flexspeak-mirror.timer /etc/caddy/sites-enabled/flexspeak-updates.caddy; do
+# sync.py is the Python version this binary replaced; kept in the backup, removed below.
+for f in /srv/flexspeak-updates/flexspeak-mirror /srv/flexspeak-updates/sync.py \
+         /etc/systemd/system/flexspeak-mirror.service /etc/systemd/system/flexspeak-mirror.timer \
+         /etc/caddy/sites-enabled/flexspeak-updates.caddy; do
     if [ -e "$f" ]; then cp -p "$f" "$backup/"; fi
 done
 
@@ -20,8 +31,11 @@ if ! id flexspeak-mirror >/dev/null 2>&1; then
 fi
 install -d -o root -g root -m 755 /srv/flexspeak-updates
 install -d -o flexspeak-mirror -g flexspeak-mirror -m 755 /srv/flexspeak-updates/public
-# Root-owned: the service runs this code but can't change it.
-install -o root -g root -m 644 sync.py /srv/flexspeak-updates/sync.py
+# Root-owned: the service runs this program but can't change it. Copied beside it and renamed
+# into place, so a run the timer starts meanwhile gets the old binary or the new one, whole.
+install -o root -g root -m 755 "$binary" /srv/flexspeak-updates/.flexspeak-mirror.new
+mv -f /srv/flexspeak-updates/.flexspeak-mirror.new /srv/flexspeak-updates/flexspeak-mirror
+rm -f /srv/flexspeak-updates/sync.py
 install -o root -g root -m 644 README.md /srv/flexspeak-updates/OPERATIONS.md
 install -o root -g root -m 644 flexspeak-mirror.service flexspeak-mirror.timer /etc/systemd/system/
 systemctl daemon-reload

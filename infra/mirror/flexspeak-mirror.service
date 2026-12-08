@@ -8,7 +8,7 @@ After=network-online.target
 Type=oneshot
 User=flexspeak-mirror
 Group=flexspeak-mirror
-ExecStart=/usr/bin/python3 -I -B /srv/flexspeak-updates/sync.py
+ExecStart=/srv/flexspeak-updates/flexspeak-mirror
 StateDirectory=flexspeak-mirror
 StateDirectoryMode=0700
 # The only writable place outside its state: the files Caddy serves.
