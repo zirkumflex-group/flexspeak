@@ -10,22 +10,36 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
+# The same versions as the desktop app (apps/desktop/Cargo.toml), whose sources this compiles.
 anyhow = "1"
 audiopus = "0.3.0-rc.0"
 audiopus_sys = { version = "0.2.2", features = ["static"] }
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 cpal = "0.18.2"
 cpu-time = "1"
 crossbeam-queue = "0.3"
 directories = "6"
 futures = "0.3"
-rubato = { version = "0.16.2", default-features = false }
-rune = { git = "https://github.com/anomalyco/rune", rev = "781e2b6d87cd5f32d6f4365956fad4baaf24ee50" }
+libc = "0.2"
+nnnoiseless = { version = "0.5.2", default-features = false }
+rubato = { version = "5.0.1", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+time = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 tracing = "0.1"
 tsclientlib = { path = "../../../vendor/tsclientlib", default-features = false, features = ["audio"] }
 tsproto-packets = { git = "https://github.com/ReSpeak/tsclientlib", rev = "ee3bc6f45a7137db7793ba5593a321df400d53e5" }
-nnnoiseless = { version = "0.5.2", default-features = false }
-libc = "0.2"
-libwebrtc = "=0.3.54"
+tsproto-types = { git = "https://github.com/ReSpeak/tsclientlib", rev = "ee3bc6f45a7137db7793ba5593a321df400d53e5" }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+libwebrtc = "=0.4.2"
+# Named only to switch off libaom's software AV1 encoder, as on desktop.
+webrtc-sys = { version = "=0.3.55", features = ["no-software-av1-encoder"] }
+
+# `cargo check -p flexspeak-ios` on a desktop computer compiles the parts of the session that an
+# iPhone leaves out.
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+sysinfo = { version = "0.40.3", default-features = false, features = ["system"] }

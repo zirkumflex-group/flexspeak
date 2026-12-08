@@ -4,7 +4,6 @@
 # Not members:
 #   packages/backend   the backend server, a workspace of its own with its own lock file,
 #                      so its image builds without the app
-#   apps/ios/rust      the iOS app's Rust library (work in progress, see apps/ios/HANDOFF.md)
 #   infra/mirror       the update mirror's sync job, built on the Beelink, with its own lock file
 #
 # The vendored TeamSpeak protocol crates are members, as they were when the app sat at the
@@ -12,10 +11,13 @@
 # dev-dependencies and `cargo fmt` covers them.
 [workspace]
 resolver = "3"
-members = ["apps/desktop", "packages/api", "vendor/tsclientlib", "vendor/tsproto"]
+# apps/ios/rust is the iOS app's Rust library: the desktop app's voice session, compiled again
+# behind a C interface. It is a member so it shares this lock file and the patches below, and so
+# `cargo check -p flexspeak-ios` on any computer shows when a desktop change breaks it.
+members = ["apps/desktop", "apps/ios/rust", "packages/api", "vendor/tsclientlib", "vendor/tsproto"]
 # `cargo run`, `cargo build` and `--features tooling` from the root mean the app.
 default-members = ["apps/desktop"]
-exclude = ["packages/backend", "apps/ios/rust", "infra/mirror"]
+exclude = ["packages/backend", "infra/mirror"]
 
 [profile.release]
 # No cross-crate LTO: thin LTO made every release rebuild of this crate ~4x slower
