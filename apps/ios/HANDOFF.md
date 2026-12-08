@@ -179,6 +179,10 @@ uses to `rust/Cargo.toml` (same version as `apps/desktop/Cargo.toml`). The sessi
 must not reach into app-only ones (`settings`, `chat_store`, `ui`, …); move the type they need
 into the session's module and re-export it from the old place.
 
+Signing from an SSH session needs the login keychain unlocked in that same session
+(`security unlock-keychain` and `xcodebuild` in one `ssh` call): unlocked in another session,
+`codesign` still fails with `errSecInternalComponent`.
+
 Gotchas found along the way:
 
 - `build-rust.sh` runs cargo under `env -i`, because Xcode's environment breaks `ring`
