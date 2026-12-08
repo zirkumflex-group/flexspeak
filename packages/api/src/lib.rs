@@ -141,9 +141,13 @@ pub struct LoginFinish {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "next", rename_all = "snake_case")]
 pub enum LoginFinished {
-    /// A passkey comes next: open [`passkey_page`] with this ticket, then poll.
+    /// A passkey comes next: open [`passkey_page`] with this ticket, then poll. `has_passkey`
+    /// when the account has one already: the page then uses it, and offers to make a new one
+    /// only for someone who lost theirs. Servers from before it leave it out.
     Passkey {
         ticket: String,
+        #[serde(default)]
+        has_passkey: bool,
     },
     SignedIn {
         session: String,
@@ -373,10 +377,21 @@ mod tests {
     fn a_finished_login_says_what_comes_next() {
         let next = LoginFinished::Passkey {
             ticket: "abc".into(),
+            has_passkey: true,
         };
         assert_eq!(
             serde_json::to_string(&next).unwrap(),
-            r#"{"next":"passkey","ticket":"abc"}"#
+            r#"{"next":"passkey","ticket":"abc","has_passkey":true}"#
+        );
+        // A server from before `has_passkey` leaves it out: then there is none to use.
+        let older: LoginFinished =
+            serde_json::from_str(r#"{"next":"passkey","ticket":"abc"}"#).unwrap();
+        assert_eq!(
+            older,
+            LoginFinished::Passkey {
+                ticket: "abc".into(),
+                has_passkey: false,
+            }
         );
         assert_eq!(
             serde_json::to_string(&Polled::Pending).unwrap(),

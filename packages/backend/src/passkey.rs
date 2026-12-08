@@ -2,7 +2,12 @@
 //!
 //! The app holds a ticket and opens `/passkey#ticket=...`. The page sends the ticket to
 //! `POST /v1/passkeys/options`, runs the browser's passkey dialog with what comes back, and
-//! sends the result to `POST /v1/passkeys/finish`. That marks the ticket done, and the app's
+//! sends the result to `POST /v1/passkeys/finish`.
+//!
+//! After a sign-in code, an account with a passkey uses it (`get`, limited to that account's
+//! passkeys): asking for a new one would be refused by a password manager that already holds
+//! one. The page can still ask for `create` instead, for someone who lost their passkey; the
+//! code is what proves the address either way. That marks the ticket done, and the app's
 //! next `login/poll` gets the session. These two calls are between the page and the server
 //! only; the app never makes them.
 
@@ -16,8 +21,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use webauthn_rs::prelude::{
-    DiscoverableAuthentication, Passkey, PasskeyRegistration, PublicKeyCredential,
-    RegisterPublicKeyCredential, Uuid,
+    DiscoverableAuthentication, Passkey, PasskeyAuthentication, PasskeyRegistration,
+    PublicKeyCredential, RegisterPublicKeyCredential, Uuid,
 };
 
 use crate::{
@@ -74,7 +79,15 @@ pub struct Ceremony {
 
 enum CeremonyState {
     Create(PasskeyRegistration),
+    /// After a code: one of the ticket's account's own passkeys.
+    Use(PasskeyAuthentication),
     SignIn(DiscoverableAuthentication),
+}
+
+/// Whether `user` has made a passkey.
+pub fn has_passkey(conn: &Connection, user: i64) -> rusqlite::Result<bool> {
+    conn.prepare("SELECT 1 FROM passkeys WHERE user_id = ?1")?
+        .exists([user])
 }
 
 /// A pending ticket: its kind and, for `Create`, whose.
@@ -109,8 +122,12 @@ fn pending_ticket(
 }
 
 #[derive(Deserialize)]
-pub struct TicketBody {
+pub struct OptionsBody {
     ticket: String,
+    /// `create` or `get`, for a ticket after a code whose account has a passkey; the server
+    /// picks otherwise (`get` when it has one).
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -121,17 +138,37 @@ pub struct Options {
     /// binary value as base64url.
     #[serde(rename = "publicKey")]
     public_key: Value,
+    /// The other mode the page may offer for this ticket, if any: `create` beside using the
+    /// account's passkey, `get` beside making a new one.
+    other: Option<&'static str>,
 }
 
 pub async fn options(
     State(state): State<AppState>,
-    Body(req): Body<TicketBody>,
+    Body(req): Body<OptionsBody>,
 ) -> ApiResult<Json<Options>> {
     let now = state.now();
     let hash = secret::sha256(req.ticket.as_bytes());
-    let (mode, public_key, ceremony) = {
+    let (mode, public_key, ceremony, other) = {
         let db = state.db();
         match pending_ticket(&db, &hash, now)? {
+            (TicketKind::Create, Some(user))
+                if req.mode.as_deref() != Some("create") && has_passkey(&db, user)? =>
+            {
+                let passkeys = user_passkeys(&db, user)?
+                    .into_iter()
+                    .map(|(_, p)| p)
+                    .collect::<Vec<_>>();
+                let (rcr, auth) = state
+                    .webauthn
+                    .start_passkey_authentication(&passkeys)
+                    .map_err(|e| {
+                        tracing::error!("passkey use didn't start: {e}");
+                        ApiError::server()
+                    })?;
+                let json = serde_json::to_value(&rcr.public_key).map_err(|_| ApiError::server())?;
+                ("get", json, CeremonyState::Use(auth), Some("create"))
+            }
             (TicketKind::Create, Some(user)) => {
                 let (email, name, handle): (String, String, String) = db.query_row(
                     "SELECT email, name, handle FROM users WHERE id = ?1",
@@ -143,6 +180,7 @@ pub async fn options(
                     .iter()
                     .map(|(_, p)| p.cred_id().clone())
                     .collect::<Vec<_>>();
+                let other = (!existing.is_empty()).then_some("get");
                 let (ccr, reg) = state
                     .webauthn
                     .start_passkey_registration(handle, &email, &name, Some(existing))
@@ -156,7 +194,7 @@ pub async fn options(
                 // signing in later starts with no address.
                 json["authenticatorSelection"]["residentKey"] = "required".into();
                 json["authenticatorSelection"]["requireResidentKey"] = true.into();
-                ("create", json, CeremonyState::Create(reg))
+                ("create", json, CeremonyState::Create(reg), other)
             }
             (TicketKind::SignIn, _) => {
                 let (rcr, auth) =
@@ -168,7 +206,7 @@ pub async fn options(
                             ApiError::server()
                         })?;
                 let json = serde_json::to_value(&rcr.public_key).map_err(|_| ApiError::server())?;
-                ("get", json, CeremonyState::SignIn(auth))
+                ("get", json, CeremonyState::SignIn(auth), None)
             }
             (TicketKind::Create, None) => return Err(ApiError::server()),
         }
@@ -182,7 +220,11 @@ pub async fn options(
             state: ceremony,
         },
     );
-    Ok(Json(Options { mode, public_key }))
+    Ok(Json(Options {
+        mode,
+        public_key,
+        other,
+    }))
 }
 
 fn user_passkeys(conn: &Connection, user: i64) -> rusqlite::Result<Vec<(Vec<u8>, Passkey)>> {
@@ -245,6 +287,40 @@ pub async fn finish(
             if added == 0 {
                 return Err(ApiError::taken("That passkey is saved already."));
             }
+            db.execute(
+                "UPDATE tickets SET done = 1 WHERE ticket_hash = ?1",
+                [&hash],
+            )?;
+        }
+        (CeremonyState::Use(auth), TicketKind::Create, Some(user)) => {
+            let credential: PublicKeyCredential = serde_json::from_value(req.credential)
+                .map_err(|e| ApiError::invalid(format!("That isn't a passkey answer: {e}")))?;
+            // Only this account's passkeys were allowed, so the check names which one it was.
+            let result = state
+                .webauthn
+                .finish_passkey_authentication(&credential, &auth)
+                .map_err(|e| failed("use", &e))?;
+            let stored: Option<String> = db
+                .query_row(
+                    "SELECT passkey FROM passkeys WHERE credential_id = ?1 AND user_id = ?2",
+                    params![result.cred_id().as_slice(), user],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(json) = stored else {
+                return Err(failed("use", &"not one of the account's passkeys"));
+            };
+            let mut passkey: Passkey =
+                serde_json::from_str(&json).map_err(|_| ApiError::server())?;
+            let json = if passkey.update_credential(&result) == Some(true) {
+                serde_json::to_string(&passkey).map_err(|_| ApiError::server())?
+            } else {
+                json
+            };
+            db.execute(
+                "UPDATE passkeys SET passkey = ?1, last_used_at = ?2 WHERE credential_id = ?3",
+                params![json, now, result.cred_id().as_slice()],
+            )?;
             db.execute(
                 "UPDATE tickets SET done = 1 WHERE ticket_hash = ?1",
                 [&hash],

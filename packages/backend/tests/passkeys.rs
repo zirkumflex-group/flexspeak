@@ -116,6 +116,113 @@ async fn a_passkey_made_earlier_signs_in_without_email() {
     assert_eq!(poll(&server, ticket).await.body["me"]["id"], user);
 }
 
+async fn options_for(server: &Server, ticket: &str, mode: &str) -> common::Answer {
+    server
+        .post(
+            "/v1/passkeys/options",
+            None,
+            json!({ "ticket": ticket, "mode": mode }),
+        )
+        .await
+}
+
+/// A code on another computer, for an account with a passkey: the passkey it has finishes
+/// the sign-in, rather than a new one a password manager would refuse to make.
+#[tokio::test]
+async fn after_a_code_an_account_uses_the_passkey_it_has() {
+    let server = Server::new(true);
+    let (mut passkey, user) = sign_up(&server, "sam@example.com").await;
+
+    // Codes for one address are a minute apart.
+    server.clock.advance(61);
+    let finished = server.code_sign_in("sam@example.com").await;
+    assert_eq!(finished.body["next"], "passkey");
+    assert_eq!(finished.body["has_passkey"], true);
+    let ticket = finished.body["ticket"].as_str().unwrap();
+    let opts = options(&server, ticket).await;
+    assert_eq!(opts.body["mode"], "get");
+    assert_eq!(opts.body["other"], "create");
+    let allowed = opts.body["publicKey"]["allowCredentials"]
+        .as_array()
+        .unwrap();
+    assert_eq!(allowed.len(), 1, "only the account's own passkey");
+
+    let answer = passkey.get(&opts.body["publicKey"]);
+    let done = finish(&server, ticket, answer).await;
+    assert_eq!(done.status, StatusCode::NO_CONTENT, "{:?}", done.body);
+    let polled = poll(&server, ticket).await;
+    assert_eq!(polled.body["status"], "done");
+    assert_eq!(polled.body["me"]["id"], user);
+}
+
+/// Someone who lost their passkey proves the address with a code and makes a new one.
+#[tokio::test]
+async fn after_a_code_a_lost_passkey_can_be_replaced() {
+    let server = Server::new(true);
+    let (mut old, user) = sign_up(&server, "sam@example.com").await;
+
+    // Codes for one address are a minute apart.
+    server.clock.advance(61);
+    let finished = server.code_sign_in("sam@example.com").await;
+    let ticket = finished.body["ticket"].as_str().unwrap();
+    let opts = options_for(&server, ticket, "create").await;
+    assert_eq!(opts.body["mode"], "create");
+    assert_eq!(opts.body["other"], "get");
+    let (mut new, credential) = SoftPasskey::create(&opts.body["publicKey"]);
+    let done = finish(&server, ticket, credential).await;
+    assert_eq!(done.status, StatusCode::NO_CONTENT, "{:?}", done.body);
+    assert_eq!(poll(&server, ticket).await.body["me"]["id"], user);
+
+    // Both passkeys now sign in.
+    for passkey in [&mut old, &mut new] {
+        let ticket = server.post("/v1/login/passkey", None, Value::Null).await;
+        let ticket = ticket.body["ticket"].as_str().unwrap();
+        let opts = options(&server, ticket).await;
+        let answer = passkey.get(&opts.body["publicKey"]);
+        assert_eq!(
+            finish(&server, ticket, answer).await.status,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(poll(&server, ticket).await.body["me"]["id"], user);
+    }
+}
+
+/// Another account's passkey can't finish a sign-in after this account's code.
+#[tokio::test]
+async fn after_a_code_another_accounts_passkey_is_refused() {
+    let server = Server::new(true);
+    sign_up(&server, "sam@example.com").await;
+    let (mut kims, _) = sign_up(&server, "kim@example.com").await;
+
+    // Codes for one address are a minute apart.
+    server.clock.advance(61);
+    let finished = server.code_sign_in("sam@example.com").await;
+    let ticket = finished.body["ticket"].as_str().unwrap();
+    let opts = options(&server, ticket).await;
+    assert_eq!(opts.body["mode"], "get");
+    let answer = kims.get(&opts.body["publicKey"]);
+    let refused = finish(&server, ticket, answer).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        refused.body
+    );
+    assert_eq!(poll(&server, ticket).await.body["status"], "pending");
+}
+
+/// A first sign-in has nothing to use, so it makes a passkey and offers nothing else.
+#[tokio::test]
+async fn a_first_sign_in_only_makes_a_passkey() {
+    let server = Server::new(true);
+    let finished = server.code_sign_in("sam@example.com").await;
+    assert_eq!(finished.body["has_passkey"], false);
+    let ticket = finished.body["ticket"].as_str().unwrap();
+    let opts = options_for(&server, ticket, "get").await;
+    assert_eq!(opts.body["mode"], "create");
+    assert_eq!(opts.body["other"], Value::Null);
+}
+
 #[tokio::test]
 async fn a_forged_answer_is_refused_and_the_ticket_waits() {
     let server = Server::new(true);

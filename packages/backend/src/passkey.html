@@ -26,6 +26,11 @@
   button:hover { background: #95ea3d; }
   button:disabled { opacity: .5; cursor: default; }
   button[hidden] { display: none; }
+  button.alt {
+    margin-top: 10px; background: transparent; color: #c9ced8; border: 1px solid #343a46;
+    font-weight: 500;
+  }
+  button.alt:hover { background: #20242c; }
   .error h1 { color: #ff8a8a; }
   .done h1 { color: #9be35a; }
 </style>
@@ -35,6 +40,7 @@
   <h1 id="title">Passkey</h1>
   <p id="text">Getting ready…</p>
   <button id="go" type="button" hidden></button>
+  <button id="alt" class="alt" type="button" hidden></button>
 </main>
 <script>
 "use strict";
@@ -43,20 +49,34 @@
   var title = document.getElementById("title");
   var text = document.getElementById("text");
   var go = document.getElementById("go");
+  var alt = document.getElementById("alt");
   var ticket = new URLSearchParams(location.hash.slice(1)).get("ticket");
   var options = null;
+  // Which dialog to ask for: null lets the server pick. After a code, an account with a
+  // passkey uses it; `other` names the mode the page may offer instead.
+  var wanted = null;
+  var other = null;
 
-  function show(kind, heading, words, button) {
+  function show(kind, heading, words, button, altButton) {
     box.className = kind;
     title.textContent = heading;
     text.textContent = words;
     go.hidden = !button;
     go.disabled = false;
     if (button) go.textContent = button;
+    alt.hidden = !altButton;
+    alt.disabled = false;
+    if (altButton) alt.textContent = altButton;
+  }
+
+  function altWords() {
+    if (other === "create") return "I lost it: create a new passkey";
+    if (other === "get") return "Use my passkey instead";
+    return null;
   }
 
   function fail(words, retry) {
-    show("error", "That didn't work", words, retry ? "Try again" : null);
+    show("error", "That didn't work", words, retry ? "Try again" : null, retry ? altWords() : null);
   }
 
   function toBytes(s) {
@@ -94,13 +114,28 @@
     });
   }
 
+  function ask() {
+    return call("/v1/passkeys/options", { ticket: ticket, mode: wanted }).then(function (got) {
+      other = got.other || null;
+      return got;
+    });
+  }
+
   function load() {
-    return call("/v1/passkeys/options", { ticket: ticket }).then(function (got) {
+    return ask().then(function (got) {
       options = got;
-      if (got.mode === "create") {
+      if (got.mode === "create" && other === "get") {
+        show("", "Create a new passkey",
+          "Make another passkey for your Flexspeak account, with your fingerprint, face or PIN. The one you had keeps working.",
+          "Create passkey", altWords());
+      } else if (got.mode === "create") {
         show("", "Create a passkey",
           "It signs you in to Flexspeak from now on, with your fingerprint, face or PIN.",
           "Create passkey");
+      } else if (other === "create") {
+        show("", "Use your passkey",
+          "Your account has a passkey already. Use it to finish signing in to Flexspeak.",
+          "Use passkey", altWords());
       } else {
         show("", "Sign in with your passkey",
           "Use the passkey you made for Flexspeak earlier.", "Use passkey");
@@ -149,7 +184,9 @@
   function dialogWords(err) {
     switch (err && err.name) {
       case "NotAllowedError": return "The passkey dialog was closed or ran out of time. Try again.";
-      case "InvalidStateError": return "This device already holds a passkey for your account. Choose another place to save it, or go back to Flexspeak.";
+      case "InvalidStateError": return other === "get"
+        ? "This device already holds a passkey for your account. Use it instead."
+        : "This device already holds a passkey for your account. Choose another place to save it, or go back to Flexspeak.";
       case "SecurityError": return "This page's address doesn't match the server's settings, so the browser refused. Tell whoever runs the server.";
       case "NotSupportedError": return "This browser or device can't make that kind of passkey.";
       default: return "The passkey dialog failed. Try again.";
@@ -159,8 +196,9 @@
   go.addEventListener("click", function () {
     go.disabled = true;
     var mode;
+    alt.disabled = true;
     // The server's options are good for one try, so a retry asks for fresh ones.
-    var ready = options ? Promise.resolve(options) : call("/v1/passkeys/options", { ticket: ticket });
+    var ready = options ? Promise.resolve(options) : ask();
     options = null;
     ready.then(function (got) {
       mode = got.mode;
@@ -178,6 +216,16 @@
     }).catch(function (err) {
       fail(err.message, !err.expired);
     });
+  });
+
+  // Switches between using the account's passkey and making a new one.
+  alt.addEventListener("click", function () {
+    if (!other) return;
+    wanted = other;
+    options = null;
+    go.disabled = true;
+    alt.disabled = true;
+    load().catch(function (err) { fail(err.message, !err.expired); });
   });
 
   if (!ticket) {

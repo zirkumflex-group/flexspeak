@@ -988,16 +988,27 @@ pub enum Gate {
         tries_left: Option<u32>,
         resent: bool,
     },
-    /// The passkey page for `ticket`. `create` when the passkey is being made, after the code;
-    /// otherwise it signs in with one made before. `waiting` while the page is open in the
-    /// browser and the app asks the server whether it's done.
+    /// The passkey page for `ticket`, for what `step` says. `waiting` while the page is open in
+    /// the browser and the app asks the server whether it's done.
     Passkey {
         ticket: String,
-        create: bool,
+        step: PasskeyStep,
         waiting: bool,
     },
     /// The TeamSpeak identities found on this computer, offered for linking.
     Identity(Vec<FoundIdentity>),
+}
+
+/// What the passkey page is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasskeyStep {
+    /// After the code, for an account without a passkey: make one.
+    Create,
+    /// After the code, for an account that has one: use it. The page can still make a new one,
+    /// for someone who lost theirs.
+    Confirm,
+    /// From the Email step: sign in with a passkey made before, and no code.
+    SignIn,
 }
 
 /// A TeamSpeak identity found on this computer: Flexspeak's own, or one an installed TeamSpeak
@@ -1038,6 +1049,9 @@ pub struct Tracker {
     pub me: Option<api::Me>,
     /// The sign-in step in the page's place; `None` once signed in, and without a server.
     pub gate: Option<Gate>,
+    /// The Identity step came with this sign-in and nobody has linked anything on it yet: if
+    /// every identity found is linked already, it goes by itself.
+    identity_untouched: bool,
     /// A sign-in request is out, so its buttons wait for the answer.
     pub busy: bool,
     /// Why the last sign-in request failed, in the server's words.

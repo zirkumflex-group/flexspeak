@@ -141,6 +141,7 @@ pub async fn finish(
     let answer = if state.config.passkeys {
         LoginFinished::Passkey {
             ticket: passkey::new_ticket(&tx, TicketKind::Create, Some(user), now)?,
+            has_passkey: passkey::has_passkey(&tx, user)?,
         }
     } else {
         LoginFinished::SignedIn {

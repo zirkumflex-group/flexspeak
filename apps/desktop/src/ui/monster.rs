@@ -20,8 +20,8 @@ use super::widgets::{
 };
 use super::{icons, send};
 use crate::monster::{
-    self, Action, Beat, Board, CARDS, Can, FLAVOURS, Flavour, Gate, Notice, Ranking, Rarity, Reel,
-    Reveal, Section, Standing,
+    self, Action, Beat, Board, CARDS, Can, FLAVOURS, Flavour, Gate, Notice, PasskeyStep, Ranking,
+    Rarity, Reel, Reveal, Section, Standing,
 };
 use crate::{App, Message, settings};
 
@@ -271,21 +271,24 @@ fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate) -> El {
             ]));
             form
         }
-        Gate::Passkey {
-            create, waiting, ..
-        } => {
-            let (heading, about) = if *create {
-                (
+        Gate::Passkey { step, waiting, .. } => {
+            let (heading, about) = match step {
+                PasskeyStep::Create => (
                     "Create a Passkey",
                     "A passkey signs you in from now on, with Touch ID, Windows Hello or your \
                      password manager. You won't need a code again on this device.",
-                )
-            } else {
-                (
+                ),
+                PasskeyStep::Confirm => (
+                    "Use Your Passkey",
+                    "Your account has a passkey already. Use it to finish signing in, with \
+                     Touch ID, Windows Hello or your password manager. Lost it? The page in your \
+                     browser can make a new one.",
+                ),
+                PasskeyStep::SignIn => (
                     "Sign In With Your Passkey",
                     "Use the passkey you made before, with Touch ID, Windows Hello or your \
                      password manager. No code needed.",
-                )
+                ),
             };
             let mut form = vec![
                 gate_mark(t, &icons::KEY_ROUND),
@@ -339,7 +342,7 @@ fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate) -> El {
                 vec![button(
                     t,
                     "monster-passkey",
-                    if *create {
+                    if *step == PasskeyStep::Create {
                         "Create Passkey"
                     } else {
                         "Use Passkey"

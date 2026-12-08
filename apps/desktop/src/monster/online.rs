@@ -2,7 +2,9 @@
 //! ([`Effect`]), and what each answer changes ([`Tracker::answer`]). Nothing here touches the
 //! network or the disk, so tests feed in made-up answers; `main` runs the effects.
 
-use super::{Can, FLAVOURS, FoundIdentity, Gate, Notice, Person, Ranking, Section, Tracker, api};
+use super::{
+    Can, FLAVOURS, FoundIdentity, Gate, Notice, PasskeyStep, Person, Ranking, Section, Tracker, api,
+};
 use api::{Problem, problem};
 
 /// The app the identity offered at the last step comes from.
@@ -295,9 +297,9 @@ impl Tracker {
                 vec![Effect::LoginPasskey]
             }
             Action::OpenPasskey => match &self.gate {
-                Some(Gate::Passkey { ticket, create, .. }) => {
-                    let (ticket, create) = (ticket.clone(), *create);
-                    self.wait_for_passkey(ticket, create)
+                Some(Gate::Passkey { ticket, step, .. }) => {
+                    let (ticket, step) = (ticket.clone(), *step);
+                    self.wait_for_passkey(ticket, step)
                 }
                 _ => Vec::new(),
             },
@@ -317,6 +319,7 @@ impl Tracker {
                 {
                     self.busy = true;
                     self.gate_problem = None;
+                    self.identity_untouched = false;
                     vec![Effect::Link]
                 }
                 _ => Vec::new(),
@@ -350,13 +353,13 @@ impl Tracker {
         }
     }
 
-    fn wait_for_passkey(&mut self, ticket: String, create: bool) -> Vec<Effect> {
+    fn wait_for_passkey(&mut self, ticket: String, step: PasskeyStep) -> Vec<Effect> {
         self.poll += 1;
         self.busy = false;
         self.gate_problem = None;
         self.gate = Some(Gate::Passkey {
             ticket: ticket.clone(),
-            create,
+            step,
             waiting: true,
         });
         let page = api::passkey_page(self.server.as_deref().unwrap_or_default(), &ticket);
@@ -380,6 +383,7 @@ impl Tracker {
         let import = !me.imported && !self.local.is_empty();
         self.me = Some(me);
         self.gate = Some(Gate::Identity(Vec::new()));
+        self.identity_untouched = true;
         self.refresh_identities();
         self.cans.clear();
         self.loading = true;
@@ -412,15 +416,24 @@ impl Tracker {
         self.refresh_identities();
     }
 
-    /// The Identity step's list, each marked linked if the account has its uid.
+    /// The Identity step's list, each marked linked if the account has its uid. A step that
+    /// came with a sign-in and finds everything linked already goes by itself: there is
+    /// nothing to do on it.
     fn refresh_identities(&mut self) {
         let Some(Gate::Identity(found)) = &mut self.gate else {
             return;
         };
         *found = self.own_identity.iter().cloned().collect();
         let linked = self.me.as_ref().map_or(&[][..], |me| &me.identities[..]);
-        for identity in found {
+        for identity in found.iter_mut() {
             identity.linked = linked.iter().any(|link| link.uid == identity.uid);
+        }
+        let all_linked = !found.is_empty() && found.iter().all(|identity| identity.linked);
+        if self.identity_untouched && all_linked {
+            self.identity_untouched = false;
+            self.gate = None;
+            self.busy = false;
+            self.gate_problem = None;
         }
     }
 
@@ -523,10 +536,17 @@ impl Tracker {
                 }
                 self.busy = false;
                 match result {
-                    Ok(api::LoginFinished::Passkey { ticket }) => {
+                    Ok(api::LoginFinished::Passkey {
+                        ticket,
+                        has_passkey,
+                    }) => {
                         self.gate = Some(Gate::Passkey {
                             ticket,
-                            create: true,
+                            step: if has_passkey {
+                                PasskeyStep::Confirm
+                            } else {
+                                PasskeyStep::Create
+                            },
                             waiting: false,
                         });
                         Vec::new()
@@ -553,7 +573,7 @@ impl Tracker {
                 }
                 self.busy = false;
                 match result {
-                    Ok(ticket) => self.wait_for_passkey(ticket.ticket, false),
+                    Ok(ticket) => self.wait_for_passkey(ticket.ticket, PasskeyStep::SignIn),
                     Err(problem) => {
                         self.gate_problem = Some(problem.message);
                         Vec::new()
@@ -968,6 +988,38 @@ mod tests {
         assert_eq!(t.gate, None);
     }
 
+    /// Signing in again with the identity linked before skips the step: nothing to do there.
+    #[test]
+    fn an_identity_linked_already_skips_its_step() {
+        let mut linked = me();
+        linked.identities.push(api::LinkedIdentity {
+            uid: UID.into(),
+            source: OWN_SOURCE.into(),
+            linked_at: 5,
+        });
+        // Found before the sign-in ends.
+        let mut t = online();
+        t.found(Some(own()));
+        at_code(&mut t);
+        t.act(Action::CheckCode("123456".into()));
+        t.answer(Answer::LoginFinished(Ok(api::LoginFinished::SignedIn {
+            session: "s1".into(),
+            me: linked.clone(),
+        })));
+        assert_eq!(t.gate, None);
+        // Found only after it.
+        let mut t = online();
+        at_code(&mut t);
+        t.act(Action::CheckCode("123456".into()));
+        t.answer(Answer::LoginFinished(Ok(api::LoginFinished::SignedIn {
+            session: "s1".into(),
+            me: linked,
+        })));
+        assert_eq!(t.gate, Some(Gate::Identity(Vec::new())));
+        t.found(Some(own()));
+        assert_eq!(t.gate, None);
+    }
+
     #[test]
     fn the_identity_is_looked_up_when_its_step_comes() {
         let mut t = online();
@@ -993,11 +1045,12 @@ mod tests {
         t.act(Action::CheckCode("123456".into()));
         t.answer(Answer::LoginFinished(Ok(api::LoginFinished::Passkey {
             ticket: "t1".into(),
+            has_passkey: false,
         })));
         assert!(matches!(
             t.gate,
             Some(Gate::Passkey {
-                create: true,
+                step: PasskeyStep::Create,
                 waiting: false,
                 ..
             })
@@ -1034,6 +1087,39 @@ mod tests {
         assert!(matches!(t.gate, Some(Gate::Identity(_))));
     }
 
+    /// A code for an account that has a passkey leads to using it, not to making another.
+    #[test]
+    fn after_a_code_an_account_with_a_passkey_uses_it() {
+        let mut t = online();
+        at_code(&mut t);
+        t.act(Action::CheckCode("123456".into()));
+        t.answer(Answer::LoginFinished(Ok(api::LoginFinished::Passkey {
+            ticket: "t1".into(),
+            has_passkey: true,
+        })));
+        assert!(matches!(
+            t.gate,
+            Some(Gate::Passkey {
+                step: PasskeyStep::Confirm,
+                waiting: false,
+                ..
+            })
+        ));
+        let effects = t.act(Action::OpenPasskey);
+        assert_eq!(
+            effects[0],
+            Effect::Browse(format!("{SERVER}/passkey#ticket=t1"))
+        );
+        assert!(matches!(
+            t.gate,
+            Some(Gate::Passkey {
+                step: PasskeyStep::Confirm,
+                waiting: true,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn cancel_stops_the_polling() {
         let mut t = online();
@@ -1052,7 +1138,7 @@ mod tests {
         assert!(matches!(
             t.gate,
             Some(Gate::Passkey {
-                create: false,
+                step: PasskeyStep::SignIn,
                 waiting: true,
                 ..
             })

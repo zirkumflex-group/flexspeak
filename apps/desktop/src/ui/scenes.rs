@@ -121,6 +121,10 @@ pub const SCENES: &[Scene] = &[
     ("monster-sign-in-code-expired", monster_sign_in_code_expired),
     ("monster-sign-in-passkey", monster_sign_in_passkey),
     (
+        "monster-sign-in-passkey-confirm",
+        monster_sign_in_passkey_confirm,
+    ),
+    (
         "monster-sign-in-passkey-waiting",
         monster_sign_in_passkey_waiting,
     ),
@@ -2139,26 +2143,31 @@ fn monster_sign_in_code_expired(s: &mut App) {
     s.monster.gate_problem = Some("That code has run out. Send a new one.".into());
 }
 
-fn passkey_step(create: bool, waiting: bool) -> crate::monster::Gate {
+fn passkey_step(step: crate::monster::PasskeyStep, waiting: bool) -> crate::monster::Gate {
     crate::monster::Gate::Passkey {
         ticket: "scene-ticket".into(),
-        create,
+        step,
         waiting,
     }
 }
 
 fn monster_sign_in_passkey(s: &mut App) {
-    gated(s, passkey_step(true, false));
+    gated(s, passkey_step(crate::monster::PasskeyStep::Create, false));
 }
 
 /// The passkey page is open in the browser, and the app asks the server until it's done.
 fn monster_sign_in_passkey_waiting(s: &mut App) {
-    gated(s, passkey_step(true, true));
+    gated(s, passkey_step(crate::monster::PasskeyStep::Create, true));
+}
+
+/// After a code, for an account that has a passkey already: it uses that one.
+fn monster_sign_in_passkey_confirm(s: &mut App) {
+    gated(s, passkey_step(crate::monster::PasskeyStep::Confirm, false));
 }
 
 /// Signing in with a passkey made before, from the Email step's second button.
 fn monster_sign_in_passkey_existing(s: &mut App) {
-    gated(s, passkey_step(false, true));
+    gated(s, passkey_step(crate::monster::PasskeyStep::SignIn, true));
 }
 
 /// Flexspeak's own identity, the one the last step offers.
@@ -5250,7 +5259,10 @@ mod tests {
         assert!(rt.find("monster-passkey-browser").is_some());
         click(&mut rt, "monster-passkey-cancel");
         settle(&mut rt);
-        assert_eq!(rt.state.monster.gate, Some(passkey_step(true, false)));
+        assert_eq!(
+            rt.state.monster.gate,
+            Some(passkey_step(crate::monster::PasskeyStep::Create, false))
+        );
     }
 
     #[test]
