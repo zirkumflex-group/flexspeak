@@ -6,6 +6,7 @@ use std::{
 };
 
 use crate::shortcuts::Keybinds;
+pub use crate::{chat::Settings as Chat, client::UserAudio};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -213,45 +214,6 @@ impl Caffeine {
             *crate::monster::CAFFEINE_LOW_RANGE.start(),
             *crate::monster::CAFFEINE_LOW_RANGE.end(),
         )
-    }
-}
-
-/// How text chat shows, and what happens while its column is hidden (Settings > Chat).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(default, deny_unknown_fields)]
-pub struct Chat {
-    pub layout: crate::chat::Layout,
-    /// The column is tucked behind the window's right edge.
-    pub hidden: bool,
-    /// A new message pops up at the top right while the column is hidden.
-    pub popups: bool,
-    /// Only private messages pop up; channel and server ones just light the dot.
-    pub popups_private_only: bool,
-    /// The column hides itself while a stream is being watched.
-    pub hide_while_watching: bool,
-    /// How Tabs fits many conversations into its bar.
-    pub tab_bar: crate::chat::TabBar,
-    /// Messages and pokes are kept in `chat.db` beside this file and come back after a restart.
-    pub history: bool,
-}
-
-impl Default for Chat {
-    fn default() -> Self {
-        Self {
-            layout: crate::chat::Layout::Tabs,
-            hidden: false,
-            popups: true,
-            popups_private_only: false,
-            hide_while_watching: false,
-            tab_bar: crate::chat::TabBar::Scroll,
-            history: true,
-        }
-    }
-}
-
-impl Chat {
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
     }
 }
 
@@ -481,40 +443,6 @@ impl Appearance {
             self.dark_theme
         } else {
             self.light_theme
-        }
-    }
-}
-
-/// One person's playback on this computer.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct UserAudio {
-    pub volume_percent: u16,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub muted: bool,
-    /// Whether "Even out voices" applies to them; off for a music bot it didn't recognise.
-    #[serde(skip_serializing_if = "is_true")]
-    pub even_out: bool,
-}
-
-impl Default for UserAudio {
-    fn default() -> Self {
-        Self {
-            volume_percent: 100,
-            muted: false,
-            even_out: true,
-        }
-    }
-}
-
-impl UserAudio {
-    pub const MAX_PERCENT: u16 = 200;
-
-    pub fn gain(&self) -> f32 {
-        if self.muted {
-            0.0
-        } else {
-            f32::from(self.volume_percent.min(Self::MAX_PERCENT)) / 100.0
         }
     }
 }

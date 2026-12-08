@@ -4,6 +4,7 @@ use std::{
 };
 
 use rune::{Color, Shape, shape::LineCap};
+#[cfg(not(target_os = "ios"))]
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tsclientlib::{ConnectionStats, PacketStat, data::ConnectionClientData};
 
@@ -128,6 +129,7 @@ fn memory_detail_bytes() -> Option<u64> {
     None
 }
 
+#[cfg(not(target_os = "ios"))]
 pub struct ProcessMonitor {
     /// `None` when the system's process information can't be opened; samples are then empty.
     system: Option<System>,
@@ -135,6 +137,7 @@ pub struct ProcessMonitor {
     primed: bool,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl ProcessMonitor {
     pub fn new() -> Self {
         Self {

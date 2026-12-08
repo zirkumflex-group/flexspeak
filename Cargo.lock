@@ -1823,6 +1823,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "flexspeak-ios"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "audiopus",
+ "audiopus_sys",
+ "base64 0.23.1",
+ "chrono",
+ "cpal",
+ "cpu-time",
+ "crossbeam-queue",
+ "directories",
+ "flexspeak-api",
+ "futures",
+ "getrandom 0.4.3",
+ "libc",
+ "libwebrtc",
+ "nnnoiseless",
+ "reqwest 0.13.5",
+ "rubato",
+ "rune",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "sysinfo",
+ "time",
+ "tokio",
+ "tracing",
+ "tsclientlib",
+ "tsproto-packets",
+ "tsproto-types",
+ "webrtc-sys",
+]
+
+[[package]]
 name = "float-cmp"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

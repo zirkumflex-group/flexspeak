@@ -26,6 +26,8 @@ pub use flexspeak_api::monster::{
 };
 pub use online::{Action, Answer, Effect, OWN_SOURCE, Visit, built_in_server};
 
+// Named, so the iOS library, which takes this file in by path, finds it too.
+#[path = "monster/online.rs"]
 mod online;
 /// How many more cards the collection shows at a time. Every card is several shader layers.
 pub const PAGE: usize = 48;

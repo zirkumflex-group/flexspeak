@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 
 use crate::chat::{Entry, Kind, Scope};
+pub use crate::chat::{Loaded, Stored};
 
 /// The file's name, beside `settings.json`.
 pub const FILE: &str = "chat.db";
@@ -17,29 +18,6 @@ pub const FILE: &str = "chat.db";
 const PER_CONVERSATION: usize = 200;
 /// Lines kept per server; the oldest go when it connects.
 const KEPT: usize = 10_000;
-
-/// A line as it was stored.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Stored {
-    pub scope: Scope,
-    pub kind: Kind,
-    pub own: bool,
-    pub from: String,
-    pub place: String,
-    /// The channel a channel line was said in; 0 for the others.
-    pub room: u64,
-    pub text: String,
-    /// Seconds since 1970, UTC.
-    pub at: i64,
-}
-
-/// What a server's history holds: its lines, oldest first, and the conversations whose tab was
-/// closed and has had nothing new since.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Loaded {
-    pub lines: Vec<Stored>,
-    pub closed: Vec<Scope>,
-}
 
 pub struct Store {
     db: Connection,

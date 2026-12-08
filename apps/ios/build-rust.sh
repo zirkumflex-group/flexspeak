@@ -7,12 +7,12 @@ case "$PLATFORM_NAME" in
   *) echo "Unsupported platform: $PLATFORM_NAME" >&2; exit 1 ;;
 esac
 if [ "$CONFIGURATION" = "Release" ]; then profile=release; flag=--release; else profile=debug; flag=; fi
-# The library (rust/) is a Cargo project of its own, outside the desktop workspace.
-cd "$SRCROOT/rust"
+# The library (rust/) is a member of the workspace at the repository root, which holds `target/`.
+cd "$SRCROOT/../.."
 # A clean environment: Xcode's SDK settings break Cargo's host and C dependency builds.
 env -i HOME="$HOME" PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin" \
   CMAKE_POLICY_VERSION_MINIMUM=3.5 \
   IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}" \
-  cargo build --target "$target" $flag
+  cargo build --locked -p flexspeak-ios --target "$target" $flag
 mkdir -p "$BUILT_PRODUCTS_DIR"
 cp "target/$target/$profile/libflexspeak_ios.a" "$BUILT_PRODUCTS_DIR/libflexspeak_ios.a"
