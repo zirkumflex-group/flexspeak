@@ -6129,9 +6129,9 @@ impl App {
         // Shown only while the window is in the background.
         let mut toast = None;
         let mut poke_toast = None;
-        // A first connection brings the server's saved conversations back.
-        let restore =
-            matches!(event, client::Event::Connected(_)) && session.chat.needs_restoring();
+        // A first connection brings the server's saved conversations back once its first tree
+        // has said who the server is: they are filed under its identity.
+        let restore = matches!(event, client::Event::State(_)) && session.chat.needs_restoring();
         match event {
             client::Event::Activity(activities) => {
                 for activity in &activities {
@@ -6287,6 +6287,16 @@ impl App {
                 session.state = state;
                 if let Some(channel) = &session.state.current {
                     session.chat.enter(channel.id, &channel.name);
+                }
+                // Lines that name you stand out, under the name you have now.
+                if let Some(me) = session
+                    .state
+                    .current_members()
+                    .iter()
+                    .find(|member| member.is_self)
+                {
+                    let name = me.name.clone();
+                    session.chat.set_me(&name);
                 }
                 let mut join = None;
                 // The server says where you are before the whole channel list has arrived, so
@@ -6661,7 +6671,12 @@ impl App {
             }
             self.show_toast(&title, &body);
         }
-        if restore && !self.loopback {
+        if restore
+            && !self.loopback
+            && self
+                .session(id)
+                .is_some_and(|session| session.connected && !session.state.server_uid.is_empty())
+        {
             self.chat_restore(id);
         }
         if let Some(entry) = arrived {
@@ -6824,8 +6839,19 @@ impl App {
         }
     }
 
-    /// What a server's history is filed under: the address it is connected by.
+    /// What a server's history is filed under: the server's own identity, so one reached by
+    /// another address or a changed port keeps its conversations. Until the server has said
+    /// who it is, the address it is connected by, as every history was filed before.
     fn history_key(session: &ServerSession) -> String {
+        match session.state.server_uid.as_str() {
+            "" => Self::address_key(session),
+            uid => format!("ts:{uid}"),
+        }
+    }
+
+    /// The address a server is connected by, as histories were filed before servers were
+    /// told apart by their identity.
+    fn address_key(session: &ServerSession) -> String {
         session.address.trim().to_ascii_lowercase()
     }
 
@@ -6844,12 +6870,20 @@ impl App {
         }
     }
 
-    /// Brings a server's saved conversations back when it first connects.
+    /// Brings a server's saved conversations back when it first connects, once it has said
+    /// who it is. What was kept under the address it is reached by joins its identity's.
     fn chat_restore(&mut self, id: hub::SessionId) {
-        let Some(server) = self.session(id).map(Self::history_key) else {
+        let Some((server, address)) = self
+            .session(id)
+            .map(|session| (Self::history_key(session), Self::address_key(session)))
+        else {
             return;
         };
-        if let Some(history) = self.with_history(false, |store| store.load(&server))
+        let history = self.with_history(false, |store| {
+            store.refile(&address, &server)?;
+            store.load(&server)
+        });
+        if let Some(history) = history
             && let Some(session) = self.session_mut(id)
         {
             session.chat.restore(history);
@@ -6909,9 +6943,11 @@ impl App {
         let active = self.active == Some(id);
         let showing = active && self.chat_showing(now);
         let back = self.ui.chat_back;
-        // A private message is for you alone: in the background it sounds and flashes the
-        // taskbar. Channel and server messages only wait as unread.
-        if entry.scope.is_private() && !self.window_focused {
+        // A private message is for you alone, and so is a line that names you: in the
+        // background they sound and flash the taskbar. Other channel and server messages only
+        // wait as unread.
+        let for_you = entry.scope.is_private() || entry.mention;
+        if for_you && !self.window_focused {
             self.play_sound(sounds::Sound::PrivateMessage);
             self.background_attention(None);
         }
@@ -6925,7 +6961,7 @@ impl App {
         if active
             && !showing
             && options.popups
-            && (entry.scope.is_private() || !options.popups_private_only)
+            && (for_you || !options.popups_private_only)
             && self.onboarding.is_none()
         {
             self.ui.chat_toast = Some(ui::ChatToast {
@@ -6979,7 +7015,8 @@ impl App {
         if matches!(scope, chat::Scope::Private(_) | chat::Scope::Past(_)) {
             self.chat_tab(&scope, false);
         }
-        self.server_mut().chat.open(scope, &name);
+        let park = self.chat_options.layout == chat::Layout::Tabs;
+        self.server_mut().chat.open(scope, &name, park);
     }
 
     /// Docks the chat column if it was hidden.
@@ -7048,6 +7085,14 @@ impl App {
                     chat.draft_cut = false;
                 }
             }
+            Action::Recall => {
+                let chat = &mut self.server_mut().chat;
+                if chat.draft.is_empty()
+                    && let Some(text) = chat.last_own().map(str::to_owned)
+                {
+                    chat.draft = text;
+                }
+            }
             Action::Target(scope) => {
                 self.chat_open(scope);
                 self.chat_seen();
@@ -7082,9 +7127,10 @@ impl App {
                 {
                     let key = client::chat_key(&member.uid, member.id);
                     let name = member.name.clone();
+                    let park = self.chat_options.layout == chat::Layout::Tabs;
                     self.server_mut()
                         .chat
-                        .open(chat::Scope::Private(key), &name);
+                        .open(chat::Scope::Private(key), &name, park);
                     self.chat_reveal();
                     self.chat_seen();
                     self.ui.chat_input.focused = true;
@@ -10846,12 +10892,66 @@ mod tests {
         let _ = app.update(Message::Chat(chat::Action::Send));
         assert!(commands.try_recv().is_err());
         assert_eq!(app.server().chat.draft, "still there?");
+        // Each tab keeps its own text: the server's box starts empty, and hers keeps it.
+        let mara = chat::Scope::Private("uid-2".into());
+        let _ = app.update(Message::Chat(chat::Action::Target(chat::Scope::Server)));
+        assert!(app.server().chat.draft.is_empty());
+        let _ = app.update(Message::Chat(chat::Action::Target(mara)));
+        assert_eq!(app.server().chat.draft, "still there?");
+        // One Feed has one box, and its text goes wherever it is pointed.
+        let _ = app.update(Message::Chat(chat::Action::Layout(chat::Layout::Feed)));
         let _ = app.update(Message::Chat(chat::Action::Target(chat::Scope::Server)));
         let _ = app.update(Message::Chat(chat::Action::Send));
         assert!(matches!(
             commands.try_recv(),
-            Ok(client::Command::Chat(client::ChatTarget::Server, _))
+            Ok(client::Command::Chat(client::ChatTarget::Server, text)) if text == "still there?"
         ));
+    }
+
+    #[test]
+    fn up_in_the_empty_box_brings_back_your_last_message() {
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        let _ = app.update(Message::Chat(chat::Action::Recall));
+        assert!(app.server().chat.draft.is_empty(), "Nothing said yet");
+        let _ = app.update(Message::Backend(
+            id,
+            chat_event(chat::Scope::Channel, "Me", "brb 5", true),
+        ));
+        let _ = app.update(Message::Chat(chat::Action::Recall));
+        assert_eq!(app.server().chat.draft, "brb 5");
+        // Text being written isn't replaced.
+        let _ = app.update(Message::Chat(chat::Action::Draft("back".into())));
+        let _ = app.update(Message::Chat(chat::Action::Recall));
+        assert_eq!(app.server().chat.draft, "back");
+    }
+
+    #[test]
+    fn a_line_that_names_you_sounds_in_the_background_like_a_private_one() {
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        let mut state = app.server().state.clone();
+        for channel in state.channels.iter_mut().chain(state.current.as_mut()) {
+            for member in channel.members.iter_mut().filter(|member| member.is_self) {
+                member.name = "Alex Moreau".into();
+            }
+        }
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        let _ = app.update(Message::WindowFocus(false));
+        let _ = app.update(Message::Backend(
+            id,
+            chat_event(chat::Scope::Channel, "Theo", "anyone up for a raid?", false),
+        ));
+        assert!(!app.played_sounds.contains(&sounds::Sound::PrivateMessage));
+        let _ = app.update(Message::Backend(
+            id,
+            chat_event(chat::Scope::Channel, "Theo", "alex, you in?", false),
+        ));
+        assert!(app.played_sounds.contains(&sounds::Sound::PrivateMessage));
+        let chat = &app.server().chat;
+        let marked: Vec<_> = chat.entries().filter(|entry| entry.mention).collect();
+        assert_eq!(marked.len(), 1);
+        assert_eq!(marked[0].text, "alex, you in?");
     }
 
     #[test]
@@ -11065,20 +11165,25 @@ mod tests {
             "Games starts empty"
         );
         assert_eq!(chat.past().map(|room| room.id).collect::<Vec<_>>(), [1]);
-        // The Lobby's lines can be read but not added to.
+        // The Lobby's lines can be read but not added to. What was being written in the channel
+        // tab waits there meanwhile.
+        let _ = app.update(Message::Chat(chat::Action::Draft("hello".into())));
         let _ = app.update(Message::Chat(chat::Action::Target(chat::Scope::Past(1))));
         assert_eq!(app.server().chat.shown(chat::Layout::Tabs).len(), 1);
+        assert!(app.server().chat.draft.is_empty());
         let _ = app.update(Message::Chat(chat::Action::Draft("hello".into())));
         let _ = app.update(Message::Chat(chat::Action::Send));
         assert!(commands.try_recv().is_err());
-        // Back in the Lobby its tab is the channel tab again.
+        // Back in the Lobby its tab is the channel tab again, with the channel's text.
+        let _ = app.update(Message::Chat(chat::Action::Draft(String::new())));
         let _ = app.update(Message::Backend(id, client::Event::State(state)));
         assert_eq!(app.server().chat.target, chat::Scope::Channel);
         assert_eq!(app.server().chat.shown(chat::Layout::Tabs).len(), 1);
+        assert_eq!(app.server().chat.draft, "hello");
         let _ = app.update(Message::Chat(chat::Action::Send));
         assert!(matches!(
             commands.try_recv(),
-            Ok(client::Command::Chat(client::ChatTarget::Channel, _))
+            Ok(client::Command::Chat(client::ChatTarget::Channel, text)) if text == "hello"
         ));
     }
 
@@ -11087,21 +11192,29 @@ mod tests {
         let (mut app, root) = saved_fixture("chat-history");
         let settings_file = root.join("settings.json");
         let mara = chat::Scope::Private("uid-2".into());
-        let connect = |app: &mut App| {
+        // The first tree says who the server is, and its history is filed under that. Without
+        // it, lines go under the address, as every version before did.
+        let connect = |app: &mut App, uid: &str| {
             let (sender, commands) = mpsc::channel(16);
             let id = live(app, sender);
             let _ = app.update(Message::Backend(
                 id,
                 client::Event::Connected("test".into()),
             ));
+            let state = client::Snapshot {
+                server_uid: uid.into(),
+                ..Default::default()
+            };
+            let _ = app.update(Message::Backend(id, client::Event::State(state)));
             (id, commands)
         };
+        let uid = "c2VydmVyLXVpZA==";
         let restart = || {
             let mut app = App::with_devices(audio::Devices::default(), None);
             app.load_settings(settings_file.clone());
             app
         };
-        let (id, _commands) = connect(&mut app);
+        let (id, _commands) = connect(&mut app, "");
         assert!(app.server().chat.shown(chat::Layout::Feed).is_empty());
         let _ = app.update(Message::Backend(
             id,
@@ -11113,9 +11226,10 @@ mod tests {
         ));
         assert!(root.join(chat_store::FILE).exists());
 
-        // The next launch has both lines again, and Mara's tab, with nothing unread.
+        // The next launch has both lines again, and Mara's tab, with nothing unread: what was
+        // filed under the address moves to the server's identity.
         let mut app = restart();
-        let (id, _commands) = connect(&mut app);
+        let (id, _commands) = connect(&mut app, uid);
         let texts = |app: &App| -> Vec<String> {
             let lines = app.server().chat.shown(chat::Layout::Feed);
             lines.iter().map(|line| line.text.clone()).collect()
@@ -11128,6 +11242,8 @@ mod tests {
             id,
             client::Event::Connected("test".into()),
         ));
+        let state = app.server().state.clone();
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
         assert_eq!(texts(&app).len(), 2);
         // A closed tab stays closed after a restart.
         let _ = app.update(Message::Chat(chat::Action::ClosePeer("uid-2".into())));
@@ -11142,7 +11258,7 @@ mod tests {
         ));
         let mut app = restart();
         assert!(!app.chat_options.history);
-        let (_id, _commands) = connect(&mut app);
+        let (_id, _commands) = connect(&mut app, uid);
         assert!(
             texts(&app).is_empty(),
             "Nothing is read while it is off either"
@@ -11152,7 +11268,7 @@ mod tests {
             ..app.chat_options
         })));
         let mut app = restart();
-        let (_id, _commands) = connect(&mut app);
+        let (_id, _commands) = connect(&mut app, uid);
         assert_eq!(texts(&app), ["see you tomorrow", "psst"]);
         assert!(app.server().chat.peers.is_empty(), "Mara's tab was closed");
 
@@ -11162,7 +11278,7 @@ mod tests {
         let _ = app.update(Message::Chat(chat::Action::ClearHistory));
         assert!(texts(&app).is_empty());
         let mut app = restart();
-        let (_id, _commands) = connect(&mut app);
+        let (_id, _commands) = connect(&mut app, uid);
         assert!(texts(&app).is_empty());
         assert!(app.alerts.visible().is_empty());
         let _ = std::fs::remove_dir_all(root);

@@ -412,6 +412,9 @@ impl Channel {
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub server: String,
+    /// The server's own identity, as TeamSpeak 3 writes a uid (base64 of the SHA-1 of its
+    /// public key): the same whichever address it was reached by.
+    pub server_uid: String,
     pub server_version: String,
     pub channels: Vec<Channel>,
     pub current: Option<Channel>,
@@ -1133,6 +1136,7 @@ fn snapshot(connection: &Connection, hide_system: bool) -> Result<Snapshot> {
         .cloned();
     Ok(Snapshot {
         server: state.server.name.clone(),
+        server_uid: state.server.public_key.get_uid(),
         server_version: state.server.version.clone(),
         channels,
         current,

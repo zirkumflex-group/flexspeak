@@ -379,6 +379,13 @@ pub const SCENES: &[Scene] = &[
     ("chat-feed-grouped-people", chat_feed_grouped_people),
     ("chat-feed-grouped-channel", chat_feed_grouped_channel),
     ("chat-feed-grouped-person", chat_feed_grouped_person),
+    ("chat-mention", chat_mention),
+    ("chat-mention-light", chat_mention_light),
+    ("chat-mention-feed", chat_mention_feed),
+    ("chat-drafts", chat_drafts),
+    ("chat-grouped-drafts", chat_grouped_drafts),
+    ("chat-history-unread", chat_history_unread),
+    ("chat-grouped-history-unread", chat_grouped_history_unread),
     ("chat-restored", chat_restored),
     ("chat-restored-feed", chat_restored_feed),
     ("settings-chat-history", settings_chat_history),
@@ -714,8 +721,8 @@ fn chat_talk(s: &mut App) {
         "21:07",
     );
     let chat = &mut s.server_mut().chat;
-    chat.open(Scope::Private(INES.0.into()), INES.1);
-    chat.open(Scope::Channel, "");
+    chat.open(Scope::Private(INES.0.into()), INES.1, true);
+    chat.open(Scope::Channel, "", true);
     chat.mark_unread(&mara());
     chat.mark_unread(&mara());
 }
@@ -737,7 +744,7 @@ fn chat_tabs_private(s: &mut App) {
         "haha ok, I'll grab it before we start",
         "21:08",
     );
-    s.server_mut().chat.open(mara(), MARA.1);
+    s.server_mut().chat.open(mara(), MARA.1, true);
     s.server_mut().chat.mark_seen(chat::Layout::Tabs);
     s.server_mut().chat.draft = "on my way".into();
     s.sync_fields();
@@ -802,6 +809,56 @@ fn chat_feed(s: &mut App) {
     s.server_mut().chat.mark_seen(chat::Layout::Feed);
 }
 
+/// A line that names you: an accent wash behind it, and your name in the accent.
+fn chat_mention(s: &mut App) {
+    connected(s);
+    s.server_mut().chat.set_me("Jan");
+    chat_talk(s);
+    say(
+        s,
+        chat::Scope::Channel,
+        false,
+        "Ines",
+        "Lobby",
+        "jan, can you take the left side tonight?",
+        "21:08",
+    );
+}
+
+fn chat_mention_light(s: &mut App) {
+    chat_mention(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+fn chat_mention_feed(s: &mut App) {
+    chat_mention(s);
+    s.chat_options.layout = chat::Layout::Feed;
+    s.server_mut().chat.mark_seen(chat::Layout::Feed);
+}
+
+/// Text written to the server and left there waits on its tab, which shows a pencil.
+fn chat_drafts(s: &mut App) {
+    chat_tabs(s);
+    leave_draft(s, chat::Scope::Server, "", "can we do 5 instead?");
+}
+
+/// Grouped, the pencil is on the person's row in the list of people.
+fn chat_grouped_drafts(s: &mut App) {
+    chat_grouped(s);
+    let ines = chat::Scope::Private(INES.0.into());
+    leave_draft(s, ines, INES.1, "sure, after this round");
+    s.ui.chat_lists[1].pinned = true;
+}
+
+/// Writes `text` to a conversation and goes back to the channel without sending it.
+fn leave_draft(s: &mut App, scope: chat::Scope, name: &str, text: &str) {
+    let chat = &mut s.server_mut().chat;
+    chat.open(scope, name, true);
+    chat.draft = text.into();
+    chat.open(chat::Scope::Channel, "", true);
+    s.sync_fields();
+}
+
 /// The feed narrowed to private messages.
 fn chat_feed_private(s: &mut App) {
     chat_feed(s);
@@ -811,7 +868,7 @@ fn chat_feed_private(s: &mut App) {
 /// The feed's message box pointed at Mara, with the list of places open.
 fn chat_feed_target(s: &mut App) {
     chat_feed(s);
-    s.server_mut().chat.open(mara(), MARA.1);
+    s.server_mut().chat.open(mara(), MARA.1, true);
     s.ui.chat_lists[2].pinned = true;
 }
 
@@ -832,7 +889,7 @@ fn chat_offline(s: &mut App) {
         "gotta go, see you tomorrow",
         "20:31",
     );
-    s.server_mut().chat.open(nora, "Nora");
+    s.server_mut().chat.open(nora, "Nora", true);
 }
 
 fn chat_tabs_stream(s: &mut App) {
@@ -956,7 +1013,7 @@ fn chat_pokes(s: &mut App) {
 /// Pokes sit in the private tab with that person, both ways, faded.
 fn chat_pokes_tabs(s: &mut App) {
     chat_pokes(s);
-    s.server_mut().chat.open(mara(), MARA.1);
+    s.server_mut().chat.open(mara(), MARA.1, true);
 }
 
 /// In the feed they sit where they happened.
@@ -1038,10 +1095,28 @@ fn chat_history_tabs(s: &mut App) {
     );
 }
 
+/// A line said in AFK before you left it, and not yet read, waits on its tab.
+fn chat_history_unread(s: &mut App) {
+    chat_history_tabs(s);
+    let chat = &mut s.server_mut().chat;
+    chat.close_past(2);
+    chat.mark_unread(&chat::Scope::Past(4));
+}
+
+/// Grouped, the channel group counts what waits in the channels you left, and their rows in
+/// its list say where.
+fn chat_grouped_history_unread(s: &mut App) {
+    chat_grouped(s);
+    let chat = &mut s.server_mut().chat;
+    chat.mark_unread(&chat::Scope::Past(2));
+    chat.mark_unread(&chat::Scope::Past(2));
+    s.ui.chat_lists[0].pinned = true;
+}
+
 /// A left channel's tab open: fainter, closable, and the message box offers to join again.
 fn chat_history_open(s: &mut App) {
     chat_history_tabs(s);
-    s.server_mut().chat.open(chat::Scope::Past(2), "");
+    s.server_mut().chat.open(chat::Scope::Past(2), "", true);
 }
 
 /// Tabs grouped by kind: channels, the server, people.
@@ -1066,13 +1141,13 @@ fn chat_grouped_people(s: &mut App) {
 /// A private conversation open in the grouped bar: the people group carries its name.
 fn chat_grouped_private(s: &mut App) {
     chat_grouped(s);
-    s.server_mut().chat.open(mara(), MARA.1);
+    s.server_mut().chat.open(mara(), MARA.1, true);
     s.server_mut().chat.mark_seen(chat::Layout::Tabs);
 }
 
 fn chat_grouped_history(s: &mut App) {
     chat_grouped(s);
-    s.server_mut().chat.open(chat::Scope::Past(2), "");
+    s.server_mut().chat.open(chat::Scope::Past(2), "", true);
 }
 
 /// Tabs on its All tab: every conversation together, tagged, and the message box chooses
