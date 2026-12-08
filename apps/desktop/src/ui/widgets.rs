@@ -138,6 +138,41 @@ pub fn button(
     surface(t, e, v, true, on)
 }
 
+/// A large button that says what it does in a title and a sentence under it, led by an icon.
+/// For a choice that needs its consequence spelled out, such as skipping a step.
+pub fn big_button(
+    t: &Theme,
+    key: &str,
+    glyph: &'static Icon,
+    heading: impl Into<String>,
+    detail: impl Into<String>,
+    v: Variant,
+    on: Option<Message>,
+) -> El {
+    let (heading, detail) = (heading.into(), detail.into());
+    let ink = skin(t, v).ink;
+    let e = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(format!("{heading}. {detail}"))
+        .w_full()
+        .padding(16.0)
+        .gap(14.0)
+        .center_y()
+        .radius(radius::CARD)
+        .child(icon(glyph, 20.0).color(ink).a11y_hidden())
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .a11y_hidden()
+                .child(text(heading).font(ty::BODY_STRONG).color(ink))
+                .child(text(detail).font(ty::SMALL).color(t.muted).wrap()),
+        );
+    surface(t, e, v, true, on)
+}
+
 /// A square icon button. `help` names it for tooltips and screen readers.
 pub fn icon_button(
     t: &Theme,

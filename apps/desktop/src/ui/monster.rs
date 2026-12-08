@@ -46,7 +46,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
             .max_w(1100.0)
             .self_center()
             .padding(size::PAGE)
-            .child(sign_in(s, t, k, gate));
+            .child(sign_in(s, t, k, gate, false));
         return scroll_page(k, "monster-scroll-sign-in", content);
     }
     let today = Local::now().date_naive();
@@ -168,7 +168,8 @@ fn wrong_code(tries_left: Option<u32>) -> String {
 
 /// Signing in, in the page's place: an email code, then a passkey, then the TeamSpeak
 /// identity if the person wants it linked.
-fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate) -> El {
+/// `in_setup` when it is setup's last step, which says what an account is for itself.
+pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) -> El {
     let tracker = &s.monster;
     let busy = tracker.busy;
     let act = |action: Action| Some(Message::Monster(action));
@@ -181,7 +182,14 @@ fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate) -> El {
                 .flatten();
             vec![
                 gate_mark(t, &icons::MAIL),
-                title(t, "Sign In to Your Collection"),
+                title(
+                    t,
+                    if in_setup {
+                        "Sign In or Create an Account"
+                    } else {
+                        "Sign In to Your Collection"
+                    },
+                ),
                 muted(
                     t,
                     "Enter your email address and we'll send you a six-digit code. There is no \
@@ -414,7 +422,11 @@ fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate) -> El {
                 vec![button(
                     t,
                     "monster-enter",
-                    "Open My Collection",
+                    if in_setup {
+                        "Continue"
+                    } else {
+                        "Open My Collection"
+                    },
                     None,
                     Variant::Primary,
                     open,
@@ -484,7 +496,7 @@ fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate) -> El {
         .w_full()
         .max_w(460.0)
         .self_center()
-        .mt(24.0)
+        .mt(if in_setup { 0.0 } else { 24.0 })
         .gap(20.0)
         .child(gate_steps(t, gate.step()))
         .child(
@@ -497,10 +509,12 @@ fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate) -> El {
                 .border(1.0, t.hairline)
                 .children(form),
         )
-        .child(faint(
-            t,
-            "Only this page needs an account. The rest of Flexspeak works without one.",
-        ))
+        .children((!in_setup).then(|| {
+            faint(
+                t,
+                "Only this page needs an account. The rest of Flexspeak works without one.",
+            )
+        }))
 }
 
 /// A round badge with someone's initial.

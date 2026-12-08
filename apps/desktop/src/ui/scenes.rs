@@ -384,6 +384,11 @@ pub const SCENES: &[Scene] = &[
     ("settings-chat-history", settings_chat_history),
     ("settings-chat", settings_chat),
     ("setup-chat", setup_chat),
+    ("setup-shortcuts", setup_shortcuts),
+    ("setup-account", setup_account),
+    ("setup-account-code", setup_account_code),
+    ("setup-account-passkey", setup_account_passkey),
+    ("setup-account-signed-in", setup_account_signed_in),
     ("setup-chat-feed", setup_chat_feed),
 ];
 
@@ -1202,6 +1207,41 @@ fn setup_chat(s: &mut App) {
 fn setup_chat_feed(s: &mut App) {
     setup_chat(s);
     s.chat_options.layout = chat::Layout::Feed;
+}
+
+/// The shortcuts step, which saves setup before the account step.
+fn setup_shortcuts(s: &mut App) {
+    setup(s);
+    use_scene_server(s);
+    s.onboarding = Some(onboarding::Step::Hotkeys);
+}
+
+/// Setup's last step: signing in, with the large button that skips it.
+fn setup_account(s: &mut App) {
+    setup(s);
+    use_scene_server(s);
+    s.monster.session_read = true;
+    s.monster.gate = Some(crate::monster::Gate::Email);
+    s.ui.monster_email.text = SCENE_EMAIL.into();
+    s.onboarding = Some(onboarding::Step::Account);
+}
+
+fn setup_account_code(s: &mut App) {
+    setup_account(s);
+    s.monster.gate = Some(code_step(false, None));
+}
+
+/// After the code, for an account that has a passkey already.
+fn setup_account_passkey(s: &mut App) {
+    setup_account(s);
+    s.monster.gate = Some(passkey_step(crate::monster::PasskeyStep::Confirm, true));
+}
+
+fn setup_account_signed_in(s: &mut App) {
+    setup_account(s);
+    s.monster.gate = None;
+    s.monster.session = Some("scene".into());
+    s.monster.me = Some(scene_me());
 }
 
 fn devices(s: &mut App) {

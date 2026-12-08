@@ -2689,6 +2689,37 @@ impl App {
         self.ui.address.focused = step == onboarding::Step::Server;
     }
 
+    /// Saves what setup collected; false if it couldn't, with the problem already shown.
+    fn save_setup(&mut self) -> bool {
+        if !self.save_settings() {
+            return false;
+        }
+        if !self.password.is_empty() {
+            self.server_passwords
+                .insert(self.address.trim().into(), self.password.clone());
+        }
+        true
+    }
+
+    /// Leaves setup for the home screen.
+    fn close_setup(&mut self) {
+        self.onboarding = None;
+        self.redoing_setup = false;
+        self.tab = Tab::Home;
+        self.sync_page_visibility();
+    }
+
+    /// Picks up the backend session kept from before, or starts signing in: for the Monster
+    /// page and for setup's account step.
+    fn connect_backend(&mut self) -> Task {
+        self.monster.read(self.settings_path.as_deref());
+        let saved = (self.monster.online() && !self.monster.session_read)
+            .then(|| self.read_backend_session())
+            .flatten();
+        let effects = self.monster.connect(saved);
+        self.monster_effects(effects)
+    }
+
     /// Whether any permission still needs the user, read fresh. Tests use what they set.
     fn permissions_needed(&mut self) -> bool {
         #[cfg(not(test))]
@@ -4204,17 +4235,26 @@ impl App {
                     {
                         self.address = address;
                     }
-                    if let Some(next) = step.next() {
-                        self.show_setup_step(next, true);
-                    } else if self.save_settings() {
-                        if !self.password.is_empty() {
-                            self.server_passwords
-                                .insert(self.address.trim().into(), self.password.clone());
+                    // A build without a backend has no account step.
+                    let next = step
+                        .next()
+                        .filter(|next| *next != onboarding::Step::Account || self.monster.online());
+                    match next {
+                        // Setup is saved on the way in, so leaving the account step, signed in
+                        // or not, only closes setup.
+                        Some(onboarding::Step::Account) => {
+                            if self.save_setup() {
+                                self.show_setup_step(onboarding::Step::Account, true);
+                                return self.connect_backend();
+                            }
                         }
-                        self.onboarding = None;
-                        self.redoing_setup = false;
-                        self.tab = Tab::Home;
-                        self.sync_page_visibility();
+                        Some(next) => self.show_setup_step(next, true),
+                        None if step == onboarding::Step::Account => self.close_setup(),
+                        None => {
+                            if self.save_setup() {
+                                self.close_setup();
+                            }
+                        }
                     }
                 }
             }
@@ -4409,11 +4449,7 @@ impl App {
                 self.save_caffeine();
                 if tab == Tab::Monster {
                     self.monster.open(self.settings_path.as_deref());
-                    let saved = (self.monster.online() && !self.monster.session_read)
-                        .then(|| self.read_backend_session())
-                        .flatten();
-                    let effects = self.monster.connect(saved);
-                    task = self.monster_effects(effects);
+                    task = self.connect_backend();
                 } else {
                     self.end_reveal();
                 }
@@ -8122,6 +8158,62 @@ mod tests {
         assert!(restarted.onboarding.is_none());
         assert_eq!(restarted.input.as_ref().unwrap().id, "mic-b");
         assert!(restarted.password.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// With a backend, setup ends with the account step: setup is saved on the way in, the
+    /// sign-in starts there, and skipping it only closes setup.
+    #[test]
+    fn setup_ends_with_an_account_step_that_saves_first_and_can_be_skipped() {
+        let (mut app, root) = setup_fixture("account-step");
+        app.monster
+            .set_server(Some("https://collection.example".into()));
+        app.nickname = "Alex".into();
+        app.address = "voice.example".into();
+        app.onboarding = Some(onboarding::Step::Hotkeys);
+        app.keybind_draft = shortcuts::Keybinds {
+            toggle_mute: "F8".into(),
+            toggle_deafen: "F9".into(),
+            ..shortcuts::Keybinds::default()
+        };
+        let _ = app.update(Message::SetupNext);
+        assert_eq!(app.onboarding, Some(onboarding::Step::Account));
+        let saved = settings::load(&root.join("settings.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.nickname, "Alex", "saved before the account step");
+        assert_eq!(app.monster.gate, Some(monster::Gate::Email));
+        // Back and forth keeps it working.
+        let _ = app.update(Message::SetupBack);
+        assert_eq!(app.onboarding, Some(onboarding::Step::Hotkeys));
+        let _ = app.update(Message::SetupNext);
+        assert_eq!(app.onboarding, Some(onboarding::Step::Account));
+        // Skip.
+        let _ = app.update(Message::SetupNext);
+        assert!(app.onboarding.is_none());
+        assert_eq!(app.tab, Tab::Home);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Signed in on the account step, Finish Setup closes setup the same way.
+    #[test]
+    fn signing_in_on_the_account_step_then_finishing_closes_setup() {
+        let (mut app, root) = setup_fixture("account-signed-in");
+        app.monster
+            .set_server(Some("https://collection.example".into()));
+        app.nickname = "Alex".into();
+        app.address = "voice.example".into();
+        app.onboarding = Some(onboarding::Step::Hotkeys);
+        app.keybind_draft = shortcuts::Keybinds {
+            toggle_mute: "F8".into(),
+            toggle_deafen: "F9".into(),
+            ..shortcuts::Keybinds::default()
+        };
+        let _ = app.update(Message::SetupNext);
+        app.monster.session = Some("s1".into());
+        app.monster.gate = None;
+        let _ = app.update(Message::SetupNext);
+        assert!(app.onboarding.is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -6,16 +6,20 @@ pub enum Step {
     Devices,
     Chat,
     Hotkeys,
+    /// Signing in to the backend, or skipping it. Setup is saved before it, so leaving here
+    /// either way only closes setup. Builds without a backend never show it.
+    Account,
 }
 
 impl Step {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Username,
         Self::Server,
         Self::Permissions,
         Self::Devices,
         Self::Chat,
         Self::Hotkeys,
+        Self::Account,
     ];
 
     pub fn index(self) -> usize {
@@ -29,6 +33,7 @@ impl Step {
             Self::Devices => "Your audio devices",
             Self::Chat => "Your chat",
             Self::Hotkeys => "Your shortcuts",
+            Self::Account => "Your account",
         }
     }
     pub fn next(self) -> Option<Self> {

@@ -1,4 +1,4 @@
-//! First-run setup: six steps in one centred card, with fixed Back / Continue controls.
+//! First-run setup: seven steps in one centred card, with fixed Back / Continue controls.
 
 use rune::{Cx, El, Transition, col, el, icon, row, text};
 use rune_kit::Kit;
@@ -7,7 +7,8 @@ use super::icons;
 use super::settings;
 use super::theme::{Theme, motion, ty};
 use super::widgets::{
-    Variant, button, card, error_text, faint, field, muted, overline, scroll_page, title,
+    Variant, big_button, button, card, error_text, faint, field, muted, overline, scroll_page,
+    title,
 };
 use crate::{App, Message, onboarding::Step};
 
@@ -203,6 +204,65 @@ fn ts6_audio(s: &App, t: &Theme) -> Option<El> {
     carried_group(t, rows)
 }
 
+/// Whether setup's account step has nothing left to do: signed in, past the identity.
+fn signed_in(s: &App) -> bool {
+    s.monster.session.is_some() && s.monster.gate.is_none()
+}
+
+/// The last step: sign in, or a large button that skips it and says what an account is for.
+fn account(s: &App, t: &Theme, k: &Kit) -> El {
+    let mut step = col().w_full().gap(16.0);
+    if signed_in(s) {
+        let email = s
+            .monster
+            .me
+            .as_ref()
+            .map_or_else(String::new, |me| me.email.clone());
+        return step.child(
+            card(t)
+                .key("setup-signed-in")
+                .max_w(460.0)
+                .self_center()
+                .child(
+                    row()
+                        .w_full()
+                        .gap(12.0)
+                        .center_y()
+                        .child(icon(&icons::CHECK, 18.0).color(t.good).a11y_hidden())
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(text("You're signed in").font(ty::BODY_STRONG).color(t.text))
+                                .child(faint(t, email).truncate_fade()),
+                        ),
+                ),
+        );
+    }
+    step = step.child(super::widgets::body(
+        t,
+        "Sign in to keep your caffeine tracking with your account, on every computer you use.",
+    ));
+    if let Some(gate) = &s.monster.gate {
+        step = step.child(super::monster::sign_in(s, t, k, gate, true));
+    }
+    step.child(
+        big_button(
+            t,
+            "skip-account",
+            &icons::CHEVRON_RIGHT,
+            "Skip, Continue Without an Account",
+            "For now an account is only used for caffeine tracking. Everything else in \
+             Flexspeak works without one, and you can sign in later from the can at the top.",
+            Variant::Secondary,
+            Some(Message::SetupNext),
+        )
+        .max_w(460.0)
+        .self_center(),
+    )
+}
+
 fn stepper(t: &Theme, step: Step) -> El {
     let mut steps = row().w_full().gap(6.0);
     for item in Step::ALL {
@@ -319,6 +379,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>, 
             ))
             .child(super::chat::layout_choice(s, t, k)),
         Step::Hotkeys => settings::shortcut_settings(s, t, k),
+        Step::Account => account(s, t, k),
     };
     let mut content = col()
         .w_full()
@@ -349,7 +410,9 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>, 
                 .transition(Transition::opacity()),
         );
     }
-    let last = step == Step::Hotkeys;
+    // A build without a backend has no account step, so shortcuts is the last one there.
+    let last = step == Step::Account || (step == Step::Hotkeys && !s.monster.online());
+    let account_step = step == Step::Account;
     content = content.child(
         row()
             .w_full()
@@ -369,7 +432,8 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>, 
                     .then(|| muted(t, "Stop the microphone test to continue.").key("setup-busy")),
             )
             .child(el().grow(1.0))
-            .children(s.redoing_setup.then(|| {
+            // Setup is saved by the account step, so there is nothing left to cancel.
+            .children((s.redoing_setup && !account_step).then(|| {
                 button(
                     t,
                     "cancel-setup",
@@ -380,7 +444,8 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>, 
                 )
                 .help("Keep your saved settings as they were")
             }))
-            .child(
+            // Signing in or skipping finishes the account step; Finish shows once signed in.
+            .children((!account_step || signed_in(s)).then(|| {
                 button(
                     t,
                     "continue",
@@ -389,8 +454,8 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>, 
                     Variant::Primary,
                     (!busy).then_some(Message::SetupNext),
                 )
-                .default_button(),
-            ),
+                .default_button()
+            })),
     );
     // A setup assistant: the steps sit on the window itself, not on a floating card.
     col()
