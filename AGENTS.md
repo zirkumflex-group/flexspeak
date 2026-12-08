@@ -5,7 +5,7 @@
 - `apps/desktop`: the desktop app (crate `flexspeak`). The root `Cargo.toml` is its workspace, with `packages/api` and the vendored protocol crates, so its commands run from the root. Checks: `cargo test --locked -p flexspeak -p flexspeak-api`, `cargo clippy --locked -p flexspeak -p flexspeak-api --all-targets -- -D warnings`, `cargo fmt --check`, and `python3 -m unittest discover -s scripts -p 'test_*.py'` for the release scripts. [`docs/development.md`](docs/development.md) has the source map.
 - `packages/backend`: the backend, a Cargo workspace of its own with its own lock file. Run and check it from that folder: `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`. Its CI is `.github/workflows/backend.yml`; a change only there releases no app.
 - `packages/api`: the contract between the app and the backend (crate `flexspeak-api`). A new or changed call, or a change to the shared Monster rules, goes here once, and needs both the app's and the backend's checks.
-- `apps/ios`: work in progress; it doesn't build yet and nothing checks it.
+- `apps/ios`: the iPhone app, work in progress. Its Rust library (`apps/ios/rust`, crate `flexspeak-ios`) compiles the desktop app's session sources behind a C interface, so a change to `client`, `hub`, `audio`, `chat` or `streaming` can break it: `cargo check --locked -p flexspeak-ios` shows that on any computer. The app itself builds only on a Mac; [`apps/ios/HANDOFF.md`](apps/ios/HANDOFF.md) says how.
 - `vendor/` holds the patched TeamSpeak protocol crates, `scripts/` the release packaging, `infra/mirror/` the update mirror (its own Cargo project, built on the server it runs on), `docs/` notes per feature.
 
 ## UI changes

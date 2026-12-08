@@ -1,28 +1,28 @@
 # iOS app: handoff notes
 
-Status as of 2026-11-10. Work-in-progress branch `feature/ios-app`, based on `main` at `1f30b80`.
-Not reviewed, not merged, no PR yet.
+Status as of 2026-12-08: **it builds again**, for the simulator and for a phone, from `main`'s
+sources. Started on `feature/ios-app` (commit `77fa4e1`, 2026-11-10) and copied here when the
+repository moved to `apps/` and `packages/`; the desktop changes that commit carried were ported
+onto the current sources in issue #113. Paths below are relative to `apps/ios/` unless they say
+otherwise.
 
-> **In `main` (2026-12-08):** the Swift app and the Rust library were copied here from
-> `feature/ios-app` (commit `77fa4e1`) when the repository moved to `apps/` and `packages/`,
-> so the work lives next to the desktop app. **It does not build yet.** That commit also changed
-> desktop code the library compiles (`src/audio.rs`, `src/hub.rs`, `src/usage.rs` and
-> `src/streaming/*`, including a new `broadcast.rs`); those changes were not carried over, since
-> `main` has moved on 95 commits since. Port them from `77fa4e1` into `apps/desktop/src/`
-> before building. `apps/ios/rust` is outside the Cargo workspace (the root `Cargo.toml`
-> excludes it), so nothing here affects the desktop build or CI. Paths below are relative to
-> `apps/ios/` unless they say otherwise.
+Checked on 2026-12-08 in the simulator (iPhone 18 Pro, iOS 27) against `ts.zirkumflex.io`:
+launch, connect, channel tree, Statistics, disconnect. A Release build for `generic/platform=iOS`
+links (built unsigned). Nothing was run on a real phone this time, so everything under
+"Not tested yet" below still stands.
 
 ## What this is
 
 A native iPhone app built on the Flexspeak Rust core, with a SwiftUI front end.
 
 - `apps/ios/rust` (crate `flexspeak-ios`): a static library that pulls desktop modules in with `#[path]`
-  (audio, client, hub, streaming and so on) and exposes a small C ABI in `src/bridge.rs`.
+  (audio, chat, client, hub, streaming and so on) and exposes a small C ABI in `src/bridge.rs`.
   Commands and events cross it as JSON (`flexspeak_connect`, `flexspeak_command`,
   `flexspeak_disconnect`, `flexspeak_frame`, `flexspeak_push_screen`).
   This is the "prove it works" stage; the plan is to split a proper `flexspeak-core` crate later.
-- `ios/`: the XcodeGen project (`project.yml`; the generated `.xcodeproj` and `build/` are gitignored).
+  It is a member of the root Cargo workspace: it shares the desktop app's lock file and patches,
+  and builds into the root `target/`.
+- `apps/ios/`: the XcodeGen project (`project.yml`; the generated `.xcodeproj` and `build/` are gitignored).
   - `Flexspeak/`: the app (connect, channel tree, streams, statistics, settings, share sheet).
   - `FlexspeakBroadcast/`: the ReplayKit Broadcast Upload Extension for screen sharing.
   - `Shared/ScreenLink.swift`: the link between the extension and the app.
@@ -43,6 +43,20 @@ xcrun devicectl device install app --device <udid> build/Build/Products/Release-
 xcrun devicectl device process launch --terminate-existing --device <udid> io.zirkumflex.flexspeak
 ```
 
+**Keeping it building.** The library compiles the desktop app's own source files, so a desktop
+change can break it. `cargo check -p flexspeak-ios` from the repository root, on any computer,
+compiles the bridge against the session as it is now (on Linux and Windows without the
+iOS-only parts: the libwebrtc paths and the broadcast). Only a Mac compiles the rest:
+
+```sh
+cargo check -p flexspeak-ios --target aarch64-apple-ios-sim   # needs `rustup target add` once
+```
+
+A desktop module the session starts to use has to be added to `rust/src/lib.rs`, and a crate it
+uses to `rust/Cargo.toml` (same version as `apps/desktop/Cargo.toml`). The session's modules
+must not reach into app-only ones (`settings`, `chat_store`, `ui`, …); move the type they need
+into the session's module and re-export it from the old place.
+
 Gotchas found along the way:
 
 - `build-rust.sh` runs cargo under `env -i`, because Xcode's environment breaks `ring`
@@ -55,20 +69,20 @@ Gotchas found along the way:
 - Free signing expires after 7 days; reinstall after that.
 - The first launch on a phone needs the developer trusted in Settings → General → VPN & Device Management.
 
-## Desktop changes on this branch
+## What the desktop sources do for iOS
 
-All gated so desktop behaviour stays the same unless noted:
+All in `apps/desktop/src`, gated so desktop behaviour stays the same:
 
-- `src/audio.rs`: 60 ms playback queue on iOS (20 ms on desktop); "Audio route changed" isn't
-  treated as a fatal error on iOS; iOS-only playback gap and callback-size counters.
-- `src/hub.rs`: audio hub thread gets user-interactive priority on iOS.
-- `src/streaming/*`: watching and publishing enabled on iOS; new `broadcast.rs` hands pictures
-  from the extension to the running share; iOS NV12 → I420 conversion in `publish_media.rs`.
-- **Shared with desktop:** the multi-viewer fix below changes `publishing.rs` and `publish_media.rs`
-  for every platform.
-
-Desktop checks at the last commit: `cargo fmt --check` clean, `cargo test --locked`
-245 passed / 0 failed / 4 ignored, `cargo clippy --all-targets -D warnings` clean.
+- `audio.rs`: 60 ms playback queue on iOS (20 ms on desktop); "Audio route changed" isn't
+  treated as a fatal error on iOS; the playback callback's size is kept for Statistics.
+- `hub.rs`: audio hub thread gets user-interactive priority on iOS.
+- `usage.rs`: no `ProcessMonitor` on iOS.
+- `streaming/*`: watching and publishing enabled on iOS; `broadcast.rs` hands pictures
+  from the extension to the running share; `publish_media.rs` converts them from NV12 and turns
+  the size limit with the phone.
+- `audio_processing.rs`: WebRTC's echo cancellation, noise suppression and voice activation
+  (`native_audio.rs`, `native/audio.cpp`) are built for Mac and Windows only, so on iOS they are
+  off, as on Linux.
 
 ## Screen sharing from the phone
 
@@ -77,7 +91,14 @@ Apple's broadcast. The extension (about 50 MB memory cap) only shrinks NV12 fram
 and forwards them; the app encodes VP8 at up to 15 fps (720p, or 480p in saver mode) and runs
 the normal publishing path. Video only: no sound, no camera.
 
-### Latest fix: share stopped when a second viewer joined
+### Earlier fix: share stopped when a second viewer joined
+
+> **Not carried over.** `main` has since fixed this its own way: a viewer who can't be offered a
+> connection leaves alone (`leave` in `publish_media.rs`), and connection details go out one a
+> viewer at a time (`publishing.rs`, tests `viewers_who_join_the_moment_a_share_starts_cannot_end_it`
+> and `a_full_command_queue_costs_a_viewer_their_turn_and_not_the_share`). `CandidateFilter`
+> and `Output::Rejected` below exist only on `feature/ios-app`. If a phone's many addresses
+> still crowd the queue with real viewers, the filter is the thing to bring back.
 
 Cause, found from the code (no crash report on the phone): every viewer needs the phone's
 network addresses (ICE candidates), and each one was a separate server command, paced at four
@@ -103,7 +124,7 @@ the filter (video and audio decoded).
 
 ## Tested vs not tested
 
-Tested in the simulator against `ts.zirkumflex.io`: connect and disconnect, channel tree,
+Tested in the simulator against `ts.zirkumflex.io` in November, on `feature/ios-app`: connect and disconnect, channel tree,
 statistics, deafen, Poke/Move menu (opens, nothing sent), settings, switching output and mic
 while connected, share sheet.
 
@@ -120,7 +141,8 @@ Waiting on feedback: whether playback is still choppy on the phone (Statistics s
 
 ## Still missing compared with desktop
 
-Sound with screen sharing, camera sharing, multiple servers, push-to-talk, voice activation, themes.
+Sound with screen sharing, camera sharing, multiple servers, push-to-talk, voice activation, themes,
+and a chat view: the bridge carries chat both ways (`chat` command and event), nothing shows it yet.
 
 ## Rules to keep
 
