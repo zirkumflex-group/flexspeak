@@ -449,6 +449,8 @@ struct ServerSession {
     share_logged: &'static str,
     /// Files on their way to Zirkumflex Files from this server's chat.
     files: chat_files::Queue,
+    /// Files waiting in this server's message boxes to go with the next message.
+    staged: chat_files::Tray,
     /// Files can be sent here just now: it's the backend's server, and you're signed in with
     /// the identity in use linked.
     files_ready: bool,
@@ -533,6 +535,7 @@ impl ServerSession {
             share: chat_share::Share::default(),
             share_logged: "",
             files: chat_files::Queue::default(),
+            staged: chat_files::Tray::default(),
             files_ready: false,
             expanded_client: None,
             talking: BTreeSet::new(),
@@ -792,6 +795,7 @@ fn trace_message(message: &Message) {
             // Paths, pictures, upload addresses and links: none of it belongs in the log.
             | Message::ChatFiles(_)
             | Message::ChatImage(_)
+            | Message::ChatStagedPicture(..)
             | Message::ChatFileRoom(..)
             | Message::ChatFileProgress(..)
             | Message::ChatFileSent(..)
@@ -1518,13 +1522,19 @@ enum Message {
     /// The backend answered a server's shared channel history, a request sent in this
     /// `chat_share::Share` generation.
     ChatShareAnswer(hub::SessionId, u64, chat_share::Answer),
-    /// Files to send in the conversation the message box points at: dropped on the chat, pasted
-    /// or picked.
+    /// Files dropped on the chat, pasted or picked: they wait in the message box until the
+    /// message is sent.
     ChatFiles(Vec<PathBuf>),
-    /// A picture pasted into the message box, as PNG.
+    /// A picture pasted into the message box, as PNG; it waits there as files do.
     ChatImage(Arc<[u8]>),
-    /// The paperclip: pick files to send.
+    /// The paperclip: pick files to add to the message.
     ChatPickFiles,
+    /// A waiting picture's thumbnail was decoded, or couldn't be.
+    ChatStagedPicture(hub::SessionId, u64, Option<chat_preview::Picture>),
+    /// Takes a file out of the message box before it is sent.
+    ChatUnstage(u64),
+    /// Takes every file out of the message box.
+    ChatUnstageAll,
     /// The backend answered a server's ask for room on Zirkumflex Files for one of its files.
     ChatFileRoom(
         hub::SessionId,
@@ -4828,8 +4838,24 @@ impl App {
             Message::ChatShareAnswer(id, generation, answer) => {
                 return self.chat_share_answer(id, generation, answer);
             }
-            Message::ChatFiles(paths) => return self.chat_send_files(paths),
-            Message::ChatImage(png) => return self.chat_send_image(png),
+            Message::ChatFiles(paths) => return self.chat_stage_files(paths),
+            Message::ChatImage(png) => return self.chat_stage_image(png),
+            Message::ChatStagedPicture(id, file, picture) => {
+                if let (Some(session), Some(picture)) = (self.session_mut(id), picture) {
+                    session.staged.thumbnail(file, picture);
+                }
+            }
+            Message::ChatUnstage(file) => {
+                let session = self.server_mut();
+                session.chat.attached.retain(|&id| id != file);
+                session.staged.take(file);
+            }
+            Message::ChatUnstageAll => {
+                let session = self.server_mut();
+                for file in std::mem::take(&mut session.chat.attached) {
+                    session.staged.take(file);
+                }
+            }
             Message::ChatPickFiles => {
                 if self.server().files_ready {
                     return Task::PickFiles;
@@ -7416,33 +7442,36 @@ impl App {
 
     // ---- files sent in chat ----
 
-    /// Files dropped on the chat, pasted or picked, for the conversation the message box points
-    /// at. Each goes to Zirkumflex Files in turn; one that can't go says why.
-    fn chat_send_files(&mut self, paths: Vec<PathBuf>) -> Task {
+    /// Files dropped on the chat, pasted or picked: each waits in the message box, to go with
+    /// the next message to wherever the box points then. One that can't go says why now.
+    fn chat_stage_files(&mut self, paths: Vec<PathBuf>) -> Task {
         let Some(id) = self.active else {
             return Task::none();
         };
         self.begin_alert(Source::Chat);
+        let mut tasks = Vec::new();
         for path in paths {
             let name = path
                 .file_name()
                 .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-            let added = match std::fs::metadata(&path) {
+            let staged = match std::fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => {
-                    self.chat_file_add(id, chat_files::Source::Path(path), name, meta.len())
+                    self.chat_stage(id, chat_files::Source::Path(path), name, meta.len())
                 }
                 Ok(_) => Err(format!("{name} is a folder. Zip it to send it.")),
                 Err(error) => Err(format!("{name} can't be read: {error}")),
             };
-            if let Err(why) = added {
-                self.raise_for(id, Source::Chat, why);
+            match staged {
+                Ok(task) => tasks.push(task),
+                Err(why) => self.raise_for(id, Source::Chat, why),
             }
         }
-        self.chat_files_next(id)
+        Task::batch(tasks)
     }
 
-    /// A picture pasted into the message box: sent as a PNG named for when it was pasted.
-    fn chat_send_image(&mut self, png: Arc<[u8]>) -> Task {
+    /// A picture pasted into the message box: it waits there as a PNG named for when it was
+    /// pasted.
+    fn chat_stage_image(&mut self, png: Arc<[u8]>) -> Task {
         let Some(id) = self.active else {
             return Task::none();
         };
@@ -7452,40 +7481,137 @@ impl App {
             chrono::Local::now().format("%Y-%m-%d %H.%M.%S")
         );
         let size = png.len() as u64;
-        if let Err(why) = self.chat_file_add(id, chat_files::Source::Bytes(png), name, size) {
-            self.raise_for(id, Source::Chat, why);
+        match self.chat_stage(id, chat_files::Source::Bytes(png), name, size) {
+            Ok(task) => task,
+            Err(why) => {
+                self.raise_for(id, Source::Chat, why);
+                Task::none()
+            }
         }
-        self.chat_files_next(id)
     }
 
-    /// Lists a file to send from a server's chat, to the conversation its message box points at.
-    fn chat_file_add(
+    /// Puts a file in a server's message box, beside what is written there, and has a
+    /// picture's thumbnail decoded. The box takes the keyboard, so Enter sends it.
+    fn chat_stage(
         &mut self,
         id: hub::SessionId,
         source: chat_files::Source,
         name: String,
         size: u64,
-    ) -> Result<(), String> {
+    ) -> Result<Task, String> {
         let Some(session) = self.session_mut(id) else {
-            return Ok(());
+            return Ok(Task::none());
         };
+        Self::files_can_go(session)?;
+        if session.chat.attached.len() >= chat_files::LISTED {
+            return Err(format!(
+                "A message can carry {} files. Send these first, then add {name}.",
+                chat_files::LISTED
+            ));
+        }
+        let file = session.staged.add(source.clone(), name.clone(), size)?;
+        session.chat.attached.push(file);
+        if self.active == Some(id) {
+            self.ui.chat_input.focused = self.chat_showing(Instant::now());
+        }
+        if chat_preview::Kind::of(&name) != chat_preview::Kind::Image {
+            return Ok(Task::none());
+        }
+        Ok(Task::perform(
+            async move { chat_files::thumbnail(&source, &name, size) },
+            move |picture| Message::ChatStagedPicture(id, file, picture),
+        ))
+    }
+
+    /// Whether files can go from a server's message box just now, to where it points; why
+    /// not, in words fit to show.
+    fn files_can_go(session: &ServerSession) -> Result<(), String> {
         if !session.files_ready {
             return Err(
                 "Files go only to your collection account's TeamSpeak server, signed in.".into(),
             );
         }
-        let to = session.chat.target.clone();
-        match &to {
+        match &session.chat.target {
             chat::Scope::Past(_) => {
-                return Err("Send it in the channel you're in; this one is history.".into());
+                Err("Send it in the channel you're in; this one is history.".into())
             }
             chat::Scope::Private(key) if Self::private_client(session, key).is_none() => {
-                return Err("They aren't on the server just now.".into());
+                Err("They aren't on the server just now.".into())
             }
-            _ => {}
+            _ => Ok(()),
         }
+    }
+
+    /// The files waiting in a server's message box, each with its size now, if all of them can
+    /// go: a message never goes without a file it carried. Why not, in words fit to show.
+    fn chat_attached(&self, id: hub::SessionId) -> Result<Vec<(u64, u64)>, String> {
+        let Some(session) = self.session(id) else {
+            return Ok(Vec::new());
+        };
+        Self::files_can_go(session)?;
+        let attached = &session.chat.attached;
+        let room = session.files.room();
+        if attached.len() > room {
+            return Err(if room == 0 {
+                "Files are still on their way. Send these once some are through.".into()
+            } else {
+                format!(
+                    "Only {room} more files can be on their way just now. Remove some, or send \
+                     these once others are through."
+                )
+            });
+        }
+        // Looked at again: a file on disk may have changed or gone since it was added.
+        let mut ready = Vec::with_capacity(attached.len());
+        for &file in attached {
+            let Some(staged) = session.staged.get(file) else {
+                continue;
+            };
+            let size = match &staged.source {
+                chat_files::Source::Path(path) => match std::fs::metadata(path) {
+                    Ok(meta) if meta.is_file() => meta.len(),
+                    _ => {
+                        return Err(format!(
+                            "{} can't be read any more. Remove it, or add it again.",
+                            staged.name
+                        ));
+                    }
+                },
+                chat_files::Source::Bytes(bytes) => bytes.len() as u64,
+            };
+            chat_files::fits(&staged.name, size)?;
+            ready.push((file, size));
+        }
+        Ok(ready)
+    }
+
+    /// Lists the files from a server's message box to go to Zirkumflex Files, for the
+    /// conversation the box points at, as [`App::chat_attached`] found them.
+    fn chat_send_attached(&mut self, id: hub::SessionId, ready: Vec<(u64, u64)>) -> Task {
+        let Some(session) = self.session_mut(id) else {
+            return Task::none();
+        };
+        let to = session.chat.target.clone();
         let channel = session.chat.here;
-        session.files.add(to, channel, source, name, size).map(drop)
+        for (file, size) in ready {
+            let Some(staged) = session.staged.take(file) else {
+                continue;
+            };
+            // The room and every size were checked a moment ago.
+            if session
+                .files
+                .add(to.clone(), channel, staged.source, staged.name, size)
+                .is_err()
+            {
+                tracing::warn!(
+                    target: "flexspeak::chat",
+                    session = id.0,
+                    "A file in the message box was turned away as it was sent"
+                );
+            }
+        }
+        session.chat.attached.clear();
+        self.chat_files_next(id)
     }
 
     /// Someone else on a server, by the key their private conversation is filed under.
@@ -8043,13 +8169,15 @@ impl App {
                 chat.draft = text[..end].to_owned();
             }
             Action::Send => {
-                if !self.live() {
-                    return Task::none();
-                }
-                let chat = &self.server().chat;
-                let Some(text) = chat::outgoing(&chat.draft) else {
+                let Some(id) = self.active.filter(|_| self.live()) else {
                     return Task::none();
                 };
+                let chat = &self.server().chat;
+                let text = chat::outgoing(&chat.draft);
+                let files = !chat.attached.is_empty();
+                if text.is_none() && !files {
+                    return Task::none();
+                }
                 let scope = chat.target.clone();
                 let target = match &chat.target {
                     chat::Scope::Channel => client::ChatTarget::Channel,
@@ -8063,12 +8191,31 @@ impl App {
                     chat::Scope::Past(_) => return Task::none(),
                 };
                 self.begin_alert(Source::Chat);
-                let number = self.server_mut().chat.number();
-                if self.command(client::Command::Chat(target, text.clone(), Some(number))) {
+                // The files are looked at first: a message whose files can't go stays in the
+                // box with them, and says why.
+                let ready = if files {
+                    match self.chat_attached(id) {
+                        Ok(ready) => ready,
+                        Err(why) => {
+                            self.raise_for(id, Source::Chat, why);
+                            return Task::none();
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                if let Some(text) = text {
+                    let number = self.server_mut().chat.number();
+                    if !self.command(client::Command::Chat(target, text.clone(), Some(number))) {
+                        return Task::none();
+                    }
                     let chat = &mut self.server_mut().chat;
                     chat.sent(number, scope, &text, Instant::now());
                     chat.draft.clear();
                     chat.draft_cut = false;
+                }
+                if files {
+                    return self.chat_send_attached(id, ready);
                 }
             }
             Action::Recall => {
@@ -8142,6 +8289,7 @@ impl App {
                 self.with_history(true, |store| store.clear());
                 for session in &mut self.sessions {
                     session.chat.clear();
+                    session.staged.keep(session.chat.staged());
                 }
                 self.ui.chat_toast = None;
                 self.settings_message = Some("Chat history cleared".into());
@@ -12953,9 +13101,11 @@ mod chat_files_tests {
             .collect()
     }
 
-    /// A picture pasted into the box gets room, its upload starts, and the file's id.
+    /// A picture pasted into the box and sent gets room, its upload starts, and the file's id.
     fn pasted(app: &mut App, id: hub::SessionId) -> u64 {
         let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 2048])));
+        assert!(asked(app).is_empty(), "nothing goes before Send");
+        let _ = app.update(Message::Chat(chat::Action::Send));
         let effects = asked(app);
         let [
             chat_files::Effect::Ask {
@@ -13008,21 +13158,133 @@ mod chat_files_tests {
     }
 
     #[test]
-    fn a_dropped_file_goes_and_a_folder_is_turned_away() {
-        let (mut app, _id, _commands) = ready();
+    fn a_dropped_file_waits_in_the_box_until_sent_and_a_folder_is_turned_away() {
+        let (mut app, _id, mut commands) = ready();
         let folder = std::env::temp_dir().join(format!("flexspeak-drop-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("notes.txt");
         std::fs::write(&file, b"pull left").unwrap();
         let _ = app.update(Message::ChatFiles(vec![folder.clone(), file]));
+        let alert = app.alerts.current().expect("the folder is turned away");
+        assert!(alert.detail.contains("is a folder"), "{}", alert.detail);
+        // Nothing has gone anywhere: no room asked, no line, only the box holds it.
+        assert!(asked(&mut app).is_empty());
+        assert!(app.server().files.files().is_empty());
+        assert!(posted(&mut commands).is_empty());
+        let [waiting] = app.server().chat.attached[..] else {
+            panic!("one file in the box");
+        };
+        assert_eq!(app.server().staged.get(waiting).unwrap().name, "notes.txt");
+
+        let _ = app.update(Message::Chat(chat::Action::Send));
         let effects = asked(&mut app);
         assert!(
             matches!(effects.as_slice(), [chat_files::Effect::Ask { name, size: 9, .. }] if name == "notes.txt"),
             "{effects:?}"
         );
-        let alert = app.alerts.current().expect("the folder is turned away");
-        assert!(alert.detail.contains("is a folder"), "{}", alert.detail);
+        assert!(app.server().chat.attached.is_empty());
+        assert!(app.server().staged.get(waiting).is_none());
         let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn a_file_taken_out_of_the_box_is_never_sent() {
+        let (mut app, _id, mut commands) = ready();
+        for _ in 0..3 {
+            let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
+        }
+        let [first, second, third] = app.server().chat.attached[..] else {
+            panic!("three in the box");
+        };
+        let _ = app.update(Message::ChatUnstage(second));
+        assert_eq!(app.server().chat.attached, [first, third]);
+        assert!(app.server().staged.get(second).is_none());
+        let _ = app.update(Message::ChatUnstageAll);
+        assert!(app.server().chat.attached.is_empty());
+        assert!(app.server().staged.get(first).is_none());
+        // An empty box sends nothing.
+        let _ = app.update(Message::Chat(chat::Action::Send));
+        assert!(asked(&mut app).is_empty());
+        assert!(posted(&mut commands).is_empty());
+    }
+
+    #[test]
+    fn a_message_goes_with_its_files() {
+        let (mut app, _id, mut commands) = ready();
+        let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
+        let _ = app.update(Message::Chat(chat::Action::Draft("look at this".into())));
+        let _ = app.update(Message::Chat(chat::Action::Send));
+        assert_eq!(posted(&mut commands), ["look at this"]);
+        assert!(matches!(
+            asked(&mut app).as_slice(),
+            [chat_files::Effect::Ask { size: 16, .. }]
+        ));
+        let chat = &app.server().chat;
+        assert!(chat.draft.is_empty() && chat.attached.is_empty());
+    }
+
+    /// Files that can't go hold back the message too: it stays in the box with them, and the
+    /// box says why.
+    #[test]
+    fn a_message_whose_files_cant_go_stays_in_the_box() {
+        let (mut app, _id, mut commands) = ready();
+        let dropped =
+            std::env::temp_dir().join(format!("flexspeak-chat-gone-{}.txt", std::process::id()));
+        std::fs::write(&dropped, b"hello").unwrap();
+        let _ = app.update(Message::ChatFiles(vec![dropped.clone()]));
+        let _ = app.update(Message::Chat(chat::Action::Draft("here you go".into())));
+        std::fs::remove_file(&dropped).unwrap();
+        let _ = app.update(Message::Chat(chat::Action::Send));
+        let alert = app.alerts.current().expect("it says why");
+        assert!(
+            alert.detail.contains("can't be read any more"),
+            "{}",
+            alert.detail
+        );
+        assert!(posted(&mut commands).is_empty());
+        assert!(asked(&mut app).is_empty());
+        assert_eq!(app.server().chat.draft, "here you go");
+        assert_eq!(app.server().chat.attached.len(), 1);
+
+        // Signed out meanwhile: the same.
+        let _ = app.update(Message::ChatUnstageAll);
+        let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
+        app.server_mut().files_ready = false;
+        let _ = app.update(Message::Chat(chat::Action::Send));
+        assert!(posted(&mut commands).is_empty());
+        assert_eq!(app.server().chat.attached.len(), 1);
+        assert_eq!(
+            app.alerts.current().map(|alert| alert.detail.as_str()),
+            Some("Files go only to your collection account's TeamSpeak server, signed in.")
+        );
+    }
+
+    #[test]
+    fn a_box_holds_as_many_files_as_can_be_on_their_way() {
+        let (mut app, _id, _commands) = ready();
+        for _ in 0..chat_files::LISTED + 1 {
+            let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
+        }
+        assert_eq!(app.server().chat.attached.len(), chat_files::LISTED);
+        let alert = app.alerts.current().expect("the last is turned away");
+        assert!(
+            alert.detail.starts_with("A message can carry 20 files."),
+            "{}",
+            alert.detail
+        );
+        let _ = app.update(Message::Chat(chat::Action::Send));
+        assert_eq!(app.server().files.files().len(), chat_files::LISTED);
+        // While they are on their way, more can wait in the box but not go yet.
+        let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
+        let _ = app.update(Message::Chat(chat::Action::Send));
+        assert_eq!(app.server().chat.attached.len(), 1);
+        assert!(
+            app.alerts
+                .current()
+                .unwrap()
+                .detail
+                .contains("still on their way")
+        );
     }
 
     #[test]
@@ -13033,6 +13295,7 @@ mod chat_files_tests {
         let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
         assert!(asked(&mut app).is_empty());
         assert!(app.server().files.files().is_empty());
+        assert!(app.server().chat.attached.is_empty(), "nor does it wait");
         assert!(app.alerts.current().is_some(), "it says why");
     }
 
@@ -13074,6 +13337,7 @@ mod chat_files_tests {
         ));
 
         let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
+        let _ = app.update(Message::Chat(chat::Action::Send));
         let effects = asked(&mut app);
         let [chat_files::Effect::Ask { id: second, .. }] = effects.as_slice() else {
             panic!("room is asked for: {effects:?}");
@@ -13177,6 +13441,7 @@ mod chat_files_tests {
     fn a_signed_out_answer_ends_the_session() {
         let (mut app, id, _commands) = ready();
         let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
+        let _ = app.update(Message::Chat(chat::Action::Send));
         let effects = asked(&mut app);
         let [chat_files::Effect::Ask { id: file, .. }] = effects.as_slice() else {
             panic!();

@@ -32,7 +32,7 @@ const LOADING_H: f32 = 120.0;
 const CODE: TextStyle = TextStyle::new(11.5, 400.0).lh(17.0).mono();
 const CAPTION_NUMBERS: TextStyle = ty::CAPTION.features("'tnum' 1");
 
-fn glyph(kind: Kind) -> &'static rune::Icon {
+pub(super) fn glyph(kind: Kind) -> &'static rune::Icon {
     match kind {
         Kind::Image => &icons::FILE_IMAGE,
         Kind::Markdown | Kind::Text(None) => &icons::FILE_TEXT,
@@ -43,7 +43,7 @@ fn glyph(kind: Kind) -> &'static rune::Icon {
 }
 
 /// A file's name with its extension kept in view: a long name fades out before the dot.
-fn file_name(t: &Theme, name: &str) -> El {
+pub(super) fn file_name(t: &Theme, name: &str) -> El {
     let (stem, extension) = match name.rfind('.') {
         Some(dot) if dot > 0 && name.len() - dot <= 12 => name.split_at(dot),
         _ => (name, ""),

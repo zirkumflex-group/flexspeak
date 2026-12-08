@@ -658,7 +658,7 @@ fn execute(s: &mut App, tx: &mut Tx, task: Task) {
         Task::Copy(text) => tx.copy(text),
         Task::PickFiles => {
             let options = rune::FileDialogOptions {
-                title: "Send Files".into(),
+                title: "Add Files".into(),
                 ..Default::default()
             };
             tx.open_files(options, |s: &mut App, picked, tx| match picked {
