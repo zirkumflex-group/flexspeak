@@ -206,6 +206,9 @@ pub struct Incoming {
     pub sender: u16,
     /// The writer's uid as the server wrote it (base64); empty when it didn't say.
     pub uid: String,
+    /// The channel you were in when it came, as the connection knew it: the tree on screen can
+    /// be a step behind. 0 when it couldn't tell.
+    pub channel: u64,
     pub from: String,
     /// The other person's name, for a private message.
     pub peer: String,
@@ -387,6 +390,12 @@ impl Chat {
             self.filter = Filter::Only(Scope::Channel);
         }
         self.version += 1;
+    }
+
+    /// The connection dropped. Back in the same channel, you see what is said from then on, so
+    /// what was said meanwhile goes between the two, by its time, rather than ahead of both.
+    pub fn rejoin(&mut self) {
+        self.visit = self.next;
     }
 
     /// The channels you have left that still have something to read, oldest first.
@@ -736,9 +745,10 @@ impl Chat {
         }
         let fresh: Vec<Entry> = self.entries.drain(..).collect();
         // Lines are numbered again below; the stay in this channel still starts at its first.
+        // Lines read back from the backend take new numbers but sit ahead of it.
         let visit = fresh
             .iter()
-            .position(|entry| entry.id >= self.visit)
+            .position(|entry| entry.id >= self.visit && !matches!(entry.kept, Kept::Read(_)))
             .unwrap_or(fresh.len());
         for line in history.lines {
             let tab = match &line.scope {
@@ -1309,6 +1319,7 @@ mod tests {
             own: false,
             sender: 0,
             uid: String::new(),
+            channel: 0,
             from: from.to_owned(),
             text: text.to_owned(),
         }
@@ -1924,5 +1935,27 @@ mod tests {
             .collect();
         assert_eq!(chat.merge_kept(5, "Lobby", lines), MERGED);
         assert_eq!(chat.entries().next().unwrap().text, "line 50", "the newest");
+    }
+
+    #[test]
+    fn lines_missed_while_the_connection_was_down_go_between_by_their_time() {
+        let mut chat = Chat::default();
+        chat.enter(5, "Lobby");
+        chat.receive(incoming(Scope::Channel, "Theo", "before the drop"), "Lobby");
+        chat.entries.back_mut().unwrap().at -= 600;
+        chat.rejoin();
+        // A reconnect puts you back in the channel you were in.
+        chat.enter(5, "Lobby");
+        chat.receive(incoming(Scope::Channel, "Theo", "after"), "Lobby");
+        let lines = vec![
+            kept_line(1, 600, "Theo", "before the drop"),
+            kept_line(2, 60, "Ada", "while you were gone"),
+            kept_line(3, 0, "Theo", "after"),
+        ];
+        assert_eq!(chat.merge_kept(5, "Lobby", lines), 1);
+        assert_eq!(
+            texts(&chat),
+            ["before the drop", "while you were gone", "after"]
+        );
     }
 }

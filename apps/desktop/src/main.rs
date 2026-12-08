@@ -6231,8 +6231,10 @@ impl App {
                         .collect();
                 }
                 session.catalog_seen = false;
-                // Back, the channel is read again for what was said meanwhile.
+                // Back, the channel is read again for what was said meanwhile, which goes after
+                // what you saw before the drop.
                 session.share.set(false, 0, Instant::now());
+                session.chat.rejoin();
                 session.streaming.reset();
                 session.clear_client_details();
                 session.client_usage.clear();
@@ -6429,14 +6431,18 @@ impl App {
                 }
                 // A channel line goes to the shared history as the server sent it, so every
                 // app there sends the same words. Your own goes once the server sends it back.
-                let shared =
-                    (message.scope == chat::Scope::Channel && session.share.is_on()).then(|| {
-                        (
-                            message.uid.clone(),
-                            message.from.clone(),
-                            message.text.clone(),
-                        )
-                    });
+                // Not while the tree is behind where the connection says you are: the line would
+                // be kept for the channel you left.
+                let shared = (message.scope == chat::Scope::Channel
+                    && message.channel == session.chat.here
+                    && session.share.is_on())
+                .then(|| {
+                    (
+                        message.uid.clone(),
+                        message.from.clone(),
+                        message.text.clone(),
+                    )
+                });
                 arrived = session.chat.receive(message, &channel).cloned();
                 if let Some((uid, from, text)) = shared {
                     let key = chat_share::key();
@@ -7047,9 +7053,10 @@ impl App {
         {
             return Some("");
         }
+        // Its WebQuery may write the server's uid either way; both come from the same key.
         match self.chat_server.uid() {
             None => return Some(""),
-            Some(uid) if uid != session.state.server_uid6 => {
+            Some(uid) if uid != session.state.server_uid6 && uid != session.state.server_uid => {
                 return Some("not the server the backend keeps it for");
             }
             Some(_) => {}
@@ -11157,6 +11164,7 @@ mod tests {
             own: false,
             sender: 2,
             uid: String::new(),
+            channel: 1,
             from: "Mara".into(),
             peer: String::new(),
             text: card.announcement(),
@@ -11186,6 +11194,7 @@ mod tests {
             own,
             sender: 0,
             uid: String::new(),
+            channel: 1,
             from: from.into(),
             peer: "Mara".into(),
             text: text.into(),
@@ -11761,6 +11770,7 @@ mod shared_history_tests {
             own: false,
             sender,
             uid: uid.into(),
+            channel: 1,
             from: from.into(),
             peer: from.into(),
             text: text.into(),
@@ -12005,5 +12015,33 @@ mod shared_history_tests {
             tick(&mut app, chat_share::READ_DELAY),
             [chat_share::Effect::Read(2)]
         );
+    }
+
+    #[test]
+    fn the_backend_can_name_its_server_as_teamspeak_3_writes_the_uid() {
+        let (mut app, _id) = signed_in();
+        app.chat_server.reset();
+        let generation = app.chat_server.generation();
+        let _ = app.update(Message::ChatServerAnswer(
+            generation,
+            Ok(Some(ChatServer {
+                uid: "c2VydmVyLXRocmVl".into(),
+            })),
+        ));
+        let _ = tick(&mut app, Duration::ZERO);
+        assert!(app.server().share.is_on());
+    }
+
+    #[test]
+    fn a_line_from_a_channel_the_tree_doesnt_show_yet_stays_here() {
+        let (mut app, id) = sharing();
+        let client::Event::Chat(line) = said(3, "AQI=", "Theo", "gg", chat::Scope::Channel) else {
+            unreachable!()
+        };
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Chat(chat::Incoming { channel: 2, ..line }),
+        ));
+        assert_eq!(tick(&mut app, chat_share::SAVE_DELAY * 2), []);
     }
 }

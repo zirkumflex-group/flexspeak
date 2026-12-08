@@ -47,22 +47,8 @@ impl Server {
         path: &str,
         body: Option<&impl Serialize>,
     ) -> Result<T, Problem> {
-        let bytes = self.send(method, path, body).await?;
-        serde_json::from_slice(&bytes).map_err(|error| {
-            // Where it stopped, not serde's words: those can quote a value, such as a chat line.
-            tracing::warn!(
-                "The collection server's answer to {} doesn't parse: {:?} at line {} column {}",
-                route(path),
-                error.classify(),
-                error.line(),
-                error.column()
-            );
-            Problem {
-                error: problem::SERVER.into(),
-                message: "The collection server sent an answer this version can't read.".into(),
-                tries_left: None,
-            }
-        })
+        let (bytes, _) = self.send(method, path, body).await?;
+        parse(path, &bytes)
     }
 
     /// A call whose answer has no body (204).
@@ -75,12 +61,14 @@ impl Server {
         self.send(method, path, body).await.map(drop)
     }
 
+    /// The answer's body, and the time by the server's clock when it answered, in Unix
+    /// milliseconds, if it said.
     async fn send(
         &self,
         method: Method,
         path: &str,
         body: Option<&impl Serialize>,
-    ) -> Result<Vec<u8>, Problem> {
+    ) -> Result<(Vec<u8>, Option<i64>), Problem> {
         let mut request = client()?
             .request(method, self.url(path))
             .header(header::ACCEPT, "application/json")
@@ -105,12 +93,18 @@ impl Server {
             offline(describe(&error))
         })?;
         let status = response.status();
+        let date = response
+            .headers()
+            .get(header::DATE)
+            .and_then(|date| date.to_str().ok())
+            .and_then(|date| chrono::DateTime::parse_from_rfc2822(date).ok())
+            .map(|date| date.timestamp_millis());
         let bytes = response
             .bytes()
             .await
             .map_err(|error| offline(describe(&error.without_url())))?;
         if status.is_success() {
-            Ok(bytes.to_vec())
+            Ok((bytes.to_vec(), date))
         } else {
             Err(problem_from(status, &bytes))
         }
@@ -245,6 +239,10 @@ impl Server {
 
     /// What the backend keeps of a channel there, oldest first. `identity` is the one you're
     /// connected with, by its uid as the server shows it.
+    ///
+    /// The lines are dated by this computer's clock, so they compare with lines seen said here:
+    /// the backend dates them by its own, and a clock set minutes off would put them out of
+    /// order and fail to match.
     pub async fn chat_lines(
         &self,
         channel: u64,
@@ -254,7 +252,15 @@ impl Server {
             "/v1/chat/lines?channel={channel}&identity={}",
             query_value(identity)
         );
-        self.call(Method::GET, &path, None::<&()>).await
+        let (bytes, date) = self.send(Method::GET, &path, None::<&()>).await?;
+        let mut lines: api::ChatLines = parse(&path, &bytes)?;
+        let ahead = date.map_or(0, |date| {
+            clock_ahead(date, chrono::Utc::now().timestamp_millis())
+        });
+        for line in &mut lines.lines {
+            line.at -= ahead;
+        }
+        Ok(lines)
     }
 
     /// Lines seen said in a channel there, for the backend to keep.
@@ -323,6 +329,34 @@ fn client() -> Result<reqwest::Client, Problem> {
         .read_timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| offline(format!("Cannot start an HTTPS client: {error}")))
+}
+
+/// An answer's body as `T`, or a problem saying it couldn't be read.
+fn parse<T: DeserializeOwned>(path: &str, bytes: &[u8]) -> Result<T, Problem> {
+    serde_json::from_slice(bytes).map_err(|error| {
+        // Where it stopped, not serde's words: those can quote a value, such as a chat line.
+        tracing::warn!(
+            "The collection server's answer to {} doesn't parse: {:?} at line {} column {}",
+            route(path),
+            error.classify(),
+            error.line(),
+            error.column()
+        );
+        Problem {
+            error: problem::SERVER.into(),
+            message: "The collection server sent an answer this version can't read.".into(),
+            tries_left: None,
+        }
+    })
+}
+
+/// How far the server's clock is ahead of this computer's (behind when negative), in
+/// milliseconds, from the time an answer gave (`date`) and the time here when it came (`now`).
+/// An answer's time is to the second and takes a moment to arrive, so a few seconds either way
+/// count as none.
+fn clock_ahead(date: i64, now: i64) -> i64 {
+    let ahead = date - now;
+    if ahead.abs() < 5_000 { 0 } else { ahead }
 }
 
 /// A path without its query, for the log.
@@ -471,6 +505,16 @@ pub fn write_session(path: &Path, token: Option<&str>) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backend_clock_minutes_off_is_allowed_for() {
+        let date = chrono::DateTime::parse_from_rfc2822("Tue, 08 Dec 2026 16:30:12 GMT")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(clock_ahead(date, date - 180_000), 180_000);
+        assert_eq!(clock_ahead(date, date + 600_000), -600_000);
+        assert_eq!(clock_ahead(date, date + 1_500), 0, "an answer's trip");
+    }
 
     #[test]
     fn the_servers_own_problem_comes_through() {

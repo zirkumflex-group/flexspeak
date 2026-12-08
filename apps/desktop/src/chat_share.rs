@@ -63,7 +63,8 @@ enum Lookup {
     #[default]
     Unknown,
     Asking,
-    /// The backend keeps the channels of the server with this uid, as TeamSpeak 6 writes it.
+    /// The backend keeps the channels of the server with this uid, as its WebQuery writes it:
+    /// the way TeamSpeak 6 writes uids, or 3.
     Known(String),
     /// It named none, or couldn't be asked: ask again from then.
     Again(Instant),
@@ -143,6 +144,8 @@ pub struct Share {
     waiting: Vec<Line>,
     /// When the waiting lines go.
     send_at: Option<Instant>,
+    /// After a save that failed for now, none goes before this, whatever else happens.
+    retry_at: Option<Instant>,
     /// Lines on their way, in the order sent.
     sending: Vec<Line>,
 }
@@ -270,7 +273,7 @@ impl Share {
             return;
         }
         if !self.waiting.is_empty() {
-            self.send_at = Some(now);
+            self.send_at = Some(self.retry_at.map_or(now, |at| at.max(now)));
         }
         self.read = Some(Read::new(channel, now + READ_DELAY));
     }
@@ -399,7 +402,8 @@ impl Share {
                         let mut lines = sent;
                         lines.append(&mut self.waiting);
                         self.waiting = lines;
-                        self.send_at = Some(now + RETRY);
+                        self.retry_at = Some(now + RETRY);
+                        self.send_at = self.retry_at;
                     }
                     Err(problem) => {
                         outcome.signed_out = problem.error == problem::SIGNED_OUT;
@@ -697,6 +701,9 @@ mod tests {
         );
         assert_eq!(outcome.kept, []);
         assert_eq!(share.tick(now + SAVE_DELAY * 2), [], "waits to try again");
+        // Coming into another channel sends what waits at once, but not before the wait is over.
+        share.entered(6, now + SAVE_DELAY * 2);
+        assert!(saved(&share.tick(now + SAVE_DELAY * 2 + READ_DELAY)).is_empty());
         assert_eq!(
             saved(&share.tick(now + SAVE_DELAY + RETRY)),
             [(5, vec!["one".to_owned(), "two".to_owned()])]

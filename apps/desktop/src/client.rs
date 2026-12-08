@@ -1810,7 +1810,10 @@ async fn run_connection(
                                 let uid = invoker.uid.as_ref()
                                     .or_else(|| state.clients.get(&invoker.id).and_then(|client| client.uid.as_ref()))
                                     .map_or_else(String::new, |uid| uid_text(&uid.0));
-                                let _ = events.try_send(Event::Chat(crate::chat::Incoming { scope, own, sender: invoker.id.0, uid, from, peer, text: message.clone() }));
+                                // Where you are as of this batch, which the tree on screen may not
+                                // show yet if its update was dropped on the way.
+                                let channel = state.clients.get(&state.own_client).map_or(0, |client| client.channel.0);
+                                let _ = events.try_send(Event::Chat(crate::chat::Incoming { scope, own, sender: invoker.id.0, uid, channel, from, peer, text: message.clone() }));
                                 continue;
                             }
                             if let BookEvent::PropertyAdded { id: PropertyId::ConnectionClientData(id), .. }
