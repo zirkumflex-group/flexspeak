@@ -33,6 +33,8 @@ pub const LISTED: usize = 20;
 const RETRIES: [u64; 5] = [1, 2, 4, 8, 16];
 /// The longest one chunk may take, about 14 KB a second.
 const CHUNK_TIME: Duration = Duration::from_secs(300);
+/// How long a file stays at hand once its line is posted, in case the server refuses the line.
+const REFUSAL: Duration = Duration::from_secs(60);
 
 /// Where a file's bytes come from.
 #[derive(Debug, Clone)]
@@ -125,6 +127,8 @@ pub enum Failure {
 pub struct Queue {
     files: Vec<Outgoing>,
     next: u64,
+    /// Files whose lines were just posted, and when: one whose line is refused comes back.
+    posted: Vec<(Outgoing, Instant)>,
 }
 
 impl Drop for Queue {
@@ -293,9 +297,25 @@ impl Queue {
         }
     }
 
-    /// Its line was posted: the file is done.
-    pub fn posted(&mut self, id: u64) {
-        self.files.retain(|file| file.id != id);
+    /// Its line was handed to the server: the file is done, unless the server refuses the line
+    /// (see [`Queue::refused`]).
+    pub fn posted(&mut self, id: u64, now: Instant) {
+        self.posted
+            .retain(|(_, at)| now.saturating_duration_since(*at) < REFUSAL);
+        if let Some(at) = self.files.iter().position(|file| file.id == id) {
+            let file = self.files.remove(at);
+            self.posted.push((file, now));
+        }
+    }
+
+    /// The server refused a posted file's line: the file is listed again, held for this
+    /// reason, with its link to copy.
+    pub fn refused(&mut self, id: u64, why: String) {
+        if let Some(at) = self.posted.iter().position(|(file, _)| file.id == id) {
+            let (mut file, _) = self.posted.remove(at);
+            file.state = State::Held(why);
+            self.files.push(file);
+        }
     }
 
     /// Its line couldn't be posted, for this reason; the link stays to be copied.
@@ -354,18 +374,37 @@ pub fn message(name: &str, size: u64, link: &str, expires_at: i64) -> String {
             format!(", kept until {}", when.format("%-d %b"))
         });
     let tail = format!(" ({}{until}) {link}", size_text(size));
-    // `[URL]` and `[/URL]` go around the link when it is sent.
-    let room = chat::MAX_BYTES.saturating_sub(tail.len() + 11);
-    let name = if name.len() <= room {
-        name.to_owned()
-    } else {
-        let mut end = room.saturating_sub('…'.len_utf8());
-        while !name.is_char_boundary(end) {
-            end -= 1;
+    // Brackets in a name would read as BBCode in TeamSpeak's clients.
+    let name: String = name
+        .chars()
+        .map(|c| match c {
+            '[' => '(',
+            ']' => ')',
+            c => c,
+        })
+        .collect();
+    let mut room = chat::MAX_BYTES.saturating_sub(tail.len());
+    loop {
+        let line = format!("{}{tail}", shorten(&name, room));
+        // `[URL]` and `[/URL]` go around each address when it is sent, one in the name too.
+        let tagged = line.len() + 11 * chat::links(&line).len();
+        if tagged <= chat::MAX_BYTES || room == 0 {
+            return line;
         }
-        format!("{}…", &name[..end])
-    };
-    format!("{name}{tail}")
+        room = room.saturating_sub(tagged - chat::MAX_BYTES);
+    }
+}
+
+/// A name cut to at most `room` bytes, ending in an ellipsis when it was cut.
+fn shorten(name: &str, room: usize) -> String {
+    if name.len() <= room {
+        return name.to_owned();
+    }
+    let mut end = room.saturating_sub('…'.len_utf8());
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &name[..end])
 }
 
 /// A size as people read it: 812 KB, 12.3 MB, 4.1 GB.
@@ -688,7 +727,7 @@ mod tests {
             "{text}"
         );
         assert!(queue.next().is_none(), "not before it's posted");
-        queue.posted(first);
+        queue.posted(first, Instant::now());
 
         // The next goes to its own conversation.
         let Some(Effect::Ask { id, .. }) = queue.next() else {
@@ -700,7 +739,39 @@ mod tests {
             panic!();
         };
         assert_eq!(to, chat::Scope::Server);
-        queue.posted(second);
+        queue.posted(second, Instant::now());
+        assert!(queue.files().is_empty());
+    }
+
+    #[test]
+    fn a_posted_file_whose_line_is_refused_comes_back_for_a_minute() {
+        let now = Instant::now();
+        let mut queue = Queue::default();
+        let posted = |queue: &mut Queue, name: &str, at: Instant| {
+            let id = add(queue, name, 10);
+            queue.next();
+            queue.asked(id, Ok(room()));
+            assert!(matches!(queue.sent(id, Ok(())), Some(Effect::Post { .. })));
+            queue.posted(id, at);
+            id
+        };
+        let a = posted(&mut queue, "a.zip", now);
+        assert!(queue.files().is_empty());
+        queue.refused(a, "The server didn't take its line.".into());
+        let [file] = queue.files() else {
+            panic!("listed again");
+        };
+        assert_eq!(
+            file.state,
+            State::Held("The server didn't take its line.".into())
+        );
+        assert_eq!(file.link(), Some("https://files.example/share#secret"));
+        queue.cancel(a);
+
+        // Past the minute it's gone for good: a refusal then is someone else's line.
+        let b = posted(&mut queue, "b.zip", now);
+        let _ = posted(&mut queue, "c.zip", now + REFUSAL);
+        queue.refused(b, "The server didn't take its line.".into());
         assert!(queue.files().is_empty());
     }
 
@@ -860,6 +931,16 @@ mod tests {
         assert!(text.contains('…'));
         // The link is tagged for TeamSpeak's own clients.
         assert!(sent.ends_with(&format!("[URL]{link}[/URL]")), "{sent}");
+
+        // A name that is an address gets tags too, and still leaves the link whole.
+        let address = format!("www.example.{}", "a".repeat(1000));
+        let sent = chat::outgoing(&message(&address, 10, link, expires)).unwrap();
+        assert!(sent.len() <= chat::MAX_BYTES, "{} bytes", sent.len());
+        assert!(sent.starts_with("[URL]www.example.aaa"), "{sent}");
+        assert!(sent.ends_with(&format!("[URL]{link}[/URL]")), "{sent}");
+        // Brackets would be BBCode.
+        let text = message("[1080p] raid.mkv", 10, link, expires);
+        assert!(text.starts_with("(1080p) raid.mkv (10 B"), "{text}");
     }
 
     #[test]

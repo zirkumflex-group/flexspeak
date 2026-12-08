@@ -36,7 +36,7 @@ impl std::fmt::Debug for WebQuery {
     }
 }
 
-/// Zirkumflex Files, where the files sent in channel chat go.
+/// Zirkumflex Files, where the files sent in chat go.
 #[derive(Clone)]
 pub struct ChatFiles {
     /// Files' address, such as `https://files.zirkumflex.io`; with `socket`, only a name.
@@ -78,7 +78,7 @@ pub struct Config {
     /// Where saved channel chat checks who is in which channel. Without it the chat calls
     /// answer 404 and everything else works.
     pub webquery: Option<WebQuery>,
-    /// Where files sent in channel chat go. Without it `chat/files` answers 404.
+    /// Where files sent in chat go. Without it `chat/files` answers 404.
     pub chat_files: Option<ChatFiles>,
 }
 

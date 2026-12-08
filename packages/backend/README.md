@@ -63,6 +63,8 @@ Keep the key out of the container where you can: let a proxy on the host listen 
 
 On the same server, a file sent in chat (to the channel, the whole server or one person) goes to Zirkumflex Files, and the chat gets a link to it. The app asks `POST /v1/chat/files` for room, with the same check as reading lines (an identity linked to the account, in the channel the app is in now). The backend asks Files for room (`POST /api/v1/chat/uploads`, with the chat service key and the account's id), and the app sends the bytes straight to Files with the upload token that comes back. Files keeps a chat file 7 days in a room of its own, the oldest finished ones going first when it is full.
 
+`GET /v1/chat/server` says `"files": true` while `CHAT_FILES_URL` is set, and the app offers to send files only then, so an app released before the backend has Files offers none.
+
 Each account may ask for room for 500 files and `CHAT_FILES_DAILY_GB` GB in a day, and for 20 files a minute. Room Files refuses doesn't count. A full room answers 507 `full`, Files being away 503. Without `CHAT_FILES_URL`, the call answers 404.
 
 As with the WebQuery, keep the key out of the container: a proxy on the host listens on a Unix socket, passes only `POST /api/v1/chat/uploads` and adds the key itself. Mount that socket's folder, readable by user 10001, and set `CHAT_FILES_SOCKET` with a URL such as `http://files-chat`. The backend never sees a file's bytes, and logs neither its name nor the upload token or link.

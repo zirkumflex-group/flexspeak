@@ -1815,7 +1815,7 @@ fn panel(s: &App, t: &Theme, k: &Kit, docked: bool) -> El {
                 .child(lines)
                 .children(fresh(s, t, layout)),
         )
-        .children(uploads(s, t))
+        .children(uploads(s, t, k))
         .child(composer(s, t, k, &head));
     if !s.server().files_ready {
         return panel;
@@ -1900,20 +1900,36 @@ fn drop_target(t: &Theme) -> El {
         )
 }
 
+/// How tall the list of files on their way grows before it scrolls: about four files, so the
+/// message box and some of the conversation stay in a small window.
+const UPLOADS_HEIGHT: f32 = 200.0;
+
 /// The files on their way from this server's chat, over the message box, oldest first, under a
 /// hairline that keeps them apart from what was said.
-fn uploads(s: &App, t: &Theme) -> Option<El> {
+fn uploads(s: &App, t: &Theme, k: &Kit) -> Option<El> {
     let files = s.server().files.files();
     (!files.is_empty()).then(|| {
         col()
             .key("chat-files")
-            .role("list")
-            .label("Files being sent")
             .w_full()
             .px(12.0)
             .pt(8.0)
             .child(divider(t).mb(4.0))
-            .children(files.iter().map(|file| upload(t, file)))
+            .child(
+                k.scroll_bar(
+                    col()
+                        .key("chat-files-scroll")
+                        .role("list")
+                        .label("Files being sent")
+                        .w_full()
+                        .max_h(UPLOADS_HEIGHT)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .scroll_edge_fade(8.0)
+                        .children(files.iter().map(|file| upload(t, file))),
+                ),
+            )
     })
 }
 

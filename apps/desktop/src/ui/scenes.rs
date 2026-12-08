@@ -382,7 +382,9 @@ pub const SCENES: &[Scene] = &[
     ("chat-mention", chat_mention),
     ("chat-files", chat_files),
     ("chat-files-light", chat_files_light),
+    ("chat-files-many", chat_files_many),
     ("chat-files-drop", chat_files_drop),
+    ("chat-files-drop-light", chat_files_drop_light),
     ("chat-mention-light", chat_mention_light),
     ("chat-mention-feed", chat_mention_feed),
     ("chat-drafts", chat_drafts),
@@ -1344,7 +1346,7 @@ fn chat_files(s: &mut App) {
         turned,
         Err(flexspeak_api::Problem {
             error: flexspeak_api::problem::SLOW_DOWN.into(),
-            message: "Files sent in a day can come to 50 GB, and 41.2 GB went in the last day.                       Wait a while or send a smaller file."
+            message: "Files sent in a day can come to 50 GB, and 41.2 GB went in the last day. Wait a while or send a smaller file."
                 .into(),
             tries_left: None,
         }),
@@ -1359,11 +1361,52 @@ fn chat_files_light(s: &mut App) {
     s.appearance.scheme = settings::ColorScheme::Light;
 }
 
+/// As many files as the list takes, one on its way: the list scrolls and the message box stays.
+/// Snap it short, `--size 1040x560`.
+fn chat_files_many(s: &mut App) {
+    use crate::chat_files::{LISTED, Source};
+    chat_tabs(s);
+    let session = s.server_mut();
+    session.files_ready = true;
+    let files = &mut session.files;
+    let mut first = None;
+    for n in 1..=LISTED {
+        let name = format!("raid-{n:02}.png");
+        let id = files
+            .add(
+                chat::Scope::Channel,
+                1,
+                Source::Path(name.clone().into()),
+                name,
+                1_200_000 + n as u64 * 37_000,
+            )
+            .unwrap_or_default();
+        first.get_or_insert(id);
+    }
+    let first = first.unwrap_or_default();
+    files.next();
+    files.asked(
+        first,
+        Ok(flexspeak_api::ChatFile {
+            upload_url: "https://files.zirkumflex.io/api/v1/chat/uploads/1".into(),
+            upload_token: String::new(),
+            link: "https://files.zirkumflex.io/share#1".into(),
+            expires_at: 0,
+        }),
+    );
+    files.progress(first, 700_000, Some(2_100_000.0));
+}
+
 /// Files dragged over the chat on the backend's server.
 fn chat_files_drop(s: &mut App) {
     chat_tabs(s);
     s.server_mut().files_ready = true;
     s.ui.chat_drop = true;
+}
+
+fn chat_files_drop_light(s: &mut App) {
+    chat_files_drop(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// Settings › Chat with Clear History pressed once. History is low on the page, and the panel

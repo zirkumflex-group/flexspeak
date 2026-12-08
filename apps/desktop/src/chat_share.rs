@@ -63,9 +63,12 @@ enum Lookup {
     #[default]
     Unknown,
     Asking,
-    /// The backend keeps the channels of the server with this uid, as its WebQuery writes it:
-    /// the way TeamSpeak 6 writes uids, or 3.
-    Known(String),
+    /// The backend keeps the channels of the server with this uid, as its WebQuery writes it
+    /// (the way TeamSpeak 6 writes uids, or 3), and takes files sent there if `files`.
+    Known {
+        uid: String,
+        files: bool,
+    },
     /// It named none, or couldn't be asked: ask again from then.
     Again(Instant),
 }
@@ -78,9 +81,14 @@ impl Server {
     /// The uid of the server whose channels the backend keeps, once it has named one.
     pub fn uid(&self) -> Option<&str> {
         match &self.state {
-            Lookup::Known(uid) => Some(uid),
+            Lookup::Known { uid, .. } => Some(uid),
             _ => None,
         }
+    }
+
+    /// Whether the backend takes files sent in that server's chat.
+    pub fn files(&self) -> bool {
+        matches!(self.state, Lookup::Known { files: true, .. })
     }
 
     /// Forgets what the backend said, as signing in or out does.
@@ -96,7 +104,7 @@ impl Server {
             && match self.state {
                 Lookup::Unknown => true,
                 Lookup::Again(at) => now >= at,
-                Lookup::Asking | Lookup::Known(_) => false,
+                Lookup::Asking | Lookup::Known { .. } => false,
             };
         if due {
             self.state = Lookup::Asking;
@@ -116,9 +124,13 @@ impl Server {
             return false;
         }
         let (state, ended) = match answer {
-            Ok(Some(server)) if !server.uid.trim().is_empty() => {
-                (Lookup::Known(server.uid.trim().to_owned()), false)
-            }
+            Ok(Some(server)) if !server.uid.trim().is_empty() => (
+                Lookup::Known {
+                    uid: server.uid.trim().to_owned(),
+                    files: server.files,
+                },
+                false,
+            ),
             Ok(_) => (Lookup::Again(now + ASK_AGAIN), false),
             Err(problem) if problem.error == problem::SIGNED_OUT => (Lookup::Unknown, true),
             Err(problem) if passing(&problem) => (Lookup::Again(now + RETRY), false),
@@ -498,14 +510,19 @@ mod tests {
         assert!(!server.answer(generation, Ok(None), now));
         assert!(!server.due(true, now + ASK_AGAIN - Duration::from_secs(1)));
         assert!(server.due(true, now + ASK_AGAIN));
-        let uid = ChatServer { uid: "abc=".into() };
+        let uid = ChatServer {
+            uid: "abc=".into(),
+            files: true,
+        };
         assert!(!server.answer(generation, Ok(Some(uid.clone())), now));
         assert_eq!(server.uid(), Some("abc="));
+        assert!(server.files());
         assert!(!server.due(true, now + ASK_AGAIN * 10), "known");
 
         // Signing out forgets it, and an answer from before is dropped.
         server.reset();
         assert_eq!(server.uid(), None);
+        assert!(!server.files());
         assert!(!server.answer(generation, Ok(Some(uid)), now));
         assert_eq!(server.uid(), None);
         assert!(server.due(true, now));

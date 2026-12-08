@@ -1,4 +1,4 @@
-//! Zirkumflex Files, which keeps the files sent in channel chat. The backend asks it for room
+//! Zirkumflex Files, which keeps the files sent in chat. The backend asks it for room
 //! for each one (`POST /api/v1/chat/uploads`, with the chat service key), and the app sends the
 //! bytes there itself with the upload token that comes back.
 

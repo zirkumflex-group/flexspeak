@@ -185,7 +185,8 @@ async fn the_server_is_named_by_its_uid_to_people_signed_in() {
     let (session, _) = server.sign_in("sam@example.com").await;
     let answer = server.get("/v1/chat/server", &session).await;
     assert_eq!(answer.status, StatusCode::OK);
-    assert_eq!(answer.body, json!({ "uid": SERVER_UID }));
+    // Without Files behind it, it takes no files, and the app offers none.
+    assert_eq!(answer.body, json!({ "uid": SERVER_UID, "files": false }));
     let signed_out = server
         .send(axum::http::Method::GET, "/v1/chat/server", None, None, None)
         .await;
@@ -480,7 +481,7 @@ async fn deleting_an_account_removes_what_its_identities_said() {
     );
 }
 
-// Files sent in channel chat.
+// Files sent in chat.
 
 /// Zirkumflex Files as the test says: what it was asked for, and whether it refuses.
 #[derive(Default)]
@@ -530,6 +531,9 @@ async fn a_file_gets_room_on_files_for_someone_in_the_channel() {
     let (server, fake, files) = setup_files(50);
     let sam = person(&server, "sam@example.com").await;
     fake.set(&[(&sam.uid6, "Sam", 5)]);
+    // The app offers files only where the backend says it takes them.
+    let named = server.get("/v1/chat/server", &sam.session).await;
+    assert_eq!(named.body, json!({ "uid": SERVER_UID, "files": true }));
 
     let room = send_file(&server, &sam, 5, " clip.mp4 ", 5_000_000).await;
     assert_eq!(room.status, StatusCode::OK, "{:?}", room.body);

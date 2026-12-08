@@ -6671,8 +6671,13 @@ impl App {
                 }
             }
             client::Event::Warning { source, detail } => {
-                if source == Source::Chat {
-                    session.chat.refused(tabs);
+                // A file's refused line lists the file again, so its link isn't lost.
+                if source == Source::Chat
+                    && let Some(file) = session.chat.refused(tabs)
+                {
+                    session
+                        .files
+                        .refused(file, "The server didn't take its line.".into());
                 }
                 // A refused change must not keep showing as ticked.
                 if matches!(source, Source::Groups | Source::Flood)
@@ -7191,11 +7196,12 @@ impl App {
         } else {
             None
         };
+        let files = self.chat_server.files();
         for index in 0..self.sessions.len() {
             let backend = self.backend_blocked(&self.sessions[index], key.as_ref());
             let blocked = self.share_blocked(&self.sessions[index], backend);
             let session = &mut self.sessions[index];
-            session.files_ready = backend.is_none();
+            session.files_ready = files && backend.is_none();
             let here = session.chat.here;
             session.share.set(blocked.is_none(), here, now);
             // Whether it's on, or why not, when that changes; a moment's wait isn't news.
@@ -7340,10 +7346,10 @@ impl App {
                 channel,
                 text,
             } => {
-                let posted = self.post_chat_file(id, &to, channel, &text);
+                let posted = self.post_chat_file(id, file, &to, channel, &text);
                 if let Some(session) = self.session_mut(id) {
                     match posted {
-                        Ok(()) => session.files.posted(file),
+                        Ok(()) => session.files.posted(file, Instant::now()),
                         Err(why) => {
                             tracing::info!(
                                 target: "flexspeak::chat",
@@ -7480,6 +7486,7 @@ impl App {
     fn post_chat_file(
         &mut self,
         id: hub::SessionId,
+        file: u64,
         to: &chat::Scope,
         channel: u64,
         text: &str,
@@ -7508,12 +7515,10 @@ impl App {
         if !self.send_to(id, client::Command::Chat(target, tagged.clone())) {
             return Err("The connection is busy.");
         }
-        // Refused, the line goes back in the box, to send again.
+        // Refused, the line lists the file again.
         if let Some(session) = self.session_mut(id) {
             let now = Instant::now();
-            session
-                .chat
-                .sent_as(to.clone(), &tagged, text.to_owned(), now);
+            session.chat.sent_file(to.clone(), &tagged, file, now);
         }
         Ok(())
     }
@@ -12122,6 +12127,7 @@ mod shared_history_tests {
             generation,
             Ok(Some(ChatServer {
                 uid: SERVER6.into(),
+                files: false,
             })),
         ));
         (app, id)
@@ -12415,6 +12421,7 @@ mod shared_history_tests {
             generation,
             Ok(Some(ChatServer {
                 uid: "c2VydmVyLXRocmVl".into(),
+                files: false,
             })),
         ));
         let _ = tick(&mut app, Duration::ZERO);
@@ -12447,6 +12454,15 @@ mod chat_files_tests {
     /// Connected as "Me" to the backend's server, signed in with that identity linked, in the
     /// Lobby (channel 1): files can be sent.
     fn ready() -> (App, hub::SessionId, mpsc::Receiver<client::Command>) {
+        let ready = on_the_backends_server(true);
+        assert!(ready.0.server().files_ready);
+        ready
+    }
+
+    /// The same, with a backend that says whether it takes files.
+    fn on_the_backends_server(
+        files: bool,
+    ) -> (App, hub::SessionId, mpsc::Receiver<client::Command>) {
         let (mut app, mut commands) = collecting(true);
         let me = app.monster.me.take();
         app.monster
@@ -12462,10 +12478,10 @@ mod chat_files_tests {
             generation,
             Ok(Some(ChatServer {
                 uid: SERVER6.into(),
+                files,
             })),
         ));
         let _ = app.chat_share_tick(Instant::now());
-        assert!(app.server().files_ready);
         while commands.try_recv().is_ok() {}
         (app, id, commands)
     }
@@ -12578,6 +12594,53 @@ mod chat_files_tests {
         assert!(asked(&mut app).is_empty());
         assert!(app.server().files.files().is_empty());
         assert!(app.alerts.current().is_some(), "it says why");
+    }
+
+    /// A backend that takes no files, or one from before them, still shares the history, but
+    /// nothing offers to send a file or sends one.
+    #[test]
+    fn a_backend_that_takes_no_files_is_sent_none() {
+        let (mut app, _id, _commands) = on_the_backends_server(false);
+        assert!(!app.server().files_ready);
+        assert_eq!(app.server().share_logged, "on", "history is shared");
+        let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
+        let _ = app.update(Message::ChatFiles(vec![std::env::temp_dir()]));
+        assert!(asked(&mut app).is_empty());
+        assert!(app.server().files.files().is_empty());
+    }
+
+    /// The server refuses a file's line while something else is being written: the writing
+    /// stays in the box, and the file is listed again with its link to copy.
+    #[test]
+    fn a_refused_file_line_lists_the_file_again() {
+        let (mut app, id, mut commands) = ready();
+        let file = pasted(&mut app, id);
+        let _ = app.update(Message::Chat(chat::Action::Draft("still typing".into())));
+        let _ = app.update(Message::ChatFileSent(id, file, Ok(())));
+        assert_eq!(posted(&mut commands).len(), 1);
+        assert!(
+            app.server().files.files().is_empty(),
+            "done, as far as anyone knows"
+        );
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Warning {
+                source: Source::Chat,
+                detail: "Message not sent: insufficient client permissions".into(),
+            },
+        ));
+        assert_eq!(app.server().chat.draft, "still typing");
+        let [out] = app.server().files.files() else {
+            panic!("listed again");
+        };
+        assert_eq!(
+            out.state,
+            chat_files::State::Held("The server didn't take its line.".into())
+        );
+        assert!(matches!(
+            app.update(Message::ChatFileCopy(file)),
+            Task::Copy(link) if link == "https://files.example/share#secret"
+        ));
     }
 
     #[test]

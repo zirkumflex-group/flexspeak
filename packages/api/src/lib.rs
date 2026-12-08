@@ -27,7 +27,7 @@
 //! | `POST /v1/caffeine` | [`CaffeineQuery`] | [`CaffeineLevels`]; hidden people are left out |
 //! | `GET /v1/settings` | | [`SyncedSettings`]; 404 if nothing was saved yet |
 //! | `PUT /v1/settings` | [`PutSettings`] | [`SettingsSaved`]; 409 `conflict` if another computer saved first |
-//! | `GET /v1/chat/server` | | [`ChatServer`]; 404 if this backend keeps no channel chat |
+//! | `GET /v1/chat/server` | | [`ChatServer`], with whether it takes files; 404 if this backend keeps no channel chat |
 //! | `GET /v1/chat/lines?channel=…&identity=…` | | [`ChatLines`], oldest first; 403 `absent` unless that identity is yours and in that channel |
 //! | `POST /v1/chat/lines` | [`SaveChatLines`] | [`ChatSaved`]; 403 `absent` as above |
 //! | `POST /v1/chat/files` | [`NewChatFile`] | [`ChatFile`]; 403 `absent` as above, 429 `slow_down` past the day's allowance, 507 `full` while the room for chat files is taken; 404 if this backend takes no chat files |
@@ -86,6 +86,8 @@
 //! On the same server, a file sent in chat (to the channel, the whole server or one person)
 //! goes to Zirkumflex Files, and the chat gets a link to it that anyone can open in a browser,
 //! plain TeamSpeak users included.
+//!
+//! The app offers to send files only where [`ChatServer::files`] says the backend takes them.
 //!
 //! 1. The app asks for room with [`NewChatFile`]. The identity must be linked and in the
 //!    channel it names now, as for reading lines, and the file must fit the account's
@@ -438,6 +440,10 @@ pub struct ChatServer {
     /// Its uid as TeamSpeak 6 writes it: base64 of the SHA-256 of its public key as TeamSpeak
     /// writes that (`EccKeyPubP256::to_ts`).
     pub uid: String,
+    /// Whether it takes files sent in chat ([`NewChatFile`]). A backend from before files
+    /// leaves it out: it takes none.
+    #[serde(default)]
+    pub files: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

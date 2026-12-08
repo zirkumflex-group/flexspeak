@@ -167,7 +167,7 @@ CREATE TABLE IF NOT EXISTS chat_claims (
 CREATE INDEX IF NOT EXISTS chat_claims_by_line ON chat_claims (line, claimant);
 CREATE INDEX IF NOT EXISTS chat_claims_by_time ON chat_claims (at);
 
--- Room asked of Zirkumflex Files for files sent in channel chat (chat.rs), to hold each account
+-- Room asked of Zirkumflex Files for files sent in chat (chat.rs), to hold each account
 -- to its allowance for a day; the files themselves are on Files. Kept a day.
 CREATE TABLE IF NOT EXISTS chat_files (
     id INTEGER PRIMARY KEY,

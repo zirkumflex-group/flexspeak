@@ -64,7 +64,10 @@ pub async fn server(State(state): State<AppState>, _caller: Caller) -> ApiResult
         .server_uid(state.now())
         .await
         .map_err(unavailable)?;
-    Ok(Json(ChatServer { uid }))
+    Ok(Json(ChatServer {
+        uid,
+        files: state.files.is_some(),
+    }))
 }
 
 pub async fn lines(
