@@ -166,6 +166,17 @@ CREATE TABLE IF NOT EXISTS chat_claims (
 );
 CREATE INDEX IF NOT EXISTS chat_claims_by_line ON chat_claims (line, claimant);
 CREATE INDEX IF NOT EXISTS chat_claims_by_time ON chat_claims (at);
+
+-- Room asked of Zirkumflex Files for files sent in channel chat (chat.rs), to hold each account
+-- to its allowance for a day; the files themselves are on Files. Kept a day.
+CREATE TABLE IF NOT EXISTS chat_files (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    -- Unix seconds.
+    at INTEGER NOT NULL,
+    bytes INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_files_by_user ON chat_files (user_id, at);
 "#;
 
 /// Opens (and if need be creates) the database in `dir`, moving it to its new name first.
