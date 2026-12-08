@@ -1,7 +1,9 @@
-//! The Flexspeak backend: accounts and sign-in, linked TeamSpeak identities, settings sync, and
-//! the Monster collection (the cans people add, the cards they roll, the leaderboard). Every
-//! call it answers is specified in the `flexspeak_api` crate.
+//! The Flexspeak backend: accounts and sign-in, linked TeamSpeak identities, settings sync, the
+//! Monster collection (the cans people add, the cards they roll, the leaderboard), and the saved
+//! chat of one TeamSpeak server's channels. Every call it answers is specified in the
+//! `flexspeak_api` crate.
 
+mod chat;
 pub mod config;
 mod db;
 mod error;
@@ -13,6 +15,7 @@ mod passkey;
 mod secret;
 mod settings;
 mod shelf;
+pub mod teamspeak;
 
 use std::{
     collections::HashMap,
@@ -63,6 +66,16 @@ impl Clock {
         }
     }
 
+    /// The same time in Unix milliseconds. A manual clock is on a whole second.
+    pub fn now_ms(&self) -> i64 {
+        match &self.0 {
+            Some(at) => at.load(Ordering::SeqCst) * 1000,
+            None => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64),
+        }
+    }
+
     /// Moves a manual clock on by `seconds`; does nothing to the system clock.
     pub fn advance(&self, seconds: i64) {
         if let Some(at) = &self.0 {
@@ -84,6 +97,8 @@ pub struct Shared {
     /// Passkey ceremonies the page has started, by ticket hash. Kept in memory: they last a
     /// few minutes, and a restart only means the page asks for a new one.
     ceremonies: Mutex<HashMap<Vec<u8>, passkey::Ceremony>>,
+    /// The TeamSpeak server whose channel chat is kept, if one is set.
+    presence: Option<teamspeak::Presence>,
 }
 
 impl Deref for AppState {
@@ -95,8 +110,30 @@ impl Deref for AppState {
 }
 
 impl AppState {
-    /// Opens the database in `config.data_dir`, creating the folder if need be.
+    /// Opens the database in `config.data_dir`, creating the folder if need be. Channel chat
+    /// asks the WebQuery in `config.webquery`, if there is one.
     pub fn new(config: Config, clock: Clock) -> Result<Self, String> {
+        let server = match &config.webquery {
+            Some(webquery) => Some(Arc::new(teamspeak::WebQuery::new(webquery)?) as _),
+            None => None,
+        };
+        Self::build(config, clock, server)
+    }
+
+    /// The same, with channel chat asking `server` whatever `config` says. For tests.
+    pub fn with_teamspeak(
+        config: Config,
+        clock: Clock,
+        server: Arc<dyn teamspeak::TeamSpeak>,
+    ) -> Result<Self, String> {
+        Self::build(config, clock, Some(server))
+    }
+
+    fn build(
+        config: Config,
+        clock: Clock,
+        server: Option<Arc<dyn teamspeak::TeamSpeak>>,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(&config.data_dir)
             .map_err(|e| format!("could not create {}: {e}", config.data_dir.display()))?;
         let db =
@@ -116,6 +153,7 @@ impl AppState {
             clock,
             webauthn,
             ceremonies: Mutex::default(),
+            presence: server.map(teamspeak::Presence::new),
         })))
     }
 
@@ -126,6 +164,10 @@ impl AppState {
 
     fn now(&self) -> i64 {
         self.clock.now()
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
     }
 }
 
@@ -152,7 +194,9 @@ pub fn router(state: AppState) -> Router {
         .route("/caffeine", post(shelf::caffeine))
         .route("/settings", get(settings::get).put(settings::put))
         .route("/passkeys/options", post(passkey::options))
-        .route("/passkeys/finish", post(passkey::finish));
+        .route("/passkeys/finish", post(passkey::finish))
+        .route("/chat/server", get(chat::server))
+        .route("/chat/lines", get(chat::lines).post(chat::save));
     Router::new()
         .nest("/v1", v1)
         .route("/passkey", get(passkey::page))

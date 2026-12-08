@@ -334,6 +334,8 @@ For each account, the server stores:
 - the app's settings, as the app sends them. The server never looks inside them; which settings these are is decided by the app;
 - sessions and sign-in codes, only as hashes (scrambled one-way, so they can't be read back), which run out after 30 days and 10 minutes respectively.
 
+If you turn on saved channel chat (the `TEAMSPEAK_WEBQUERY_*` settings in `.env`; [`README.md`](README.md#saved-channel-chat) says how), it also keeps what is said in your TeamSpeak server's channels: the text, when, and the writer's name and ID, including people who don't use Flexspeak. Lines are kept 30 days, at most 500 per channel; backups keep their copies as long as the backups are kept.
+
 For its rate limits (for example, at most 5 sign-in codes per address per hour), it also keeps short-lived records naming an email address or a network (IP) address, for about an hour.
 
 The server's log lists each request's method, path and result. It doesn't record settings, codes or session tokens. Caddy, as set up here, keeps no access log.
