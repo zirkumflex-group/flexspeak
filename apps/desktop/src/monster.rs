@@ -360,7 +360,7 @@ impl Levels {
 }
 
 /// A member row's uid (hex) as the collection server writes it (base64).
-fn server_uid(member: &str) -> Option<String> {
+pub(crate) fn server_uid(member: &str) -> Option<String> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     if member.is_empty() || !member.len().is_multiple_of(2) || !member.is_ascii() {
         return None;

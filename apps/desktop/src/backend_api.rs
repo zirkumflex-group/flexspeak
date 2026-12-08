@@ -47,15 +47,8 @@ impl Server {
         path: &str,
         body: Option<&impl Serialize>,
     ) -> Result<T, Problem> {
-        let bytes = self.send(method, path, body).await?;
-        serde_json::from_slice(&bytes).map_err(|error| {
-            tracing::warn!("The collection server's answer to {path} doesn't parse: {error}");
-            Problem {
-                error: problem::SERVER.into(),
-                message: "The collection server sent an answer this version can't read.".into(),
-                tries_left: None,
-            }
-        })
+        let (bytes, _) = self.send(method, path, body).await?;
+        parse(path, &bytes)
     }
 
     /// A call whose answer has no body (204).
@@ -68,12 +61,14 @@ impl Server {
         self.send(method, path, body).await.map(drop)
     }
 
+    /// The answer's body, and the time by the server's clock when it answered, in Unix
+    /// milliseconds, if it said.
     async fn send(
         &self,
         method: Method,
         path: &str,
         body: Option<&impl Serialize>,
-    ) -> Result<Vec<u8>, Problem> {
+    ) -> Result<(Vec<u8>, Option<i64>), Problem> {
         let mut request = client()?
             .request(method, self.url(path))
             .header(header::ACCEPT, "application/json")
@@ -87,20 +82,29 @@ impl Server {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(json);
         }
+        // Without the address: its query can name a channel and an identity.
         let response = request.send().await.map_err(|error| {
+            let error = error.without_url();
             tracing::warn!(
-                "The collection server can't be reached: {}",
+                "The collection server can't be reached for {}: {}",
+                route(path),
                 describe(&error)
             );
             offline(describe(&error))
         })?;
         let status = response.status();
+        let date = response
+            .headers()
+            .get(header::DATE)
+            .and_then(|date| date.to_str().ok())
+            .and_then(|date| chrono::DateTime::parse_from_rfc2822(date).ok())
+            .map(|date| date.timestamp_millis());
         let bytes = response
             .bytes()
             .await
-            .map_err(|error| offline(describe(&error)))?;
+            .map_err(|error| offline(describe(&error.without_url())))?;
         if status.is_success() {
-            Ok(bytes.to_vec())
+            Ok((bytes.to_vec(), date))
         } else {
             Err(problem_from(status, &bytes))
         }
@@ -223,6 +227,50 @@ impl Server {
         self.call(Method::POST, "/v1/caffeine", Some(query)).await
     }
 
+    /// The TeamSpeak server whose channel history the backend keeps, or `None` when it keeps
+    /// none (404).
+    pub async fn chat_server(&self) -> Result<Option<api::ChatServer>, Problem> {
+        match self.call(Method::GET, "/v1/chat/server", None::<&()>).await {
+            Ok(server) => Ok(Some(server)),
+            Err(problem) if problem.error == problem::NOT_FOUND => Ok(None),
+            Err(problem) => Err(problem),
+        }
+    }
+
+    /// What the backend keeps of a channel there, oldest first. `identity` is the one you're
+    /// connected with, by its uid as the server shows it.
+    ///
+    /// The lines are dated by this computer's clock, so they compare with lines seen said here:
+    /// the backend dates them by its own, and a clock set minutes off would put them out of
+    /// order and fail to match.
+    pub async fn chat_lines(
+        &self,
+        channel: u64,
+        identity: &str,
+    ) -> Result<api::ChatLines, Problem> {
+        let path = format!(
+            "/v1/chat/lines?channel={channel}&identity={}",
+            query_value(identity)
+        );
+        let (bytes, date) = self.send(Method::GET, &path, None::<&()>).await?;
+        let mut lines: api::ChatLines = parse(&path, &bytes)?;
+        let ahead = date.map_or(0, |date| {
+            clock_ahead(date, chrono::Utc::now().timestamp_millis())
+        });
+        for line in &mut lines.lines {
+            line.at -= ahead;
+        }
+        Ok(lines)
+    }
+
+    /// Lines seen said in a channel there, for the backend to keep.
+    pub async fn save_chat_lines(
+        &self,
+        lines: &api::SaveChatLines,
+    ) -> Result<api::ChatSaved, Problem> {
+        self.call(Method::POST, "/v1/chat/lines", Some(lines)).await
+    }
+
     /// The account's synced settings, or `None` when none were saved yet (404).
     pub async fn settings(&self) -> Result<Option<SyncedSettings>, Problem> {
         match self.call(Method::GET, "/v1/settings", None::<&()>).await {
@@ -281,6 +329,53 @@ fn client() -> Result<reqwest::Client, Problem> {
         .read_timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| offline(format!("Cannot start an HTTPS client: {error}")))
+}
+
+/// An answer's body as `T`, or a problem saying it couldn't be read.
+fn parse<T: DeserializeOwned>(path: &str, bytes: &[u8]) -> Result<T, Problem> {
+    serde_json::from_slice(bytes).map_err(|error| {
+        // Where it stopped, not serde's words: those can quote a value, such as a chat line.
+        tracing::warn!(
+            "The collection server's answer to {} doesn't parse: {:?} at line {} column {}",
+            route(path),
+            error.classify(),
+            error.line(),
+            error.column()
+        );
+        Problem {
+            error: problem::SERVER.into(),
+            message: "The collection server sent an answer this version can't read.".into(),
+            tries_left: None,
+        }
+    })
+}
+
+/// How far the server's clock is ahead of this computer's (behind when negative), in
+/// milliseconds, from the time an answer gave (`date`) and the time here when it came (`now`).
+/// An answer's time is to the second and takes a moment to arrive, so a few seconds either way
+/// count as none.
+fn clock_ahead(date: i64, now: i64) -> i64 {
+    let ahead = date - now;
+    if ahead.abs() < 5_000 { 0 } else { ahead }
+}
+
+/// A path without its query, for the log.
+fn route(path: &str) -> &str {
+    path.split_once('?').map_or(path, |(route, _)| route)
+}
+
+/// A value for a query string: anything but letters, digits and `-._~` percent-encoded, so a
+/// base64 uid's `+` doesn't arrive as a space.
+fn query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn describe(error: &reqwest::Error) -> String {
@@ -412,6 +507,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_backend_clock_minutes_off_is_allowed_for() {
+        let date = chrono::DateTime::parse_from_rfc2822("Tue, 08 Dec 2026 16:30:12 GMT")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(clock_ahead(date, date - 180_000), 180_000);
+        assert_eq!(clock_ahead(date, date + 600_000), -600_000);
+        assert_eq!(clock_ahead(date, date + 1_500), 0, "an answer's trip");
+    }
+
+    #[test]
     fn the_servers_own_problem_comes_through() {
         let body = br#"{"error":"wrong_code","message":"That code doesn't match.","tries_left":3}"#;
         let problem = problem_from(StatusCode::UNAUTHORIZED, body);
@@ -435,6 +540,18 @@ mod tests {
     }
 
     #[test]
+    fn a_query_value_keeps_a_base64_uid_whole_and_the_log_drops_the_query() {
+        assert_eq!(query_value("a+b/c="), "a%2Bb%2Fc%3D");
+        assert_eq!(query_value("Ab-9._~"), "Ab-9._~");
+        assert_eq!(query_value("ä &"), "%C3%A4%20%26");
+        assert_eq!(
+            route("/v1/chat/lines?channel=1&identity=x"),
+            "/v1/chat/lines"
+        );
+        assert_eq!(route("/v1/me"), "/v1/me");
+    }
+
+    #[test]
     fn an_address_loses_its_trailing_slash() {
         assert_eq!(
             Server::new(" https://example.com/ ", None).url("/v1/me"),
@@ -450,6 +567,27 @@ mod tests {
         })
         .unwrap();
         assert_eq!(answer.unwrap_err().error, OFFLINE);
+    }
+
+    #[test]
+    fn the_chat_calls_are_offline_when_the_server_isnt_there() {
+        let server = Server::new("http://127.0.0.1:9", Some("s".into()));
+        let answers = crate::updater::block_on(async {
+            let lines = api::SaveChatLines {
+                channel: 1,
+                identity: "a+b=".into(),
+                lines: vec![],
+            };
+            Ok::<_, String>((
+                server.chat_server().await.map(drop),
+                server.chat_lines(1, "a+b=").await.map(drop),
+                server.save_chat_lines(&lines).await.map(drop),
+            ))
+        })
+        .unwrap();
+        assert_eq!(answers.0.unwrap_err().error, OFFLINE);
+        assert_eq!(answers.1.unwrap_err().error, OFFLINE);
+        assert_eq!(answers.2.unwrap_err().error, OFFLINE);
     }
 
     #[test]

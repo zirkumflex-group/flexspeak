@@ -7,6 +7,7 @@ mod autostart;
 mod backend_api;
 mod changelog;
 mod chat;
+mod chat_share;
 mod chat_store;
 mod client;
 mod command_flow;
@@ -322,6 +323,14 @@ struct App {
     /// What settings sync asked of the server, for tests, which run nothing.
     #[cfg(test)]
     settings_sync_sent: Vec<settings_sync::Effect>,
+    /// Which TeamSpeak server the backend keeps channel history for.
+    chat_server: chat_share::Server,
+    /// The public key of the identity Flexspeak connects with, read once to tell whether the
+    /// account has it linked; `Some(None)` when it couldn't be read.
+    own_key: Option<Option<tsproto_types::crypto::EccKeyPubP256>>,
+    /// What shared channel history asked of the backend, for tests, which run nothing.
+    #[cfg(test)]
+    chat_share_sent: Vec<(hub::SessionId, chat_share::Effect)>,
     /// The card reveal's sound; dropping it fades the sound out.
     reveal_sound: Option<reveal_sound::Playing>,
     /// The card just added, told to the channel once its reveal is over.
@@ -426,6 +435,10 @@ struct ServerSession {
     /// does: one try, as History allows then, so turning History on later doesn't load the
     /// disk under what was said meanwhile.
     history_due: bool,
+    /// This connection's share of the channel history the backend keeps.
+    share: chat_share::Share,
+    /// Whether sharing was on, or why not, as last written to the log.
+    share_logged: &'static str,
     expanded_client: Option<u16>,
     /// Clients heard right now, including yourself while you transmit.
     talking: BTreeSet<u16>,
@@ -504,6 +517,8 @@ impl ServerSession {
             unseen_pokes: 0,
             chat: chat::Chat::default(),
             history_due: false,
+            share: chat_share::Share::default(),
+            share_logged: "",
             expanded_client: None,
             talking: BTreeSet::new(),
             unboxed: BTreeMap::new(),
@@ -757,6 +772,8 @@ fn trace_message(message: &Message) {
             | Message::SettingsSearch(_)
             | Message::SharePreview(..)
             | Message::Chat(_)
+            | Message::ChatServerAnswer(..)
+            | Message::ChatShareAnswer(..)
     );
     if quiet {
         return;
@@ -1449,6 +1466,15 @@ enum Message {
     SettingsSyncChoice(settings_sync::Choice),
     /// The collection server answered settings sync.
     SettingsSyncAnswer(settings_sync::Answer),
+    /// The backend said which TeamSpeak server it keeps channel history for, answering the
+    /// question asked in this `chat_share::Server` generation.
+    ChatServerAnswer(
+        u64,
+        Result<Option<backend_api::api::ChatServer>, backend_api::Problem>,
+    ),
+    /// The backend answered a server's shared channel history, a request sent in this
+    /// `chat_share::Share` generation.
+    ChatShareAnswer(hub::SessionId, u64, chat_share::Answer),
     CloseSettings,
     SettingsSearch(String),
     /// The mark on the row a search result opened has been up long enough.
@@ -1761,6 +1787,10 @@ impl App {
             settings_sync: settings_sync::SettingsSync::new(0),
             #[cfg(test)]
             settings_sync_sent: Vec::new(),
+            chat_server: chat_share::Server::default(),
+            own_key: None,
+            #[cfg(test)]
+            chat_share_sent: Vec::new(),
             reveal_sound: None,
             announce: None,
             unbox_sound: None,
@@ -4211,6 +4241,12 @@ impl App {
             // Other people's levels belong to the account that asked for them.
             self.levels.clear();
             let now = Instant::now();
+            // So do the server its backend keeps channel history for, and what was on its way
+            // there; each channel is read again for the account signed in.
+            self.chat_server.reset();
+            for session in &mut self.sessions {
+                session.share.set(false, 0, now);
+            }
             let sync = if self.monster.session.is_some() {
                 self.with_settings_sync(|sync, ctx| sync.signed_in(now, ctx))
             } else {
@@ -4671,6 +4707,27 @@ impl App {
             Message::SettingsSyncAnswer(answer) => {
                 let now = Instant::now();
                 return self.with_settings_sync(|sync, ctx| sync.answer(now, answer, ctx));
+            }
+            Message::ChatServerAnswer(generation, answer) => {
+                if generation == self.chat_server.generation() {
+                    match &answer {
+                        Ok(Some(_)) => tracing::info!(
+                            "The backend keeps channel history for one TeamSpeak server"
+                        ),
+                        Ok(None) => tracing::info!("The backend keeps no channel history"),
+                        Err(problem) => tracing::debug!(
+                            "The backend didn't say whose channel history it keeps: {}",
+                            problem.error
+                        ),
+                    }
+                }
+                if self.chat_server.answer(generation, answer, Instant::now()) {
+                    let effects = self.monster.session_ended();
+                    return self.monster_effects(effects);
+                }
+            }
+            Message::ChatShareAnswer(id, generation, answer) => {
+                return self.chat_share_answer(id, generation, answer);
             }
             Message::SettingsSearch(query) => {
                 if self.settings_page.is_some() {
@@ -5238,14 +5295,15 @@ impl App {
                     ],
                 );
                 let sync = self.with_settings_sync(|sync, ctx| sync.tick(now, ctx));
+                let share = self.chat_share_tick(now);
                 if self
                     .recording
                     .as_ref()
                     .is_some_and(|r| r.started.elapsed() >= profiler::MAX_DURATION)
                 {
-                    return Task::batch([sync, self.stop_trace()]);
+                    return Task::batch([sync, share, self.stop_trace()]);
                 }
-                return sync;
+                return Task::batch([sync, share]);
             }
             Message::Address(value) => {
                 if self.idle() {
@@ -6173,6 +6231,10 @@ impl App {
                         .collect();
                 }
                 session.catalog_seen = false;
+                // Back, the channel is read again for what was said meanwhile, which goes after
+                // what you saw before the drop.
+                session.share.set(false, 0, Instant::now());
+                session.chat.rejoin();
                 session.streaming.reset();
                 session.clear_client_details();
                 session.client_usage.clear();
@@ -6250,6 +6312,9 @@ impl App {
                     session.catalog_seen = false;
                     session.client_usage.clear();
                     session.client_health.clear();
+                    if let Some(channel) = &state.current {
+                        session.share.entered(channel.id, Instant::now());
+                    }
                 } else {
                     let sampled = |id: &u16| {
                         state
@@ -6364,7 +6429,33 @@ impl App {
                 if let Some(card) = monster::Unboxed::parse(&message.text) {
                     unboxed = Some((message.sender, message.own, card));
                 }
+                // A channel line goes to the shared history as the server sent it, so every
+                // app there sends the same words. Your own goes once the server sends it back.
+                // Not while the tree is behind where the connection says you are: the line would
+                // be kept for the channel you left.
+                let shared = (message.scope == chat::Scope::Channel
+                    && message.channel == session.chat.here
+                    && session.share.is_on())
+                .then(|| {
+                    (
+                        message.uid.clone(),
+                        message.from.clone(),
+                        message.text.clone(),
+                    )
+                });
                 arrived = session.chat.receive(message, &channel).cloned();
+                if let Some((uid, from, text)) = shared {
+                    let key = chat_share::key();
+                    let here = session.chat.here;
+                    // A late copy of a line already shown has no line of its own to mark.
+                    if session
+                        .share
+                        .heard(key, here, &uid, &from, &text, Instant::now())
+                        && let Some(entry) = &arrived
+                    {
+                        session.chat.sending(entry.id, key);
+                    }
+                }
             }
             client::Event::Poked { from, key, message } => {
                 session.chat.poke(key.clone(), &from, false, &message);
@@ -6906,6 +6997,251 @@ impl App {
             true => store.close(&server, &scope),
             false => store.reopen(&server, &scope),
         });
+    }
+
+    // ---- shared channel history ----
+    /// Your own uid on a server, as the server writes it, once it has listed you.
+    fn own_uid(session: &ServerSession) -> Option<String> {
+        session
+            .state
+            .channels
+            .iter()
+            .flat_map(|channel| &channel.members)
+            .find(|member| member.is_self)
+            .and_then(|member| monster::server_uid(&member.uid))
+    }
+
+    /// The public key of the identity Flexspeak connects with, read on first use.
+    fn own_key(&mut self) -> Option<tsproto_types::crypto::EccKeyPubP256> {
+        if self.own_key.is_none() {
+            // Tests set it, rather than make an identity in this computer's own folder.
+            let key = if cfg!(test) {
+                None
+            } else {
+                client::load_identity()
+                    .map_err(|error| {
+                        tracing::warn!(
+                            "Shared channel history can't read Flexspeak's identity: {error:#}"
+                        );
+                    })
+                    .ok()
+                    .map(|identity| identity.key().to_pub())
+            };
+            self.own_key = Some(key);
+        }
+        self.own_key.clone().flatten()
+    }
+
+    /// Why a server's channel history isn't shared just now, or `None` when it is. An empty
+    /// reason is a moment's wait: connecting, or the backend not asked yet.
+    fn share_blocked(
+        &self,
+        session: &ServerSession,
+        key: Option<&tsproto_types::crypto::EccKeyPubP256>,
+    ) -> Option<&'static str> {
+        if !self.chat_options.shared_history {
+            return Some("switched off in Settings");
+        }
+        if !self.monster.online() || self.monster.session.is_none() {
+            return Some("signed out");
+        }
+        if self.loopback
+            || !session.connected
+            || session.stopping
+            || session.history_due
+            || session.state.current.is_none()
+        {
+            return Some("");
+        }
+        // Its WebQuery may write the server's uid either way; both come from the same key.
+        match self.chat_server.uid() {
+            None => return Some(""),
+            Some(uid) if uid != session.state.server_uid6 && uid != session.state.server_uid => {
+                return Some("not the server the backend keeps it for");
+            }
+            Some(_) => {}
+        }
+        let Some(own) = session
+            .state
+            .channels
+            .iter()
+            .flat_map(|channel| &channel.members)
+            .find(|member| member.is_self)
+        else {
+            return Some("");
+        };
+        // TeamSpeak 6 shows your row by a uid the account doesn't keep, so the key decides.
+        let linked = self.monster.linked(&own.uid)
+            || key.is_some_and(|key| self.monster.linked_key(key, &own.uid));
+        if !linked {
+            return Some("the identity in use isn't linked to your account");
+        }
+        None
+    }
+
+    /// What shared channel history needs done at this tick: asking the backend which server it
+    /// keeps, sharing starting or stopping on each server, and the reads and saves due.
+    fn chat_share_tick(&mut self, now: Instant) -> Task {
+        let wanted = self.chat_options.shared_history
+            && self.monster.online()
+            && self.monster.session.is_some()
+            && !self.loopback
+            && self.sessions.iter().any(|session| session.connected);
+        let mut tasks = Vec::new();
+        if self.chat_server.due(wanted, now) {
+            tasks.push(self.ask_chat_server());
+        }
+        let key = if wanted && self.chat_server.uid().is_some() {
+            self.own_key()
+        } else {
+            None
+        };
+        for index in 0..self.sessions.len() {
+            let blocked = self.share_blocked(&self.sessions[index], key.as_ref());
+            let session = &mut self.sessions[index];
+            let here = session.chat.here;
+            session.share.set(blocked.is_none(), here, now);
+            // Whether it's on, or why not, when that changes; a moment's wait isn't news.
+            let state = blocked.unwrap_or("on");
+            if !state.is_empty() && state != session.share_logged {
+                session.share_logged = state;
+                match blocked {
+                    None => tracing::info!(
+                        session = session.id.0,
+                        "Shared channel history is on for this server"
+                    ),
+                    // Settings and signing in explain themselves; the rest is worth knowing.
+                    Some(why @ ("switched off in Settings" | "signed out")) => tracing::debug!(
+                        session = session.id.0,
+                        "Shared channel history is off for this server: {why}"
+                    ),
+                    Some(why) => tracing::info!(
+                        session = session.id.0,
+                        "Shared channel history is off for this server: {why}"
+                    ),
+                }
+            }
+            let (id, generation) = (session.id, session.share.generation());
+            for effect in session.share.tick(now) {
+                tasks.push(self.chat_share_send(id, generation, effect));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// Asks the backend which server's channel history it keeps. Tests send nothing and answer
+    /// themselves.
+    fn ask_chat_server(&mut self) -> Task {
+        #[cfg(test)]
+        {
+            Task::none()
+        }
+        #[cfg(not(test))]
+        {
+            let generation = self.chat_server.generation();
+            let base = self.monster.server.clone().unwrap_or_default();
+            let server = backend_api::Server::new(&base, self.monster.session.clone());
+            Task::perform(async move { server.chat_server().await }, move |result| {
+                Message::ChatServerAnswer(generation, result)
+            })
+        }
+    }
+
+    /// Sends a server's shared channel history request, under the identity you're connected
+    /// with there. Tests send nothing and keep the list instead.
+    fn chat_share_send(
+        &mut self,
+        id: hub::SessionId,
+        generation: u64,
+        effect: chat_share::Effect,
+    ) -> Task {
+        #[cfg(test)]
+        {
+            let _ = generation;
+            self.chat_share_sent.push((id, effect));
+            Task::none()
+        }
+        #[cfg(not(test))]
+        {
+            use chat_share::{Answer, Effect};
+            // Missing either, the request fails and is answered like any other.
+            let identity = self.session(id).and_then(Self::own_uid).unwrap_or_default();
+            let base = self.monster.server.clone().unwrap_or_default();
+            let server = backend_api::Server::new(&base, self.monster.session.clone());
+            match effect {
+                Effect::Read(channel) => Task::perform(
+                    async move { server.chat_lines(channel, &identity).await },
+                    move |result| {
+                        Message::ChatShareAnswer(id, generation, Answer::Read(channel, result))
+                    },
+                ),
+                Effect::Save { channel, lines } => {
+                    let lines = backend_api::api::SaveChatLines {
+                        channel,
+                        identity,
+                        lines,
+                    };
+                    Task::perform(
+                        async move { server.save_chat_lines(&lines).await },
+                        move |result| {
+                            Message::ChatShareAnswer(id, generation, Answer::Saved(result))
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    /// The backend answered a server's shared channel history: lines sent take the numbers
+    /// they're kept under, and what the channel kept joins the conversation.
+    fn chat_share_answer(
+        &mut self,
+        id: hub::SessionId,
+        generation: u64,
+        answer: chat_share::Answer,
+    ) -> Task {
+        let Some(session) = self.session_mut(id) else {
+            return Task::none();
+        };
+        let here = session.chat.here;
+        let outcome = session
+            .share
+            .answer(generation, answer, here, Instant::now());
+        for (key, number) in outcome.kept {
+            session.chat.kept(key, number);
+        }
+        if let Some((channel, lines)) = outcome.read {
+            let own = Self::own_uid(session);
+            let name = session
+                .state
+                .current
+                .as_ref()
+                .map_or_else(String::new, |channel| channel.name.clone());
+            let lines: Vec<chat::KeptLine> = lines
+                .into_iter()
+                .map(|line| chat::KeptLine {
+                    number: line.id,
+                    at_ms: line.at,
+                    own: !line.uid.is_empty() && own.as_deref() == Some(line.uid.as_str()),
+                    from: line.name,
+                    text: line.text,
+                })
+                .collect();
+            let read = lines.len();
+            let added = session.chat.merge_kept(channel, &name, lines);
+            tracing::debug!(
+                session = id.0,
+                channel,
+                read,
+                added,
+                "Read a channel's shared history"
+            );
+        }
+        if outcome.signed_out {
+            let effects = self.monster.session_ended();
+            return self.monster_effects(effects);
+        }
+        Task::none()
     }
 
     // ---- text chat ----
@@ -10755,7 +11091,7 @@ mod tests {
     }
 
     /// Connected as "Me" (uid `ab01ff10`), with the collection on this computer.
-    fn collecting(linked: bool) -> (App, mpsc::Receiver<client::Command>) {
+    pub(super) fn collecting(linked: bool) -> (App, mpsc::Receiver<client::Command>) {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let (mut app, commands) = session_fixture();
         for channel in &mut app.server_mut().state.channels {
@@ -10827,6 +11163,8 @@ mod tests {
             scope: chat::Scope::Server,
             own: false,
             sender: 2,
+            uid: String::new(),
+            channel: 1,
             from: "Mara".into(),
             peer: String::new(),
             text: card.announcement(),
@@ -10845,11 +11183,18 @@ mod tests {
         assert!(!app.unbox_ticking);
     }
 
-    fn chat_event(scope: chat::Scope, from: &str, text: &str, own: bool) -> client::Event {
+    pub(super) fn chat_event(
+        scope: chat::Scope,
+        from: &str,
+        text: &str,
+        own: bool,
+    ) -> client::Event {
         client::Event::Chat(chat::Incoming {
             scope,
             own,
             sender: 0,
+            uid: String::new(),
+            channel: 1,
             from: from.into(),
             peer: "Mara".into(),
             text: text.into(),
@@ -11354,5 +11699,349 @@ mod tests {
         assert!(app.ui.chat_peek_open(Instant::now()));
         assert!(!settings::load(&path).unwrap().unwrap().chat.hidden);
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod shared_history_tests {
+    use super::tests::{chat_event, collecting};
+    use super::*;
+    use backend_api::api::{ChatLine, ChatLines, ChatSaved, ChatServer};
+    use std::time::Duration;
+
+    /// The backend's server, as TeamSpeak 6 writes its uid.
+    const SERVER6: &str = "c2VydmVyLXNpeA==";
+    /// "Me" (`ab01ff10`) as the server writes the uid.
+    const ME: &str = "qwH/EA==";
+
+    /// Connected as "Me" to the backend's server, signed in with that identity linked, in the
+    /// Lobby (channel 1). Sharing starts at the next tick.
+    fn signed_in() -> (App, hub::SessionId) {
+        let (mut app, _commands) = collecting(true);
+        let me = app.monster.me.take();
+        app.monster
+            .set_server(Some("https://collection.example".into()));
+        app.monster.me = me;
+        app.monster.session = Some("s1".into());
+        let id = app.active.unwrap();
+        let mut state = app.server().state.clone();
+        state.server_uid = "c2VydmVyLXRocmVl".into();
+        state.server_uid6 = SERVER6.into();
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        let generation = app.chat_server.generation();
+        let _ = app.update(Message::ChatServerAnswer(
+            generation,
+            Ok(Some(ChatServer {
+                uid: SERVER6.into(),
+            })),
+        ));
+        (app, id)
+    }
+
+    /// As [`signed_in`], with sharing on and the Lobby read: it kept nothing yet.
+    fn sharing() -> (App, hub::SessionId) {
+        let (mut app, id) = signed_in();
+        assert_eq!(tick(&mut app, Duration::ZERO), []);
+        assert_eq!(
+            tick(&mut app, chat_share::READ_DELAY * 2),
+            [chat_share::Effect::Read(1)]
+        );
+        let generation = app.server().share.generation();
+        let _ = app.update(Message::ChatShareAnswer(
+            id,
+            generation,
+            chat_share::Answer::Read(1, Ok(ChatLines { lines: vec![] })),
+        ));
+        (app, id)
+    }
+
+    /// Runs shared history's tick `later` from now, and takes what it asked of the backend.
+    fn tick(app: &mut App, later: Duration) -> Vec<chat_share::Effect> {
+        let _ = app.chat_share_tick(Instant::now() + later);
+        std::mem::take(&mut app.chat_share_sent)
+            .into_iter()
+            .map(|(_, effect)| effect)
+            .collect()
+    }
+
+    fn said(sender: u16, uid: &str, from: &str, text: &str, scope: chat::Scope) -> client::Event {
+        client::Event::Chat(chat::Incoming {
+            scope,
+            own: false,
+            sender,
+            uid: uid.into(),
+            channel: 1,
+            from: from.into(),
+            peer: from.into(),
+            text: text.into(),
+        })
+    }
+
+    #[test]
+    fn your_channel_is_read_and_its_lines_kept_on_the_backends_server() {
+        let (mut app, id) = signed_in();
+        assert_eq!(
+            tick(&mut app, Duration::ZERO),
+            [],
+            "the read waits a moment"
+        );
+        assert!(app.server().share.is_on());
+        assert_eq!(
+            tick(&mut app, chat_share::READ_DELAY * 2),
+            [chat_share::Effect::Read(1)]
+        );
+
+        // Only a channel message goes: private and server ones and pokes stay here.
+        let _ = app.update(Message::Backend(
+            id,
+            said(3, "AQI=", "Theo", "[b]gg[/b]", chat::Scope::Channel),
+        ));
+        let _ = app.update(Message::Backend(
+            id,
+            said(
+                2,
+                "AwQ=",
+                "Mara",
+                "psst",
+                chat::Scope::Private("uid-2".into()),
+            ),
+        ));
+        let _ = app.update(Message::Backend(
+            id,
+            said(2, "AwQ=", "Mara", "restart at 4", chat::Scope::Server),
+        ));
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Poked {
+                from: "Mara".into(),
+                key: "uid-2".into(),
+                message: "hey".into(),
+            },
+        ));
+        let effects = tick(&mut app, chat_share::SAVE_DELAY * 2);
+        let [chat_share::Effect::Save { channel: 1, lines }] = effects.as_slice() else {
+            panic!("one save for the Lobby: {effects:?}");
+        };
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            (
+                lines[0].uid.as_str(),
+                lines[0].name.as_str(),
+                lines[0].text.as_str()
+            ),
+            ("AQI=", "Theo", "[b]gg[/b]"),
+            "as the server sent it"
+        );
+        let generation = app.server().share.generation();
+        let _ = app.update(Message::ChatShareAnswer(
+            id,
+            generation,
+            chat_share::Answer::Saved(Ok(ChatSaved {
+                ids: vec![Some(41)],
+            })),
+        ));
+        let theo = |app: &App| {
+            app.server()
+                .chat
+                .entries()
+                .find(|entry| entry.text == "gg")
+                .map(|entry| entry.kept)
+        };
+        assert_eq!(theo(&app), Some(chat::Kept::Yes(41)));
+
+        // The Lobby's history arrives: what you said before, and Theo's line once more.
+        let unread = app.server().chat.unread_public();
+        let at = chrono::Utc::now().timestamp_millis();
+        let _ = app.update(Message::ChatShareAnswer(
+            id,
+            generation,
+            chat_share::Answer::Read(
+                1,
+                Ok(ChatLines {
+                    lines: vec![
+                        ChatLine {
+                            id: 40,
+                            at: at - 3_600_000,
+                            uid: ME.into(),
+                            name: "Me".into(),
+                            text: "back in an hour".into(),
+                        },
+                        ChatLine {
+                            id: 41,
+                            at,
+                            uid: "AQI=".into(),
+                            name: "Theo".into(),
+                            text: "[b]gg[/b]".into(),
+                        },
+                    ],
+                }),
+            ),
+        ));
+        let lines: Vec<_> = app
+            .server()
+            .chat
+            .shown(chat::Layout::Tabs)
+            .into_iter()
+            .map(|entry| (entry.text.clone(), entry.own))
+            .collect();
+        assert_eq!(
+            lines,
+            [("back in an hour".into(), true), ("gg".into(), false)]
+        );
+        assert_eq!(
+            app.server().chat.unread_public(),
+            unread,
+            "nothing new to read"
+        );
+        assert!(app.ui.chat_toast.is_none());
+    }
+
+    #[test]
+    fn your_own_line_goes_once_the_server_sends_it_back() {
+        let (mut app, id) = sharing();
+        let _ = app.update(Message::Chat(chat::Action::Draft("on my way".into())));
+        let _ = app.update(Message::Chat(chat::Action::Send));
+        assert_eq!(
+            tick(&mut app, chat_share::SAVE_DELAY * 2),
+            [],
+            "not back yet"
+        );
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Chat(chat::Incoming {
+                own: true,
+                sender: 1,
+                uid: ME.into(),
+                ..match chat_event(chat::Scope::Channel, "Me", "on my way", true) {
+                    client::Event::Chat(line) => line,
+                    _ => unreachable!(),
+                }
+            }),
+        ));
+        let effects = tick(&mut app, chat_share::SAVE_DELAY * 2);
+        let [chat_share::Effect::Save { lines, .. }] = effects.as_slice() else {
+            panic!("your line goes: {effects:?}");
+        };
+        assert_eq!(
+            (lines[0].uid.as_str(), lines[0].text.as_str()),
+            (ME, "on my way")
+        );
+    }
+
+    #[test]
+    fn nothing_is_shared_off_the_backends_server_unlinked_signed_out_or_switched_off() {
+        let quiet = |app: &mut App, id: hub::SessionId| {
+            let _ = app.update(Message::Backend(
+                id,
+                said(3, "AQI=", "Theo", "gg", chat::Scope::Channel),
+            ));
+            let effects = tick(app, chat_share::RETRY);
+            assert_eq!(effects, [], "nothing goes");
+            assert!(!app.server().share.is_on());
+        };
+
+        // Another server.
+        let (mut app, id) = sharing();
+        let mut state = app.server().state.clone();
+        state.server_uid6 = "b3RoZXI=".into();
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        quiet(&mut app, id);
+
+        // The identity you're connected with isn't linked.
+        let (mut app, id) = sharing();
+        app.monster.me.as_mut().unwrap().identities.clear();
+        quiet(&mut app, id);
+
+        // Switched off in Settings.
+        let (mut app, id) = sharing();
+        let _ = app.update(Message::Chat(chat::Action::Options(settings::Chat {
+            shared_history: false,
+            ..app.chat_options
+        })));
+        quiet(&mut app, id);
+
+        // Signed out: the server is asked again after the next sign-in.
+        let (mut app, id) = sharing();
+        assert!(app.server().share.is_on());
+        let _ = app.update(Message::Monster(monster::Action::SignOut));
+        assert_eq!(app.chat_server.uid(), None);
+        quiet(&mut app, id);
+
+        // The backend keeps no history.
+        let (mut app, id) = sharing();
+        app.chat_server.reset();
+        let generation = app.chat_server.generation();
+        let _ = app.update(Message::ChatServerAnswer(generation, Ok(None)));
+        quiet(&mut app, id);
+    }
+
+    #[test]
+    fn a_new_channel_is_read_and_what_was_said_in_the_last_goes_at_once() {
+        let (mut app, id) = sharing();
+        let _ = app.update(Message::Backend(
+            id,
+            said(3, "AQI=", "Theo", "bye", chat::Scope::Channel),
+        ));
+        let mut moved = app.server().state.clone();
+        moved.current = Some(moved.channels[1].clone());
+        let _ = app.update(Message::Backend(id, client::Event::State(moved)));
+        let effects = tick(&mut app, Duration::ZERO);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [chat_share::Effect::Save { channel: 1, .. }]
+            ),
+            "the Lobby's line goes at once: {effects:?}"
+        );
+        assert_eq!(
+            tick(&mut app, chat_share::READ_DELAY),
+            [chat_share::Effect::Read(2)]
+        );
+
+        // A dropped connection stops it; back, the channel is read again.
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Status(client::CONNECTION_LOST.into()),
+        ));
+        assert!(!app.server().share.is_on());
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Connected("test".into()),
+        ));
+        let state = app.server().state.clone();
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        assert_eq!(tick(&mut app, Duration::ZERO), []);
+        assert_eq!(
+            tick(&mut app, chat_share::READ_DELAY),
+            [chat_share::Effect::Read(2)]
+        );
+    }
+
+    #[test]
+    fn the_backend_can_name_its_server_as_teamspeak_3_writes_the_uid() {
+        let (mut app, _id) = signed_in();
+        app.chat_server.reset();
+        let generation = app.chat_server.generation();
+        let _ = app.update(Message::ChatServerAnswer(
+            generation,
+            Ok(Some(ChatServer {
+                uid: "c2VydmVyLXRocmVl".into(),
+            })),
+        ));
+        let _ = tick(&mut app, Duration::ZERO);
+        assert!(app.server().share.is_on());
+    }
+
+    #[test]
+    fn a_line_from_a_channel_the_tree_doesnt_show_yet_stays_here() {
+        let (mut app, id) = sharing();
+        let client::Event::Chat(line) = said(3, "AQI=", "Theo", "gg", chat::Scope::Channel) else {
+            unreachable!()
+        };
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Chat(chat::Incoming { channel: 2, ..line }),
+        ));
+        assert_eq!(tick(&mut app, chat_share::SAVE_DELAY * 2), []);
     }
 }
