@@ -81,21 +81,23 @@
 //!   said twice stays twice.
 //! - Lines are kept [`CHAT_KEPT_SECONDS`], at most [`CHAT_KEPT_LINES`] for each channel.
 //!
-//! # Files sent in channel chat
+//! # Files sent in chat
 //!
-//! On the same server, a file sent in a channel goes to Zirkumflex Files, and the chat gets a
-//! link to it that anyone can open in a browser, plain TeamSpeak users included.
+//! On the same server, a file sent in chat (to the channel, the whole server or one person)
+//! goes to Zirkumflex Files, and the chat gets a link to it that anyone can open in a browser,
+//! plain TeamSpeak users included.
 //!
-//! 1. The app asks for room with [`NewChatFile`]. The identity must be linked and in that
-//!    channel now, as for reading lines, and the file must fit the account's allowance for the
-//!    last day.
+//! 1. The app asks for room with [`NewChatFile`]. The identity must be linked and in the
+//!    channel it names now, as for reading lines, and the file must fit the account's
+//!    allowance for the last day.
 //! 2. The answer, [`ChatFile`], says where the bytes go. The app sends them straight to Files
 //!    as tus 1.0.0 `PATCH`es of at most [`CHAT_FILE_CHUNK`] bytes, each with
-//!    `Authorization: Bearer <upload_token>`, `Tus-Resumable: 1.0.0`, its `Upload-Offset` and a
-//!    `Content-Length`. `HEAD` says how much arrived, to carry on after a break; `DELETE` gives
-//!    up. The token lasts a day.
+//!    `Authorization: Bearer <upload_token>`, `Tus-Resumable: 1.0.0`, its `Upload-Offset`,
+//!    `Content-Type: application/offset+octet-stream` and a `Content-Length`. `HEAD` says how
+//!    much arrived, to carry on after a break; `DELETE` gives up. The token lasts a day.
 //! 3. Once the last byte is in, the link works until [`ChatFile::expires_at`],
-//!    [`CHAT_FILE_SECONDS`] after the room was given; the app then posts it in the channel.
+//!    [`CHAT_FILE_SECONDS`] after the room was given; the app then posts it where the file
+//!    was sent.
 //!
 //! Chat files share one room on Files. When it is full, the oldest finished ones go first; a
 //! file can't be given room while the files still being sent take it all (`full`).
@@ -510,9 +512,10 @@ pub const CHAT_FILE_CHUNK: u64 = 16 * 1024 * 1024;
 /// The longest file name, in characters.
 pub const CHAT_FILE_NAME_CHARS: usize = 255;
 
-/// A file to send in the channel the app is in.
+/// A file to send in chat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewChatFile {
+    /// The channel the app is in, wherever the file goes: the identity must be there now.
     pub channel: u64,
     /// As in [`ChatLinesQuery::identity`].
     pub identity: String,

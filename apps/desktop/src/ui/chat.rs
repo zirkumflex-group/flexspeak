@@ -4,6 +4,8 @@
 //! One colour per place, everywhere: the channel is the accent, the server `fair`'s amber and
 //! a private message `private`'s violet. Pokes are history, not chat: a faded line with a bell.
 
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use rune::{
@@ -14,9 +16,10 @@ use rune_kit::{Kit, MenuItem, context_menu};
 
 use super::home::tile_colour;
 use super::theme::{Theme, motion, radius, shadow, size, ty};
-use super::widgets::{Variant, button, divider, icon_button};
+use super::widgets::{Variant, button, divider, icon_button, meter};
 use super::{ChatToast, RailPeek, dispatch, icons, notices, send};
 use crate::chat::{self, Action, Entry, Filter, Kind, Layout, Scope, TabBar};
+use crate::chat_files::{self, Outgoing};
 use crate::{App, Message};
 
 /// The window has to be this wide to dock the column; narrower, it peeks over the stage.
@@ -1630,7 +1633,8 @@ fn composer(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
                     return true;
                 }
                 false
-            });
+            })
+            .on_input_paste(paste);
     }
     let left = chat::MAX_BYTES.saturating_sub(chat.draft.len());
     let note = if chat.draft_cut {
@@ -1671,7 +1675,7 @@ fn composer(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
                 .pb(9.0)
                 .child(rune::auto_grow(editor, 1, 5)),
         )
-        .child(side.child(icon_button(
+        .child(side.children(attach(s, t, enabled)).child(icon_button(
             t,
             "chat-send",
             &icons::SEND,
@@ -1793,7 +1797,7 @@ fn panel(s: &App, t: &Theme, k: &Kit, docked: bool) -> El {
             )
         },
     );
-    col()
+    let panel = col()
         .key("chat")
         .role("group")
         .label("Chat")
@@ -1811,7 +1815,194 @@ fn panel(s: &App, t: &Theme, k: &Kit, docked: bool) -> El {
                 .child(lines)
                 .children(fresh(s, t, layout)),
         )
-        .child(composer(s, t, k, &head))
+        .children(uploads(s, t))
+        .child(composer(s, t, k, &head));
+    if !s.server().files_ready {
+        return panel;
+    }
+    panel
+        .on_drop_files(|s: &mut App, files: &[PathBuf], tx: &mut Tx| {
+            s.ui.chat_drop = false;
+            dispatch(s, tx, Message::ChatFiles(files.to_vec()));
+        })
+        .accepts_drag(|s: &App, _: &[PathBuf]| takes_files(s))
+        .on_drop_hover(|s: &mut App, over, _: &mut Tx| s.ui.chat_drop = over)
+        .children((s.ui.chat_drop && takes_files(s)).then(|| drop_target(t)))
+}
+
+// ---- files ----
+
+/// Whether the chat takes files just now: on the backend's server, pointed at a conversation
+/// that can be written to.
+fn takes_files(s: &App) -> bool {
+    let server = s.server();
+    server.files_ready && !matches!(server.chat.target, Scope::Past(_))
+}
+
+/// The paperclip, where files can be sent: it picks files to send to the conversation the box
+/// points at.
+fn attach(s: &App, t: &Theme, enabled: bool) -> Option<El> {
+    s.server().files_ready.then(|| {
+        icon_button(
+            t,
+            "chat-attach",
+            &icons::PAPERCLIP,
+            "Send files · kept 7 days",
+            Variant::Ghost,
+            (enabled && takes_files(s)).then_some(Message::ChatPickFiles),
+        )
+    })
+}
+
+/// A paste into the message box. Files copied in the file manager, or a picture with no text
+/// beside it (a screenshot), are sent where files can be; anything else pastes as text.
+fn paste(s: &mut App, content: &rune::ClipboardContent, tx: &mut Tx) -> bool {
+    if !takes_files(s) {
+        return false;
+    }
+    if !content.files().is_empty() {
+        dispatch(s, tx, Message::ChatFiles(content.files().to_vec()));
+        return true;
+    }
+    // Office copies text with a picture of it: that pastes as the text.
+    if let Some(image) = content.image()
+        && content.text().trim().is_empty()
+    {
+        dispatch(s, tx, Message::ChatImage(Arc::from(image.png())));
+        return true;
+    }
+    false
+}
+
+/// Over the chat while files are dragged onto it: dropped, they go to the conversation the box
+/// points at.
+fn drop_target(t: &Theme) -> El {
+    el().key("chat-drop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .padding(8.0)
+        .fill(t.surface.alpha(0.88))
+        .child(
+            col()
+                .w_full()
+                .h_full()
+                .center()
+                .gap(6.0)
+                .radius(radius::CARD)
+                .fill(t.accent.alpha(if t.dark { 0.12 } else { 0.09 }))
+                .border(1.5, t.accent.alpha(0.6))
+                .child(icon(&icons::PAPERCLIP, 24.0).color(t.accent).a11y_hidden())
+                .child(text("Drop to send").font(ty::HEADING).color(t.text))
+                .child(
+                    text("Kept on Zirkumflex Files for 7 days")
+                        .font(ty::CAPTION)
+                        .color(t.muted),
+                ),
+        )
+}
+
+/// The files on their way from this server's chat, over the message box, oldest first, under a
+/// hairline that keeps them apart from what was said.
+fn uploads(s: &App, t: &Theme) -> Option<El> {
+    let files = s.server().files.files();
+    (!files.is_empty()).then(|| {
+        col()
+            .key("chat-files")
+            .role("list")
+            .label("Files being sent")
+            .w_full()
+            .px(12.0)
+            .pt(8.0)
+            .child(divider(t).mb(4.0))
+            .children(files.iter().map(|file| upload(t, file)))
+    })
+}
+
+/// One file being sent: its name, how far it got or why it stopped, and what can be done.
+fn upload(t: &Theme, file: &Outgoing) -> El {
+    use chat_files::{State, size_text};
+    let size = size_text(file.size);
+    let (detail, ink, level) = match &file.state {
+        State::Waiting => (format!("{size} · waiting"), t.faint, None),
+        State::Asking => (format!("{size} · starting"), t.faint, Some(0.0)),
+        State::Sending { sent, speed } => {
+            let mut detail = format!("{} of {size}", size_text(*sent));
+            if let Some(speed) = speed {
+                detail.push_str(&format!(" · {}/s", size_text(*speed as u64)));
+            }
+            (
+                detail,
+                t.muted,
+                Some(*sent as f32 / file.size.max(1) as f32),
+            )
+        }
+        State::Failed(why) => (why.clone(), t.fair, None),
+        State::Held(why) => (format!("{why} Copy its link to share it."), t.muted, None),
+    };
+    let id = file.id;
+    let mut actions = row().key("actions").gap(2.0);
+    match file.state {
+        State::Failed(_) => {
+            actions = actions.child(icon_button(
+                t,
+                "retry",
+                &icons::ROTATE_CW,
+                "Try again",
+                Variant::Ghost,
+                Some(Message::ChatFileRetry(id)),
+            ));
+        }
+        State::Held(_) => {
+            actions = actions.child(icon_button(
+                t,
+                "copy",
+                &icons::LINK,
+                "Copy link",
+                Variant::Ghost,
+                Some(Message::ChatFileCopy(id)),
+            ));
+        }
+        _ => {}
+    }
+    let done = matches!(file.state, State::Failed(_) | State::Held(_));
+    actions = actions.child(icon_button(
+        t,
+        "stop",
+        &icons::X,
+        if done { "Remove" } else { "Stop sending" },
+        Variant::Ghost,
+        Some(Message::ChatFileCancel(id)),
+    ));
+    row()
+        .key(format!("chat-file-{id}"))
+        .role("listitem")
+        .label(file.name.clone())
+        .w_full()
+        .py(4.0)
+        .gap(8.0)
+        .center_y()
+        .child(icon(&icons::FILE_TEXT, 16.0).color(t.muted).a11y_hidden())
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(file.name.clone())
+                        .font(ty::SMALL_STRONG)
+                        .color(t.text)
+                        .truncate(),
+                )
+                .child(
+                    text(detail)
+                        .font(ty::CAPTION.features("'tnum' 1"))
+                        .color(ink)
+                        .w_full()
+                        .wrap(),
+                )
+                .children(level.map(|level| meter(t, "progress", level, t.accent))),
+        )
+        .child(actions)
 }
 
 /// The history's scroll viewport.

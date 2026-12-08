@@ -380,6 +380,9 @@ pub const SCENES: &[Scene] = &[
     ("chat-feed-grouped-channel", chat_feed_grouped_channel),
     ("chat-feed-grouped-person", chat_feed_grouped_person),
     ("chat-mention", chat_mention),
+    ("chat-files", chat_files),
+    ("chat-files-light", chat_files_light),
+    ("chat-files-drop", chat_files_drop),
     ("chat-mention-light", chat_mention_light),
     ("chat-mention-feed", chat_mention_feed),
     ("chat-drafts", chat_drafts),
@@ -1300,6 +1303,67 @@ fn chat_shared_history(s: &mut App) {
             kept(3, true, "Jan", "same, see you then", 146),
         ],
     );
+}
+
+/// On the backend's server, files on their way from the chat: one on Files whose line couldn't
+/// be posted, one turned away, one going and one waiting. The paperclip shows by the send
+/// button.
+fn chat_files(s: &mut App) {
+    use crate::chat_files::Source;
+    chat_tabs(s);
+    let session = s.server_mut();
+    session.files_ready = true;
+    let files = &mut session.files;
+    let room = |n: u32| flexspeak_api::ChatFile {
+        upload_url: format!("https://files.zirkumflex.io/api/v1/chat/uploads/{n}"),
+        upload_token: String::new(),
+        link: format!("https://files.zirkumflex.io/share#{n}"),
+        expires_at: 0,
+    };
+    let mut add = |name: &str, size: u64| {
+        files
+            .add(
+                chat::Scope::Channel,
+                1,
+                Source::Path(name.into()),
+                name.into(),
+                size,
+            )
+            .unwrap_or_default()
+    };
+    let held = add("raid-notes.pdf", 2_400_000);
+    let turned = add("patch-day-vod.mp4", 18_500_000_000);
+    let going = add("Clip 2026-12-08 21-14.mp4", 845_000_000);
+    add("screenshot.png", 1_300_000);
+    files.next();
+    files.asked(held, Ok(room(1)));
+    files.sent(held, Ok(()));
+    files.held(held, "You left the channel it was for.".into());
+    files.next();
+    files.asked(
+        turned,
+        Err(flexspeak_api::Problem {
+            error: flexspeak_api::problem::SLOW_DOWN.into(),
+            message: "Files sent in a day can come to 50 GB, and 41.2 GB went in the last day.                       Wait a while or send a smaller file."
+                .into(),
+            tries_left: None,
+        }),
+    );
+    files.next();
+    files.asked(going, Ok(room(3)));
+    files.progress(going, 312_000_000, Some(9_400_000.0));
+}
+
+fn chat_files_light(s: &mut App) {
+    chat_files(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// Files dragged over the chat on the backend's server.
+fn chat_files_drop(s: &mut App) {
+    chat_tabs(s);
+    s.server_mut().files_ready = true;
+    s.ui.chat_drop = true;
 }
 
 /// Settings › Chat with Clear History pressed once. History is low on the page, and the panel

@@ -144,6 +144,8 @@ pub enum Task {
     Exit,
     Copy(String),
     Focus(Field),
+    /// The system's file picker, for files to send in chat.
+    PickFiles,
     /// Blocking work for a worker thread; its message returns to the UI thread.
     Perform(Box<dyn FnOnce() -> Message + Send>),
     /// Blocking work for a worker thread that reports along the way: it gets a sender for
@@ -298,6 +300,8 @@ pub struct UiState {
     pub chat_lists: [RailPeek; 3],
     /// Clear History was pressed once and waits for the press that confirms it.
     pub chat_clear_armed: bool,
+    /// Files are being dragged over the chat, to send there.
+    pub chat_drop: bool,
     /// What one click can share, refreshed while you could go live.
     pub quick_sources: Vec<crate::streaming::publishing::ShareSource>,
     pub quick_checking: bool,
@@ -403,6 +407,7 @@ impl Default for UiState {
             chat_over_stream: false,
             chat_lists: Default::default(),
             chat_clear_armed: false,
+            chat_drop: false,
             quick_sources: Vec::new(),
             quick_checking: false,
             next_quick_check: Instant::now(),
@@ -640,6 +645,24 @@ fn execute(s: &mut App, tx: &mut Tx, task: Task) {
         }
         Task::Exit => tx.quit(),
         Task::Copy(text) => tx.copy(text),
+        Task::PickFiles => {
+            let options = rune::FileDialogOptions {
+                title: "Send Files".into(),
+                ..Default::default()
+            };
+            tx.open_files(options, |s: &mut App, picked, tx| match picked {
+                Ok(Some(paths)) => dispatch(s, tx, Message::ChatFiles(paths)),
+                Ok(None) => {}
+                Err(error) => dispatch(
+                    s,
+                    tx,
+                    Message::Alert(
+                        crate::alerts::Source::Chat,
+                        format!("The file picker didn't open: {error}"),
+                    ),
+                ),
+            });
+        }
         Task::Focus(Field::ChannelPassword) => s.ui.channel_password.focused = true,
         Task::Focus(Field::PokeMessage) => s.ui.poke_message.focused = true,
         Task::Focus(Field::ModerationReason) => s.ui.moderation_reason.focused = true,

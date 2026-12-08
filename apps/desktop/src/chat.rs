@@ -427,13 +427,20 @@ impl Chat {
 
     /// Notes a message handed to the connection, so its return can be told from a new line.
     pub fn sent(&mut self, scope: Scope, text: &str, now: Instant) {
+        let draft = self.draft.trim().to_owned();
+        self.sent_as(scope, text, draft, now);
+    }
+
+    /// As [`Chat::sent`], for a line that wasn't typed in the box: `draft` is what goes back
+    /// there if the server refuses it.
+    pub fn sent_as(&mut self, scope: Scope, text: &str, draft: String, now: Instant) {
         if self.sent.len() >= 32 {
             self.sent.remove(0);
         }
         self.sent.push(Sent {
             scope,
             text: plain(text),
-            draft: self.draft.trim().to_owned(),
+            draft,
             at: now,
         });
     }

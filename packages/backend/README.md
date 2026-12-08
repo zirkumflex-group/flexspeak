@@ -40,7 +40,7 @@ Checks, all from this folder: `cargo fmt --check`, `cargo clippy --all-targets -
 | `TEAMSPEAK_WEBQUERY_URL` | | Turns on saved channel chat: the WebQuery of the TeamSpeak 6 server to keep it for, ending in the virtual server's number, such as `http://127.0.0.1:10080/1`. See [Saved channel chat](#saved-channel-chat). |
 | `TEAMSPEAK_WEBQUERY_SOCKET` | | A Unix socket to reach the WebQuery through, such as a proxy's; the URL's host is then only a name. Linux and macOS only. |
 | `TEAMSPEAK_WEBQUERY_KEY` | | A WebQuery API key, sent as `x-api-key`. Leave it out when a proxy in front adds the key. |
-| `CHAT_FILES_URL` | | Turns on files sent in channel chat: the Zirkumflex Files server to give them room on, such as `https://files.zirkumflex.io`. Needs `TEAMSPEAK_WEBQUERY_URL`. See [Files in channel chat](#files-in-channel-chat). |
+| `CHAT_FILES_URL` | | Turns on files sent in chat: the Zirkumflex Files server to give them room on, such as `https://files.zirkumflex.io`. Needs `TEAMSPEAK_WEBQUERY_URL`. See [Files sent in chat](#files-sent-in-chat). |
 | `CHAT_FILES_SOCKET` | | A Unix socket to reach Files through, such as a proxy's; the URL's host is then only a name. Linux and macOS only. |
 | `CHAT_FILES_KEY` | | Files' chat service key, sent as `Authorization: Bearer`. Leave it out when a proxy in front adds it. |
 | `CHAT_FILES_DAILY_GB` | `50` | How many GB of files one account may send in a day, twice Files' largest file. |
@@ -59,9 +59,9 @@ Without the variables, the chat calls answer 404. If the WebQuery can't be reach
 
 Keep the key out of the container where you can: let a proxy on the host listen on a Unix socket, pass only `GET /1/clientlist` (rewritten to `?-uid`) and `GET /1/whoami`, and add `x-api-key` itself. Then mount only that socket's folder into the container, readable by user 10001, and set `TEAMSPEAK_WEBQUERY_SOCKET` with a URL such as `http://webquery/1`.
 
-## Files in channel chat
+## Files sent in chat
 
-On the same server, a file sent in a channel goes to Zirkumflex Files, and the chat gets a link to it. The app asks `POST /v1/chat/files` for room, with the same check as reading lines (an identity linked to the account, in that channel now). The backend asks Files for room (`POST /api/v1/chat/uploads`, with the chat service key and the account's id), and the app sends the bytes straight to Files with the upload token that comes back. Files keeps a chat file 7 days in a room of its own, the oldest finished ones going first when it is full.
+On the same server, a file sent in chat (to the channel, the whole server or one person) goes to Zirkumflex Files, and the chat gets a link to it. The app asks `POST /v1/chat/files` for room, with the same check as reading lines (an identity linked to the account, in the channel the app is in now). The backend asks Files for room (`POST /api/v1/chat/uploads`, with the chat service key and the account's id), and the app sends the bytes straight to Files with the upload token that comes back. Files keeps a chat file 7 days in a room of its own, the oldest finished ones going first when it is full.
 
 Each account may ask for room for 500 files and `CHAT_FILES_DAILY_GB` GB in a day, and for 20 files a minute. Room Files refuses doesn't count. A full room answers 507 `full`, Files being away 503. Without `CHAT_FILES_URL`, the call answers 404.
 

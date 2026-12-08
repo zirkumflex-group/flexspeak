@@ -7,6 +7,7 @@ mod autostart;
 mod backend_api;
 mod changelog;
 mod chat;
+mod chat_files;
 mod chat_share;
 mod chat_store;
 mod client;
@@ -331,6 +332,9 @@ struct App {
     /// What shared channel history asked of the backend, for tests, which run nothing.
     #[cfg(test)]
     chat_share_sent: Vec<(hub::SessionId, chat_share::Effect)>,
+    /// What files sent in chat asked of the backend and Files, for tests, which run nothing.
+    #[cfg(test)]
+    chat_files_sent: Vec<(hub::SessionId, chat_files::Effect)>,
     /// The card reveal's sound; dropping it fades the sound out.
     reveal_sound: Option<reveal_sound::Playing>,
     /// The card just added, told to the channel once its reveal is over.
@@ -439,6 +443,11 @@ struct ServerSession {
     share: chat_share::Share,
     /// Whether sharing was on, or why not, as last written to the log.
     share_logged: &'static str,
+    /// Files on their way to Zirkumflex Files from this server's chat.
+    files: chat_files::Queue,
+    /// Files can be sent here just now: it's the backend's server, and you're signed in with
+    /// the identity in use linked.
+    files_ready: bool,
     expanded_client: Option<u16>,
     /// Clients heard right now, including yourself while you transmit.
     talking: BTreeSet<u16>,
@@ -519,6 +528,8 @@ impl ServerSession {
             history_due: false,
             share: chat_share::Share::default(),
             share_logged: "",
+            files: chat_files::Queue::default(),
+            files_ready: false,
             expanded_client: None,
             talking: BTreeSet::new(),
             unboxed: BTreeMap::new(),
@@ -774,6 +785,12 @@ fn trace_message(message: &Message) {
             | Message::Chat(_)
             | Message::ChatServerAnswer(..)
             | Message::ChatShareAnswer(..)
+            // Paths, pictures, upload addresses and links: none of it belongs in the log.
+            | Message::ChatFiles(_)
+            | Message::ChatImage(_)
+            | Message::ChatFileRoom(..)
+            | Message::ChatFileProgress(..)
+            | Message::ChatFileSent(..)
     );
     if quiet {
         return;
@@ -1475,6 +1492,29 @@ enum Message {
     /// The backend answered a server's shared channel history, a request sent in this
     /// `chat_share::Share` generation.
     ChatShareAnswer(hub::SessionId, u64, chat_share::Answer),
+    /// Files to send in the conversation the message box points at: dropped on the chat, pasted
+    /// or picked.
+    ChatFiles(Vec<PathBuf>),
+    /// A picture pasted into the message box, as PNG.
+    ChatImage(Arc<[u8]>),
+    /// The paperclip: pick files to send.
+    ChatPickFiles,
+    /// The backend answered a server's ask for room on Zirkumflex Files for one of its files.
+    ChatFileRoom(
+        hub::SessionId,
+        u64,
+        Result<backend_api::api::ChatFile, backend_api::Problem>,
+    ),
+    /// How far a file's upload got: the bytes in so far, and bytes a second.
+    ChatFileProgress(hub::SessionId, u64, u64, Option<f64>),
+    /// A file's upload ended.
+    ChatFileSent(hub::SessionId, u64, Result<(), chat_files::Failure>),
+    /// Takes a file off the active server's list, stopping its upload.
+    ChatFileCancel(u64),
+    /// Sends a file that failed again, from where it stopped.
+    ChatFileRetry(u64),
+    /// Copies the link of a file whose line couldn't be posted.
+    ChatFileCopy(u64),
     CloseSettings,
     SettingsSearch(String),
     /// The mark on the row a search result opened has been up long enough.
@@ -1791,6 +1831,8 @@ impl App {
             own_key: None,
             #[cfg(test)]
             chat_share_sent: Vec::new(),
+            #[cfg(test)]
+            chat_files_sent: Vec::new(),
             reveal_sound: None,
             announce: None,
             unbox_sound: None,
@@ -4729,6 +4771,46 @@ impl App {
             Message::ChatShareAnswer(id, generation, answer) => {
                 return self.chat_share_answer(id, generation, answer);
             }
+            Message::ChatFiles(paths) => return self.chat_send_files(paths),
+            Message::ChatImage(png) => return self.chat_send_image(png),
+            Message::ChatPickFiles => {
+                if self.server().files_ready {
+                    return Task::PickFiles;
+                }
+            }
+            Message::ChatFileRoom(id, file, answer) => {
+                return self.chat_file_room(id, file, answer);
+            }
+            Message::ChatFileProgress(id, file, sent, speed) => {
+                if let Some(session) = self.session_mut(id) {
+                    session.files.progress(file, sent, speed);
+                }
+            }
+            Message::ChatFileSent(id, file, result) => {
+                return self.chat_file_sent(id, file, result);
+            }
+            Message::ChatFileCancel(file) => {
+                if let Some(id) = self.active {
+                    self.server_mut().files.cancel(file);
+                    return self.chat_files_next(id);
+                }
+            }
+            Message::ChatFileRetry(file) => {
+                if let Some(id) = self.active {
+                    self.server_mut().files.retry(file);
+                    return self.chat_files_next(id);
+                }
+            }
+            Message::ChatFileCopy(file) => {
+                let files = self.server().files.files();
+                if let Some(link) = files
+                    .iter()
+                    .find(|out| out.id == file)
+                    .and_then(|out| out.link())
+                {
+                    return Task::Copy(link.to_owned());
+                }
+            }
             Message::SettingsSearch(query) => {
                 if self.settings_page.is_some() {
                     self.settings_query = query;
@@ -7037,18 +7119,31 @@ impl App {
     fn share_blocked(
         &self,
         session: &ServerSession,
-        key: Option<&tsproto_types::crypto::EccKeyPubP256>,
+        backend: Option<&'static str>,
     ) -> Option<&'static str> {
         if !self.chat_options.shared_history {
             return Some("switched off in Settings");
         }
+        if backend.is_none() && session.history_due {
+            return Some("");
+        }
+        backend
+    }
+
+    /// Why the backend can't serve a server's chat just now, or `None` when it can: share its
+    /// channel history, or take the files sent there. An empty reason is a moment's wait:
+    /// connecting, or the backend not asked yet.
+    fn backend_blocked(
+        &self,
+        session: &ServerSession,
+        key: Option<&tsproto_types::crypto::EccKeyPubP256>,
+    ) -> Option<&'static str> {
         if !self.monster.online() || self.monster.session.is_none() {
             return Some("signed out");
         }
         if self.loopback
             || !session.connected
             || session.stopping
-            || session.history_due
             || session.state.current.is_none()
         {
             return Some("");
@@ -7079,11 +7174,11 @@ impl App {
         None
     }
 
-    /// What shared channel history needs done at this tick: asking the backend which server it
-    /// keeps, sharing starting or stopping on each server, and the reads and saves due.
+    /// What the backend's part in chat needs done at this tick: asking the backend which server
+    /// it keeps, sharing starting or stopping on each server, the reads and saves due, and the
+    /// next file to send.
     fn chat_share_tick(&mut self, now: Instant) -> Task {
-        let wanted = self.chat_options.shared_history
-            && self.monster.online()
+        let wanted = self.monster.online()
             && self.monster.session.is_some()
             && !self.loopback
             && self.sessions.iter().any(|session| session.connected);
@@ -7097,8 +7192,10 @@ impl App {
             None
         };
         for index in 0..self.sessions.len() {
-            let blocked = self.share_blocked(&self.sessions[index], key.as_ref());
+            let backend = self.backend_blocked(&self.sessions[index], key.as_ref());
+            let blocked = self.share_blocked(&self.sessions[index], backend);
             let session = &mut self.sessions[index];
+            session.files_ready = backend.is_none();
             let here = session.chat.here;
             session.share.set(blocked.is_none(), here, now);
             // Whether it's on, or why not, when that changes; a moment's wait isn't news.
@@ -7125,8 +7222,300 @@ impl App {
             for effect in session.share.tick(now) {
                 tasks.push(self.chat_share_send(id, generation, effect));
             }
+            tasks.push(self.chat_files_next(id));
         }
         Task::batch(tasks)
+    }
+
+    // ---- files sent in chat ----
+
+    /// Files dropped on the chat, pasted or picked, for the conversation the message box points
+    /// at. Each goes to Zirkumflex Files in turn; one that can't go says why.
+    fn chat_send_files(&mut self, paths: Vec<PathBuf>) -> Task {
+        let Some(id) = self.active else {
+            return Task::none();
+        };
+        self.begin_alert(Source::Chat);
+        for path in paths {
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            let added = match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    self.chat_file_add(id, chat_files::Source::Path(path), name, meta.len())
+                }
+                Ok(_) => Err(format!("{name} is a folder. Zip it to send it.")),
+                Err(error) => Err(format!("{name} can't be read: {error}")),
+            };
+            if let Err(why) = added {
+                self.raise_for(id, Source::Chat, why);
+            }
+        }
+        self.chat_files_next(id)
+    }
+
+    /// A picture pasted into the message box: sent as a PNG named for when it was pasted.
+    fn chat_send_image(&mut self, png: Arc<[u8]>) -> Task {
+        let Some(id) = self.active else {
+            return Task::none();
+        };
+        self.begin_alert(Source::Chat);
+        let name = format!(
+            "Pasted image {}.png",
+            chrono::Local::now().format("%Y-%m-%d %H.%M.%S")
+        );
+        let size = png.len() as u64;
+        if let Err(why) = self.chat_file_add(id, chat_files::Source::Bytes(png), name, size) {
+            self.raise_for(id, Source::Chat, why);
+        }
+        self.chat_files_next(id)
+    }
+
+    /// Lists a file to send from a server's chat, to the conversation its message box points at.
+    fn chat_file_add(
+        &mut self,
+        id: hub::SessionId,
+        source: chat_files::Source,
+        name: String,
+        size: u64,
+    ) -> Result<(), String> {
+        let Some(session) = self.session_mut(id) else {
+            return Ok(());
+        };
+        if !session.files_ready {
+            return Err(
+                "Files go only to your collection account's TeamSpeak server, signed in.".into(),
+            );
+        }
+        let to = session.chat.target.clone();
+        match &to {
+            chat::Scope::Past(_) => {
+                return Err("Send it in the channel you're in; this one is history.".into());
+            }
+            chat::Scope::Private(key) if Self::member_by_key(session, key).is_none() => {
+                return Err("They aren't on the server just now.".into());
+            }
+            _ => {}
+        }
+        let channel = session.chat.here;
+        session.files.add(to, channel, source, name, size).map(drop)
+    }
+
+    /// Someone else on a server, by the key their private conversation is filed under.
+    fn member_by_key<'a>(session: &'a ServerSession, key: &str) -> Option<&'a client::Member> {
+        session
+            .state
+            .channels
+            .iter()
+            .flat_map(|channel| &channel.members)
+            .find(|member| !member.is_self && client::chat_key(&member.uid, member.id) == key)
+    }
+
+    /// Starts what a server's file list has next, while files can be sent there.
+    fn chat_files_next(&mut self, id: hub::SessionId) -> Task {
+        let Some(session) = self.session_mut(id) else {
+            return Task::none();
+        };
+        if !session.files_ready {
+            return Task::none();
+        }
+        match session.files.next() {
+            Some(effect) => self.chat_file_effect(id, effect),
+            None => Task::none(),
+        }
+    }
+
+    /// Does what a server's file list asks: asks the backend for room, sends the bytes to Files,
+    /// or posts a file's line. Tests keep the list as well, and run none of the tasks.
+    fn chat_file_effect(&mut self, id: hub::SessionId, effect: chat_files::Effect) -> Task {
+        use chat_files::Effect;
+        #[cfg(test)]
+        if !matches!(effect, Effect::Post { .. }) {
+            self.chat_files_sent.push((id, effect.clone()));
+        }
+        match effect {
+            Effect::Post {
+                id: file,
+                to,
+                channel,
+                text,
+            } => {
+                let posted = self.post_chat_file(id, &to, channel, &text);
+                if let Some(session) = self.session_mut(id) {
+                    match posted {
+                        Ok(()) => session.files.posted(file),
+                        Err(why) => {
+                            tracing::info!(
+                                target: "flexspeak::chat",
+                                session = id.0,
+                                "A file sent in chat is on Zirkumflex Files, but its line wasn't posted: {why}"
+                            );
+                            session.files.held(file, why.to_owned());
+                        }
+                    }
+                }
+                self.chat_files_next(id)
+            }
+            Effect::Ask {
+                id: file,
+                name,
+                size,
+            } => {
+                let identity = self.session(id).and_then(Self::own_uid).unwrap_or_default();
+                let channel = self.session(id).map_or(0, |session| session.chat.here);
+                let base = self.monster.server.clone().unwrap_or_default();
+                let server = backend_api::Server::new(&base, self.monster.session.clone());
+                let ask = backend_api::api::NewChatFile {
+                    channel,
+                    identity,
+                    name,
+                    size,
+                };
+                Task::perform(async move { server.chat_file(&ask).await }, move |answer| {
+                    Message::ChatFileRoom(id, file, answer)
+                })
+            }
+            Effect::Upload {
+                id: file,
+                room,
+                source,
+                size,
+                resume,
+                cancel,
+            } => Task::stream(move |emit| {
+                // The bar moves a few times a second, not with every chunk on a fast line.
+                let last = std::cell::Cell::new(None::<Instant>);
+                let progress = |sent: u64, speed: Option<f64>| {
+                    let now = Instant::now();
+                    let due = last
+                        .get()
+                        .is_none_or(|at| now - at >= std::time::Duration::from_millis(250));
+                    if due || sent == size {
+                        last.set(Some(now));
+                        emit(Message::ChatFileProgress(id, file, sent, speed));
+                    }
+                };
+                let sent = updater::block_on(async {
+                    Ok(chat_files::upload(&room, &source, size, resume, &cancel, &progress).await)
+                });
+                Message::ChatFileSent(
+                    id,
+                    file,
+                    sent.unwrap_or_else(|why| Err(chat_files::Failure::Broke(why))),
+                )
+            }),
+        }
+    }
+
+    /// The backend answered a server's ask for room for one of its files.
+    fn chat_file_room(
+        &mut self,
+        id: hub::SessionId,
+        file: u64,
+        answer: Result<backend_api::api::ChatFile, backend_api::Problem>,
+    ) -> Task {
+        if let Err(problem) = &answer {
+            tracing::info!(
+                target: "flexspeak::chat",
+                session = id.0,
+                "The backend gave no room for a file sent in chat: {}",
+                problem.error
+            );
+        }
+        let Some(session) = self.session_mut(id) else {
+            return Task::none();
+        };
+        let (effect, ended) = session.files.asked(file, answer);
+        let mut tasks = vec![match effect {
+            Some(effect) => self.chat_file_effect(id, effect),
+            None => self.chat_files_next(id),
+        }];
+        if ended {
+            let effects = self.monster.session_ended();
+            tasks.push(self.monster_effects(effects));
+        }
+        Task::batch(tasks)
+    }
+
+    /// A file's upload ended: its line is posted, or it waits to be tried again.
+    fn chat_file_sent(
+        &mut self,
+        id: hub::SessionId,
+        file: u64,
+        result: Result<(), chat_files::Failure>,
+    ) -> Task {
+        let Some(session) = self.session_mut(id) else {
+            return Task::none();
+        };
+        let size = session
+            .files
+            .files()
+            .iter()
+            .find(|out| out.id == file)
+            .map_or(0, |out| out.size);
+        match &result {
+            Ok(()) => tracing::info!(
+                target: "flexspeak::chat",
+                session = id.0,
+                bytes = size,
+                "A file sent in chat is on Zirkumflex Files"
+            ),
+            Err(chat_files::Failure::Stopped) => {}
+            Err(chat_files::Failure::Gone(why) | chat_files::Failure::Broke(why)) => {
+                tracing::warn!(
+                    target: "flexspeak::chat",
+                    session = id.0,
+                    bytes = size,
+                    "A file sent in chat didn't reach Zirkumflex Files: {why}"
+                );
+            }
+        }
+        match session.files.sent(file, result) {
+            Some(effect) => self.chat_file_effect(id, effect),
+            None => self.chat_files_next(id),
+        }
+    }
+
+    /// Posts a sent file's line in the conversation it was sent to, or says why it can't be.
+    fn post_chat_file(
+        &mut self,
+        id: hub::SessionId,
+        to: &chat::Scope,
+        channel: u64,
+        text: &str,
+    ) -> Result<(), &'static str> {
+        let Some(session) = self.session(id) else {
+            return Err("The server is gone.");
+        };
+        if !session.connected || session.stopping {
+            return Err("You aren't connected to the server just now.");
+        }
+        let target = match to {
+            chat::Scope::Channel if session.chat.here != channel => {
+                return Err("You left the channel it was for.");
+            }
+            chat::Scope::Channel => client::ChatTarget::Channel,
+            chat::Scope::Server => client::ChatTarget::Server,
+            chat::Scope::Private(key) => match Self::member_by_key(session, key) {
+                Some(member) => client::ChatTarget::Client(member.id),
+                None => return Err("They left the server."),
+            },
+            chat::Scope::Past(_) => return Err("You left the channel it was for."),
+        };
+        let Some(tagged) = chat::outgoing(text) else {
+            return Err("Its line came out empty.");
+        };
+        if !self.send_to(id, client::Command::Chat(target, tagged.clone())) {
+            return Err("The connection is busy.");
+        }
+        // Refused, the line goes back in the box, to send again.
+        if let Some(session) = self.session_mut(id) {
+            let now = Instant::now();
+            session
+                .chat
+                .sent_as(to.clone(), &tagged, text.to_owned(), now);
+        }
+        Ok(())
     }
 
     /// Asks the backend which server's channel history it keeps. Tests send nothing and answer
@@ -12043,5 +12432,211 @@ mod shared_history_tests {
             client::Event::Chat(chat::Incoming { channel: 2, ..line }),
         ));
         assert_eq!(tick(&mut app, chat_share::SAVE_DELAY * 2), []);
+    }
+}
+
+#[cfg(test)]
+mod chat_files_tests {
+    use super::tests::collecting;
+    use super::*;
+    use backend_api::api::{ChatFile, ChatServer};
+
+    /// The backend's server, as TeamSpeak 6 writes its uid.
+    const SERVER6: &str = "c2VydmVyLXNpeA==";
+
+    /// Connected as "Me" to the backend's server, signed in with that identity linked, in the
+    /// Lobby (channel 1): files can be sent.
+    fn ready() -> (App, hub::SessionId, mpsc::Receiver<client::Command>) {
+        let (mut app, mut commands) = collecting(true);
+        let me = app.monster.me.take();
+        app.monster
+            .set_server(Some("https://collection.example".into()));
+        app.monster.me = me;
+        app.monster.session = Some("s1".into());
+        let id = app.active.unwrap();
+        let mut state = app.server().state.clone();
+        state.server_uid6 = SERVER6.into();
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        let generation = app.chat_server.generation();
+        let _ = app.update(Message::ChatServerAnswer(
+            generation,
+            Ok(Some(ChatServer {
+                uid: SERVER6.into(),
+            })),
+        ));
+        let _ = app.chat_share_tick(Instant::now());
+        assert!(app.server().files_ready);
+        while commands.try_recv().is_ok() {}
+        (app, id, commands)
+    }
+
+    fn room() -> ChatFile {
+        ChatFile {
+            upload_url: "https://files.example/api/v1/chat/uploads/u1".into(),
+            upload_token: "token".into(),
+            link: "https://files.example/share#secret".into(),
+            expires_at: chrono::Utc::now().timestamp() + 7 * 24 * 3600,
+        }
+    }
+
+    /// What the file list asked for since the last look.
+    fn asked(app: &mut App) -> Vec<chat_files::Effect> {
+        std::mem::take(&mut app.chat_files_sent)
+            .into_iter()
+            .map(|(_, effect)| effect)
+            .collect()
+    }
+
+    /// The chat lines handed to the connection since the last look.
+    fn posted(commands: &mut mpsc::Receiver<client::Command>) -> Vec<String> {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                client::Command::Chat(client::ChatTarget::Channel, text) => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A picture pasted into the box gets room, its upload starts, and the file's id.
+    fn pasted(app: &mut App, id: hub::SessionId) -> u64 {
+        let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 2048])));
+        let effects = asked(app);
+        let [
+            chat_files::Effect::Ask {
+                id: file,
+                name,
+                size,
+            },
+        ] = effects.as_slice()
+        else {
+            panic!("room is asked for");
+        };
+        assert!(name.starts_with("Pasted image ") && name.ends_with(".png"));
+        assert_eq!(*size, 2048);
+        let file = *file;
+        let _ = app.update(Message::ChatFileRoom(id, file, Ok(room())));
+        assert!(matches!(
+            asked(app).as_slice(),
+            [chat_files::Effect::Upload {
+                resume: false,
+                size: 2048,
+                ..
+            }]
+        ));
+        file
+    }
+
+    #[test]
+    fn a_pasted_picture_goes_to_files_and_its_link_to_the_channel() {
+        let (mut app, id, mut commands) = ready();
+        let file = pasted(&mut app, id);
+        let _ = app.update(Message::ChatFileProgress(id, file, 1024, Some(512.0)));
+        assert_eq!(
+            app.server().files.files()[0].state,
+            chat_files::State::Sending {
+                sent: 1024,
+                speed: Some(512.0)
+            }
+        );
+        let _ = app.update(Message::ChatFileSent(id, file, Ok(())));
+        let lines = posted(&mut commands);
+        let [line] = lines.as_slice() else {
+            panic!("one line: {lines:?}");
+        };
+        assert!(line.starts_with("Pasted image "), "{line}");
+        assert!(
+            line.ends_with("[URL]https://files.example/share#secret[/URL]"),
+            "{line}"
+        );
+        assert!(app.server().files.files().is_empty());
+    }
+
+    #[test]
+    fn a_dropped_file_goes_and_a_folder_is_turned_away() {
+        let (mut app, _id, _commands) = ready();
+        let folder = std::env::temp_dir().join(format!("flexspeak-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("notes.txt");
+        std::fs::write(&file, b"pull left").unwrap();
+        let _ = app.update(Message::ChatFiles(vec![folder.clone(), file]));
+        let effects = asked(&mut app);
+        assert!(
+            matches!(effects.as_slice(), [chat_files::Effect::Ask { name, size: 9, .. }] if name == "notes.txt"),
+            "{effects:?}"
+        );
+        let alert = app.alerts.current().expect("the folder is turned away");
+        assert!(alert.detail.contains("is a folder"), "{}", alert.detail);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn nothing_is_sent_off_the_backends_server() {
+        let (mut app, _commands) = collecting(true);
+        let _ = app.chat_share_tick(Instant::now());
+        assert!(!app.server().files_ready);
+        let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
+        assert!(asked(&mut app).is_empty());
+        assert!(app.server().files.files().is_empty());
+        assert!(app.alerts.current().is_some(), "it says why");
+    }
+
+    #[test]
+    fn leaving_the_channel_first_keeps_the_link_to_copy() {
+        let (mut app, id, mut commands) = ready();
+        let file = pasted(&mut app, id);
+        let mut moved = app.server().state.clone();
+        moved.current = Some(moved.channels[1].clone());
+        let _ = app.update(Message::Backend(id, client::Event::State(moved)));
+        let _ = app.update(Message::ChatFileSent(id, file, Ok(())));
+        assert!(posted(&mut commands).is_empty(), "not in the new channel");
+        let out = &app.server().files.files()[0];
+        assert_eq!(
+            out.state,
+            chat_files::State::Held("You left the channel it was for.".into())
+        );
+        assert!(matches!(
+            app.update(Message::ChatFileCopy(file)),
+            Task::Copy(link) if link == "https://files.example/share#secret"
+        ));
+        let _ = app.update(Message::ChatFileCancel(file));
+        assert!(app.server().files.files().is_empty());
+    }
+
+    #[test]
+    fn a_failed_upload_is_tried_again_where_it_stopped() {
+        let (mut app, id, _commands) = ready();
+        let file = pasted(&mut app, id);
+        let broke = chat_files::Failure::Broke("The connection broke.".into());
+        let _ = app.update(Message::ChatFileSent(id, file, Err(broke)));
+        assert!(matches!(
+            app.server().files.files()[0].state,
+            chat_files::State::Failed(_)
+        ));
+        let _ = app.update(Message::ChatFileRetry(file));
+        assert!(matches!(
+            asked(&mut app).as_slice(),
+            [chat_files::Effect::Upload { resume: true, .. }]
+        ));
+    }
+
+    #[test]
+    fn a_signed_out_answer_ends_the_session() {
+        let (mut app, id, _commands) = ready();
+        let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
+        let effects = asked(&mut app);
+        let [chat_files::Effect::Ask { id: file, .. }] = effects.as_slice() else {
+            panic!();
+        };
+        let ended = backend_api::Problem {
+            error: backend_api::problem::SIGNED_OUT.into(),
+            message: String::new(),
+            tries_left: None,
+        };
+        let _ = app.update(Message::ChatFileRoom(id, *file, Err(ended)));
+        assert_eq!(app.monster.session, None);
+        assert_eq!(
+            app.server().files.files()[0].state,
+            chat_files::State::Failed("Sign in again to send files.".into())
+        );
     }
 }
