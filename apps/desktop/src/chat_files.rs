@@ -109,6 +109,8 @@ pub enum Effect {
         channel: u64,
         text: String,
     },
+    /// Give room on Files back that no file will use: an unfinished upload taken off.
+    GiveUp { room: ChatFile },
 }
 
 /// How an upload ended short.
@@ -229,7 +231,8 @@ impl Queue {
             .iter_mut()
             .find(|file| file.id == id && file.state == State::Asking)
         else {
-            return (None, false);
+            // Taken off while its room was asked for: the room goes back.
+            return (answer.ok().map(|room| Effect::GiveUp { room }), false);
         };
         match answer {
             Ok(room) => {
@@ -325,11 +328,16 @@ impl Queue {
         }
     }
 
-    /// Takes a file off: one on its way stops at its next chunk and gives its room up.
-    pub fn cancel(&mut self, id: u64) {
-        if let Some(at) = self.files.iter().position(|file| file.id == id) {
-            let file = self.files.remove(at);
-            file.cancel.store(true, Ordering::SeqCst);
+    /// Takes a file off. One on its way stops at its next chunk and gives its room up itself;
+    /// one that failed, or waits to carry on, hands its room back to be given up. A held file
+    /// is all on Files, and stays there.
+    pub fn cancel(&mut self, id: u64) -> Option<Effect> {
+        let at = self.files.iter().position(|file| file.id == id)?;
+        let file = self.files.remove(at);
+        file.cancel.store(true, Ordering::SeqCst);
+        match file.state {
+            State::Failed(_) | State::Waiting => file.room.map(|room| Effect::GiveUp { room }),
+            _ => None,
         }
     }
 
@@ -575,6 +583,16 @@ async fn head(client: &reqwest::Client, room: &ChatFile) -> Result<u64, Broken> 
     offset_of(&response).ok_or_else(|| Broken::Final(odd()))
 }
 
+/// Gives back the room of an upload taken off while it wasn't on its way.
+pub async fn give_up_room(room: &ChatFile) {
+    if !safe(&room.upload_url) {
+        return;
+    }
+    if let Ok(client) = backend_api::client() {
+        give_up(&client, room).await;
+    }
+}
+
 /// A stopped upload's room goes back; if Files can't be told, it lets the room go in a day.
 async fn give_up(client: &reqwest::Client, room: &ChatFile) {
     let _ = client
@@ -741,6 +759,36 @@ mod tests {
         assert_eq!(to, chat::Scope::Server);
         queue.posted(second, Instant::now());
         assert!(queue.files().is_empty());
+    }
+
+    #[test]
+    fn a_failed_upload_taken_off_gives_its_room_back() {
+        let mut queue = Queue::default();
+        let id = add(&mut queue, "a.zip", 10);
+        queue.next();
+        queue.asked(id, Ok(room()));
+        queue.sent(id, Err(Failure::Broke("The connection broke.".into())));
+        assert!(matches!(
+            queue.cancel(id),
+            Some(Effect::GiveUp { room: given }) if given == room()
+        ));
+        // One that never got room, or is all on Files, has none to give.
+        let waiting = add(&mut queue, "b.zip", 10);
+        assert!(queue.cancel(waiting).is_none());
+        let held = add(&mut queue, "c.zip", 10);
+        queue.next();
+        queue.asked(held, Ok(room()));
+        queue.sent(held, Ok(()));
+        queue.held(held, "You left the channel it was for.".into());
+        assert!(queue.cancel(held).is_none());
+        // Room that comes after its file was taken off goes back too.
+        let late = add(&mut queue, "d.zip", 10);
+        queue.next();
+        assert!(queue.cancel(late).is_none(), "no room yet");
+        assert!(matches!(
+            queue.asked(late, Ok(room())),
+            (Some(Effect::GiveUp { .. }), false)
+        ));
     }
 
     #[test]

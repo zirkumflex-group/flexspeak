@@ -153,7 +153,10 @@ fn answer(status: StatusCode, body: &[u8]) -> Result<Room, Refused> {
     let failure: Failure = serde_json::from_slice(body).unwrap_or_default();
     let FailureDetail { code, message } = failure.error;
     match (status, code.as_str()) {
-        (StatusCode::INSUFFICIENT_STORAGE, _) | (_, "pool_full") => Err(Refused::Full),
+        // Too many uploads still unfinished is the same wait as a pool they fill.
+        (StatusCode::INSUFFICIENT_STORAGE, _) | (_, "pool_full" | "upload_capacity") => {
+            Err(Refused::Full)
+        }
         (StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE, _) if !message.is_empty() => {
             Err(Refused::Invalid(message))
         }
@@ -206,6 +209,13 @@ mod tests {
             answer(
                 StatusCode::INSUFFICIENT_STORAGE,
                 error("pool_full", "Full.").as_bytes()
+            ),
+            Err(Refused::Full)
+        );
+        assert_eq!(
+            answer(
+                StatusCode::SERVICE_UNAVAILABLE,
+                error("upload_capacity", "Too many chat uploads are unfinished.").as_bytes()
             ),
             Err(Refused::Full)
         );

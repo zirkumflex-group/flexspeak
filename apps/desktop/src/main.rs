@@ -791,6 +791,7 @@ fn trace_message(message: &Message) {
             | Message::ChatFileRoom(..)
             | Message::ChatFileProgress(..)
             | Message::ChatFileSent(..)
+            | Message::ChatFileRoomReturned
     );
     if quiet {
         return;
@@ -1511,6 +1512,8 @@ enum Message {
     ChatFileSent(hub::SessionId, u64, Result<(), chat_files::Failure>),
     /// Takes a file off the active server's list, stopping its upload.
     ChatFileCancel(u64),
+    /// A file's room on Files was given back, or couldn't be: Files lets it go in a day.
+    ChatFileRoomReturned,
     /// Sends a file that failed again, from where it stopped.
     ChatFileRetry(u64),
     /// Copies the link of a file whose line couldn't be posted.
@@ -4791,10 +4794,15 @@ impl App {
             }
             Message::ChatFileCancel(file) => {
                 if let Some(id) = self.active {
-                    self.server_mut().files.cancel(file);
-                    return self.chat_files_next(id);
+                    let give_up = self.server_mut().files.cancel(file);
+                    let next = self.chat_files_next(id);
+                    return match give_up {
+                        Some(effect) => Task::batch([self.chat_file_effect(id, effect), next]),
+                        None => next,
+                    };
                 }
             }
+            Message::ChatFileRoomReturned => {}
             Message::ChatFileRetry(file) => {
                 if let Some(id) = self.active {
                     self.server_mut().files.retry(file);
@@ -7410,6 +7418,11 @@ impl App {
                     sent.unwrap_or_else(|why| Err(chat_files::Failure::Broke(why))),
                 )
             }),
+            Effect::GiveUp { room } => {
+                Task::perform(async move { chat_files::give_up_room(&room).await }, |()| {
+                    Message::ChatFileRoomReturned
+                })
+            }
         }
     }
 
@@ -7427,6 +7440,10 @@ impl App {
                 "The backend gave no room for a file sent in chat: {}",
                 problem.error
             );
+            // It takes no files after all: none are offered until it is asked again.
+            if problem.error == backend_api::problem::NOT_FOUND {
+                self.chat_server.no_files();
+            }
         }
         let Some(session) = self.session_mut(id) else {
             return Task::none();
@@ -12604,9 +12621,51 @@ mod chat_files_tests {
         assert!(!app.server().files_ready);
         assert_eq!(app.server().share_logged, "on", "history is shared");
         let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
-        let _ = app.update(Message::ChatFiles(vec![std::env::temp_dir()]));
+        let dropped = std::env::temp_dir().join(format!(
+            "flexspeak-chat-file-test-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&dropped, b"hello").unwrap();
+        let _ = app.update(Message::ChatFiles(vec![dropped.clone()]));
+        let _ = std::fs::remove_file(&dropped);
         assert!(asked(&mut app).is_empty());
         assert!(app.server().files.files().is_empty());
+        assert_eq!(
+            app.alerts.current().map(|alert| alert.detail.as_str()),
+            Some("Files go only to your collection account's TeamSpeak server, signed in.")
+        );
+    }
+
+    /// Removing an upload that broke off gives its room on Files back, and a 404 for room
+    /// means the backend takes no files after all.
+    #[test]
+    fn a_failed_upload_taken_off_gives_its_room_back_and_a_404_ends_files() {
+        let (mut app, id, _commands) = ready();
+        let file = pasted(&mut app, id);
+        let broke = chat_files::Failure::Broke("The connection broke.".into());
+        let _ = app.update(Message::ChatFileSent(id, file, Err(broke)));
+        let _ = app.update(Message::ChatFileCancel(file));
+        assert!(matches!(
+            asked(&mut app).as_slice(),
+            [chat_files::Effect::GiveUp { room: given }] if *given == room()
+        ));
+
+        let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
+        let effects = asked(&mut app);
+        let [chat_files::Effect::Ask { id: second, .. }] = effects.as_slice() else {
+            panic!("room is asked for: {effects:?}");
+        };
+        let gone = backend_api::Problem {
+            error: backend_api::problem::NOT_FOUND.into(),
+            message: "Not found.".into(),
+            tries_left: None,
+        };
+        let _ = app.update(Message::ChatFileRoom(id, *second, Err(gone)));
+        let _ = app.chat_share_tick(Instant::now());
+        assert!(
+            !app.server().files_ready,
+            "no paperclip until it is asked again"
+        );
     }
 
     /// The server refuses a file's line while something else is being written: the writing
