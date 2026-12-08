@@ -1,5 +1,13 @@
 # Agent notes
 
+## Layout
+
+- `apps/desktop`: the desktop app (crate `flexspeak`). The root `Cargo.toml` is its workspace, with `packages/api` and the vendored protocol crates, so its commands run from the root. Checks: `cargo test --locked -p flexspeak -p flexspeak-api`, `cargo clippy --locked -p flexspeak -p flexspeak-api --all-targets -- -D warnings`, `cargo fmt --check`, and `python3 -m unittest discover -s scripts -p 'test_*.py'` for the release scripts. [`docs/development.md`](docs/development.md) has the source map.
+- `packages/backend`: the backend, a Cargo workspace of its own with its own lock file. Run and check it from that folder: `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`. Its CI is `.github/workflows/backend.yml`; a change only there releases no app.
+- `packages/api`: the contract between the app and the backend (crate `flexspeak-api`). A new or changed call, or a change to the shared Monster rules, goes here once, and needs both the app's and the backend's checks.
+- `apps/ios`: work in progress; it doesn't build yet and nothing checks it.
+- `vendor/` holds the patched TeamSpeak protocol crates, `scripts/` the release packaging, `mirror/` the update mirror, `docs/` notes per feature.
+
 ## UI changes
 
 When a change adds, removes or alters visible UI, show the result inline in the thread before finishing: render every affected screen and state with `cargo run --release --locked --features tooling -- --snap <file>.png --scene <name>` (`--list-scenes` names them, and a new state gets a new scene; shipped builds leave the tooling out), then embed each PNG in your reply with Markdown image syntax and an absolute path. Done means each changed state is visible in the thread, including one that was removed from the UI.
