@@ -376,16 +376,23 @@ impl Chat {
     }
 
     /// The server refused a message: the oldest one waiting isn't coming back. Its text goes
-    /// back where it was written, the box or that conversation's parked draft, unless
-    /// something new is being written there.
-    pub fn refused(&mut self) {
+    /// back where it was written unless something new is being written there: in Tabs (`tabs`)
+    /// to its conversation's box, or put aside for that tab; in One Feed to the one box,
+    /// pointed where it was going.
+    pub fn refused(&mut self, tabs: bool) {
         if self.sent.is_empty() {
             return;
         }
         let lost = self.sent.remove(0);
-        if lost.scope == self.target {
+        // Someone whose tab was closed has no name to point the box at.
+        let known = match &lost.scope {
+            Scope::Private(key) => self.peer(key).is_some(),
+            _ => true,
+        };
+        if lost.scope == self.target || (!tabs && known) {
             if self.draft.trim().is_empty() {
                 self.draft = lost.draft;
+                self.target = lost.scope;
             }
         } else if !self.parked.iter().any(|(scope, _)| *scope == lost.scope) {
             self.parked.push((lost.scope, lost.draft));
@@ -1229,14 +1236,14 @@ mod tests {
         };
         chat.sent(Scope::Server, "hi all", base);
         chat.draft.clear();
-        chat.refused();
+        chat.refused(true);
         assert!(!chat.overdue(base + Duration::from_secs(3), "Jan", "Lobby"));
         assert!(chat.is_empty_for_tests());
         assert_eq!(chat.draft, "hi all");
         // Something new in the box stays.
         chat.sent(Scope::Server, "hi all", base);
         chat.draft = "next".into();
-        chat.refused();
+        chat.refused(true);
         assert_eq!(chat.draft, "next");
     }
 
@@ -1322,10 +1329,27 @@ mod tests {
         // By the time the server says no, the box is on the channel and has new text.
         chat.open(Scope::Channel, "", true);
         chat.draft = "hello all".into();
-        chat.refused();
+        chat.refused(true);
         assert_eq!(chat.draft, "hello all");
         chat.open(mara, "Mara", true);
         assert_eq!(chat.draft, "psst");
+    }
+
+    #[test]
+    fn one_feed_puts_a_refused_message_back_in_its_box_pointed_where_it_went() {
+        let base = Instant::now();
+        let mut chat = Chat::default();
+        chat.open(Scope::Server, "", false);
+        chat.draft = "restart at 5?".into();
+        chat.sent(Scope::Server, "restart at 5?", base);
+        chat.draft.clear();
+        chat.aim(Scope::Channel, "");
+        chat.refused(false);
+        assert_eq!(
+            (&chat.target, chat.draft.as_str()),
+            (&Scope::Server, "restart at 5?")
+        );
+        assert_eq!(chat.parked().count(), 0);
     }
 
     #[test]

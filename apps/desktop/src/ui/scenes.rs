@@ -842,9 +842,10 @@ fn chat_drafts(s: &mut App) {
     leave_draft(s, chat::Scope::Server, "", "can we do 5 instead?");
 }
 
-/// Grouped, the pencil is on the person's row in the list of people.
+/// Grouped, the pencil is on the server's tab and on the person's row in the list of people.
 fn chat_grouped_drafts(s: &mut App) {
     chat_grouped(s);
+    leave_draft(s, chat::Scope::Server, "", "can we do 5 instead?");
     let ines = chat::Scope::Private(INES.0.into());
     leave_draft(s, ines, INES.1, "sure, after this round");
     s.ui.chat_lists[1].pinned = true;

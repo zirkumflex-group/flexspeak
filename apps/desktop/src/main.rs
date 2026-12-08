@@ -422,6 +422,10 @@ struct ServerSession {
     unseen_pokes: u32,
     /// Text messages and pokes since connecting.
     chat: chat::Chat,
+    /// This connection still has to bring the saved conversations back, which its first tree
+    /// does: one try, as History allows then, so turning History on later doesn't load the
+    /// disk under what was said meanwhile.
+    history_due: bool,
     expanded_client: Option<u16>,
     /// Clients heard right now, including yourself while you transmit.
     talking: BTreeSet<u16>,
@@ -499,6 +503,7 @@ impl ServerSession {
             pokes: Vec::new(),
             unseen_pokes: 0,
             chat: chat::Chat::default(),
+            history_due: false,
             expanded_client: None,
             talking: BTreeSet::new(),
             unboxed: BTreeMap::new(),
@@ -6121,6 +6126,7 @@ impl App {
         };
         let loopback = self.loopback;
         let active = self.active == Some(id);
+        let tabs = self.chat_options.layout == chat::Layout::Tabs;
         let session = &mut self.sessions[index];
         let mut sounds_due = Vec::new();
         let mut rewatch_streams: Vec<String> = Vec::new();
@@ -6131,7 +6137,7 @@ impl App {
         let mut poke_toast = None;
         // A first connection brings the server's saved conversations back once its first tree
         // has said who the server is: they are filed under its identity.
-        let restore = matches!(event, client::Event::State(_)) && session.chat.needs_restoring();
+        let restore = matches!(event, client::Event::State(_)) && session.history_due;
         match event {
             client::Event::Activity(activities) => {
                 for activity in &activities {
@@ -6196,6 +6202,7 @@ impl App {
                 }
                 session.connected = true;
                 session.detail = detail;
+                session.history_due = session.chat.needs_restoring();
                 session.resume_until = Some(Instant::now() + RESUME_CHANNEL_WAIT);
                 // The tree folds as you left it on this server.
                 if let Some(folded) = self
@@ -6492,7 +6499,7 @@ impl App {
             }
             client::Event::Warning { source, detail } => {
                 if source == Source::Chat {
-                    session.chat.refused();
+                    session.chat.refused(tabs);
                 }
                 // A refused change must not keep showing as ticked.
                 if matches!(source, Source::Groups | Source::Flood)
@@ -6673,10 +6680,11 @@ impl App {
         }
         if restore
             && !self.loopback
-            && self
-                .session(id)
-                .is_some_and(|session| session.connected && !session.state.server_uid.is_empty())
+            && let Some(session) = self.session_mut(id)
+            && session.connected
+            && !session.state.server_uid.is_empty()
         {
+            session.history_due = false;
             self.chat_restore(id);
         }
         if let Some(entry) = arrived {
@@ -11258,15 +11266,24 @@ mod tests {
         ));
         let mut app = restart();
         assert!(!app.chat_options.history);
-        let (_id, _commands) = connect(&mut app, uid);
+        let (id, _commands) = connect(&mut app, uid);
         assert!(
             texts(&app).is_empty(),
             "Nothing is read while it is off either"
         );
+        // Switched on again mid-connection, nothing is loaded under what was said meanwhile,
+        // and that isn't written afterwards either.
+        let _ = app.update(Message::Backend(
+            id,
+            chat_event(chat::Scope::Channel, "Theo", "still off", false),
+        ));
         let _ = app.update(Message::Chat(chat::Action::Options(settings::Chat {
             history: true,
             ..app.chat_options
         })));
+        let state = app.server().state.clone();
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        assert_eq!(texts(&app), ["still off"]);
         let mut app = restart();
         let (_id, _commands) = connect(&mut app, uid);
         assert_eq!(texts(&app), ["see you tomorrow", "psst"]);
