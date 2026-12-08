@@ -173,7 +173,8 @@ pub unsafe extern "C" fn flexspeak_disconnect(session: *mut Session) {
 }
 
 /// Copies the newest picture of a watched stream into `buffer` as RGBA. Returns false when no
-/// new picture arrived since the last call.
+/// new picture arrived since the last call, or when the picture needs a larger buffer: the two
+/// sizes are then set to what it needs, and it is offered again.
 ///
 /// # Safety
 /// `session` must be live, `buffer` must hold `capacity` writable bytes, and the two sizes must
@@ -200,15 +201,15 @@ pub unsafe extern "C" fn flexspeak_frame(
     if session.copied.lock().unwrap().get(&slot) == Some(&newest) {
         return false;
     }
+    unsafe {
+        *width = frame.width;
+        *height = frame.height;
+    }
     let target = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
     if !rgba(picture.as_ref(), frame.width, frame.height, target) {
         return false;
     }
     session.copied.lock().unwrap().insert(slot, newest);
-    unsafe {
-        *width = frame.width;
-        *height = frame.height;
-    }
     true
 }
 
@@ -351,6 +352,7 @@ fn member(member: &Member) -> Value {
         "name": member.name,
         "isSelf": member.is_self,
         "micMuted": member.mic_muted,
+        "micDeactivated": member.mic_deactivated,
         "soundMuted": member.sound_muted,
         "canPoke": member.can_poke,
         "canMove": member.can_move,
@@ -484,6 +486,7 @@ fn encode(event: Event) -> Value {
             "pingDeviation": connection.ping_deviation_ms,
             "lossIn": connection.packet_loss_in,
             "lossOut": connection.packet_loss_out,
+            "health": connection.health().label(),
         }),
         Event::Warning { source, detail } => json!({
             "type": "warning",

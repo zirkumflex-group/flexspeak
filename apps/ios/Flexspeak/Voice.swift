@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Observation
+import SwiftUI
 import UIKit
 
 struct Member: Decodable, Identifiable, Equatable {
@@ -8,9 +9,25 @@ struct Member: Decodable, Identifiable, Equatable {
     let name: String
     let isSelf: Bool
     let micMuted: Bool
+    /// Their microphone is switched off in their client, as opposed to muted.
+    var micDeactivated: Bool?
     let soundMuted: Bool
-    let canPoke: Bool?
-    let canMove: Bool?
+    var canPoke: Bool?
+    var canMove: Bool?
+}
+
+/// How your own connection is doing, in the desktop's words.
+enum Health: String {
+    case good = "Good", fair = "Fair", poor = "Poor", unknown = "Unavailable"
+
+    var colour: Color {
+        switch self {
+        case .good: Palette.good
+        case .fair: Palette.fair
+        case .poor: Palette.poor
+        case .unknown: Palette.unknown
+        }
+    }
 }
 
 struct Channel: Decodable, Identifiable, Equatable {
@@ -91,6 +108,7 @@ private struct Wire: Decodable {
     var pingDeviation: Double?
     var lossIn: Double?
     var lossOut: Double?
+    var health: String?
     var muted: Bool?
     var deafened: Bool?
     var pending: Bool?
@@ -156,6 +174,9 @@ final class Voice {
     var pingDeviation: Double?
     var lossIn: Double?
     var lossOut: Double?
+    var health = Health.unknown
+    /// Everyone the server says is streaming, in any channel.
+    var streamers: Set<Int> = []
     var audioDescription = ""
     var poke: Poke?
     var channelNeedingPassword: Int?
@@ -170,13 +191,17 @@ final class Voice {
         didSet { UserDefaults.standard.set(shareQuality, forKey: "shareQuality") }
     }
     var streamNotice: String?
+    /// The sheet a preview scene opens on (see Scenes.swift).
+    var openingSheet: String?
+    /// Why the server turned the connection away, in plain words, until it has stopped.
+    private var refusal: String?
 
     private var session: OpaquePointer?
     @ObservationIgnored private lazy var inbox = ScreenInbox(
         started: { [weak self] in DispatchQueue.main.async { self?.broadcastStarted() } },
         ended: { [weak self] in DispatchQueue.main.async { self?.broadcastEnded() } }
     )
-    /// One 1280×720 RGBA picture, the most the receiver delivers.
+    /// One RGBA picture. It starts at 1280×720 and grows with the largest stream watched.
     @ObservationIgnored private var frameBuffer = [UInt8](repeating: 0, count: 1280 * 720 * 4)
 
     func connect(address: String, nickname: String, password: String) async {
@@ -212,7 +237,11 @@ final class Voice {
     }
 
     func disconnect() {
-        guard let session else { return }
+        guard let session else {
+            // A preview scene has no connection behind it.
+            if phase == .connected { phase = .idle }
+            return
+        }
         self.session = nil
         status = "Disconnecting…"
         flexspeak_disconnect(session)
@@ -274,12 +303,19 @@ final class Voice {
         guard let session, let watching else { return nil }
         var width: UInt32 = 0
         var height: UInt32 = 0
-        let capacity = frameBuffer.count
-        let copied = frameBuffer.withUnsafeMutableBufferPointer { buffer in
-            flexspeak_frame(session, UInt(watching.slot), buffer.baseAddress, UInt(capacity), &width, &height)
+        let slot = UInt(watching.slot)
+        var copied = frameBuffer.withUnsafeMutableBufferPointer { buffer in
+            flexspeak_frame(session, slot, buffer.baseAddress, UInt(buffer.count), &width, &height)
+        }
+        // A picture larger than any before it: make room and ask again.
+        let length = Int(width) * Int(height) * 4
+        if !copied, length > frameBuffer.count {
+            frameBuffer = [UInt8](repeating: 0, count: length)
+            copied = frameBuffer.withUnsafeMutableBufferPointer { buffer in
+                flexspeak_frame(session, slot, buffer.baseAddress, UInt(buffer.count), &width, &height)
+            }
         }
         guard copied, width > 0, height > 0 else { return nil }
-        let length = Int(width) * Int(height) * 4
         guard let provider = CGDataProvider(data: Data(frameBuffer[0..<length]) as CFData),
               let image = CGImage(
                   width: Int(width), height: Int(height),
@@ -336,6 +372,11 @@ final class Voice {
             pingDeviation = event.pingDeviation
             lossIn = event.lossIn
             lossOut = event.lossOut
+            health = event.health.flatMap(Health.init) ?? .unknown
+        case "streamers":
+            streamers = Set(event.ids ?? [])
+        case "refused":
+            refusal = event.text
         case "warning":
             warning = event.text
         case "recovered":
@@ -382,15 +423,18 @@ final class Voice {
                 self.session = nil
                 flexspeak_disconnect(session)
             }
-            failure = event.error
+            failure = refusal ?? event.error
+            refusal = nil
             phase = .idle
             status = ""
             channels = []
             currentChannel = nil
             talking = []
             streams = []
+            streamers = []
             activity = []
             ping = nil
+            health = .unknown
             routes.deactivate()
         default:
             break

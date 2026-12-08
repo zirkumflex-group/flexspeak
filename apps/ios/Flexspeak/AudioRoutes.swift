@@ -104,8 +104,23 @@ struct SettingsView: View {
 
     var body: some View {
         let routes = voice.routes
+        @Bindable var look = Look.shared
         NavigationStack {
             List {
+                Section("Appearance") {
+                    Picker("Color scheme", selection: $look.appearance) {
+                        ForEach(Appearance.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    HStack(spacing: 0) {
+                        ForEach(ThemeName.allCases) { theme in
+                            ThemeSwatch(theme: theme, chosen: look.theme == theme) { look.theme = theme }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .listRowBackground(Palette.surface)
+
                 Section {
                     LabeledContent("Playing through", value: routes.output.isEmpty ? "—" : routes.output)
                     Picker("Without headphones", selection: Binding(
@@ -123,6 +138,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Output")
                 }
+                .listRowBackground(Palette.surface)
 
                 Section {
                     if routes.microphones.isEmpty {
@@ -144,20 +160,54 @@ struct SettingsView: View {
                 } header: {
                     Text("Microphone")
                 }
+                .listRowBackground(Palette.surface)
 
                 if let problem = routes.problem {
                     Section { Text(problem).foregroundStyle(Palette.poor) }
+                        .listRowBackground(Palette.surface)
                 }
 
                 Section("Audio details") {
                     LabeledContent("Sample rate", value: String(format: "%.0f Hz", routes.sampleRate))
                     LabeledContent("Buffer", value: String(format: "%.1f ms", routes.bufferMilliseconds))
                 }
+                .listRowBackground(Palette.surface)
             }
+            .themedList()
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
             .onAppear { routes.refresh() }
         }
+    }
+}
+
+/// One theme to choose: its accent on its own background, as the desktop's appearance cards
+/// show a sample of each.
+private struct ThemeSwatch: View {
+    @Environment(\.colorScheme) private var scheme
+    let theme: ThemeName
+    let chosen: Bool
+    let choose: () -> Void
+
+    var body: some View {
+        let tones = theme.tones(dark: scheme == .dark)
+        Button(action: choose) {
+            VStack(spacing: 6) {
+                Circle()
+                    .fill(Color(uiColor: UIColor(hex: tones.accent)))
+                    .frame(width: 22, height: 22)
+                    .frame(width: 44, height: 44)
+                    .background(Color(uiColor: UIColor(hex: tones.canvas)), in: Circle())
+                    .overlay(Circle().strokeBorder(chosen ? Palette.accent : Palette.hairline, lineWidth: chosen ? 2 : 1))
+                Text(theme.title)
+                    .font(.caption2)
+                    .foregroundStyle(chosen ? Palette.text : Palette.muted)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(theme.title) theme")
+        .accessibilityAddTraits(chosen ? .isSelected : [])
     }
 }

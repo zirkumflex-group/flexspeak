@@ -24,6 +24,8 @@ A native iPhone app built on the Flexspeak Rust core, with a SwiftUI front end.
   and builds into the root `target/`.
 - `apps/ios/`: the XcodeGen project (`project.yml`; the generated `.xcodeproj` and `build/` are gitignored).
   - `Flexspeak/`: the app (connect, channel tree, streams, statistics, settings, share sheet).
+    `Palette.swift` holds the desktop's five themes, light and dark; `Controls.swift` the shared
+    pieces and the Liquid Glass helpers; `Scenes.swift` the preview scenes.
   - `FlexspeakBroadcast/`: the ReplayKit Broadcast Upload Extension for screen sharing.
   - `Shared/ScreenLink.swift`: the link between the extension and the app.
   - `build-rust.sh`: Xcode pre-build step that builds the Rust library.
@@ -42,6 +44,38 @@ xcodebuild -project Flexspeak.xcodeproj -scheme Flexspeak -configuration Release
 xcrun devicectl device install app --device <udid> build/Build/Products/Release-iphoneos/Flexspeak.app
 xcrun devicectl device process launch --terminate-existing --device <udid> io.zirkumflex.flexspeak
 ```
+
+## Design
+
+The app follows [`docs/design-system.md`](../../docs/design-system.md), made for a phone: the same
+tokens, themes and meanings of colour, with larger rows and controls. Views take colours from
+`Palette` and never name one themselves; a new or changed desktop palette goes into
+`ThemeName.tones` by hand. The connected screen is the desktop's sidebar: the current channel on
+`raised` with its name in the accent, a voice column before every name (a quiet dot, a green one
+while heard, or a two-tone struck glyph), and the one red for what is live.
+
+Liquid Glass (iOS 26 and later; a material before that) is for what floats over the content and
+for a screen's one default action: the voice bar, a notice above it, a watched stream's bar,
+toolbar buttons, Connect and Start Broadcast. Lists, rows and cards stay flat surfaces, and
+nothing glass sits on glass.
+
+**Preview scenes.** A debug build opens on made-up people with no connection behind it, as the
+desktop's `--scene` does, so a state can be looked at in the simulator without joining a real
+server:
+
+```sh
+xcrun simctl launch <sim> io.zirkumflex.flexspeak --scene sharing --appearance light --theme ember
+```
+
+Scenes: `server`, `talking`, `sharing`, `watch`, `statistics`, `settings`, `share`; without
+`--scene` the app starts on Connect. A new state gets a new scene in `Scenes.swift`.
+
+## Checks
+
+`.github/workflows/ios.yml` lints the Rust library for the simulator and builds the app, on a
+macOS runner. It is not a required check and runs only when something under `apps/ios` changes
+(or by hand from the Actions tab), since a macOS runner costs ten times a Linux one. A change
+to the session's sources in `apps/desktop/src` does not start it; see below.
 
 **Keeping it building.** The library compiles the desktop app's own source files, so a desktop
 change can break it. `cargo check -p flexspeak-ios` from the repository root, on any computer,
@@ -141,8 +175,8 @@ Waiting on feedback: whether playback is still choppy on the phone (Statistics s
 
 ## Still missing compared with desktop
 
-Sound with screen sharing, camera sharing, multiple servers, push-to-talk, voice activation, themes,
-and a chat view: the bridge carries chat both ways (`chat` command and event), nothing shows it yet.
+Sound with screen sharing, camera sharing, multiple servers, push-to-talk, voice activation, the
+bundled extra themes (More Themes), and a chat view: the bridge carries chat both ways (`chat` command and event), nothing shows it yet.
 
 ## Rules to keep
 
