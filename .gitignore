@@ -3,3 +3,7 @@
 .DS_Store
 __pycache__/
 
+# The iOS app (apps/ios): XcodeGen's generated project, Xcode's output, the Rust library's.
+/apps/ios/build/
+/apps/ios/*.xcodeproj/
+/apps/ios/rust/target/
