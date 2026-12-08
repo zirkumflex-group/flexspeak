@@ -327,14 +327,29 @@ pub fn link_request(
 }
 
 pub(crate) fn client() -> Result<reqwest::Client, Problem> {
+    build_client(Some(Duration::from_secs(30)))
+}
+
+/// [`client`] without its read timeout, which in reqwest runs from a request's start until
+/// the answer begins, the time spent sending included. For chat files (`chat_files`): Files
+/// answers a chunk only once all of it is in, so a slow line would outlast it; each request
+/// there sets its own timeout instead.
+pub(crate) fn sending_client() -> Result<reqwest::Client, Problem> {
+    build_client(None)
+}
+
+fn build_client(read_timeout: Option<Duration>) -> Result<reqwest::Client, Problem> {
     // As the updater: TLS through ring, installed once; installing twice is harmless.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .user_agent(concat!("Flexspeak/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|error| offline(format!("Cannot start an HTTPS client: {error}")))
+        .connect_timeout(Duration::from_secs(15));
+    match read_timeout {
+        Some(timeout) => builder.read_timeout(timeout),
+        None => builder,
+    }
+    .build()
+    .map_err(|error| offline(format!("Cannot start an HTTPS client: {error}")))
 }
 
 /// An answer's body as `T`, or a problem saying it couldn't be read.

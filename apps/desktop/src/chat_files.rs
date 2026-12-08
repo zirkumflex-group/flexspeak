@@ -436,7 +436,8 @@ pub fn size_text(bytes: u64) -> String {
 /// Sends `source` to Files as `room` says, [`CHUNK`] bytes at a time, from the start or, when
 /// `resume`, from where Files has it. `on_progress` hears the bytes in so far and the speed.
 /// After a request breaks, nothing more is sent until Files says where the file ends
-/// ([`where_it_ends`]). `cancel` stops it at the next chunk and gives the room up.
+/// ([`where_it_ends`]); the file fails once that has happened five times in a row with nothing
+/// more getting there. `cancel` stops it at the next chunk and gives the room up.
 pub async fn upload(
     room: &ChatFile,
     source: &Source,
@@ -450,7 +451,8 @@ pub async fn upload(
             "Zirkumflex Files gave an address that isn't safe to send to.".into(),
         ));
     }
-    let client = backend_api::client().map_err(|problem| Failure::Broke(problem.message))?;
+    let client =
+        backend_api::sending_client().map_err(|problem| Failure::Broke(problem.message))?;
     let mut reader = Reader::open(source).map_err(Failure::Broke)?;
     let mut offset = 0;
     let mut tries = 0;
@@ -464,6 +466,10 @@ pub async fn upload(
         on_progress(offset, None);
     }
     let (started, from) = (Instant::now(), offset);
+    let speed = |offset: u64| {
+        let seconds = started.elapsed().as_secs_f64();
+        (seconds >= 1.0).then(|| offset.saturating_sub(from) as f64 / seconds)
+    };
     while offset < size {
         if cancel.load(Ordering::SeqCst) {
             give_up(&client, room).await;
@@ -475,28 +481,29 @@ pub async fn upload(
             Ok(Some(at)) if at > offset && at <= size => {
                 offset = at;
                 tries = 0;
-                let seconds = started.elapsed().as_secs_f64();
-                on_progress(
-                    offset,
-                    (seconds >= 1.0).then(|| (offset - from) as f64 / seconds),
-                );
+                on_progress(offset, speed(offset));
             }
             Ok(_) => return Err(Failure::Gone(odd())),
             Err(Broken::Final(why)) => return Err(Failure::Gone(why)),
             Err(Broken::Again(why)) => {
-                offset = where_it_ends(&client, room, size, &mut tries, why).await?;
+                let at = where_it_ends(&client, room, size, &mut tries, why).await?;
+                if at > offset {
+                    // Some of it got there: the line is slow, not broken.
+                    tries = 0;
+                    on_progress(at, speed(at));
+                }
+                offset = at;
             }
         }
     }
     Ok(())
 }
 
-/// Where Files has the file end, asked after a request broke: the broken chunk may have
-/// arrived after all. Nothing more is sent until Files answers, because once it holds the
-/// whole file it turns a chunk away (404), and while it takes a whole file in, which can
-/// outlast the client's read timeout for a big one, `HEAD` answers 503 until it's done. Waits
-/// [`RETRIES`] between askings, counting on from `tries`; a chunk that goes through starts
-/// them again.
+/// Where Files has the file end, asked after a request broke: all or part of the broken chunk
+/// may have arrived. Nothing more is sent until Files answers, because once it holds the whole
+/// file it turns a chunk away (404), and while it takes a whole file in, which for a big one
+/// can outlast the last chunk's answer, `HEAD` answers 503 until it's done. Waits [`RETRIES`]
+/// between askings, counting on from `tries`.
 async fn where_it_ends(
     client: &reqwest::Client,
     room: &ChatFile,
@@ -1139,5 +1146,26 @@ mod tests {
             *heard.lock().unwrap(),
             ["PATCH", "HEAD", "HEAD", "HEAD", "HEAD", "HEAD"]
         );
+    }
+
+    #[test]
+    fn a_slow_line_that_breaks_every_chunk_still_gets_there() {
+        // Every chunk breaks, but each time Files has a byte more: that's a slow line, so the
+        // tries start again instead of running out after five.
+        let answers = (1..=6)
+            .flat_map(|at| {
+                let end = format!("HTTP/1.1 200 OK\r\nUpload-Offset: {at}\r\nUpload-Length: 6");
+                [None, Some(&*end.leak())]
+            })
+            .collect();
+        let (room, heard) = files_server(answers);
+        let source = Source::Bytes(Arc::from(vec![1; 6]));
+        let cancel = AtomicBool::new(false);
+        let progress = Mutex::new(Vec::new());
+        let note = |at: u64, _: Option<f64>| progress.lock().unwrap().push(at);
+        let sent = run(upload(&room, &source, 6, false, &cancel, &note));
+        assert!(sent.is_ok());
+        assert_eq!(heard.lock().unwrap().len(), 12);
+        assert_eq!(*progress.lock().unwrap(), [1, 2, 3, 4, 5, 6]);
     }
 }
