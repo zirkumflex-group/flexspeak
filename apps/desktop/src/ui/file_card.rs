@@ -279,8 +279,11 @@ fn text_preview(
             .selectable(true)
             .wrap_anywhere(true)
             .on_link_tx(|_: &mut App, url: &str, tx: &mut Tx| {
-                // Anything but a web address is refused there, and nothing opens.
-                let _ = tx.open_url(url);
+                // Someone else's file: web addresses only, never mail or anything local.
+                let lower = url.trim_start().to_ascii_lowercase();
+                if lower.starts_with("https://") || lower.starts_with("http://") {
+                    let _ = tx.open_url(url);
+                }
             })
             .build(k)
             .key("markdown")

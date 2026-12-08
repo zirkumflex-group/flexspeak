@@ -379,13 +379,17 @@ pub struct Job {
 pub struct Previews {
     entries: HashMap<String, Preview>,
     waiting: VecDeque<Job>,
-    running: usize,
+    /// The previews loading now, by link, with their kind.
+    running: HashMap<String, Kind>,
     /// Failed tries per link, so one that keeps failing stops loading.
     attempts: HashMap<String, u8>,
     /// When previews claimed links, within [`CLAIM_WINDOW`].
     claims: VecDeque<Instant>,
     /// Nothing loads until then: Files said it was busy, or the claims are spent.
     held: Option<Instant>,
+    /// Previews that broke, with when, to try again after [`RETRY`]: a card that stays on
+    /// screen isn't seen again.
+    retry: Vec<(Instant, Job)>,
     /// In order of starting, newest last.
     downloads: Vec<(String, Download)>,
     /// Text and Markdown previews shown whole rather than folded.
@@ -527,7 +531,7 @@ impl Previews {
             AT_ONCE
         };
         let mut jobs = Vec::new();
-        while self.running < at_once && !self.waiting.is_empty() {
+        while self.running.len() < at_once && !self.waiting.is_empty() {
             if self.claims.len() >= CLAIMS {
                 // Until the oldest claim leaves the window.
                 self.held = self.claims.front().map(|at| *at + CLAIM_WINDOW);
@@ -536,7 +540,7 @@ impl Previews {
             let Some(job) = self.waiting.pop_front() else {
                 break;
             };
-            self.running += 1;
+            self.running.insert(job.token.clone(), job.kind);
             self.claims.push_back(now);
             self.entries.insert(job.token.clone(), Preview::Loading);
             jobs.push(job);
@@ -544,9 +548,32 @@ impl Previews {
         jobs
     }
 
-    /// The previews to start once a hold is over; nothing otherwise. Asked every tick.
+    /// The previews to start once a hold is over or a broken one may try again; nothing
+    /// otherwise. Asked every tick.
     pub fn due(&mut self, now: Instant) -> Vec<Job> {
-        if self.held.is_some_and(|until| now >= until) {
+        let mut again = false;
+        if self
+            .retry
+            .iter()
+            .any(|(at, _)| now.duration_since(*at) >= RETRY)
+        {
+            let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.retry)
+                .into_iter()
+                .partition(|(at, _)| now.duration_since(*at) >= RETRY);
+            self.retry = later;
+            for (_, job) in due {
+                // Unless it was seen again and loaded meanwhile.
+                if matches!(self.entries.get(&job.token), Some(Preview::Failed(_))) {
+                    self.entries.insert(job.token.clone(), Preview::Queued);
+                    self.waiting.push_back(job);
+                    again = true;
+                }
+            }
+            if again {
+                self.version += 1;
+            }
+        }
+        if again || self.held.is_some_and(|until| now >= until) {
             self.next(now)
         } else {
             Vec::new()
@@ -560,7 +587,11 @@ impl Previews {
         result: Result<Fetched, Failure>,
         now: Instant,
     ) -> Vec<Job> {
-        self.running = self.running.saturating_sub(1);
+        let kind = self.running.remove(token).unwrap_or(Kind::Other);
+        let job = Job {
+            token: token.to_owned(),
+            kind,
+        };
         let preview = match result {
             Ok(fetched) => {
                 self.attempts.remove(token);
@@ -568,13 +599,19 @@ impl Previews {
             }
             Err(Failure::Gone) => Preview::Gone,
             Err(Failure::Busy(wait)) => {
-                // Nothing else loads meanwhile: it would be turned away too.
+                // Nothing else loads meanwhile: it would be turned away too. This one goes
+                // first once the wait is over.
                 let wait = Duration::from_secs(wait.clamp(5, 300));
                 self.held = Some(self.held.map_or(now + wait, |until| until.max(now + wait)));
-                Preview::Failed(now)
+                self.waiting.push_front(job);
+                Preview::Queued
             }
             Err(Failure::Broken(_)) => {
-                *self.attempts.entry(token.to_owned()).or_default() += 1;
+                let tries = self.attempts.entry(token.to_owned()).or_default();
+                *tries += 1;
+                if *tries < ATTEMPTS {
+                    self.retry.push((now, job));
+                }
                 Preview::Failed(now)
             }
         };
@@ -1521,7 +1558,37 @@ mod tests {
         );
         assert!(previews.seen(&file(1, "1.png"), now).is_empty());
         assert!(previews.due(now + Duration::from_secs(29)).is_empty());
-        assert_eq!(previews.due(now + Duration::from_secs(30)).len(), 1);
+        let jobs = previews.due(now + Duration::from_secs(30));
+        let tokens: Vec<&str> = jobs.iter().map(|job| job.token.as_str()).collect();
+        // The one turned away goes first, as what it was.
+        assert_eq!(tokens, [file(0, "").token, file(1, "").token]);
+        assert_eq!(jobs[0].kind, Kind::Image);
+    }
+
+    #[test]
+    fn a_broken_preview_on_screen_tries_again_by_itself() {
+        let mut previews = Previews::default();
+        let mut now = Instant::now();
+        let shared = file(0, "notes.txt");
+        assert_eq!(previews.seen(&shared, now).len(), 1);
+        for _ in 1..ATTEMPTS {
+            let _ = previews.fetched(&shared.token, Err(Failure::Broken("x".into())), now);
+            assert!(
+                previews
+                    .due(now + RETRY - Duration::from_secs(1))
+                    .is_empty()
+            );
+            now += RETRY;
+            let jobs = previews.due(now);
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].kind, Kind::Text(None));
+        }
+        let _ = previews.fetched(&shared.token, Err(Failure::Broken("x".into())), now);
+        assert!(previews.due(now + RETRY * 10).is_empty());
+        assert!(matches!(
+            previews.preview(&shared.token),
+            Some(Preview::Failed(_))
+        ));
     }
 
     #[test]
@@ -1765,6 +1832,38 @@ mod tests {
         assert!(!printed.contains("secret"), "{printed}");
     }
 
+    #[test]
+    fn a_file_line_is_a_card_after_teamspeak_and_the_saved_history() {
+        let link = format!("{ORIGIN}/share#{TOKEN}");
+        let expires = chrono::Local::now().timestamp() + 7 * 86_400;
+        let line = crate::chat_files::message("raid notes [v2] (final).md", 2_000, &link, expires);
+        // As it goes out, with each address in `[URL]` for TeamSpeak's own clients.
+        let wire = crate::chat::outgoing(&line).expect("a line");
+        assert!(wire.contains(&format!("[URL]{link}[/URL]")), "{wire}");
+        // What every client keeps of it, as it came over the server or from the saved history.
+        let mut chat = crate::chat::Chat::default();
+        let kept = chat
+            .add(
+                crate::chat::Scope::Channel,
+                crate::chat::Kind::Message,
+                false,
+                "Ines".into(),
+                "Lobby".into(),
+                &wire,
+                "21:16".into(),
+            )
+            .text
+            .clone();
+        let shared = Shared::parse(&kept).expect("a card");
+        assert_eq!(shared.name, "raid notes (v2) (final).md");
+        assert_eq!(shared.token, TOKEN);
+        assert_eq!(shared.kind(), Kind::Markdown);
+        assert!(shared.until.is_some());
+        // TeamSpeak 3 writes a typed link with the address as its label too.
+        let ts3 = format!("notes.md (2 KB) [URL={link}]{link}[/URL]");
+        assert!(Shared::parse(&crate::chat::plain(&ts3)).is_some());
+    }
+
     /// Against the real Zirkumflex Files: `FLEXSPEAK_FILES_LINK` holds a file's share link
     /// (never printed). Loads its preview, then saves it whole, as Download does.
     #[test]
@@ -1798,6 +1897,16 @@ mod tests {
                 Body::Zip { files, count } => format!("zip of {count}, {} listed", files.len()),
             }
         );
+        if let Body::Image { natural, .. } = &fetched.body {
+            let full = crate::updater::block_on(async {
+                fetch_full(token.clone())
+                    .await
+                    .map_err(|failure| failure.text())
+            })
+            .expect("full picture");
+            assert!(full.width > 0 && full.width <= natural.0 && full.height <= natural.1);
+            eprintln!("full picture: {}x{}", full.width, full.height);
+        }
         let grant = crate::updater::block_on(async {
             open(token.clone()).await.map_err(|failure| failure.text())
         })
