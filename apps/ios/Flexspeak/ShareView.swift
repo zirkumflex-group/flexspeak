@@ -35,6 +35,7 @@ struct ShareView: View {
                         .font(.footnote)
                         .foregroundStyle(Palette.muted)
                 }
+                .listRowBackground(Palette.surface)
                 Section("Who can watch") {
                     Picker("Access", selection: $voice.shareAccess) {
                         Text("Approve each viewer").tag("private")
@@ -43,6 +44,7 @@ struct ShareView: View {
                     .pickerStyle(.inline)
                     .labelsHidden()
                 }
+                .listRowBackground(Palette.surface)
                 Section("Quality") {
                     Picker("Quality", selection: $voice.shareQuality) {
                         Text("Balanced · 720p").tag("balanced")
@@ -51,17 +53,23 @@ struct ShareView: View {
                     .pickerStyle(.inline)
                     .labelsHidden()
                 }
+                .listRowBackground(Palette.surface)
                 Section {
                     Button { picker.present() } label: {
                         Text("Start Broadcast")
                             .fontWeight(.semibold)
-                            .frame(maxWidth: .infinity, minHeight: 28)
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                            .foregroundStyle(Palette.onAccent)
                     }
+                    .prominentButton()
                     .accessibilityIdentifier("startBroadcast")
                 } footer: {
                     Text("Tap Start Broadcast in the system sheet that opens. You'll go live after its countdown.")
                 }
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets())
             }
+            .themedList()
             .navigationTitle("Share Screen")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
@@ -73,15 +81,16 @@ struct ShareView: View {
     }
 }
 
-/// While sharing: who is watching, who is asking, and how to stop.
+/// While sharing: who is watching, who is asking, and how to stop. A plain well, with the one
+/// red the app has for what is live.
 struct SharingBanner: View {
     @Environment(Voice.self) private var voice
 
     var body: some View {
         let sharing = voice.sharing
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Circle().fill(sharing.live ? Palette.poor : Palette.faint).frame(width: 8, height: 8)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                LiveDot(on: sharing.live)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(sharing.live ? "You're live" : "Starting…")
                         .fontWeight(.semibold)
@@ -93,31 +102,24 @@ struct SharingBanner: View {
                 }
                 Spacer()
                 Button("Stop") { voice.stopSharing() }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Palette.onAccent)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(Palette.poor, in: RoundedRectangle(cornerRadius: 8))
+                    .buttonStyle(Toned(tone: .danger))
             }
             ForEach(sharing.requests) { request in
-                HStack {
+                HStack(spacing: 8) {
                     Text("\(request.name) wants to watch")
                         .font(.footnote)
                         .foregroundStyle(Palette.text)
                         .lineLimit(1)
                     Spacer()
                     Button("Deny") { voice.decide(request, allow: false) }
-                        .font(.footnote)
-                        .foregroundStyle(Palette.muted)
+                        .buttonStyle(Toned())
                     Button("Allow") { voice.decide(request, allow: true) }
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(Palette.accent)
+                        .buttonStyle(Toned(tone: .primary))
                 }
-                .buttonStyle(.plain)
             }
         }
         .padding(12)
-        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
-        .padding(.bottom, 8)
+        .background(Palette.recess, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+        .padding(.bottom, 6)
     }
 }

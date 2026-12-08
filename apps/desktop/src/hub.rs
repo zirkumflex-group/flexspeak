@@ -328,8 +328,8 @@ impl Line {
     }
 }
 
-/// Asks Windows to schedule this thread as audio work, ahead of ordinary threads, so a busy
-/// machine doesn't hold up the refill of the playback queue. It lasts until the thread ends.
+/// Asks Windows and iOS to schedule this thread as audio work, ahead of ordinary threads, so a
+/// busy machine doesn't hold up the refill of the playback queue. It lasts until the thread ends.
 fn prioritize_audio_thread() {
     #[cfg(windows)]
     {
@@ -340,6 +340,12 @@ fn prioritize_audio_thread() {
         if unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index) }.is_null() {
             tracing::warn!("Audio thread priority unavailable");
         }
+    }
+    // iOS otherwise treats this thread as ordinary work and lets its 10 ms ticks slip.
+    #[cfg(target_os = "ios")]
+    // Safety: it changes only the calling thread's scheduling class.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
     }
 }
 

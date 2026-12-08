@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ConnectView: View {
     @Environment(Voice.self) private var voice
+    @Environment(Monster.self) private var monster
     @AppStorage("address") private var address = "ts.zirkumflex.io"
     @AppStorage("nickname") private var nickname = ""
     @State private var password = ""
@@ -21,21 +22,30 @@ struct ConnectView: View {
                         .font(.largeTitle.bold())
                         .foregroundStyle(Palette.text)
                     Spacer()
+                    Button { monster.open() } label: {
+                        Image(systemName: "bolt")
+                            .font(.title3)
+                            .frame(width: 32, height: 32)
+                            .foregroundStyle(Palette.muted)
+                    }
+                    .glassIconButton()
+                    .accessibilityLabel("Monster")
                     Button { showingSettings = true } label: {
                         Image(systemName: "gearshape")
                             .font(.title3)
-                            .frame(width: 44, height: 44)
+                            .frame(width: 32, height: 32)
                             .foregroundStyle(Palette.muted)
                     }
+                    .glassIconButton()
                     .accessibilityLabel("Settings")
                 }
                 .padding(.top, 32)
 
                 VStack(spacing: 0) {
                     field("Server", text: $address, keyboard: .URL)
-                    Divider().overlay(Palette.raised)
+                    Palette.hairline.frame(height: 1).padding(.leading, 14)
                     field("Nickname", text: $nickname)
-                    Divider().overlay(Palette.raised)
+                    Palette.hairline.frame(height: 1).padding(.leading, 14)
                     HStack {
                         Text("Password").foregroundStyle(Palette.muted)
                             .frame(width: 92, alignment: .leading)
@@ -44,7 +54,7 @@ struct ConnectView: View {
                     }
                     .padding(14)
                 }
-                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 14))
+                .card(padding: 0)
 
                 Button {
                     Task {
@@ -62,19 +72,24 @@ struct ConnectView: View {
                             Text("Connect").fontWeight(.semibold)
                         }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 28)
-                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, minHeight: 34)
                     .foregroundStyle(Palette.onAccent)
-                    .background(Palette.accent.opacity(ready || voice.phase == .connecting ? 1 : 0.4),
-                                in: RoundedRectangle(cornerRadius: 12))
                 }
+                .prominentButton()
                 .disabled(!ready)
                 .accessibilityIdentifier("connect")
 
                 if voice.phase == .connecting {
-                    Text(voice.status)
-                        .font(.footnote)
-                        .foregroundStyle(Palette.muted)
+                    HStack {
+                        Text(voice.status)
+                            .font(.footnote)
+                            .foregroundStyle(Palette.muted)
+                        Spacer()
+                        if voice.reconnecting {
+                            Button("Cancel") { voice.cancelReconnect() }
+                                .buttonStyle(Toned())
+                        }
+                    }
                 }
                 if let failure = voice.failure {
                     Text(failure)

@@ -73,6 +73,50 @@ impl Layout {
     }
 }
 
+/// How text chat shows, and what happens while its column is hidden (Settings > Chat).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub layout: Layout,
+    /// The column is tucked behind the window's right edge.
+    pub hidden: bool,
+    /// A new message pops up at the top right while the column is hidden.
+    pub popups: bool,
+    /// Only private messages pop up; channel and server ones just light the dot.
+    pub popups_private_only: bool,
+    /// The column hides itself while a stream is being watched.
+    pub hide_while_watching: bool,
+    /// How Tabs fits many conversations into its bar.
+    pub tab_bar: TabBar,
+    /// Messages and pokes are kept in `chat.db` beside this file and come back after a restart.
+    pub history: bool,
+    /// On the TeamSpeak server your account's backend keeps channel history for, what is said
+    /// in your channel is sent there, and what was said before you came is read back
+    /// (`chat_share`).
+    pub shared_history: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            layout: Layout::Tabs,
+            hidden: false,
+            popups: true,
+            popups_private_only: false,
+            hide_while_watching: false,
+            tab_bar: TabBar::Scroll,
+            history: true,
+            shared_history: true,
+        }
+    }
+}
+
+impl Settings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Where a message goes. A private one is keyed by the other person's identity, so the
 /// conversation survives them reconnecting under a new client number.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -266,7 +310,30 @@ pub enum Action {
     Reply(Scope),
     DismissToast,
     Layout(Layout),
-    Options(crate::settings::Chat),
+    Options(Settings),
+}
+
+/// A line as it was stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub scope: Scope,
+    pub kind: Kind,
+    pub own: bool,
+    pub from: String,
+    pub place: String,
+    /// The channel a channel line was said in; 0 for the others.
+    pub room: u64,
+    pub text: String,
+    /// Seconds since 1970, UTC.
+    pub at: i64,
+}
+
+/// What a server's history holds: its lines, oldest first, and the conversations whose tab was
+/// closed and has had nothing new since.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Loaded {
+    pub lines: Vec<Stored>,
+    pub closed: Vec<Scope>,
 }
 
 #[derive(Debug, Default)]
@@ -765,7 +832,7 @@ impl Chat {
 
     /// Brings back what the history on disk holds, ahead of anything said since connecting.
     /// A conversation whose tab was closed keeps its lines but gets no tab.
-    pub fn restore(&mut self, history: crate::chat_store::Loaded) {
+    pub fn restore(&mut self, history: Loaded) {
         if std::mem::replace(&mut self.restored, true) {
             return;
         }

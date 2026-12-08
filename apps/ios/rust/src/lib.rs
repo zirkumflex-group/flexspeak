@@ -10,14 +10,24 @@ mod alerts;
 mod audio;
 #[path = "../../../desktop/src/audio_processing.rs"]
 mod audio_processing;
+#[path = "../../../desktop/src/backend_api.rs"]
+mod backend_api;
+#[path = "../../../desktop/src/chat.rs"]
+mod chat;
 #[path = "../../../desktop/src/client.rs"]
 mod client;
 #[path = "../../../desktop/src/command_flow.rs"]
 mod command_flow;
+#[path = "../../../desktop/src/connection_charts.rs"]
+mod connection_charts;
 #[path = "../../../desktop/src/hub.rs"]
 mod hub;
+#[path = "../../../desktop/src/leveler.rs"]
+mod leveler;
 #[path = "../../../desktop/src/memory.rs"]
 mod memory;
+#[path = "../../../desktop/src/monster.rs"]
+mod monster;
 #[path = "../../../desktop/src/profiler.rs"]
 mod profiler;
 #[path = "../../../desktop/src/streaming/mod.rs"]
@@ -26,5 +36,8 @@ mod streaming;
 mod transmission;
 #[path = "../../../desktop/src/usage.rs"]
 mod usage;
+#[path = "../../../desktop/src/voice_levels.rs"]
+mod voice_levels;
 
 mod bridge;
+mod collection;
