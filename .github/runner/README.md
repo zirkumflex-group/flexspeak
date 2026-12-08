@@ -43,8 +43,9 @@ Beelink itself. Its ports are bound to the Beelink's localhost.
 | `storage/` | the VM's disk |
 
 Two runners, `beelink-1` and `beelink-2`, run as services under the VM's user `ci`.
-Build output lives in `C:\ci\target\checks` (the checks and the release's test) and
-`C:\ci\target\release`, and Opus in `C:\ci\opus`; deleting them makes the next run start
+Build output lives in `C:\ci\target\checks-<runner>` (the checks and the release's test)
+and `C:\ci\target\release-<runner>`, one of each per runner so neither links what the other
+built from another commit, and Opus in `C:\ci\opus`; deleting them makes the next run start
 from scratch. Defender leaves those, the checkouts and the toolchain alone (`setup.ps1`).
 
 The web console is at `ssh -L 8006:127.0.0.1:8006 bee`, then http://127.0.0.1:8006.
