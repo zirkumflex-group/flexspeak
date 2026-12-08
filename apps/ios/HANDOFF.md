@@ -8,8 +8,12 @@ otherwise.
 
 Checked on 2026-12-08 in the simulator (iPhone 18 Pro, iOS 27) against `ts.zirkumflex.io`:
 launch, connect, channel tree, Statistics, disconnect. A Release build for `generic/platform=iOS`
-links (built unsigned). Nothing was run on a real phone this time, so everything under
-"Not tested yet" below still stands.
+links. Later the same day it was installed on an iPhone 17 Pro Max, and its owner went through
+voice with the microphone on, watching a stream, Monster sign-in, sharing the screen, and the
+Live Activity and notifications on the Lock Screen, and reported all of it working. The
+sections below say what was checked in the simulator; "Tested vs not tested" is the state
+before that run and is kept for the cases nobody has tried (several viewers of a phone's
+share, official TeamSpeak clients watching one, AirPods and route changes).
 
 ## What this is
 
