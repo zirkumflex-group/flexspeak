@@ -101,6 +101,7 @@ struct RoutePicker: UIViewRepresentable {
 struct SettingsView: View {
     @Environment(Voice.self) private var voice
     @Environment(\.dismiss) private var dismiss
+    @State private var liveActivity = LiveActivityChoice.current
 
     var body: some View {
         let routes = voice.routes
@@ -120,6 +121,24 @@ struct SettingsView: View {
                     .padding(.vertical, 4)
                 }
                 .listRowBackground(Palette.surface)
+
+                NotificationSettings()
+                    .listRowBackground(Palette.surface)
+
+                Section {
+                    Picker("Show", selection: $liveActivity) {
+                        ForEach(LiveActivityChoice.allCases) { Text($0.title).tag($0) }
+                    }
+                } header: {
+                    Text("Live Activity")
+                } footer: {
+                    Text("On the Lock Screen and in the Dynamic Island while you are connected, with mute and deafen.")
+                }
+                .listRowBackground(Palette.surface)
+                .onChange(of: liveActivity) { _, choice in
+                    LiveActivityChoice.current = choice
+                    ChannelActivity.shared.sync(with: voice)
+                }
 
                 Section {
                     LabeledContent("Playing through", value: routes.output.isEmpty ? "—" : routes.output)
@@ -209,5 +228,44 @@ private struct ThemeSwatch: View {
         .buttonStyle(.plain)
         .accessibilityLabel("\(theme.title) theme")
         .accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+}
+
+/// Settings › Notifications: permission first, then a switch for each thing that can notify.
+private struct NotificationSettings: View {
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        let notifier = Notifier.shared
+        Section {
+            switch notifier.access {
+            case .notDetermined:
+                Button("Turn On Notifications") { Task { await notifier.ask() } }
+            case .denied:
+                Button("Allow Notifications in Settings") {
+                    if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
+                }
+            default:
+                ForEach(Notifier.Kind.allCases) { kind in
+                    Toggle(kind.title, isOn: Binding(
+                        get: { notifier.isOn(kind) },
+                        set: { notifier.set(kind, on: $0) }
+                    ))
+                    if kind == .channel, notifier.isOn(.channel) {
+                        Toggle("Only when my name is mentioned", isOn: Binding(
+                            get: { notifier.mentionsOnly },
+                            set: { notifier.mentionsOnly = $0 }
+                        ))
+                        .padding(.leading, 16)
+                    }
+                }
+            }
+        } header: {
+            Text("Notifications")
+        } footer: {
+            Text("Shown while Flexspeak is in the background or the phone is locked, for as long as you stay connected.")
+        }
+        .tint(Palette.accent)
+        .task { await notifier.refresh() }
     }
 }

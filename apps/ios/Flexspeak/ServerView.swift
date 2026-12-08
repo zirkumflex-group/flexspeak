@@ -4,9 +4,12 @@ import SwiftUI
 /// bar, which floats over it.
 struct ServerView: View {
     @Environment(Voice.self) private var voice
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showingStatistics = false
     @State private var showingSettings = false
     @State private var showingShare = false
+    @State private var showingChat = false
+    @State private var chatScope = ChatScope.channel
     @State private var joining: Channel?
     @State private var channelPassword = ""
     @State private var poking: Member?
@@ -47,6 +50,11 @@ struct ServerView: View {
             .toolbar {
                 titleItem
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button { openChat(.channel) } label: {
+                        Image(systemName: voice.unreadTotal > 0 ? "bubble.left.fill" : "bubble.left")
+                            .foregroundStyle(voice.unreadTotal > 0 ? Palette.accent : Palette.text)
+                    }
+                    .accessibilityLabel(voice.unreadTotal > 0 ? "Chat, \(voice.unreadTotal) unread" : "Chat")
                     Button { showingStatistics = true } label: {
                         Image(systemName: "chart.xyaxis.line")
                     }
@@ -59,6 +67,9 @@ struct ServerView: View {
             }
             // The title bar's icons are plain ink, as on desktop; the accent is for selection.
             .tint(Palette.text)
+            .navigationDestination(isPresented: $showingChat) {
+                ChatView(scope: chatScope).tint(Palette.accent)
+            }
         }
         .sheet(isPresented: $showingStatistics) { StatisticsView() }
         .sheet(isPresented: $showingSettings) { SettingsView() }
@@ -90,15 +101,45 @@ struct ServerView: View {
             joining = voice.channels.first { $0.id == id }
             voice.channelNeedingPassword = nil
         }
+        .onChange(of: voice.route) { _, route in follow(route) }
+        // A tapped notification sets the route before the app is in front again.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { follow(voice.route) }
+        }
         .onAppear {
+            follow(voice.route)
             // A preview scene opens on one of the sheets.
             switch voice.openingSheet {
             case "statistics": showingStatistics = true
             case "settings": showingSettings = true
             case "share": showingShare = true
+            case "chat": openChat(.channel)
             default: break
             }
             voice.openingSheet = nil
+        }
+    }
+
+    private func openChat(_ scope: ChatScope) {
+        chatScope = scope
+        showingChat = true
+    }
+
+    /// Goes where a tapped notification leads. An open chat follows by itself.
+    private func follow(_ route: Route?) {
+        // Navigation asked for while the app is still coming forward is dropped, so it waits.
+        guard scenePhase == .active else { return }
+        switch route {
+        case .chat(let scope):
+            if !showingChat {
+                openChat(scope)
+                voice.route = nil
+            }
+        case .stream(let id):
+            voice.route = nil
+            if let stream = voice.streams.first(where: { $0.id == id }) { voice.watch(stream) }
+        case nil:
+            break
         }
     }
 
@@ -239,6 +280,7 @@ struct ServerView: View {
         .contentShape(Rectangle())
         .contextMenu {
             if !member.isSelf {
+                Button("Message") { openChat(voice.conversation(with: member)) }
                 if member.canPoke != false {
                     Button("Poke…") { poking = member }
                 }
@@ -290,6 +332,27 @@ struct VoiceBar: View {
 
     var body: some View {
         VStack(spacing: 8) {
+            if Notifier.shared.access == .notDetermined, !Notifier.shared.offered {
+                HStack(spacing: 10) {
+                    Image(systemName: "bell.badge").foregroundStyle(Palette.accent)
+                    Text("Get pokes and messages while Flexspeak is in the background.")
+                        .font(.footnote)
+                        .foregroundStyle(Palette.text)
+                    Spacer(minLength: 0)
+                    Button("Turn On") { Task { await Notifier.shared.ask() } }
+                        .buttonStyle(Toned(tone: .primary))
+                    Button { Notifier.shared.offered = true } label: {
+                        Image(systemName: "xmark").font(.footnote.weight(.semibold)).foregroundStyle(Palette.muted)
+                            .frame(width: 28, height: 34)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Not now")
+                }
+                .padding(.leading, 14)
+                .padding(.trailing, 6)
+                .padding(.vertical, 8)
+                .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            }
             if let warning = voice.warning {
                 Button { voice.warning = nil } label: {
                     HStack(spacing: 8) {

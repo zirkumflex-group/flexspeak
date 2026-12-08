@@ -71,9 +71,16 @@ struct ConnectView: View {
                 .accessibilityIdentifier("connect")
 
                 if voice.phase == .connecting {
-                    Text(voice.status)
-                        .font(.footnote)
-                        .foregroundStyle(Palette.muted)
+                    HStack {
+                        Text(voice.status)
+                            .font(.footnote)
+                            .foregroundStyle(Palette.muted)
+                        Spacer()
+                        if voice.reconnecting {
+                            Button("Cancel") { voice.cancelReconnect() }
+                                .buttonStyle(Toned())
+                        }
+                    }
                 }
                 if let failure = voice.failure {
                     Text(failure)

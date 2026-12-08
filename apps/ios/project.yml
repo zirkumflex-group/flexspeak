@@ -16,6 +16,7 @@ targets:
     sources:
       - Flexspeak
       - Shared
+      - Activity
     preBuildScripts:
       - name: Build the Rust session
         script: sh "$SRCROOT/build-rust.sh"
@@ -39,6 +40,7 @@ targets:
       path: Flexspeak/Info.plist
       properties:
         UIBackgroundModes: [audio]
+        NSSupportsLiveActivities: true
         FlexspeakKeychainGroup: $(AppIdentifierPrefix)io.zirkumflex.flexspeak.shared
         CFBundleDisplayName: Flexspeak
         NSMicrophoneUsageDescription: "Flexspeak sends your voice to the TeamSpeak server when you unmute."
@@ -52,6 +54,7 @@ targets:
           - $(AppIdentifierPrefix)io.zirkumflex.flexspeak.shared
     dependencies:
       - target: FlexspeakBroadcast
+      - target: FlexspeakActivity
       - sdk: ReplayKit.framework
       - sdk: AudioToolbox.framework
       - sdk: AVFoundation.framework
@@ -106,3 +109,28 @@ targets:
       - sdk: Accelerate.framework
       - sdk: CoreMedia.framework
       - sdk: CoreVideo.framework
+  # The Live Activity: the connected channel on the Lock Screen and in the Dynamic Island.
+  FlexspeakActivity:
+    type: app-extension
+    platform: iOS
+    sources:
+      - FlexspeakActivity
+      - Activity
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.zirkumflex.flexspeak.activity
+        GENERATE_INFOPLIST_FILE: YES
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_CFBundleDisplayName: Flexspeak
+    info:
+      path: FlexspeakActivity/Info.plist
+      properties:
+        CFBundleDisplayName: Flexspeak
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: ActivityKit.framework

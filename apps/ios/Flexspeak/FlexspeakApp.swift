@@ -2,11 +2,23 @@ import SwiftUI
 
 @main
 struct FlexspeakApp: App {
-    @State private var voice = Voice.launched()
+    @State private var voice: Voice
+
+    init() {
+        let voice = Voice.launched()
+        _voice = State(initialValue: voice)
+        // Before launch finishes: the system hands over a tapped notification only then.
+        Notifier.shared.start(for: voice)
+    }
 
     var body: some Scene {
         WindowGroup {
-            Root().environment(voice)
+            Root()
+                .environment(voice)
+                .task {
+                    ChannelActivity.shared.clearLeftovers()
+                    ChannelActivity.shared.sync(with: voice)
+                }
         }
     }
 }

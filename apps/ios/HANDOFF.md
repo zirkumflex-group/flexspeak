@@ -25,7 +25,11 @@ A native iPhone app built on the Flexspeak Rust core, with a SwiftUI front end.
 - `apps/ios/`: the XcodeGen project (`project.yml`; the generated `.xcodeproj` and `build/` are gitignored).
   - `Flexspeak/`: the app (connect, channel tree, streams, statistics, settings, share sheet).
     `Palette.swift` holds the desktop's five themes, light and dark; `Controls.swift` the shared
-    pieces and the Liquid Glass helpers; `Scenes.swift` the preview scenes.
+    pieces and the Liquid Glass helpers; `Scenes.swift` the preview scenes; `ChatView.swift` text
+    chat; `Notifier.swift` system notifications; `LiveActivity.swift` the app's half of the Live
+    Activity.
+  - `FlexspeakActivity/`: the widget extension that draws the Live Activity, and `Activity/`
+    what it shares with the app (the activity's contents and its two buttons).
   - `FlexspeakBroadcast/`: the ReplayKit Broadcast Upload Extension for screen sharing.
   - `Shared/ScreenLink.swift`: the link between the extension and the app.
   - `build-rust.sh`: Xcode pre-build step that builds the Rust library.
@@ -67,8 +71,41 @@ server:
 xcrun simctl launch <sim> io.zirkumflex.flexspeak --scene sharing --appearance light --theme ember
 ```
 
-Scenes: `server`, `talking`, `sharing`, `watch`, `statistics`, `settings`, `share`; without
+Scenes: `server`, `talking`, `sharing`, `watch`, `chat`, `statistics`, `settings`, `share`; without
 `--scene` the app starts on Connect. A new state gets a new scene in `Scenes.swift`.
+
+## Chat, notifications, Live Activity
+
+- **Chat** (`ChatView.swift`): your channel, the server and private conversations as tabs, pokes
+  kept as history lines, unread counts on the toolbar's bubble. Nothing is kept past the
+  connection. A private conversation is filed under the person's identity, as the session files
+  it (`chat_key`), and can only be written to while they are on the server.
+- **Reconnecting** (`Voice.swift`): a connection that was up and dropped is made again, after
+  2, 4, 8, 15 and then 30 seconds, and goes back to the channel it was in. One the server turned
+  away (wrong password, kicked, banned) or that never came up is not retried. In the background
+  the app only lives while audio runs, so a drop there may not be retried until it is opened.
+- **Notifications** (`Notifier.swift`): local ones, made by the app while it stays connected in
+  the background; there is no push server, so nothing arrives once iOS has suspended the app.
+  One switch per kind in Settings; permission is asked from an offer above the voice bar or from
+  Settings, never at launch. Nothing is posted while the app is in front. A tap opens the
+  conversation or the stream; a private message can be answered from the notification, and a
+  watch request allowed or denied. The delegate has to be installed in `FlexspeakApp.init`, and
+  its callbacks use completion handlers: the `async` forms crash when iOS calls them off the
+  main thread.
+- **Live Activity** (`LiveActivity.swift`, `FlexspeakActivity/`): the connected channel, who is
+  heard, and mute and deafen as buttons that work without opening the app (`LiveActivityIntent`
+  runs in the app's process and posts to it). Needs no App Group and no paid team. Updates are
+  gathered to one a second. The caffeine activity from issue #114 waits for Monster on iOS.
+
+**A server to test against.** Don't test chat, pokes or reconnecting on the real server. A
+throwaway TeamSpeak 6 server does it: the official `teamspeaksystems/teamspeak6-server` image
+in Docker (`TSSERVER_LICENSE_ACCEPTED=accept`, voice on UDP 9987), driven through its Web Query
+on port 10080 (`clientpoke`, `sendtextmessage`, `clientmove`, `clientkick`) with the API key from
+its first-start log. Its flood protection bans the Docker gateway after a dozen quick query
+calls unless that address is in `query_ip_allowlist.txt`. A client killed without disconnecting
+lingers for a while, and the server then refuses the next one as a clone. When driving the
+simulator, a tap on a notification or the Dynamic Island has to be sent to SpringBoard: a tool
+bound to the app brings the app forward first and taps inside it.
 
 ## Checks
 
@@ -176,7 +213,7 @@ Waiting on feedback: whether playback is still choppy on the phone (Statistics s
 ## Still missing compared with desktop
 
 Sound with screen sharing, camera sharing, multiple servers, push-to-talk, voice activation, the
-bundled extra themes (More Themes), and a chat view: the bridge carries chat both ways (`chat` command and event), nothing shows it yet.
+bundled extra themes (More Themes), Monster and signing in, and chat history across connections.
 
 ## Rules to keep
 

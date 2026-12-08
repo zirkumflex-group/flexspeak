@@ -4,7 +4,7 @@ import Foundation
 // people, with no connection behind it, so every state can be looked at and photographed in
 // the simulator without joining a real server. Debug builds only.
 //
-//   --scene server | talking | sharing | watch | statistics | settings | share
+//   --scene server | talking | sharing | watch | chat | statistics | settings | share
 //   --theme flexspeak | grove | ocean | ember | iris     --appearance system | light | dark
 
 extension Voice {
@@ -78,7 +78,21 @@ extension Voice {
             )
             warning = "Playback was interrupted for a moment."
         }
-        if ["statistics", "settings", "share"].contains(scene) { openingSheet = scene }
+        if scene == "chat" {
+            let say = { (from: String, text: String, own: Bool) in
+                ChatLine(scope: .channel, own: own, from: from, text: text, at: .now)
+            }
+            chat = [
+                say("Mara", "Raid starts at nine, who's in?", false),
+                say("Theo", "Me, after dinner. Notes are at https://example.com/raid", false),
+                say("Jan", "Count me in", true),
+                ChatLine(scope: .direct("mara"), own: false, from: "Mara", text: "Got a minute?", at: .now),
+                ChatLine(scope: .direct("theo"), own: false, from: "Theo", text: "Wake up", at: .now, poke: true),
+            ]
+            peers = [ChatPeer(key: "mara", name: "Mara"), ChatPeer(key: "theo", name: "Theo")]
+            unread = [.direct("mara"): 1, .server: 2]
+        }
+        if ["statistics", "settings", "share", "chat"].contains(scene) { openingSheet = scene }
         if scene == "watch" {
             watching = Watch(slot: 0, stream: streams[0], phase: "Receiving", detail: "",
                              summary: "VP8 · 1920×1080 · 30 fps · Direct")
