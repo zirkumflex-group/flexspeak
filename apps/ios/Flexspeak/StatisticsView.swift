@@ -33,6 +33,15 @@ struct StatisticsView: View {
                     row("Playback callback", "\(voice.callbackFrames) frames")
                 }
                 .listRowBackground(Palette.surface)
+                if let watching = voice.watching {
+                    Section("Stream") {
+                        row("Name", watching.stream.name)
+                        ForEach(watching.details, id: \.self) { detail in
+                            Text(detail).monospacedDigit().foregroundStyle(Palette.muted)
+                        }
+                    }
+                    .listRowBackground(Palette.surface)
+                }
                 Section("Server") {
                     row("Name", voice.server)
                     row("Version", voice.serverVersion)

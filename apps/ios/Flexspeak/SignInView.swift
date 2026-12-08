@@ -90,7 +90,8 @@ struct SignInView: View {
         heading("Sign in", "Your cans, cards and caffeine are kept with your account. Enter your email address and you'll get a code.")
         field("you@example.com", text: $email)
             .keyboardType(.emailAddress)
-            .textContentType(.emailAddress)
+            // As a user name, so a password manager offers the account's address.
+            .textContentType(.username)
             .accessibilityIdentifier("email")
         primary("Send Code") { monster.send(["type": "sendCode", "email": email]) }
         Button("Sign In With a Passkey") { monster.send(["type": "passkeySignIn"]) }

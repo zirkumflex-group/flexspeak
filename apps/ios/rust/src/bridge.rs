@@ -150,10 +150,20 @@ pub unsafe extern "C" fn flexspeak_command(session: *mut Session, command: *cons
     };
     let command = unsafe { text(command) };
     let share = session.share.load(Ordering::Relaxed);
-    let Some(command) = serde_json::from_str(&command)
-        .ok()
-        .and_then(|value| decode(value, share))
-    else {
+    let Ok(value) = serde_json::from_str::<Value>(&command) else {
+        return;
+    };
+    // A watched stream's own volume is kept by its surface, not by the session.
+    if value["type"] == "streamVolume" {
+        if let (Some(slot), Some(percent)) = (value["slot"].as_u64(), value["percent"].as_f64()) {
+            session
+                .surfaces
+                .get(slot as usize)
+                .set_volume(percent as f32 / 100.0);
+        }
+        return;
+    }
+    let Some(command) = decode(value, share) else {
         return;
     };
     let _ = session.commands.try_send(command);
@@ -172,69 +182,129 @@ pub unsafe extern "C" fn flexspeak_disconnect(session: *mut Session) {
     let _ = session.commands.try_send(Command::Stop);
 }
 
-/// Copies the newest picture of a watched stream into `buffer` as RGBA. Returns false when no
-/// new picture arrived since the last call, or when the picture needs a larger buffer: the two
-/// sizes are then set to what it needs, and it is offered again.
+/// Whether a watched stream has a picture newer than the last one copied, and its size and how
+/// far it is turned, in degrees.
 ///
 /// # Safety
-/// `session` must be live, `buffer` must hold `capacity` writable bytes, and the two sizes must
-/// be valid to write.
+/// `session` must be live, and the three results valid to write.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn flexspeak_frame(
+pub unsafe extern "C" fn flexspeak_frame_peek(
     session: *mut Session,
     slot: usize,
-    buffer: *mut u8,
-    capacity: usize,
     width: *mut u32,
     height: *mut u32,
+    rotation: *mut f32,
 ) -> bool {
     let Some(session) = (unsafe { session.as_ref() }) else {
         return false;
     };
-    if buffer.is_null() || width.is_null() || height.is_null() {
+    if width.is_null() || height.is_null() || rotation.is_null() {
         return false;
     }
-    let Some((frame, picture)) = session.surfaces.get(slot).picture() else {
+    let Some(frame) = session.surfaces.get(slot).latest() else {
         return false;
     };
-    let newest = (frame.generation, frame.sequence);
-    if session.copied.lock().unwrap().get(&slot) == Some(&newest) {
+    if session.copied.lock().unwrap().get(&slot) == Some(&(frame.generation, frame.sequence)) {
         return false;
     }
     unsafe {
         *width = frame.width;
         *height = frame.height;
+        *rotation = frame.rotation.to_degrees();
     }
-    let target = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
-    if !rgba(picture.as_ref(), frame.width, frame.height, target) {
-        return false;
-    }
-    session.copied.lock().unwrap().insert(slot, newest);
     true
 }
 
-/// Writes a picture into `target` as RGBA, rows top first. False when it doesn't fit.
-#[cfg(target_os = "ios")]
-fn rgba(picture: &dyn Planes, width: u32, height: u32, target: &mut [u8]) -> bool {
-    let (w, h) = (width as usize, height as usize);
-    let Some(target) = target.get_mut(..w * h * 4) else {
+/// Copies the newest picture of a watched stream into the two planes of an NV12 pixel buffer of
+/// `width` by `height`, which a phone's display takes as it is. False when there is none, or
+/// its size is no longer the one peeked: peek again.
+///
+/// # Safety
+/// `session` must be live, and `y` and `uv` writable for `y_len` and `uv_len` bytes.
+#[unsafe(no_mangle)]
+// A C call, so the buffer's two planes arrive as separate arguments.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn flexspeak_frame_nv12(
+    session: *mut Session,
+    slot: usize,
+    width: u32,
+    height: u32,
+    y: *mut u8,
+    y_stride: u32,
+    y_len: usize,
+    uv: *mut u8,
+    uv_stride: u32,
+    uv_len: usize,
+) -> bool {
+    let Some(session) = (unsafe { session.as_ref() }) else {
         return false;
     };
-    let [(y, sy), (u, su), (v, sv)] = picture.planes();
-    // libyuv checks for whole rows, which every decoder's buffer has.
-    if y.len() < sy * h || u.len() < su * h.div_ceil(2) || v.len() < sv * h.div_ceil(2) {
+    if y.is_null() || uv.is_null() {
         return false;
     }
-    // libyuv names formats by their 32-bit value, so its ABGR is R, G, B, A in memory.
-    libwebrtc::native::yuv_helper::i420_to_abgr(
+    let Some((frame, picture)) = session.surfaces.get(slot).picture() else {
+        return false;
+    };
+    if (frame.width, frame.height) != (width, height) {
+        return false;
+    }
+    let (y, uv) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(y, y_len),
+            std::slice::from_raw_parts_mut(uv, uv_len),
+        )
+    };
+    if !nv12(
+        picture.as_ref(),
+        width,
+        height,
+        (y, y_stride),
+        (uv, uv_stride),
+    ) {
+        return false;
+    }
+    session
+        .copied
+        .lock()
+        .unwrap()
+        .insert(slot, (frame.generation, frame.sequence));
+    true
+}
+
+/// Writes a picture's three planes as NV12. False when a buffer is too small for it.
+#[cfg(target_os = "ios")]
+fn nv12(
+    picture: &dyn Planes,
+    width: u32,
+    height: u32,
+    (to_y, to_y_stride): (&mut [u8], u32),
+    (to_uv, to_uv_stride): (&mut [u8], u32),
+) -> bool {
+    let h = height as usize;
+    let chroma = h.div_ceil(2);
+    let [(y, sy), (u, su), (v, sv)] = picture.planes();
+    // libyuv checks for whole rows, which every decoder's buffer has.
+    if y.len() < sy * h
+        || u.len() < su * chroma
+        || v.len() < sv * chroma
+        || to_y_stride < width
+        || to_uv_stride < width.div_ceil(2) * 2
+        || to_y.len() < to_y_stride as usize * h
+        || to_uv.len() < to_uv_stride as usize * chroma
+    {
+        return false;
+    }
+    libwebrtc::native::yuv_helper::i420_to_nv12(
         y,
         sy as u32,
         u,
         su as u32,
         v,
         sv as u32,
-        target,
-        width * 4,
+        to_y,
+        to_y_stride,
+        to_uv,
+        to_uv_stride,
         width as i32,
         height as i32,
     );
@@ -243,7 +313,7 @@ fn rgba(picture: &dyn Planes, width: u32, height: u32, target: &mut [u8]) -> boo
 
 /// Only a phone watches streams through this library.
 #[cfg(not(target_os = "ios"))]
-fn rgba(_: &dyn Planes, _: u32, _: u32, _: &mut [u8]) -> bool {
+fn nv12(_: &dyn Planes, _: u32, _: u32, _: (&mut [u8], u32), _: (&mut [u8], u32)) -> bool {
     false
 }
 
@@ -552,6 +622,8 @@ fn encode(event: Event) -> Value {
             "width": stats.width,
             "height": stats.height,
             "decodedFrames": stats.decoded_frames,
+            "bytes": stats.bytes,
+            "audio": stats.audio,
         }),
         Event::Streaming(streaming::Event::Streamers(ids)) => {
             json!({ "type": "streamers", "ids": ids })

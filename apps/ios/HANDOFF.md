@@ -100,6 +100,23 @@ Scenes: `server`, `talking`, `sharing`, `watch`, `chat`, `statistics`, `settings
   today, and a countdown to sleep-ready that the system runs by itself. Its figure is only as
   fresh as the app's last run and is marked "≈" after a quarter of an hour.
 
+## Watching a stream
+
+`StreamPlayer.swift` asks the library for the newest picture on its own queue
+(`flexspeak_frame_peek`, `flexspeak_frame_nv12`), has it copied straight into an NV12 pixel
+buffer, and hands that to an `AVSampleBufferDisplayLayer`: no conversion to RGB, nothing on the
+main thread, and the layer is what Picture in Picture needs. `WatchView.swift` puts it in a
+scroll view for two-finger zoom (a double tap zooms on a spot), turns with the phone, and floats
+the stream's name, figures (codec, size, frame rate, bitrate), its own volume, Picture in
+Picture, and a menu of the channel's other streams over it. The player must be stopped before
+the session is freed: it reads from it on another thread.
+
+Checked in the simulator on a real 2560×1440 AV1 stream at 30 fps: the picture, its figures,
+landscape and zoom. Not checked: Picture in Picture (the simulator never offered it), the
+stream's sound and its volume, heat and battery on a phone, and a stream turned sideways.
+AV1, VP8 and VP9 are decoded in software; one stream is watched at a time. AirPlay only
+through screen mirroring, and a viewer can't ask for a lower quality: the publisher sends one.
+
 ## Monster and signing in
 
 The page is the desktop's, underneath: `rust/src/collection.rs` compiles the desktop's
@@ -112,7 +129,8 @@ never works one out differently.
 
 - Signing in: email and code, then the passkey page in an in-app Safari sheet (the app asks
   the server until the page is done, as desktop does), then linking Flexspeak's own TeamSpeak
-  identity. The session is kept in a file beside the identity, as on desktop outside Windows;
+  identity. The page asks for an ordinary discoverable passkey with no attestation, so iOS
+  offers whichever passkey provider the phone has turned on (iCloud Keychain, 1Password, …). The session is kept in a file beside the identity, as on desktop outside Windows;
   the Keychain would be the better place.
 - The page: the caffeine in you with its curve, Add a Can (search, favourites, popular), the
   card opening, your board's ten figures, your cards, the leaderboard and other people's

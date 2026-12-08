@@ -56,6 +56,8 @@ struct Watch: Equatable {
     var phase: String
     var detail: String
     var summary = ""
+    /// Codec, size, frame rate, bitrate, decoder and path, for Statistics.
+    var details: [String] = []
 }
 
 struct ShareRequest: Decodable, Identifiable, Equatable {
@@ -165,6 +167,7 @@ private struct Wire: Decodable {
     var requests: [ShareRequest]?
     var viewers: [ShareViewer]?
     var videoFrames: Int?
+    var bytes: Int?
     var scope: String?
     var key: String?
     var own: Bool?
@@ -281,8 +284,12 @@ final class Voice {
         started: { [weak self] in DispatchQueue.main.async { self?.broadcastStarted() } },
         ended: { [weak self] in DispatchQueue.main.async { self?.broadcastEnded() } }
     )
-    /// One RGBA picture. It starts at 1280×720 and grows with the largest stream watched.
-    @ObservationIgnored private var frameBuffer = [UInt8](repeating: 0, count: 1280 * 720 * 4)
+    /// Draws the watched stream.
+    @ObservationIgnored let player = StreamPlayer()
+    /// The watched stream's own volume, 0 to 200%.
+    var streamVolume = 100.0
+    /// The stream's byte count at the last reading, for its bitrate.
+    @ObservationIgnored private var streamBytes: (count: Int, at: Date)?
 
     func connect(address: String, nickname: String, password: String) async {
         guard phase == .idle else { return }
@@ -300,6 +307,7 @@ final class Voice {
         reconnecting = false
         lastConnection = nil
         if let session {
+            player.stop()
             self.session = nil
             flexspeak_disconnect(session)
         }
@@ -354,6 +362,7 @@ final class Voice {
             if phase == .connected { phase = .idle }
             return
         }
+        player.stop()
         self.session = nil
         status = "Disconnecting…"
         flexspeak_disconnect(session)
@@ -458,37 +467,21 @@ final class Voice {
 
     func stopWatching() {
         guard let watching else { return }
+        player.stop()
         send(["type": "stopWatching", "stream": watching.stream.id])
         self.watching = nil
     }
 
-    /// The newest picture of the watched stream, if one arrived since the last call.
-    func nextFrame() -> UIImage? {
-        guard let session, let watching else { return nil }
-        var width: UInt32 = 0
-        var height: UInt32 = 0
-        let slot = UInt(watching.slot)
-        var copied = frameBuffer.withUnsafeMutableBufferPointer { buffer in
-            flexspeak_frame(session, slot, buffer.baseAddress, UInt(buffer.count), &width, &height)
-        }
-        // A picture larger than any before it: make room and ask again.
-        let length = Int(width) * Int(height) * 4
-        if !copied, length > frameBuffer.count {
-            frameBuffer = [UInt8](repeating: 0, count: length)
-            copied = frameBuffer.withUnsafeMutableBufferPointer { buffer in
-                flexspeak_frame(session, slot, buffer.baseAddress, UInt(buffer.count), &width, &height)
-            }
-        }
-        guard copied, width > 0, height > 0 else { return nil }
-        guard let provider = CGDataProvider(data: Data(frameBuffer[0..<length]) as CFData),
-              let image = CGImage(
-                  width: Int(width), height: Int(height),
-                  bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: Int(width) * 4,
-                  space: CGColorSpaceCreateDeviceRGB(),
-                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-                  provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
-              ) else { return nil }
-        return UIImage(cgImage: image)
+    /// Watches another stream in place of the one on screen.
+    func switchWatch(to stream: StreamInfo) {
+        stopWatching()
+        watch(stream)
+    }
+
+    func setStreamVolume(_ percent: Double) {
+        streamVolume = percent
+        guard let watching else { return }
+        send(["type": "streamVolume", "slot": watching.slot, "percent": percent])
     }
 
     private func send(_ command: [String: Any]) {
@@ -617,23 +610,46 @@ final class Voice {
         case "watch":
             guard let stream = event.stream, let slot = event.slot else { break }
             if event.active == true {
-                let summary = watching?.stream.id == stream.id ? watching?.summary ?? "" : ""
+                let same = watching?.stream.id == stream.id && watching?.slot == slot
+                let summary = same ? watching?.summary ?? "" : ""
                 watching = Watch(slot: slot, stream: stream, phase: event.phase ?? "",
                                  detail: event.detail ?? "", summary: summary)
+                if !same, let session {
+                    streamBytes = nil
+                    player.start(session: session, slot: slot)
+                    send(["type": "streamVolume", "slot": slot, "percent": streamVolume])
+                }
             } else if watching?.stream.id == stream.id {
+                player.stop()
                 watching = nil
                 streamNotice = event.detail
             }
         case "streamStats":
-            watching?.summary = [
-                event.codec ?? "",
+            // How much arrived since the last reading, as a bitrate.
+            var rate = ""
+            if let bytes = event.bytes {
+                if let last = streamBytes, bytes >= last.count {
+                    let seconds = Date.now.timeIntervalSince(last.at)
+                    if seconds > 0.2 {
+                        rate = String(format: "%.1f Mbit/s", Double(bytes - last.count) * 8 / seconds / 1_000_000)
+                    }
+                }
+                streamBytes = (bytes, .now)
+            }
+            let details = [
+                (event.codec ?? "").replacingOccurrences(of: "video/", with: ""),
                 event.width.flatMap { w in event.height.map { "\(w)×\($0)" } } ?? "",
                 event.fps.map { String(format: "%.0f fps", $0) } ?? "",
+                rate,
+                event.decoder ?? "",
                 event.path ?? "",
-            ].filter { !$0.isEmpty }.joined(separator: " · ")
+            ].filter { !$0.isEmpty }
+            watching?.summary = details.prefix(4).joined(separator: " · ")
+            watching?.details = details
         case "stopped":
             inbox.close()
             sharing = Sharing()
+            player.stop()
             watching = nil
             if let session {
                 self.session = nil
