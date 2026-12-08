@@ -7,8 +7,10 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode},
 };
+use std::sync::Arc;
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use flexspeak_backend::{AppState, Clock, Config, Mail, router};
+use flexspeak_backend::{AppState, Clock, Config, Mail, router, teamspeak::TeamSpeak};
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -40,6 +42,15 @@ impl Answer {
 
 impl Server {
     pub fn new(passkeys: bool) -> Self {
+        Self::build(passkeys, None)
+    }
+
+    /// A server, passkeys off, that keeps channel chat for the TeamSpeak server `teamspeak`.
+    pub fn with_teamspeak(teamspeak: Arc<dyn TeamSpeak>) -> Self {
+        Self::build(false, Some(teamspeak))
+    }
+
+    fn build(passkeys: bool, teamspeak: Option<Arc<dyn TeamSpeak>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
             port: 8787,
@@ -47,9 +58,14 @@ impl Server {
             public_url: ORIGIN.parse().unwrap(),
             passkeys,
             mail: Mail::Dev(CODE.into()),
+            webquery: None,
         };
         let clock = Clock::manual(START);
-        let state = AppState::new(config, clock.clone()).unwrap();
+        let state = match teamspeak {
+            Some(teamspeak) => AppState::with_teamspeak(config, clock.clone(), teamspeak),
+            None => AppState::new(config, clock.clone()),
+        }
+        .unwrap();
         Self {
             app: router(state),
             clock,

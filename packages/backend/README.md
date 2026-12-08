@@ -1,6 +1,6 @@
 # Flexspeak backend
 
-The server behind Flexspeak's online features. It holds accounts and sign-in (codes by email, passkeys), linked TeamSpeak identities and synced settings, and for the Monster collection it rolls each can's card with a secret only it knows, stores collections and answers the leaderboard. It is one Rust process with one SQLite file.
+The server behind Flexspeak's online features. It holds accounts and sign-in (codes by email, passkeys), linked TeamSpeak identities and synced settings, and for the Monster collection it rolls each can's card with a secret only it knows, stores collections and answers the leaderboard. It can also keep what is said in the channels of one TeamSpeak server, so someone who joins a channel later sees what was said there. It is one Rust process with one SQLite file.
 
 To host it, see [`DEPLOY.md`](DEPLOY.md): a step-by-step guide for a server owner, with the production setup in [`deploy/`](deploy/). This file is for working on the server.
 
@@ -37,10 +37,23 @@ Checks, all from this folder: `cargo fmt --check`, `cargo clippy --all-targets -
 | `MAIL_FROM` | | The sender, such as `Flexspeak <flexspeak@example.com>`, on a domain verified with Resend. |
 | `DEV_CODE` | | Six digits that every sign-in code is, with no email sent. For local use only: anyone can sign in as anyone. |
 | `RUST_LOG` | `info` | Log filter. |
+| `TEAMSPEAK_WEBQUERY_URL` | | Turns on saved channel chat: the WebQuery of the TeamSpeak 6 server to keep it for, ending in the virtual server's number, such as `http://127.0.0.1:10080/1`. See [Saved channel chat](#saved-channel-chat). |
+| `TEAMSPEAK_WEBQUERY_SOCKET` | | A Unix socket to reach the WebQuery through, such as a proxy's; the URL's host is then only a name. Linux and macOS only. |
+| `TEAMSPEAK_WEBQUERY_KEY` | | A WebQuery API key, sent as `x-api-key`. Leave it out when a proxy in front adds the key. |
 
 Exactly one of `RESEND_API_KEY` and `DEV_CODE` must be set; the server refuses to start otherwise.
 
 Behind a proxy (as on most hosts), the server reads the caller's address from the last entry of `X-Forwarded-For` for its per-address limits. Don't expose it directly to the internet without one, or that header can be made up.
+
+## Saved channel chat
+
+TeamSpeak keeps no channel text, so the apps in a channel send the backend what they see, and someone who joins later reads it back (`/v1/chat/*`; the rules are in [`packages/api/src/lib.rs`](../api/src/lib.rs)). Who may read or send is asked of the TeamSpeak server itself: the identity must be linked to the account and be in that channel. So it works for one server only, the one `TEAMSPEAK_WEBQUERY_URL` names, and an app compares that server's uid with the server it is on before it sends anything.
+
+The backend makes two WebQuery calls, both in the `read` scope: `clientlist?-uid` (who is in which channel, asked at most every 2 seconds and again when someone isn't found) and `whoami` (the server's own uid, asked hourly). Make a key for it with the server's API key: `apikeyadd?scope=read&lifetime=0` (lifetime 0 never runs out).
+
+Without the variables, the chat calls answer 404. If the WebQuery can't be reached, they answer 503 and the rest of the server works as before, so the server starts even when the socket or the TeamSpeak server isn't there yet.
+
+Keep the key out of the container where you can: let a proxy on the host listen on a Unix socket, pass only `GET /1/clientlist` (rewritten to `?-uid`) and `GET /1/whoami`, and add `x-api-key` itself. Then mount only that socket's folder into the container, readable by user 10001, and set `TEAMSPEAK_WEBQUERY_SOCKET` with a URL such as `http://webquery/1`.
 
 ## Docker
 
@@ -73,7 +86,7 @@ Everything is in `flexspeak.sqlite`:
 | --- | --- |
 | `users` | Email address, display name, when the account was made, whether it is hidden, whether local cans were imported, the account's secret roll key, its passkey user handle, and the last can number handed out. |
 | `login_codes` | For each address with a pending code: the code's SHA-256 hash, when it runs out (10 minutes), and the tries left (5). |
-| `hits` | One row each time a rate-limited thing happens (a code sent to an address, a code or passkey sign-in asked for from a network address, a settings save by an account), kept for an hour. |
+| `hits` | One row each time a rate-limited thing happens (a code sent to an address, a code or passkey sign-in asked for from a network address, a settings save by an account, a read or save of channel chat by an account), kept for an hour. |
 | `sessions` | The SHA-256 of each session token, whose it is, and when it runs out (30 days after it was last used). |
 | `tickets` | The SHA-256 of each passkey ticket, its kind, whose it is once known, and whether the passkey page finished it. 15 minutes, used once. |
 | `passkeys` | Each passkey's credential id and public key, as `webauthn-rs` stores it, with when it was made and last used. |
@@ -81,7 +94,9 @@ Everything is in `flexspeak.sqlite`:
 | `identities` | Linked TeamSpeak identities: uid, public key, where it was found, when it was linked. Never a private key. |
 | `cans` | Every can: its number in the collection, flavour, time, rarity and seed, whether it was imported (`legacy`), when it was removed, and the app's key for retrying an add. Removed cans stay, so their numbers are never reused, but are never listed or counted. |
 | `settings` | One row per account: the app's settings as the JSON text it sent (an object, at most 256 KB), the version (counts saves from 1) and when it was last saved. The server never looks inside or logs it; only the app knows what is in it. |
+| `chat_lines` | Saved channel chat: the TeamSpeak server's uid, the channel, when it was said (by the backend's clock), the writer's uid and name as the server listed them, the text, and the account whose app sent it first. Writers include people who never use Flexspeak. Kept 30 days, at most 500 lines per channel. |
+| `chat_claims` | Which identity's app sent which line, under the key the app gave it, so each app's copy is matched once and a resent line isn't kept twice. Kept an hour. |
 
-Sign-in codes, session tokens and tickets are only stored as hashes, and none of them, nor email bodies, nor settings, are logged. `DELETE /v1/me` removes the account's row and, with it, everything above that belongs to it.
+Sign-in codes, session tokens and tickets are only stored as hashes, and none of them, nor email bodies, nor settings, nor chat, are logged. `DELETE /v1/me` removes the account's row and, with it, everything above that belongs to it, including the chat lines its identities said; lines its app sent for others stay, no longer tied to it.
 
 Backups are copies of this file; see [Backups](#backups) above and [`DEPLOY.md`](DEPLOY.md).

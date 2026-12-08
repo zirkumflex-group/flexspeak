@@ -23,6 +23,9 @@ services:
       RESEND_API_KEY: ${RESEND_API_KEY:?Set RESEND_API_KEY in .env}
       MAIL_FROM: ${MAIL_FROM:?Set MAIL_FROM in .env}
       RUST_LOG: ${RUST_LOG:-info}
+      # Saved channel chat, off unless set in .env (see .env.example).
+      TEAMSPEAK_WEBQUERY_URL: ${TEAMSPEAK_WEBQUERY_URL:-}
+      TEAMSPEAK_WEBQUERY_KEY: ${TEAMSPEAK_WEBQUERY_KEY:-}
     volumes:
       # The database. Keep this volume: it is every account and collection.
       - backend-data:/data

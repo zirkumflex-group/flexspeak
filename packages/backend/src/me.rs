@@ -5,7 +5,7 @@ use flexspeak_api::{LinkedIdentity, Me, UpdateMe};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
-    AppState,
+    AppState, chat,
     error::{ApiError, ApiResult, Body},
     secret, settings,
 };
@@ -137,7 +137,7 @@ pub async fn update_me(
 }
 
 /// Removes the account; its sessions, passkeys, identities, cans, settings and tickets go
-/// with it.
+/// with it, and so does what its identities said in saved channel chat.
 pub async fn delete_me(State(state): State<AppState>, caller: Caller) -> ApiResult<StatusCode> {
     delete_account(&mut state.db(), caller.user)?;
     Ok(StatusCode::NO_CONTENT)
@@ -155,9 +155,24 @@ pub fn delete_account(conn: &mut Connection, user: i64) -> rusqlite::Result<()> 
         "DELETE FROM hits WHERE bucket = ?1",
         [format!("code-email:{email}")],
     )?;
+    for bucket in [
+        settings::saves_bucket(user),
+        chat::read_bucket(user),
+        chat::save_bucket(user),
+    ] {
+        tx.execute("DELETE FROM hits WHERE bucket = ?1", [bucket])?;
+    }
+    // What its identities said in saved channel chat, by either uid, before the identities
+    // go. Lines its app sent for others stay, no longer tied to it (ON DELETE SET NULL).
+    let own = "SELECT uid FROM identities WHERE user_id = ?1
+               UNION SELECT uid6 FROM identities WHERE user_id = ?1 AND uid6 IS NOT NULL";
     tx.execute(
-        "DELETE FROM hits WHERE bucket = ?1",
-        [settings::saves_bucket(user)],
+        &format!("DELETE FROM chat_lines WHERE uid IN ({own})"),
+        [user],
+    )?;
+    tx.execute(
+        &format!("DELETE FROM chat_claims WHERE claimant IN ({own})"),
+        [user],
     )?;
     tx.execute("DELETE FROM users WHERE id = ?1", [user])?;
     tx.commit()
