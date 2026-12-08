@@ -3891,12 +3891,7 @@ impl App {
         if self.saved.as_ref() == Some(&next) {
             return;
         }
-        let result = self
-            .settings_path
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Settings path is unavailable"))
-            .and_then(|path| settings::save(path, &next));
-        match result {
+        match self.write_settings(&next) {
             Ok(()) => {
                 self.apply_settings(next);
                 self.retune_audio();
@@ -3916,12 +3911,7 @@ impl App {
             return;
         };
         change(&mut saved);
-        let result = self
-            .settings_path
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Settings path is unavailable"))
-            .and_then(|path| settings::save(path, &saved));
-        match result {
+        match self.write_settings(&saved) {
             Ok(()) => {
                 self.saved = Some(saved);
                 self.alerts.recover(Source::SettingsSave);
@@ -4086,6 +4076,19 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Writes the settings file. A run that renders a still (`--snap`) writes nothing: its
+    /// scene is made up, and would land in the real file, or in one its made-up path names.
+    fn write_settings(&self, settings: &settings::Settings) -> anyhow::Result<()> {
+        if ui::snapping() {
+            return Ok(());
+        }
+        let path = self
+            .settings_path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Settings path is unavailable"))?;
+        settings::save(path, settings)
+    }
+
     fn save_settings(&mut self) -> bool {
         self.settings_message = None;
         self.alerts.begin(Source::SettingsSave);
@@ -4101,12 +4104,7 @@ impl App {
             return false;
         }
         self.keybinds = saved.keybinds.clone();
-        let result = self
-            .settings_path
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Settings path is unavailable"))
-            .and_then(|path| settings::save(path, &saved));
-        match result {
+        match self.write_settings(&saved) {
             Ok(()) => {
                 self.apply_settings(saved);
                 self.alerts.recover(Source::SettingsSave);
@@ -7153,13 +7151,14 @@ impl App {
     // ---- chat history ----
     /// Runs `work` on the history file, opening it on first use. A failure is reported once
     /// and the file is then left alone until the app restarts. `forced` works on it even
-    /// while keeping history is switched off, as clearing it must.
+    /// while keeping history is switched off, as clearing it must. A run that renders a still
+    /// (`--snap`) never opens it: its lines are made up, and would join the real history.
     fn with_history<T>(
         &mut self,
         forced: bool,
         work: impl FnOnce(&mut chat_store::Store) -> anyhow::Result<T>,
     ) -> Option<T> {
-        if self.chat_store_failed || !(forced || self.chat_options.history) {
+        if self.chat_store_failed || ui::snapping() || !(forced || self.chat_options.history) {
             return None;
         }
         let result = match &mut self.chat_store {
