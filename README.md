@@ -97,7 +97,7 @@ If AirPods or other Bluetooth headphones are missing, connect them to this compu
 
 The default global toggles are **Ctrl+Shift+M** for mute/unmute and **Ctrl+Shift+D** for deafen/undeafen. Change them in **Settings → Shortcuts**, then **Save**. The same JSON file stores the server address, nickname and playback volume. Use **Settings → Settings File → Copy Path** to locate it; edit/copy the file and use **Reload** there while disconnected, or restart the app. On native Wayland, global shortcuts are currently unavailable and the app reports that limitation.
 
-The **Volume** slider in **Settings → Audio**, below Playback, changes only Flexspeak's output (0–100%), including a live session or local audio test. Save in Settings to retain it. Setting volume to zero does not mute your microphone. See [controls, JSON format and validation](docs/controls-and-settings.md) and [the example JSON](settings.example.json).
+The **Volume** slider in **Settings → Audio**, below Playback, changes only Flexspeak's output (0–100%), including a live session or local audio test. Save in Settings to retain it. Setting volume to zero does not mute your microphone. See [controls, JSON format and validation](docs/controls-and-settings.md) and [the example JSON](apps/desktop/settings.example.json).
 
 ## Streaming
 
@@ -187,12 +187,32 @@ It covers voice, screen sharing and text chat (channel, server and private messa
 
 ## Structure
 
-- `src/main.rs`: native window and user controls.
-- `src/client.rs`: connection worker, channel state, identity storage, and muted network probe.
-- `src/audio.rs`: device discovery, callback queues, Opus, resampling, and playback.
-- `src/usage.rs`: per-process measurements, traffic rates, connection metrics, bounded histories, percentiles, and cached charts.
-- `src/memory.rs`: allocation-size accounting while preserving the standard system allocator.
-- `src/profiler.rs`: bounded trace capture, CPU attribution, and Chrome Trace Event JSON export.
-- `src/statistics_charts.rs`: ranked trace bars and non-additive memory visualizations.
+One repository for the desktop app, the iOS app (in progress), the collection server and what they share:
+
+```
+apps/
+  desktop/            the Rust desktop app (crate `flexspeak`): src/, native/ (C++/Obj-C++), assets/,
+                      build.rs, CHANGELOG.md (compiled in), settings.example.json
+  ios/                SwiftUI iPhone app and its Rust library (rust/); work in progress, see HANDOFF.md
+packages/
+  backend/            the Monster collection server (axum + SQLite), its own Cargo workspace and image
+  monster-core/       rules and API types shared by the desktop app and the backend
+vendor/               vendored tsclientlib / tsproto (TeamSpeak protocol)
+scripts/              release packaging (release.py), macOS bundle, icons
+mirror/               the update mirror (Python, systemd, Caddy)
+docs/                 design notes, research and measurements
+```
+
+The root `Cargo.toml` is the workspace for `apps/desktop`, `packages/monster-core` and the vendored crates, with one `Cargo.lock` and `target/`. `cargo run`, `cargo build` and `cargo test` from the root mean the desktop app. The backend builds on its own: `cd packages/backend && cargo run` (see its README).
+
+In the desktop app (`apps/desktop/src/`):
+
+- `main.rs`: native window and user controls.
+- `client.rs`: connection worker, channel state, identity storage, and muted network probe.
+- `audio.rs`: device discovery, callback queues, Opus, resampling, and playback.
+- `usage.rs`: per-process measurements, traffic rates, connection metrics, bounded histories, percentiles, and cached charts.
+- `memory.rs`: allocation-size accounting while preserving the standard system allocator.
+- `profiler.rs`: bounded trace capture, CPU attribution, and Chrome Trace Event JSON export.
+- `statistics_charts.rs`: ranked trace bars and non-additive memory visualizations.
 
 Audio callbacks only convert/copy samples through bounded queues. Encoding, decoding, and resampling run on the session worker. The UI receives session updates through a bounded event channel; a one-second timer keeps the process usage panel current even when disconnected.

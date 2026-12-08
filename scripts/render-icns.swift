@@ -1,8 +1,8 @@
-// Regenerates assets/icon/Flexspeak.icns, the 16–1024 px Finder/Dock fallback, from the
+// Regenerates apps/desktop/assets/icon/Flexspeak.icns, the 16–1024 px Finder/Dock fallback, from the
 // Icon Composer icon. Needs macOS 26+ (actool must read .icon files):
 //   scripts/macos-app.sh            # compiles Assets.car into dist/Flexspeak.app
 //   swift scripts/render-icns.swift dist/Flexspeak.app /tmp/Flexspeak.iconset
-//   iconutil -c icns -o assets/icon/Flexspeak.icns /tmp/Flexspeak.iconset
+//   iconutil -c icns -o apps/desktop/assets/icon/Flexspeak.icns /tmp/Flexspeak.iconset
 import AppKit
 
 let app = CommandLine.arguments[1]

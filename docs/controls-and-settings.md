@@ -170,7 +170,7 @@ The default file is `settings.json` beside the local identity file. **Settings â
 /Users/jangj/Library/Application Support/io.Venator.TeamSpeakNative/settings.json
 ```
 
-The portable format is shown in [`settings.example.json`](../settings.example.json):
+The portable format is shown in [`settings.example.json`](../apps/desktop/settings.example.json):
 
 ```json
 {

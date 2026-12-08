@@ -274,7 +274,7 @@ class InAppUpdaterContractTests(unittest.TestCase):
     """The app downloads release assets by name; renaming one here must not strand it."""
 
     def test_updater_asset_names_are_published_with_checksums(self):
-        source = (release.ROOT / "src/updater.rs").read_text(encoding="utf-8")
+        source = (release.APP / "src/updater.rs").read_text(encoding="utf-8")
         names = dict(re.findall(r'pub const ([A-Z_]+): &str = "(Flexspeak-[^"]+|SHA256SUMS\.txt)";', source))
         self.assertEqual(set(names), {"CHECKSUMS", "WINDOWS_EXE", "WINDOWS_ZIP", "MACOS_DMG", "LINUX_PACKAGE", "LINUX_TARBALL"})
         self.assertEqual(names.pop("CHECKSUMS"), "SHA256SUMS.txt")
@@ -350,10 +350,10 @@ class InAppUpdaterContractTests(unittest.TestCase):
         paths = re.search(r"\n    paths:\n((?:      - .+\n)+)", workflow)[1]
         patterns = [line.split("#")[0].strip()[2:].strip("'") for line in paths.splitlines()]
         self.assertEqual(patterns[:3], ["**", "!docs/**", "!**.md"])
-        shipped = {"CHANGELOG.md", "docs/releases.md"}  # the app's notes, the tap's README
+        shipped = {"apps/desktop/CHANGELOG.md", "docs/releases.md"}  # the app's notes, the tap's README
         source = (release.ROOT / "scripts/release.py").read_text(encoding="utf-8")
         shipped.update(re.findall(r'ROOT / "([^"]+\.md)"', source))
-        self.assertLessEqual({"README.md", "assets/webrtc/LICENSE.md"}, shipped)
+        self.assertLessEqual({"README.md", "apps/desktop/assets/webrtc/LICENSE.md"}, shipped)
         self.assertEqual(set(patterns[3:]), shipped)
 
     def test_checks_run_after_every_merge_and_report_one_status(self):
@@ -367,7 +367,7 @@ class InAppUpdaterContractTests(unittest.TestCase):
         self.assertIn("github.event_name == 'push' && '--hosted'", checks)
         self.assertIn("""    if: needs.platforms.outputs.matrix != '{"include":[]}'\n""", checks)
         self.assertIn("""EXPECTED: ${{ needs.platforms.outputs.matrix == '{"include":[]}' && 'skipped' || 'success' }}""", checks)
-        source = (release.ROOT / "src/updater.rs").read_text(encoding="utf-8")
+        source = (release.APP / "src/updater.rs").read_text(encoding="utf-8")
         self.assertIn('split_once("-build.")', source)
         self.assertIn("releases/latest", source)
 

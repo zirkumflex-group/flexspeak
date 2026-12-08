@@ -18,7 +18,7 @@ from GitHub when this mirror can't help.
 
 - The app gets the release, `SHA256SUMS.txt` and GitHub's per-file digest from GitHub, and only the
   bytes from here. A file that doesn't match is discarded and downloaded from GitHub instead
-  (`src/updater.rs`, `download_into`). The worst a broken or compromised mirror can do is be slow.
+  (`apps/desktop/src/updater.rs`, `download_into`). The worst a broken or compromised mirror can do is be slow.
 - The sync publishes a release only after every file matches both `SHA256SUMS.txt` and GitHub's
   digest, and only with one rename of a complete directory, so a half-copied release is never served.
 - No credentials anywhere: the sync reads public GitHub endpoints and nothing pushes to the box. CI,
@@ -57,7 +57,7 @@ then add the name to `records` in `/etc/beeroot-ddns.json` and in the beeroot-dd
 
 ## Turning it off
 
-- For everyone, from the app side: change `MIRROR` in `src/updater.rs`. Builds already out keep
+- For everyone, from the app side: change `MIRROR` in `apps/desktop/src/updater.rs`. Builds already out keep
   trying it, and fall back to GitHub within seconds once it's gone.
 - On the box: `sudo systemctl disable --now flexspeak-mirror.timer`, remove the Caddy site file and
   reload Caddy. The app then downloads from GitHub.

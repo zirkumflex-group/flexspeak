@@ -1,4 +1,4 @@
-"""Builds the switched-off voice glyphs in src/ui/icons.rs from geometry: each glyph is sampled
+"""Builds the switched-off voice glyphs in apps/desktop/src/ui/icons.rs from geometry: each glyph is sampled
 as polylines, and every point closer to its mark than CLEAR is dropped, so the gap is even all
 round. Run it from anywhere; it rewrites the five icon bodies in place:
 
@@ -124,7 +124,7 @@ result = {
     "MIC_DEACTIVATED_GLYPH": svg_paths(cut(mic(MIC_X), CROSS, CLEAR - 0.3)),
     "MIC_DEACTIVATED_CROSS": mark_svg(CROSS),
 }
-icons = pathlib.Path(__file__).resolve().parent.parent / "src" / "ui" / "icons.rs"
+icons = pathlib.Path(__file__).resolve().parent.parent / "apps" / "desktop" / "src" / "ui" / "icons.rs"
 source = icons.read_text(encoding="utf-8")
 for name, body in result.items():
     pattern = re.compile(

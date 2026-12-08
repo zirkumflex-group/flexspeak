@@ -8,8 +8,8 @@
 services:
   monster:
     build:
-      context: ..
-      dockerfile: server/Dockerfile
+      context: ../..
+      dockerfile: packages/backend/Dockerfile
     image: flexspeak-monster
     ports:
       - "8787:8787"

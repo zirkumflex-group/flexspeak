@@ -1,6 +1,6 @@
 # Flexspeak design system
 
-The interface is built with [Rune](https://github.com/anomalyco/rune) and rune-kit. Tokens live in [`src/ui/theme.rs`](../src/ui/theme.rs) and the shared building blocks in [`src/ui/widgets.rs`](../src/ui/widgets.rs). Use those constructors rather than styling individual elements.
+The interface is built with [Rune](https://github.com/anomalyco/rune) and rune-kit. Tokens live in [`src/ui/theme.rs`](../apps/desktop/src/ui/theme.rs) and the shared building blocks in [`src/ui/widgets.rs`](../apps/desktop/src/ui/widgets.rs). Use those constructors rather than styling individual elements.
 
 ## Principles
 

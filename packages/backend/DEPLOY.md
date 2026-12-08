@@ -80,7 +80,7 @@ All commands below are run on the machine, over SSH. They use `sudo` because Doc
 4. Download the four files of the setup:
 
    ```sh
-   base=https://raw.githubusercontent.com/zirkumflex-group/flexspeak/main/server/deploy
+   base=https://raw.githubusercontent.com/zirkumflex-group/flexspeak/main/packages/backend/deploy
    sudo curl -fsSL -o compose.yaml "$base/compose.yaml"
    sudo curl -fsSL -o Caddyfile "$base/Caddyfile"
    sudo curl -fsSL -o .env.example "$base/.env.example"
@@ -400,9 +400,9 @@ sudo chown -R 10001:10001 /path/to/the/folder
 Railway (railway.com) is a hosting service that builds and runs the server for you, so you don't need your own machine, Caddy or Watchtower: Railway provides HTTPS and redeploys on every push to `main` by itself. It costs money depending on use. The menus and options below are as understood at the time of writing; check Railway's current documentation for each step.
 
 1. Create a Railway project and add a service from the GitHub repository `zirkumflex-group/flexspeak` (Railway asks for access to GitHub).
-2. In the service's settings, set the Dockerfile path to `server/Dockerfile`. The build must use the repository's root folder, not `server/`, because it needs a shared folder outside it.
+2. In the service's settings, set the Dockerfile path to `packages/backend/Dockerfile`. The build must use the repository's root folder, not `packages/backend/`, because it needs a shared folder outside it.
 3. Add a volume to the service, mounted at `/data`.
-4. Set **watch paths** so that only server changes cause a new deploy: `server/**` and `crates/monster-core/**`.
+4. Set **watch paths** so that only server changes cause a new deploy: `packages/backend/**` and `packages/monster-core/**`.
 5. Give the service a domain: either Railway's own generated one, or your own name with the DNS record Railway shows. Decide once: as with any host, passkeys are tied to the name.
 6. Set the variables:
    - `PUBLIC_URL`: `https://` followed by that domain, such as `https://collection.example.com`;

@@ -18,6 +18,9 @@ import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
+# The desktop app, the only thing a release packages (paths below spell it out, so
+# test_release.py can read which shipped files they are).
+APP = ROOT / "apps/desktop"
 OUTPUT = ROOT / "dist/releases"
 # In its own file so CI can key the Opus cache on it alone.
 OPUS = json.loads((ROOT / "scripts/opus.json").read_text(encoding="utf-8"))
@@ -111,7 +114,7 @@ def changelog(version, number, path=None):
     The push before this one may have no release yet, or never get one: a newer push
     cancels its build, and a build can fail. This build carries those commits
     all the same, so their changelog lines go into its own entry."""
-    path = path or ROOT / "CHANGELOG.md"
+    path = path or ROOT / "apps/desktop/CHANGELOG.md"
     text = path.read_bytes().decode("utf-8")
     newest = max(map(int, re.findall(r"^# v\S+-build\.(\d+) · ", text, re.M)), default=0)
     missing = [("HEAD", f"v{version}-build.{number}", number)] if number > newest else []
@@ -198,7 +201,7 @@ def write_notices(destination, opus_source):
     with destination.open("w", encoding="utf-8") as output:
         output.write("Dependency license notices\n")
         for package in sorted(metadata["packages"], key=lambda item: (item["name"], item["version"])):
-            if Path(package["manifest_path"]).resolve() == (ROOT / "Cargo.toml").resolve():
+            if Path(package["manifest_path"]).resolve() == (APP / "Cargo.toml").resolve():
                 continue
             directory = Path(package["manifest_path"]).parent
             files = {path for path in directory.rglob("*") if path.is_file()
@@ -220,10 +223,10 @@ def write_notices(destination, opus_source):
         # UTF-8 explicitly: Windows would read these as cp1252 and garble names and ©.
         output.write((opus_source / "COPYING").read_text(encoding="utf-8"))
         output.write("\n--- Lucide status icons ---\n")
-        output.write((ROOT / "assets/lucide/LICENSE").read_text(encoding="utf-8"))
+        output.write((ROOT / "apps/desktop/assets/lucide/LICENSE").read_text(encoding="utf-8"))
         output.write("\n--- Native WebRTC ---\n")
-        output.write((ROOT / "assets/webrtc/LICENSE.md").read_text(encoding="utf-8"))
-        output.write((ROOT / "assets/webrtc/NOTICE.txt").read_text(encoding="utf-8"))
+        output.write((ROOT / "apps/desktop/assets/webrtc/LICENSE.md").read_text(encoding="utf-8"))
+        output.write((ROOT / "apps/desktop/assets/webrtc/NOTICE.txt").read_text(encoding="utf-8"))
 
 
 def package_linux(stage, version, number):
@@ -265,7 +268,7 @@ def build():
     if sys.platform == "linux" and platform.machine() != "x86_64":
         raise ValueError("Linux releases require an x86_64 runner")
     env = os.environ.copy()
-    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+    version = tomllib.loads((APP / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
     number = int(env.get("GITHUB_RUN_NUMBER", "1"))
     if "GITHUB_RUN_NUMBER" in env:
         changelog(version, number)
@@ -279,7 +282,7 @@ def build():
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True)
-    shutil.copy2(ROOT / "settings.example.json", stage)
+    shutil.copy2(APP / "settings.example.json", stage)
     shutil.copy2(ROOT / "README.md", stage)
     def output(*args):
         return run(*args, capture_output=True, encoding="utf-8").stdout.strip()
@@ -338,14 +341,14 @@ def build():
         # background arrow, on CI as well as on Macs with a desktop session.
         run(os.environ.get("FLEXSPEAK_DMGBUILD", "dmgbuild"),
             "-s", ROOT / "scripts/dmg-settings.py", "-D", f"app={app}",
-            "-D", f"background={ROOT / 'assets/installer/background.png'}", "Flexspeak", dmg)
+            "-D", f"background={APP / 'assets/installer/background.png'}", "Flexspeak", dmg)
         run("hdiutil", "verify", dmg)
     else:
         executable = cargo_target / "release/flexspeak"
         run(executable, "--help")
         shutil.copy2(executable, stage / "flexspeak")
         shutil.copy2(ROOT / "scripts/flexspeak.desktop", stage)
-        shutil.copy2(ROOT / "assets/icon/flexspeak.svg", stage)
+        shutil.copy2(APP / "assets/icon/flexspeak.svg", stage)
         run("desktop-file-validate", stage / "flexspeak.desktop")
         package_linux(stage, version, number)
 

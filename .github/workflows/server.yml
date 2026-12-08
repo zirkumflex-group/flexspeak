@@ -1,19 +1,19 @@
 name: Collection server
 
-# The Monster collection server (server/) and the rules it shares with the app
-# (crates/monster-core). Not a required check, so it runs only when one of them changes.
+# The Monster collection server (packages/backend) and the rules it shares with the app
+# (packages/monster-core). Not a required check, so it runs only when one of them changes.
 on:
   pull_request:
     paths:
-      - server/**
-      - crates/monster-core/**
+      - packages/backend/**
+      - packages/monster-core/**
       - .dockerignore
       - .github/workflows/server.yml
   push:
     branches: [main]
     paths:
-      - server/**
-      - crates/monster-core/**
+      - packages/backend/**
+      - packages/monster-core/**
       - .dockerignore
       - .github/workflows/server.yml
 
@@ -31,7 +31,7 @@ jobs:
     timeout-minutes: 30
     defaults:
       run:
-        working-directory: server
+        working-directory: packages/backend
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,7 +41,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: server
+          workspaces: packages/backend
       # --all takes in the shared crate, which the server depends on by path.
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
@@ -60,7 +60,7 @@ jobs:
         with:
           persist-credentials: false
       # Built, never pushed: this only proves the image still builds and starts.
-      - run: docker build -f server/Dockerfile -t flexspeak-monster .
+      - run: docker build -f packages/backend/Dockerfile -t flexspeak-monster .
       - run: |
           docker run -d --name monster -e DEV_CODE=000000 -e PUBLIC_URL=http://localhost:8787 -p 8787:8787 flexspeak-monster
           for attempt in $(seq 1 20); do
@@ -71,7 +71,7 @@ jobs:
           exit 1
 
   # Every push to main that changes the server (the paths above) publishes its image, after
-  # the checks pass and the image it built starts. Hosts running server/deploy/compose.yaml pick up
+  # the checks pass and the image it built starts. Hosts running packages/backend/deploy/compose.yaml pick up
   # :latest by themselves; :<commit sha> stays, so a host can go back to any earlier build.
   publish:
     name: Publish image
@@ -101,7 +101,7 @@ jobs:
       # The source label links the package to this repository on GitHub.
       - name: Build
         run: |
-          docker build -f server/Dockerfile \
+          docker build -f packages/backend/Dockerfile \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.description=Flexspeak Monster collection server" \

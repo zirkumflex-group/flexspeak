@@ -4,12 +4,12 @@ The server behind the Monster collection page in Flexspeak. It holds accounts, r
 
 To host it, see [`DEPLOY.md`](DEPLOY.md): a step-by-step guide for a server owner, with the production setup in [`deploy/`](deploy/). This file is for working on the server.
 
-Every call the app makes is specified in [`crates/monster-core/src/api.rs`](../crates/monster-core/src/api.rs); the rules both sides share (flavours, rarities, the roll, the rankings) are in [`crates/monster-core/src/lib.rs`](../crates/monster-core/src/lib.rs).
+Every call the app makes is specified in [`packages/monster-core/src/api.rs`](../monster-core/src/api.rs); the rules both sides share (flavours, rarities, the roll, the rankings) are in [`packages/monster-core/src/lib.rs`](../monster-core/src/lib.rs).
 
 ## Running it locally
 
 ```sh
-cd server
+cd packages/backend
 DEV_CODE=123456 PASSKEYS=off PUBLIC_URL=http://localhost:8787 DATA_DIR=./data cargo run
 ```
 
@@ -47,7 +47,7 @@ Behind a proxy (as on most hosts), the server reads the caller's address from th
 The image is built from the repository root, since it needs the shared crate:
 
 ```sh
-docker build -f server/Dockerfile -t flexspeak-monster .
+docker build -f packages/backend/Dockerfile -t flexspeak-monster .
 docker run -p 8787:8787 -v monster-data:/data \
   -e PUBLIC_URL=http://localhost:8787 -e DEV_CODE=123456 -e PASSKEYS=off \
   flexspeak-monster
@@ -59,7 +59,7 @@ It runs as an unprivileged user (uid 10001) and keeps everything in the `/data` 
 
 ## Publishing
 
-On every push to `main` that touches `server/`, `crates/monster-core/` or the workflow, [`server.yml`](../.github/workflows/server.yml) lints, tests and test-builds the image, then publishes it as `ghcr.io/<owner>/flexspeak-monster:latest` and `:<commit sha>`. Pull requests never publish. Hosts running [`deploy/compose.yaml`](deploy/compose.yaml) pick up `:latest` within minutes.
+On every push to `main` that touches `packages/backend/`, `packages/monster-core/` or the workflow, [`server.yml`](../../.github/workflows/server.yml) lints, tests and test-builds the image, then publishes it as `ghcr.io/<owner>/flexspeak-monster:latest` and `:<commit sha>`. Pull requests never publish. Hosts running [`deploy/compose.yaml`](deploy/compose.yaml) pick up `:latest` within minutes.
 
 ## Backups
 
