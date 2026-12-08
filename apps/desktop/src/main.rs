@@ -151,7 +151,7 @@ fn main() -> anyhow::Result<()> {
         None => {}
     }
     // Previews and other tools run beside the real client, so only the client itself is single.
-    let tool = args.iter().any(|arg| ui::is_tool_flag(arg));
+    let tool = ui::tooling();
     if !tool {
         // A second launch brings the running window forward, from the tray too, and ends.
         if !rune::single_instance("io.venator.flexspeak") {
@@ -888,6 +888,12 @@ fn trace_event(id: hub::SessionId, event: &client::Event) {
             tracing::info!(target: "flexspeak::connection", session, from = from.as_str(), "poked")
         }
         Event::Chat(_) => tracing::debug!(target: "flexspeak::connection", session, "chat message"),
+        Event::ChatRefused(_, detail) => tracing::info!(
+            target: "flexspeak::connection", session, detail = detail.as_str(), "chat message refused"
+        ),
+        Event::Welcome { lines, .. } => tracing::debug!(
+            target: "flexspeak::connection", session, lines = lines.len(), "welcome"
+        ),
         Event::Streaming(event) => trace_stream(session, event),
         // Many times a second, or the whole channel tree: they say nothing a reader needs.
         Event::State(_) | Event::Talking(_) | Event::Meter { .. } | Event::ClientUsage { .. } => {}
@@ -1880,7 +1886,7 @@ impl App {
             settings_sync_sent: Vec::new(),
             chat_server: chat_share::Server::default(),
             // Screenshots and tests show what their scene gives them and load nothing.
-            previews: chat_preview::Previews::new(cfg!(test) || ui::snapping()),
+            previews: chat_preview::Previews::new(cfg!(test) || ui::tooling()),
             own_key: None,
             #[cfg(test)]
             chat_share_sent: Vec::new(),
@@ -3156,7 +3162,7 @@ impl App {
         }
         // Every card goes to your channel: most servers don't let people write to server chat.
         let target = client::ChatTarget::Channel;
-        if !self.command(client::Command::Chat(target, card.announcement())) {
+        if !self.command(client::Command::Chat(target, card.announcement(), None)) {
             return Task::none();
         }
         self.light(own.0, card)
@@ -3885,12 +3891,7 @@ impl App {
         if self.saved.as_ref() == Some(&next) {
             return;
         }
-        let result = self
-            .settings_path
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Settings path is unavailable"))
-            .and_then(|path| settings::save(path, &next));
-        match result {
+        match self.write_settings(&next) {
             Ok(()) => {
                 self.apply_settings(next);
                 self.retune_audio();
@@ -3910,12 +3911,7 @@ impl App {
             return;
         };
         change(&mut saved);
-        let result = self
-            .settings_path
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Settings path is unavailable"))
-            .and_then(|path| settings::save(path, &saved));
-        match result {
+        match self.write_settings(&saved) {
             Ok(()) => {
                 self.saved = Some(saved);
                 self.alerts.recover(Source::SettingsSave);
@@ -4080,6 +4076,19 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Writes the settings file. A tooling run (`--snap`, `--scene`, …) writes nothing: its
+    /// scene is made up, and would land in the real file, or in one its made-up path names.
+    fn write_settings(&self, settings: &settings::Settings) -> anyhow::Result<()> {
+        if ui::tooling() {
+            return Ok(());
+        }
+        let path = self
+            .settings_path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Settings path is unavailable"))?;
+        settings::save(path, settings)
+    }
+
     fn save_settings(&mut self) -> bool {
         self.settings_message = None;
         self.alerts.begin(Source::SettingsSave);
@@ -4095,12 +4104,7 @@ impl App {
             return false;
         }
         self.keybinds = saved.keybinds.clone();
-        let result = self
-            .settings_path
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Settings path is unavailable"))
-            .and_then(|path| settings::save(path, &saved));
-        match result {
+        match self.write_settings(&saved) {
             Ok(()) => {
                 self.apply_settings(saved);
                 self.alerts.recover(Source::SettingsSave);
@@ -5952,17 +5956,7 @@ impl App {
                     return Task::none();
                 }
                 let poke = self.server_mut().pokes.remove(0);
-                let sender = self
-                    .server()
-                    .state
-                    .channels
-                    .iter()
-                    .flat_map(|channel| &channel.members)
-                    .find(|member| client::chat_key(&member.uid, member.id) == poke.key)
-                    .map(|member| member.id);
-                if let Some(id) = sender {
-                    return self.update(Message::Chat(chat::Action::Message(id)));
-                }
+                self.chat_write_to(poke.key, &poke.from);
             }
             Message::OpenModeration(ids, action) => {
                 let ids: Vec<u16> = ids
@@ -6589,6 +6583,17 @@ impl App {
                 if let Some(channel) = &session.state.current {
                     session.chat.enter(channel.id, &channel.name);
                 }
+                // Someone the tree shows as a person is written to there, and not at all once
+                // they leave it, whoever has their client number by then.
+                for member in session
+                    .state
+                    .channels
+                    .iter()
+                    .flat_map(|channel| &channel.members)
+                    .filter(|member| !member.is_self && !member.system)
+                {
+                    session.chat.saw(&client::chat_key(&member.uid, member.id));
+                }
                 // Lines that name you stand out, under the name you have now.
                 if let Some(me) = session
                     .state
@@ -6686,8 +6691,16 @@ impl App {
                     }
                 }
             }
-            client::Event::Poked { from, key, message } => {
+            client::Event::Poked {
+                from,
+                key,
+                sender,
+                message,
+            } => {
+                session.chat.wrote(&key, sender);
                 session.chat.poke(key.clone(), &from, false, &message);
+                // Its words as a chat line shows them, without the BBCode around them.
+                let message = chat::plain(&message);
                 sounds_due.push(sounds::Sound::Poke);
                 // A poke always notifies, in front or not, and never waits for an earlier one.
                 poke_toast = Some((
@@ -6817,15 +6830,19 @@ impl App {
                     self.audio_buffer_bytes = audio_buffer_bytes;
                 }
             }
-            client::Event::Warning { source, detail } => {
+            client::Event::ChatRefused(number, detail) => {
                 // A file's refused line lists the file again, so its link isn't lost.
-                if source == Source::Chat
-                    && let Some(file) = session.chat.refused(tabs)
-                {
+                if let Some(file) = session.chat.refused(number, tabs) {
                     session
                         .files
                         .refused(file, "The server didn't take its line.".into());
                 }
+                self.raise_for(id, Source::Chat, detail)
+            }
+            client::Event::Welcome { server, lines } => {
+                session.chat.welcome(&server, &lines);
+            }
+            client::Event::Warning { source, detail } => {
                 // A refused change must not keep showing as ticked.
                 if matches!(source, Source::Groups | Source::Flood)
                     && let Some(draft) = &mut session.group_edit
@@ -7134,13 +7151,14 @@ impl App {
     // ---- chat history ----
     /// Runs `work` on the history file, opening it on first use. A failure is reported once
     /// and the file is then left alone until the app restarts. `forced` works on it even
-    /// while keeping history is switched off, as clearing it must.
+    /// while keeping history is switched off, as clearing it must. A tooling run (`--snap`,
+    /// `--scene`, …) never opens it: its lines are made up, and would join the real history.
     fn with_history<T>(
         &mut self,
         forced: bool,
         work: impl FnOnce(&mut chat_store::Store) -> anyhow::Result<T>,
     ) -> Option<T> {
-        if self.chat_store_failed || !(forced || self.chat_options.history) {
+        if self.chat_store_failed || ui::tooling() || !(forced || self.chat_options.history) {
             return None;
         }
         let result = match &mut self.chat_store {
@@ -7188,18 +7206,34 @@ impl App {
         session.address.trim().to_ascii_lowercase()
     }
 
-    /// Writes the lines added since the last time to the history on disk.
+    /// Writes the lines added since the last time to the history on disk, takes out the ones
+    /// taken back since, and notes which channels have a tab.
     fn chat_persist(&mut self) {
         for index in 0..self.sessions.len() {
-            if !self.sessions[index].chat.has_unsaved() {
-                continue;
-            }
-            let lines = self.sessions[index].chat.unsaved();
-            if self.loopback {
+            let chat = &mut self.sessions[index].chat;
+            let lines = if chat.has_unsaved() {
+                chat.unsaved()
+            } else {
+                Vec::new()
+            };
+            let forgotten = chat.forgotten();
+            let tabs = chat.tabs();
+            if self.loopback || (lines.is_empty() && forgotten.is_empty() && tabs.is_none()) {
                 continue;
             }
             let server = Self::history_key(&self.sessions[index]);
-            self.with_history(false, |store| store.append(&server, &lines));
+            self.with_history(false, |store| {
+                if !lines.is_empty() {
+                    store.append(&server, &lines)?;
+                }
+                if !forgotten.is_empty() {
+                    store.forget(&server, &forgotten)?;
+                }
+                match &tabs {
+                    Some(tabs) => store.keep_tabs(&server, tabs),
+                    None => Ok(()),
+                }
+            });
         }
     }
 
@@ -7445,7 +7479,7 @@ impl App {
             chat::Scope::Past(_) => {
                 return Err("Send it in the channel you're in; this one is history.".into());
             }
-            chat::Scope::Private(key) if Self::member_by_key(session, key).is_none() => {
+            chat::Scope::Private(key) if Self::private_client(session, key).is_none() => {
                 return Err("They aren't on the server just now.".into());
             }
             _ => {}
@@ -7462,6 +7496,21 @@ impl App {
             .iter()
             .flat_map(|channel| &channel.members)
             .find(|member| !member.is_self && client::chat_key(&member.uid, member.id) == key)
+    }
+
+    /// [`App::private_target`] on any server.
+    fn private_client(session: &ServerSession, key: &str) -> Option<u16> {
+        if let Some(member) = Self::member_by_key(session, key) {
+            return Some(member.id);
+        }
+        session.chat.hidden_client(key, |id| {
+            session
+                .state
+                .channels
+                .iter()
+                .flat_map(|channel| &channel.members)
+                .any(|member| member.id == id)
+        })
     }
 
     /// Starts what a server's file list has next, while files can be sent there.
@@ -7669,8 +7718,8 @@ impl App {
             }
             chat::Scope::Channel => client::ChatTarget::Channel,
             chat::Scope::Server => client::ChatTarget::Server,
-            chat::Scope::Private(key) => match Self::member_by_key(session, key) {
-                Some(member) => client::ChatTarget::Client(member.id),
+            chat::Scope::Private(key) => match Self::private_client(session, key) {
+                Some(peer) => client::ChatTarget::Client(peer),
                 None => return Err("They left the server."),
             },
             chat::Scope::Past(_) => return Err("You left the channel it was for."),
@@ -7678,13 +7727,21 @@ impl App {
         let Some(tagged) = chat::outgoing(text) else {
             return Err("Its line came out empty.");
         };
-        if !self.send_to(id, client::Command::Chat(target, tagged.clone())) {
+        let Some(number) = self.session_mut(id).map(|session| session.chat.number()) else {
+            return Err("The server is gone.");
+        };
+        if !self.send_to(
+            id,
+            client::Command::Chat(target, tagged.clone(), Some(number)),
+        ) {
             return Err("The connection is busy.");
         }
         // Refused, the line lists the file again.
         if let Some(session) = self.session_mut(id) {
             let now = Instant::now();
-            session.chat.sent_file(to.clone(), &tagged, file, now);
+            session
+                .chat
+                .sent_file(number, to.clone(), &tagged, file, now);
         }
         Ok(())
     }
@@ -7784,6 +7841,7 @@ impl App {
                     at_ms: line.at,
                     own: !line.uid.is_empty() && own.as_deref() == Some(line.uid.as_str()),
                     from: line.name,
+                    who: monster::member_uid(&line.uid).unwrap_or_default(),
                     text: line.text,
                 })
                 .collect();
@@ -7886,22 +7944,45 @@ impl App {
             .find(|member| !member.is_self && client::chat_key(&member.uid, member.id) == key)
     }
 
-    /// Who wrote a line, while they're still on the server: a private line's peer, else the
-    /// person with that name (names are unique on a server). None for your own lines.
-    pub(crate) fn chat_sender(&self, entry: &chat::Entry) -> Option<u16> {
-        if entry.own {
+    /// The client a private conversation writes to: the person the tree shows under that key,
+    /// else someone it leaves out, such as a server query client, at the client number they
+    /// last wrote from, while nobody the tree shows has that number. None while there is
+    /// nobody to write to.
+    fn private_target(&self, key: &str) -> Option<u16> {
+        Self::private_client(self.server(), key)
+    }
+
+    /// Who wrote a line, by the key their private conversation is filed under, while they can
+    /// be written to: a private line's peer, else the writer the line keeps. Never by name,
+    /// which someone else can take once its owner leaves. None for your own lines, the
+    /// server's, and lines kept before writers were.
+    pub(crate) fn chat_sender(&self, entry: &chat::Entry) -> Option<String> {
+        if entry.own || entry.kind == chat::Kind::Notice {
             return None;
         }
-        if let chat::Scope::Private(key) = &entry.scope {
-            return self.chat_member(key).map(|member| member.id);
+        let key = match &entry.scope {
+            chat::Scope::Private(key) => key.as_str(),
+            _ => entry.who.as_str(),
+        };
+        (!key.is_empty() && self.private_target(key).is_some()).then(|| key.to_owned())
+    }
+
+    /// Opens the private conversation filed under `key` and puts the cursor in its box, while
+    /// they can be written to. `name` names its tab unless the tree has a newer one.
+    fn chat_write_to(&mut self, key: String, name: &str) {
+        if !self.live() || self.private_target(&key).is_none() {
+            return;
         }
-        self.server()
-            .state
-            .channels
-            .iter()
-            .flat_map(|channel| &channel.members)
-            .find(|member| !member.is_self && member.name == entry.from)
-            .map(|member| member.id)
+        let name = self
+            .chat_member(&key)
+            .map_or_else(|| name.to_owned(), |member| member.name.clone());
+        let park = self.chat_options.layout == chat::Layout::Tabs;
+        self.server_mut()
+            .chat
+            .open(chat::Scope::Private(key), &name, park);
+        self.chat_reveal();
+        self.chat_seen();
+        self.ui.chat_input.focused = true;
     }
 
     /// Shows a conversation and points the message box at it.
@@ -7974,17 +8055,18 @@ impl App {
                     chat::Scope::Channel => client::ChatTarget::Channel,
                     chat::Scope::Server => client::ChatTarget::Server,
                     // The box is locked while they're away, so this is a race with them leaving.
-                    chat::Scope::Private(key) => match self.chat_member(key) {
-                        Some(member) => client::ChatTarget::Client(member.id),
+                    chat::Scope::Private(key) => match self.private_target(key) {
+                        Some(id) => client::ChatTarget::Client(id),
                         None => return Task::none(),
                     },
                     // History of a channel you left: there is nobody to write to.
                     chat::Scope::Past(_) => return Task::none(),
                 };
                 self.begin_alert(Source::Chat);
-                if self.command(client::Command::Chat(target, text.clone())) {
+                let number = self.server_mut().chat.number();
+                if self.command(client::Command::Chat(target, text.clone(), Some(number))) {
                     let chat = &mut self.server_mut().chat;
-                    chat.sent(scope, &text, Instant::now());
+                    chat.sent(number, scope, &text, Instant::now());
                     chat.draft.clear();
                     chat.draft_cut = false;
                 }
@@ -8026,18 +8108,10 @@ impl App {
                 self.ui.chat_input.focused = self.chat_showing(Instant::now());
             }
             Action::Message(id) => {
-                if self.live()
-                    && let Some(member) = self.find_member(id).filter(|member| !member.is_self)
-                {
+                if let Some(member) = self.find_member(id).filter(|member| !member.is_self) {
                     let key = client::chat_key(&member.uid, member.id);
                     let name = member.name.clone();
-                    let park = self.chat_options.layout == chat::Layout::Tabs;
-                    self.server_mut()
-                        .chat
-                        .open(chat::Scope::Private(key), &name, park);
-                    self.chat_reveal();
-                    self.chat_seen();
-                    self.ui.chat_input.focused = true;
+                    self.chat_write_to(key, &name);
                 }
             }
             Action::MessageFrom(entry) => {
@@ -8046,9 +8120,9 @@ impl App {
                     .chat
                     .entries()
                     .find(|line| line.id == entry)
-                    .and_then(|line| self.chat_sender(line));
-                if let Some(id) = sender {
-                    return self.chat_action(Action::Message(id));
+                    .and_then(|line| Some((self.chat_sender(line)?, line.from.clone())));
+                if let Some((key, name)) = sender {
+                    self.chat_write_to(key, &name);
                 }
             }
             Action::ClosePeer(key) => {
@@ -8824,6 +8898,7 @@ mod tests {
                 client::Event::Poked {
                     key: "uid-9".into(),
                     from: from.into(),
+                    sender: 9,
                     message: String::new(),
                 },
             ));
@@ -8842,6 +8917,7 @@ mod tests {
             client::Event::Poked {
                 key: "uid-9".into(),
                 from: "Noor".into(),
+                sender: 9,
                 message: String::new(),
             },
         ));
@@ -10062,6 +10138,7 @@ mod tests {
                 client::Event::Poked {
                     from: "Mara".into(),
                     key: "uid-2".into(),
+                    sender: 2,
                     message: "look".into(),
                 },
             ));
@@ -10391,6 +10468,7 @@ mod tests {
         let poke = client::Event::Poked {
             key: "uid-9".into(),
             from: "Mara".into(),
+            sender: 9,
             message: String::new(),
         };
         let _ = app.update(Message::Backend(id, poke));
@@ -10594,6 +10672,7 @@ mod tests {
                 client::Event::Poked {
                     key: "uid-9".into(),
                     from: from.into(),
+                    sender: 9,
                     message: String::new(),
                 },
             ));
@@ -11692,7 +11771,8 @@ mod tests {
         );
         let card = app.monster.cans.last().unwrap().unboxed();
         let _ = app.update(Message::MonsterRevealSkip);
-        let Ok(client::Command::Chat(target, text)) = commands.try_recv() else {
+        // Nothing waits on it: the chat didn't send it.
+        let Ok(client::Command::Chat(target, text, None)) = commands.try_recv() else {
             panic!("The card should have been told");
         };
         assert_eq!(monster::Unboxed::parse(&text), Some(card.clone()));
@@ -11723,6 +11803,7 @@ mod tests {
             scope: chat::Scope::Server,
             own: false,
             sender: 2,
+            who: "uid-2".into(),
             uid: String::new(),
             channel: 1,
             from: "Mara".into(),
@@ -11753,6 +11834,7 @@ mod tests {
             scope,
             own,
             sender: 0,
+            who: String::new(),
             uid: String::new(),
             channel: 1,
             from: from.into(),
@@ -11772,7 +11854,7 @@ mod tests {
         let _ = app.update(Message::Chat(chat::Action::Send));
         assert!(matches!(
             commands.try_recv(),
-            Ok(client::Command::Chat(client::ChatTarget::Channel, text))
+            Ok(client::Command::Chat(client::ChatTarget::Channel, text, Some(_)))
                 if text == "notes: [URL]https://example.org/vault[/URL]"
         ));
         assert!(app.server().chat.draft.is_empty());
@@ -11794,7 +11876,8 @@ mod tests {
         let _ = app.update(Message::Chat(chat::Action::Send));
         assert!(matches!(
             commands.try_recv(),
-            Ok(client::Command::Chat(client::ChatTarget::Client(2), text)) if text == "psst"
+            Ok(client::Command::Chat(client::ChatTarget::Client(2), text, Some(_)))
+                if text == "psst"
         ));
         // Once they've left there is nobody to send to, and the draft stays.
         let mut state = app.server().state.clone();
@@ -11817,8 +11900,195 @@ mod tests {
         let _ = app.update(Message::Chat(chat::Action::Send));
         assert!(matches!(
             commands.try_recv(),
-            Ok(client::Command::Chat(client::ChatTarget::Server, text)) if text == "still there?"
+            Ok(client::Command::Chat(client::ChatTarget::Server, text, Some(_)))
+                if text == "still there?"
         ));
+    }
+
+    #[test]
+    fn a_refusal_puts_back_the_message_it_names_and_no_other() {
+        let (mut app, mut commands) = session_fixture();
+        let id = app.active.unwrap();
+        let mut send = |app: &mut App, text: &str| {
+            let _ = app.update(Message::Chat(chat::Action::Draft(text.into())));
+            let _ = app.update(Message::Chat(chat::Action::Send));
+            match commands.try_recv() {
+                Ok(client::Command::Chat(_, _, Some(number))) => number,
+                _ => panic!("The message should have gone out with its number"),
+            }
+        };
+        let first = send(&mut app, "meet at the gate");
+        let second = send(&mut app, "bring potions");
+        assert_ne!(first, second);
+        // Refused, something the chat didn't send, such as a card told in the channel, takes
+        // back neither.
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::ChatRefused(None, "The server rejected it: flood".into()),
+        ));
+        assert!(app.server().chat.draft.is_empty());
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::ChatRefused(Some(second), "The server denied it".into()),
+        ));
+        assert_eq!(app.server().chat.draft, "bring potions");
+        assert_eq!(
+            app.alerts.current().map(|alert| alert.source),
+            Some(Source::Chat)
+        );
+        // The first is still on its way, and shows when the server sends it back.
+        let _ = app.update(Message::Backend(
+            id,
+            chat_event(chat::Scope::Channel, "Me", "meet at the gate", true),
+        ));
+        let lines = app.server().chat.shown(chat::Layout::Tabs);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["meet at the gate"]
+        );
+    }
+
+    #[test]
+    fn someone_the_tree_leaves_out_can_be_written_back_to() {
+        let (mut app, mut commands) = session_fixture();
+        let id = app.active.unwrap();
+        let bot = chat::Scope::Private("uid-41".into());
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Chat(chat::Incoming {
+                scope: bot.clone(),
+                own: false,
+                sender: 41,
+                who: "uid-41".into(),
+                uid: String::new(),
+                channel: 1,
+                from: "Rank Bot".into(),
+                peer: "Rank Bot".into(),
+                text: "You reached Veteran".into(),
+            }),
+        ));
+        let line = app.server().chat.entries().last().unwrap().id;
+        let _ = app.update(Message::Chat(chat::Action::MessageFrom(line)));
+        assert_eq!(app.server().chat.target, bot);
+        let _ = app.update(Message::Chat(chat::Action::Draft("!rank".into())));
+        let _ = app.update(Message::Chat(chat::Action::Send));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::Chat(client::ChatTarget::Client(41), text, Some(_)))
+                if text == "!rank"
+        ));
+        // Their poke is answered the same way.
+        let _ = app.update(Message::Chat(chat::Action::Target(chat::Scope::Channel)));
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Poked {
+                from: "Rank Bot".into(),
+                key: "uid-41".into(),
+                sender: 41,
+                message: String::new(),
+            },
+        ));
+        let _ = app.update(Message::ReplyPoke);
+        assert_eq!(app.server().chat.target, bot);
+        // Someone the tree shows has their number now: they have gone.
+        let mut state = app.server().state.clone();
+        state.channels[1].members.push(client::Member {
+            id: 41,
+            uid: "uid-50".into(),
+            name: "Nora".into(),
+            ..Default::default()
+        });
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        let _ = app.update(Message::Chat(chat::Action::Draft("still there?".into())));
+        let _ = app.update(Message::Chat(chat::Action::Send));
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.server().chat.draft, "still there?");
+    }
+
+    #[test]
+    fn a_line_opens_a_chat_with_whoever_wrote_it_not_whoever_has_the_name() {
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        let said_by = |who: &str, from: &str, text: &str| match chat_event(
+            chat::Scope::Channel,
+            from,
+            text,
+            false,
+        ) {
+            client::Event::Chat(line) => client::Event::Chat(chat::Incoming {
+                who: who.into(),
+                ..line
+            }),
+            _ => unreachable!(),
+        };
+        let _ = app.update(Message::Backend(id, said_by("uid-2", "Mara", "gg")));
+        let mara = app.server().chat.entries().last().unwrap().clone();
+        assert_eq!(app.chat_sender(&mara).as_deref(), Some("uid-2"));
+        let _ = app.update(Message::Chat(chat::Action::MessageFrom(mara.id)));
+        assert_eq!(
+            app.server().chat.target,
+            chat::Scope::Private("uid-2".into())
+        );
+        // An earlier Theo, who has left: the Theo in the tree now is someone else.
+        let _ = app.update(Message::Chat(chat::Action::Target(chat::Scope::Channel)));
+        let _ = app.update(Message::Backend(id, said_by("uid-9", "Theo", "brb")));
+        let theo = app.server().chat.entries().last().unwrap().clone();
+        assert_eq!(app.chat_sender(&theo), None);
+        let _ = app.update(Message::Chat(chat::Action::MessageFrom(theo.id)));
+        assert_eq!(app.server().chat.target, chat::Scope::Channel);
+    }
+
+    #[test]
+    fn the_servers_welcome_shows_once_in_its_conversation() {
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        let welcome = || client::Event::Welcome {
+            server: "Zirkumflex".into(),
+            lines: vec![
+                "Welcome to [b]Zirkumflex[/b]".into(),
+                "Maintenance on Sunday".into(),
+            ],
+        };
+        let _ = app.update(Message::Backend(id, welcome()));
+        // Back after a dropped connection, the server says it again.
+        let _ = app.update(Message::Backend(id, welcome()));
+        let _ = app.update(Message::Chat(chat::Action::Target(chat::Scope::Server)));
+        let lines = app.server().chat.shown(chat::Layout::Tabs);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| (line.kind, line.from.as_str(), line.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (chat::Kind::Notice, "Zirkumflex", "Welcome to Zirkumflex"),
+                (chat::Kind::Notice, "Zirkumflex", "Maintenance on Sunday"),
+            ]
+        );
+        assert!(
+            app.chat_sender(lines[0]).is_none(),
+            "The server can't be written to"
+        );
+    }
+
+    #[test]
+    fn a_poke_reads_as_the_chat_shows_it() {
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Poked {
+                from: "Mara".into(),
+                key: "uid-2".into(),
+                sender: 2,
+                message: "[b]raid[/b] at [URL=https://example.org/raid]the gate[/URL]".into(),
+            },
+        ));
+        let words = "raid at the gate (https://example.org/raid)";
+        assert_eq!(app.server().pokes[0].message, words);
+        assert_eq!(app.server().chat.entries().last().unwrap().text, words);
     }
 
     #[test]
@@ -12096,7 +12366,8 @@ mod tests {
         let _ = app.update(Message::Chat(chat::Action::Send));
         assert!(matches!(
             commands.try_recv(),
-            Ok(client::Command::Chat(client::ChatTarget::Channel, text)) if text == "hello"
+            Ok(client::Command::Chat(client::ChatTarget::Channel, text, Some(_)))
+                if text == "hello"
         ));
     }
 
@@ -12222,6 +12493,7 @@ mod tests {
             client::Event::Poked {
                 from: "Mara".into(),
                 key: "uid-2".into(),
+                sender: 2,
                 message: "coming".into(),
             },
         ));
@@ -12330,6 +12602,7 @@ mod shared_history_tests {
             scope,
             own: false,
             sender,
+            who: format!("#{sender}"),
             uid: uid.into(),
             channel: 1,
             from: from.into(),
@@ -12376,6 +12649,7 @@ mod shared_history_tests {
             client::Event::Poked {
                 from: "Mara".into(),
                 key: "uid-2".into(),
+                sender: 2,
                 message: "hey".into(),
             },
         ));
@@ -12673,7 +12947,7 @@ mod chat_files_tests {
     fn posted(commands: &mut mpsc::Receiver<client::Command>) -> Vec<String> {
         std::iter::from_fn(|| commands.try_recv().ok())
             .filter_map(|command| match command {
-                client::Command::Chat(client::ChatTarget::Channel, text) => Some(text),
+                client::Command::Chat(client::ChatTarget::Channel, text, _) => Some(text),
                 _ => None,
             })
             .collect()
@@ -12825,17 +13099,26 @@ mod chat_files_tests {
         let file = pasted(&mut app, id);
         let _ = app.update(Message::Chat(chat::Action::Draft("still typing".into())));
         let _ = app.update(Message::ChatFileSent(id, file, Ok(())));
-        assert_eq!(posted(&mut commands).len(), 1);
+        let numbers: Vec<u64> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                client::Command::Chat(client::ChatTarget::Channel, _, number) => number,
+                _ => None,
+            })
+            .collect();
+        let [number] = numbers[..] else {
+            panic!("one line, with its number");
+        };
         assert!(
             app.server().files.files().is_empty(),
             "done, as far as anyone knows"
         );
         let _ = app.update(Message::Backend(
             id,
-            client::Event::Warning {
-                source: Source::Chat,
-                detail: "Message not sent: insufficient client permissions".into(),
-            },
+            client::Event::ChatRefused(
+                Some(number),
+                "The server denied it: you lack the permission (insufficient client permissions)."
+                    .into(),
+            ),
         ));
         assert_eq!(app.server().chat.draft, "still typing");
         let [out] = app.server().files.files() else {

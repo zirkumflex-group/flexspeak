@@ -373,7 +373,7 @@ pub(crate) fn server_uid(member: &str) -> Option<String> {
 }
 
 /// The other way round.
-fn member_uid(server: &str) -> Option<String> {
+pub(crate) fn member_uid(server: &str) -> Option<String> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     STANDARD
         .decode(server)

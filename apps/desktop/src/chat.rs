@@ -6,7 +6,7 @@
 //! server the backend names, `chat_share` brings back what was said in a channel before you
 //! came in.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -145,6 +145,9 @@ pub enum Kind {
     Message,
     /// A poke, kept as history: drawn faded, never a chat line.
     Poke,
+    /// The server's own words when you connect: its welcome message, or its host message. A
+    /// line of the server's conversation, never saved and never unread.
+    Notice,
 }
 
 /// What One Feed is narrowed to.
@@ -186,6 +189,10 @@ pub struct Entry {
     pub own: bool,
     /// Who wrote it.
     pub from: String,
+    /// Who wrote it, by the key their private conversation is filed under
+    /// (`client::chat_key`): how a line finds its writer whatever they are called now, and
+    /// never someone else who goes by the same name. Empty when it isn't known.
+    pub who: String,
     /// A channel message: the channel's name then. A private one: the other person's name.
     pub place: String,
     /// The channel a channel message was said in; 0 for the others.
@@ -237,6 +244,8 @@ pub struct KeptLine {
     /// You wrote it.
     pub own: bool,
     pub from: String,
+    /// The writer's key, as [`Entry::who`]; empty when the backend didn't say.
+    pub who: String,
     /// As the server sent it, BBCode and all.
     pub text: String,
 }
@@ -248,6 +257,9 @@ pub struct Incoming {
     pub own: bool,
     /// The writer's client id on the server, for their row in the channel tree.
     pub sender: u16,
+    /// What the writer's private conversation is filed under (`client::chat_key`), however
+    /// they are called.
+    pub who: String,
     /// The writer's uid as the server wrote it (base64); empty when it didn't say.
     pub uid: String,
     /// The channel you were in when it came, as the connection knew it: the tree on screen can
@@ -320,6 +332,8 @@ pub struct Stored {
     pub kind: Kind,
     pub own: bool,
     pub from: String,
+    /// As [`Entry::who`]; empty for lines kept before it was.
+    pub who: String,
     pub place: String,
     /// The channel a channel line was said in; 0 for the others.
     pub room: u64,
@@ -328,12 +342,15 @@ pub struct Stored {
     pub at: i64,
 }
 
-/// What a server's history holds: its lines, oldest first, and the conversations whose tab was
-/// closed and has had nothing new since.
+/// What a server's history holds: its lines, oldest first, the conversations whose tab was
+/// closed and has had nothing new since, and the channels whose tabs were open.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Loaded {
     pub lines: Vec<Stored>,
     pub closed: Vec<Scope>,
+    /// The channels with a tab when the history was last written, the one you were in among
+    /// them. Their lines get their tabs back; any other channel's wait in the history.
+    pub tabs: Vec<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -367,18 +384,38 @@ pub struct Chat {
     sent: Vec<Sent>,
     /// Shown without waiting any longer; their late copies are dropped.
     assumed: Vec<Sent>,
+    /// The number the last message handed to the connection was given.
+    numbered: u64,
+    /// Lines taken back after the history on disk had them, to take out of it too.
+    forgotten: Vec<Entry>,
     /// Lines up to this one are in the history on disk, or came from it.
     saved: u64,
     /// The history on disk has been brought back, so a reconnect doesn't bring it twice.
     restored: bool,
+    /// The channels with a tab as the history on disk last had them.
+    tabs_saved: Vec<u64>,
+    /// The server's welcome has been shown: a connection that drops and comes back doesn't
+    /// show it again.
+    welcomed: bool,
     /// The first line since you came into the channel you're in: what was said there from then
     /// on, you saw said.
     visit: u64,
+    /// The client number each person last wrote or poked from on this connection, by the key
+    /// their conversation is filed under: how someone the tree doesn't show is written back to.
+    writers: HashMap<String, u16>,
+    /// Everyone the channel tree has shown as a person on this connection, by that key.
+    /// Someone it showed who isn't in it any more has left, and isn't written to by the number
+    /// they had.
+    seen: HashSet<String>,
 }
 
 /// A message on its way to the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Sent {
+    /// The number it went to the connection with, which a refusal of it names.
+    number: u64,
+    /// The line it was shown as without waiting any longer.
+    shown: Option<u64>,
     scope: Scope,
     /// As the history would show it.
     text: String,
@@ -463,8 +500,41 @@ impl Chat {
 
     /// The connection dropped. Back in the same channel, you see what is said from then on, so
     /// what was said meanwhile goes between the two, by its time, rather than ahead of both.
+    /// Client numbers start over on the new connection, so who wrote from which, and who the
+    /// tree shows, is learnt again.
     pub fn rejoin(&mut self) {
         self.visit = self.next;
+        self.writers.clear();
+        self.seen.clear();
+    }
+
+    /// `key` wrote or poked from client `client` on this connection.
+    pub fn wrote(&mut self, key: &str, client: u16) {
+        if !key.is_empty() && client != 0 {
+            self.writers.insert(key.to_owned(), client);
+        }
+    }
+
+    /// The channel tree shows someone as a person, by the key their conversation is filed
+    /// under: written to there while it does, and not at all once they leave it.
+    pub fn saw(&mut self, key: &str) {
+        if !self.seen.contains(key) {
+            self.seen.insert(key.to_owned());
+        }
+    }
+
+    /// The client a private message to `key` goes to while the tree doesn't show them: the one
+    /// they last wrote from on this connection, as long as the tree hasn't shown them as a
+    /// person (a server query client the server keeps out of it, or one Settings hides) and
+    /// nobody it shows has that number now (`taken`).
+    pub fn hidden_client(&self, key: &str, taken: impl Fn(u16) -> bool) -> Option<u16> {
+        if self.seen.contains(key) {
+            return None;
+        }
+        self.writers
+            .get(key)
+            .copied()
+            .filter(|client| !taken(*client))
     }
 
     /// The channels you have left that still have something to read, oldest first.
@@ -494,20 +564,29 @@ impl Chat {
         }
     }
 
-    /// Notes a message handed to the connection, so its return can be told from a new line.
-    pub fn sent(&mut self, scope: Scope, text: &str, now: Instant) {
+    /// A number for a message about to go to the connection, which names it if the server
+    /// refuses it ([`Chat::refused`]).
+    pub fn number(&mut self) -> u64 {
+        self.numbered += 1;
+        self.numbered
+    }
+
+    /// Notes message `number`, handed to the connection, so its return can be told from a new
+    /// line.
+    pub fn sent(&mut self, number: u64, scope: Scope, text: &str, now: Instant) {
         let draft = self.draft.trim().to_owned();
-        self.note_sent(scope, text, draft, None, now);
+        self.note_sent(number, scope, text, draft, None, now);
     }
 
     /// As [`Chat::sent`], for the line of a file sent in chat, `file` in the file list. Refused,
     /// it doesn't go in the box: [`Chat::refused`] hands the file back instead.
-    pub fn sent_file(&mut self, scope: Scope, text: &str, file: u64, now: Instant) {
-        self.note_sent(scope, text, String::new(), Some(file), now);
+    pub fn sent_file(&mut self, number: u64, scope: Scope, text: &str, file: u64, now: Instant) {
+        self.note_sent(number, scope, text, String::new(), Some(file), now);
     }
 
     fn note_sent(
         &mut self,
+        number: u64,
         scope: Scope,
         text: &str,
         draft: String,
@@ -518,6 +597,8 @@ impl Chat {
             self.sent.remove(0);
         }
         self.sent.push(Sent {
+            number,
+            shown: None,
             scope,
             text: plain(text),
             draft,
@@ -526,16 +607,34 @@ impl Chat {
         });
     }
 
-    /// The server refused a message: the oldest one waiting isn't coming back. Its text goes
-    /// back where it was written unless something new is being written there: in Tabs (`tabs`)
-    /// to its conversation's box, or put aside for that tab; in One Feed to the one box,
-    /// pointed where it was going. A file's line goes to no box: the file's id comes back, for
-    /// the file list to offer its link again.
-    pub fn refused(&mut self, tabs: bool) -> Option<u64> {
-        if self.sent.is_empty() {
-            return None;
-        }
-        let lost = self.sent.remove(0);
+    /// The server refused message `number`: it isn't coming back. Shown already, for the wait
+    /// ran out first, its line is taken back. Its text goes back where it was written unless
+    /// something new is being written there: in Tabs (`tabs`) to its conversation's box, or put
+    /// aside for that tab; in One Feed to the one box, pointed where it was going. A file's
+    /// line goes to no box: the file's id comes back, for the file list to offer its link
+    /// again. A refusal of anything the chat didn't send (`None`), or of a message it has
+    /// stopped waiting for, changes nothing here.
+    pub fn refused(&mut self, number: Option<u64>, tabs: bool) -> Option<u64> {
+        let number = number?;
+        let lost = match self.sent.iter().position(|sent| sent.number == number) {
+            Some(index) => self.sent.remove(index),
+            None => {
+                let index = self.assumed.iter().position(|sent| sent.number == number)?;
+                let lost = self.assumed.remove(index);
+                if let Some(at) = self
+                    .entries
+                    .iter()
+                    .position(|entry| Some(entry.id) == lost.shown)
+                {
+                    let line = self.entries.remove(at).expect("found above");
+                    if line.id < self.saved {
+                        self.forgotten.push(line);
+                    }
+                    self.version += 1;
+                }
+                lost
+            }
+        };
         if lost.file.is_some() {
             return lost.file;
         }
@@ -574,17 +673,28 @@ impl Chat {
                     .peer(key)
                     .map_or_else(String::new, |peer| peer.name.clone()),
             };
-            self.push(
-                sent.scope.clone(),
-                Kind::Message,
-                true,
-                own.to_owned(),
-                place,
-                &sent.text,
-            );
-            self.assumed.push(Sent { at: now, ..sent });
+            let shown = self
+                .push(
+                    sent.scope.clone(),
+                    Kind::Message,
+                    true,
+                    own.to_owned(),
+                    place,
+                    &sent.text,
+                )
+                .id;
+            self.assumed.push(Sent {
+                at: now,
+                shown: Some(shown),
+                ..sent
+            });
         }
         true
+    }
+
+    /// The lines taken back after the history on disk had them, each handed out once.
+    pub fn forgotten(&mut self) -> Vec<Entry> {
+        std::mem::take(&mut self.forgotten)
     }
 
     /// Adds a received message and returns it; `None` for the late copy of a line of yours
@@ -600,19 +710,46 @@ impl Chat {
                 return None;
             }
         }
+        if !message.own {
+            self.wrote(&message.who, message.sender);
+        }
         let place = match &message.scope {
             Scope::Channel => channel.to_owned(),
             Scope::Server | Scope::Past(_) => String::new(),
             Scope::Private(_) => message.peer,
         };
-        Some(self.push(
+        let line = self.push(
             message.scope,
             Kind::Message,
             message.own,
             message.from,
             place,
             &message.text,
-        ))
+        );
+        line.who = message.who;
+        Some(line)
+    }
+
+    /// Shows the server's own words from when you connected, as lines of its conversation from
+    /// `server`, its name: its welcome message, then its host message. Once: a connection that
+    /// drops and comes back brings none. True when it added any.
+    pub fn welcome(&mut self, server: &str, lines: &[String]) -> bool {
+        if std::mem::replace(&mut self.welcomed, true) {
+            return false;
+        }
+        let mut added = false;
+        for text in lines.iter().filter(|text| !plain(text).is_empty()) {
+            self.push(
+                Scope::Server,
+                Kind::Notice,
+                false,
+                server.to_owned(),
+                String::new(),
+                text,
+            );
+            added = true;
+        }
+        added
     }
 
     /// Records a poke with `peer`: one they sent you, or one you sent them when `own`.
@@ -636,12 +773,13 @@ impl Chat {
         from: String,
         place: String,
         text: &str,
-    ) -> &Entry {
+    ) -> &mut Entry {
         let time = Local::now().format("%H:%M").to_string();
         self.add(scope, kind, own, from, place, text, time)
     }
 
-    /// Adds a line stamped `time`; `receive` and `poke` stamp the time it is now.
+    /// Adds a line stamped `time`; `receive` and `poke` stamp the time it is now. Who wrote
+    /// it ([`Entry::who`]) is the caller's to fill in.
     #[allow(clippy::too_many_arguments)]
     pub fn add(
         &mut self,
@@ -652,7 +790,7 @@ impl Chat {
         place: String,
         text: &str,
         time: String,
-    ) -> &Entry {
+    ) -> &mut Entry {
         if let Scope::Private(key) = &scope {
             self.remember(key, &place);
         }
@@ -677,6 +815,7 @@ impl Chat {
             kind,
             own,
             from,
+            who: String::new(),
             place,
             room,
             text,
@@ -691,7 +830,7 @@ impl Chat {
         if self.entries.len() > LIMIT {
             self.entries.pop_front();
         }
-        self.entries.back().expect("just pushed")
+        self.entries.back_mut().expect("just pushed")
     }
 
     pub fn has_unsaved(&self) -> bool {
@@ -699,14 +838,32 @@ impl Chat {
     }
 
     /// The lines not yet in the history on disk, each handed out once. Lines read from the
-    /// backend's channel history aren't saved here: they are read from there again.
+    /// backend's channel history aren't saved here: they are read from there again. Nor is
+    /// what the server says when you connect: it says it again next time.
     pub fn unsaved(&mut self) -> Vec<Entry> {
         let from = std::mem::replace(&mut self.saved, self.next);
         self.entries
             .iter()
-            .filter(|entry| entry.id >= from && !matches!(entry.kept, Kept::Read(_)))
+            .filter(|entry| {
+                entry.id >= from
+                    && !matches!(entry.kept, Kept::Read(_))
+                    && entry.kind != Kind::Notice
+            })
             .cloned()
             .collect()
+    }
+
+    /// The channels with a tab now, the one you are in among them once something was said
+    /// there, when they changed since they were last handed out: for the history on disk,
+    /// which reopens those tabs. Nothing until the history has been brought back, which would
+    /// otherwise lose the tabs it holds.
+    pub fn tabs(&mut self) -> Option<Vec<u64>> {
+        let rooms = self.rooms.iter().map(|room| room.id);
+        if !self.restored || rooms.clone().eq(self.tabs_saved.iter().copied()) {
+            return None;
+        }
+        self.tabs_saved = rooms.collect();
+        Some(self.tabs_saved.clone())
     }
 
     /// The line `id` was sent to the backend's channel history under `key`.
@@ -778,6 +935,7 @@ impl Chat {
                 kind: Kind::Message,
                 own: line.own,
                 from: line.from,
+                who: line.who,
                 place: name.to_owned(),
                 room,
                 text,
@@ -831,7 +989,9 @@ impl Chat {
     }
 
     /// Brings back what the history on disk holds, ahead of anything said since connecting.
-    /// A conversation whose tab was closed keeps its lines but gets no tab.
+    /// A channel's lines get a tab only if it had one when the history was last written, or
+    /// it is the channel you are in; the others wait in the history, for One Feed and for when
+    /// you go back there. A conversation whose tab was closed keeps its lines but gets no tab.
     pub fn restore(&mut self, history: Loaded) {
         if std::mem::replace(&mut self.restored, true) {
             return;
@@ -851,7 +1011,10 @@ impl Chat {
             if !history.closed.contains(&tab) {
                 match &line.scope {
                     Scope::Private(key) => self.remember(key, &line.place),
-                    Scope::Channel if !self.rooms.iter().any(|room| room.id == line.room) => {
+                    Scope::Channel
+                        if (history.tabs.contains(&line.room) || line.room == self.here)
+                            && !self.rooms.iter().any(|room| room.id == line.room) =>
+                    {
                         self.rooms.push(Room {
                             id: line.room,
                             name: line.place.clone(),
@@ -871,6 +1034,7 @@ impl Chat {
                 kind: line.kind,
                 own: line.own,
                 from: line.from,
+                who: line.who,
                 place: line.place,
                 room: line.room,
                 text: line.text,
@@ -886,6 +1050,13 @@ impl Chat {
         self.saved = self.next;
         self.visit = self.next + visit as u64;
         for mut entry in fresh {
+            // A message shown without waiting for the server keeps its line, which a refusal
+            // takes back.
+            for sent in &mut self.assumed {
+                if sent.shown == Some(entry.id) {
+                    sent.shown = Some(self.next);
+                }
+            }
             entry.id = self.next;
             self.next += 1;
             self.entries.push_back(entry);
@@ -896,7 +1067,8 @@ impl Chat {
         self.version += 1;
     }
 
-    /// Forgets every line and conversation, as clearing the history does.
+    /// Forgets every line and conversation, as clearing the history does. Who is on the
+    /// server, and from where they wrote, stays known.
     pub fn clear(&mut self) {
         let (here, restored, me) = (self.here, self.restored, std::mem::take(&mut self.me));
         *self = Self {
@@ -906,6 +1078,10 @@ impl Chat {
             version: self.version + 1,
             next: self.next,
             saved: self.next,
+            numbered: self.numbered,
+            welcomed: self.welcomed,
+            writers: std::mem::take(&mut self.writers),
+            seen: std::mem::take(&mut self.seen),
             ..Self::default()
         };
     }
@@ -952,6 +1128,19 @@ impl Chat {
     pub fn open(&mut self, scope: Scope, name: &str, park: bool) {
         if let Scope::Private(key) = &scope {
             self.remember(key, name);
+        }
+        // A channel's history opened from one of its lines gets its tab back.
+        if let Scope::Past(id) = &scope
+            && !self.rooms.iter().any(|room| room.id == *id)
+            && let Some(name) = self
+                .entries
+                .iter()
+                .rev()
+                .find(|entry| entry.scope == Scope::Channel && entry.room == *id)
+                .map(|entry| entry.place.clone())
+        {
+            self.rooms.push(Room { id: *id, name });
+            self.version += 1;
         }
         // A narrowed feed widens rather than hide the conversation just asked for.
         if !self.filter.shows(&scope) {
@@ -1090,15 +1279,17 @@ impl Chat {
 
 /// Text as people read it: BBCode tags removed, their content kept, TeamSpeak's own and the
 /// common forum ones other clients send (`[quote]`, `[code]`, `[table]` …). A link written
-/// `[URL=address]label[/URL]` keeps both when they differ. Control characters other than line
-/// breaks are dropped.
+/// `[URL=address]label[/URL]` keeps both when they differ. A TeamSpeak link to a person or a
+/// channel (`client://…`, `channelid://…`) shows as the name, as TeamSpeak's own clients show
+/// it, never as its address. Control characters other than line breaks are dropped.
 pub fn plain(text: &str) -> String {
     const TAGS: [&str; 26] = [
         "b", "i", "u", "s", "url", "img", "color", "size", "center", "left", "right", "list", "*",
         "hr", "table", "tr", "th", "td", "quote", "code", "font", "ul", "ol", "li", "sub", "sup",
     ];
     let mut out = String::with_capacity(text.len().min(MAX_RECEIVED));
-    // The address of an open `[URL=…]`, added after its label.
+    // An open `[URL]` or `[URL=…]`: its address, empty when the label is the address, and
+    // where the label starts.
     let mut address: Option<(String, usize)> = None;
     let mut rest = text;
     while let Some(open) = rest.find('[') {
@@ -1122,19 +1313,26 @@ pub fn plain(text: &str) -> String {
         }
         if name.eq_ignore_ascii_case("url") {
             if closing {
-                if let Some((url, start)) = address.take()
-                    && out[start..].trim() != url
-                {
-                    let label_empty = out[start..].trim().is_empty();
-                    if !label_empty {
-                        out.push_str(" (");
-                    }
-                    out.push_str(&url);
-                    if !label_empty {
-                        out.push(')');
+                if let Some((url, start)) = address.take() {
+                    let label = out[start..].trim().to_owned();
+                    let named = teamspeak_link(if url.is_empty() { &label } else { &url });
+                    if let Some(named) = named {
+                        // Its label, the name it was given, unless that is the address itself.
+                        if label.is_empty() || label == url || url.is_empty() {
+                            out.truncate(start);
+                            out.push_str(&named);
+                        }
+                    } else if !url.is_empty() && label != url {
+                        if !label.is_empty() {
+                            out.push_str(" (");
+                        }
+                        out.push_str(&url);
+                        if !label.is_empty() {
+                            out.push(')');
+                        }
                     }
                 }
-            } else if !value.is_empty() {
+            } else {
                 address = Some((value.trim_matches('"').to_owned(), out.len()));
             }
         }
@@ -1264,6 +1462,52 @@ fn match_at(text: &str, at: usize, word: &str) -> Option<usize> {
     Some(end)
 }
 
+/// What a TeamSpeak link to a person or a channel reads as where it has no label: a person's
+/// `client://<number>/<uid>~<name>` as the name in it, a channel's `channelid://<number>` as
+/// "a channel". `None` for any other address.
+fn teamspeak_link(address: &str) -> Option<String> {
+    let (scheme, rest) = address.trim().split_once("://")?;
+    if scheme.eq_ignore_ascii_case("channelid") {
+        return Some("a channel".to_owned());
+    }
+    if !scheme.eq_ignore_ascii_case("client") {
+        return None;
+    }
+    let name = rest
+        .split_once('~')
+        .map(|(_, name)| unescape(name))
+        .unwrap_or_default();
+    Some(match name.trim() {
+        "" => "someone".to_owned(),
+        name => name.to_owned(),
+    })
+}
+
+/// `%XX` escapes in a link turned back into what they stand for, when that is text.
+fn unescape(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = (bytes[at] == b'%')
+            .then(|| text.get(at + 1..at + 3))
+            .flatten()
+            .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match hex {
+            Some(byte) => {
+                out.push(byte);
+                at += 3;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
 /// What a link found by `links` opens: a bare `www.` address over https.
 pub fn address(link: &str) -> String {
     if link.starts_with("www.") {
@@ -1334,6 +1578,7 @@ pub fn demo() -> Vec<Entry> {
         kind: Kind::Message,
         own,
         from: from.to_owned(),
+        who: String::new(),
         place: place.to_owned(),
         room: 0,
         text: text.to_owned(),
@@ -1411,6 +1656,7 @@ mod tests {
             scope,
             own: false,
             sender: 0,
+            who: String::new(),
             uid: String::new(),
             channel: 0,
             from: from.to_owned(),
@@ -1481,6 +1727,13 @@ mod tests {
         assert_eq!(chat.shown(Layout::Tabs).len(), 1);
     }
 
+    /// Hands a message to the connection as the app does: numbered, then noted.
+    fn send(chat: &mut Chat, scope: Scope, text: &str, at: Instant) -> u64 {
+        let number = chat.number();
+        chat.sent(number, scope, text, at);
+        number
+    }
+
     #[test]
     fn a_sent_message_shows_once_whether_or_not_the_server_returns_it() {
         let base = Instant::now();
@@ -1490,7 +1743,12 @@ mod tests {
         };
         // The usual case: it comes back and is shown then.
         let mut chat = Chat::default();
-        chat.sent(Scope::Channel, "see [URL]https://example.org[/URL]", base);
+        send(
+            &mut chat,
+            Scope::Channel,
+            "see [URL]https://example.org[/URL]",
+            base,
+        );
         assert!(!chat.overdue(base + Duration::from_millis(500), "Jan", "Lobby"));
         assert!(
             chat.receive(own("see [URL]https://example.org[/URL]"), "Lobby")
@@ -1501,7 +1759,7 @@ mod tests {
 
         // A server that keeps it to itself: shown after the wait, and a late copy is dropped.
         let mut chat = Chat::default();
-        chat.sent(Scope::Channel, "hello", base);
+        send(&mut chat, Scope::Channel, "hello", base);
         assert!(chat.overdue(base + Duration::from_secs(3), "Jan", "Lobby"));
         let line = chat.entries().next().unwrap();
         assert_eq!(
@@ -1519,17 +1777,92 @@ mod tests {
             target: Scope::Server,
             ..Chat::default()
         };
-        chat.sent(Scope::Server, "hi all", base);
+        let number = send(&mut chat, Scope::Server, "hi all", base);
         chat.draft.clear();
-        chat.refused(true);
+        chat.refused(Some(number), true);
         assert!(!chat.overdue(base + Duration::from_secs(3), "Jan", "Lobby"));
         assert!(chat.is_empty_for_tests());
         assert_eq!(chat.draft, "hi all");
         // Something new in the box stays.
-        chat.sent(Scope::Server, "hi all", base);
+        let number = send(&mut chat, Scope::Server, "hi all", base);
         chat.draft = "next".into();
-        chat.refused(true);
+        chat.refused(Some(number), true);
         assert_eq!(chat.draft, "next");
+    }
+
+    #[test]
+    fn a_refusal_takes_back_the_message_it_names_and_no_other() {
+        let base = Instant::now();
+        let mut chat = Chat {
+            draft: "first".into(),
+            ..Chat::default()
+        };
+        let first = send(&mut chat, Scope::Channel, "first", base);
+        chat.draft = "second".into();
+        let second = send(&mut chat, Scope::Channel, "second", base);
+        chat.draft.clear();
+        // Something the chat didn't send, such as a Monster card's line, was refused: the
+        // messages waiting stay as they are.
+        assert_eq!(chat.refused(None, true), None);
+        assert_eq!(chat.draft, "");
+        // The second was refused, not the oldest waiting.
+        chat.refused(Some(second), true);
+        assert_eq!(chat.draft, "second");
+        chat.draft.clear();
+        assert!(chat.overdue(base + Duration::from_secs(3), "Jan", "Lobby"));
+        assert_eq!(texts(&chat), ["first"], "The first still went");
+        // A number the chat isn't waiting on any more changes nothing.
+        chat.refused(Some(second), true);
+        assert_eq!((chat.draft.as_str(), texts(&chat)), ("", vec!["first"]));
+
+        // Refused after the wait ran out, its line is taken back, from the disk's history too.
+        assert_eq!(chat.unsaved().len(), 1);
+        chat.refused(Some(first), true);
+        assert!(chat.is_empty_for_tests());
+        assert_eq!(chat.draft, "first");
+        let forgotten = chat.forgotten();
+        assert_eq!(forgotten.len(), 1);
+        assert_eq!(forgotten[0].text, "first");
+        assert!(chat.forgotten().is_empty(), "Handed out once");
+
+        // A file's line goes to no box: its file comes back for the list.
+        let mut chat = Chat::default();
+        let number = chat.number();
+        chat.sent_file(number, Scope::Channel, "notes.pdf", 7, base);
+        assert_eq!(chat.refused(Some(number), true), Some(7));
+        assert_eq!(chat.draft, "");
+    }
+
+    #[test]
+    fn a_line_shown_before_the_history_came_back_is_still_the_one_a_refusal_takes() {
+        let base = Instant::now();
+        let mut chat = Chat {
+            draft: "anyone?".into(),
+            ..Chat::default()
+        };
+        let number = send(&mut chat, Scope::Channel, "anyone?", base);
+        chat.draft.clear();
+        assert!(chat.overdue(base + Duration::from_secs(3), "Jan", "Lobby"));
+        // The history numbers the lines again.
+        chat.restore(Loaded {
+            lines: vec![Stored {
+                scope: Scope::Server,
+                kind: Kind::Message,
+                own: false,
+                from: "Lukas".into(),
+                who: String::new(),
+                place: String::new(),
+                room: 0,
+                text: "restart at 4".into(),
+                at: Local::now().timestamp() - 3600,
+            }],
+            ..Loaded::default()
+        });
+        assert_eq!(texts(&chat), ["restart at 4", "anyone?"]);
+        chat.refused(Some(number), true);
+        assert_eq!(texts(&chat), ["restart at 4"]);
+        assert_eq!(chat.draft, "anyone?");
+        assert!(chat.forgotten().is_empty(), "It never reached the disk");
     }
 
     #[test]
@@ -1609,12 +1942,12 @@ mod tests {
         let mut chat = Chat::default();
         chat.open(mara.clone(), "Mara", true);
         chat.draft = "psst".into();
-        chat.sent(mara.clone(), "psst", base);
+        let number = send(&mut chat, mara.clone(), "psst", base);
         chat.draft.clear();
         // By the time the server says no, the box is on the channel and has new text.
         chat.open(Scope::Channel, "", true);
         chat.draft = "hello all".into();
-        chat.refused(true);
+        chat.refused(Some(number), true);
         assert_eq!(chat.draft, "hello all");
         chat.open(mara, "Mara", true);
         assert_eq!(chat.draft, "psst");
@@ -1626,10 +1959,10 @@ mod tests {
         let mut chat = Chat::default();
         chat.open(Scope::Server, "", false);
         chat.draft = "restart at 5?".into();
-        chat.sent(Scope::Server, "restart at 5?", base);
+        let number = send(&mut chat, Scope::Server, "restart at 5?", base);
         chat.draft.clear();
         chat.aim(Scope::Channel, "");
-        chat.refused(false);
+        chat.refused(Some(number), false);
         assert_eq!(
             (&chat.target, chat.draft.as_str()),
             (&Scope::Server, "restart at 5?")
@@ -1881,6 +2214,7 @@ mod tests {
             at_ms: (Local::now().timestamp() - ago) * 1000,
             own: false,
             from: from.to_owned(),
+            who: String::new(),
             text: text.to_owned(),
         }
     }
@@ -2003,6 +2337,7 @@ mod tests {
                 kind: entry.kind,
                 own: entry.own,
                 from: entry.from,
+                who: entry.who,
                 place: entry.place,
                 room: entry.room,
                 text: entry.text,
@@ -2014,6 +2349,7 @@ mod tests {
         second.restore(crate::chat_store::Loaded {
             lines: stored,
             closed: vec![],
+            tabs: vec![5],
         });
         assert_eq!(second.merge_kept(5, "Lobby", lines), 1);
         assert_eq!(texts(&second), ["before", "hi"]);
@@ -2050,5 +2386,178 @@ mod tests {
             texts(&chat),
             ["before the drop", "while you were gone", "after"]
         );
+    }
+
+    #[test]
+    fn someone_the_tree_never_showed_is_written_back_to_by_the_client_they_wrote_from() {
+        let mut chat = Chat::default();
+        let bot = Incoming {
+            sender: 9,
+            who: "bot-uid".into(),
+            ..incoming(
+                Scope::Private("bot-uid".into()),
+                "Rank Bot",
+                "!help for commands",
+            )
+        };
+        let line = chat.receive(bot, "Lobby").unwrap();
+        assert_eq!(line.who, "bot-uid");
+        let free = |_: u16| false;
+        assert_eq!(chat.hidden_client("bot-uid", free), Some(9));
+        // Nobody else's number: someone in the tree has it now.
+        assert_eq!(chat.hidden_client("bot-uid", |client| client == 9), None);
+        // A channel line says who wrote it too.
+        let theo = Incoming {
+            sender: 4,
+            who: "theo-uid".into(),
+            ..incoming(Scope::Channel, "Theo", "hi")
+        };
+        assert_eq!(chat.receive(theo, "Lobby").unwrap().who, "theo-uid");
+        // Someone the tree showed who isn't in it any more has left.
+        chat.saw("theo-uid");
+        assert_eq!(chat.hidden_client("theo-uid", free), None);
+        // A new connection numbers everyone again.
+        chat.rejoin();
+        assert_eq!(chat.hidden_client("bot-uid", free), None);
+        chat.wrote("bot-uid", 12);
+        assert_eq!(chat.hidden_client("bot-uid", free), Some(12));
+        // Your own lines don't make you someone to write to.
+        let own = Incoming {
+            own: true,
+            sender: 3,
+            who: "me".into(),
+            ..incoming(Scope::Channel, "Jan", "hello")
+        };
+        chat.receive(own, "Lobby");
+        assert_eq!(chat.hidden_client("me", free), None);
+    }
+
+    #[test]
+    fn teamspeak_links_to_people_and_channels_read_as_their_names() {
+        assert_eq!(
+            plain("ask [URL=client://7/l5r3Tk7NmeMVKu5Udzs+8wUVlCo=~Mara]Mara[/URL] first"),
+            "ask Mara first"
+        );
+        assert_eq!(
+            plain("meet in [URL=channelid://12]\"Raid night\"[/URL]"),
+            "meet in \"Raid night\""
+        );
+        // Without a label, the name in the link, and never the address.
+        assert_eq!(
+            plain("[URL]client://7/l5r3Tk7NmeMVKu5Udzs+8wUVlCo=~Theo%20B[/URL] is here"),
+            "Theo B is here"
+        );
+        assert_eq!(
+            plain("[url=client://0/abc=~Ines][/url] joined"),
+            "Ines joined"
+        );
+        assert_eq!(plain("[URL]channelid://3[/URL]"), "a channel");
+        assert_eq!(plain("[URL=client://5/abc=][/URL]"), "someone");
+        // Web links are as they were.
+        assert_eq!(
+            plain("[url=https://example.org]notes[/url]"),
+            "notes (https://example.org)"
+        );
+        assert_eq!(plain("[URL]www.example.org[/URL]"), "www.example.org");
+        assert_eq!(unescape("50%25 off %zz"), "50% off %zz");
+    }
+
+    #[test]
+    fn a_restart_reopens_the_tabs_that_were_open_and_the_channel_you_are_in() {
+        let line = |room: u64, place: &str, text: &str| Stored {
+            scope: Scope::Channel,
+            kind: Kind::Message,
+            own: false,
+            from: "Theo".into(),
+            who: String::new(),
+            place: place.into(),
+            room,
+            text: text.into(),
+            at: Local::now().timestamp() - 3600,
+        };
+        let history = || Loaded {
+            lines: vec![
+                line(1, "Lobby", "a week ago"),
+                line(2, "Raid night", "last night"),
+                line(3, "AFK", "brb"),
+                line(4, "Games", "gg"),
+            ],
+            closed: vec![],
+            tabs: vec![2, 3],
+        };
+        let mut chat = Chat::default();
+        chat.enter(4, "Games");
+        chat.restore(history());
+        let past: Vec<_> = chat.past().map(|room| room.id).collect();
+        assert_eq!(past, [2, 3], "Not the Lobby: it had no tab any more");
+        assert_eq!(texts(&chat).len(), 4, "Every line is still there");
+        assert_eq!(
+            chat.shown(Layout::Tabs)[0].text,
+            "gg",
+            "The channel you're in"
+        );
+        // What the disk gets back: the tabs now, once, and the one you're in among them.
+        assert_eq!(chat.tabs(), Some(vec![2, 3, 4]));
+        assert_eq!(chat.tabs(), None);
+        // Going there from one of its lines in the feed brings the Lobby's tab back.
+        chat.open(Scope::Past(1), "", false);
+        assert_eq!(chat.past().count(), 3);
+        assert_eq!(chat.tabs(), Some(vec![2, 3, 4, 1]));
+
+        // A history from before tabs were kept opens none but the channel you're in.
+        let mut chat = Chat::default();
+        chat.enter(4, "Games");
+        chat.restore(Loaded {
+            tabs: vec![],
+            ..history()
+        });
+        assert_eq!(chat.past().count(), 0);
+        chat.enter(1, "Lobby");
+        assert_eq!(chat.shown(Layout::Tabs)[0].text, "a week ago");
+        // Nothing is handed to the disk before the history was brought back.
+        let mut fresh = Chat::default();
+        fresh.enter(1, "Lobby");
+        fresh.receive(incoming(Scope::Channel, "Theo", "hi"), "Lobby");
+        assert_eq!(fresh.tabs(), None);
+    }
+
+    #[test]
+    fn the_server_welcome_shows_once_and_isnt_saved() {
+        let mut chat = Chat::default();
+        let words = vec![
+            "Welcome to [B]Zirkumflex[/B], see [URL]https://zirkumflex.io/rules[/URL]".to_owned(),
+            String::new(),
+        ];
+        assert!(chat.welcome("Zirkumflex", &words));
+        let line = chat.entries().next().unwrap();
+        assert_eq!(
+            (line.scope.clone(), line.kind, line.own, line.from.as_str()),
+            (Scope::Server, Kind::Notice, false, "Zirkumflex")
+        );
+        assert_eq!(
+            line.text,
+            "Welcome to Zirkumflex, see https://zirkumflex.io/rules"
+        );
+        assert!(!line.mention && line.who.is_empty());
+        assert_eq!(
+            chat.entries().count(),
+            1,
+            "An empty host message isn't a line"
+        );
+        // A connection that comes back says it again; it isn't shown twice.
+        chat.rejoin();
+        assert!(!chat.welcome("Zirkumflex", &words));
+        assert_eq!(chat.entries().count(), 1);
+        // It isn't kept on disk: the server says it again next time.
+        chat.receive(incoming(Scope::Server, "Lukas", "restart at 4"), "Lobby");
+        let saved: Vec<_> = chat.unsaved().into_iter().map(|line| line.text).collect();
+        assert_eq!(saved, ["restart at 4"]);
+        // The host message follows the welcome.
+        let mut chat = Chat::default();
+        chat.welcome(
+            "Zirkumflex",
+            &["hi".to_owned(), "Maintenance at 6".to_owned()],
+        );
+        assert_eq!(texts(&chat), ["hi", "Maintenance at 6"]);
     }
 }
