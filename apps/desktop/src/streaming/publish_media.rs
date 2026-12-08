@@ -122,7 +122,7 @@ pub fn quick_sources() -> Result<Vec<ShareSource>> {
 pub async fn still(_: ShareSource) -> Result<Option<Still>> {
     Ok(None)
 }
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
 pub fn start(_: Options) -> Result<Publisher> {
     anyhow::bail!("Screen sharing is available on Mac and Windows")
 }
@@ -161,7 +161,7 @@ pub fn sources() -> Result<Vec<ShareSource>> {
 pub fn request_system_audio_access(device: crate::audio::DeviceChoice) -> Result<()> {
     native::request_system_audio_access(device)
 }
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios"))]
 pub fn start(options: Options) -> Result<Publisher> {
     let (input, commands) = mpsc::channel(64);
     let (events, output) = mpsc::channel(128);
@@ -188,10 +188,12 @@ pub fn start(options: Options) -> Result<Publisher> {
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios"))]
 mod native {
+    #[cfg(not(target_os = "ios"))]
+    use super::super::camera;
     use super::super::{
-        MAX_CANDIDATES, camera,
+        MAX_CANDIDATES,
         publishing::{MAX_VIEWERS, Quality, SourceKind, Struggle},
     };
     use super::*;
@@ -207,14 +209,15 @@ mod native {
     #[cfg(target_os = "macos")]
     const MAIN_DISPLAY: u64 = 0;
 
+    #[cfg(not(target_os = "ios"))]
+    use libwebrtc::desktop_capturer::{
+        CaptureError, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions,
+    };
     use libwebrtc::{
         MediaType,
         audio_frame::AudioFrame,
         audio_source::{AudioSourceOptions, native::NativeAudioSource},
         audio_track::RtcAudioTrack,
-        desktop_capturer::{
-            CaptureError, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions,
-        },
         ice_candidate::IceCandidate,
         media_stream_track::MediaStreamTrack,
         peer_connection::{OfferOptions, PeerConnection, PeerConnectionState},
@@ -237,6 +240,7 @@ mod native {
     };
 
     /// With `picker`, macOS asks the user what to share; without it, the app says.
+    #[cfg(not(target_os = "ios"))]
     fn capturer(window: bool, picker: bool) -> Result<DesktopCapturer> {
         #[cfg(target_os = "macos")]
         let source_type = match (picker, window) {
@@ -279,6 +283,7 @@ mod native {
         })
     }
 
+    #[cfg(not(target_os = "ios"))]
     pub fn quick_sources() -> Result<Vec<ShareSource>> {
         #[cfg(target_os = "macos")]
         let main = Some(MAIN_DISPLAY);
@@ -318,10 +323,12 @@ mod native {
         Ok(quick)
     }
 
+    #[cfg(not(target_os = "ios"))]
     pub async fn camera_access() -> Result<()> {
         camera::request_access().await
     }
 
+    #[cfg(not(target_os = "ios"))]
     pub fn still(source: &ShareSource) -> Result<Option<Still>> {
         let (window, id) = match &source.kind {
             SourceKind::Camera(id) => return camera::still(id).map(Some),
@@ -355,6 +362,7 @@ mod native {
         }
     }
 
+    #[cfg(not(target_os = "ios"))]
     pub fn sources() -> Result<Vec<ShareSource>> {
         #[cfg(target_os = "macos")]
         {
@@ -420,6 +428,7 @@ mod native {
         )
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn video_buffer_reusing(
         data: &[u8],
         stride: u32,
@@ -498,6 +507,68 @@ mod native {
         Ok(fit(buffer, largest, intermediate))
     }
 
+    /// A picture from the iOS broadcast extension, which sends NV12, scaled down to fit.
+    #[cfg(target_os = "ios")]
+    fn video_buffer_from_nv12(
+        picture: &super::super::broadcast::Picture<'_>,
+        largest: (u32, u32),
+        intermediate: &mut Option<I420Buffer>,
+    ) -> Result<I420Buffer> {
+        let (width, height) = (picture.width, picture.height);
+        ensure!(
+            (2..=8192).contains(&width)
+                && (2..=8192).contains(&height)
+                && width.is_multiple_of(2)
+                && height.is_multiple_of(2),
+            "Unsupported broadcast dimensions"
+        );
+        ensure!(
+            picture.y_stride >= width
+                && picture.uv_stride >= width
+                && picture.y.len() >= picture.y_stride as usize * height as usize
+                && picture.uv.len() >= picture.uv_stride as usize * height as usize / 2,
+            "Invalid broadcast buffer"
+        );
+        let mut buffer = intermediate
+            .take()
+            .filter(|buffer| {
+                use libwebrtc::video_frame::VideoBuffer;
+                buffer.width() == width && buffer.height() == height
+            })
+            .unwrap_or_else(|| I420Buffer::new(width, height));
+        let (sy, su, sv) = buffer.strides();
+        let (y, u, v) = buffer.data_mut();
+        libwebrtc::native::yuv_helper::nv12_to_i420(
+            picture.y,
+            picture.y_stride,
+            picture.uv,
+            picture.uv_stride,
+            y,
+            sy,
+            u,
+            su,
+            v,
+            sv,
+            width as i32,
+            height as i32,
+        );
+        Ok(fit(buffer, largest, intermediate))
+    }
+
+    /// How far a picture is turned. A phone's screen arrives as the device holds it, with the
+    /// turn beside it; a desktop capture is always upright.
+    fn rotation() -> VideoRotation {
+        #[cfg(target_os = "ios")]
+        return match super::super::broadcast::rotation() {
+            90 => VideoRotation::VideoRotation90,
+            180 => VideoRotation::VideoRotation180,
+            270 => VideoRotation::VideoRotation270,
+            _ => VideoRotation::VideoRotation0,
+        };
+        #[cfg(not(target_os = "ios"))]
+        VideoRotation::VideoRotation0
+    }
+
     /// `buffer`, or a copy scaled down to fit `largest`; then `buffer` is kept for the next frame.
     fn fit(
         mut buffer: I420Buffer,
@@ -555,6 +626,7 @@ mod native {
                 Err(error) => *self.failure.lock().unwrap() = Some(error.to_string()),
             }
         }
+        #[cfg(not(target_os = "ios"))]
         fn bgra(&self, data: &[u8], stride: u32, width: i32, height: i32) {
             if self.wanted() {
                 self.keep(video_buffer_reusing(
@@ -563,6 +635,23 @@ mod native {
                     width,
                     height,
                     unpack(self.largest.load(Ordering::Relaxed)),
+                    &mut self.intermediate.lock().unwrap(),
+                ));
+            }
+        }
+        /// A phone's screen. Held upright it is a tall picture, so the limit turns with it.
+        #[cfg(target_os = "ios")]
+        fn nv12(&self, picture: &super::super::broadcast::Picture<'_>) {
+            if self.wanted() {
+                let (long, short) = unpack(self.largest.load(Ordering::Relaxed));
+                let largest = if picture.height > picture.width {
+                    (short, long)
+                } else {
+                    (long, short)
+                };
+                self.keep(video_buffer_from_nv12(
+                    picture,
+                    largest,
                     &mut self.intermediate.lock().unwrap(),
                 ));
             }
@@ -913,6 +1002,7 @@ mod native {
         }
     }
     /// Starts WebRTC's own capture of a screen or window, which hands its pictures to `sink`.
+    #[cfg(not(target_os = "ios"))]
     fn start_desktop(kind: &SourceKind, sink: Arc<Sink>) -> Result<DesktopCapturer> {
         let (window, id) = match *kind {
             SourceKind::Window(id) => (true, Some(id)),
@@ -1181,7 +1271,9 @@ mod native {
             latest: latest.clone(),
             failure: failure.clone(),
         });
+        #[cfg(not(target_os = "ios"))]
         let mut capture = None;
+        #[cfg(not(target_os = "ios"))]
         let mut camera_capture = None;
         #[cfg(target_os = "windows")]
         let mut fast = None;
@@ -1216,8 +1308,9 @@ mod native {
         // so it is sent again until a newer one arrives, as the standard capture does.
         #[cfg(target_os = "windows")]
         let mut fast_frame: Option<BoxVideoFrame> = None;
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         let fast_started = false;
+        #[cfg(not(target_os = "ios"))]
         if let SourceKind::Camera(id) = &options.source.kind {
             tokio::select! {
                 biased;
@@ -1239,6 +1332,16 @@ mod native {
         } else if !fast_started {
             capture = Some(start_desktop(&options.source.kind, sink.clone())?);
         }
+        // A phone's screen arrives from its broadcast extension, by way of the app.
+        #[cfg(target_os = "ios")]
+        let _broadcast = {
+            ensure!(
+                matches!(options.source.kind, SourceKind::Screen(_)),
+                "A phone shares its screen"
+            );
+            let sink = sink.clone();
+            super::super::broadcast::attach(Box::new(move |picture| sink.nv12(&picture)))
+        };
         let mut audio_device = options.audio.clone();
         let mut system_audio = audio_device
             .as_ref()
@@ -1385,6 +1488,7 @@ mod native {
                         // Nobody watches yet: an occasional frame keeps the checks and the
                         // first viewer's start, without capturing at full rate for no one.
                         if idle.load(Ordering::Relaxed) && last_video.elapsed() < IDLE_FRAME { continue; }
+                        #[cfg(not(target_os = "ios"))]
                         if let Some(capture) = &mut capture { capture.capture_frame(); }
                         #[cfg(target_os = "windows")]
                         if let Some(running) = &mut fast {
@@ -1409,7 +1513,7 @@ mod native {
                         }
                         if let Some(buffer) = latest.lock().unwrap().take() {
                             if let Some(preview) = preview.as_mut() && preview.due() { preview.show(libwebrtc::video_frame::native::VideoFrameBufferExt::to_i420(&buffer)); }
-                            let mut frame = VideoFrame::new(VideoRotation::VideoRotation0,buffer);
+                            let mut frame = VideoFrame::new(rotation(),buffer);
                             frame.timestamp_us = start.elapsed().as_micros() as i64;
                             video.capture_frame(&frame); last_video = Instant::now(); frames += 1;
                             if frames == 1 { emit(events,Output::Ready { fast_capture: false, hardware_av1 })?; }
@@ -1448,7 +1552,9 @@ mod native {
         audio_track.set_enabled(false);
         audio.clear_buffer();
         peers.clear();
+        #[cfg(not(target_os = "ios"))]
         drop(capture);
+        #[cfg(not(target_os = "ios"))]
         drop(camera_capture);
         drop(system_audio);
         result
