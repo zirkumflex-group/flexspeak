@@ -29,8 +29,15 @@ use crate::{backend_api, chat};
 pub const CHUNK: u64 = CHAT_FILE_CHUNK / 4;
 /// Files listed on one server at once, the failed ones included.
 pub const LISTED: usize = 20;
-/// The waits before trying a broken chunk again, in seconds; then the file fails.
-const RETRIES: [u64; 5] = [1, 2, 4, 8, 16];
+/// The waits before asking Files about a broken request again, in [`RETRY_UNIT`]s; then the
+/// file fails.
+const RETRIES: [u32; 5] = [1, 2, 4, 8, 16];
+/// A second; a few milliseconds in tests.
+const RETRY_UNIT: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_secs(1)
+};
 /// The longest one chunk may take, about 14 KB a second.
 const CHUNK_TIME: Duration = Duration::from_secs(300);
 /// How long a file stays at hand once its line is posted, in case the server refuses the line.
@@ -427,9 +434,10 @@ pub fn size_text(bytes: u64) -> String {
 }
 
 /// Sends `source` to Files as `room` says, [`CHUNK`] bytes at a time, from the start or, when
-/// `resume`, from where Files has it. `on_progress` hears the bytes in so far and the speed. A
-/// chunk that breaks is asked about (`HEAD`) and tried again, up to five times. `cancel` stops
-/// it at the next chunk and gives the room up.
+/// `resume`, from where Files has it. `on_progress` hears the bytes in so far and the speed.
+/// After a request breaks, nothing more is sent until Files says where the file ends
+/// ([`where_it_ends`]); the file fails once that has happened five times in a row with nothing
+/// more getting there. `cancel` stops it at the next chunk and gives the room up.
 pub async fn upload(
     room: &ChatFile,
     source: &Source,
@@ -443,20 +451,25 @@ pub async fn upload(
             "Zirkumflex Files gave an address that isn't safe to send to.".into(),
         ));
     }
-    let client = backend_api::client().map_err(|problem| Failure::Broke(problem.message))?;
+    let client =
+        backend_api::sending_client().map_err(|problem| Failure::Broke(problem.message))?;
     let mut reader = Reader::open(source).map_err(Failure::Broke)?;
     let mut offset = 0;
+    let mut tries = 0;
     if resume {
         offset = match head(&client, room).await {
             Ok(at) if at <= size => at,
             Ok(_) => return Err(Failure::Gone(odd())),
-            Err(Broken::Again(why)) => return Err(Failure::Broke(why)),
+            Err(Broken::Again(why)) => where_it_ends(&client, room, size, &mut tries, why).await?,
             Err(Broken::Final(why)) => return Err(Failure::Gone(why)),
         };
         on_progress(offset, None);
     }
     let (started, from) = (Instant::now(), offset);
-    let mut tries = 0;
+    let speed = |offset: u64| {
+        let seconds = started.elapsed().as_secs_f64();
+        (seconds >= 1.0).then(|| offset.saturating_sub(from) as f64 / seconds)
+    };
     while offset < size {
         if cancel.load(Ordering::SeqCst) {
             give_up(&client, room).await;
@@ -468,38 +481,56 @@ pub async fn upload(
             Ok(Some(at)) if at > offset && at <= size => {
                 offset = at;
                 tries = 0;
-                let seconds = started.elapsed().as_secs_f64();
-                on_progress(
-                    offset,
-                    (seconds >= 1.0).then(|| (offset - from) as f64 / seconds),
-                );
+                on_progress(offset, speed(offset));
             }
             Ok(_) => return Err(Failure::Gone(odd())),
             Err(Broken::Final(why)) => return Err(Failure::Gone(why)),
             Err(Broken::Again(why)) => {
-                let Some(wait) = RETRIES.get(tries) else {
-                    tracing::warn!(
-                        target: "flexspeak::chat",
-                        tries = RETRIES.len(),
-                        "A chat file stopped on its way to Zirkumflex Files: {why}"
-                    );
-                    return Err(Failure::Broke(
-                        "The connection to Zirkumflex Files keeps breaking. Try again to carry on."
-                            .into(),
-                    ));
-                };
-                tries += 1;
-                tokio::time::sleep(Duration::from_secs(*wait)).await;
-                // Where Files got to: the broken chunk may have arrived after all.
-                if let Ok(at) = head(&client, room).await
-                    && at <= size
-                {
-                    offset = at;
+                let at = where_it_ends(&client, room, size, &mut tries, why).await?;
+                if at > offset {
+                    // Some of it got there: the line is slow, not broken.
+                    tries = 0;
+                    on_progress(at, speed(at));
                 }
+                offset = at;
             }
         }
     }
     Ok(())
+}
+
+/// Where Files has the file end, asked after a request broke: all or part of the broken chunk
+/// may have arrived. Nothing more is sent until Files answers, because once it holds the whole
+/// file it turns a chunk away (404), and while it takes a whole file in, which for a big one
+/// can outlast the last chunk's answer, `HEAD` answers 503 until it's done. Waits [`RETRIES`]
+/// between askings, counting on from `tries`.
+async fn where_it_ends(
+    client: &reqwest::Client,
+    room: &ChatFile,
+    size: u64,
+    tries: &mut usize,
+    mut why: String,
+) -> Result<u64, Failure> {
+    loop {
+        let Some(wait) = RETRIES.get(*tries) else {
+            tracing::warn!(
+                target: "flexspeak::chat",
+                tries = RETRIES.len(),
+                "A chat file stopped on its way to Zirkumflex Files: {why}"
+            );
+            return Err(Failure::Broke(
+                "The connection to Zirkumflex Files keeps breaking. Try again to carry on.".into(),
+            ));
+        };
+        *tries += 1;
+        tokio::time::sleep(RETRY_UNIT * *wait).await;
+        match head(client, room).await {
+            Ok(at) if at <= size => return Ok(at),
+            Ok(_) => return Err(Failure::Gone(odd())),
+            Err(Broken::Final(gone)) => return Err(Failure::Gone(gone)),
+            Err(Broken::Again(again)) => why = again,
+        }
+    }
 }
 
 fn odd() -> String {
@@ -658,6 +689,8 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     fn room() -> ChatFile {
@@ -1019,5 +1052,120 @@ mod tests {
         );
         drop(reader);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// A Files stand-in on this computer. It answers one request per connection with
+    /// `answers` in turn, `None` losing the answer (the request arrives, then the connection
+    /// drops), and notes each request's method.
+    fn files_server(answers: Vec<Option<&'static str>>) -> (ChatFile, Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let room = ChatFile {
+            upload_url: format!("http://{address}/api/v1/chat/uploads/u1"),
+            ..room()
+        };
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let log = heard.clone();
+        std::thread::spawn(move || {
+            for (answer, stream) in answers.into_iter().zip(listener.incoming()) {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                        break;
+                    }
+                    let header = header.to_ascii_lowercase();
+                    if let Some(value) = header.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                log.lock()
+                    .unwrap()
+                    .push(line.split(' ').next().unwrap().to_owned());
+                if let Some(answer) = answer {
+                    let answer =
+                        format!("{answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    stream.write_all(answer.as_bytes()).unwrap();
+                }
+            }
+        });
+        (room, heard)
+    }
+
+    fn run<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn a_file_files_is_still_taking_in_is_asked_about_not_sent_again() {
+        // The last chunk's answer is lost while Files takes the whole file in, and HEAD answers
+        // 503 until it's done. Sending the chunk again would meet 404 and fail a file that went
+        // through.
+        let busy = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1";
+        let done = "HTTP/1.1 200 OK\r\nUpload-Offset: 4\r\nUpload-Length: 4";
+        let source = Source::Bytes(Arc::from(vec![1; 4]));
+        let send = |room: &ChatFile, resume| {
+            let cancel = AtomicBool::new(false);
+            run(upload(room, &source, 4, resume, &cancel, &|_: u64,
+                                                            _: Option<
+                f64,
+            >| {}))
+        };
+
+        let (room, heard) = files_server(vec![None, Some(busy), Some(done)]);
+        assert!(send(&room, false).is_ok());
+        assert_eq!(*heard.lock().unwrap(), ["PATCH", "HEAD", "HEAD"]);
+
+        // Carrying on later waits the same way.
+        let (room, heard) = files_server(vec![Some(busy), Some(done)]);
+        assert!(send(&room, true).is_ok());
+        assert_eq!(*heard.lock().unwrap(), ["HEAD", "HEAD"]);
+
+        // A file Files never finishes fails after the five waits, to be tried again, and its
+        // chunk isn't sent a second time.
+        let (room, heard) = files_server(vec![
+            None,
+            Some(busy),
+            Some(busy),
+            Some(busy),
+            Some(busy),
+            Some(busy),
+        ]);
+        assert!(matches!(send(&room, false), Err(Failure::Broke(_))));
+        assert_eq!(
+            *heard.lock().unwrap(),
+            ["PATCH", "HEAD", "HEAD", "HEAD", "HEAD", "HEAD"]
+        );
+    }
+
+    #[test]
+    fn a_slow_line_that_breaks_every_chunk_still_gets_there() {
+        // Every chunk breaks, but each time Files has a byte more: that's a slow line, so the
+        // tries start again instead of running out after five.
+        let answers = (1..=6)
+            .flat_map(|at| {
+                let end = format!("HTTP/1.1 200 OK\r\nUpload-Offset: {at}\r\nUpload-Length: 6");
+                [None, Some(&*end.leak())]
+            })
+            .collect();
+        let (room, heard) = files_server(answers);
+        let source = Source::Bytes(Arc::from(vec![1; 6]));
+        let cancel = AtomicBool::new(false);
+        let progress = Mutex::new(Vec::new());
+        let note = |at: u64, _: Option<f64>| progress.lock().unwrap().push(at);
+        let sent = run(upload(&room, &source, 6, false, &cancel, &note));
+        assert!(sent.is_ok());
+        assert_eq!(heard.lock().unwrap().len(), 12);
+        assert_eq!(*progress.lock().unwrap(), [1, 2, 3, 4, 5, 6]);
     }
 }
