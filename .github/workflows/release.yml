@@ -23,6 +23,9 @@ on:
       - '!.github/runner/**'
       # The iOS app isn't released from here (yet).
       - '!apps/ios/**'
+      # The update mirror runs on the Beelink and is built there, not shipped in the app.
+      - '!infra/**'
+      - '!.github/workflows/mirror.yml'
   workflow_dispatch:
 
 permissions:

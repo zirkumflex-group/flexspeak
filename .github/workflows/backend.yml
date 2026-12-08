@@ -1,6 +1,7 @@
 name: Backend
 
-# The backend (packages/backend) and the contract it shares with the app (packages/api). Not a required check, so it runs only when one of them changes.
+# The backend (packages/backend) and the contract it shares with the app (packages/api).
+# Not a required check, so it runs only when one of them changes.
 on:
   pull_request:
     paths:
