@@ -4,6 +4,7 @@
 //! One colour per place, everywhere: the channel is the accent, the server `fair`'s amber and
 //! a private message `private`'s violet. Pokes are history, not chat: a faded line with a bell.
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -81,6 +82,16 @@ fn avatar(name: &str, size: f32) -> El {
         .a11y_hidden()
 }
 
+/// The server's own face where a person's initial would be: a globe on the server's tint.
+fn server_avatar(t: &Theme, size: f32) -> El {
+    el().size(size, size)
+        .radius(size / 2.0)
+        .center()
+        .fill(t.muted.alpha(0.16))
+        .child(icon(&icons::GLOBE, (size * 0.54).round()).color(t.muted))
+        .a11y_hidden()
+}
+
 /// An unread count on a filled pill.
 pub fn badge(t: &Theme, count: u32, color: Color) -> El {
     el().min_w(16.0)
@@ -124,7 +135,7 @@ fn channel_label(name: &str) -> String {
 /// places that name you, in strong `accent`.
 fn body(t: &Theme, content: &str, color: Color, me: &str) -> El {
     let found = chat::links(content);
-    let named: Vec<_> = if me.is_empty() {
+    let named: Vec<Span> = if me.is_empty() {
         Vec::new()
     } else {
         // A name inside an address is part of the address.
@@ -135,36 +146,51 @@ fn body(t: &Theme, content: &str, color: Color, me: &str) -> El {
                     .iter()
                     .any(|link| name.start < link.end && link.start < name.end)
             })
+            .map(|range| {
+                Span::new(range.start, range.end)
+                    .color(t.accent)
+                    .weight(650.0)
+            })
             .collect()
     };
-    let mut spans: Vec<Span> = found
-        .iter()
-        .map(|range| {
-            Span::new(range.start, range.end)
-                .color(t.accent)
-                .underline(t.accent.alpha(0.45))
-        })
-        .chain(named.iter().map(|range| {
-            Span::new(range.start, range.end)
-                .color(t.accent)
-                .weight(650.0)
-        }))
-        .collect();
-    spans.sort_by_key(|span| span.start);
-    let mut body = rich(content.to_owned(), spans)
+    linked(t, content.to_owned(), found, named)
         .font(ty::BODY)
         .color(color)
         .wrap()
         .wrap_anywhere()
         .w_full()
-        .selectable(true);
-    if found.is_empty() {
-        return body;
+        .selectable(true)
+}
+
+/// `content` with the web addresses at `found` drawn as links that open in the browser: in
+/// `accent`, underlined. `spans` style the rest.
+pub(super) fn linked(
+    t: &Theme,
+    content: String,
+    found: Vec<Range<usize>>,
+    mut spans: Vec<Span>,
+) -> El {
+    spans.extend(found.iter().map(|range| {
+        Span::new(range.start, range.end)
+            .color(t.accent)
+            .underline(t.accent.alpha(0.45))
+    }));
+    spans.sort_by_key(|span| span.start);
+    let links: Vec<Link> = found
+        .into_iter()
+        .map(|range| {
+            let address = chat::address(&content[range.clone()]);
+            Link::new(range, address)
+        })
+        .collect();
+    let mut words = rich(content, spans);
+    if links.is_empty() {
+        return words;
     }
-    for range in found {
-        body = body.link(Link::new(range.clone(), chat::address(&content[range])));
+    for link in links {
+        words = words.link(link);
     }
-    body.on_link(|_: &mut App, url: &str, tx: &mut Tx| {
+    words.on_link(|_: &mut App, url: &str, tx: &mut Tx| {
         // Anything but a web address is refused there, and nothing opens.
         let _ = tx.open_url(url);
     })
@@ -198,7 +224,8 @@ fn place_tag(t: &Theme, entry: &Entry, here: u64) -> El {
         .on_press_tx(send(Message::Chat(Action::Target(target))))
 }
 
-/// A poke, kept as history: a bell where the avatar would be, faint text, the note in italics.
+/// A poke, kept as history: a bell where the avatar would be, faint text, the note in italics
+/// with its web addresses as links, as a line's are.
 fn poke_line(t: &Theme, entry: &Entry) -> El {
     let (words, name) = if entry.own {
         (format!("You poked {}", entry.place), 0..3)
@@ -224,9 +251,14 @@ fn poke_line(t: &Theme, entry: &Entry) -> El {
     );
     if !entry.text.is_empty() {
         let note = format!("“{}”", entry.text);
+        let open = "“".len();
+        let found = chat::links(&entry.text)
+            .into_iter()
+            .map(|range| range.start + open..range.end + open)
+            .collect();
         let whole = Span::new(0, note.len()).italic();
         lines = lines.child(
-            rich(note, vec![whole])
+            linked(t, note, found, vec![whole])
                 .font(ty::SMALL)
                 .color(t.muted)
                 .wrap()
@@ -294,8 +326,9 @@ fn line(
         .color(if entry.own { t.muted } else { t.text })
         .truncate_fade()
         .min_w(0.0);
-    // Someone else's name opens the private chat with them.
-    if !entry.own {
+    // Someone else's name opens the private chat with them: with whoever wrote the line, not
+    // whoever has the name now. A line kept from before writers were has nobody to open.
+    if !entry.own && (entry.scope.is_private() || !entry.who.is_empty()) {
         let help = format!("Message {}", entry.from);
         name = name
             .key(format!("chat-{}-from", entry.id))
@@ -323,7 +356,10 @@ fn line(
         .w_full()
         .gap(9.0)
         .items_start()
-        .child(avatar(&entry.from, 26.0))
+        .child(match entry.kind {
+            Kind::Notice => server_avatar(t, 26.0),
+            _ => avatar(&entry.from, 26.0),
+        })
         .child(col().grow(1.0).min_w(0.0).gap(1.0).child(meta).child(
             match (
                 crate::monster::Unboxed::parse(&entry.text),
@@ -1490,7 +1526,9 @@ fn history(t: &Theme, k: &Kit, lines: Vec<El>, key: &str, empty: &str) -> El {
 fn prompt(s: &App, head: &Head) -> (String, bool) {
     match head.target {
         Scope::Channel | Scope::Server => ("Write a message".to_owned(), true),
-        Scope::Private(key) if s.chat_member(key).is_some() => ("Write a message".to_owned(), true),
+        Scope::Private(key) if s.private_target(key).is_some() => {
+            ("Write a message".to_owned(), true)
+        }
         Scope::Private(key) => (
             format!("{} isn’t on the server", head.peer_name(key)),
             false,

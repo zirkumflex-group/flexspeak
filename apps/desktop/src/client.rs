@@ -154,8 +154,10 @@ pub enum Command {
     StopWatching(Option<String>),
     /// Pokes a client with a message.
     Poke(u16, String),
-    /// Sends a text message to your channel, the whole server, or one client.
-    Chat(ChatTarget, String),
+    /// Sends a text message to your channel, the whole server, or one client, with the number
+    /// the chat gave it (`chat::Chat::number`), which [`Event::ChatRefused`] names if the server
+    /// refuses it; `None` for a message the chat isn't waiting on.
+    Chat(ChatTarget, String, Option<u64>),
     /// Moves these clients into a channel.
     Move(Vec<u16>, u64),
     /// Kicks or bans these clients, with an optional reason.
@@ -178,6 +180,8 @@ pub enum Command {
 pub enum ChatTarget {
     Channel,
     Server,
+    /// One client by its number, in the channel tree or not: someone it doesn't show, such as
+    /// a server query client, can be written back to. The server says if they have gone.
     Client(u16),
 }
 
@@ -189,6 +193,18 @@ pub fn chat_key(uid: &str, id: u16) -> String {
     } else {
         uid.to_owned()
     }
+}
+
+/// What a server says to everyone who connects ([`Event::Welcome`]): its welcome message, and
+/// its host message unless it asks for that not to be shown.
+fn welcome(state: &tsclientlib::data::Connection) -> Vec<String> {
+    let server = &state.server;
+    let mut lines = vec![server.welcome_message.clone()];
+    if !matches!(server.hostmessage_mode, tsclientlib::HostMessageMode::None) {
+        lines.push(server.hostmessage.clone());
+    }
+    lines.retain(|line| !line.trim().is_empty());
+    lines
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -744,10 +760,23 @@ pub enum Event {
         from: String,
         /// What their private conversation is filed under (`chat_key`).
         key: String,
+        /// Their client number, which Reply writes to if the tree doesn't show them.
+        sender: u16,
         message: String,
     },
     /// A text message arrived, your own included: the server sends those back.
     Chat(crate::chat::Incoming),
+    /// The server refused a text message: the number it was sent with ([`Command::Chat`]), and
+    /// why, in plain words.
+    ChatRefused(Option<u64>, String),
+    /// What the server says to everyone who connects: its welcome message, then its host
+    /// message where it asks for one to be shown, as it sent them, BBCode and all. Sent on
+    /// every connection, a dropped one that comes back included.
+    Welcome {
+        /// The server's name.
+        server: String,
+        lines: Vec<String>,
+    },
     /// The server accepted a poke or move you asked for.
     Done(Source),
     Stopped(Option<(Source, String)>),
@@ -1596,6 +1625,9 @@ async fn run_connection(
         enum Step { Network(Option<Result<StreamItem, tsclientlib::Error>>), Command(Option<Command>), Media(u64, Option<streaming::MediaEvent>), Voice(Option<Voice>), Tick }
         // Pokes and moves in flight, so their replies can be reported.
         let mut requests: HashMap<Ticket, Source> = HashMap::new();
+        // Text messages in flight, with the chat's number for each, so a refusal names the
+        // message it refuses.
+        let mut chats: HashMap<Ticket, Option<u64>> = HashMap::new();
         // Stats pages waiting on the server: each question asked, and what has come back.
         let mut stats_tickets: HashMap<Ticket, (ClientId, StatsPart)> = HashMap::new();
         let mut stats_requests: HashMap<ClientId, StatsRequest> = HashMap::new();
@@ -1680,19 +1712,17 @@ async fn run_connection(
                                 Err(error) => { let _ = events.try_send(Event::Warning { source: Source::Poke, detail: error.to_string() }); },
                             }
                         },
-                        Command::Chat(target, text) => {
+                        Command::Chat(target, text, number) => {
+                            // A client the tree doesn't show, such as a server query client, is
+                            // written to all the same: the server says if they have gone.
                             let target = match target {
                                 ChatTarget::Channel => tsclientlib::MessageTarget::Channel,
                                 ChatTarget::Server => tsclientlib::MessageTarget::Server,
-                                ChatTarget::Client(id) if state.clients.contains_key(&ClientId(id)) => tsclientlib::MessageTarget::Client(ClientId(id)),
-                                ChatTarget::Client(_) => {
-                                    let _ = events.try_send(Event::Warning { source: Source::Chat, detail: "They are no longer on the server.".into() });
-                                    continue;
-                                },
+                                ChatTarget::Client(id) => tsclientlib::MessageTarget::Client(ClientId(id)),
                             };
                             match flow.borrow_mut().enqueue(state.send_message(target, &text), Operation::Chat) {
-                                Ok(ticket) => { requests.insert(ticket, Source::Chat); },
-                                Err(error) => { let _ = events.try_send(Event::Warning { source: Source::Chat, detail: error.to_string() }); },
+                                Ok(ticket) => { chats.insert(ticket, number); },
+                                Err(error) => { let _ = events.try_send(Event::ChatRefused(number, error.to_string())); },
                             }
                         },
                         Command::Move(ids, channel) => {
@@ -1788,6 +1818,9 @@ async fn run_connection(
                             server_info_enabled = true;
                             last_server_request = Instant::now() - usage::SERVER_REFRESH_INTERVAL;
                             let _ = events.try_send(Event::Connected(audio.description().to_owned()));
+                            if let Ok(state) = connection.get_state() {
+                                let _ = events.try_send(Event::Welcome { server: state.server.name.clone(), lines: welcome(state) });
+                            }
                             controls.reconnect(Instant::now());
                             subscribed = None;
                             subscription = None;
@@ -1832,7 +1865,7 @@ async fn run_connection(
                                 let own = invoker.id == state.own_client;
                                 let (scope, peer) = match target {
                                     tsclientlib::MessageTarget::Poke(_) => {
-                                        let _ = events.try_send(Event::Poked { from, key: sender, message: clean(message, 200) });
+                                        let _ = events.try_send(Event::Poked { from, key: sender, sender: invoker.id.0, message: clean(message, 200) });
                                         continue;
                                     },
                                     tsclientlib::MessageTarget::Server => (crate::chat::Scope::Server, String::new()),
@@ -1842,7 +1875,7 @@ async fn run_connection(
                                         crate::chat::Scope::Private(key_of(*to, None)),
                                         state.clients.get(to).map_or_else(String::new, |client| clean(&client.name, 64)),
                                     ),
-                                    tsclientlib::MessageTarget::Client(_) => (crate::chat::Scope::Private(sender), from.clone()),
+                                    tsclientlib::MessageTarget::Client(_) => (crate::chat::Scope::Private(sender.clone()), from.clone()),
                                 };
                                 // The writer's uid as the server wrote it, for shared channel history.
                                 let uid = invoker.uid.as_ref()
@@ -1851,7 +1884,7 @@ async fn run_connection(
                                 // Where you are as of this batch, which the tree on screen may not
                                 // show yet if its update was dropped on the way.
                                 let channel = state.clients.get(&state.own_client).map_or(0, |client| client.channel.0);
-                                let _ = events.try_send(Event::Chat(crate::chat::Incoming { scope, own, sender: invoker.id.0, uid, channel, from, peer, text: message.clone() }));
+                                let _ = events.try_send(Event::Chat(crate::chat::Incoming { scope, own, sender: invoker.id.0, who: sender, uid, channel, from, peer, text: message.clone() }));
                                 continue;
                             }
                             if let BookEvent::PropertyAdded { id: PropertyId::ConnectionClientData(id), .. }
@@ -1908,6 +1941,8 @@ async fn run_connection(
                         unstable = false;
                         streams.reset();
                         *flow.borrow_mut() = Flow::default();
+                        // The new connection numbers its commands afresh.
+                        chats.clear();
                         controls.reconnect(Instant::now());
                         subscription = None;
                         subscribed = None;
@@ -1933,17 +1968,13 @@ async fn run_connection(
                             if reply.flooded {
                                 let _ = events.try_send(Event::Limited);
                                 // What Flexspeak resends by itself only shows in the footer;
-                                // something you asked for that didn't happen gets a message.
-                                if !reply.operation.retried() {
+                                // something you asked for that didn't happen gets a message. A
+                                // text message is refused below as any other refusal is, so its
+                                // text goes back to its box rather than show as sent.
+                                if !reply.operation.retried() && !chats.contains_key(&ticket) {
                                     let seconds = flow.borrow().wait_seconds(Instant::now());
-                                    // A message is refused as any other refusal is, so its
-                                    // text goes back to its box rather than show as sent.
-                                    let (source, detail) = if reply.operation == Operation::Chat {
-                                        (Source::Chat, format!("The server asked Flexspeak to slow down. Try again in about {seconds} seconds."))
-                                    } else {
-                                        (Source::Flood, format!("The server asked Flexspeak to slow down, so the {} didn't go through. Try again in about {seconds} seconds.", reply.operation.label()))
-                                    };
-                                    let _ = events.try_send(Event::Warning { source, detail });
+                                    let detail = format!("The server asked Flexspeak to slow down, so the {} didn't go through. Try again in about {seconds} seconds.", reply.operation.label());
+                                    let _ = events.try_send(Event::Warning { source: Source::Flood, detail });
                                 }
                             }
                             if reply.recovered { let _ = events.try_send(Event::Recovered(Source::Flood)); }
@@ -1961,6 +1992,24 @@ async fn run_connection(
                                 if reply.result.is_ok() { let _ = events.try_send(Event::Recovered(Source::Subscription)); }
                                 else if !reply.flooded && let Err(error) = &reply.result {
                                     let _ = events.try_send(Event::Warning { source: Source::Subscription, detail: format!("Channel subscription: {error}") });
+                                }
+                            } else if let Some(number) = chats.remove(&ticket) {
+                                match &reply.result {
+                                    Ok(()) => { let _ = events.try_send(Event::Done(Source::Chat)); },
+                                    Err(error) => {
+                                        let detail = if reply.flooded {
+                                            let seconds = flow.borrow().wait_seconds(Instant::now());
+                                            format!("The server asked Flexspeak to slow down. Try again in about {seconds} seconds.")
+                                        } else if error.error == tsclientlib::TsError::ClientInvalidId {
+                                            "They are no longer on the server.".to_owned()
+                                        } else if error.missing_permission.is_some() || error.error == tsclientlib::TsError::PermissionsClientInsufficient {
+                                            let _ = events.try_send(Event::PermissionDenied);
+                                            format!("The server denied it: you lack the permission ({}).", error.error)
+                                        } else {
+                                            format!("The server rejected it: {error}")
+                                        };
+                                        let _ = events.try_send(Event::ChatRefused(number, detail));
+                                    },
                                 }
                             } else if let Some(source) = requests.remove(&ticket) {
                                 match &reply.result {
@@ -2072,6 +2121,9 @@ async fn run_connection(
                                 subscription = None;
                                 subscribed = Some(wanted);
                                 let _ = events.try_send(Event::Warning { source: Source::Subscription, detail: "Channel subscription timed out.".into() });
+                            } else if chats.remove(&ticket).is_some() {
+                                // Unanswered, it may still have gone: its line stays as shown.
+                                let _ = events.try_send(Event::Warning { source: Source::Chat, detail: "The server did not answer the message.".into() });
                             } else if let Some(source) = requests.remove(&ticket) {
                                 let _ = events.try_send(Event::Warning { source, detail: format!("The server did not answer the {}.", operation.label()) });
                             } else if streams.timeout(&mut connection, ticket) {

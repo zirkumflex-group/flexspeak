@@ -222,6 +222,7 @@ pub const SCENES: &[Scene] = &[
     ("member-drag", member_drag),
     ("poke", poke),
     ("poked", poked),
+    ("poked-bbcode", poked_bbcode),
     ("share", share),
     ("share-opened", share_opened),
     ("share-windows", share_windows),
@@ -400,6 +401,14 @@ pub const SCENES: &[Scene] = &[
     ("chat-grouped-history-unread", chat_grouped_history_unread),
     ("chat-restored", chat_restored),
     ("chat-restored-feed", chat_restored_feed),
+    ("chat-restored-tabs", chat_restored_tabs),
+    ("chat-welcome", chat_welcome),
+    ("chat-welcome-light", chat_welcome_light),
+    ("chat-welcome-feed", chat_welcome_feed),
+    ("chat-teamspeak-links", chat_teamspeak_links),
+    ("chat-pokes-bbcode", chat_pokes_bbcode),
+    ("chat-private-hidden", chat_private_hidden),
+    ("chat-line-menu-left", chat_line_menu_left),
     ("chat-shared-history", chat_shared_history),
     ("settings-chat-history", settings_chat_history),
     ("settings-chat", settings_chat),
@@ -624,7 +633,8 @@ fn servers_picker(s: &mut App) {
     s.ui.server_picker = true;
 }
 
-/// A line of chat at a fixed time, so previews don't change with the clock.
+/// A line of chat at a fixed time, so previews don't change with the clock. Someone the tree
+/// shows keeps their line, as a received one does.
 fn say(
     s: &mut App,
     scope: chat::Scope,
@@ -634,18 +644,27 @@ fn say(
     text: &str,
     time: &str,
 ) -> chat::Entry {
-    s.server_mut()
-        .chat
-        .add(
-            scope,
-            chat::Kind::Message,
-            own,
-            from.into(),
-            place.into(),
-            text,
-            time.into(),
-        )
-        .clone()
+    let who = s
+        .server()
+        .state
+        .channels
+        .iter()
+        .flat_map(|channel| &channel.members)
+        .find(|member| !own && member.name == from)
+        .map_or_else(String::new, |member| {
+            client::chat_key(&member.uid, member.id)
+        });
+    let line = s.server_mut().chat.add(
+        scope,
+        chat::Kind::Message,
+        own,
+        from.into(),
+        place.into(),
+        text,
+        time.into(),
+    );
+    line.who = who;
+    line.clone()
 }
 
 fn poke_line(s: &mut App, own: bool, peer: (&str, &str), text: &str, time: &str) {
@@ -1226,6 +1245,7 @@ fn chat_restored(s: &mut App) {
         kind: chat::Kind::Message,
         own: from == "Jan",
         from: from.into(),
+        who: writer(from),
         place: place.into(),
         text: text.into(),
         at: midnight - before * 60,
@@ -1250,6 +1270,7 @@ fn chat_restored(s: &mut App) {
             line(chat::Scope::Channel, "Jan", "Lobby", "see you then", 219),
         ],
         closed: Vec::new(),
+        tabs: vec![1],
     });
     s.server_mut().chat.enter(1, "Lobby");
     say(
@@ -1277,6 +1298,164 @@ fn chat_restored_feed(s: &mut App) {
     s.chat_options.layout = chat::Layout::Feed;
 }
 
+/// The key someone in the scenes' tree writes under, as their lines keep it.
+fn writer(name: &str) -> String {
+    [MARA, THEO, INES]
+        .iter()
+        .find(|(_, person)| *person == name)
+        .map_or_else(String::new, |(key, _)| (*key).to_owned())
+}
+
+/// Midnight today by this computer's clock, in Unix seconds, for history from last night.
+fn last_midnight() -> i64 {
+    chrono::Local::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|time| time.and_local_timezone(chrono::Local).single())
+        .map_or(0, |time| time.timestamp())
+}
+
+/// After a restart, back in the Lobby: Raid night's tab was open when Flexspeak closed, so it
+/// comes back; AFK's had been closed long before, so its lines wait in the history without one.
+fn chat_restored_tabs(s: &mut App) {
+    use crate::chat_store::{Loaded, Stored};
+    connected(s);
+    let midnight = last_midnight();
+    let line = |room: u64, place: &str, from: &str, text: &str, before: i64| Stored {
+        scope: chat::Scope::Channel,
+        kind: chat::Kind::Message,
+        own: false,
+        from: from.into(),
+        who: writer(from),
+        place: place.into(),
+        room,
+        text: text.into(),
+        at: midnight - before * 60,
+    };
+    let chat = &mut s.server_mut().chat;
+    chat.enter(1, "Lobby");
+    chat.restore(Loaded {
+        lines: vec![
+            line(4, "AFK", "Lukas", "brb, dinner", 300),
+            line(2, "Raid night", "Ines", "wipe at 2%, again tomorrow", 240),
+            line(1, "Lobby", "Theo", "same time tomorrow?", 228),
+            line(1, "Lobby", "Mara", "yes, eight sharp", 226),
+        ],
+        closed: Vec::new(),
+        tabs: vec![1, 2],
+    });
+}
+
+/// What the server says to everyone who connects, at the top of its tab: a globe for its face,
+/// its name, then its welcome message and its host message, each with its link.
+fn chat_welcome(s: &mut App) {
+    connected(s);
+    // As the connection hands them over and `Chat::welcome` adds them, at a fixed time.
+    for text in [
+        "Welcome to [b]Zirkumflex[/b]! House rules and the raid calendar: [URL]https://zirkumflex.io/rules[/URL]",
+        "Maintenance on Sunday from 03:00 to 05:00.",
+    ] {
+        s.server_mut().chat.add(
+            chat::Scope::Server,
+            chat::Kind::Notice,
+            false,
+            "Zirkumflex".into(),
+            String::new(),
+            text,
+            "20:57".into(),
+        );
+    }
+    chat_talk(s);
+    s.server_mut().chat.open(chat::Scope::Server, "", true);
+}
+
+fn chat_welcome_light(s: &mut App) {
+    chat_welcome(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// In the feed it is the first line, tagged Server.
+fn chat_welcome_feed(s: &mut App) {
+    chat_welcome(s);
+    s.chat_options.layout = chat::Layout::Feed;
+    s.server_mut().chat.open(chat::Scope::Channel, "", false);
+    s.server_mut().chat.mark_seen(chat::Layout::Feed);
+}
+
+/// TeamSpeak's own links to a person and to a channel read as their names; a web address next
+/// to them is still a link.
+fn chat_teamspeak_links(s: &mut App) {
+    chat_tabs(s);
+    say(
+        s,
+        chat::Scope::Channel,
+        false,
+        "Theo",
+        "Lobby",
+        "[URL=client://2/bWFyYQ==~Mara]Mara[/URL] is in [URL=channelid://2]Raid night[/URL] already",
+        "21:08",
+    );
+    say(
+        s,
+        chat::Scope::Channel,
+        false,
+        "Mara",
+        "Lobby",
+        "ask [URL]client://4/aW5lcw==~Ines%20B[/URL] for the notes: [URL]https://notes.zirkumflex.io/vault[/URL]",
+        "21:09",
+    );
+}
+
+/// A poke whose note has BBCode in it: its words, in italics, with the address a link.
+fn chat_pokes_bbcode(s: &mut App) {
+    chat_pokes(s);
+    poke_line(
+        s,
+        false,
+        MARA,
+        "[b]raid[/b] starts now: [URL]https://raid.zirkumflex.io/tonight[/URL]",
+        "21:11",
+    );
+    s.server_mut().chat.open(mara(), MARA.1, true);
+}
+
+/// A server query bot the tree doesn't show wrote to you: its tab can be written back to.
+fn chat_private_hidden(s: &mut App) {
+    connected(s);
+    let bot = chat::Scope::Private("uid-41".into());
+    say(
+        s,
+        bot.clone(),
+        false,
+        "Rank Bot",
+        "Rank Bot",
+        "You reached [b]Veteran[/b]. Reply !rank to see your progress.",
+        "21:02",
+    );
+    let chat = &mut s.server_mut().chat;
+    chat.wrote("uid-41", 41);
+    chat.open(bot, "Rank Bot", true);
+}
+
+/// Right-clicking a line by someone who has left, whose name someone else has taken since:
+/// there is nobody to write to, so the menu only copies.
+fn chat_line_menu_left(s: &mut App) {
+    chat_tabs(s);
+    let line = s.server_mut().chat.add(
+        chat::Scope::Channel,
+        chat::Kind::Message,
+        false,
+        MARA.1.into(),
+        "Lobby".into(),
+        "route is on www.example.org/raid",
+        "21:10".into(),
+    );
+    // An earlier Mara, not the one in the tree now.
+    line.who = "uid-9".into();
+    let id = line.id;
+    s.ui.chat_line_menu = Some((id, rune::PointerPress { x: 900.0, y: 420.0 }));
+}
+
 /// On the server the backend keeps channel history for, the Lobby shows what was said there
 /// last night, read back after you came in, above what you saw said since.
 fn chat_shared_history(s: &mut App) {
@@ -1301,6 +1480,7 @@ fn chat_shared_history(s: &mut App) {
         at_ms: (midnight - before * 60) * 1000,
         own,
         from: from.into(),
+        who: writer(from),
         text: text.into(),
     };
     s.server_mut().chat.merge_kept(
@@ -3505,6 +3685,19 @@ fn poked(s: &mut App) {
         from: "Theo".into(),
         key: "uid-3".into(),
         message: "Can you hear me?".into(),
+    });
+}
+
+/// A poke whose message has BBCode in it, kept as the chat shows it: its words, with the
+/// address a link.
+fn poked_bbcode(s: &mut App) {
+    connected(s);
+    s.server_mut().pokes.push(crate::Poke {
+        from: "Theo".into(),
+        key: "uid-3".into(),
+        message: chat::plain(
+            "[b]Raid[/b] starts now, the route is on [URL]https://raid.zirkumflex.io/tonight[/URL]",
+        ),
     });
 }
 

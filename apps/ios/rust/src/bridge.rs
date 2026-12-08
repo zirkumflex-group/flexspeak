@@ -370,6 +370,7 @@ fn decode(value: Value, share: u64) -> Option<Command> {
                 _ => return None,
             },
             text("message")?,
+            None,
         ),
         "move" => Command::Move(vec![u16::try_from(id("client")?).ok()?], id("channel")?),
         "refreshStreams" => Command::RefreshStreams,
@@ -571,10 +572,19 @@ fn encode(event: Event) -> Value {
             "pending": pending,
         }),
         Event::ChannelPasswordRequired(id) => json!({ "type": "password", "channel": id }),
-        Event::Poked { from, key, message } => {
+        Event::Poked {
+            from, key, message, ..
+        } => {
             json!({ "type": "poked", "from": from, "key": key, "text": message })
         }
         Event::Chat(incoming) => message(incoming),
+        // A refused message reads as it did before refusals named the message.
+        Event::ChatRefused(_, detail) => json!({
+            "type": "warning",
+            "source": "Chat",
+            "text": detail,
+        }),
+        Event::Welcome { .. } => json!({ "type": "ignored" }),
         Event::Limited => json!({ "type": "limited" }),
         Event::PermissionDenied => json!({ "type": "denied" }),
         Event::Refused(refusal) => json!({ "type": "refused", "text": refusal.sentence() }),

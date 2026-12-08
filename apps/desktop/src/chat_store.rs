@@ -1,10 +1,10 @@
 //! Chat history on disk, so conversations come back after a restart.
 //!
 //! One SQLite file beside the settings file holds every server's lines, filed under the server's
-//! own identity. The file stays on this computer, and the text is stored as plainly as the
-//! settings are; Settings › Chat turns keeping it off and clears it. Lines read back from the
-//! shared channel history (`chat_share`) aren't stored here: the backend keeps those, and the
-//! next visit reads them again.
+//! own identity, with the channels whose tabs were open. The file stays on this computer, and
+//! the text is stored as plainly as the settings are; Settings › Chat turns keeping it off and
+//! clears it. Lines read back from the shared channel history (`chat_share`) aren't stored
+//! here: the backend keeps those, and the next visit reads them again.
 
 use std::path::Path;
 
@@ -57,7 +57,8 @@ impl Store {
                  sender TEXT NOT NULL,
                  place TEXT NOT NULL,
                  body TEXT NOT NULL,
-                 at INTEGER NOT NULL
+                 at INTEGER NOT NULL,
+                 who TEXT NOT NULL DEFAULT ''
              );
              CREATE INDEX IF NOT EXISTS lines_by_conversation
                  ON lines (server, scope, key, id);
@@ -67,9 +68,22 @@ impl Store {
                  key TEXT NOT NULL,
                  upto INTEGER NOT NULL,
                  PRIMARY KEY (server, scope, key)
+             );
+             CREATE TABLE IF NOT EXISTS tabs (
+                 server TEXT NOT NULL,
+                 channel INTEGER NOT NULL,
+                 PRIMARY KEY (server, channel)
              );",
         )
         .context("Could not prepare the chat history")?;
+        // A file from before lines knew their writer: theirs stay unknown.
+        let knows_writers = db
+            .prepare("SELECT 1 FROM pragma_table_info('lines') WHERE name = 'who'")?
+            .exists([])?;
+        if !knows_writers {
+            db.execute_batch("ALTER TABLE lines ADD COLUMN who TEXT NOT NULL DEFAULT ''")
+                .context("Could not prepare the chat history")?;
+        }
         Ok(Self { db })
     }
 
@@ -78,8 +92,8 @@ impl Store {
         let change = self.db.transaction()?;
         {
             let mut insert = change.prepare_cached(
-                "INSERT INTO lines (server, scope, key, kind, own, sender, place, body, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO lines (server, scope, key, kind, own, sender, who, place, body, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
             for entry in entries {
                 let (scope, key) = filed(&entry.scope, entry.room);
@@ -90,10 +104,56 @@ impl Store {
                     i64::from(entry.kind == Kind::Poke),
                     entry.own,
                     entry.from,
+                    entry.who,
                     entry.place,
                     entry.text,
                     entry.at,
                 ])?;
+            }
+        }
+        change.commit()?;
+        Ok(())
+    }
+
+    /// Takes lines back out of a server's history, each the latest kept like it: messages the
+    /// server refused after they were shown as sent.
+    pub fn forget(&mut self, server: &str, entries: &[Entry]) -> Result<()> {
+        let change = self.db.transaction()?;
+        {
+            let mut delete = change.prepare_cached(
+                "DELETE FROM lines WHERE id = (
+                     SELECT id FROM lines
+                     WHERE server = ?1 AND scope = ?2 AND key = ?3 AND kind = ?4
+                       AND own = ?5 AND body = ?6 AND at = ?7
+                     ORDER BY id DESC LIMIT 1
+                 )",
+            )?;
+            for entry in entries {
+                let (scope, key) = filed(&entry.scope, entry.room);
+                delete.execute(params![
+                    server,
+                    scope,
+                    key,
+                    i64::from(entry.kind == Kind::Poke),
+                    entry.own,
+                    entry.text,
+                    entry.at,
+                ])?;
+            }
+        }
+        change.commit()?;
+        Ok(())
+    }
+
+    /// The channels with a tab on a server now: the next time it connects, those reopen.
+    pub fn keep_tabs(&mut self, server: &str, channels: &[u64]) -> Result<()> {
+        let change = self.db.transaction()?;
+        change.execute("DELETE FROM tabs WHERE server = ?1", params![server])?;
+        {
+            let mut insert = change
+                .prepare_cached("INSERT OR IGNORE INTO tabs (server, channel) VALUES (?1, ?2)")?;
+            for channel in channels {
+                insert.execute(params![server, *channel as i64])?;
             }
         }
         change.commit()?;
@@ -112,7 +172,7 @@ impl Store {
         let mut lines = self
             .db
             .prepare(
-                "SELECT scope, key, kind, own, sender, place, body, at FROM (
+                "SELECT scope, key, kind, own, sender, place, body, at, who FROM (
                      SELECT *, ROW_NUMBER() OVER (
                          PARTITION BY scope, key ORDER BY id DESC
                      ) AS nth FROM lines WHERE server = ?1
@@ -140,6 +200,7 @@ impl Store {
                         },
                         own: row.get(3)?,
                         from: row.get(4)?,
+                        who: row.get(8)?,
                         place: row.get(5)?,
                         room,
                         text: row.get(6)?,
@@ -168,7 +229,17 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Loaded { lines, closed })
+        let tabs = self
+            .db
+            .prepare("SELECT channel FROM tabs WHERE server = ?1 ORDER BY channel")?
+            .query_map(params![server], |row| row.get::<_, i64>(0))?
+            .map(|channel| channel.map(|channel| channel as u64))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Loaded {
+            lines,
+            closed,
+            tabs,
+        })
     }
 
     /// A conversation's tab was closed: it stays away after a restart until something new is
@@ -185,7 +256,8 @@ impl Store {
     }
 
     /// Files what was kept under one name under another: a server's history kept under the
-    /// address it was reached by moves to its identity. Closed tabs keep the later of the two.
+    /// address it was reached by moves to its identity. Closed tabs keep the later of the two,
+    /// and the open tabs of both stay open.
     pub fn refile(&mut self, from: &str, to: &str) -> Result<()> {
         if from == to {
             return Ok(());
@@ -202,6 +274,12 @@ impl Store {
             params![from, to],
         )?;
         change.execute("DELETE FROM closed WHERE server = ?1", params![from])?;
+        change.execute(
+            "INSERT OR IGNORE INTO tabs (server, channel)
+             SELECT ?2, channel FROM tabs WHERE server = ?1",
+            params![from, to],
+        )?;
+        change.execute("DELETE FROM tabs WHERE server = ?1", params![from])?;
         change.commit()?;
         Ok(())
     }
@@ -219,7 +297,7 @@ impl Store {
     /// Forgets every server's history and gives the space back.
     pub fn clear(&mut self) -> Result<()> {
         self.db
-            .execute_batch("DELETE FROM lines; DELETE FROM closed; VACUUM;")?;
+            .execute_batch("DELETE FROM lines; DELETE FROM closed; DELETE FROM tabs; VACUUM;")?;
         Ok(())
     }
 }
@@ -245,6 +323,7 @@ mod tests {
                 scope,
                 own: false,
                 sender: 0,
+                who: format!("{}-uid", from.to_lowercase()),
                 uid: String::new(),
                 channel: 0,
                 from: from.into(),
@@ -379,6 +458,81 @@ mod tests {
 
         store.clear().unwrap();
         assert_eq!(store.load("one.example").unwrap(), Loaded::default());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lines_keep_who_wrote_them_and_an_older_file_gains_the_column() {
+        let root = folder("who");
+        let path = root.join(FILE);
+        // A file as earlier versions wrote it, without the writer's key.
+        std::fs::create_dir_all(&root).unwrap();
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE lines (
+                     id INTEGER PRIMARY KEY, server TEXT NOT NULL, scope INTEGER NOT NULL,
+                     key TEXT NOT NULL, kind INTEGER NOT NULL, own INTEGER NOT NULL,
+                     sender TEXT NOT NULL, place TEXT NOT NULL, body TEXT NOT NULL,
+                     at INTEGER NOT NULL
+                 );
+                 INSERT INTO lines (server, scope, key, kind, own, sender, place, body, at)
+                     VALUES ('one.example', 1, '', 0, 0, 'Lukas', '', 'restart at 4', 1);",
+            )
+            .unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let mut chat = Chat::default();
+        said(&mut chat, Scope::Server, "Theo", "back");
+        store.append("one.example", &chat.unsaved()).unwrap();
+        let loaded = store.load("one.example").unwrap();
+        let writers: Vec<_> = loaded
+            .lines
+            .iter()
+            .map(|line| (line.from.as_str(), line.who.as_str()))
+            .collect();
+        assert_eq!(writers, [("Lukas", ""), ("Theo", "theo-uid")]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn open_channel_tabs_come_back_and_move_with_the_history() {
+        let root = folder("tabs");
+        let mut store = Store::open(&root.join(FILE)).unwrap();
+        store.keep_tabs("one.example", &[2, 5]).unwrap();
+        store.keep_tabs("one.example", &[5, 7]).unwrap();
+        assert_eq!(store.load("one.example").unwrap().tabs, [5, 7]);
+        assert!(store.load("two.example").unwrap().tabs.is_empty());
+
+        store.keep_tabs("ts:abc", &[7, 9]).unwrap();
+        store.refile("one.example", "ts:abc").unwrap();
+        let mut tabs = store.load("ts:abc").unwrap().tabs;
+        tabs.sort_unstable();
+        assert_eq!(tabs, [5, 7, 9]);
+        assert!(store.load("one.example").unwrap().tabs.is_empty());
+
+        store.clear().unwrap();
+        assert!(store.load("ts:abc").unwrap().tabs.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_line_taken_back_leaves_the_history() {
+        let root = folder("forget");
+        let mut store = Store::open(&root.join(FILE)).unwrap();
+        let mut chat = Chat::default();
+        chat.enter(1, "Lobby");
+        said(&mut chat, Scope::Channel, "Theo", "hello");
+        said(&mut chat, Scope::Channel, "Theo", "hello");
+        said(&mut chat, Scope::Server, "Theo", "hello");
+        let lines = chat.unsaved();
+        store.append("one.example", &lines).unwrap();
+        store
+            .forget("one.example", std::slice::from_ref(&lines[1]))
+            .unwrap();
+        let loaded = store.load("one.example").unwrap();
+        let left: Vec<_> = loaded.lines.iter().map(|line| &line.scope).collect();
+        assert_eq!(left, [&Scope::Channel, &Scope::Server], "One of the two");
         let _ = std::fs::remove_dir_all(root);
     }
 }

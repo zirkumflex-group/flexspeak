@@ -750,23 +750,25 @@ fn poked(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, poke: &Poke) {
                     .fill(t.accent.alpha(0.16))
                     .child(rune::icon(&icons::HAND, 18.0).color(t.accent)),
             )
-            .child(
-                text(if poke.message.is_empty() {
-                    "(no message)".to_owned()
-                } else {
-                    poke.message.clone()
-                })
-                .font(ty::BODY_STRONG)
-                .color(if poke.message.is_empty() {
-                    t.muted
-                } else {
-                    t.text
-                })
-                .grow(1.0)
-                .min_w(0.0)
-                .wrap()
-                .selectable(true),
-            ),
+            .child(if poke.message.is_empty() {
+                text("(no message)")
+                    .font(ty::BODY_STRONG)
+                    .color(t.muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap()
+            } else {
+                // Its web addresses are links, as they are in chat.
+                let found = crate::chat::links(&poke.message);
+                super::chat::linked(t, poke.message.clone(), found, Vec::new())
+                    .font(ty::BODY_STRONG)
+                    .color(t.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap()
+                    .wrap_anywhere()
+                    .selectable(true)
+            }),
     );
     if s.server().pokes.len() > 1 {
         body = body.child(faint(
@@ -774,14 +776,9 @@ fn poked(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, poke: &Poke) {
             format!("{} more pokes waiting", s.server().pokes.len() - 1),
         ));
     }
-    // Reply opens the private chat with them, as a double-click on their row does.
-    let reachable = s.live()
-        && s.server().state.channels.iter().any(|channel| {
-            channel
-                .members
-                .iter()
-                .any(|member| crate::client::chat_key(&member.uid, member.id) == poke.key)
-        });
+    // Reply opens the private chat with them, as a double-click on their row does: also with
+    // someone the tree leaves out, such as a server query client.
+    let reachable = s.live() && s.private_target(&poke.key).is_some();
     body = body.child(
         row()
             .w_full()
