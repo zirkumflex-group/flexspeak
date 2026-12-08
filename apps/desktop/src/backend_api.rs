@@ -271,6 +271,12 @@ impl Server {
         self.call(Method::POST, "/v1/chat/lines", Some(lines)).await
     }
 
+    /// Room on Zirkumflex Files for a file sent in chat there: where its bytes go, and the
+    /// link to post once they're in.
+    pub async fn chat_file(&self, file: &api::NewChatFile) -> Result<api::ChatFile, Problem> {
+        self.call(Method::POST, "/v1/chat/files", Some(file)).await
+    }
+
     /// The account's synced settings, or `None` when none were saved yet (404).
     pub async fn settings(&self) -> Result<Option<SyncedSettings>, Problem> {
         match self.call(Method::GET, "/v1/settings", None::<&()>).await {
@@ -320,7 +326,7 @@ pub fn link_request(
     }
 }
 
-fn client() -> Result<reqwest::Client, Problem> {
+pub(crate) fn client() -> Result<reqwest::Client, Problem> {
     // As the updater: TLS through ring, installed once; installing twice is harmless.
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
@@ -378,7 +384,7 @@ fn query_value(value: &str) -> String {
     out
 }
 
-fn describe(error: &reqwest::Error) -> String {
+pub(crate) fn describe(error: &reqwest::Error) -> String {
     let mut text = error.to_string();
     let mut source = std::error::Error::source(error);
     while let Some(cause) = source {

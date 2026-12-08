@@ -10,7 +10,9 @@ use axum::{
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use flexspeak_backend::{AppState, Clock, Config, Mail, router, teamspeak::TeamSpeak};
+use flexspeak_backend::{
+    AppState, Clock, Config, Mail, config::ChatFiles, files::Files, router, teamspeak::TeamSpeak,
+};
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -42,15 +44,25 @@ impl Answer {
 
 impl Server {
     pub fn new(passkeys: bool) -> Self {
-        Self::build(passkeys, None)
+        Self::build(passkeys, None, None)
     }
 
     /// A server, passkeys off, that keeps channel chat for the TeamSpeak server `teamspeak`.
     pub fn with_teamspeak(teamspeak: Arc<dyn TeamSpeak>) -> Self {
-        Self::build(false, Some(teamspeak))
+        Self::build(false, Some(teamspeak), None)
     }
 
-    fn build(passkeys: bool, teamspeak: Option<Arc<dyn TeamSpeak>>) -> Self {
+    /// The same, with room for chat files asked of `files`, `daily_gb` GB a day for each
+    /// account.
+    pub fn with_files(teamspeak: Arc<dyn TeamSpeak>, files: Arc<dyn Files>, daily_gb: u64) -> Self {
+        Self::build(false, Some(teamspeak), Some((files, daily_gb)))
+    }
+
+    fn build(
+        passkeys: bool,
+        teamspeak: Option<Arc<dyn TeamSpeak>>,
+        files: Option<(Arc<dyn Files>, u64)>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
             port: 8787,
@@ -59,11 +71,20 @@ impl Server {
             passkeys,
             mail: Mail::Dev(CODE.into()),
             webquery: None,
+            chat_files: files.as_ref().map(|(_, daily_gb)| ChatFiles {
+                url: "https://files.example".parse().unwrap(),
+                socket: None,
+                key: None,
+                daily_bytes: daily_gb * 1_000_000_000,
+            }),
         };
         let clock = Clock::manual(START);
-        let state = match teamspeak {
-            Some(teamspeak) => AppState::with_teamspeak(config, clock.clone(), teamspeak),
-            None => AppState::new(config, clock.clone()),
+        let state = match (teamspeak, files) {
+            (Some(teamspeak), Some((files, _))) => {
+                AppState::with_files(config, clock.clone(), teamspeak, files)
+            }
+            (Some(teamspeak), None) => AppState::with_teamspeak(config, clock.clone(), teamspeak),
+            _ => AppState::new(config, clock.clone()),
         }
         .unwrap();
         Self {

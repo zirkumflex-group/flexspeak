@@ -30,6 +30,9 @@ pub const RETRY: Duration = Duration::from_secs(30);
 pub const ABSENT_RETRY: Duration = Duration::from_secs(3);
 /// How soon the backend is asked again which server it keeps, after it named none.
 pub const ASK_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// How long what the backend said holds before it is asked again: it may have started or
+/// stopped taking files since, as a backend update does.
+pub const RECHECK: Duration = Duration::from_secs(10 * 60);
 /// How many times a read that failed for a passing reason is tried again.
 const READ_TRIES: u8 = 3;
 /// A line not sent by then is let go: the backend keeps none seen longer ago than
@@ -49,8 +52,9 @@ fn passing(problem: &Problem) -> bool {
     )
 }
 
-/// Which TeamSpeak server the backend keeps channel history for: asked once after signing in,
-/// and again later if it named none or couldn't be asked.
+/// Which TeamSpeak server the backend keeps channel history for, and whether it takes files:
+/// asked after signing in, again later if it named none or couldn't be asked, and every
+/// [`RECHECK`] while known.
 #[derive(Debug, Default)]
 pub struct Server {
     /// Moves on with every sign-in and sign-out, so an answer from before is dropped.
@@ -63,9 +67,19 @@ enum Lookup {
     #[default]
     Unknown,
     Asking,
-    /// The backend keeps the channels of the server with this uid, as its WebQuery writes it:
-    /// the way TeamSpeak 6 writes uids, or 3.
-    Known(String),
+    /// The backend keeps the channels of the server with this uid, as its WebQuery writes it
+    /// (the way TeamSpeak 6 writes uids, or 3), and takes files sent there if `files`. Asked
+    /// again from `until`.
+    Known {
+        uid: String,
+        files: bool,
+        until: Instant,
+    },
+    /// Known, and being asked again: what was known holds meanwhile.
+    Rechecking {
+        uid: String,
+        files: bool,
+    },
     /// It named none, or couldn't be asked: ask again from then.
     Again(Instant),
 }
@@ -78,8 +92,24 @@ impl Server {
     /// The uid of the server whose channels the backend keeps, once it has named one.
     pub fn uid(&self) -> Option<&str> {
         match &self.state {
-            Lookup::Known(uid) => Some(uid),
+            Lookup::Known { uid, .. } | Lookup::Rechecking { uid, .. } => Some(uid),
             _ => None,
+        }
+    }
+
+    /// Whether the backend takes files sent in that server's chat.
+    pub fn files(&self) -> bool {
+        matches!(
+            self.state,
+            Lookup::Known { files: true, .. } | Lookup::Rechecking { files: true, .. }
+        )
+    }
+
+    /// The backend turned a file away as taking none: no more are offered until it is asked
+    /// again.
+    pub fn no_files(&mut self) {
+        if let Lookup::Known { files, .. } | Lookup::Rechecking { files, .. } = &mut self.state {
+            *files = false;
         }
     }
 
@@ -96,10 +126,14 @@ impl Server {
             && match self.state {
                 Lookup::Unknown => true,
                 Lookup::Again(at) => now >= at,
-                Lookup::Asking | Lookup::Known(_) => false,
+                Lookup::Known { until, .. } => now >= until,
+                Lookup::Asking | Lookup::Rechecking { .. } => false,
             };
         if due {
-            self.state = Lookup::Asking;
+            self.state = match std::mem::take(&mut self.state) {
+                Lookup::Known { uid, files, .. } => Lookup::Rechecking { uid, files },
+                _ => Lookup::Asking,
+            };
         }
         due
     }
@@ -115,14 +149,36 @@ impl Server {
         if generation != self.generation {
             return false;
         }
+        let held = match &self.state {
+            Lookup::Rechecking { uid, files } => Some((uid.clone(), *files)),
+            _ => None,
+        };
         let (state, ended) = match answer {
-            Ok(Some(server)) if !server.uid.trim().is_empty() => {
-                (Lookup::Known(server.uid.trim().to_owned()), false)
-            }
+            Ok(Some(server)) if !server.uid.trim().is_empty() => (
+                Lookup::Known {
+                    uid: server.uid.trim().to_owned(),
+                    files: server.files,
+                    until: now + RECHECK,
+                },
+                false,
+            ),
             Ok(_) => (Lookup::Again(now + ASK_AGAIN), false),
             Err(problem) if problem.error == problem::SIGNED_OUT => (Lookup::Unknown, true),
-            Err(problem) if passing(&problem) => (Lookup::Again(now + RETRY), false),
-            Err(_) => (Lookup::Again(now + ASK_AGAIN), false),
+            // A recheck that failed keeps what was known, and asks again later.
+            Err(problem) => {
+                let wait = if passing(&problem) { RETRY } else { ASK_AGAIN };
+                match held {
+                    Some((uid, files)) => (
+                        Lookup::Known {
+                            uid,
+                            files,
+                            until: now + wait,
+                        },
+                        false,
+                    ),
+                    None => (Lookup::Again(now + wait), false),
+                }
+            }
         };
         self.state = state;
         ended
@@ -498,14 +554,46 @@ mod tests {
         assert!(!server.answer(generation, Ok(None), now));
         assert!(!server.due(true, now + ASK_AGAIN - Duration::from_secs(1)));
         assert!(server.due(true, now + ASK_AGAIN));
-        let uid = ChatServer { uid: "abc=".into() };
+        let uid = ChatServer {
+            uid: "abc=".into(),
+            files: true,
+        };
         assert!(!server.answer(generation, Ok(Some(uid.clone())), now));
         assert_eq!(server.uid(), Some("abc="));
-        assert!(!server.due(true, now + ASK_AGAIN * 10), "known");
+        assert!(server.files());
+        assert!(
+            !server.due(true, now + RECHECK - Duration::from_secs(1)),
+            "known"
+        );
+
+        // Asked again while known: what was known holds, and a failed recheck keeps it.
+        assert!(server.due(true, now + RECHECK));
+        assert!(!server.due(true, now + RECHECK), "already asking");
+        assert_eq!(server.uid(), Some("abc="));
+        assert!(server.files());
+        assert!(!server.answer(generation, Err(problem(OFFLINE)), now + RECHECK));
+        assert_eq!(server.uid(), Some("abc="));
+        assert!(server.due(true, now + RECHECK + RETRY));
+        // It stopped taking files, as a backend update can.
+        let without = ChatServer {
+            uid: "abc=".into(),
+            files: false,
+        };
+        assert!(!server.answer(generation, Ok(Some(without)), now + RECHECK + RETRY));
+        assert_eq!(server.uid(), Some("abc="));
+        assert!(!server.files());
+        // And started again; a file turned away as taken nowhere ends it until the next ask.
+        assert!(server.due(true, now + RECHECK * 2 + RETRY));
+        assert!(!server.answer(generation, Ok(Some(uid.clone())), now));
+        assert!(server.files());
+        server.no_files();
+        assert!(!server.files());
+        assert_eq!(server.uid(), Some("abc="));
 
         // Signing out forgets it, and an answer from before is dropped.
         server.reset();
         assert_eq!(server.uid(), None);
+        assert!(!server.files());
         assert!(!server.answer(generation, Ok(Some(uid)), now));
         assert_eq!(server.uid(), None);
         assert!(server.due(true, now));

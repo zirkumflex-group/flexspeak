@@ -159,6 +159,7 @@ pub fn delete_account(conn: &mut Connection, user: i64) -> rusqlite::Result<()> 
         settings::saves_bucket(user),
         chat::read_bucket(user),
         chat::save_bucket(user),
+        chat::file_bucket(user),
     ] {
         tx.execute("DELETE FROM hits WHERE bucket = ?1", [bucket])?;
     }

@@ -384,6 +384,8 @@ struct Sent {
     text: String,
     /// As it was typed, to put back in the box if the server refuses it.
     draft: String,
+    /// For the line of a file sent in chat, the file's id in the file list.
+    file: Option<u64>,
     at: Instant,
 }
 
@@ -494,13 +496,32 @@ impl Chat {
 
     /// Notes a message handed to the connection, so its return can be told from a new line.
     pub fn sent(&mut self, scope: Scope, text: &str, now: Instant) {
+        let draft = self.draft.trim().to_owned();
+        self.note_sent(scope, text, draft, None, now);
+    }
+
+    /// As [`Chat::sent`], for the line of a file sent in chat, `file` in the file list. Refused,
+    /// it doesn't go in the box: [`Chat::refused`] hands the file back instead.
+    pub fn sent_file(&mut self, scope: Scope, text: &str, file: u64, now: Instant) {
+        self.note_sent(scope, text, String::new(), Some(file), now);
+    }
+
+    fn note_sent(
+        &mut self,
+        scope: Scope,
+        text: &str,
+        draft: String,
+        file: Option<u64>,
+        now: Instant,
+    ) {
         if self.sent.len() >= 32 {
             self.sent.remove(0);
         }
         self.sent.push(Sent {
             scope,
             text: plain(text),
-            draft: self.draft.trim().to_owned(),
+            draft,
+            file,
             at: now,
         });
     }
@@ -508,12 +529,16 @@ impl Chat {
     /// The server refused a message: the oldest one waiting isn't coming back. Its text goes
     /// back where it was written unless something new is being written there: in Tabs (`tabs`)
     /// to its conversation's box, or put aside for that tab; in One Feed to the one box,
-    /// pointed where it was going.
-    pub fn refused(&mut self, tabs: bool) {
+    /// pointed where it was going. A file's line goes to no box: the file's id comes back, for
+    /// the file list to offer its link again.
+    pub fn refused(&mut self, tabs: bool) -> Option<u64> {
         if self.sent.is_empty() {
-            return;
+            return None;
         }
         let lost = self.sent.remove(0);
+        if lost.file.is_some() {
+            return lost.file;
+        }
         // Someone whose tab was closed has no name to point the box at.
         let known = match &lost.scope {
             Scope::Private(key) => self.peer(key).is_some(),
@@ -527,6 +552,7 @@ impl Chat {
         } else if !self.parked.iter().any(|(scope, _)| *scope == lost.scope) {
             self.parked.push((lost.scope, lost.draft));
         }
+        None
     }
 
     /// Shows the messages a server never sent back, under `own` as the name. True when it

@@ -27,9 +27,10 @@
 //! | `POST /v1/caffeine` | [`CaffeineQuery`] | [`CaffeineLevels`]; hidden people are left out |
 //! | `GET /v1/settings` | | [`SyncedSettings`]; 404 if nothing was saved yet |
 //! | `PUT /v1/settings` | [`PutSettings`] | [`SettingsSaved`]; 409 `conflict` if another computer saved first |
-//! | `GET /v1/chat/server` | | [`ChatServer`]; 404 if this backend keeps no channel chat |
+//! | `GET /v1/chat/server` | | [`ChatServer`], with whether it takes files; 404 if this backend keeps no channel chat |
 //! | `GET /v1/chat/lines?channel=…&identity=…` | | [`ChatLines`], oldest first; 403 `absent` unless that identity is yours and in that channel |
 //! | `POST /v1/chat/lines` | [`SaveChatLines`] | [`ChatSaved`]; 403 `absent` as above |
+//! | `POST /v1/chat/files` | [`NewChatFile`] | [`ChatFile`]; 403 `absent` as above, 429 `slow_down` past the day's allowance, 507 `full` while the room for chat files is taken; 404 if this backend takes no chat files |
 //! | `GET /health` | | 200 |
 //!
 //! # Signing in
@@ -79,6 +80,29 @@
 //!   backend keeps one copy: each app's copy matches a stored line at most once, so something
 //!   said twice stays twice.
 //! - Lines are kept [`CHAT_KEPT_SECONDS`], at most [`CHAT_KEPT_LINES`] for each channel.
+//!
+//! # Files sent in chat
+//!
+//! On the same server, a file sent in chat (to the channel, the whole server or one person)
+//! goes to Zirkumflex Files, and the chat gets a link to it that anyone can open in a browser,
+//! plain TeamSpeak users included.
+//!
+//! The app offers to send files only where [`ChatServer::files`] says the backend takes them.
+//!
+//! 1. The app asks for room with [`NewChatFile`]. The identity must be linked and in the
+//!    channel it names now, as for reading lines, and the file must fit the account's
+//!    allowance for the last day.
+//! 2. The answer, [`ChatFile`], says where the bytes go. The app sends them straight to Files
+//!    as tus 1.0.0 `PATCH`es of at most [`CHAT_FILE_CHUNK`] bytes, each with
+//!    `Authorization: Bearer <upload_token>`, `Tus-Resumable: 1.0.0`, its `Upload-Offset`,
+//!    `Content-Type: application/offset+octet-stream` and a `Content-Length`. `HEAD` says how
+//!    much arrived, to carry on after a break; `DELETE` gives up. The token lasts a day.
+//! 3. Once the last byte is in, the link works until [`ChatFile::expires_at`],
+//!    [`CHAT_FILE_SECONDS`] after the room was given; the app then posts it where the file
+//!    was sent.
+//!
+//! Chat files share one room on Files. When it is full, the oldest finished ones go first; a
+//! file can't be given room while the files still being sent take it all (`full`).
 
 pub mod monster;
 
@@ -146,8 +170,10 @@ pub mod problem {
     /// 403: that identity isn't linked to the account, or isn't in that channel on the
     /// backend's TeamSpeak server.
     pub const ABSENT: &str = "absent";
-    /// 503: the backend can't ask its TeamSpeak server just now.
+    /// 503: the backend can't ask its TeamSpeak server, or Zirkumflex Files, just now.
     pub const UNAVAILABLE: &str = "unavailable";
+    /// 507: the room for chat files is taken by files still being sent. Try again later.
+    pub const FULL: &str = "full";
     /// 5xx.
     pub const SERVER: &str = "server";
 }
@@ -414,6 +440,10 @@ pub struct ChatServer {
     /// Its uid as TeamSpeak 6 writes it: base64 of the SHA-256 of its public key as TeamSpeak
     /// writes that (`EccKeyPubP256::to_ts`).
     pub uid: String,
+    /// Whether it takes files sent in chat ([`NewChatFile`]). A backend from before files
+    /// leaves it out: it takes none.
+    #[serde(default)]
+    pub files: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -477,6 +507,41 @@ pub struct ChatSaved {
     /// sent it first; or nothing when it isn't kept, because its writer isn't in the channel
     /// and wasn't lately, or it was seen too long ago.
     pub ids: Vec<Option<i64>>,
+}
+
+/// How long a file sent in chat is kept, in seconds.
+pub const CHAT_FILE_SECONDS: i64 = 7 * 24 * 3600;
+/// The largest file that can be sent, in bytes: Zirkumflex Files' own limit.
+pub const CHAT_FILE_BYTES: u64 = 25_000_000_000;
+/// The most bytes one upload `PATCH` carries.
+pub const CHAT_FILE_CHUNK: u64 = 16 * 1024 * 1024;
+/// The longest file name, in characters.
+pub const CHAT_FILE_NAME_CHARS: usize = 255;
+
+/// A file to send in chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewChatFile {
+    /// The channel the app is in, wherever the file goes: the identity must be there now.
+    pub channel: u64,
+    /// As in [`ChatLinesQuery::identity`].
+    pub identity: String,
+    /// The file's name, without folders: 1 to [`CHAT_FILE_NAME_CHARS`] characters.
+    pub name: String,
+    /// Its size in bytes: 1 to [`CHAT_FILE_BYTES`].
+    pub size: u64,
+}
+
+/// Room for one file on Zirkumflex Files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatFile {
+    /// Where the bytes go: an absolute `https` URL on Files.
+    pub upload_url: String,
+    /// Sent with each upload request, for this one file only. A secret: never logged.
+    pub upload_token: String,
+    /// The page to post in the chat once the upload is done. A secret too, until it is posted.
+    pub link: String,
+    /// When Files deletes the file and the link stops working, in Unix seconds.
+    pub expires_at: i64,
 }
 
 #[cfg(test)]

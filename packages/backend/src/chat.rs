@@ -1,18 +1,20 @@
 //! Saved channel chat: what is said in the channels of the one TeamSpeak server the backend
-//! serves, sent by the apps there and read back by people who join later. Who may read or add
-//! is asked of that server ([`crate::teamspeak`]); `flexspeak_api` sets out the rules.
+//! serves, sent by the apps there and read back by people who join later, and room on
+//! Zirkumflex Files for the files sent there. Who may read, add or send is asked of that server
+//! ([`crate::teamspeak`]); `flexspeak_api` sets out the rules.
 
 use axum::{Json, extract::State};
 use flexspeak_api::{
-    CHAT_KEPT_LINES, CHAT_KEPT_SECONDS, CHAT_LINE_BYTES, CHAT_SAVE_GRACE, CHAT_SAVE_LINES,
-    CHAT_SAVE_WITHIN_MS, ChatLine, ChatLines, ChatLinesQuery, ChatSaved, ChatServer, NewChatLine,
-    SaveChatLines,
+    CHAT_FILE_BYTES, CHAT_FILE_NAME_CHARS, CHAT_FILE_SECONDS, CHAT_KEPT_LINES, CHAT_KEPT_SECONDS,
+    CHAT_LINE_BYTES, CHAT_SAVE_GRACE, CHAT_SAVE_LINES, CHAT_SAVE_WITHIN_MS, ChatFile, ChatLine,
+    ChatLines, ChatLinesQuery, ChatSaved, ChatServer, NewChatFile, NewChatLine, SaveChatLines,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
     AppState,
     error::{ApiError, ApiResult, Body, Query},
+    files::Refused,
     hit, hits,
     me::Caller,
     teamspeak::{FRESH, Presence},
@@ -29,6 +31,10 @@ const SAME_LINE_MS: i64 = 15_000;
 const CLAIM_MS: i64 = 3600 * 1000;
 /// The longest key, uid or name a line may carry, in characters.
 const FIELD_CHARS: usize = 64;
+/// Files an account may ask room for in a minute, and in a day.
+const FILES_PER_MINUTE: i64 = 20;
+const FILES_PER_DAY: i64 = 500;
+const DAY: i64 = 24 * 3600;
 
 pub fn read_bucket(user: i64) -> String {
     format!("chat-read:{user}")
@@ -36,6 +42,10 @@ pub fn read_bucket(user: i64) -> String {
 
 pub fn save_bucket(user: i64) -> String {
     format!("chat-save:{user}")
+}
+
+pub fn file_bucket(user: i64) -> String {
+    format!("chat-file:{user}")
 }
 
 fn presence(state: &AppState) -> ApiResult<&Presence> {
@@ -54,7 +64,10 @@ pub async fn server(State(state): State<AppState>, _caller: Caller) -> ApiResult
         .server_uid(state.now())
         .await
         .map_err(unavailable)?;
-    Ok(Json(ChatServer { uid }))
+    Ok(Json(ChatServer {
+        uid,
+        files: state.files.is_some(),
+    }))
 }
 
 pub async fn lines(
@@ -169,6 +182,120 @@ pub async fn save(
     batch.prune(&tx)?;
     tx.commit()?;
     Ok(Json(ChatSaved { ids }))
+}
+
+/// Room on Zirkumflex Files for a file sent in the caller's channel. The app sends the bytes
+/// there itself and posts the link once they are in.
+pub async fn file(
+    State(state): State<AppState>,
+    caller: Caller,
+    Body(req): Body<NewChatFile>,
+) -> ApiResult<Json<ChatFile>> {
+    let name = file_name(&req.name)?;
+    if req.size == 0 || req.size > CHAT_FILE_BYTES {
+        return Err(ApiError::invalid(format!(
+            "A file can be 1 byte to {} GB.",
+            CHAT_FILE_BYTES / 1_000_000_000
+        )));
+    }
+    let channel = channel(req.channel)?;
+    let (files, daily_bytes) = state
+        .files
+        .clone()
+        .ok_or_else(|| ApiError::not_found("This server takes no chat files."))?;
+    let presence = presence(&state)?;
+    let now = state.now();
+    let uids = {
+        let db = state.db();
+        limit(
+            &db,
+            &file_bucket(caller.user),
+            now,
+            &[(FILES_PER_MINUTE, 60)],
+        )?;
+        allowance(&db, caller.user, now, req.size, daily_bytes)?;
+        linked(&db, caller.user, &req.identity)?
+    };
+    if !presence
+        .listed(&uids, req.channel, now, FRESH)
+        .await
+        .map_err(unavailable)?
+    {
+        return Err(ApiError::absent("You aren't in that channel."));
+    }
+    let room = files
+        .room(name, req.size, caller.user)
+        .await
+        .map_err(|refused| match refused {
+            Refused::Full => ApiError::full(),
+            Refused::Invalid(why) => ApiError::invalid(why),
+            Refused::Unavailable(why) => ApiError::files_unavailable(&why),
+        })?;
+    state.db().execute(
+        "INSERT INTO chat_files (user_id, at, bytes) VALUES (?1, ?2, ?3)",
+        params![caller.user, now, stored_bytes(req.size)],
+    )?;
+    tracing::info!(
+        "chat file room for account {}: {} bytes in channel {channel}",
+        caller.user,
+        req.size
+    );
+    Ok(Json(ChatFile {
+        upload_url: room.upload_url,
+        upload_token: room.upload_token,
+        link: room.link,
+        // Files counts its days from the same moment, on the same clock to the second.
+        expires_at: now + CHAT_FILE_SECONDS,
+    }))
+}
+
+/// A file's size as SQLite keeps it; [`CHAT_FILE_BYTES`] is far below `i64::MAX`.
+fn stored_bytes(size: u64) -> i64 {
+    i64::try_from(size).unwrap_or(i64::MAX)
+}
+
+/// A file name without folders, as Files is asked to keep it.
+fn file_name(name: &str) -> ApiResult<&str> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.chars().count() > CHAT_FILE_NAME_CHARS
+        || name
+            .chars()
+            .any(|c| c.is_control() || c == '/' || c == '\\')
+        || name == "."
+        || name == ".."
+    {
+        return Err(ApiError::invalid(format!(
+            "A file's name is 1 to {CHAT_FILE_NAME_CHARS} characters, without folders."
+        )));
+    }
+    Ok(name)
+}
+
+/// Refuses a file that would take the account past its files or bytes for the last day.
+fn allowance(db: &Connection, user: i64, now: i64, size: u64, daily_bytes: u64) -> ApiResult<()> {
+    db.execute("DELETE FROM chat_files WHERE at <= ?1", [now - DAY])?;
+    let (count, bytes): (i64, i64) = db.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM chat_files WHERE user_id = ?1",
+        [user],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if count >= FILES_PER_DAY {
+        return Err(ApiError::slow_down(format!(
+            "That's {FILES_PER_DAY} files in a day. Wait a while before sending more."
+        )));
+    }
+    let sent = u64::try_from(bytes).unwrap_or(0);
+    if sent.saturating_add(size) > daily_bytes {
+        let gb = |bytes: u64| bytes as f64 / 1e9;
+        return Err(ApiError::slow_down(format!(
+            "Files sent in a day can come to {:.0} GB, and {:.1} GB went in the last day. \
+             Wait a while or send a smaller file.",
+            gb(daily_bytes),
+            gb(sent)
+        )));
+    }
+    Ok(())
 }
 
 /// Lines from one app, said in one channel.

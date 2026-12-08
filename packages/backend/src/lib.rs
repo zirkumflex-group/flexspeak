@@ -1,12 +1,13 @@
 //! The Flexspeak backend: accounts and sign-in, linked TeamSpeak identities, settings sync, the
 //! Monster collection (the cans people add, the cards they roll, the leaderboard), and the saved
-//! chat of one TeamSpeak server's channels. Every call it answers is specified in the
-//! `flexspeak_api` crate.
+//! chat of one TeamSpeak server's channels, with room on Zirkumflex Files for the files sent
+//! there. Every call it answers is specified in the `flexspeak_api` crate.
 
 mod chat;
 pub mod config;
 mod db;
 mod error;
+pub mod files;
 mod identity;
 mod login;
 mod mail;
@@ -99,6 +100,8 @@ pub struct Shared {
     ceremonies: Mutex<HashMap<Vec<u8>, passkey::Ceremony>>,
     /// The TeamSpeak server whose channel chat is kept, if one is set.
     presence: Option<teamspeak::Presence>,
+    /// Where files sent in that chat go, and how many bytes an account may send in a day.
+    files: Option<(Arc<dyn files::Files>, u64)>,
 }
 
 impl Deref for AppState {
@@ -111,13 +114,18 @@ impl Deref for AppState {
 
 impl AppState {
     /// Opens the database in `config.data_dir`, creating the folder if need be. Channel chat
-    /// asks the WebQuery in `config.webquery`, if there is one.
+    /// asks the WebQuery in `config.webquery`, and its files go to `config.chat_files`, if
+    /// they are set.
     pub fn new(config: Config, clock: Clock) -> Result<Self, String> {
         let server = match &config.webquery {
             Some(webquery) => Some(Arc::new(teamspeak::WebQuery::new(webquery)?) as _),
             None => None,
         };
-        Self::build(config, clock, server)
+        let files = match &config.chat_files {
+            Some(files) => Some(Arc::new(files::ZirkumflexFiles::new(files)?) as _),
+            None => None,
+        };
+        Self::build(config, clock, server, files)
     }
 
     /// The same, with channel chat asking `server` whatever `config` says. For tests.
@@ -126,13 +134,25 @@ impl AppState {
         clock: Clock,
         server: Arc<dyn teamspeak::TeamSpeak>,
     ) -> Result<Self, String> {
-        Self::build(config, clock, Some(server))
+        Self::build(config, clock, Some(server), None)
+    }
+
+    /// The same, with chat files going to `files`, allowed as `config.chat_files` says (or
+    /// [`config::CHAT_FILES_DAILY_GB`] without it). For tests.
+    pub fn with_files(
+        config: Config,
+        clock: Clock,
+        server: Arc<dyn teamspeak::TeamSpeak>,
+        files: Arc<dyn files::Files>,
+    ) -> Result<Self, String> {
+        Self::build(config, clock, Some(server), Some(files))
     }
 
     fn build(
         config: Config,
         clock: Clock,
         server: Option<Arc<dyn teamspeak::TeamSpeak>>,
+        files: Option<Arc<dyn files::Files>>,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(&config.data_dir)
             .map_err(|e| format!("could not create {}: {e}", config.data_dir.display()))?;
@@ -146,6 +166,12 @@ impl AppState {
         let webauthn = WebauthnBuilder::new(&rp_id, &config.public_url)
             .and_then(|b| b.rp_name("Flexspeak").build())
             .map_err(|e| format!("PUBLIC_URL doesn't work for passkeys: {e}"))?;
+        let daily_bytes = config
+            .chat_files
+            .as_ref()
+            .map_or(config::CHAT_FILES_DAILY_GB * 1_000_000_000, |files| {
+                files.daily_bytes
+            });
         Ok(Self(Arc::new(Shared {
             db: Mutex::new(db),
             mailer: mail::Mailer::new(config.mail.clone()),
@@ -154,6 +180,7 @@ impl AppState {
             webauthn,
             ceremonies: Mutex::default(),
             presence: server.map(teamspeak::Presence::new),
+            files: files.map(|files| (files, daily_bytes)),
         })))
     }
 
@@ -196,7 +223,8 @@ pub fn router(state: AppState) -> Router {
         .route("/passkeys/options", post(passkey::options))
         .route("/passkeys/finish", post(passkey::finish))
         .route("/chat/server", get(chat::server))
-        .route("/chat/lines", get(chat::lines).post(chat::save));
+        .route("/chat/lines", get(chat::lines).post(chat::save))
+        .route("/chat/files", post(chat::file));
     Router::new()
         .nest("/v1", v1)
         .route("/passkey", get(passkey::page))

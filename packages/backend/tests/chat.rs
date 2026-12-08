@@ -11,7 +11,10 @@ use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use common::{Answer, Server};
 use flexspeak_api::{CHAT_KEPT_LINES, CHAT_SAVE_WITHIN_MS, link_message, problem};
-use flexspeak_backend::teamspeak::{Asked, Client, TeamSpeak};
+use flexspeak_backend::{
+    files::{Files, Given, Refused, Room},
+    teamspeak::{Asked, Client, TeamSpeak},
+};
 use serde_json::{Value, json};
 use tsproto_types::crypto::EccKeyPrivP256;
 
@@ -182,7 +185,8 @@ async fn the_server_is_named_by_its_uid_to_people_signed_in() {
     let (session, _) = server.sign_in("sam@example.com").await;
     let answer = server.get("/v1/chat/server", &session).await;
     assert_eq!(answer.status, StatusCode::OK);
-    assert_eq!(answer.body, json!({ "uid": SERVER_UID }));
+    // Without Files behind it, it takes no files, and the app offers none.
+    assert_eq!(answer.body, json!({ "uid": SERVER_UID, "files": false }));
     let signed_out = server
         .send(axum::http::Method::GET, "/v1/chat/server", None, None, None)
         .await;
@@ -475,4 +479,196 @@ async fn deleting_an_account_removes_what_its_identities_said() {
         said(&read(&server, &kim, 5).await),
         pairs(&[("Max", "Max's words")])
     );
+}
+
+// Files sent in chat.
+
+/// Zirkumflex Files as the test says: what it was asked for, and whether it refuses.
+#[derive(Default)]
+struct FakeFiles {
+    asked: Mutex<Vec<(String, u64, i64)>>,
+    refuse: Mutex<Option<Refused>>,
+}
+
+impl Files for FakeFiles {
+    fn room(&self, name: &str, size: u64, account: i64) -> Given<'_> {
+        let mut asked = self.asked.lock().unwrap();
+        asked.push((name.to_string(), size, account));
+        let n = asked.len();
+        let refused = self.refuse.lock().unwrap().clone();
+        Box::pin(async move {
+            match refused {
+                Some(refused) => Err(refused),
+                None => Ok(Room {
+                    upload_url: format!("https://files.example/api/v1/chat/uploads/u{n}"),
+                    upload_token: format!("token-{n}"),
+                    link: format!("https://files.example/share#link-{n}"),
+                }),
+            }
+        })
+    }
+}
+
+fn setup_files(daily_gb: u64) -> (Server, Arc<Fake>, Arc<FakeFiles>) {
+    let fake = Arc::new(Fake::default());
+    let files = Arc::new(FakeFiles::default());
+    let server = Server::with_files(fake.clone(), files.clone(), daily_gb);
+    (server, fake, files)
+}
+
+async fn send_file(server: &Server, who: &Person, channel: u64, name: &str, size: u64) -> Answer {
+    server
+        .post(
+            "/v1/chat/files",
+            Some(&who.session),
+            json!({ "channel": channel, "identity": who.uid, "name": name, "size": size }),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_file_gets_room_on_files_for_someone_in_the_channel() {
+    let (server, fake, files) = setup_files(50);
+    let sam = person(&server, "sam@example.com").await;
+    fake.set(&[(&sam.uid6, "Sam", 5)]);
+    // The app offers files only where the backend says it takes them.
+    let named = server.get("/v1/chat/server", &sam.session).await;
+    assert_eq!(named.body, json!({ "uid": SERVER_UID, "files": true }));
+
+    let room = send_file(&server, &sam, 5, " clip.mp4 ", 5_000_000).await;
+    assert_eq!(room.status, StatusCode::OK, "{:?}", room.body);
+    assert_eq!(
+        room.body["upload_url"],
+        "https://files.example/api/v1/chat/uploads/u1"
+    );
+    assert_eq!(room.body["upload_token"], "token-1");
+    assert_eq!(room.body["link"], "https://files.example/share#link-1");
+    assert_eq!(
+        room.body["expires_at"],
+        common::START + flexspeak_api::CHAT_FILE_SECONDS
+    );
+    let asked = files.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!((asked[0].0.as_str(), asked[0].1), ("clip.mp4", 5_000_000));
+    assert!(asked[0].2 > 0, "Files is told which account asked");
+}
+
+#[tokio::test]
+async fn no_room_for_someone_elsewhere_unlinked_signed_out_or_with_a_bad_file() {
+    let (server, fake, files) = setup_files(50);
+    let sam = person(&server, "sam@example.com").await;
+    fake.set(&[(&sam.uid6, "Sam", 6)]);
+
+    let elsewhere = send_file(&server, &sam, 5, "a.zip", 10).await;
+    assert_eq!(elsewhere.status, StatusCode::FORBIDDEN);
+    assert_eq!(elsewhere.error(), problem::ABSENT);
+
+    let (other, _) = server.sign_in("kim@example.com").await;
+    let unlinked = server
+        .post(
+            "/v1/chat/files",
+            Some(&other),
+            json!({ "channel": 6, "identity": sam.uid, "name": "a.zip", "size": 10 }),
+        )
+        .await;
+    assert_eq!(unlinked.error(), problem::ABSENT);
+
+    let signed_out = server
+        .post(
+            "/v1/chat/files",
+            None,
+            json!({ "channel": 6, "identity": sam.uid, "name": "a.zip", "size": 10 }),
+        )
+        .await;
+    assert_eq!(signed_out.status, StatusCode::UNAUTHORIZED);
+
+    for (name, size) in [
+        ("", 10),
+        ("../a.zip", 10),
+        ("folder/a.zip", 10),
+        ("a\u{7}.zip", 10),
+        ("a.zip", 0),
+        ("a.zip", flexspeak_api::CHAT_FILE_BYTES + 1),
+    ] {
+        let bad = send_file(&server, &sam, 6, name, size).await;
+        assert_eq!(bad.error(), problem::INVALID, "{name:?} {size}");
+    }
+    assert!(
+        files.asked.lock().unwrap().is_empty(),
+        "Files was never asked"
+    );
+}
+
+#[tokio::test]
+async fn an_account_sends_so_much_a_day() {
+    let (server, fake, files) = setup_files(1);
+    let sam = person(&server, "sam@example.com").await;
+    fake.set(&[(&sam.uid6, "Sam", 5)]);
+
+    assert_eq!(
+        send_file(&server, &sam, 5, "a.bin", 600_000_000)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let past = send_file(&server, &sam, 5, "b.bin", 600_000_000).await;
+    assert_eq!(past.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(past.error(), problem::SLOW_DOWN);
+    // What still fits goes.
+    assert_eq!(
+        send_file(&server, &sam, 5, "c.bin", 300_000_000)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    // A day later the allowance is whole again.
+    server.clock.advance(24 * 3600);
+    assert_eq!(
+        send_file(&server, &sam, 5, "b.bin", 600_000_000)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(files.asked.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn files_refusals_come_back_in_the_apps_terms_and_cost_nothing() {
+    let (server, fake, files) = setup_files(1);
+    let sam = person(&server, "sam@example.com").await;
+    fake.set(&[(&sam.uid6, "Sam", 5)]);
+
+    *files.refuse.lock().unwrap() = Some(Refused::Full);
+    let full = send_file(&server, &sam, 5, "a.bin", 900_000_000).await;
+    assert_eq!(full.status, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(full.error(), problem::FULL);
+
+    *files.refuse.lock().unwrap() = Some(Refused::Invalid("That name can't be used.".into()));
+    let invalid = send_file(&server, &sam, 5, "a.bin", 900_000_000).await;
+    assert_eq!(invalid.error(), problem::INVALID);
+    assert_eq!(invalid.body["message"], "That name can't be used.");
+
+    *files.refuse.lock().unwrap() = Some(Refused::Unavailable("answered 401".into()));
+    let down = send_file(&server, &sam, 5, "a.bin", 900_000_000).await;
+    assert_eq!(down.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(down.error(), problem::UNAVAILABLE);
+    assert!(!down.body["message"].as_str().unwrap().contains("401"));
+
+    // None of that used the day's allowance.
+    *files.refuse.lock().unwrap() = None;
+    assert_eq!(
+        send_file(&server, &sam, 5, "a.bin", 900_000_000)
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_backend_without_files_takes_none() {
+    let (server, fake) = setup();
+    let sam = person(&server, "sam@example.com").await;
+    fake.set(&[(&sam.uid6, "Sam", 5)]);
+    let none = send_file(&server, &sam, 5, "a.bin", 10).await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND);
 }

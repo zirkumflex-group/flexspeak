@@ -83,6 +83,25 @@ impl ApiError {
         )
     }
 
+    /// Zirkumflex Files couldn't be asked; `why` goes to the log, not to the caller.
+    pub fn files_unavailable(why: &str) -> Self {
+        tracing::warn!("Zirkumflex Files: {why}");
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            problem::UNAVAILABLE,
+            "Zirkumflex Files can't take files just now. Try again in a moment.",
+        )
+    }
+
+    /// The room for chat files is taken by files still being sent.
+    pub fn full() -> Self {
+        Self::new(
+            StatusCode::INSUFFICIENT_STORAGE,
+            problem::FULL,
+            "The room for chat files is taken by files still being sent. Try again later.",
+        )
+    }
+
     pub fn server() -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
