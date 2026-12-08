@@ -385,6 +385,13 @@ pub const SCENES: &[Scene] = &[
     ("chat-files-many", chat_files_many),
     ("chat-files-drop", chat_files_drop),
     ("chat-files-drop-light", chat_files_drop_light),
+    ("chat-file-cards", chat_file_cards),
+    ("chat-file-cards-light", chat_file_cards_light),
+    ("chat-file-code-open", chat_file_code_open),
+    ("chat-file-text", chat_file_text),
+    ("chat-file-text-light", chat_file_text_light),
+    ("chat-file-states", chat_file_states),
+    ("chat-file-viewer", chat_file_viewer),
     ("chat-mention-light", chat_mention_light),
     ("chat-mention-feed", chat_mention_feed),
     ("chat-drafts", chat_drafts),
@@ -1407,6 +1414,263 @@ fn chat_files_drop(s: &mut App) {
 fn chat_files_drop_light(s: &mut App) {
     chat_files_drop(s);
     s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// A file sent in chat, as its line reads, from `from` in the Lobby; returns its link's secret.
+fn file_line(s: &mut App, from: &str, name: &str, size: u64, time: &str, n: u32) -> String {
+    use chrono::TimeZone;
+    let token = format!("{:A<43}", format!("scene{n}"));
+    let link = format!("{}/share#{token}", crate::chat_preview::ORIGIN);
+    // A fixed day, so the shot doesn't change with the date it is taken on.
+    let expires = chrono::Local
+        .with_ymd_and_hms(2026, 12, 15, 12, 0, 0)
+        .single()
+        .map_or(0, |when| when.timestamp());
+    let text = crate::chat_files::message(name, size, &link, expires);
+    say(
+        s,
+        chat::Scope::Channel,
+        from == "Jan",
+        from,
+        "Lobby",
+        &text,
+        time,
+    );
+    token
+}
+
+/// A dusk over hills, drawn here: a screenshot someone sent.
+fn scene_picture(width: u32, height: u32) -> crate::chat_preview::Picture {
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    let mix = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+        let t = t.clamp(0.0, 1.0);
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ]
+    };
+    for y in 0..height {
+        for x in 0..width {
+            let (u, v) = (x as f32 / width as f32, y as f32 / height as f32);
+            let mut color = mix([38.0, 44.0, 102.0], [246.0, 158.0, 96.0], v / 0.62);
+            let (dx, dy) = (u - 0.68, (v - 0.5) * height as f32 / width as f32);
+            let sun = (dx * dx + dy * dy).sqrt();
+            if sun < 0.055 {
+                color = [255.0, 226.0, 168.0];
+            } else if sun < 0.12 {
+                color = mix(color, [255.0, 214.0, 150.0], (0.12 - sun) / 0.065 * 0.45);
+            }
+            let far = 0.56 + 0.05 * (u * 9.0).sin() + 0.03 * (u * 23.0 + 1.0).sin();
+            let near = 0.70 + 0.06 * (u * 5.0 + 2.0).sin() + 0.02 * (u * 31.0).sin();
+            if v > near {
+                color = mix([42.0, 30.0, 58.0], [22.0, 18.0, 34.0], (v - near) / 0.3);
+            } else if v > far {
+                color = mix([104.0, 74.0, 120.0], [70.0, 52.0, 96.0], (v - far) / 0.15);
+            }
+            rgba.extend([color[0] as u8, color[1] as u8, color[2] as u8, 255]);
+        }
+    }
+    crate::chat_preview::Picture {
+        width,
+        height,
+        rgba,
+    }
+}
+
+const SCENE_CODE: &str = "// raid_timer.rs: the pulls for tonight
+use std::time::Duration;
+
+pub struct Pull {
+    pub name: &'static str,
+    pub at: Duration,
+}
+
+pub const PULLS: [Pull; 3] = [
+    Pull { name: \"Left adds\", at: Duration::from_secs(45) },
+    Pull { name: \"Boss\", at: Duration::from_secs(120) },
+    Pull { name: \"Burn phase\", at: Duration::from_secs(300) },
+];
+
+/// The next pull after `after` into the fight.
+pub fn next(after: Duration) -> Option<&'static Pull> {
+    PULLS.iter().find(|pull| pull.at > after)
+}";
+
+const SCENE_MARKDOWN: &str = "# Raid night
+
+**Start:** 21:30 in *Raid night*, voice on.
+
+## Pulls
+1. Tank pulls left, we burn the adds
+2. Boss at two minutes: stack behind Ines
+3. Burn phase, everything on cooldown
+
+> Bring potions. We wipe without them.
+
+Route: https://www.example.org/raid";
+
+/// Files in the channel: a picture and a code file, as their cards show them.
+fn chat_file_cards(s: &mut App) {
+    use crate::chat_preview::{Body, Fetched};
+    chat_tabs(s);
+    let picture = file_line(s, "Mara", "dusk-over-the-hills.png", 1_840_000, "21:12", 1);
+    let code = file_line(s, "Ines", "raid_timer.rs", 612, "21:14", 2);
+    s.previews.show(
+        &picture,
+        Ok(Fetched {
+            name: "dusk-over-the-hills.png".into(),
+            size: 1_840_000,
+            expires_at: 0,
+            body: Body::Image {
+                thumbnail: scene_picture(480, 270),
+                natural: (1920, 1080),
+            },
+        }),
+    );
+    s.previews.show(
+        &code,
+        Ok(Fetched {
+            name: "raid_timer.rs".into(),
+            size: 612,
+            expires_at: 0,
+            body: Body::Text {
+                text: SCENE_CODE.into(),
+                cut: false,
+            },
+        }),
+    );
+    s.server_mut().chat.mark_seen(chat::Layout::Tabs);
+}
+
+fn chat_file_cards_light(s: &mut App) {
+    chat_file_cards(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// The code file shown whole.
+fn chat_file_code_open(s: &mut App) {
+    chat_file_cards(s);
+    s.previews.toggle(&format!("{:A<43}", "scene2"));
+}
+
+/// Notes in Markdown, rendered, and a zip's list of files.
+fn chat_file_text(s: &mut App) {
+    use crate::chat_preview::{Body, Fetched};
+    chat_tabs(s);
+    let notes = file_line(s, "Ines", "raid-notes.md", 284, "21:16", 3);
+    let mods = file_line(s, "Theo", "modpack-1.20.zip", 48_200_000, "21:18", 4);
+    s.previews.show(
+        &notes,
+        Ok(Fetched {
+            name: "raid-notes.md".into(),
+            size: 284,
+            expires_at: 0,
+            body: Body::Text {
+                text: SCENE_MARKDOWN.into(),
+                cut: false,
+            },
+        }),
+    );
+    let files = [
+        ("mods/fabric-api-0.92.2.jar", 2_140_000),
+        ("mods/sodium-0.5.8.jar", 1_020_000),
+        ("mods/iris-1.7.0.jar", 2_610_000),
+        ("mods/lithium-0.11.2.jar", 690_000),
+        ("config/sodium-options.json", 1_200),
+        ("shaderpacks/Complementary-r5.2.zip", 4_820_000),
+        ("resourcepacks/Faithful-32x.zip", 36_400_000),
+        ("README.txt", 2_300),
+    ];
+    s.previews.show(
+        &mods,
+        Ok(Fetched {
+            name: "modpack-1.20.zip".into(),
+            size: 48_200_000,
+            expires_at: 0,
+            body: Body::Zip {
+                files: files
+                    .iter()
+                    .map(|(name, size)| ((*name).to_owned(), *size))
+                    .collect(),
+                count: 14,
+            },
+        }),
+    );
+    s.server_mut().chat.mark_seen(chat::Layout::Tabs);
+}
+
+fn chat_file_text_light(s: &mut App) {
+    chat_file_text(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// A picture still loading, a file Files has let go, one with nothing to preview, and three
+/// downloads over the message box: on its way, saved, and failed.
+fn chat_file_states(s: &mut App) {
+    use crate::chat_preview::{Download, Failure, Saving};
+    use std::sync::{Arc, atomic::AtomicBool};
+    chat_tabs(s);
+    let loading = file_line(s, "Mara", "boss-kill.jpg", 3_400_000, "21:20", 5);
+    let gone = file_line(s, "Theo", "patch-day-vod.mp4", 812_000_000, "21:21", 6);
+    let setup = file_line(
+        s,
+        "Ines",
+        "Raid Helper Setup 2.4.exe",
+        18_300_000,
+        "21:22",
+        7,
+    );
+    s.previews.loading(&loading);
+    s.previews.show(&gone, Err(Failure::Gone));
+    let downloads = [
+        (
+            setup.clone(),
+            "Raid Helper Setup 2.4.exe",
+            7_100_000,
+            Saving::Running(Arc::new(AtomicBool::new(false))),
+        ),
+        (
+            format!("{:A<43}", "scene8"),
+            "raid-notes.md",
+            284,
+            Saving::Done,
+        ),
+        (
+            format!("{:A<43}", "scene9"),
+            "modpack-1.20.zip",
+            0,
+            Saving::Failed("Zirkumflex Files broke off.".into()),
+        ),
+    ];
+    for (token, name, got, state) in downloads {
+        let total = if name.ends_with(".exe") {
+            18_300_000
+        } else if name.ends_with(".zip") {
+            48_200_000
+        } else {
+            284
+        };
+        s.previews.show_download(
+            &token,
+            Download {
+                name: name.into(),
+                path: Some(format!("C:\\Users\\jan\\Downloads\\{name}").into()),
+                got,
+                total,
+                state,
+            },
+        );
+    }
+    s.server_mut().chat.mark_seen(chat::Layout::Tabs);
+}
+
+/// The picture shown full size over the window, once it has loaded.
+fn chat_file_viewer(s: &mut App) {
+    chat_file_cards(s);
+    let token = format!("{:A<43}", "scene1");
+    s.previews.open(&token);
+    s.previews.full(&token, Ok(scene_picture(1920, 1080)));
 }
 
 /// Settings › Chat with Clear History pressed once. History is low on the page, and the panel

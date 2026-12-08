@@ -54,7 +54,7 @@ In `apps/desktop/src/`:
 - `command_flow.rs`, `alerts.rs`: paced server commands and the notices (see [error handling](error-handling.md)).
 - `usage.rs`, `memory.rs`, `profiler.rs`, `connection_charts.rs`: process and connection metrics, allocation accounting and traces (see [statistics](statistics.md)).
 - `settings.rs`, `settings_sync.rs`, `shortcuts.rs`, `onboarding.rs`, `ts6_import.rs`: the settings file, sync through the backend, global shortcuts and setup.
-- `chat.rs`, `chat_store.rs`, `chat_share.rs`, `chat_files.rs`: the conversations, their file on this computer, the channel history shared through the backend, and the files sent in chat by way of Zirkumflex Files.
+- `chat.rs`, `chat_store.rs`, `chat_share.rs`, `chat_files.rs`, `chat_preview.rs`: the conversations, their file on this computer, the channel history shared through the backend, the files sent in chat by way of Zirkumflex Files, and the previews and downloads of files sent to you (drawn by `ui/file_card.rs`).
 - `diagnostics.rs`, `memory_log.rs`: the log file.
 - `updater.rs`, `install.rs`, `changelog.rs`, `resume.rs`: in-app updates and self-install (see [releases](releases.md)).
 - `monster.rs`, `monster/`, `backend_api.rs`: the Monster can collection and the calls to the backend.

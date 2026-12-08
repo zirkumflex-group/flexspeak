@@ -25,8 +25,12 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 # native-file-dialog: the system's own picker, for the files sent in chat.
 rune = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d", features = ["native-file-dialog"] }
 rune-fx = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
-# No default features: they are rune-kit's code highlighter (80 lexers), and nothing here draws code.
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d", default-features = false }
+# Markdown, and with it rune-kit's code highlighter (80 lexers): files sent in chat show
+# rendered Markdown and coloured code (src/chat_preview.rs).
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d", default-features = false, features = ["markdown"] }
+# Pictures sent in chat, decoded to thumbnails off the window's thread. The version and formats
+# rune-image already builds.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 # The video compositor and rune-fx need wgpu's types; the same version and features Rune already builds.
 # Cargo.lock holds wgpu, wgpu-core, wgpu-types and wgpu-naga-bridge at 30.0.1, the release Rune's
 # own lock file and its patched wgpu-hal and naga are on; after `cargo update`, put them back with
