@@ -23,10 +23,14 @@ RUN cd packages/backend \
     && cargo build --release --locked
 
 FROM debian:trixie-slim
+# The server's group is 10001 as well as its user: a host hands it a socket folder (the
+# WebQuery's, chat files') by giving the folder to group 10001, and `useradd --user-group`
+# alone picks a system group number instead.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --user-group --home-dir /data --shell /usr/sbin/nologin backend \
+    && groupadd --system --gid 10001 backend \
+    && useradd --system --uid 10001 --gid backend --home-dir /data --shell /usr/sbin/nologin backend \
     && mkdir /data \
     && chown backend:backend /data
 COPY --from=build /src/packages/backend/target/release/flexspeak-backend /usr/local/bin/flexspeak-backend
