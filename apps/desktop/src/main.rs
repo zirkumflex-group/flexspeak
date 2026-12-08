@@ -8,6 +8,7 @@ mod backend_api;
 mod changelog;
 mod chat;
 mod chat_files;
+mod chat_preview;
 mod chat_share;
 mod chat_store;
 mod client;
@@ -326,6 +327,9 @@ struct App {
     settings_sync_sent: Vec<settings_sync::Effect>,
     /// Which TeamSpeak server the backend keeps channel history for.
     chat_server: chat_share::Server,
+    /// Files sent in chat, on every server: their previews, downloads and the picture open
+    /// full size.
+    previews: chat_preview::Previews,
     /// The public key of the identity Flexspeak connects with, read once to tell whether the
     /// account has it linked; `Some(None)` when it couldn't be read.
     own_key: Option<Option<tsproto_types::crypto::EccKeyPubP256>>,
@@ -792,6 +796,21 @@ fn trace_message(message: &Message) {
             | Message::ChatFileProgress(..)
             | Message::ChatFileSent(..)
             | Message::ChatFileRoomReturned
+            // Links, file names, paths and contents, of files sent to you.
+            | Message::ChatPreviewSeen(_)
+            | Message::ChatPreviewFetched(..)
+            | Message::ChatPreviewOpen(_)
+            | Message::ChatPreviewFull(..)
+            | Message::ChatPreviewExpand(_)
+            | Message::ChatPreviewCopy(_)
+            | Message::ChatFileLink(_)
+            | Message::ChatDownload(_)
+            | Message::ChatDownloadOpened(..)
+            | Message::ChatDownloadTo(..)
+            | Message::ChatDownloadProgress(..)
+            | Message::ChatDownloaded(..)
+            | Message::ChatDownloadStop(_)
+            | Message::ChatDownloadReveal(_)
     );
     if quiet {
         return;
@@ -1518,6 +1537,35 @@ enum Message {
     ChatFileRetry(u64),
     /// Copies the link of a file whose line couldn't be posted.
     ChatFileCopy(u64),
+    /// A file's line in chat came on screen: its preview loads, unless it has.
+    ChatPreviewSeen(chat_preview::Shared),
+    /// A file's preview loaded, or didn't.
+    ChatPreviewFetched(String, Result<chat_preview::Fetched, chat_preview::Failure>),
+    /// Shows a picture sent in chat full size over the window.
+    ChatPreviewOpen(String),
+    /// The full-size picture loaded, or didn't.
+    ChatPreviewFull(String, Result<chat_preview::Picture, chat_preview::Failure>),
+    ChatPreviewClose,
+    /// Shows a text file's preview whole, or folds it again.
+    ChatPreviewExpand(String),
+    /// Copies the text a file's preview holds.
+    ChatPreviewCopy(String),
+    /// Opens a file's page on Zirkumflex Files in the browser.
+    ChatFileLink(String),
+    /// Download pressed on a file sent in chat: its link opens, for its name.
+    ChatDownload(chat_preview::Shared),
+    /// The link opened for a download, or didn't.
+    ChatDownloadOpened(String, Result<chat_preview::Grant, chat_preview::Failure>),
+    /// The save dialog answered: where to save the file, or nothing.
+    ChatDownloadTo(String, Option<PathBuf>),
+    /// How far a download got: bytes in so far, of the whole.
+    ChatDownloadProgress(String, u64, u64),
+    /// A download ended.
+    ChatDownloaded(String, Result<(), chat_preview::Failure>),
+    /// Stops a download, or takes a finished one off the list.
+    ChatDownloadStop(String),
+    /// Shows a saved file in its folder.
+    ChatDownloadReveal(String),
     CloseSettings,
     SettingsSearch(String),
     /// The mark on the row a search result opened has been up long enough.
@@ -1831,6 +1879,8 @@ impl App {
             #[cfg(test)]
             settings_sync_sent: Vec::new(),
             chat_server: chat_share::Server::default(),
+            // Screenshots and tests show what their scene gives them and load nothing.
+            previews: chat_preview::Previews::new(cfg!(test) || ui::snapping()),
             own_key: None,
             #[cfg(test)]
             chat_share_sent: Vec::new(),
@@ -4819,6 +4869,95 @@ impl App {
                     return Task::Copy(link.to_owned());
                 }
             }
+            Message::ChatPreviewSeen(shared) => {
+                let jobs = self.previews.seen(&shared, Instant::now());
+                return self.chat_preview_jobs(jobs);
+            }
+            Message::ChatPreviewFetched(token, result) => {
+                if let Err(failure) = &result {
+                    tracing::debug!(target: "flexspeak::chat", ?failure, "A chat file's preview didn't load");
+                }
+                let jobs = self.previews.fetched(&token, result, Instant::now());
+                return self.chat_preview_jobs(jobs);
+            }
+            Message::ChatPreviewOpen(token) => {
+                if self.previews.open(&token) && !self.previews.offline {
+                    return Task::perform(
+                        chat_preview::fetch_full(token.clone()),
+                        move |picture| Message::ChatPreviewFull(token, picture),
+                    );
+                }
+            }
+            Message::ChatPreviewFull(token, picture) => self.previews.full(&token, picture),
+            Message::ChatPreviewClose => self.previews.close(),
+            Message::ChatPreviewExpand(token) => self.previews.toggle(&token),
+            Message::ChatPreviewCopy(token) => {
+                if let Some(chat_preview::Preview::Ready(ready)) = self.previews.preview(&token)
+                    && let chat_preview::Shown::Text { text, .. } = &ready.body
+                {
+                    return Task::Copy(text.clone());
+                }
+            }
+            Message::ChatFileLink(link) => {
+                // Only Files' own pages, as the cards link.
+                if link.starts_with(&format!("{}/", chat_preview::ORIGIN)) {
+                    return Task::OpenUrl(link);
+                }
+            }
+            Message::ChatDownload(shared) => {
+                if self.previews.download(&shared) && !self.previews.offline {
+                    let token = shared.token;
+                    return Task::perform(chat_preview::open(token.clone()), move |grant| {
+                        Message::ChatDownloadOpened(token, grant)
+                    });
+                }
+            }
+            Message::ChatDownloadOpened(token, grant) => {
+                if let Some(name) = self.previews.opened(&token, grant) {
+                    return Task::SaveChatFile { token, name };
+                }
+            }
+            Message::ChatDownloadTo(token, path) => {
+                if let Some(path) = path.clone()
+                    && let Some((grant, stop)) = self.previews.save_to(&token, Some(path.clone()))
+                {
+                    return Task::stream(move |emit| {
+                        let progress = |got: u64, total: u64| {
+                            emit(Message::ChatDownloadProgress(token.clone(), got, total));
+                        };
+                        let saved = updater::block_on(async {
+                            Ok(chat_preview::save(&token, grant, &path, &stop, &progress).await)
+                        });
+                        Message::ChatDownloaded(
+                            token,
+                            saved.unwrap_or_else(|why| Err(chat_preview::Failure::Broken(why))),
+                        )
+                    });
+                }
+                if path.is_none() {
+                    let _ = self.previews.save_to(&token, None);
+                }
+            }
+            Message::ChatDownloadProgress(token, got, total) => {
+                self.previews.progress(&token, got, total);
+            }
+            Message::ChatDownloaded(token, result) => {
+                if let Err(failure) = &result {
+                    tracing::info!(target: "flexspeak::chat", ?failure, "A chat file's download failed");
+                }
+                let jobs = self.previews.saved(&token, result, Instant::now());
+                return self.chat_preview_jobs(jobs);
+            }
+            Message::ChatDownloadStop(token) => self.previews.stop(&token),
+            Message::ChatDownloadReveal(token) => {
+                if let Some(path) = self
+                    .previews
+                    .download_of(&token)
+                    .and_then(|download| download.path.clone())
+                {
+                    return Task::Reveal(path);
+                }
+            }
             Message::SettingsSearch(query) => {
                 if self.settings_page.is_some() {
                     self.settings_query = query;
@@ -7424,6 +7563,16 @@ impl App {
                 })
             }
         }
+    }
+
+    /// Loads these previews of files sent in chat, each on a worker of its own.
+    fn chat_preview_jobs(&self, jobs: Vec<chat_preview::Job>) -> Task {
+        Task::batch(jobs.into_iter().map(|job| {
+            let token = job.token.clone();
+            Task::perform(chat_preview::fetch(job), move |result| {
+                Message::ChatPreviewFetched(token, result)
+            })
+        }))
     }
 
     /// The backend answered a server's ask for room for one of its files.

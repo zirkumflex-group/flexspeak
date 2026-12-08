@@ -7,6 +7,7 @@
 mod can3d;
 mod charts;
 mod chat;
+mod file_card;
 mod footer;
 mod fx;
 mod home;
@@ -146,6 +147,16 @@ pub enum Task {
     Focus(Field),
     /// The system's file picker, for files to send in chat.
     PickFiles,
+    /// The system's save dialog for a file sent in chat, offering its name; the answer comes
+    /// back as `Message::ChatDownloadTo`.
+    SaveChatFile {
+        token: String,
+        name: String,
+    },
+    /// Opens a web address in the browser.
+    OpenUrl(String),
+    /// Shows a file selected in its folder.
+    Reveal(std::path::PathBuf),
     /// Blocking work for a worker thread; its message returns to the UI thread.
     Perform(Box<dyn FnOnce() -> Message + Send>),
     /// Blocking work for a worker thread that reports along the way: it gets a sender for
@@ -663,6 +674,39 @@ fn execute(s: &mut App, tx: &mut Tx, task: Task) {
                 ),
             });
         }
+        Task::SaveChatFile { token, name } => {
+            let options = rune::FileDialogOptions {
+                title: "Save File".into(),
+                directory: directories::UserDirs::new()
+                    .and_then(|dirs| dirs.download_dir().map(std::path::Path::to_path_buf)),
+                file_name: Some(name),
+                ..Default::default()
+            };
+            tx.save_file(options, move |s: &mut App, picked, tx| match picked {
+                Ok(path) => dispatch(s, tx, Message::ChatDownloadTo(token, path)),
+                Err(error) => {
+                    dispatch(s, tx, Message::ChatDownloadTo(token, None));
+                    dispatch(
+                        s,
+                        tx,
+                        Message::Alert(
+                            crate::alerts::Source::Chat,
+                            format!("The save dialog didn't open: {error}"),
+                        ),
+                    );
+                }
+            });
+        }
+        Task::OpenUrl(url) => {
+            if let Err(error) = tx.open_url(&url) {
+                tracing::info!(target: "flexspeak::ui", %error, "a link didn't open");
+            }
+        }
+        Task::Reveal(path) => {
+            if let Err(error) = tx.reveal_path(&path) {
+                tracing::info!(target: "flexspeak::ui", %error, "a folder didn't open");
+            }
+        }
         Task::Focus(Field::ChannelPassword) => s.ui.channel_password.focused = true,
         Task::Focus(Field::PokeMessage) => s.ui.poke_message.focused = true,
         Task::Focus(Field::ModerationReason) => s.ui.moderation_reason.focused = true,
@@ -769,7 +813,7 @@ fn setup(s: &mut App, waker: Waker) {
 }
 
 /// Sampling timers and video frame bookkeeping. True only when something visible changed.
-fn poll(s: &mut App, _: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     crate::window_icon::apply();
     crate::window_place::apply();
     let mut changed = false;
@@ -849,6 +893,16 @@ fn poll(s: &mut App, _: f64, tx: &mut Tx) -> bool {
     }
     // One-off failures fade on their own.
     changed |= s.alerts.expire(now);
+    // Previews of files sent in chat wait while Files is busy, or its claims are spent.
+    let jobs = s.previews.due(now);
+    if !jobs.is_empty() {
+        let task = s.chat_preview_jobs(jobs);
+        execute(s, tx, task);
+    }
+    // The full-size picture's zoom glides between steps.
+    if s.previews.viewer.is_some() && s.previews.zoom.gliding() {
+        changed |= s.previews.zoom.poll(clock, tx);
+    }
     // So does a chat pop-up, unless the pointer is holding it.
     if !s.ui.chat_toast_hover
         && s.ui
@@ -1144,6 +1198,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     // Over Settings, so a problem there shows; under any dialog, whose scrim covers it too.
     layer.extend(notices::stack(s, &t));
     modals::build(s, &t, k, &mut layer);
+    // Over everything: a picture from chat, full size.
+    layer.extend(file_card::viewer(s, &t, k, reduced));
     let base = el()
         .key("window")
         .w_full()

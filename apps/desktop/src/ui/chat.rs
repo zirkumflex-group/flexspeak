@@ -17,9 +17,10 @@ use rune_kit::{Kit, MenuItem, context_menu};
 use super::home::tile_colour;
 use super::theme::{Theme, motion, radius, shadow, size, ty};
 use super::widgets::{Variant, button, divider, icon_button, meter};
-use super::{ChatToast, RailPeek, dispatch, icons, notices, send};
+use super::{ChatToast, RailPeek, dispatch, file_card, icons, notices, send};
 use crate::chat::{self, Action, Entry, Filter, Kind, Layout, Scope, TabBar};
 use crate::chat_files::{self, Outgoing};
+use crate::chat_preview::{Previews, Shared};
 use crate::{App, Message};
 
 /// The window has to be this wide to dock the column; narrower, it peeks over the stage.
@@ -273,8 +274,17 @@ fn day_line(t: &Theme, day: chrono::NaiveDate, today: chrono::NaiveDate) -> El {
         .child(rule())
 }
 
-/// One line of the history. `me` is your name, to mark where a line that names you does.
-fn line(t: &Theme, entry: &Entry, layout: Layout, here: u64, me: &str) -> El {
+/// One line of the history. `me` is your name, to mark where a line that names you does. A
+/// file's line draws as its card where `previews` are given; samples draw it as text.
+fn line(
+    t: &Theme,
+    k: &Kit,
+    entry: &Entry,
+    layout: Layout,
+    here: u64,
+    me: &str,
+    previews: Option<&Previews>,
+) -> El {
     if entry.kind == Kind::Poke {
         return poke_line(t, entry);
     }
@@ -315,9 +325,13 @@ fn line(t: &Theme, entry: &Entry, layout: Layout, here: u64, me: &str) -> El {
         .items_start()
         .child(avatar(&entry.from, 26.0))
         .child(col().grow(1.0).min_w(0.0).gap(1.0).child(meta).child(
-            match crate::monster::Unboxed::parse(&entry.text) {
-                Some(unboxed) => super::monster::unboxed_card(t, &unboxed),
-                None => body(t, &entry.text, t.text, if entry.mention { me } else { "" }),
+            match (
+                crate::monster::Unboxed::parse(&entry.text),
+                previews.zip(Shared::parse(&entry.text)),
+            ) {
+                (Some(unboxed), _) => super::monster::unboxed_card(t, &unboxed),
+                (None, Some((previews, shared))) => file_card::card(t, k, previews, &shared),
+                (None, None) => body(t, &entry.text, t.text, if entry.mention { me } else { "" }),
             },
         ));
     // In the feed a private line sits on a tint, so it can't pass for channel talk. A line
@@ -1762,6 +1776,7 @@ fn panel(s: &App, t: &Theme, k: &Kit, docked: bool) -> El {
             layout,
             today,
             t,
+            s.previews.version,
         ),
         || {
             // Tabs' All tab draws lines as the feed does, each tagged with where it went.
@@ -1782,7 +1797,15 @@ fn panel(s: &App, t: &Theme, k: &Kit, docked: bool) -> El {
                     day = entry.day;
                     lines.push(day_line(t, day, today));
                 }
-                lines.push(line(t, entry, style, chat.here, &chat.me));
+                lines.push(line(
+                    t,
+                    k,
+                    entry,
+                    style,
+                    chat.here,
+                    &chat.me,
+                    Some(&s.previews),
+                ));
             }
             history(
                 t,
@@ -1816,6 +1839,7 @@ fn panel(s: &App, t: &Theme, k: &Kit, docked: bool) -> El {
                 .children(fresh(s, t, layout)),
         )
         .children(uploads(s, t, k))
+        .children(file_card::downloads(s, t))
         .child(composer(s, t, k, &head));
     if !s.server().files_ready {
         return panel;
@@ -2303,7 +2327,7 @@ fn sample(t: &Theme, k: &Kit, layout: Layout, tab_bar: TabBar) -> El {
             // Enough to show one of each kind of tag.
             Layout::Feed => matches!(entry.id, 1 | 3 | 4),
         })
-        .map(|entry| line(t, entry, layout, 0, ""))
+        .map(|entry| line(t, k, entry, layout, 0, "", None))
         .collect();
     let mut to = recipient(t, &head);
     if layout == Layout::Feed {
