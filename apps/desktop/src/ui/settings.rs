@@ -1667,7 +1667,7 @@ fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
         Section::boxed(
             "chat-history",
             "History",
-            "chat history keep save store saved messages restart clear delete forget private database",
+            "chat history keep save store saved messages restart clear delete forget private database share shared account",
             vec![
                 item("Keep chat history", 
                     "keep chat history save messages restart",
@@ -1690,7 +1690,28 @@ fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
                         ),
                     ),
                 ),
-                item("Saved conversations", 
+                item("Share channel history",
+                    "share shared channel history account server joined before earlier",
+                    form_row(
+                        t,
+                        "Share channel history",
+                        Some("On your account's TeamSpeak server, a channel shows what was said there in the last 30 days, and what is said while you're there is kept for whoever joins later."),
+                        switch(
+                            "chat-history-share",
+                            "Share channel history",
+                            options.shared_history,
+                            true,
+                            k,
+                            |s, shared_history| {
+                                Message::Chat(crate::chat::Action::Options(crate::settings::Chat {
+                                    shared_history,
+                                    ..s.chat_options
+                                }))
+                            },
+                        ),
+                    ),
+                ),
+                item("Saved conversations",
                     "clear chat history delete forget messages",
                     form_row(
                         t,
@@ -1718,7 +1739,7 @@ fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
         )
         .note(group_note(
             t,
-            "Kept in chat.db beside the settings file, as plain text like your settings. Nothing is sent anywhere.",
+            "Kept in chat.db beside the settings file, as plain text like your settings. Shared channel history is kept by your account's server instead. Private messages and pokes never leave this computer.",
         )),
         Section::boxed(
             "chat-hidden",

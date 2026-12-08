@@ -1,8 +1,10 @@
 //! Chat history on disk, so conversations come back after a restart.
 //!
-//! One SQLite file beside the settings file holds every server's lines, filed under the address
-//! it was connected by. Nothing leaves this computer, and the text is stored as plainly as the
-//! settings are; Settings › Chat turns keeping it off and clears it.
+//! One SQLite file beside the settings file holds every server's lines, filed under the server's
+//! own identity. The file stays on this computer, and the text is stored as plainly as the
+//! settings are; Settings › Chat turns keeping it off and clears it. Lines read back from the
+//! shared channel history (`chat_share`) aren't stored here: the backend keeps those, and the
+//! next visit reads them again.
 
 use std::path::Path;
 
@@ -265,6 +267,7 @@ mod tests {
                 scope,
                 own: false,
                 sender: 0,
+                uid: String::new(),
                 from: from.into(),
                 peer: from.into(),
                 text: text.into(),

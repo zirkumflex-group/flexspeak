@@ -47,6 +47,20 @@ pub fn uid_key(uid: &[u8]) -> String {
     uid.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// A uid as a server writes it: the base64 it was sent in. [`uid_key`] is this app's own form.
+pub fn uid_text(uid: &[u8]) -> String {
+    use base64::prelude::*;
+    BASE64_STANDARD.encode(uid)
+}
+
+/// A public key's uid as TeamSpeak 6 writes it: base64 of the SHA-256 of the key as TeamSpeak
+/// writes that. TeamSpeak 3 uses the SHA-1 (`EccKeyPubP256::get_uid`).
+pub fn uid6(key: &tsproto_types::crypto::EccKeyPubP256) -> String {
+    use base64::prelude::*;
+    use sha2::Digest;
+    BASE64_STANDARD.encode(sha2::Sha256::digest(key.to_ts().as_bytes()))
+}
+
 /// Tells one identity from another in a number, for [`hub::Playback::who`].
 fn uid_hash(uid: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -415,6 +429,8 @@ pub struct Snapshot {
     /// The server's own identity, as TeamSpeak 3 writes a uid (base64 of the SHA-1 of its
     /// public key): the same whichever address it was reached by.
     pub server_uid: String,
+    /// The same identity as TeamSpeak 6 writes it ([`uid6`]).
+    pub server_uid6: String,
     pub server_version: String,
     pub channels: Vec<Channel>,
     pub current: Option<Channel>,
@@ -1137,6 +1153,7 @@ fn snapshot(connection: &Connection, hide_system: bool) -> Result<Snapshot> {
     Ok(Snapshot {
         server: state.server.name.clone(),
         server_uid: state.server.public_key.get_uid(),
+        server_uid6: uid6(&state.server.public_key),
         server_version: state.server.version.clone(),
         channels,
         current,
@@ -1789,7 +1806,11 @@ async fn run_connection(
                                     ),
                                     tsclientlib::MessageTarget::Client(_) => (crate::chat::Scope::Private(sender), from.clone()),
                                 };
-                                let _ = events.try_send(Event::Chat(crate::chat::Incoming { scope, own, sender: invoker.id.0, from, peer, text: message.clone() }));
+                                // The writer's uid as the server wrote it, for shared channel history.
+                                let uid = invoker.uid.as_ref()
+                                    .or_else(|| state.clients.get(&invoker.id).and_then(|client| client.uid.as_ref()))
+                                    .map_or_else(String::new, |uid| uid_text(&uid.0));
+                                let _ = events.try_send(Event::Chat(crate::chat::Incoming { scope, own, sender: invoker.id.0, uid, from, peer, text: message.clone() }));
                                 continue;
                             }
                             if let BookEvent::PropertyAdded { id: PropertyId::ConnectionClientData(id), .. }
@@ -2238,6 +2259,20 @@ pub fn probe(address: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_uid_as_teamspeak_6_writes_it() {
+        use base64::prelude::*;
+        use sha2::Digest;
+        let key = tsclientlib::Identity::create().key().to_pub();
+        let uid = uid6(&key);
+        assert_eq!(uid.len(), 44);
+        assert_eq!(
+            BASE64_STANDARD.decode(&uid).unwrap(),
+            sha2::Sha256::digest(key.to_ts().as_bytes()).to_vec()
+        );
+        assert_ne!(uid, key.get_uid(), "not TeamSpeak 3's");
+    }
 
     #[test]
     fn a_stats_request_is_done_once_both_questions_are_settled() {

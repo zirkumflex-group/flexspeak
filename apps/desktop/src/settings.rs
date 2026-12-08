@@ -233,6 +233,10 @@ pub struct Chat {
     pub tab_bar: crate::chat::TabBar,
     /// Messages and pokes are kept in `chat.db` beside this file and come back after a restart.
     pub history: bool,
+    /// On the TeamSpeak server your account's backend keeps channel history for, what is said
+    /// in your channel is sent there, and what was said before you came is read back
+    /// (`chat_share`).
+    pub shared_history: bool,
 }
 
 impl Default for Chat {
@@ -245,6 +249,7 @@ impl Default for Chat {
             hide_while_watching: false,
             tab_bar: crate::chat::TabBar::Scroll,
             history: true,
+            shared_history: true,
         }
     }
 }

@@ -2,7 +2,9 @@
 //!
 //! TeamSpeak sends text to one of three places. Both layouts read the same history: Tabs shows
 //! one conversation at a time, One Feed shows them all with each line tagged by where it went.
-//! Nothing is saved; a server keeps no history either, so it lasts as long as the connection.
+//! A TeamSpeak server keeps no history: `chat_store` keeps it on this computer, and on the
+//! server the backend names, `chat_share` brings back what was said in a channel before you
+//! came in.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -24,6 +26,12 @@ const ECHO_WAIT: Duration = Duration::from_secs(2);
 const ECHO_LATE: Duration = Duration::from_secs(60);
 /// Longer incoming text is cut here.
 const MAX_RECEIVED: usize = 4096;
+/// The most lines one read of the backend's channel history brings in: as many as a
+/// conversation brings back from disk, so a long channel doesn't push the others out.
+const MERGED: usize = 200;
+/// How far apart, in seconds, a line read from the backend and one seen said here may be and
+/// still be the same line: the backend dates lines by its own clock, this computer by its own.
+const SAME_LINE_SECONDS: i64 = 120;
 
 /// How the chat column lays conversations out (Settings › Chat).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -147,6 +155,46 @@ pub struct Entry {
     pub at: i64,
     /// Someone else's channel or server line that names you (`mentions`).
     pub mention: bool,
+    /// A channel line's place in the channel history the backend keeps.
+    pub kept: Kept,
+}
+
+/// Where a channel line stands with the channel history the backend keeps (`chat_share`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Kept {
+    /// Not there, or not known to be.
+    #[default]
+    No,
+    /// Sent to be kept under this key; the backend hasn't answered yet.
+    Sending(u128),
+    /// Kept there under this number.
+    Yes(i64),
+    /// Read from there: said before you came in. It isn't saved on this computer, which reads it
+    /// again next time, and it was never unread.
+    Read(i64),
+}
+
+impl Kept {
+    /// Its number in the backend's history, once known.
+    pub fn number(self) -> Option<i64> {
+        match self {
+            Self::Yes(number) | Self::Read(number) => Some(number),
+            Self::No | Self::Sending(_) => None,
+        }
+    }
+}
+
+/// A line the backend kept, for [`Chat::merge_kept`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptLine {
+    pub number: i64,
+    /// When it was said, in Unix milliseconds by the backend's clock.
+    pub at_ms: i64,
+    /// You wrote it.
+    pub own: bool,
+    pub from: String,
+    /// As the server sent it, BBCode and all.
+    pub text: String,
 }
 
 /// A message as the connection reports it.
@@ -156,6 +204,8 @@ pub struct Incoming {
     pub own: bool,
     /// The writer's client id on the server, for their row in the channel tree.
     pub sender: u16,
+    /// The writer's uid as the server wrote it (base64); empty when it didn't say.
+    pub uid: String,
     pub from: String,
     /// The other person's name, for a private message.
     pub peer: String,
@@ -251,6 +301,9 @@ pub struct Chat {
     saved: u64,
     /// The history on disk has been brought back, so a reconnect doesn't bring it twice.
     restored: bool,
+    /// The first line since you came into the channel you're in: what was said there from then
+    /// on, you saw said.
+    visit: u64,
 }
 
 /// A message on its way to the server.
@@ -316,6 +369,7 @@ impl Chat {
             return;
         }
         let left = std::mem::replace(&mut self.here, id);
+        self.visit = self.next;
         // What is unread stays with the channel it was said in: the one you left keeps its
         // count on its own tab, and one you come back to brings its count to the channel tab.
         for (scope, _) in &mut self.unread {
@@ -528,6 +582,7 @@ impl Chat {
             day: now.date_naive(),
             at: now.timestamp(),
             mention,
+            kept: Kept::No,
         });
         self.next += 1;
         self.version += 1;
@@ -541,14 +596,131 @@ impl Chat {
         self.saved < self.next
     }
 
-    /// The lines not yet in the history on disk, each handed out once.
+    /// The lines not yet in the history on disk, each handed out once. Lines read from the
+    /// backend's channel history aren't saved here: they are read from there again.
     pub fn unsaved(&mut self) -> Vec<Entry> {
         let from = std::mem::replace(&mut self.saved, self.next);
         self.entries
             .iter()
-            .filter(|entry| entry.id >= from)
+            .filter(|entry| entry.id >= from && !matches!(entry.kept, Kept::Read(_)))
             .cloned()
             .collect()
+    }
+
+    /// The line `id` was sent to the backend's channel history under `key`.
+    pub fn sending(&mut self, id: u64, key: u128) {
+        if let Some(entry) = self.entries.iter_mut().rev().find(|entry| entry.id == id) {
+            entry.kept = Kept::Sending(key);
+        }
+    }
+
+    /// The backend answered for the line sent under `key`: it keeps it under `number`, or
+    /// doesn't keep it.
+    pub fn kept(&mut self, key: u128, number: Option<i64>) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.kept == Kept::Sending(key))
+        {
+            entry.kept = number.map_or(Kept::No, Kept::Yes);
+        }
+    }
+
+    /// Brings in what the backend kept of the channel you're in (`room`, called `name`), oldest
+    /// first: what was said there before you came in, placed by when it was said and ahead of
+    /// anything said since you came. A line you saw said is matched rather than added again,
+    /// each at most once, so something said twice stays twice. None of it is unread or saved
+    /// on this computer. Answers how many lines it added.
+    pub fn merge_kept(&mut self, room: u64, name: &str, lines: Vec<KeptLine>) -> usize {
+        let skip = lines.len().saturating_sub(MERGED);
+        let mut added: Vec<Entry> = Vec::new();
+        for line in lines.into_iter().skip(skip) {
+            let text = plain(&line.text);
+            if text.is_empty()
+                || self
+                    .entries
+                    .iter()
+                    .any(|entry| entry.kept.number() == Some(line.number))
+            {
+                continue;
+            }
+            let at = line.at_ms.div_euclid(1000);
+            // A line seen said here: the same writer and words, at about the same time. The
+            // nearest in time is the one.
+            let seen = self
+                .entries
+                .iter_mut()
+                .filter(|entry| {
+                    entry.scope == Scope::Channel
+                        && entry.room == room
+                        && entry.kind == Kind::Message
+                        && entry.kept.number().is_none()
+                        && (entry.from == line.from || (entry.own && line.own))
+                        && entry.text == text
+                        && (entry.at - at).abs() <= SAME_LINE_SECONDS
+                })
+                .min_by_key(|entry| (entry.at - at).abs());
+            if let Some(entry) = seen {
+                entry.kept = Kept::Yes(line.number);
+                continue;
+            }
+            let when = Local
+                .timestamp_millis_opt(line.at_ms)
+                .single()
+                .unwrap_or_else(Local::now);
+            let mention = self.names_me(&Scope::Channel, Kind::Message, line.own, &text);
+            added.push(Entry {
+                id: 0,
+                scope: Scope::Channel,
+                kind: Kind::Message,
+                own: line.own,
+                from: line.from,
+                place: name.to_owned(),
+                room,
+                text,
+                time: when.format("%H:%M").to_string(),
+                day: when.date_naive(),
+                at,
+                mention,
+                kept: Kept::Read(line.number),
+            });
+        }
+        let count = added.len();
+        if count == 0 {
+            return 0;
+        }
+        if !self.rooms.iter().any(|known| known.id == room) {
+            self.rooms.push(Room {
+                id: room,
+                name: name.to_owned(),
+            });
+        }
+        let visit = self.visit;
+        let mut added = added.into_iter().peekable();
+        for entry in std::mem::take(&mut self.entries) {
+            // Whatever the clocks say, what was said before you came goes ahead of what you saw.
+            let seen_here = entry.scope == Scope::Channel
+                && entry.room == room
+                && entry.id >= visit
+                && !matches!(entry.kept, Kept::Read(_));
+            while let Some(mut line) = added.next_if(|line| seen_here || line.at < entry.at) {
+                line.id = self.next;
+                self.next += 1;
+                self.entries.push_back(line);
+            }
+            self.entries.push_back(entry);
+        }
+        for mut line in added {
+            line.id = self.next;
+            self.next += 1;
+            self.entries.push_back(line);
+        }
+        while self.entries.len() > LIMIT {
+            self.entries.pop_front();
+        }
+        self.version += 1;
+        count
     }
 
     /// Whether the history on disk still has to be brought back for this connection.
@@ -563,6 +735,11 @@ impl Chat {
             return;
         }
         let fresh: Vec<Entry> = self.entries.drain(..).collect();
+        // Lines are numbered again below; the stay in this channel still starts at its first.
+        let visit = fresh
+            .iter()
+            .position(|entry| entry.id >= self.visit)
+            .unwrap_or(fresh.len());
         for line in history.lines {
             let tab = match &line.scope {
                 Scope::Channel => Scope::Past(line.room),
@@ -598,11 +775,13 @@ impl Chat {
                 day: when.date_naive(),
                 at: line.at,
                 mention,
+                kept: Kept::No,
             });
             self.next += 1;
         }
         // What was said since connecting keeps its place after the history, still unsaved.
         self.saved = self.next;
+        self.visit = self.next + visit as u64;
         for mut entry in fresh {
             entry.id = self.next;
             self.next += 1;
@@ -1059,6 +1238,7 @@ pub fn demo() -> Vec<Entry> {
         day: NaiveDate::default(),
         at: 0,
         mention: false,
+        kept: Kept::No,
     };
     vec![
         line(
@@ -1128,6 +1308,7 @@ mod tests {
             scope,
             own: false,
             sender: 0,
+            uid: String::new(),
             from: from.to_owned(),
             text: text.to_owned(),
         }
@@ -1587,5 +1768,161 @@ mod tests {
         assert_eq!(initial(" mara"), "M");
         assert_eq!(initial("[TAG] theo"), "T");
         assert_eq!(initial("…"), "?");
+    }
+
+    /// A line the backend kept, said `ago` seconds before now by its clock.
+    fn kept_line(number: i64, ago: i64, from: &str, text: &str) -> KeptLine {
+        KeptLine {
+            number,
+            at_ms: (Local::now().timestamp() - ago) * 1000,
+            own: false,
+            from: from.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    fn texts(chat: &Chat) -> Vec<&str> {
+        chat.entries().map(|entry| entry.text.as_str()).collect()
+    }
+
+    #[test]
+    fn lines_said_before_you_came_go_ahead_of_what_you_saw() {
+        let mut chat = Chat::default();
+        chat.enter(5, "Lobby");
+        chat.receive(incoming(Scope::Server, "Lukas", "restart at 4"), "Lobby");
+        chat.receive(incoming(Scope::Channel, "Theo", "hi"), "Lobby");
+        let version = chat.version;
+        let added = chat.merge_kept(
+            5,
+            "Lobby",
+            vec![
+                kept_line(1, 3600, "Ada", "[b]an hour ago[/b]"),
+                // The backend's clock runs ahead: still before what you saw.
+                KeptLine {
+                    own: true,
+                    ..kept_line(2, -600, "Me", "just before")
+                },
+            ],
+        );
+        assert_eq!(added, 2);
+        assert!(chat.version > version);
+        assert_eq!(
+            texts(&chat),
+            ["an hour ago", "restart at 4", "just before", "hi"]
+        );
+        let read: Vec<_> = chat
+            .entries()
+            .filter(|entry| matches!(entry.kept, Kept::Read(_)))
+            .collect();
+        assert_eq!((read[0].place.as_str(), read[0].room), ("Lobby", 5));
+        assert!(read[1].own, "your own line is yours");
+        assert_eq!(
+            chat.shown(Layout::Tabs).len(),
+            3,
+            "the channel tab shows them"
+        );
+        // Neither unread nor saved on this computer.
+        assert_eq!(chat.unread(&Scope::Channel), 0);
+        let saved: Vec<_> = chat.unsaved().into_iter().map(|entry| entry.text).collect();
+        assert_eq!(saved, ["restart at 4", "hi"]);
+    }
+
+    #[test]
+    fn a_line_you_saw_said_isnt_added_again_and_twice_stays_twice() {
+        let mut chat = Chat::default();
+        chat.enter(5, "Lobby");
+        chat.receive(incoming(Scope::Channel, "Theo", "gg"), "Lobby");
+        chat.receive(incoming(Scope::Channel, "Theo", "gg"), "Lobby");
+        let lines = vec![
+            kept_line(1, 30, "Theo", "gg"),
+            kept_line(2, 0, "Theo", "gg"),
+            kept_line(3, 0, "Theo", "gg"),
+        ];
+        // Two of them were seen here; the third was said once more before you came.
+        assert_eq!(chat.merge_kept(5, "Lobby", lines.clone()), 1);
+        assert_eq!(texts(&chat), ["gg", "gg", "gg"]);
+        // Read again, nothing is added: every line has its number now.
+        assert_eq!(chat.merge_kept(5, "Lobby", lines), 0);
+        assert_eq!(chat.entries().count(), 3);
+        // Another channel's lines with the same words are its own.
+        chat.enter(6, "Games");
+        assert_eq!(
+            chat.merge_kept(6, "Games", vec![kept_line(4, 0, "Theo", "gg")]),
+            1
+        );
+    }
+
+    #[test]
+    fn a_line_sent_to_be_kept_takes_the_number_it_was_kept_under() {
+        let mut chat = Chat::default();
+        chat.enter(5, "Lobby");
+        let id = chat
+            .receive(incoming(Scope::Channel, "Theo", "hello"), "Lobby")
+            .unwrap()
+            .id;
+        chat.sending(id, 77);
+        assert_eq!(chat.entries().last().unwrap().kept, Kept::Sending(77));
+        chat.kept(77, Some(9));
+        assert_eq!(chat.entries().last().unwrap().kept, Kept::Yes(9));
+        // Renamed since, they're still the same line by its number.
+        assert_eq!(
+            chat.merge_kept(5, "Lobby", vec![kept_line(9, 0, "Theodor", "hello")]),
+            0
+        );
+        let id = chat
+            .receive(incoming(Scope::Channel, "Theo", "again"), "Lobby")
+            .unwrap()
+            .id;
+        chat.sending(id, 78);
+        chat.kept(78, None);
+        assert_eq!(chat.entries().last().unwrap().kept, Kept::No);
+    }
+
+    #[test]
+    fn the_order_is_the_same_after_a_restart() {
+        let lines = vec![
+            kept_line(1, 7200, "Ada", "before"),
+            kept_line(2, 0, "Theo", "hi"),
+        ];
+        let mut first = Chat::default();
+        first.enter(5, "Lobby");
+        first.receive(incoming(Scope::Channel, "Theo", "hi"), "Lobby");
+        first.merge_kept(5, "Lobby", lines.clone());
+        assert_eq!(texts(&first), ["before", "hi"]);
+
+        // What the disk kept comes back, and the backend's lines are read again.
+        let stored = first
+            .unsaved()
+            .into_iter()
+            .map(|entry| crate::chat_store::Stored {
+                scope: entry.scope,
+                kind: entry.kind,
+                own: entry.own,
+                from: entry.from,
+                place: entry.place,
+                room: entry.room,
+                text: entry.text,
+                at: entry.at,
+            })
+            .collect();
+        let mut second = Chat::default();
+        second.enter(5, "Lobby");
+        second.restore(crate::chat_store::Loaded {
+            lines: stored,
+            closed: vec![],
+        });
+        assert_eq!(second.merge_kept(5, "Lobby", lines), 1);
+        assert_eq!(texts(&second), ["before", "hi"]);
+    }
+
+    #[test]
+    fn one_read_brings_in_a_conversations_worth() {
+        let mut chat = Chat::default();
+        chat.enter(5, "Lobby");
+        let lines = (0..MERGED as i64 + 50)
+            .map(|n| kept_line(n, 1000 - n, "Ada", &format!("line {n}")))
+            .collect();
+        assert_eq!(chat.merge_kept(5, "Lobby", lines), MERGED);
+        assert_eq!(chat.entries().next().unwrap().text, "line 50", "the newest");
     }
 }

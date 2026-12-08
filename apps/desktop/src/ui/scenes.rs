@@ -388,8 +388,10 @@ pub const SCENES: &[Scene] = &[
     ("chat-grouped-history-unread", chat_grouped_history_unread),
     ("chat-restored", chat_restored),
     ("chat-restored-feed", chat_restored_feed),
+    ("chat-shared-history", chat_shared_history),
     ("settings-chat-history", settings_chat_history),
     ("settings-chat", settings_chat),
+    ("settings-chat-light", settings_chat_light),
     ("setup-chat", setup_chat),
     ("setup-shortcuts", setup_shortcuts),
     ("setup-account", setup_account),
@@ -1263,15 +1265,59 @@ fn chat_restored_feed(s: &mut App) {
     s.chat_options.layout = chat::Layout::Feed;
 }
 
-/// Settings › Chat with Clear History pressed once. History is low on the page; at
-/// `--size 1180x1300` the armed button shows at the panel's foot.
+/// On the server the backend keeps channel history for, the Lobby shows what was said there
+/// last night, read back after you came in, above what you saw said since.
+fn chat_shared_history(s: &mut App) {
+    connected(s);
+    let midnight = chrono::Local::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|time| time.and_local_timezone(chrono::Local).single())
+        .map_or(0, |time| time.timestamp());
+    s.server_mut().chat.enter(1, "Lobby");
+    say(
+        s,
+        chat::Scope::Channel,
+        false,
+        "Theo",
+        "Lobby",
+        "morning! still on for tonight?",
+        "09:12",
+    );
+    let kept = |number: i64, own: bool, from: &str, text: &str, before: i64| chat::KeptLine {
+        number,
+        at_ms: (midnight - before * 60) * 1000,
+        own,
+        from: from.into(),
+        text: text.into(),
+    };
+    s.server_mut().chat.merge_kept(
+        1,
+        "Lobby",
+        vec![
+            kept(1, false, "Mara", "anyone up for a round tomorrow?", 150),
+            kept(2, false, "Theo", "after 8, I'm in", 148),
+            kept(3, true, "Jan", "same, see you then", 146),
+        ],
+    );
+}
+
+/// Settings › Chat with Clear History pressed once. History is low on the page, and the panel
+/// stops growing at 800 points, so snap it with a `--script` that wheels the page down:
+/// `[{"type": "wheel", "key": "settings-body-Chat", "dy": -3000}]`.
 fn settings_chat_history(s: &mut App) {
     settings_chat(s);
     s.ui.chat_clear_armed = true;
 }
 
+/// Settings › Chat; the same script shows its History section.
 fn settings_chat(s: &mut App) {
     settings_at(s, SettingsPage::Chat);
+}
+
+fn settings_chat_light(s: &mut App) {
+    settings_chat(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 fn setup_chat(s: &mut App) {
