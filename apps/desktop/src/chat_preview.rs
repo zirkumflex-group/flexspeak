@@ -400,12 +400,12 @@ pub struct Previews {
     seen: u64,
     pub viewer: Option<Viewer>,
     pub zoom: rune_kit::ImageZoom,
-    /// Loads nothing: screenshots and tests.
+    /// Loads nothing: tooling runs (screenshots, scenes) and tests.
     pub offline: bool,
 }
 
 impl Previews {
-    /// Previews that load nothing when `offline`: screenshots and tests.
+    /// Previews that load nothing when `offline`: tooling runs (screenshots, scenes) and tests.
     pub fn new(offline: bool) -> Self {
         Self {
             offline,

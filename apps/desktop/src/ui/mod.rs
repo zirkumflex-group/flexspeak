@@ -1335,6 +1335,14 @@ pub fn snapping() -> bool {
     *SNAP.get_or_init(|| std::env::args().any(|arg| arg == "--snap"))
 }
 
+/// This run is Rune's tooling (`--snap`, `--scene`, `--tree`, …), beside the real client. Its
+/// state is often a made-up scene, so it writes none of the client's files and fetches no
+/// file a scene's made-up link names.
+pub fn tooling() -> bool {
+    static TOOLING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TOOLING.get_or_init(|| std::env::args().skip(1).any(|arg| is_tool_flag(&arg)))
+}
+
 /// The window size a headless run asks for with `--size WxH`, so a single frame lays out
 /// against it before any layout has reported the real size.
 pub fn requested_size() -> Option<(f32, f32)> {

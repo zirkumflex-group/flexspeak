@@ -151,7 +151,7 @@ fn main() -> anyhow::Result<()> {
         None => {}
     }
     // Previews and other tools run beside the real client, so only the client itself is single.
-    let tool = args.iter().any(|arg| ui::is_tool_flag(arg));
+    let tool = ui::tooling();
     if !tool {
         // A second launch brings the running window forward, from the tray too, and ends.
         if !rune::single_instance("io.venator.flexspeak") {
@@ -1886,7 +1886,7 @@ impl App {
             settings_sync_sent: Vec::new(),
             chat_server: chat_share::Server::default(),
             // Screenshots and tests show what their scene gives them and load nothing.
-            previews: chat_preview::Previews::new(cfg!(test) || ui::snapping()),
+            previews: chat_preview::Previews::new(cfg!(test) || ui::tooling()),
             own_key: None,
             #[cfg(test)]
             chat_share_sent: Vec::new(),
@@ -4076,10 +4076,10 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// Writes the settings file. A run that renders a still (`--snap`) writes nothing: its
+    /// Writes the settings file. A tooling run (`--snap`, `--scene`, …) writes nothing: its
     /// scene is made up, and would land in the real file, or in one its made-up path names.
     fn write_settings(&self, settings: &settings::Settings) -> anyhow::Result<()> {
-        if ui::snapping() {
+        if ui::tooling() {
             return Ok(());
         }
         let path = self
@@ -7151,14 +7151,14 @@ impl App {
     // ---- chat history ----
     /// Runs `work` on the history file, opening it on first use. A failure is reported once
     /// and the file is then left alone until the app restarts. `forced` works on it even
-    /// while keeping history is switched off, as clearing it must. A run that renders a still
-    /// (`--snap`) never opens it: its lines are made up, and would join the real history.
+    /// while keeping history is switched off, as clearing it must. A tooling run (`--snap`,
+    /// `--scene`, …) never opens it: its lines are made up, and would join the real history.
     fn with_history<T>(
         &mut self,
         forced: bool,
         work: impl FnOnce(&mut chat_store::Store) -> anyhow::Result<T>,
     ) -> Option<T> {
-        if self.chat_store_failed || ui::snapping() || !(forced || self.chat_options.history) {
+        if self.chat_store_failed || ui::tooling() || !(forced || self.chat_options.history) {
             return None;
         }
         let result = match &mut self.chat_store {
