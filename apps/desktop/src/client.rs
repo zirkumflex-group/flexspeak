@@ -33,11 +33,49 @@ use tsclientlib::{
 use tsproto_packets::packets::{AudioData, CodecType, InAudioBuf, OutAudio, OutCommand};
 use tsproto_types::crypto::EccKeyPrivP256;
 
+/// One person's playback on this computer.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct UserAudio {
+    pub volume_percent: u16,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    /// Whether "Even out voices" applies to them; off for a music bot it didn't recognise.
+    #[serde(skip_serializing_if = "is_true")]
+    pub even_out: bool,
+}
+
+impl Default for UserAudio {
+    fn default() -> Self {
+        Self {
+            volume_percent: 100,
+            muted: false,
+            even_out: true,
+        }
+    }
+}
+
+impl UserAudio {
+    pub const MAX_PERCENT: u16 = 200;
+
+    pub fn gain(&self) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            f32::from(self.volume_percent.min(Self::MAX_PERCENT)) / 100.0
+        }
+    }
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 /// How the people you hear are played, shared between the window and the voice threads.
 #[derive(Debug, Default)]
 pub struct Listening {
     /// What you've set for people, by identity. Anyone absent plays as the default.
-    pub people: Mutex<HashMap<String, crate::settings::UserAudio>>,
+    pub people: Mutex<HashMap<String, UserAudio>>,
     /// Settings > Audio > Even out voices.
     pub even_out: AtomicBool,
 }
