@@ -16,6 +16,8 @@ cp apps/desktop/assets/webrtc/LICENSE.md "$app/Contents/Resources/WebRTC-LICENSE
 cp apps/desktop/assets/webrtc/NOTICE.txt "$app/Contents/Resources/WebRTC-NOTICE.txt"
 cp vendor/tsclientlib/LICENSE-MIT "$app/Contents/Resources/tsclientlib-LICENSE-MIT.txt"
 cp vendor/tsclientlib/LICENSE-APACHE "$app/Contents/Resources/tsclientlib-LICENSE-APACHE.txt"
+cp vendor/tsproto/LICENSE-MIT "$app/Contents/Resources/tsproto-LICENSE-MIT.txt"
+cp vendor/tsproto/LICENSE-APACHE "$app/Contents/Resources/tsproto-LICENSE-APACHE.txt"
 # Preserve the mapped executable of an already-running voice session.
 cp "target/$profile/flexspeak" "$app/Contents/MacOS/flexspeak.new"
 mv -f "$app/Contents/MacOS/flexspeak.new" "$app/Contents/MacOS/flexspeak"

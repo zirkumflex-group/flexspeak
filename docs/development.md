@@ -63,19 +63,3 @@ Audio callbacks only convert and copy samples through bounded queues; encoding, 
 ## The backend contract
 
 Every call between the app and the backend is defined once in `packages/api` (crate `flexspeak-api`), and the Monster rules both sides share are in `packages/api/src/monster.rs`. Both compile it, so a change there changes both; run the app's checks above and the backend's (`cd packages/backend && cargo test --locked`) after one.
-
-## Cross-compiling for Windows from macOS
-
-CI builds Windows natively. Before that, Windows packages were cross-built on Apple Silicon with [cargo-xwin](https://github.com/rust-cross/cargo-xwin), last with Rust 1.92 and cargo-xwin 0.23.1; this is not checked by anything and may need adjusting. The binding's bundled Opus does not compile its SSE4.1 routines with clang-cl, so build the [official Opus release](https://opus-codec.org/downloads/) first with the cargo-xwin CMake toolchain (Release, Ninja, `BUILD_SHARED_LIBS=OFF`, `OPUS_STATIC_RUNTIME=ON`, `OPUS_BUILD_TESTING=OFF`, `OPUS_BUILD_PROGRAMS=OFF`), installed under `target/windows-opus/install`. Then:
-
-```sh
-env PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH" \
-  CMAKE_GENERATOR=Ninja CMAKE_POLICY_VERSION_MINIMUM=3.5 \
-  OPUS_NO_PKG=1 OPUS_LIB_DIR="$PWD/target/windows-opus/install" \
-  XWIN_ARCH=x86_64 \
-  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-C target-feature=+crt-static' \
-  uv tool run --from cargo-xwin==0.23.1 cargo-xwin build --release \
-    --target x86_64-pc-windows-msvc --target-dir target/windows --locked
-```
-
-`OPUS_LIB_DIR` points to the prefix that contains `lib/opus.lib`, not to `lib` itself. The executable is `target/windows/x86_64-pc-windows-msvc/release/flexspeak.exe`.
