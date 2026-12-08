@@ -843,7 +843,7 @@ mod tests {
     fn redact_blanks_secrets_and_keeps_the_rest() {
         let mut value = serde_json::json!({
             "nickname": "Jan",
-            "monster_session": "sealed",
+            "backend_session": "sealed",
             "servers": [{"address": "ts.example", "password": "sealed", "name": "A"},
                         {"address": "b", "password": ""}],
             "keybinds": {"toggle_mute": "F1"},
@@ -852,7 +852,7 @@ mod tests {
         });
         redact(&mut value);
         assert_eq!(value["nickname"], "Jan");
-        assert_eq!(value["monster_session"], "(removed)");
+        assert_eq!(value["backend_session"], "(removed)");
         assert_eq!(value["servers"][0]["password"], "(removed)");
         assert_eq!(value["servers"][0]["address"], "ts.example");
         assert_eq!(value["servers"][1]["password"], "");

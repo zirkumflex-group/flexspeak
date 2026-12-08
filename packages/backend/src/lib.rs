@@ -1,5 +1,6 @@
-//! The Monster collection server: accounts, the cans people add and the cards they roll, and
-//! the leaderboard. Every call it answers is specified in `monster_core::api`.
+//! The Flexspeak backend: accounts and sign-in, linked TeamSpeak identities, settings sync, and
+//! the Monster collection (the cans people add, the cards they roll, the leaderboard). Every
+//! call it answers is specified in the `flexspeak_api` crate.
 
 pub mod config;
 mod db;

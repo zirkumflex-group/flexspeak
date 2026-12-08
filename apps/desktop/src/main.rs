@@ -4,6 +4,7 @@ mod alerts;
 mod audio;
 mod audio_processing;
 mod autostart;
+mod backend_api;
 mod changelog;
 mod chat;
 mod chat_store;
@@ -18,7 +19,6 @@ mod leveler;
 mod memory;
 mod memory_log;
 mod monster;
-mod monster_api;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native_audio;
 mod notify;
@@ -1436,8 +1436,8 @@ enum Message {
     /// The low-caffeine notice was closed; `true` goes on to the Monster page to add a can.
     CaffeineLowClose(bool),
     /// Time to ask the collection server about the people in view.
-    CaffeineAsk(monster_api::api::CaffeineQuery),
-    CaffeineLevels(Result<monster_api::api::CaffeineLevels, monster_api::Problem>),
+    CaffeineAsk(backend_api::api::CaffeineQuery),
+    CaffeineLevels(Result<backend_api::api::CaffeineLevels, backend_api::Problem>),
     /// A sign-in field was typed in; the field itself holds the text.
     MonsterSignInTyped,
     /// Which copy to keep when this computer's settings and the account's first differ.
@@ -1620,7 +1620,7 @@ impl App {
         // Settings sync checks the account at launch, so the session is read now rather than
         // when the Monster page first opens.
         if app.onboarding.is_none() && app.monster.online() {
-            app.monster.session = app.read_monster_session();
+            app.monster.session = app.read_backend_session();
             app.monster.session_read = true;
         }
         app.sync_page_visibility();
@@ -2564,13 +2564,13 @@ impl App {
     /// fields go either way, and the next save leaves them out.
     fn retire_typed_server(&self, saved: &mut settings::Settings) -> bool {
         saved.retired_settings_sync = None;
-        let Some(typed) = saved.monster_server.take() else {
+        let Some(typed) = saved.retired_server.take() else {
             return false;
         };
         if Some(typed.trim_end_matches('/')) == self.monster.server.as_deref() {
             return false;
         }
-        saved.monster_session = None;
+        saved.backend_session = None;
         saved.settings_sync_version = 0;
         true
     }
@@ -2616,7 +2616,7 @@ impl App {
         }
         self.settings_path = Some(path);
         if forget_session {
-            self.forget_monster_session_file();
+            self.forget_backend_session_file();
         }
     }
 
@@ -3218,11 +3218,11 @@ impl App {
                     .is_some_and(|saved| saved.skip_install_prompt),
             close_button: self.close_button(),
             window: self.saved.as_ref().and_then(|saved| saved.window),
-            monster_server: None,
-            monster_session: self
+            retired_server: None,
+            backend_session: self
                 .saved
                 .as_ref()
-                .and_then(|saved| saved.monster_session.clone()),
+                .and_then(|saved| saved.backend_session.clone()),
             retired_settings_sync: None,
             settings_sync_version: self.settings_sync.seen,
         }
@@ -3427,38 +3427,42 @@ impl App {
     }
 
     /// The session kept from the last launch.
-    fn read_monster_session(&self) -> Option<String> {
+    fn read_backend_session(&self) -> Option<String> {
         #[cfg(windows)]
         {
             self.saved
                 .as_ref()?
-                .monster_session
+                .backend_session
                 .as_deref()
                 .and_then(secret::unprotect)
         }
         #[cfg(not(windows))]
         {
-            monster_api::read_session(&monster_api::session_path(self.settings_path.as_deref()?))
+            backend_api::load_session(self.settings_path.as_deref()?)
         }
     }
 
     /// Keeps the session for the next launch, or forgets it: sealed in settings.json on
     /// Windows, in a file only this user can read elsewhere.
-    fn keep_monster_session(&mut self, session: Option<String>) {
+    fn keep_backend_session(&mut self, session: Option<String>) {
         #[cfg(windows)]
         {
             let sealed = session.as_deref().and_then(secret::protect);
             self.save_preference(
-                |saved| saved.monster_session = sealed,
+                |saved| saved.backend_session = sealed,
                 "You stay signed in for now, but not after a restart",
             );
         }
         #[cfg(not(windows))]
         {
-            let Some(path) = self.settings_path.as_deref().map(monster_api::session_path) else {
+            let Some(settings) = self.settings_path.clone() else {
                 return;
             };
-            if let Err(error) = monster_api::write_session(&path, session.as_deref()) {
+            if session.is_none() {
+                self.forget_backend_session_file();
+            }
+            let path = backend_api::session_path(&settings);
+            if let Err(error) = backend_api::write_session(&path, session.as_deref()) {
                 self.alerts.raise(
                     Source::SettingsSave,
                     format!("Your collection session couldn't be kept: {error}"),
@@ -3467,12 +3471,17 @@ impl App {
         }
     }
 
-    fn forget_monster_session_file(&mut self) {
+    fn forget_backend_session_file(&mut self) {
         #[cfg(not(windows))]
-        if let Some(path) = self.settings_path.as_deref().map(monster_api::session_path)
-            && let Err(error) = monster_api::write_session(&path, None)
-        {
-            tracing::warn!("The old collection session couldn't be removed: {error}");
+        if let Some(settings) = self.settings_path.as_deref() {
+            for path in [
+                backend_api::session_path(settings),
+                backend_api::legacy_session_path(settings),
+            ] {
+                if let Err(error) = backend_api::write_session(&path, None) {
+                    tracing::warn!("The old collection session couldn't be removed: {error}");
+                }
+            }
         }
     }
 
@@ -3500,11 +3509,11 @@ impl App {
         let Some(base) = self.monster.server.clone() else {
             return Task::none();
         };
-        let server = monster_api::Server::new(&base, self.monster.session.clone());
+        let server = backend_api::Server::new(&base, self.monster.session.clone());
         let answer = |answer: Answer| Message::MonsterAnswer(answer);
         match effect {
             Effect::Keep(session) => {
-                self.keep_monster_session(session);
+                self.keep_backend_session(session);
                 Task::none()
             }
             Effect::Browse(url) => {
@@ -3545,8 +3554,8 @@ impl App {
             Effect::Link => Task::perform(
                 async move {
                     let identity =
-                        client::load_identity().map_err(|error| monster_api::Problem {
-                            error: monster_api::problem::INVALID.into(),
+                        client::load_identity().map_err(|error| backend_api::Problem {
+                            error: backend_api::problem::INVALID.into(),
                             message: format!("{error:#}"),
                             tries_left: None,
                         })?;
@@ -3578,7 +3587,7 @@ impl App {
             Effect::Hide(hidden) => Task::perform(
                 async move {
                     server
-                        .update_me(&monster_api::UpdateMe {
+                        .update_me(&backend_api::UpdateMe {
                             hidden: Some(hidden),
                             ..Default::default()
                         })
@@ -3589,7 +3598,7 @@ impl App {
             // Nothing waits on it: the app has forgotten the session either way.
             Effect::SignOut(session) => Task::perform(
                 async move {
-                    let server = monster_api::Server::new(&base, Some(session));
+                    let server = backend_api::Server::new(&base, Some(session));
                     if let Err(problem) = server.sign_out().await {
                         tracing::warn!("Signing out on the server failed: {}", problem.message);
                     }
@@ -3686,7 +3695,7 @@ impl App {
             let Some(base) = self.monster.server.clone() else {
                 return Task::none();
             };
-            let server = monster_api::Server::new(&base, self.monster.session.clone());
+            let server = backend_api::Server::new(&base, self.monster.session.clone());
             let generation = self.settings_sync.generation();
             match effect {
                 Effect::Fetch => {
@@ -4401,7 +4410,7 @@ impl App {
                 if tab == Tab::Monster {
                     self.monster.open(self.settings_path.as_deref());
                     let saved = (self.monster.online() && !self.monster.session_read)
-                        .then(|| self.read_monster_session())
+                        .then(|| self.read_backend_session())
                         .flatten();
                     let effects = self.monster.connect(saved);
                     task = self.monster_effects(effects);
@@ -4599,7 +4608,7 @@ impl App {
             Message::CaffeineAsk(query) => return self.ask_levels(query),
             Message::CaffeineLevels(result) => {
                 if let Err(problem) = &result
-                    && problem.error == monster_api::problem::SIGNED_OUT
+                    && problem.error == backend_api::problem::SIGNED_OUT
                 {
                     self.levels.answer(result);
                     let effects = self.monster.session_ended();
@@ -6698,11 +6707,11 @@ impl App {
     }
 
     /// Asks the collection server when the people in view drank their recent cans.
-    fn ask_levels(&mut self, query: monster_api::api::CaffeineQuery) -> Task {
+    fn ask_levels(&mut self, query: backend_api::api::CaffeineQuery) -> Task {
         let Some(base) = self.monster.server.clone() else {
             return Task::none();
         };
-        let server = monster_api::Server::new(&base, self.monster.session.clone());
+        let server = backend_api::Server::new(&base, self.monster.session.clone());
         Task::perform(
             async move { server.caffeine(&query).await },
             Message::CaffeineLevels,
@@ -8243,16 +8252,16 @@ mod tests {
         app.monster.set_server(Some(built_in.into()));
         app.load_settings(path.clone());
         let saved = app.saved.clone().unwrap();
-        assert_eq!(saved.monster_session.as_deref(), Some("sealed"));
+        assert_eq!(saved.backend_session.as_deref(), Some("sealed"));
         assert_eq!(app.settings_sync.seen, 5);
-        assert_eq!(saved.monster_server, None);
+        assert_eq!(saved.retired_server, None);
         let edited = app.edited_settings();
         assert_eq!(
-            edited.monster_server, saved.monster_server,
+            edited.retired_server, saved.retired_server,
             "nothing looks unsaved"
         );
         assert_eq!(edited.retired_settings_sync, saved.retired_settings_sync);
-        assert_eq!(edited.monster_session, saved.monster_session);
+        assert_eq!(edited.backend_session, saved.backend_session);
         // Another server: its session and the version that account saw are dropped.
         let (mut other, other_root) = setup_fixture("retired-server-other");
         std::fs::create_dir_all(&other_root).unwrap();
@@ -8260,7 +8269,7 @@ mod tests {
         std::fs::write(&other_path, file("https://collection.example.com")).unwrap();
         other.monster.set_server(Some(built_in.into()));
         other.load_settings(other_path.clone());
-        assert_eq!(other.saved.as_ref().unwrap().monster_session, None);
+        assert_eq!(other.saved.as_ref().unwrap().backend_session, None);
         assert_eq!(other.settings_sync.seen, 0);
         // The next save leaves the old fields out.
         let _ = other.update(Message::Appearance(settings::Appearance {
@@ -8271,6 +8280,7 @@ mod tests {
         assert!(!text.contains("monster_server"), "{text}");
         assert!(!text.contains("\"settings_sync\""), "{text}");
         assert!(!text.contains("monster_session"), "{text}");
+        assert!(!text.contains("backend_session"), "{text}");
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(other_root).unwrap();
     }

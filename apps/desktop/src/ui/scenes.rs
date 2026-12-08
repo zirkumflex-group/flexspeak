@@ -1540,8 +1540,8 @@ fn settings_sync_context(s: &App) -> crate::settings_sync::Context<'_> {
 fn settings_sync_copy(
     version: i64,
     settings: &settings::Settings,
-) -> crate::monster_api::SyncedSettings {
-    crate::monster_api::SyncedSettings {
+) -> crate::backend_api::SyncedSettings {
+    crate::backend_api::SyncedSettings {
         version,
         updated_at: 1_700_000_000,
         data: serde_json::to_value(settings::Synced::from_settings(settings)).unwrap_or_default(),
@@ -1553,7 +1553,7 @@ fn settings_sync_answer(
     s: &mut App,
     mut sync: crate::settings_sync::SettingsSync,
     at: Instant,
-    result: Result<Option<crate::monster_api::SyncedSettings>, crate::monster_api::Problem>,
+    result: Result<Option<crate::backend_api::SyncedSettings>, crate::backend_api::Problem>,
 ) {
     let answer = crate::settings_sync::Answer::Fetched(sync.generation(), result);
     let _ = sync.answer(at, answer, settings_sync_context(s));
@@ -1590,8 +1590,8 @@ fn settings_sync_choose(s: &mut App) {
 
 fn settings_sync_offline(s: &mut App) {
     let sync = settings_sync_started(s, 3);
-    let problem = crate::monster_api::Problem {
-        error: crate::monster_api::OFFLINE.into(),
+    let problem = crate::backend_api::Problem {
+        error: crate::backend_api::OFFLINE.into(),
         message: "Can't reach the collection server.".into(),
         tries_left: None,
     };

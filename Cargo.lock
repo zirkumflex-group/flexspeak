@@ -1770,12 +1770,12 @@ dependencies = [
  "directories",
  "embed-resource",
  "flate2",
+ "flexspeak-api",
  "futures",
  "getrandom 0.4.3",
  "global-hotkey",
  "libc",
  "libwebrtc",
- "monster-core",
  "nnnoiseless",
  "objc2 0.6.5",
  "objc2-avf-audio",
@@ -1811,6 +1811,15 @@ dependencies = [
  "windows-core",
  "windows-sys 0.61.2",
  "zip",
+]
+
+[[package]]
+name = "flexspeak-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
 ]
 
 [[package]]
@@ -3093,15 +3102,6 @@ dependencies = [
  "smallvec",
  "tagptr",
  "uuid",
-]
-
-[[package]]
-name = "monster-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2 0.11.2",
 ]
 
 [[package]]

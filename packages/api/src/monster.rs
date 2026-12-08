@@ -1,8 +1,6 @@
-//! The rules the Flexspeak app and the Monster collection server must agree on: the flavours,
-//! the rarities and their odds, how a can's card is rolled, how collections are ranked, and
-//! the shapes of everything the two say to each other (`api`).
-
-pub mod api;
+//! Monster, the energy-drink collection in Flexspeak: the rules the app and the backend must
+//! agree on. The flavours, the rarities and their odds, how a can's card is rolled and how
+//! collections are ranked.
 
 use std::collections::HashSet;
 

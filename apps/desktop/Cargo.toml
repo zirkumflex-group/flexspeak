@@ -38,7 +38,7 @@ serde_json = "1"
 sha2 = "0.11"
 # The Monster page's card rolls; the version the tree already builds.
 getrandom = "0.4"
-monster-core = { path = "../../packages/monster-core" }
+flexspeak-api = { path = "../../packages/api" }
 sysinfo = { version = "0.40.3", default-features = false, features = ["system"] }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 tracing = "0.1"

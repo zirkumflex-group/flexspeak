@@ -1,4 +1,6 @@
-//! Everything the app and the server say to each other: JSON over HTTP, under `/v1`.
+//! The contract between the Flexspeak app and its backend (`packages/backend`): everything the
+//! two say to each other, JSON over HTTP under `/v1`. Both compile this crate, so a change here
+//! changes both sides at once. The Monster collection's shared rules are in [`monster`].
 //!
 //! After signing in, every call carries `Authorization: Bearer <session>`. A call that fails
 //! answers with a 4xx or 5xx status and a [`Problem`].
@@ -57,17 +59,32 @@
 //! (ECDSA over P-256 with SHA-256, the signature DER-encoded, as `tsproto` signs), and sends
 //! [`LinkIdentity`]. The server verifies it and works out the uid itself.
 
+pub mod monster;
+
 use serde::{Deserialize, Serialize};
 
-use crate::{Ranking, Rarity, Standing};
+use crate::monster::{Ranking, Rarity, Standing};
 
 /// What a TeamSpeak identity signs to be linked: this, then the challenge. The prefix keeps
 /// the signature from meaning anything to a TeamSpeak server.
-pub const LINK_PREFIX: &str = "flexspeak-monster-link-v1:";
+pub const LINK_PREFIX: &str = "flexspeak-link-v1:";
+
+/// The prefix apps signed before the backend was renamed. The server still takes it, so apps
+/// released before then keep linking; nothing signs it any more.
+pub const LEGACY_LINK_PREFIX: &str = "flexspeak-monster-link-v1:";
 
 /// The bytes an identity signs for `challenge`.
 pub fn link_message(challenge: &str) -> Vec<u8> {
     format!("{LINK_PREFIX}{challenge}").into_bytes()
+}
+
+/// Every message the server takes as signed for `challenge`: [`link_message`], then the one
+/// older apps sign.
+pub fn accepted_link_messages(challenge: &str) -> [Vec<u8>; 2] {
+    [
+        link_message(challenge),
+        format!("{LEGACY_LINK_PREFIX}{challenge}").into_bytes(),
+    ]
 }
 
 /// The page to open in the browser for a passkey, on the server at `base` (no trailing
@@ -387,6 +404,13 @@ mod tests {
 
     #[test]
     fn the_link_message_starts_with_the_prefix() {
-        assert_eq!(link_message("xyz"), b"flexspeak-monster-link-v1:xyz");
+        assert_eq!(link_message("xyz"), b"flexspeak-link-v1:xyz");
+        assert_eq!(
+            accepted_link_messages("xyz"),
+            [
+                b"flexspeak-link-v1:xyz".to_vec(),
+                b"flexspeak-monster-link-v1:xyz".to_vec()
+            ]
+        );
     }
 }

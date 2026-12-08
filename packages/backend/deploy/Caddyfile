@@ -10,5 +10,5 @@
 	encode zstd gzip
 	# Caddy puts the caller's address in X-Forwarded-For, which the server uses for its
 	# per-address limits.
-	reverse_proxy monster:8787
+	reverse_proxy backend:8787
 }

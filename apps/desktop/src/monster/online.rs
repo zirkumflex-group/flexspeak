@@ -88,12 +88,12 @@ pub struct Visit {
 }
 
 /// The collection server this build talks to, fixed when it is built from
-/// `FLEXSPEAK_COLLECTION_SERVER` (`.cargo/config.toml` sets it; the environment overrides).
+/// `FLEXSPEAK_BACKEND_URL` (`.cargo/config.toml` sets it; the environment overrides).
 /// Empty keeps the page on this computer only.
 pub fn built_in_server() -> Option<String> {
-    let address = option_env!("FLEXSPEAK_COLLECTION_SERVER").unwrap_or_default();
+    let address = option_env!("FLEXSPEAK_BACKEND_URL").unwrap_or_default();
     server_address(address).unwrap_or_else(|problem| {
-        tracing::warn!("FLEXSPEAK_COLLECTION_SERVER {address:?} is not used: {problem}");
+        tracing::warn!("FLEXSPEAK_BACKEND_URL {address:?} is not used: {problem}");
         None
     })
 }
@@ -578,7 +578,7 @@ impl Tracker {
                     Ok(api::Polled::Done { session, me }) => self.signed_in(session, me),
                     // A dropped connection or a restarting server: keep asking until Cancel.
                     Err(problem)
-                        if problem.error == crate::monster_api::OFFLINE
+                        if problem.error == crate::backend_api::OFFLINE
                             || problem.error == problem::SERVER =>
                     {
                         vec![Effect::Poll { ticket, generation }]
@@ -1087,7 +1087,7 @@ mod tests {
         assert!(
             !t.answer(Answer::Polled(
                 generation,
-                Err(problem(crate::monster_api::OFFLINE))
+                Err(problem(crate::backend_api::OFFLINE))
             ))
             .is_empty(),
             "offline keeps asking"
@@ -1132,7 +1132,7 @@ mod tests {
         let mut t = online();
         t.connect(Some("s1".into()));
         assert!(
-            t.answer(Answer::Me(Err(problem(crate::monster_api::OFFLINE))))
+            t.answer(Answer::Me(Err(problem(crate::backend_api::OFFLINE))))
                 .is_empty()
         );
         assert_eq!(t.session.as_deref(), Some("s1"));

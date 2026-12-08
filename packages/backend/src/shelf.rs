@@ -3,13 +3,10 @@
 use std::collections::HashMap;
 
 use axum::{Json, extract::State, http::StatusCode};
-use monster_core::{
-    Rarity, Standing,
-    api::{
-        AddCan, CAFFEINE_REACH, CAFFEINE_UIDS, CaffeineLevels, CaffeinePerson, CaffeineQuery, Can,
-        Cans, Collection, Import, Imported, Leaderboard, LeaderboardQuery, LeaderboardRow,
-    },
-    draw, flavour_by_id,
+use flexspeak_api::{
+    AddCan, CAFFEINE_REACH, CAFFEINE_UIDS, CaffeineLevels, CaffeinePerson, CaffeineQuery, Can,
+    Cans, Collection, Import, Imported, Leaderboard, LeaderboardQuery, LeaderboardRow,
+    monster::{Rarity, Standing, draw, flavour_by_id},
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 

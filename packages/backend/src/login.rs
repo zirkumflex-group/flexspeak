@@ -1,7 +1,7 @@
 //! Signing in: a code by email, then a passkey (or, with passkeys off, straight in).
 
 use axum::{Json, extract::State, http::StatusCode};
-use monster_core::api::{LoginFinish, LoginFinished, LoginStart, Polled, Ticket};
+use flexspeak_api::{LoginFinish, LoginFinished, LoginStart, Polled, Ticket};
 use rusqlite::{Connection, OptionalExtension, params};
 use webauthn_rs::prelude::Uuid;
 

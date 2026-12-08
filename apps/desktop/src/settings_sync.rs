@@ -1,6 +1,6 @@
 //! Keeps the settings in [`settings::Synced`] the same on every computer signed in to one
 //! collection server account. The server keeps one copy and a version that counts saves;
-//! `monster_core::api` describes the rules.
+//! the `flexspeak_api` crate describes the rules.
 //!
 //! As in `monster::online`, nothing here touches the network, the disk or the clock: each call
 //! takes the time and the settings as they are, and returns [`Effect`]s for `main` to run.
@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::monster_api::{OFFLINE, Problem, SettingsSaved, SyncedSettings, problem};
+use crate::backend_api::{OFFLINE, Problem, SettingsSaved, SyncedSettings, problem};
 use crate::settings::{self, Synced};
 
 /// How long after a change it is sent, so a burst of changes goes as one save.

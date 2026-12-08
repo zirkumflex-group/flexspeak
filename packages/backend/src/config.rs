@@ -16,7 +16,7 @@ pub enum Mail {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub port: u16,
-    /// Where `monster.sqlite` lives.
+    /// Where the database (`flexspeak.sqlite`) lives.
     pub data_dir: PathBuf,
     /// The server's own origin. The passkey relying party's id and origin come from it.
     pub public_url: Url,
@@ -66,7 +66,7 @@ impl Config {
             }
             (None, Some(api_key)) => {
                 let from = var("MAIL_FROM").ok_or(
-                    "MAIL_FROM must be set with RESEND_API_KEY, e.g. Flexspeak <monster@example.com>",
+                    "MAIL_FROM must be set with RESEND_API_KEY, e.g. Flexspeak <flexspeak@example.com>",
                 )?;
                 Mail::Resend {
                     api_key: api_key.trim().to_string(),

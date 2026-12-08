@@ -5,7 +5,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{START, Server};
-use monster_core::api::{SETTINGS_BYTES, SettingsSaved, SyncedSettings};
+use flexspeak_api::{SETTINGS_BYTES, SettingsSaved, SyncedSettings};
 use serde_json::json;
 
 #[tokio::test]
@@ -261,7 +261,7 @@ async fn deleting_the_account_removes_its_settings() {
         StatusCode::NOT_FOUND
     );
     // And nothing of it is left in the file.
-    let db = rusqlite::Connection::open(server.data_dir().join("monster.sqlite")).unwrap();
+    let db = rusqlite::Connection::open(server.data_dir().join("flexspeak.sqlite")).unwrap();
     let rows: i64 = db
         .query_row("SELECT COUNT(*) FROM settings", [], |row| row.get(0))
         .unwrap();
@@ -318,7 +318,7 @@ async fn a_backup_is_a_whole_copy_that_opens() {
 
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("copy.sqlite");
-    flexspeak_monster::backup(&server.data_dir(), &dest).unwrap();
+    flexspeak_backend::backup(&server.data_dir(), &dest).unwrap();
     let copy = rusqlite::Connection::open(&dest).unwrap();
     let (users, cans, settings): (i64, i64, String) = copy
         .query_row(
@@ -333,12 +333,12 @@ async fn a_backup_is_a_whole_copy_that_opens() {
 
     // It never overwrites, and says so when there's nothing to copy.
     assert!(
-        flexspeak_monster::backup(&server.data_dir(), &dest)
+        flexspeak_backend::backup(&server.data_dir(), &dest)
             .unwrap_err()
             .contains("already exists")
     );
     assert!(
-        flexspeak_monster::backup(out.path(), &out.path().join("other.sqlite"))
+        flexspeak_backend::backup(out.path(), &out.path().join("other.sqlite"))
             .unwrap_err()
             .contains("no database")
     );
@@ -360,7 +360,7 @@ async fn the_owner_can_delete_an_account_by_its_address() {
         .await;
 
     assert_eq!(
-        flexspeak_monster::delete_account(&server.data_dir(), " Sam@Example.com "),
+        flexspeak_backend::delete_account(&server.data_dir(), " Sam@Example.com "),
         Ok(true)
     );
     assert_eq!(
@@ -368,7 +368,7 @@ async fn the_owner_can_delete_an_account_by_its_address() {
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(server.get("/v1/me", &kim).await.status, StatusCode::OK);
-    let db = rusqlite::Connection::open(server.data_dir().join("monster.sqlite")).unwrap();
+    let db = rusqlite::Connection::open(server.data_dir().join("flexspeak.sqlite")).unwrap();
     let left: i64 = db
         .query_row(
             "SELECT (SELECT COUNT(*) FROM users) + (SELECT COUNT(*) FROM cans)
@@ -380,7 +380,7 @@ async fn the_owner_can_delete_an_account_by_its_address() {
     // Kim's account and session.
     assert_eq!(left, 2);
     assert_eq!(
-        flexspeak_monster::delete_account(&server.data_dir(), "sam@example.com"),
+        flexspeak_backend::delete_account(&server.data_dir(), "sam@example.com"),
         Ok(false)
     );
 }

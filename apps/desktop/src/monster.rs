@@ -19,9 +19,10 @@ use chrono::{Duration, NaiveDate};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-pub use monster_core::{
-    CARDS, FLAVOURS, Flavour, Ranking, Rarity, Standing, api, draw, flavour_by_id,
-    flavour_or_other, from_hash,
+pub use flexspeak_api as api;
+pub use flexspeak_api::monster::{
+    CARDS, FLAVOURS, Flavour, Ranking, Rarity, Standing, draw, flavour_by_id, flavour_or_other,
+    from_hash,
 };
 pub use online::{Action, Answer, Effect, OWN_SOURCE, Visit, built_in_server};
 

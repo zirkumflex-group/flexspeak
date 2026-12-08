@@ -8,7 +8,7 @@
 
 use axum::{Json, extract::State};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use monster_core::api::{Challenge, LinkIdentity, Me, UnlinkIdentity, link_message};
+use flexspeak_api::{Challenge, LinkIdentity, Me, UnlinkIdentity, accepted_link_messages};
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use rusqlite::{OptionalExtension, params};
 use sha1::{Digest, Sha1};
@@ -188,7 +188,9 @@ pub async fn link(
     let signature = STANDARD
         .decode(req.signature.trim())
         .map_err(|_| ApiError::invalid("The signature isn't base64."))?;
-    if !key.verify(&link_message(&req.challenge), &signature) {
+    // Apps from before the backend's rename sign the old prefix; both mean the same.
+    let signed = accepted_link_messages(&req.challenge);
+    if !signed.iter().any(|message| key.verify(message, &signature)) {
         return Err(ApiError::invalid(
             "The signature doesn't match that identity.",
         ));

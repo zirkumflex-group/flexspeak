@@ -1,8 +1,8 @@
 # The Cargo workspace for the desktop app (apps/desktop) and the rules it shares with the
-# collection server (packages/monster-core). One lock file and one target/ for both.
+# backend (packages/api). One lock file and one target/ for both.
 #
 # Not members:
-#   packages/backend   the collection server, a workspace of its own with its own lock file,
+#   packages/backend   the backend server, a workspace of its own with its own lock file,
 #                      so its image builds without the app
 #   apps/ios/rust      the iOS app's Rust library (work in progress, see apps/ios/HANDOFF.md)
 #
@@ -11,7 +11,7 @@
 # dev-dependencies and `cargo fmt` covers them.
 [workspace]
 resolver = "3"
-members = ["apps/desktop", "packages/monster-core", "vendor/tsclientlib", "vendor/tsproto"]
+members = ["apps/desktop", "packages/api", "vendor/tsclientlib", "vendor/tsproto"]
 # `cargo run`, `cargo build` and `--features tooling` from the root mean the app.
 default-members = ["apps/desktop"]
 exclude = ["packages/backend", "apps/ios/rust"]

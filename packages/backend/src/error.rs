@@ -6,7 +6,7 @@ use axum::{
     http::{StatusCode, request::Parts},
     response::{IntoResponse, Response},
 };
-use monster_core::api::{Problem, problem};
+use flexspeak_api::{Problem, problem};
 use serde::de::DeserializeOwned;
 
 #[derive(Debug)]

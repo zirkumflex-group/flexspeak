@@ -1,5 +1,5 @@
-//! Calls to the Monster collection server, one async function for each route in
-//! `monster_core::api`. Each answers the contract's type or a [`Problem`]: what the server said
+//! Calls to the Flexspeak backend, one async function for each route in the `flexspeak_api`
+//! crate. Each answers the contract's type or a [`Problem`]: what the server said
 //! went wrong, or one made up here when it couldn't be reached ([`OFFLINE`]).
 //!
 //! Nothing here decides anything; `monster::Tracker::answer` does, so tests can feed it answers.
@@ -9,11 +9,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use monster_core::Ranking;
-pub use monster_core::api::{
-    self, AddCan, Can, Cans, Challenge, Collection, Import, Imported, Leaderboard, LinkIdentity,
-    LoginFinish, LoginFinished, LoginStart, Me, Polled, Problem, PutSettings, SettingsSaved,
-    SyncedSettings, Ticket, UnlinkIdentity, UpdateMe, problem,
+use flexspeak_api::monster::Ranking;
+pub use flexspeak_api::{
+    self as api, AddCan, Can, Cans, Challenge, Collection, Import, Imported, Leaderboard,
+    LinkIdentity, LoginFinish, LoginFinished, LoginStart, Me, Polled, Problem, PutSettings,
+    SettingsSaved, SyncedSettings, Ticket, UnlinkIdentity, UpdateMe, problem,
 };
 use reqwest::{Method, StatusCode, header};
 use serde::{Serialize, de::DeserializeOwned};
@@ -338,7 +338,31 @@ fn problem_from(status: StatusCode, body: &[u8]) -> Problem {
 /// the person signed in to the computer. Windows seals it into `settings.json` instead.
 #[cfg(not(windows))]
 pub fn session_path(settings: &Path) -> PathBuf {
+    settings.with_file_name("backend-session")
+}
+
+/// Where builds before the backend's rename kept the session. [`load_session`] moves it to
+/// [`session_path`]; signing out removes it as well, in case that move failed.
+#[cfg(not(windows))]
+pub fn legacy_session_path(settings: &Path) -> PathBuf {
     settings.with_file_name("monster-session")
+}
+
+/// The session kept beside `settings`, moving one an older build left under the old name.
+#[cfg(not(windows))]
+pub fn load_session(settings: &Path) -> Option<String> {
+    let path = session_path(settings);
+    if let Some(token) = read_session(&path) {
+        return Some(token);
+    }
+    let legacy = legacy_session_path(settings);
+    let token = read_session(&legacy)?;
+    // Renamed, not rewritten, so the file keeps its owner-only permissions. If that fails the
+    // token still works for this run, and the next launch tries again.
+    if let Err(error) = std::fs::rename(&legacy, &path) {
+        tracing::warn!("The session file couldn't take its new name: {error}");
+    }
+    Some(token)
 }
 
 #[cfg(not(windows))]
@@ -442,9 +466,39 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
+    fn a_session_under_the_old_name_moves_to_the_new_one() {
+        let dir =
+            std::env::temp_dir().join(format!("flexspeak-legacy-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = dir.join("settings.json");
+        assert_eq!(load_session(&settings), None);
+        write_session(&legacy_session_path(&settings), Some("token-1")).unwrap();
+        assert_eq!(load_session(&settings).as_deref(), Some("token-1"));
+        assert!(!legacy_session_path(&settings).exists());
+        assert_eq!(
+            read_session(&session_path(&settings)).as_deref(),
+            Some("token-1")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(session_path(&settings))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // The new file wins over an old one left beside it.
+        write_session(&legacy_session_path(&settings), Some("token-0")).unwrap();
+        assert_eq!(load_session(&settings).as_deref(), Some("token-1"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
     fn the_session_file_is_private_and_goes_on_sign_out() {
         let dir =
-            std::env::temp_dir().join(format!("flexspeak-monster-session-{}", std::process::id()));
+            std::env::temp_dir().join(format!("flexspeak-backend-session-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = session_path(&dir.join("settings.json"));
         assert_eq!(read_session(&path), None);

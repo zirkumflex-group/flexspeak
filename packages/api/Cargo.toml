@@ -1,8 +1,8 @@
 [package]
-name = "monster-core"
+name = "flexspeak-api"
 version = "0.1.0"
 edition = "2024"
-description = "What the Flexspeak app and the Monster collection server must agree on"
+description = "The contract between the Flexspeak app and its backend, and the rules both share"
 publish = false
 
 [dependencies]

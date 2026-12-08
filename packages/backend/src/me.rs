@@ -1,7 +1,7 @@
 //! Sessions, and the signed-in account.
 
 use axum::{extract::FromRequestParts, http::StatusCode, http::request::Parts};
-use monster_core::api::{LinkedIdentity, Me, UpdateMe};
+use flexspeak_api::{LinkedIdentity, Me, UpdateMe};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{

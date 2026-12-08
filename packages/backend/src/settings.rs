@@ -8,7 +8,7 @@ use axum::{
     http::header,
     response::{IntoResponse, Response},
 };
-use monster_core::api::{SETTINGS_BYTES, SettingsSaved};
+use flexspeak_api::{SETTINGS_BYTES, SettingsSaved};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -29,14 +29,14 @@ pub fn saves_bucket(user: i64) -> String {
     format!("settings-put:{user}")
 }
 
-/// `monster_core::api::PutSettings`, with `data` kept as the text it came as.
+/// `flexspeak_api::PutSettings`, with `data` kept as the text it came as.
 #[derive(Deserialize)]
 pub struct PutSettings {
     base: i64,
     data: Box<RawValue>,
 }
 
-/// `monster_core::api::SyncedSettings`, with `data` sent back as the text it was stored as.
+/// `flexspeak_api::SyncedSettings`, with `data` sent back as the text it was stored as.
 #[derive(Serialize)]
 struct SyncedSettings {
     version: i64,

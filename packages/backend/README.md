@@ -1,10 +1,10 @@
-# Flexspeak Monster server
+# Flexspeak backend
 
-The server behind the Monster collection page in Flexspeak. It holds accounts, rolls each can's card with a secret only it knows, stores collections and answers the leaderboard. It is one Rust process with one SQLite file.
+The server behind Flexspeak's online features. It holds accounts and sign-in (codes by email, passkeys), linked TeamSpeak identities and synced settings, and for the Monster collection it rolls each can's card with a secret only it knows, stores collections and answers the leaderboard. It is one Rust process with one SQLite file.
 
 To host it, see [`DEPLOY.md`](DEPLOY.md): a step-by-step guide for a server owner, with the production setup in [`deploy/`](deploy/). This file is for working on the server.
 
-Every call the app makes is specified in [`packages/monster-core/src/api.rs`](../monster-core/src/api.rs); the rules both sides share (flavours, rarities, the roll, the rankings) are in [`packages/monster-core/src/lib.rs`](../monster-core/src/lib.rs).
+Every call the app makes is specified in [`packages/api/src/lib.rs`](../api/src/lib.rs); the Monster rules both sides share (flavours, rarities, the roll, the rankings) are in [`packages/api/src/monster.rs`](../api/src/monster.rs).
 
 ## Running it locally
 
@@ -30,11 +30,11 @@ Checks, all from this folder: `cargo fmt --check`, `cargo clippy --all-targets -
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `PORT` | `8787` | Port to listen on, on all interfaces. |
-| `DATA_DIR` | `/data` | Folder for `monster.sqlite`; created if missing. |
-| `PUBLIC_URL` | `http://localhost:$PORT` | The server's own origin as people's browsers reach it, such as `https://monster.example.com`. Passkeys are tied to its host name, so changing it later makes existing passkeys stop working. |
+| `DATA_DIR` | `/data` | Folder for `flexspeak.sqlite`; created if missing. A `monster.sqlite` from before the rename is renamed to it on start. |
+| `PUBLIC_URL` | `http://localhost:$PORT` | The server's own origin as people's browsers reach it, such as `https://collection.example.com`. Passkeys are tied to its host name, so changing it later makes existing passkeys stop working. |
 | `PASSKEYS` | `required` | `required`: a sign-in code leads to creating a passkey, which then signs in. `off`: a code alone signs in, and passkey sign-in is turned off. |
 | `RESEND_API_KEY` | | Sends sign-in codes through [Resend](https://resend.com). Needs `MAIL_FROM`. |
-| `MAIL_FROM` | | The sender, such as `Flexspeak <monster@example.com>`, on a domain verified with Resend. |
+| `MAIL_FROM` | | The sender, such as `Flexspeak <flexspeak@example.com>`, on a domain verified with Resend. |
 | `DEV_CODE` | | Six digits that every sign-in code is, with no email sent. For local use only: anyone can sign in as anyone. |
 | `RUST_LOG` | `info` | Log filter. |
 
@@ -47,27 +47,27 @@ Behind a proxy (as on most hosts), the server reads the caller's address from th
 The image is built from the repository root, since it needs the shared crate:
 
 ```sh
-docker build -f packages/backend/Dockerfile -t flexspeak-monster .
-docker run -p 8787:8787 -v monster-data:/data \
+docker build -f packages/backend/Dockerfile -t flexspeak-backend .
+docker run -p 8787:8787 -v backend-data:/data \
   -e PUBLIC_URL=http://localhost:8787 -e DEV_CODE=123456 -e PASSKEYS=off \
-  flexspeak-monster
+  flexspeak-backend
 ```
 
-It runs as an unprivileged user (uid 10001) and keeps everything in the `/data` volume. A host that mounts a volume owned by root must make it writable for that user, or run the container as root. The health check runs `flexspeak-monster healthcheck`, which asks the server for `/health`.
+It runs as an unprivileged user (uid 10001) and keeps everything in the `/data` volume. A host that mounts a volume owned by root must make it writable for that user, or run the container as root. The health check runs `flexspeak-backend healthcheck`, which asks the server for `/health`.
 
 [`compose.yaml`](compose.yaml) is an example for trying it out locally, with a named volume: `docker compose up --build` from this folder. The production setup (the published image, Caddy for HTTPS, Watchtower for updates) is in [`deploy/`](deploy/).
 
 ## Publishing
 
-On every push to `main` that touches `packages/backend/`, `packages/monster-core/` or the workflow, [`server.yml`](../../.github/workflows/server.yml) lints, tests and test-builds the image, then publishes it as `ghcr.io/<owner>/flexspeak-monster:latest` and `:<commit sha>`. Pull requests never publish. Hosts running [`deploy/compose.yaml`](deploy/compose.yaml) pick up `:latest` within minutes.
+On every push to `main` that touches `packages/backend/`, `packages/api/` or the workflow, [`backend.yml`](../../.github/workflows/backend.yml) lints, tests and test-builds the image, then publishes it as `ghcr.io/<owner>/flexspeak-backend:latest` and `:<commit sha>`. Pull requests never publish. Hosts running [`deploy/compose.yaml`](deploy/compose.yaml) pick up `:latest` within minutes.
 
 ## Backups
 
-`flexspeak-monster backup <file>` writes a consistent copy of the database in `DATA_DIR` to `<file>` while the server keeps running (SQLite's `VACUUM INTO`, which includes what is still in the write-ahead log), refuses to overwrite a file, and checks that the copy opens. The image has no `sqlite3` tool, so this is how [`deploy/backup.sh`](deploy/backup.sh) takes its nightly copy.
+`flexspeak-backend backup <file>` writes a consistent copy of the database in `DATA_DIR` to `<file>` while the server keeps running (SQLite's `VACUUM INTO`, which includes what is still in the write-ahead log), refuses to overwrite a file, and checks that the copy opens. The image has no `sqlite3` tool, so this is how [`deploy/backup.sh`](deploy/backup.sh) takes its nightly copy.
 
 ## What it stores
 
-Everything is in `monster.sqlite`:
+Everything is in `flexspeak.sqlite`:
 
 | Table | Holds |
 | --- | --- |

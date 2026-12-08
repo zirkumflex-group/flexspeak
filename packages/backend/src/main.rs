@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use flexspeak_monster::{AppState, Clock, Config, Mail, backup, delete_account, router};
+use flexspeak_backend::{AppState, Clock, Config, Mail, backup, delete_account, router};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -89,7 +89,7 @@ async fn shutdown() {
     tracing::info!("shutting down");
 }
 
-/// `flexspeak-monster healthcheck`: asks the running server for `/health`, so the container
+/// `flexspeak-backend healthcheck`: asks the running server for `/health`, so the container
 /// image needs no HTTP client of its own.
 fn healthy() -> bool {
     use std::{
@@ -118,11 +118,11 @@ fn healthy() -> bool {
     stream.read_exact(&mut head).is_ok() && head.ends_with(b" 200")
 }
 
-/// `flexspeak-monster backup <file>`: writes a consistent copy of the database in `DATA_DIR`
+/// `flexspeak-backend backup <file>`: writes a consistent copy of the database in `DATA_DIR`
 /// to `<file>` while the server keeps running, so the image needs no `sqlite3` tool.
 fn backup_to(dest: Option<&String>) -> i32 {
     let Some(dest) = dest else {
-        eprintln!("usage: flexspeak-monster backup <file>");
+        eprintln!("usage: flexspeak-backend backup <file>");
         return 2;
     };
     match backup(&data_dir(), std::path::Path::new(dest)) {
@@ -137,11 +137,11 @@ fn backup_to(dest: Option<&String>) -> i32 {
     }
 }
 
-/// `flexspeak-monster delete-account <email>`: removes that account and everything in it,
+/// `flexspeak-backend delete-account <email>`: removes that account and everything in it,
 /// as the app's own "delete account" does, for a request made to the server's owner.
 fn delete_account_of(email: Option<&String>) -> i32 {
     let Some(email) = email else {
-        eprintln!("usage: flexspeak-monster delete-account <email>");
+        eprintln!("usage: flexspeak-backend delete-account <email>");
         return 2;
     };
     match delete_account(&data_dir(), email) {

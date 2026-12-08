@@ -1,27 +1,26 @@
-name: Collection server
+name: Backend
 
-# The Monster collection server (packages/backend) and the rules it shares with the app
-# (packages/monster-core). Not a required check, so it runs only when one of them changes.
+# The backend (packages/backend) and the contract it shares with the app (packages/api). Not a required check, so it runs only when one of them changes.
 on:
   pull_request:
     paths:
       - packages/backend/**
-      - packages/monster-core/**
+      - packages/api/**
       - .dockerignore
-      - .github/workflows/server.yml
+      - .github/workflows/backend.yml
   push:
     branches: [main]
     paths:
       - packages/backend/**
-      - packages/monster-core/**
+      - packages/api/**
       - .dockerignore
-      - .github/workflows/server.yml
+      - .github/workflows/backend.yml
 
 permissions:
   contents: read
 
 concurrency:
-  group: server-${{ github.event.pull_request.number || github.run_id }}
+  group: backend-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -60,14 +59,14 @@ jobs:
         with:
           persist-credentials: false
       # Built, never pushed: this only proves the image still builds and starts.
-      - run: docker build -f packages/backend/Dockerfile -t flexspeak-monster .
+      - run: docker build -f packages/backend/Dockerfile -t flexspeak-backend .
       - run: |
-          docker run -d --name monster -e DEV_CODE=000000 -e PUBLIC_URL=http://localhost:8787 -p 8787:8787 flexspeak-monster
+          docker run -d --name backend -e DEV_CODE=000000 -e PUBLIC_URL=http://localhost:8787 -p 8787:8787 flexspeak-backend
           for attempt in $(seq 1 20); do
             curl -fsS http://localhost:8787/health && exit 0
             sleep 1
           done
-          docker logs monster
+          docker logs backend
           exit 1
 
   # Every push to main that changes the server (the paths above) publishes its image, after
@@ -84,7 +83,7 @@ jobs:
       packages: write
     # One publish at a time, never cancelled, so :latest always ends on the newest commit.
     concurrency:
-      group: server-publish
+      group: backend-publish
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -93,7 +92,7 @@ jobs:
       # Registry names must be lowercase; the owner is taken from the repository, so a fork
       # or a renamed organisation publishes under its own name.
       - name: Name the image
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/flexspeak-monster" >> "$GITHUB_ENV"
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/flexspeak-backend" >> "$GITHUB_ENV"
       - name: Sign in to the registry
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -104,17 +103,17 @@ jobs:
           docker build -f packages/backend/Dockerfile \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --label "org.opencontainers.image.description=Flexspeak Monster collection server" \
-            -t "$IMAGE:$GITHUB_SHA" -t "$IMAGE:latest" -t flexspeak-monster .
+            --label "org.opencontainers.image.description=Flexspeak backend" \
+            -t "$IMAGE:$GITHUB_SHA" -t "$IMAGE:latest" -t flexspeak-backend .
       # As the image job does on a pull request: nothing is pushed unless it starts.
       - name: Start it
         run: |
-          docker run -d --name monster -e DEV_CODE=000000 -e PUBLIC_URL=http://localhost:8787 -p 8787:8787 flexspeak-monster
+          docker run -d --name backend -e DEV_CODE=000000 -e PUBLIC_URL=http://localhost:8787 -p 8787:8787 flexspeak-backend
           for attempt in $(seq 1 20); do
             curl -fsS http://localhost:8787/health && exit 0
             sleep 1
           done
-          docker logs monster
+          docker logs backend
           exit 1
       # The commit's tag first, so :latest never names an image that isn't there yet.
       - name: Push

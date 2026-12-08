@@ -1,11 +1,45 @@
 //! The one SQLite file and its tables.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension};
 
 /// The database's file name inside the data folder.
-pub const FILE: &str = "monster.sqlite";
+pub const FILE: &str = "flexspeak.sqlite";
+
+/// Its name before the backend was renamed. [`path`] moves a database by that name to [`FILE`].
+const LEGACY_FILE: &str = "monster.sqlite";
+
+/// The database in `dir`, after moving one left under [`LEGACY_FILE`] to [`FILE`]. SQLite names
+/// its write-ahead log and shared-memory files after the database, so they move with it, and
+/// before it: a database that took its new name without its log would lose the writes still in
+/// the log, while a log moved first is found again on the next try. Nothing must have the old
+/// file open meanwhile, which holds once the old server is stopped.
+pub fn path(dir: &Path) -> Result<PathBuf, String> {
+    let path = dir.join(FILE);
+    let legacy = dir.join(LEGACY_FILE);
+    if path.exists() || !legacy.exists() {
+        return Ok(path);
+    }
+    for suffix in ["-wal", "-shm"] {
+        let from = dir.join(format!("{LEGACY_FILE}{suffix}"));
+        if from.exists() {
+            let to = dir.join(format!("{FILE}{suffix}"));
+            std::fs::rename(&from, &to).map_err(|e| {
+                format!("could not move {} to {}: {e}", from.display(), to.display())
+            })?;
+        }
+    }
+    std::fs::rename(&legacy, &path).map_err(|e| {
+        format!(
+            "could not move {} to {}: {e}",
+            legacy.display(),
+            path.display()
+        )
+    })?;
+    tracing::info!("moved the database from {LEGACY_FILE} to {FILE}");
+    Ok(path)
+}
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
@@ -102,16 +136,23 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 "#;
 
-/// Opens (and if need be creates) `monster.sqlite` in `dir`.
-pub fn open(dir: &Path) -> rusqlite::Result<Connection> {
-    let conn = Connection::open(dir.join(FILE))?;
+/// Opens (and if need be creates) the database in `dir`, moving it to its new name first.
+pub fn open(dir: &Path) -> Result<Connection, String> {
+    let path = path(dir)?;
+    let conn =
+        Connection::open(&path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    prepare(&conn).map_err(|e| format!("could not prepare {}: {e}", path.display()))?;
+    Ok(conn)
+}
+
+fn prepare(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch(SCHEMA)?;
-    add_uid6(&conn)?;
-    Ok(conn)
+    add_uid6(conn)?;
+    Ok(())
 }
 
 /// Gives `identities` its TeamSpeak 6 uid column, in a database made before it, and fills it
@@ -151,7 +192,7 @@ pub fn sweep(conn: &Connection, now: i64) -> rusqlite::Result<()> {
 /// `VACUUM INTO` reads one snapshot, including what is still in the write-ahead log, which a
 /// plain copy of the file would miss or tear.
 pub fn backup(dir: &Path, dest: &Path) -> Result<(), String> {
-    let source = dir.join(FILE);
+    let source = path(dir)?;
     if !source.is_file() {
         return Err(format!("there is no database at {}", source.display()));
     }
@@ -183,12 +224,12 @@ pub fn backup(dir: &Path, dest: &Path) -> Result<(), String> {
 /// server owner answering a request to delete someone's data. Safe while the server is
 /// running. Answers whether there was such an account.
 pub fn delete_account(dir: &Path, email: &str) -> Result<bool, String> {
-    let source = dir.join(FILE);
+    let source = path(dir)?;
     if !source.is_file() {
         return Err(format!("there is no database at {}", source.display()));
     }
     let email = email.trim().to_lowercase();
-    let mut conn = open(dir).map_err(|e| format!("could not open {}: {e}", source.display()))?;
+    let mut conn = open(dir)?;
     let user: Option<i64> = conn
         .query_row("SELECT id FROM users WHERE email = ?1", [&email], |row| {
             row.get(0)
@@ -239,5 +280,42 @@ mod uid6_tests {
                 .unwrap();
             assert_eq!(uid6, crate::identity::uid6(key));
         }
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn a_database_under_the_old_name_moves_with_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join(LEGACY_FILE);
+        let conn = Connection::open(&legacy).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute_batch("CREATE TABLE kept (v TEXT); INSERT INTO kept VALUES ('in the log');")
+            .unwrap();
+        // Left open, as a stopped server's crash would, so the row is only in the log.
+        std::mem::forget(conn);
+        assert!(dir.path().join(format!("{LEGACY_FILE}-wal")).exists());
+
+        let conn = open(dir.path()).unwrap();
+        let kept: String = conn
+            .query_row("SELECT v FROM kept", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, "in the log");
+        assert!(!legacy.exists());
+        assert!(!dir.path().join(format!("{LEGACY_FILE}-wal")).exists());
+        assert!(dir.path().join(FILE).exists());
+    }
+
+    #[test]
+    fn the_new_name_wins_over_an_old_file_left_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(open(dir.path()).unwrap());
+        std::fs::write(dir.path().join(LEGACY_FILE), b"not a database").unwrap();
+        assert_eq!(path(dir.path()).unwrap(), dir.path().join(FILE));
+        assert!(dir.path().join(LEGACY_FILE).exists());
     }
 }

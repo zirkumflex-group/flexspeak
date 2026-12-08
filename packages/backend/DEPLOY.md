@@ -1,4 +1,4 @@
-# Hosting the Flexspeak collection server
+# Hosting the Flexspeak backend
 
 This guide is for the person who runs the server. You don't need to know Rust or how the server is built. You need to be comfortable typing commands on a Linux machine over SSH.
 
@@ -6,11 +6,13 @@ Wherever you see `collection.example.com`, use your own server name. Wherever yo
 
 ## 1. What this is, and what you need
 
-Flexspeak is a TeamSpeak client. Its "Monster collection" page keeps people's collections, their accounts and their synced settings on a small server. This guide sets up that server.
+Flexspeak is a TeamSpeak client. Its backend is a small server that keeps people's accounts, their synced settings and their Monster collections. This guide sets up that server.
+
+**Set up before the backend was renamed** (the folder `/opt/flexspeak-monster`, a service called `monster`)? Section 11 moves it to the new names, keeping all data.
 
 The setup has three parts, each running in its own Docker container:
 
-- **monster**: the server itself. It keeps everything in one database file.
+- **backend**: the server itself. It keeps everything in one database file.
 - **Caddy**: a web server in front of it. It is the only part reachable from the internet, and it gets and renews the HTTPS certificate by itself.
 - **Watchtower**: checks every 5 minutes whether a new version of the server was published, and if so, installs it and restarts the server.
 
@@ -73,8 +75,8 @@ All commands below are run on the machine, over SSH. They use `sudo` because Doc
 3. Make a folder for the server and go into it:
 
    ```sh
-   sudo mkdir -p /opt/flexspeak-monster
-   cd /opt/flexspeak-monster
+   sudo mkdir -p /opt/flexspeak
+   cd /opt/flexspeak
    ```
 
 4. Download the four files of the setup:
@@ -124,7 +126,7 @@ All commands below are run on the machine, over SSH. They use `sudo` because Doc
    sudo docker compose ps
    ```
 
-   `monster` should say `healthy` after about half a minute.
+   `backend` should say `healthy` after about half a minute.
 
 9. Check the server from the internet. Run this on any computer:
 
@@ -140,11 +142,11 @@ If step 7 fails right away with "pull access denied" or "unauthorized", the serv
 
 ## 5. Access to the server's image
 
-GitHub publishes the server as a container image at `ghcr.io/zirkumflex-group/flexspeak-monster`. Your machine downloads it from there. Whether it can do so without a password depends on the package's visibility, which a GitHub administrator of the repository sets once. The steps below match GitHub at the time of writing; check GitHub's current documentation if they differ.
+GitHub publishes the server as a container image at `ghcr.io/zirkumflex-group/flexspeak-backend`. Your machine downloads it from there. Whether it can do so without a password depends on the package's visibility, which a GitHub administrator of the repository sets once. The steps below match GitHub at the time of writing; check GitHub's current documentation if they differ.
 
 **Option A, recommended: make the package public.** An administrator of the `zirkumflex-group` organisation does this once, after the first image was published:
 
-1. On GitHub, open the organisation, then **Packages**, then `flexspeak-monster`.
+1. On GitHub, open the organisation, then **Packages**, then `flexspeak-backend`.
 2. Open **Package settings**.
 3. Under **Danger Zone**, choose **Change visibility** and set it to **Public**.
 
@@ -168,7 +170,7 @@ If public packages aren't offered, the organisation's settings may forbid them (
 4. Apply it:
 
    ```sh
-   cd /opt/flexspeak-monster
+   cd /opt/flexspeak
    sudo docker compose up -d
    ```
 
@@ -178,10 +180,10 @@ The address is built into Flexspeak, and people can't change it in the app. It i
 
 ```toml
 [env]
-FLEXSPEAK_COLLECTION_SERVER = "https://collection.zirkumflex.io"
+FLEXSPEAK_BACKEND_URL = "https://collection.zirkumflex.io"
 ```
 
-Use exactly this form: with `https://`, without a slash or anything else at the end. Every build reads it, on your computer, in CI and for releases, so a moved server needs a change there and a new release. To try another server on your own computer, set the variable when building, which wins over the file: `FLEXSPEAK_COLLECTION_SERVER=https://collection.example.com cargo run`. Set it to nothing for a build that keeps the cans on the computer and never goes online.
+Use exactly this form: with `https://`, without a slash or anything else at the end. Every build reads it, on your computer, in CI and for releases, so a moved server needs a change there and a new release. To try another server on your own computer, set the variable when building, which wins over the file: `FLEXSPEAK_BACKEND_URL=https://collection.example.com cargo run`. Set it to nothing for a build that keeps the cans on the computer and never goes online.
 
 ## 7. How updates arrive
 
@@ -195,7 +197,7 @@ A change usually reaches your machine within about half an hour of being merged:
 To see what Watchtower did:
 
 ```sh
-cd /opt/flexspeak-monster
+cd /opt/flexspeak
 sudo docker compose logs --tail 50 watchtower
 ```
 
@@ -204,15 +206,15 @@ sudo docker compose logs --tail 50 watchtower
 To get the newest version immediately instead of waiting:
 
 ```sh
-cd /opt/flexspeak-monster
-sudo docker compose pull monster
-sudo docker compose up -d monster
+cd /opt/flexspeak
+sudo docker compose pull backend
+sudo docker compose up -d backend
 ```
 
 To update Caddy and Watchtower themselves (they don't update automatically; doing this every few months is enough):
 
 ```sh
-cd /opt/flexspeak-monster
+cd /opt/flexspeak
 sudo docker compose pull
 sudo docker compose up -d
 ```
@@ -221,47 +223,47 @@ sudo docker compose up -d
 
 If a new version misbehaves, you can run the build of any earlier commit.
 
-1. Find the commit's SHA. On GitHub, the package page (organisation, **Packages**, `flexspeak-monster`) lists the published versions with their tags; or open the repository's commit list and copy the full SHA of the commit you want.
+1. Find the commit's SHA. On GitHub, the package page (organisation, **Packages**, `flexspeak-backend`) lists the published versions with their tags; or open the repository's commit list and copy the full SHA of the commit you want.
 2. Take a backup first (see section 8):
 
    ```sh
-   sudo /opt/flexspeak-monster/backup.sh
+   sudo /opt/flexspeak/backup.sh
    ```
 
 3. Open `.env` and add a line at the end, with the SHA in place of `<commit sha>`:
 
    ```sh
-   sudo nano /opt/flexspeak-monster/.env
+   sudo nano /opt/flexspeak/.env
    ```
 
    ```
-   MONSTER_IMAGE=ghcr.io/zirkumflex-group/flexspeak-monster:<commit sha>
+   BACKEND_IMAGE=ghcr.io/zirkumflex-group/flexspeak-backend:<commit sha>
    ```
 
 4. Apply it:
 
    ```sh
-   cd /opt/flexspeak-monster
-   sudo docker compose up -d monster
+   cd /opt/flexspeak
+   sudo docker compose up -d backend
    ```
 
-The server now stays on that version: Watchtower watches that exact tag, which never changes. To follow new versions again, delete the `MONSTER_IMAGE` line from `.env` and run `sudo docker compose up -d monster` again.
+The server now stays on that version: Watchtower watches that exact tag, which never changes. To follow new versions again, delete the `BACKEND_IMAGE` line from `.env` and run `sudo docker compose up -d backend` again.
 
 A newer version may have changed the database in a way an older one doesn't understand. If the older version doesn't start, restore the backup from step 2 (section 8).
 
 ## 8. Backups
 
-All accounts, collections and settings are in one database file inside a Docker volume (a storage area Docker manages) named `flexspeak-monster_monster-data`. If the machine's disk is lost, so is everything, unless you have backups.
+All accounts, collections and settings are in one database file inside a Docker volume (a storage area Docker manages) named `flexspeak_backend-data`. If the machine's disk is lost, so is everything, unless you have backups.
 
-`backup.sh` asks the running server for a consistent copy of the database (copying the file directly while the server writes to it could give a broken copy), saves it as a dated file such as `backups/monster-2026-11-12-031500.sqlite`, and deletes copies older than 14 days.
+`backup.sh` asks the running server for a consistent copy of the database (copying the file directly while the server writes to it could give a broken copy), saves it as a dated file such as `backups/flexspeak-2026-11-12-031500.sqlite`, and deletes copies older than 14 days.
 
 ### Taking a backup by hand
 
 ```sh
-sudo /opt/flexspeak-monster/backup.sh
+sudo /opt/flexspeak/backup.sh
 ```
 
-It prints where it saved the copy. To keep copies somewhere else, give a folder: `sudo /opt/flexspeak-monster/backup.sh /path/to/folder`. To keep them longer than 14 days, set `KEEP_DAYS`: `sudo KEEP_DAYS=30 /opt/flexspeak-monster/backup.sh`.
+It prints where it saved the copy. To keep copies somewhere else, give a folder: `sudo /opt/flexspeak/backup.sh /path/to/folder`. To keep them longer than 14 days, set `KEEP_DAYS`: `sudo KEEP_DAYS=30 /opt/flexspeak/backup.sh`.
 
 ### Every night, automatically
 
@@ -276,7 +278,7 @@ It prints where it saved the copy. To keep copies somewhere else, give a folder:
 2. Add this line at the end. It runs the backup every night at 03:15, machine time, and writes what happened to a log file:
 
    ```
-   15 3 * * * /opt/flexspeak-monster/backup.sh >> /opt/flexspeak-monster/backup.log 2>&1
+   15 3 * * * /opt/flexspeak/backup.sh >> /opt/flexspeak/backup.log 2>&1
    ```
 
 3. Save and leave (in nano: Ctrl+O, Enter, Ctrl+X).
@@ -284,8 +286,8 @@ It prints where it saved the copy. To keep copies somewhere else, give a folder:
 4. The next day, check that it worked:
 
    ```sh
-   sudo tail /opt/flexspeak-monster/backup.log
-   sudo ls -l /opt/flexspeak-monster/backups
+   sudo tail /opt/flexspeak/backup.log
+   sudo ls -l /opt/flexspeak/backups
    ```
 
 Backups on the same machine don't help if the machine is lost. Copy the `backups` folder to another place regularly, for example with your hosting provider's snapshot feature or by downloading it with `scp`. The copies hold every account's email address: keep them private.
@@ -297,27 +299,27 @@ This replaces everything on the server with the backup. Anything that happened a
 1. Go to the folder and see which copies you have:
 
    ```sh
-   cd /opt/flexspeak-monster
+   cd /opt/flexspeak
    sudo ls backups
    ```
 
 2. Stop the server:
 
    ```sh
-   sudo docker compose stop monster
+   sudo docker compose stop backend
    ```
 
-3. Put the copy in place. Replace `monster-2026-11-12-031500.sqlite` with the file you chose in step 1. This removes the database's working files and gives the copy to the server's user:
+3. Put the copy in place. Replace `flexspeak-2026-11-12-031500.sqlite` with the file you chose in step 1 (a copy from before the rename, named `monster-…`, works the same). This removes the database's working files and gives the copy to the server's user:
 
    ```sh
-   sudo docker compose run --rm --no-deps --user root -v "$PWD/backups:/backups:ro" monster \
-     sh -c "rm -f /data/monster.sqlite-wal /data/monster.sqlite-shm && cp /backups/monster-2026-11-12-031500.sqlite /data/monster.sqlite && chown monster:monster /data/monster.sqlite"
+   sudo docker compose run --rm --no-deps --user root -v "$PWD/backups:/backups:ro" backend \
+     sh -c "rm -f /data/flexspeak.sqlite-wal /data/flexspeak.sqlite-shm && cp /backups/flexspeak-2026-11-12-031500.sqlite /data/flexspeak.sqlite && chown backend:backend /data/flexspeak.sqlite"
    ```
 
 4. Start the server again, and check it:
 
    ```sh
-   sudo docker compose up -d monster
+   sudo docker compose up -d backend
    curl -i https://collection.example.com/health
    ```
 
@@ -341,8 +343,8 @@ The server's log lists each request's method, path and result. It doesn't record
 People can delete their own account in Flexspeak, if the app version they use offers it. If someone asks you instead, run this with their email address:
 
 ```sh
-cd /opt/flexspeak-monster
-sudo docker compose exec monster flexspeak-monster delete-account person@example.com
+cd /opt/flexspeak
+sudo docker compose exec backend flexspeak-backend delete-account person@example.com
 ```
 
 It answers `deleted the account of ... and everything in it`, or `there is no account with the address ...`. It removes the account, the collection, the settings, the passkeys, the linked identities and the sessions, the same as when people delete their account themselves. The server keeps running.
@@ -354,8 +356,8 @@ Backups taken before still contain the account until they are deleted after 14 d
 To see what a part is doing, read its log. These show the last 100 lines of each:
 
 ```sh
-cd /opt/flexspeak-monster
-sudo docker compose logs --tail 100 monster
+cd /opt/flexspeak
+sudo docker compose logs --tail 100 backend
 sudo docker compose logs --tail 100 caddy
 sudo docker compose logs --tail 100 watchtower
 ```
@@ -379,7 +381,7 @@ After fixing something, restart Caddy with `sudo docker compose restart caddy`. 
 1. Ask the person to look in their spam folder.
 2. In the Resend dashboard, open the list of sent emails (**Emails** or **Logs**). If the email is listed as delivered, the problem is on the receiving side. If it bounced, Resend says why.
 3. If it isn't listed at all, look in the server's log for `sign-in code not sent`. Common causes: the API key is wrong or was deleted; the address in `MAIL_FROM` isn't on the verified domain; the domain isn't verified (yet); the daily limit of your Resend plan is used up.
-4. After changing `.env`, apply it with `sudo docker compose up -d monster`.
+4. After changing `.env`, apply it with `sudo docker compose up -d backend`.
 
 The server sends at most one code per address per minute, and a few per hour, so asking again and again doesn't help.
 
@@ -395,6 +397,46 @@ The server runs as an unprivileged user (user ID 10001), not as root, and must b
 sudo chown -R 10001:10001 /path/to/the/folder
 ```
 
+## 11. Moving a server from before the rename
+
+The backend used to be called the Monster server. A server set up then runs as the compose project `flexspeak-monster`, with a service `monster`, the volumes `flexspeak-monster_monster-data`, `…_caddy-data` and `…_caddy-config`, and the image `ghcr.io/zirkumflex-group/flexspeak-monster`, which no longer gets new versions. `migrate.sh` moves it to the current names once. No account, collection or setting is lost, the HTTPS certificate comes along, and the old volumes stay untouched until you remove them.
+
+1. Make sure the machine can download the new image, `flexspeak-backend`: it is a new package on GitHub, so an administrator sets its visibility once, as in section 5 (or the machine's read-only token covers it already).
+2. Take a backup, to be safe:
+
+   ```sh
+   sudo /opt/flexspeak-monster/backup.sh
+   ```
+
+3. In the server's folder, replace the setup's files with the new ones. `.env` stays as it is:
+
+   ```sh
+   cd /opt/flexspeak-monster
+   base=https://raw.githubusercontent.com/zirkumflex-group/flexspeak/main/packages/backend/deploy
+   for file in compose.yaml Caddyfile backup.sh migrate.sh .env.example; do
+     sudo curl -fsSL -o "$file" "$base/$file"
+   done
+   sudo chmod +x backup.sh migrate.sh
+   ```
+
+4. If `.env` has a `MONSTER_IMAGE` line (section 7, "Going back to an earlier version"), delete it.
+5. Run the move. It stops the old server, copies its volumes to the new names, and starts the new one; the server renames its database file on first start:
+
+   ```sh
+   sudo ./migrate.sh
+   ```
+
+6. Check the server as in section 4 (`sudo docker compose ps`, then `/health` in a browser), and that the app still signs in and shows your collection.
+7. Once all is well, remove the old volumes, as the script's last lines say:
+
+   ```sh
+   sudo docker volume rm flexspeak-monster_monster-data flexspeak-monster_caddy-data flexspeak-monster_caddy-config
+   ```
+
+The folder can keep its old name: nothing depends on it except your nightly backup line in cron, which keeps working. Backups now come out as `flexspeak-….sqlite`; `backup.sh` cleans up old `monster-….sqlite` copies too.
+
+To go back before step 7: `sudo docker compose down`, put the old files back, and `sudo docker compose up -d`. The old server then runs on its untouched volume, without anything saved since the move.
+
 ## Hosting on Railway instead
 
 Railway (railway.com) is a hosting service that builds and runs the server for you, so you don't need your own machine, Caddy or Watchtower: Railway provides HTTPS and redeploys on every push to `main` by itself. It costs money depending on use. The menus and options below are as understood at the time of writing; check Railway's current documentation for each step.
@@ -402,7 +444,7 @@ Railway (railway.com) is a hosting service that builds and runs the server for y
 1. Create a Railway project and add a service from the GitHub repository `zirkumflex-group/flexspeak` (Railway asks for access to GitHub).
 2. In the service's settings, set the Dockerfile path to `packages/backend/Dockerfile`. The build must use the repository's root folder, not `packages/backend/`, because it needs a shared folder outside it.
 3. Add a volume to the service, mounted at `/data`.
-4. Set **watch paths** so that only server changes cause a new deploy: `packages/backend/**` and `packages/monster-core/**`.
+4. Set **watch paths** so that only server changes cause a new deploy: `packages/backend/**` and `packages/api/**`.
 5. Give the service a domain: either Railway's own generated one, or your own name with the DNS record Railway shows. Decide once: as with any host, passkeys are tied to the name.
 6. Set the variables:
    - `PUBLIC_URL`: `https://` followed by that domain, such as `https://collection.example.com`;

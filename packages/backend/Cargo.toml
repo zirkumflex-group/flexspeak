@@ -1,5 +1,5 @@
 [package]
-name = "flexspeak-monster"
+name = "flexspeak-backend"
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -10,7 +10,7 @@ publish = false
 axum = "0.8.9"
 base64 = "0.23"
 getrandom = "0.4.3"
-monster-core = { path = "../monster-core" }
+flexspeak-api = { path = "../api" }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
 rusqlite = { version = "0.42.0", features = ["bundled"] }

@@ -195,15 +195,16 @@ apps/
                       build.rs, CHANGELOG.md (compiled in), settings.example.json
   ios/                SwiftUI iPhone app and its Rust library (rust/); work in progress, see HANDOFF.md
 packages/
-  backend/            the Monster collection server (axum + SQLite), its own Cargo workspace and image
-  monster-core/       rules and API types shared by the desktop app and the backend
+  backend/            the backend server (axum + SQLite): accounts, settings sync, the Monster collection;
+                      its own Cargo workspace and image
+  api/                the app↔backend contract (`flexspeak-api`) and the Monster rules both share
 vendor/               vendored tsclientlib / tsproto (TeamSpeak protocol)
 scripts/              release packaging (release.py), macOS bundle, icons
 mirror/               the update mirror (Python, systemd, Caddy)
 docs/                 design notes, research and measurements
 ```
 
-The root `Cargo.toml` is the workspace for `apps/desktop`, `packages/monster-core` and the vendored crates, with one `Cargo.lock` and `target/`. `cargo run`, `cargo build` and `cargo test` from the root mean the desktop app. The backend builds on its own: `cd packages/backend && cargo run` (see its README).
+The root `Cargo.toml` is the workspace for `apps/desktop`, `packages/api` and the vendored crates, with one `Cargo.lock` and `target/`. `cargo run`, `cargo build` and `cargo test` from the root mean the desktop app. The backend builds on its own: `cd packages/backend && cargo run` (see its README).
 
 In the desktop app (`apps/desktop/src/`):
 

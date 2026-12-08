@@ -104,15 +104,16 @@ pub struct Settings {
     /// nearer your own. Kept on this computer: it is no part of `Synced`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caffeine_weight_kg: Option<u32>,
-    /// The collection server typed in Settings before the address was built into the app
-    /// (`FLEXSPEAK_COLLECTION_SERVER`). Read so older files still load, and so a session from
+    /// The backend address typed in Settings before it was built into the app
+    /// (`FLEXSPEAK_BACKEND_URL`). Read so older files still load, and so a session from
     /// another server is dropped; never written again.
-    #[serde(skip_serializing)]
-    pub monster_server: Option<String>,
-    /// The session with that server, sealed with DPAPI (`secret::protect`). Windows only:
-    /// other systems keep it in `monster-session` beside this file.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub monster_session: Option<String>,
+    #[serde(rename = "monster_server", skip_serializing)]
+    pub retired_server: Option<String>,
+    /// The session with the backend, sealed with DPAPI (`secret::protect`). Windows only:
+    /// other systems keep it in `backend-session` beside this file. Older files call it
+    /// `monster_session`; the next save writes the new name.
+    #[serde(alias = "monster_session", skip_serializing_if = "Option::is_none")]
+    pub backend_session: Option<String>,
     /// The old switch for settings sync, which is now always on while signed in. Read so older
     /// files still load; never written again.
     #[serde(rename = "settings_sync", skip_serializing)]
@@ -863,8 +864,8 @@ impl Default for Settings {
             chat: Chat::default(),
             caffeine: Caffeine::default(),
             caffeine_weight_kg: None,
-            monster_server: None,
-            monster_session: None,
+            retired_server: None,
+            backend_session: None,
             retired_settings_sync: None,
             settings_sync_version: 0,
             debug_logging: false,
@@ -1381,7 +1382,7 @@ mod tests {
                 fast_capture: false,
             },
             skip_install_prompt: true,
-            monster_session: Some("sealed".into()),
+            backend_session: Some("sealed".into()),
             settings_sync_version: 7,
             ..Settings::default()
         };
@@ -1417,7 +1418,7 @@ mod tests {
         assert_eq!(here.collapsed_channels, before.collapsed_channels);
         assert_eq!(here.streaming, before.streaming);
         assert!(here.skip_install_prompt);
-        assert_eq!(here.monster_session, before.monster_session);
+        assert_eq!(here.backend_session, before.backend_session);
         assert_eq!(here.settings_sync_version, 7);
     }
 

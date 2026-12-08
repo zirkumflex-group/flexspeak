@@ -5,9 +5,9 @@ mod common;
 use axum::http::{Method, StatusCode};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use common::{CODE, Server};
-use monster_core::{
-    Rarity, Standing,
-    api::{CAFFEINE_REACH, CAFFEINE_UIDS, link_message},
+use flexspeak_api::{
+    CAFFEINE_REACH, CAFFEINE_UIDS, LEGACY_LINK_PREFIX, link_message,
+    monster::{Rarity, Standing},
 };
 use serde_json::{Value, json};
 use tsproto_types::crypto::EccKeyPrivP256;
@@ -574,6 +574,24 @@ async fn another_persons_collection() {
         server.get("/v1/users/9999/cans", &kim).await.status,
         StatusCode::NOT_FOUND
     );
+}
+
+/// An app from before the backend's rename signs the old prefix, and still links.
+#[tokio::test]
+async fn an_older_app_signing_the_old_prefix_still_links() {
+    let server = Server::new(false);
+    let (sam, _) = server.sign_in("sam@example.com").await;
+    let key = EccKeyPrivP256::create();
+    let challenge = server
+        .post("/v1/identities/challenge", Some(&sam), Value::Null)
+        .await
+        .body["challenge"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let old = format!("{LEGACY_LINK_PREFIX}{challenge}");
+    let linked = link_with(&server, &sam, &key, &challenge, old.as_bytes()).await;
+    assert_eq!(linked.status, StatusCode::OK);
 }
 
 /// Links a new TeamSpeak identity to the account; the answer and the key.

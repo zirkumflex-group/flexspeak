@@ -1,7 +1,7 @@
 # The image is built from the repository root but needs only the backend and the shared crate.
 *
 !packages/backend/
-!packages/monster-core/
+!packages/api/
 packages/backend/target/
 packages/backend/data/
-packages/monster-core/target/
+packages/api/target/

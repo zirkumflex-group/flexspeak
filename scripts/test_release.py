@@ -323,7 +323,7 @@ class InAppUpdaterContractTests(unittest.TestCase):
         self.assertIn("shared-key: ${{ needs.platforms.outputs.test-cache }}\n", test)
         self.assertIn("save-if: false\n", test)
         # The checks' command, so the self-hosted runner reuses the checks' build directory.
-        self.assertIn("run: cargo test --locked -p flexspeak -p monster-core\n", test)
+        self.assertIn("run: cargo test --locked -p flexspeak -p flexspeak-api\n", test)
         self.assertIn('target/checks" >> $env:GITHUB_ENV\n', test)
         # rust-cache keys on Cargo's environment and the workspace: the cache is only found
         # with the checks' own setup, on whichever platform the test lands.
@@ -338,7 +338,7 @@ class InAppUpdaterContractTests(unittest.TestCase):
             self.assertIn(setup, check)
             self.assertIn(setup, test)
         self.assertIn("shared-key: ${{ matrix.cache }}\n", check)
-        self.assertIn("run: cargo test --locked -p flexspeak -p monster-core\n", check)
+        self.assertIn("run: cargo test --locked -p flexspeak -p flexspeak-api\n", check)
         self.assertIn('target/checks" >> $env:GITHUB_ENV\n', check)
         # Both workflows build their matrix from the switch file.
         self.assertIn("matrix: ${{ fromJSON(needs.platforms.outputs.matrix) }}\n", check)

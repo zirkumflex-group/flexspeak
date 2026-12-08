@@ -6,11 +6,11 @@
 # set RESEND_API_KEY and MAIL_FROM (for example in a .env file next to this one).
 
 services:
-  monster:
+  backend:
     build:
       context: ../..
       dockerfile: packages/backend/Dockerfile
-    image: flexspeak-monster
+    image: flexspeak-backend
     ports:
       - "8787:8787"
     environment:
@@ -18,10 +18,10 @@ services:
       DEV_CODE: "123456"
       PASSKEYS: "off"
       # RESEND_API_KEY: ${RESEND_API_KEY}
-      # MAIL_FROM: Flexspeak <monster@example.com>
+      # MAIL_FROM: Flexspeak <flexspeak@example.com>
     volumes:
-      - monster-data:/data
+      - backend-data:/data
     restart: unless-stopped
 
 volumes:
-  monster-data:
+  backend-data:
