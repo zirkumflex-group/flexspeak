@@ -1058,7 +1058,7 @@ impl Resolution {
             Self::Source => "Source",
         }
     }
-    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios", test))]
     pub fn max_size(self) -> (u32, u32) {
         match self {
             Self::P480 => (854, 480),
@@ -1113,18 +1113,18 @@ impl Quality {
     pub fn upload_mbps(self) -> f64 {
         f64::from(self.video_kbps + self.audio_kbps) / 1000.0
     }
-    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios", test))]
     pub fn max_size(self) -> (u32, u32) {
         self.resolution.max_size()
     }
-    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios", test))]
     pub fn fps(self) -> u32 {
         self.frame_rate
     }
     pub fn bitrate(self) -> u64 {
         u64::from(self.video_kbps) * 1000
     }
-    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios", test))]
     pub fn audio_bitrate(self) -> u64 {
         u64::from(self.audio_kbps) * 1000
     }

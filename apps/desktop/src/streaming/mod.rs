@@ -1,3 +1,5 @@
+#[cfg(target_os = "ios")]
+pub mod broadcast;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod games;
 pub mod health;
@@ -25,7 +27,11 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-pub const AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+pub const AVAILABLE: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "ios"
+));
 pub const MAX_SDP_BYTES: usize = 64 * 1024;
 pub const MAX_CANDIDATES: usize = 256;
 
@@ -799,7 +805,7 @@ impl Surface {
             audio.samples.clear();
         }
     }
-    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios", test))]
     pub fn publish_audio(&self, generation: u64, pcm: &[i16]) {
         let mut audio = self.audio.lock().unwrap();
         if !audio.active || audio.generation != generation || audio.disabled {

@@ -1,20 +1,23 @@
 use crate::{
     audio::{self, PlaybackVolume},
-    client::{self, Activity, ActivityKind, Channel, Command, Config, Event, Member, Snapshot},
+    chat,
+    client::{
+        self, Activity, ActivityKind, Channel, ChatTarget, Command, Config, Event, Member, Snapshot,
+    },
     hub::{AudioHub, SessionId},
     streaming::{
-        self, StreamInfo,
-        broadcast::{self, Picture},
+        self, Planes, StreamInfo,
         publishing::{Access, Options, Quality, Resolution, ShareSource, SourceKind},
     },
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     ffi::{CStr, CString, c_char, c_void},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::sync::mpsc;
@@ -22,16 +25,16 @@ use tokio::sync::mpsc;
 /// Receives each event as JSON, on a background thread. The text is valid only during the call.
 pub type Callback = extern "C" fn(*const c_char, *mut c_void);
 
-struct Sink {
-    callback: Callback,
-    context: *mut c_void,
+pub(crate) struct Sink {
+    pub(crate) callback: Callback,
+    pub(crate) context: *mut c_void,
 }
 
 // The Swift side owns the context for the app's lifetime and accepts calls from any thread.
 unsafe impl Send for Sink {}
 
 impl Sink {
-    fn send(&self, event: &Value) {
+    pub(crate) fn send(&self, event: &Value) {
         if let Ok(text) = CString::new(event.to_string()) {
             (self.callback)(text.as_ptr(), self.context);
         }
@@ -41,9 +44,13 @@ impl Sink {
 pub struct Session {
     commands: mpsc::Sender<Command>,
     surfaces: Arc<streaming::Surfaces>,
+    /// The picture last copied out of each slot, as its stream and number.
+    copied: Mutex<HashMap<usize, (u64, u64)>>,
+    /// Which share is running. A phone has one at a time, so Swift never names it.
+    share: Arc<AtomicU64>,
 }
 
-unsafe fn text(pointer: *const c_char) -> String {
+pub(crate) unsafe fn text(pointer: *const c_char) -> String {
     if pointer.is_null() {
         return String::new();
     }
@@ -70,8 +77,12 @@ pub unsafe extern "C" fn flexspeak_connect(
     let (address, nickname, password) = unsafe { (text(address), text(nickname), text(password)) };
     match start(address, nickname, password) {
         Ok((session, mut events)) => {
+            let share = session.share.clone();
             std::thread::spawn(move || {
                 while let Some(event) = events.blocking_recv() {
+                    if let Event::Streaming(streaming::Event::Publishing(status)) = &event {
+                        share.store(status.key, Ordering::Relaxed);
+                    }
                     sink.send(&encode(event));
                 }
             });
@@ -96,11 +107,12 @@ fn start(
     let surfaces = Arc::new(streaming::Surfaces::default());
     let (commands, events) = client::start(
         Config {
-            user_gains: Default::default(),
+            listening: Default::default(),
             id,
             hub,
             channel_health_visible: Arc::new(AtomicBool::new(false)),
             subscribe_all: Arc::new(AtomicBool::new(true)),
+            hide_system_clients: Arc::new(AtomicBool::new(true)),
             streaming_visible: Arc::new(AtomicBool::new(true)),
             video_surfaces: surfaces.clone(),
             playback_volume: Arc::new(PlaybackVolume::default()),
@@ -110,12 +122,21 @@ fn start(
             address,
             nickname,
             password,
+            channel: None,
             input: devices.input.context("This device has no microphone")?,
             output: devices.output.context("This device has no audio output")?,
         },
         false,
     )?;
-    Ok((Session { commands, surfaces }, events))
+    Ok((
+        Session {
+            commands,
+            surfaces,
+            copied: Mutex::default(),
+            share: Arc::default(),
+        },
+        events,
+    ))
 }
 
 /// Sends one JSON command to the session. Unknown commands are ignored.
@@ -128,7 +149,21 @@ pub unsafe extern "C" fn flexspeak_command(session: *mut Session, command: *cons
         return;
     };
     let command = unsafe { text(command) };
-    let Some(command) = serde_json::from_str(&command).ok().and_then(decode) else {
+    let share = session.share.load(Ordering::Relaxed);
+    let Ok(value) = serde_json::from_str::<Value>(&command) else {
+        return;
+    };
+    // A watched stream's own volume is kept by its surface, not by the session.
+    if value["type"] == "streamVolume" {
+        if let (Some(slot), Some(percent)) = (value["slot"].as_u64(), value["percent"].as_f64()) {
+            session
+                .surfaces
+                .get(slot as usize)
+                .set_volume(percent as f32 / 100.0);
+        }
+        return;
+    }
+    let Some(command) = decode(value, share) else {
         return;
     };
     let _ = session.commands.try_send(command);
@@ -147,40 +182,149 @@ pub unsafe extern "C" fn flexspeak_disconnect(session: *mut Session) {
     let _ = session.commands.try_send(Command::Stop);
 }
 
-/// Copies the newest picture of a watched stream into `buffer` as RGBA. Returns false when no
-/// new picture arrived since the last call.
+/// Whether a watched stream has a picture newer than the last one copied, and its size and how
+/// far it is turned, in degrees.
 ///
 /// # Safety
-/// `session` must be live, `buffer` must hold `capacity` writable bytes, and the two sizes must
-/// be valid to write.
+/// `session` must be live, and the three results valid to write.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn flexspeak_frame(
+pub unsafe extern "C" fn flexspeak_frame_peek(
     session: *mut Session,
     slot: usize,
-    buffer: *mut u8,
-    capacity: usize,
     width: *mut u32,
     height: *mut u32,
+    rotation: *mut f32,
 ) -> bool {
     let Some(session) = (unsafe { session.as_ref() }) else {
         return false;
     };
-    let target = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
-    let Some((w, h)) = session.surfaces.get(slot).copy_latest(target) else {
+    if width.is_null() || height.is_null() || rotation.is_null() {
+        return false;
+    }
+    let Some(frame) = session.surfaces.get(slot).latest() else {
         return false;
     };
+    if session.copied.lock().unwrap().get(&slot) == Some(&(frame.generation, frame.sequence)) {
+        return false;
+    }
     unsafe {
-        *width = w;
-        *height = h;
+        *width = frame.width;
+        *height = frame.height;
+        *rotation = frame.rotation.to_degrees();
     }
     true
+}
+
+/// Copies the newest picture of a watched stream into the two planes of an NV12 pixel buffer of
+/// `width` by `height`, which a phone's display takes as it is. False when there is none, or
+/// its size is no longer the one peeked: peek again.
+///
+/// # Safety
+/// `session` must be live, and `y` and `uv` writable for `y_len` and `uv_len` bytes.
+#[unsafe(no_mangle)]
+// A C call, so the buffer's two planes arrive as separate arguments.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn flexspeak_frame_nv12(
+    session: *mut Session,
+    slot: usize,
+    width: u32,
+    height: u32,
+    y: *mut u8,
+    y_stride: u32,
+    y_len: usize,
+    uv: *mut u8,
+    uv_stride: u32,
+    uv_len: usize,
+) -> bool {
+    let Some(session) = (unsafe { session.as_ref() }) else {
+        return false;
+    };
+    if y.is_null() || uv.is_null() {
+        return false;
+    }
+    let Some((frame, picture)) = session.surfaces.get(slot).picture() else {
+        return false;
+    };
+    if (frame.width, frame.height) != (width, height) {
+        return false;
+    }
+    let (y, uv) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(y, y_len),
+            std::slice::from_raw_parts_mut(uv, uv_len),
+        )
+    };
+    if !nv12(
+        picture.as_ref(),
+        width,
+        height,
+        (y, y_stride),
+        (uv, uv_stride),
+    ) {
+        return false;
+    }
+    session
+        .copied
+        .lock()
+        .unwrap()
+        .insert(slot, (frame.generation, frame.sequence));
+    true
+}
+
+/// Writes a picture's three planes as NV12. False when a buffer is too small for it.
+#[cfg(target_os = "ios")]
+fn nv12(
+    picture: &dyn Planes,
+    width: u32,
+    height: u32,
+    (to_y, to_y_stride): (&mut [u8], u32),
+    (to_uv, to_uv_stride): (&mut [u8], u32),
+) -> bool {
+    let h = height as usize;
+    let chroma = h.div_ceil(2);
+    let [(y, sy), (u, su), (v, sv)] = picture.planes();
+    // libyuv checks for whole rows, which every decoder's buffer has.
+    if y.len() < sy * h
+        || u.len() < su * chroma
+        || v.len() < sv * chroma
+        || to_y_stride < width
+        || to_uv_stride < width.div_ceil(2) * 2
+        || to_y.len() < to_y_stride as usize * h
+        || to_uv.len() < to_uv_stride as usize * chroma
+    {
+        return false;
+    }
+    libwebrtc::native::yuv_helper::i420_to_nv12(
+        y,
+        sy as u32,
+        u,
+        su as u32,
+        v,
+        sv as u32,
+        to_y,
+        to_y_stride,
+        to_uv,
+        to_uv_stride,
+        width as i32,
+        height as i32,
+    );
+    true
+}
+
+/// Only a phone watches streams through this library.
+#[cfg(not(target_os = "ios"))]
+fn nv12(_: &dyn Planes, _: u32, _: u32, _: (&mut [u8], u32), _: (&mut [u8], u32)) -> bool {
+    false
 }
 
 /// Hands one NV12 screen picture from the broadcast extension to the running share.
 ///
 /// # Safety
 /// `y` and `uv` must be readable for `y_len` and `uv_len` bytes during the call.
+#[cfg(target_os = "ios")]
 #[unsafe(no_mangle)]
+// A C call, so the picture's two planes arrive as separate arguments.
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn flexspeak_push_screen(
     y: *const u8,
     y_len: usize,
@@ -195,8 +339,8 @@ pub unsafe extern "C" fn flexspeak_push_screen(
     if y.is_null() || uv.is_null() {
         return;
     }
-    broadcast::deliver(
-        Picture {
+    streaming::broadcast::deliver(
+        streaming::broadcast::Picture {
             y: unsafe { std::slice::from_raw_parts(y, y_len) },
             y_stride,
             uv: unsafe { std::slice::from_raw_parts(uv, uv_len) },
@@ -208,7 +352,8 @@ pub unsafe extern "C" fn flexspeak_push_screen(
     );
 }
 
-fn decode(value: Value) -> Option<Command> {
+/// `share` is the running share, for the commands about it.
+fn decode(value: Value, share: u64) -> Option<Command> {
     let text = |key: &str| value[key].as_str().map(str::to_owned);
     let flag = |key: &str| value[key].as_bool();
     let id = |key: &str| value[key].as_u64();
@@ -217,6 +362,15 @@ fn decode(value: Value) -> Option<Command> {
         "deafen" => Command::Deafen(flag("value")?),
         "join" => Command::Join(id("channel")?, text("password").unwrap_or_default()),
         "poke" => Command::Poke(u16::try_from(id("client")?).ok()?, text("message")?),
+        "chat" => Command::Chat(
+            match text("to")?.as_str() {
+                "channel" => ChatTarget::Channel,
+                "server" => ChatTarget::Server,
+                "client" => ChatTarget::Client(u16::try_from(id("client")?).ok()?),
+                _ => return None,
+            },
+            text("message")?,
+        ),
         "move" => Command::Move(vec![u16::try_from(id("client")?).ok()?], id("channel")?),
         "refreshStreams" => Command::RefreshStreams,
         "watch" => Command::WatchStream(text("stream")?),
@@ -227,15 +381,20 @@ fn decode(value: Value) -> Option<Command> {
                 name: "iPhone screen".into(),
             },
             audio: None,
+            voice_output: None,
             quality: phone_quality(text("quality").as_deref()),
             access: if text("access").as_deref() == Some("public") {
                 Access::Public
             } else {
                 Access::Private
             },
+            fast_capture: false,
+            hardware_av1: false,
         }),
-        "stopSharing" => Command::StopSharing,
-        "decideViewer" => Command::DecideViewer(u16::try_from(id("client")?).ok()?, flag("allow")?),
+        "stopSharing" => Command::StopSharing(None),
+        "decideViewer" => {
+            Command::DecideViewer(share, u16::try_from(id("client")?).ok()?, flag("allow")?)
+        }
         _ => return None,
     })
 }
@@ -252,15 +411,18 @@ fn phone_quality(name: Option<&str>) -> Quality {
         frame_rate: 15,
         video_kbps,
         audio_kbps: 64,
+        struggle: Default::default(),
     }
 }
 
 fn member(member: &Member) -> Value {
     json!({
         "id": member.id,
+        "uid": member.uid,
         "name": member.name,
         "isSelf": member.is_self,
         "micMuted": member.mic_muted,
+        "micDeactivated": member.mic_deactivated,
         "soundMuted": member.sound_muted,
         "canPoke": member.can_poke,
         "canMove": member.can_move,
@@ -290,20 +452,61 @@ fn snapshot(state: &Snapshot) -> Value {
 }
 
 fn activity(activity: &Activity) -> Option<String> {
+    use ActivityKind::*;
     let name = &activity.name;
-    let channel = &activity.channel;
+    let place = &activity.channel;
+    let own = activity.is_self;
     Some(match activity.kind {
-        ActivityKind::Connected => format!("{name} connected"),
-        ActivityKind::Disconnected => format!("{name} disconnected"),
-        ActivityKind::LostConnection => format!("{name} lost connection"),
-        ActivityKind::Moved if activity.is_self => format!("You moved to {channel}"),
-        ActivityKind::Moved if activity.entered_yours => format!("{name} joined your channel"),
-        ActivityKind::Moved if activity.left_yours => format!("{name} left your channel"),
-        ActivityKind::Moved => return None,
-        ActivityKind::KickedFromChannel => format!("{name} was kicked from the channel"),
-        ActivityKind::KickedFromServer => format!("{name} was kicked from the server"),
-        ActivityKind::Banned => format!("{name} was banned"),
+        Connected => format!("{name} connected"),
+        Disconnected => format!("{name} disconnected"),
+        LostConnection => format!("{name} lost connection"),
+        Switched if own => format!("You joined {place}"),
+        Moved if own => format!("You were moved to {place}"),
+        Moved | Switched if activity.entered_yours => format!("{name} joined your channel"),
+        Moved | Switched if activity.left_yours => format!("{name} left your channel"),
+        Moved | Switched => return None,
+        KickedFromChannel if own => "You were kicked from the channel".to_owned(),
+        KickedFromChannel => format!("{name} was kicked from the channel"),
+        KickedFromServer if own => "You were kicked from the server".to_owned(),
+        KickedFromServer => format!("{name} was kicked from the server"),
+        Banned if own => "You were banned".to_owned(),
+        Banned => format!("{name} was banned"),
+        RecordingStarted => format!("{name} started recording"),
+        RecordingStopped => format!("{name} stopped recording"),
+        TalkPowerGranted => format!("{name} got talk power"),
+        TalkPowerRevoked => format!("{name} lost talk power"),
+        Whispered => format!("{name} whispered to you"),
+        ServerGroupAssigned => format!("You were added to {place}"),
+        ServerGroupRevoked => format!("You were removed from {place}"),
+        ChannelGroupChanged => format!("You are now in {place}"),
     })
+}
+
+fn message(message: chat::Incoming) -> Value {
+    let (scope, key) = match message.scope {
+        chat::Scope::Channel => ("channel", String::new()),
+        chat::Scope::Server => ("server", String::new()),
+        chat::Scope::Private(key) => ("private", key),
+        chat::Scope::Past(channel) => ("past", channel.to_string()),
+    };
+    json!({
+        "type": "chat",
+        "scope": scope,
+        "key": key,
+        "own": message.own,
+        "sender": message.sender,
+        "from": message.from,
+        "peer": message.peer,
+        "text": message.text,
+    })
+}
+
+/// The size of the newest playback callback; only a phone reports it.
+fn callback_frames() -> u64 {
+    #[cfg(target_os = "ios")]
+    return audio::PLAYBACK_CALLBACK_FRAMES.load(Ordering::Relaxed);
+    #[cfg(not(target_os = "ios"))]
+    0
 }
 
 fn stream(stream: &StreamInfo) -> Value {
@@ -337,8 +540,8 @@ fn encode(event: Event) -> Value {
             "level": level,
             "sent": sent,
             "received": received,
-            "gaps": audio::PLAYBACK_GAPS.load(Ordering::Relaxed),
-            "callbackFrames": audio::PLAYBACK_CALLBACK_FRAMES.load(Ordering::Relaxed),
+            "gaps": audio::playback_gaps(),
+            "callbackFrames": callback_frames(),
         }),
         Event::Usage {
             network,
@@ -353,6 +556,7 @@ fn encode(event: Event) -> Value {
             "pingDeviation": connection.ping_deviation_ms,
             "lossIn": connection.packet_loss_in,
             "lossOut": connection.packet_loss_out,
+            "health": connection.health().label(),
         }),
         Event::Warning { source, detail } => json!({
             "type": "warning",
@@ -367,7 +571,13 @@ fn encode(event: Event) -> Value {
             "pending": pending,
         }),
         Event::ChannelPasswordRequired(id) => json!({ "type": "password", "channel": id }),
-        Event::Poked { from, message } => json!({ "type": "poked", "from": from, "text": message }),
+        Event::Poked { from, key, message } => {
+            json!({ "type": "poked", "from": from, "key": key, "text": message })
+        }
+        Event::Chat(incoming) => message(incoming),
+        Event::Limited => json!({ "type": "limited" }),
+        Event::PermissionDenied => json!({ "type": "denied" }),
+        Event::Refused(refusal) => json!({ "type": "refused", "text": refusal.sentence() }),
         Event::Done(source) => json!({ "type": "done", "source": format!("{source:?}") }),
         Event::Streaming(streaming::Event::Catalog(list)) => json!({
             "type": "catalog",
@@ -412,8 +622,13 @@ fn encode(event: Event) -> Value {
             "width": stats.width,
             "height": stats.height,
             "decodedFrames": stats.decoded_frames,
+            "bytes": stats.bytes,
+            "audio": stats.audio,
         }),
-        Event::Streaming(_) | Event::ClientUsage { .. } => json!({ "type": "ignored" }),
+        Event::Streaming(streaming::Event::Streamers(ids)) => {
+            json!({ "type": "streamers", "ids": ids })
+        }
+        Event::ClientUsage { .. } | Event::MemberStats { .. } => json!({ "type": "ignored" }),
         Event::Stopped(error) => json!({
             "type": "stopped",
             "error": error.map(|(_, detail)| detail),
