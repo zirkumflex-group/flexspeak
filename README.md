@@ -13,7 +13,7 @@ packages/backend/  the backend server (axum + SQLite): accounts, settings sync, 
 packages/api/      the app↔backend contract (crate `flexspeak-api`)
 vendor/            vendored tsclientlib and tsproto (TeamSpeak protocol)
 scripts/           release packaging, macOS bundle, icons
-mirror/            the update mirror
+infra/mirror/      the update mirror (Rust, systemd, Caddy)
 docs/              feature notes, design and research
 ```
 

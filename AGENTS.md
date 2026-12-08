@@ -6,7 +6,7 @@
 - `packages/backend`: the backend, a Cargo workspace of its own with its own lock file. Run and check it from that folder: `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`. Its CI is `.github/workflows/backend.yml`; a change only there releases no app.
 - `packages/api`: the contract between the app and the backend (crate `flexspeak-api`). A new or changed call, or a change to the shared Monster rules, goes here once, and needs both the app's and the backend's checks.
 - `apps/ios`: work in progress; it doesn't build yet and nothing checks it.
-- `vendor/` holds the patched TeamSpeak protocol crates, `scripts/` the release packaging, `mirror/` the update mirror, `docs/` notes per feature.
+- `vendor/` holds the patched TeamSpeak protocol crates, `scripts/` the release packaging, `infra/mirror/` the update mirror (its own Cargo project, built on the server it runs on), `docs/` notes per feature.
 
 ## UI changes
 

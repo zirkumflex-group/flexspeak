@@ -12,7 +12,7 @@ from GitHub when this mirror can't help.
 | State | `/var/lib/flexspeak-mirror/latest.etag` |
 | Caddy | `/etc/caddy/sites-enabled/flexspeak-updates.caddy` |
 | DNS | A `updates.zirkumflex.io` proxied, kept current by `beeroot-ddns` |
-| Source | `mirror/` in `zirkumflex-group/flexspeak` |
+| Source | `infra/mirror/` in `zirkumflex-group/flexspeak` |
 
 ## Why it can't ship a bad build
 

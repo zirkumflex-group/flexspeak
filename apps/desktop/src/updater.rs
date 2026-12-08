@@ -845,8 +845,8 @@ async fn check_at(
     Ok(Some(Found { release, staged }))
 }
 
-/// The update mirror: releases copied to `<base>/<tag>/<asset>` by `mirror/` in this repository.
-/// `FLEXSPEAK_UPDATE_MIRROR` points elsewhere, or turns the mirror off when empty.
+/// The update mirror: releases copied to `<base>/<tag>/<asset>` by `infra/mirror/` in this
+/// repository. `FLEXSPEAK_UPDATE_MIRROR` points elsewhere, or turns the mirror off when empty.
 fn mirror_base() -> Option<String> {
     let base = match std::env::var("FLEXSPEAK_UPDATE_MIRROR") {
         Ok(base) => base,
