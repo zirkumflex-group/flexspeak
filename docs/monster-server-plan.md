@@ -1,12 +1,14 @@
 # Monster collection: server-side plan
 
-Date: **2026-11-12**. The design the server in `server/` was built from. The shape: a Rust server in a container, one SQLite file on a volume, sign-in by email without a password, then a passkey, then optionally linking TeamSpeak identities. A can is added by picking the flavour just drunk; nothing is scanned. A leaderboard ranks collections, and anyone on it can open another person's board. Choices marked **Assumed** were assumptions and can change.
+Date: **2026-11-12**. The design the backend (`packages/backend`, first built as `server/`) was built from. The shape: a Rust server in a container, one SQLite file on a volume, sign-in by email without a password, then a passkey, then optionally linking TeamSpeak identities. A can is added by picking the flavour just drunk; nothing is scanned. A leaderboard ranks collections, and anyone on it can open another person's board. Choices marked **Assumed** were assumptions and can change.
 
 ## Status
 
 **Built:** the server (now `packages/backend`, see its README), the rules shared with the app (now `packages/api`, crate `flexspeak-api`: the crate root is the contract and wins where this document differs, the rules are its `monster` module), and the app's side: a collection server address built into the app (`FLEXSPEAK_BACKEND_URL` in `.cargo/config.toml`), sign-in by email code, a passkey made on a page the server hosts while the app waits, linking Flexspeak's own identity, the collection, the one-time upload of cans kept on the computer, the leaderboard and other people's boards.
 
-**Not built yet:** the sign-in link in the email (the code only), invites, review flags and the events table, the offline queue and "unopened" cans, finding TeamSpeak 3 and 6 identities, removing a passkey or unlinking an identity from the page, the nightly backup, and a deployment. Passkeys go through the browser on every system; the system dialogs described under Passkey are not used.
+**Not built yet:** the sign-in link in the email (the code only), invites, review flags and the events table, the offline queue and "unopened" cans, finding TeamSpeak 3 and 6 identities, removing a passkey or unlinking an identity from the page, Passkeys go through the browser on every system; the system dialogs described under Passkey are not used.
+
+**Added since:** settings sync (`/v1/settings`), so an account is no longer only for the Monster page, and a production setup with dated backups in `packages/backend/deploy` (see `packages/backend/DEPLOY.md`).
 
 **Never run:** sending a real email, a passkey in a real browser, and the Windows build of the app's side.
 
@@ -38,7 +40,7 @@ One small Rust server process with one SQLite file on a persistent volume. To si
 | Shared crate | `monster-core` (now `packages/api`, crate `flexspeak-api`): flavours, the odds table, the roll, the reveal ladder, the leaderboard's rankings | One definition of each, not two |
 | Email | An email service's HTTP API, called with `reqwest` | **Assumed: Resend.** Needs a sending domain you control. The server can't deliver mail itself: Railway disables outbound SMTP below its Pro plan, and mail sent straight from a cloud server's address is mostly treated as spam |
 | Host | One Railway service with a volume mounted at `/data` | **Assumed.** Any host with a persistent disk works |
-| Code | A `server/` crate in this repository | **Assumed.** It needs the shared crate. The release workflow must then ignore server-only changes, because a push to `main` publishes an app release today |
+| Code | A `server/` crate in this repository (now `packages/backend`) | **Assumed.** It needs the shared crate. The release workflow must then ignore server-only changes, because a push to `main` publishes an app release today |
 
 There is no ready-made sign-in library here as Better Auth would have been for TypeScript, so sign-in is a small amount of our own code. Passwordless email keeps it small: there are no passwords to hash, store or reset.
 

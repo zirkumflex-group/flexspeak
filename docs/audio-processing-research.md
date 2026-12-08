@@ -2,7 +2,7 @@
 
 Date: **2026-11-01**. Research only; no implementation, builds, benchmarks or hardware capture performed. “Krips” is interpreted as **Krisp**.
 
-Implementation follow-up: WebRTC suppression, gain and experimental AEC were subsequently added on `changes-next-2`; see [current controls and validation](controls-and-settings.md#audio-processing-options). The findings and proposals below record the research stage.
+Implementation follow-up: WebRTC suppression, gain and experimental AEC were added later; see [current controls](controls-and-settings.md#audio-processing-options). The findings and proposals below record the research stage.
 
 **Recommendation**
 
@@ -19,7 +19,7 @@ Treat embedded Krisp as a separate commercial evaluation, and its desktop app as
 
 **Verified integration points in this checkout**
 
-- [Cargo.toml](../Cargo.toml) pins `libwebrtc = "=0.3.54"` **only on macOS/Windows**. [Cargo.lock](../Cargo.lock) resolves `webrtc-sys 0.3.51`, `webrtc-sys-build 0.3.21`, and `cpal 0.18.2`. Iced supplies the UI; these voice packets use CPAL → audiopus → TeamSpeak, not a WebRTC microphone track.
+- [Cargo.toml](../apps/desktop/Cargo.toml) pins `libwebrtc = "=0.3.54"` **only on macOS/Windows**. [Cargo.lock](../Cargo.lock) resolves `webrtc-sys 0.3.51`, `webrtc-sys-build 0.3.21`, and `cpal 0.18.2`. Iced supplies the UI; these voice packets use CPAL → audiopus → TeamSpeak, not a WebRTC microphone track.
 - [AudioEngine][audio] captures normalized `f32`, averages hardware input channels to mono, and resamples to **48 kHz**. `FRAME = 960` is the **20 ms Opus packet**; `BLOCK = 480` is the **10 ms playback block**. `tick()` drains capture first, then encodes, then replenishes playback.
 - Immediately after input resampling, `tick()` splits into the local-monitor queue or the Opus PCM queue. Insert microphone processing **before this split** so the local test previews the selected suppression/gain settings. Resampler output counts must be accumulated into exact processing frames; do not assume every call produces exactly 480 samples. [audio.rs][audio].
 - Playback combines decoded voice **and received Surface stream audio**, resamples to the selected device, clamps samples, and queues stereo frames. `write_playback()` subsequently ramps app volume, downmixes for mono output, silences unused channels, converts sample format, and emits silence on underflow. Both CPAL callbacks currently discard their timing argument. [audio.rs][audio].
@@ -84,7 +84,7 @@ RNNoise has no render-reference AEC interface or full AGC replacement in that AP
 | Reuse pinned WebRTC APM | Start on current macOS/Windows targets. No new DSP dependency family, but PCM conversion, framing, lifecycle and eventual AEC reference still require work. |
 | Extend full `libwebrtc` to Linux | Technically worth evaluating, not a one-line compatibility guarantee. Current crate build includes C++ bridges, desktop capture, GLib/GObject/GIO headers and platform libraries, beyond APM. Artifact/ABI/toolchain and packaging must be verified. [Pinned build script][sys-build]. |
 | Separate Linux APM build | Freedesktop maintains a Linux-packaging-focused WebRTC APM copy, using Meson/Ninja and tested on Linux. Evaluate this if Linux audio processing becomes a requirement; it adds a separate native version/binding/test obligation. Its behavior must not be assumed identical to this pinned APM. [Maintainer project](https://www.freedesktop.org/software/pulseaudio/webrtc-audio-processing/). |
-| Krisp / RNNoise | Krisp requires licensed target binaries/models; RNNoise requires its own native packaging. Neither automatically removes Flexspeak’s existing Linux WebRTC gate or enables Linux screen sharing. [Cargo targets](../Cargo.toml), [publishing gate](../apps/desktop/src/streaming/publish_media.rs). |
+| Krisp / RNNoise | Krisp requires licensed target binaries/models; RNNoise requires its own native packaging. Neither automatically removes Flexspeak’s existing Linux WebRTC gate or enables Linux screen sharing. [Cargo targets](../apps/desktop/Cargo.toml), [publishing gate](../apps/desktop/src/streaming/publish_media.rs). |
 
 The pinned build helper selects prebuilt tag **`webrtc-a545de4`**, with an `LK_CUSTOM_WEBRTC` override; the sys crate statically links WebRTC. The Rust/bridge sources carry Apache-2.0, while WebRTC and its bundled third-party code have their own notices. Retain/update the existing [WebRTC license bundle](../apps/desktop/assets/webrtc/LICENSE.md) and packaging notices; this dependency reuse is not a license-free claim. [Build helper][prebuilt-build], [sys build][sys-build], [wrapper license][apm-rs].
 

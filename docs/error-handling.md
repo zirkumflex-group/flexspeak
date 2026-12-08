@@ -1,6 +1,6 @@
 # Errors and server command pacing
 
-Problems show as notice cards stacked under the title bar (`src/ui/notices.rs`, fed by `src/alerts.rs`), one per source: connection and audio failures, server command rejection, join failures, settings load and save, shortcut registration, trace recording and export, and streaming failures. A card has a title, a sentence or two and at most one action. Notices never cover the window or take the keyboard; everything behind them keeps working.
+Problems show as notice cards stacked under the title bar (`apps/desktop/src/ui/notices.rs`, fed by `apps/desktop/src/alerts.rs`), one per source: connection and audio failures, server command rejection, join failures, settings load and save, shortcut registration, trace recording and export, and streaming failures. A card has a title, a sentence or two and at most one action. Notices never cover the window or take the keyboard; everything behind them keeps working.
 
 ## Error lifetime
 
@@ -19,7 +19,7 @@ Screen-sharing capture and publishing errors use their own notice source. Stoppi
 
 ## Control commands
 
-`src/command_flow.rs` schedules application-issued TeamSpeak control commands. Voice packets and protocol keepalives bypass it.
+`apps/desktop/src/command_flow.rs` schedules application-issued TeamSpeak control commands. Voice packets and protocol keepalives bypass it.
 
 - At most 64 queued/in-flight commands, with eight slots reserved for controls, joining and subscription. At most eight are in flight.
 - Initially at least 250 ms between control commands. Interactive commands precede stream signaling, which precedes optional statistics/discovery/publisher metadata.
