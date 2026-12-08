@@ -99,12 +99,38 @@ def release_notes(message, earlier=()):
     )
 
 
-def notes(commit, output):
-    output.write_text(release_notes(commit.read_text(encoding="utf-8")), encoding="utf-8")
+def notes(commit, output, number=None):
+    """The GitHub release's notes. With the build `number`, they also carry the lines of
+    earlier commits no release has, as the changelog does."""
+    earlier = ()
+    if number is not None:
+        released = released_before(number)
+        if released:
+            earlier = unreleased(released[max(released)])
+    output.write_text(release_notes(commit.read_text(encoding="utf-8"), earlier), encoding="utf-8")
 
 
 def git_output(*args):
     return run("git", *args, capture_output=True, text=True, encoding="utf-8").stdout
+
+
+def released_before(number):
+    """The release tags of builds before `number`, by build number."""
+    tags = {}
+    for tag in git_output("tag", "--list", "v*-build.*").split():
+        built = int(tag.rsplit(".", 1)[1])
+        if built < number:
+            tags[built] = tag
+    return tags
+
+
+def unreleased(last):
+    """The messages of the commits between the release tagged `last` and HEAD, HEAD left out.
+
+    A newer push cancels the build before it, and a build can fail, so those commits get no
+    release of their own: the build at HEAD carries them, and lists their lines."""
+    log = git_output("log", "--first-parent", "--skip=1", "--format=%B%x00", f"{last}..HEAD")
+    return [message.strip() for message in log.split("\0") if message.strip()]
 
 
 def changelog(version, number, path=None):
@@ -118,23 +144,14 @@ def changelog(version, number, path=None):
     text = path.read_bytes().decode("utf-8")
     newest = max(map(int, re.findall(r"^# v\S+-build\.(\d+) · ", text, re.M)), default=0)
     missing = [("HEAD", f"v{version}-build.{number}", number)] if number > newest else []
-    released = {}
-    for tag in git_output("tag", "--list", "v*-build.*").split():
-        built = int(tag.rsplit(".", 1)[1])
-        if built < number:
-            released[built] = tag
-        if newest < built < number:
-            missing.append((tag, tag, built))
+    released = released_before(number)
+    missing += [(tag, tag, built) for built, tag in released.items() if built > newest]
     if not missing:
         return
     entries = []
     for ref, tag, _ in sorted(missing, key=lambda entry: entry[2], reverse=True):
         date = git_output("log", "-1", "--format=%cs", ref).strip()
-        earlier = ()
-        if ref == "HEAD" and released:
-            last = released[max(released)]
-            unreleased = git_output("log", "--first-parent", "--skip=1", "--format=%B%x00", f"{last}..HEAD")
-            earlier = [message.strip() for message in unreleased.split("\0") if message.strip()]
+        earlier = unreleased(released[max(released)]) if ref == "HEAD" and released else ()
         entries.append(f"# {tag} · {date}\n\n{release_notes(git_output('log', '-1', '--format=%B', ref), earlier)}\n")
     match = re.search(r"^# v\S+-build\.", text, re.M)
     at = match.start() if match else len(text)
@@ -431,10 +448,10 @@ if __name__ == "__main__":
         for key, value in platform_outputs(everything=sys.argv[2:] == ["--all"],
                                            hosted=sys.argv[2:] == ["--hosted"]).items():
             print(f"{key}={value}")
-    elif len(sys.argv) == 4 and sys.argv[1] == "notes":
-        notes(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif len(sys.argv) in (4, 5) and sys.argv[1] == "notes":
+        notes(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]) if len(sys.argv) == 5 else None)
     elif len(sys.argv) == 4 and sys.argv[1] == "cask":
         cask(json.loads(Path(sys.argv[2]).read_text(encoding="utf-8")), Path(sys.argv[3]))
     else:
         sys.exit("Usage: release.py build | fetch | checksums | platforms [--all | --hosted]"
-                 " | notes COMMIT OUTPUT | cask RELEASE_JSON OUTPUT_RB")
+                 " | notes COMMIT OUTPUT [BUILD] | cask RELEASE_JSON OUTPUT_RB")

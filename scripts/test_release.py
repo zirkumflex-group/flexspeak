@@ -147,6 +147,32 @@ class NotesTests(unittest.TestCase):
     def test_a_commit_without_lines_falls_back_to_its_subject(self):
         self.assertEqual(self.render("Tidy the footer (#12)\n\nProse.\n"), "## Changed\n\n- Tidy the footer\n")
 
+    def test_with_the_build_number_commits_without_a_release_add_their_lines(self):
+        # Build 121 was cancelled, so build 122 carries its commit; build 123 is newer.
+        def git(*args):
+            if args[0] == "tag":
+                return "v0.1.0-build.120\nv0.1.0-build.123\n"
+            self.assertEqual(args[-1], "v0.1.0-build.120..HEAD")
+            return "Chat history (#121)\n\nNew: Shared history\nFixed: Head fix\n\0\n"
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(release, "git_output", git):
+            commit = Path(directory, "commit.txt")
+            output = Path(directory, "notes.md")
+            commit.write_text("Chat files (#124)\n\nFixed: Head fix\n", encoding="utf-8")
+            release.notes(commit, output, 122)
+            self.assertEqual(
+                output.read_text(encoding="utf-8"),
+                "## New\n\n- Shared history\n\n## Fixed\n\n- Head fix\n",
+            )
+
+    def test_without_an_earlier_release_only_the_commit_counts(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(release, "git_output", lambda *args: ""):
+            commit = Path(directory, "commit.txt")
+            output = Path(directory, "notes.md")
+            commit.write_text("First (#1)\n\nNew: Everything\n", encoding="utf-8")
+            release.notes(commit, output, 1)
+            self.assertEqual(output.read_text(encoding="utf-8"), "## New\n\n- Everything\n")
+
 
 class DownloadTests(unittest.TestCase):
     def test_a_reset_connection_is_retried_and_never_leaves_a_partial_file(self):
@@ -324,7 +350,8 @@ class InAppUpdaterContractTests(unittest.TestCase):
         self.assertIn("save-if: false\n", test)
         # The checks' command, so the self-hosted runner reuses the checks' build directory.
         self.assertIn("run: cargo test --locked -p flexspeak -p flexspeak-api\n", test)
-        self.assertIn('target/checks" >> $env:GITHUB_ENV\n', test)
+        directory = 'target/checks-$env:RUNNER_NAME" >> $env:GITHUB_ENV\n'
+        self.assertIn(directory, test)
         # rust-cache keys on Cargo's environment and the workspace: the cache is only found
         # with the checks' own setup, on whichever platform the test lands.
         checks = (release.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -339,7 +366,7 @@ class InAppUpdaterContractTests(unittest.TestCase):
             self.assertIn(setup, test)
         self.assertIn("shared-key: ${{ matrix.cache }}\n", check)
         self.assertIn("run: cargo test --locked -p flexspeak -p flexspeak-api\n", check)
-        self.assertIn('target/checks" >> $env:GITHUB_ENV\n', check)
+        self.assertIn(directory, check)
         # Both workflows build their matrix from the switch file.
         self.assertIn("matrix: ${{ fromJSON(needs.platforms.outputs.matrix) }}\n", check)
         build = workflow.split("\n  build:\n")[1].split("\n  publish:\n")[0]
