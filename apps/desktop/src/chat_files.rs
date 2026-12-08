@@ -1,7 +1,8 @@
 //! Files sent in chat (#118). On the server the backend keeps channel chat for, a file dropped
-//! on the chat, pasted into the message box or picked with the paperclip goes to Zirkumflex
-//! Files, and the conversation gets its link, which anyone can open in a browser. Files keeps
-//! it for a week.
+//! on the chat, pasted into the message box or picked with the paperclip waits in the message
+//! box ([`Tray`]) until the message is sent; nothing about it leaves this computer before then.
+//! Sent, it goes to Zirkumflex Files, and the conversation gets its link, which anyone can open
+//! in a browser. Files keeps it for a week.
 //!
 //! Each file waits its turn, asks the backend for room (`POST /v1/chat/files`), goes to Files
 //! in tus chunks, and once the last byte is in, its line is posted where it was sent. One file
@@ -151,6 +152,11 @@ impl Queue {
         &self.files
     }
 
+    /// How many more files can be listed now.
+    pub fn room(&self) -> usize {
+        LISTED.saturating_sub(self.files.len())
+    }
+
     /// Adds a file for `to` (in `channel`, for the channel), or says why it can't go, in words
     /// fit to show.
     pub fn add(
@@ -161,15 +167,7 @@ impl Queue {
         name: String,
         size: u64,
     ) -> Result<u64, String> {
-        if size == 0 {
-            return Err(format!("{name} is empty."));
-        }
-        if size > CHAT_FILE_BYTES {
-            return Err(format!(
-                "{name} is over {} GB, the most Zirkumflex Files takes.",
-                CHAT_FILE_BYTES / 1_000_000_000
-            ));
-        }
+        fits(&name, size)?;
         if self.files.len() >= LISTED {
             return Err(format!(
                 "{LISTED} files are listed already. Send {name} once some are through."
@@ -364,6 +362,109 @@ impl Queue {
             file.cancel.store(true, Ordering::SeqCst);
         }
     }
+}
+
+/// Whether Files would take a file this size, or why not, in words fit to show.
+pub fn fits(name: &str, size: u64) -> Result<(), String> {
+    if size == 0 {
+        return Err(format!("{name} is empty."));
+    }
+    if size > CHAT_FILE_BYTES {
+        return Err(format!(
+            "{name} is over {} GB, the most Zirkumflex Files takes.",
+            CHAT_FILE_BYTES / 1_000_000_000
+        ));
+    }
+    Ok(())
+}
+
+/// The longest side, in pixels, of a waiting picture's thumbnail: twice what the box draws.
+pub const THUMBNAIL: u32 = 96;
+
+/// A file waiting in a message box: added, and not sent.
+#[derive(Debug, Clone)]
+pub struct Staged {
+    pub id: u64,
+    pub source: Source,
+    pub name: String,
+    pub size: u64,
+    /// A picture's thumbnail, once decoded, so the box shows what is about to go.
+    pub thumbnail: Option<rune::Pixels>,
+}
+
+/// The files waiting in one server's message boxes. Which box each waits in, and so where it
+/// goes, is the chat's ([`chat::Chat::attached`]); this holds what each one is.
+#[derive(Debug, Default)]
+pub struct Tray {
+    files: Vec<Staged>,
+    next: u64,
+}
+
+impl Tray {
+    /// Adds a file to wait in a message box, or says why it couldn't go, in words fit to show.
+    pub fn add(&mut self, source: Source, name: String, size: u64) -> Result<u64, String> {
+        fits(&name, size)?;
+        self.next += 1;
+        self.files.push(Staged {
+            id: self.next,
+            source,
+            name,
+            size,
+            thumbnail: None,
+        });
+        Ok(self.next)
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Staged> {
+        self.files.iter().find(|file| file.id == id)
+    }
+
+    /// Takes a file out, to send it or because it was removed.
+    pub fn take(&mut self, id: u64) -> Option<Staged> {
+        let at = self.files.iter().position(|file| file.id == id)?;
+        Some(self.files.remove(at))
+    }
+
+    /// Lets go of the files no message box holds any more.
+    pub fn keep(&mut self, held: impl IntoIterator<Item = u64>) {
+        let held: std::collections::HashSet<u64> = held.into_iter().collect();
+        self.files.retain(|file| held.contains(&file.id));
+    }
+
+    /// A waiting picture's thumbnail was decoded. One removed meanwhile is dropped.
+    pub fn thumbnail(&mut self, id: u64, picture: crate::chat_preview::Picture) {
+        if let Some(file) = self.files.iter_mut().find(|file| file.id == id) {
+            let pixels = rune::Pixels::new();
+            pixels.set(picture.width, picture.height, picture.rgba);
+            file.thumbnail = Some(pixels);
+        }
+    }
+}
+
+/// Decodes a waiting picture's thumbnail, on a worker: the bytes pasted, or the file read once
+/// it is small enough to preview. `None` for anything else, which keeps its kind's glyph.
+pub fn thumbnail(source: &Source, name: &str, size: u64) -> Option<crate::chat_preview::Picture> {
+    use crate::chat_preview::{IMAGE_BYTES, Kind, decode};
+    /// One picture is read and decoded at a time, so twenty dropped at once never hold twenty
+    /// files' bytes together.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if Kind::of(name) != Kind::Image || size > IMAGE_BYTES {
+        return None;
+    }
+    let _one = ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let decoded = match source {
+        Source::Bytes(bytes) => decode(bytes, THUMBNAIL),
+        Source::Path(path) => {
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)
+                .ok()?
+                .take(IMAGE_BYTES)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            decode(&bytes, THUMBNAIL)
+        }
+    };
+    decoded.map(|(picture, _)| picture)
 }
 
 /// Why the backend gave no room, in words fit to show.

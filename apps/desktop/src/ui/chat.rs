@@ -20,8 +20,8 @@ use super::theme::{Theme, motion, radius, shadow, size, ty};
 use super::widgets::{Variant, button, divider, icon_button, meter};
 use super::{ChatToast, RailPeek, dispatch, file_card, icons, notices, send};
 use crate::chat::{self, Action, Entry, Filter, Kind, Layout, Scope, TabBar};
-use crate::chat_files::{self, Outgoing};
-use crate::chat_preview::{Previews, Shared};
+use crate::chat_files::{self, Outgoing, Staged};
+use crate::chat_preview::{self, Previews, Shared};
 use crate::{App, Message};
 
 /// The window has to be this wide to dock the column; narrower, it peeks over the stage.
@@ -1595,8 +1595,9 @@ fn recipient(t: &Theme, head: &Head) -> El {
         )
 }
 
-/// The message box's frame: who it goes to above, the field below.
-fn send_box(t: &Theme, to: El, field: El, edge: Color) -> El {
+/// The message box's frame: who it goes to above, the files waiting to go with the message,
+/// and the field below.
+fn send_box(t: &Theme, to: El, tray: Option<El>, field: El, edge: Color) -> El {
     el().key("chat-composer")
         .w_full()
         .px(12.0)
@@ -1611,6 +1612,7 @@ fn send_box(t: &Theme, to: El, field: El, edge: Color) -> El {
                 .motion(motion::QUICK)
                 // One field: the recipient heads it, with no rule splitting it in two.
                 .child(to)
+                .children(tray)
                 .child(field),
         )
 }
@@ -1640,9 +1642,14 @@ fn inline_button(t: &Theme, key: &str, label: &str, help: &str, message: Message
 fn composer(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
     let feed = head.feed;
     let everything = head.everything;
-    let (placeholder, enabled) = prompt(s, head);
+    let (mut placeholder, enabled) = prompt(s, head);
     let chat = &s.server().chat;
-    let ready = enabled && !chat.draft.trim().is_empty();
+    let files = chat.attached.len();
+    // With files waiting, the text is optional: they can go on their own.
+    if files > 0 && enabled {
+        placeholder = "Add a message".to_owned();
+    }
+    let ready = enabled && (!chat.draft.trim().is_empty() || files > 0);
     // Up to five lines: Enter sends, Shift+Enter starts a new line.
     let mut editor = rune::text_input(&s.ui.chat_input, ty::BODY)
         .key("input")
@@ -1731,11 +1738,7 @@ fn composer(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
             t,
             "chat-send",
             &icons::SEND,
-            if cfg!(target_os = "macos") {
-                "Send · Return"
-            } else {
-                "Send · Enter"
-            },
+            send_help(files),
             Variant::Ghost,
             ready.then_some(Message::Chat(Action::Send)),
         )));
@@ -1790,7 +1793,21 @@ fn composer(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
     } else {
         t.hairline
     };
-    send_box(t, to, field, edge)
+    send_box(t, to, tray(s, t, k), field, edge)
+}
+
+/// The send arrow's tooltip and name, which counts the files it sends.
+fn send_help(files: usize) -> String {
+    let key = if cfg!(target_os = "macos") {
+        "Return"
+    } else {
+        "Enter"
+    };
+    match files {
+        0 => format!("Send · {key}"),
+        1 => format!("Send With 1 File · {key}"),
+        n => format!("Send With {n} Files · {key}"),
+    }
 }
 
 /// The chat: bar, history and message box, on `fill`.
@@ -1901,15 +1918,14 @@ fn takes_files(s: &App) -> bool {
     server.files_ready && !matches!(server.chat.target, Scope::Past(_))
 }
 
-/// The paperclip, where files can be sent: it picks files to send to the conversation the box
-/// points at.
+/// The paperclip, where files can be sent: it picks files to add to the message.
 fn attach(s: &App, t: &Theme, enabled: bool) -> Option<El> {
     s.server().files_ready.then(|| {
         icon_button(
             t,
             "chat-attach",
             &icons::PAPERCLIP,
-            "Send files · kept 7 days",
+            "Add files · kept 7 days",
             Variant::Ghost,
             (enabled && takes_files(s)).then_some(Message::ChatPickFiles),
         )
@@ -1917,7 +1933,8 @@ fn attach(s: &App, t: &Theme, enabled: bool) -> Option<El> {
 }
 
 /// A paste into the message box. Files copied in the file manager, or a picture with no text
-/// beside it (a screenshot), are sent where files can be; anything else pastes as text.
+/// beside it (a screenshot), wait in the box where files can be sent; anything else pastes as
+/// text.
 fn paste(s: &mut App, content: &rune::ClipboardContent, tx: &mut Tx) -> bool {
     if !takes_files(s) {
         return false;
@@ -1936,8 +1953,8 @@ fn paste(s: &mut App, content: &rune::ClipboardContent, tx: &mut Tx) -> bool {
     false
 }
 
-/// Over the chat while files are dragged onto it: dropped, they go to the conversation the box
-/// points at.
+/// Over the chat while files are dragged onto it: dropped, they wait in the message box, to go
+/// with the message.
 fn drop_target(t: &Theme) -> El {
     el().key("chat-drop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -1953,13 +1970,136 @@ fn drop_target(t: &Theme) -> El {
                 .fill(t.accent.alpha(if t.dark { 0.12 } else { 0.09 }))
                 .border(1.5, t.accent.alpha(0.6))
                 .child(icon(&icons::PAPERCLIP, 24.0).color(t.accent).a11y_hidden())
-                .child(text("Drop to send").font(ty::HEADING).color(t.text))
+                .child(text("Drop to add").font(ty::HEADING).color(t.text))
                 .child(
-                    text("Kept on Zirkumflex Files for 7 days")
+                    text("Sent with your message · kept 7 days")
                         .font(ty::CAPTION)
                         .color(t.muted),
                 ),
         )
+}
+
+/// How tall the files waiting in the message box grow before they scroll: three and a bit, so
+/// the field and some of the conversation stay in a small window. Two and a bit while files
+/// on their way are listed too, which then grow only to `UPLOADS_SHARED`.
+const TRAY_HEIGHT: f32 = 136.0;
+const TRAY_SHARED: f32 = 92.0;
+const UPLOADS_SHARED: f32 = 128.0;
+
+/// The files waiting in the message box, between who gets them and the field. Nothing of them
+/// has left this computer: Send sends them with the text, and each can be taken out first.
+fn tray(s: &App, t: &Theme, k: &Kit) -> Option<El> {
+    let server = s.server();
+    let files: Vec<&Staged> = server
+        .chat
+        .attached
+        .iter()
+        .filter_map(|&id| server.staged.get(id))
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    let mut tray = col().key("chat-attached").w_full().px(4.0).pb(2.0);
+    if files.len() > 1 {
+        let total = files.iter().map(|file| file.size).sum();
+        tray = tray.child(
+            row()
+                .key("summary")
+                .w_full()
+                .h(24.0)
+                .pl(6.0)
+                .pr(2.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(format!(
+                        "{} files · {}",
+                        files.len(),
+                        chat_files::size_text(total)
+                    ))
+                    .font(ty::CAPTION.features("'tnum' 1"))
+                    .color(t.faint)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate_fade(),
+                )
+                .child(inline_button(
+                    t,
+                    "chat-unstage-all",
+                    "Remove All",
+                    "Take every file out of this message",
+                    Message::ChatUnstageAll,
+                )),
+        );
+    }
+    Some(
+        tray.child(
+            k.scroll_bar(
+                col()
+                    .key("chat-attached-scroll")
+                    .role("list")
+                    .label("Files to send")
+                    .w_full()
+                    .max_h(if server.files.files().is_empty() {
+                        TRAY_HEIGHT
+                    } else {
+                        TRAY_SHARED
+                    })
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .scroll_edge_fade(8.0)
+                    .children(files.iter().map(|file| staged(t, file))),
+            ),
+        ),
+    )
+}
+
+/// One file waiting in the message box: a picture's thumbnail or the kind's glyph, the name
+/// with its extension in view, its size, and the button that takes it out.
+fn staged(t: &Theme, file: &Staged) -> El {
+    let size = chat_files::size_text(file.size);
+    let preview = el().key("thumb").size(32.0, 32.0).radius(4.0).a11y_hidden();
+    let preview = match &file.thumbnail {
+        Some(pixels) => preview.pixels_fit(pixels, rune::SurfaceFit::Fill),
+        None => preview
+            .fill(t.wash(0.06))
+            .center()
+            .child(icon(file_card::glyph(chat_preview::Kind::of(&file.name)), 16.0).color(t.muted)),
+    };
+    row()
+        .key(format!("chat-staged-{}", file.id))
+        .role("listitem")
+        .label(format!("{}, {size}", file.name))
+        .w_full()
+        .h(40.0)
+        .pl(6.0)
+        .pr(2.0)
+        .gap(8.0)
+        .center_y()
+        .child(preview)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(file_card::file_name(t, &file.name))
+                .child(
+                    text(size)
+                        .font(ty::CAPTION.features("'tnum' 1"))
+                        .color(t.faint)
+                        .a11y_hidden(),
+                ),
+        )
+        .child(icon_button(
+            t,
+            "remove",
+            &icons::X,
+            "Remove",
+            Variant::Ghost,
+            Some(Message::ChatUnstage(file.id)),
+        ))
 }
 
 /// How tall the list of files on their way grows before it scrolls: about four files, so the
@@ -1970,6 +2110,11 @@ const UPLOADS_HEIGHT: f32 = 200.0;
 /// hairline that keeps them apart from what was said.
 fn uploads(s: &App, t: &Theme, k: &Kit) -> Option<El> {
     let files = s.server().files.files();
+    let height = if s.server().chat.attached.is_empty() {
+        UPLOADS_HEIGHT
+    } else {
+        UPLOADS_SHARED
+    };
     (!files.is_empty()).then(|| {
         col()
             .key("chat-files")
@@ -1984,7 +2129,7 @@ fn uploads(s: &App, t: &Theme, k: &Kit) -> Option<El> {
                         .role("list")
                         .label("Files being sent")
                         .w_full()
-                        .max_h(UPLOADS_HEIGHT)
+                        .max_h(height)
                         .scroll(ScrollSpec {
                             stick_bottom: false,
                         })
@@ -2396,7 +2541,7 @@ fn sample(t: &Theme, k: &Kit, layout: Layout, tab_bar: TabBar) -> El {
         })
         .child(divider(t))
         .child(history(t, k, lines, &format!("chat-sample-{layout:?}"), ""))
-        .child(send_box(t, to, field, t.hairline))
+        .child(send_box(t, to, None, field, t.hairline))
         .inert()
         .a11y_hidden()
 }

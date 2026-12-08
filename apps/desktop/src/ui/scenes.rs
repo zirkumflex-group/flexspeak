@@ -386,6 +386,10 @@ pub const SCENES: &[Scene] = &[
     ("chat-files-many", chat_files_many),
     ("chat-files-drop", chat_files_drop),
     ("chat-files-drop-light", chat_files_drop_light),
+    ("chat-attached", chat_attached),
+    ("chat-attached-light", chat_attached_light),
+    ("chat-attached-one", chat_attached_one),
+    ("chat-attached-busy", chat_attached_busy),
     ("chat-file-cards", chat_file_cards),
     ("chat-file-cards-light", chat_file_cards_light),
     ("chat-file-code-open", chat_file_code_open),
@@ -1594,6 +1598,61 @@ fn chat_files_drop(s: &mut App) {
 fn chat_files_drop_light(s: &mut App) {
     chat_files_drop(s);
     s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// Puts a file in the message box as dropping or pasting does; a picture gets its thumbnail.
+fn attach(s: &mut App, name: &str, size: u64) {
+    use crate::chat_files::Source;
+    let session = s.server_mut();
+    let picture = crate::chat_preview::Kind::of(name) == crate::chat_preview::Kind::Image;
+    if let Ok(id) = session.staged.add(
+        Source::Bytes(std::sync::Arc::from(vec![0u8; size as usize])),
+        name.into(),
+        size,
+    ) {
+        session.chat.attached.push(id);
+        if picture {
+            session.staged.thumbnail(id, scene_picture(96, 54));
+        }
+    }
+}
+
+/// On the backend's server, three files dropped on the chat wait in the message box under who
+/// gets them, with a line being written: nothing has gone yet.
+fn chat_attached(s: &mut App) {
+    chat_tabs(s);
+    s.server_mut().files_ready = true;
+    attach(s, "Pasted image 2026-12-08 21.14.07.png", 1_340_000);
+    attach(s, "raid-notes-week-49.pdf", 2_400_000);
+    attach(s, "boss-timers.zip", 18_200_000);
+    s.server_mut().chat.draft = "tonight's plan, have a look".into();
+    s.ui.chat_input.focused = true;
+}
+
+fn chat_attached_light(s: &mut App) {
+    chat_attached(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// A screenshot pasted on its own: the box asks for an optional message, and Enter sends it.
+fn chat_attached_one(s: &mut App) {
+    chat_tabs(s);
+    s.server_mut().files_ready = true;
+    attach(s, "Pasted image 2026-12-08 21.14.07.png", 1_340_000);
+    s.ui.chat_input.focused = true;
+}
+
+/// Both lists full: as many files on their way as can be, and eight more waiting in the box.
+/// Snap it short, `--size 1040x560`, to see what is left of the conversation.
+fn chat_attached_busy(s: &mut App) {
+    chat_files_many(s);
+    for n in 1..=8 {
+        attach(
+            s,
+            &format!("raid-{:02}.png", 20 + n),
+            1_100_000 + n * 41_000,
+        );
+    }
 }
 
 /// A file sent in chat, as its line reads, from `from` in the Lobby; returns its link's secret.
@@ -7185,6 +7244,35 @@ mod tests {
         });
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.tab, Tab::Home);
+    }
+
+    /// A file in the message box goes only when Send is pressed, on its own if nothing is
+    /// written; one taken out first never goes.
+    #[test]
+    fn files_in_the_box_go_with_send_and_not_before() {
+        let mut rt = runtime(chat_attached_one, (1400.0, 900.0));
+        assert!(rt.find("chat-attached").is_some(), "the box shows it");
+        assert!(
+            rt.state.server().files.files().is_empty(),
+            "nothing sent yet"
+        );
+        press(&mut rt, "chat-send");
+        assert!(rt.state.server().chat.attached.is_empty());
+        let [file] = rt.state.server().files.files() else {
+            panic!("the file is on its way");
+        };
+        assert!(file.name.starts_with("Pasted image "), "{}", file.name);
+        assert!(rt.find("chat-attached").is_none());
+
+        let mut rt = runtime(chat_attached_one, (1400.0, 900.0));
+        press(&mut rt, "chat-staged-1/remove");
+        assert!(rt.state.server().chat.attached.is_empty());
+        assert!(rt.find("chat-attached").is_none());
+        press(&mut rt, "chat-send");
+        assert!(
+            rt.state.server().files.files().is_empty(),
+            "nothing to send"
+        );
     }
 
     fn press(rt: &mut Runtime<App>, key: &str) {

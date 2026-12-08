@@ -374,9 +374,13 @@ pub struct Chat {
     pub draft: String,
     /// The last paste didn't fit and was cut at `MAX_BYTES`; cleared by the next edit.
     pub draft_cut: bool,
+    /// Files waiting in the message box to go with the next message, by their id among the
+    /// session's staged files. Nothing of them leaves this computer until it is sent; they
+    /// go where the box points then, and wait with the text when Tabs moves away.
+    pub attached: Vec<u64>,
     /// What was being written to other conversations when Tabs moved away from them, so a
-    /// tab gets its own text back and a half-written line never follows you to another.
-    parked: Vec<(Scope, String)>,
+    /// tab gets its own text and files back and neither follows you to another.
+    parked: Vec<Parked>,
     /// Your own name on this server, for the lines that mention you.
     pub me: String,
     unread: Vec<(Scope, u32)>,
@@ -407,6 +411,15 @@ pub struct Chat {
     /// Someone it showed who isn't in it any more has left, and isn't written to by the number
     /// they had.
     seen: HashSet<String>,
+}
+
+/// What the message box held for a conversation Tabs moved away from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Parked {
+    scope: Scope,
+    text: String,
+    /// As [`Chat::attached`].
+    files: Vec<u64>,
 }
 
 /// A message on its way to the server.
@@ -644,12 +657,19 @@ impl Chat {
             _ => true,
         };
         if lost.scope == self.target || (!tabs && known) {
-            if self.draft.trim().is_empty() {
+            // Files waiting in the box keep it pointed where they were added.
+            if self.draft.trim().is_empty()
+                && (lost.scope == self.target || self.attached.is_empty())
+            {
                 self.draft = lost.draft;
                 self.target = lost.scope;
             }
-        } else if !self.parked.iter().any(|(scope, _)| *scope == lost.scope) {
-            self.parked.push((lost.scope, lost.draft));
+        } else if !self.parked.iter().any(|parked| parked.scope == lost.scope) {
+            self.parked.push(Parked {
+                scope: lost.scope,
+                text: lost.draft,
+                files: Vec::new(),
+            });
         }
         None
     }
@@ -1153,26 +1173,41 @@ impl Chat {
         self.everything = false;
     }
 
-    /// Puts the box's text aside for the conversation it was written to, and takes out what
-    /// was put aside for `next`.
+    /// Puts the box's text and files aside for the conversation they were for, and takes out
+    /// what was put aside for `next`.
     fn park(&mut self, next: &Scope) {
         if *next == self.target {
             return;
         }
-        let draft = std::mem::take(&mut self.draft);
+        let text = std::mem::take(&mut self.draft);
+        let files = std::mem::take(&mut self.attached);
         self.draft_cut = false;
-        if !draft.trim().is_empty() {
-            self.parked.retain(|(scope, _)| *scope != self.target);
-            self.parked.push((self.target.clone(), draft));
+        if !text.trim().is_empty() || !files.is_empty() {
+            self.parked.retain(|parked| parked.scope != self.target);
+            self.parked.push(Parked {
+                scope: self.target.clone(),
+                text,
+                files,
+            });
         }
-        if let Some(index) = self.parked.iter().position(|(scope, _)| scope == next) {
-            self.draft = self.parked.remove(index).1;
+        if let Some(index) = self.parked.iter().position(|parked| parked.scope == *next) {
+            let parked = self.parked.remove(index);
+            self.draft = parked.text;
+            self.attached = parked.files;
         }
     }
 
-    /// The conversations with text put aside for them, to mark their tabs.
+    /// The conversations with text or files put aside for them, to mark their tabs.
     pub fn parked(&self) -> impl Iterator<Item = &Scope> {
-        self.parked.iter().map(|(scope, _)| scope)
+        self.parked.iter().map(|parked| &parked.scope)
+    }
+
+    /// Every file waiting in a message box, the open one's and those put aside.
+    pub fn staged(&self) -> impl Iterator<Item = u64> + '_ {
+        self.attached
+            .iter()
+            .chain(self.parked.iter().flat_map(|parked| &parked.files))
+            .copied()
     }
 
     /// Your own latest message in the conversation the box is pointed at, to write again.
@@ -1968,6 +2003,51 @@ mod tests {
             (&Scope::Server, "restart at 5?")
         );
         assert_eq!(chat.parked().count(), 0);
+
+        // Files waiting in the box keep it pointed where they were added.
+        let number = send(&mut chat, Scope::Server, "restart at 6?", base);
+        chat.draft.clear();
+        chat.aim(Scope::Channel, "");
+        chat.attached = vec![1];
+        chat.refused(Some(number), false);
+        assert_eq!(
+            (&chat.target, chat.draft.as_str(), &chat.attached[..]),
+            (&Scope::Channel, "", &[1][..])
+        );
+    }
+
+    #[test]
+    fn files_in_the_box_wait_with_their_tab_and_go_nowhere_else() {
+        let mut chat = Chat::default();
+        let mara = Scope::Private("m".into());
+        chat.enter(1, "Lobby");
+        // Files alone, with no text, are kept too.
+        chat.attached = vec![1, 2];
+        chat.open(mara.clone(), "Mara", true);
+        assert!(chat.attached.is_empty(), "not sent to Mara");
+        assert_eq!(chat.parked().collect::<Vec<_>>(), [&Scope::Channel]);
+        chat.draft = "for you".into();
+        chat.attached = vec![3];
+        assert_eq!(chat.staged().collect::<Vec<_>>(), [3, 1, 2]);
+        chat.open(Scope::Channel, "", true);
+        assert_eq!(chat.attached, [1, 2]);
+        assert!(chat.draft.is_empty());
+        chat.open(mara.clone(), "Mara", true);
+        assert_eq!(
+            (chat.draft.as_str(), &chat.attached[..]),
+            ("for you", &[3][..])
+        );
+        // Closing her tab keeps them for when it opens again.
+        chat.close_peer("m");
+        assert_eq!(chat.attached, [1, 2]);
+        chat.open(mara, "Mara", true);
+        assert_eq!(chat.attached, [3]);
+        // One Feed has one box: its files stay while you choose where they go, as its text does.
+        chat.open(Scope::Server, "", false);
+        assert_eq!(
+            (&chat.target, &chat.attached[..]),
+            (&Scope::Server, &[3][..])
+        );
     }
 
     #[test]
