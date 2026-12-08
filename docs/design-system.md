@@ -93,7 +93,7 @@ Springs, not curves: `QUICK` (0.22 s) for hover, `SETTLE` (0.38 s, slight bounce
 - Pulsing dots mark work in progress: connecting, pending server audio, live streams, recording.
 - Members, stream rows, viewer requests and peer details fade in and out as they appear and leave.
 
-Idle windows draw nothing; only the 1 s usage tick (10 s in performance mode) and pulse loops (sampled at 12 fps, shown only for short-lived work) request frames.
+Idle windows draw nothing; only the 1 s usage tick and pulse loops (sampled at 12 fps, shown only for short-lived work) request frames.
 
 ## Charts
 
