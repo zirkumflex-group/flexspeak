@@ -1,4 +1,4 @@
-//! The window shell, the saved-server home, the connected sidebar and performance mode.
+//! The window shell, the saved-server home and the connected sidebar.
 
 use std::borrow::Cow;
 use std::time::Instant;

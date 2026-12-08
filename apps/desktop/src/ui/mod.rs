@@ -1060,8 +1060,7 @@ fn style(s: &App) -> std::rc::Rc<(Theme, rune_kit::Kit)> {
 }
 
 /// The zoom Settings > Appearance > Interface Size asks for, held back while the window is too
-/// small for it, so the view never lays out below the window's minimum size. Performance mode's
-/// small window stays at the usual size.
+/// small for it, so the view never lays out below the window's minimum size.
 pub fn interface_zoom(s: &App) -> f32 {
     let wanted = f32::from(s.interface_size) / 100.0;
     if wanted <= 1.0 {
