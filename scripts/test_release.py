@@ -350,7 +350,9 @@ class InAppUpdaterContractTests(unittest.TestCase):
         self.assertIn("save-if: false\n", test)
         # The checks' command, so the self-hosted runner reuses the checks' build directory.
         self.assertIn("run: cargo test --locked -p flexspeak -p flexspeak-api\n", test)
-        self.assertIn('target/checks" >> $env:GITHUB_ENV\n', test)
+        directory = 'target/checks-$env:RUNNER_NAME" >> $env:GITHUB_ENV\n'
+        self.assertIn(directory, test)
+        self.assertIn(directory, (release.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
         # rust-cache keys on Cargo's environment and the workspace: the cache is only found
         # with the checks' own setup, on whichever platform the test lands.
         checks = (release.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
