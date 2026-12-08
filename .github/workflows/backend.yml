@@ -41,7 +41,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: packages/backend
-      # --all takes in the shared crate, which the server depends on by path.
+      # --all takes in the shared crate, which the backend depends on by path.
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       # The shared crate's own tests run with the app's, in ci.yml.
@@ -69,7 +69,7 @@ jobs:
           docker logs backend
           exit 1
 
-  # Every push to main that changes the server (the paths above) publishes its image, after
+  # Every push to main that changes the backend (the paths above) publishes its image, after
   # the checks pass and the image it built starts. Hosts running packages/backend/deploy/compose.yaml pick up
   # :latest by themselves; :<commit sha> stays, so a host can go back to any earlier build.
   publish:

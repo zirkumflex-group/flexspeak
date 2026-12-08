@@ -14,7 +14,7 @@ on:
       - apps/desktop/CHANGELOG.md # compiled into the app, shown under Settings → Updates
       - docs/releases.md # becomes the Homebrew tap's README
       - apps/desktop/assets/webrtc/LICENSE.md # part of THIRD-PARTY-LICENSES.txt
-      # The collection server ships as a container, not in the app. What the app shares
+      # The backend ships as a container, not in the app. What the app shares
       # with it, packages/api, still counts.
       - '!packages/backend/**'
       - '!.dockerignore'

@@ -26,9 +26,6 @@ strip = "debuginfo"
 # Keep build-time plugins loadable; the application remains optimized and stripped.
 strip = "none"
 
-# webrtc-sys with the NVENC hardware encoders built on Windows, from
-# zirkumflex-group/rust-sdks, branch flexspeak/windows-nvenc-0.3.55 (based on webrtc-sys v0.3.55).
-# The rev is also tagged flexspeak/webrtc-sys-v0.3.55-nvenc.1 there, so it stays fetchable.
 [patch.crates-io]
 # Rune's own patched copies of these, from the same rev as rune in apps/desktop/Cargo.toml. A dependency's [patch]
 # doesn't reach the app that builds it, so each app repeats them; without winit's, macOS doesn't
@@ -41,9 +38,12 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "4918969f04
 naga = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+# webrtc-sys with the NVENC hardware encoders built on Windows, from
+# zirkumflex-group/rust-sdks, branch flexspeak/windows-nvenc-0.3.55 (based on webrtc-sys v0.3.55).
+# The rev is also tagged flexspeak/webrtc-sys-v0.3.55-nvenc.1 there, so it stays fetchable.
 webrtc-sys = { git = "https://github.com/zirkumflex-group/rust-sdks", rev = "2647243225ea09e049216b238dbe3fac7537427a" }
 webrtc-sys-build = { git = "https://github.com/zirkumflex-group/rust-sdks", rev = "2647243225ea09e049216b238dbe3fac7537427a" }
 # cpal 0.18.2 with one change: the macOS loopback tap leaves the app's own sound out, so
 # shared system audio does not echo the call back to viewers. Windows does the same in
-# src/streaming/process_audio.rs.
+# apps/desktop/src/streaming/process_audio.rs.
 cpal = { git = "https://github.com/zirkumflex-group/cpal", rev = "bbde53916e936766b6b7bb7fb781fe760c3b4633" }
