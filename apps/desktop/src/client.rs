@@ -1874,8 +1874,14 @@ async fn run_connection(
                                 // something you asked for that didn't happen gets a message.
                                 if !reply.operation.retried() {
                                     let seconds = flow.borrow().wait_seconds(Instant::now());
-                                    let _ = events.try_send(Event::Warning { source: Source::Flood, detail: format!(
-                                        "The server asked Flexspeak to slow down, so the {} didn't go through. Try again in about {seconds} seconds.", reply.operation.label()) });
+                                    // A message is refused as any other refusal is, so its
+                                    // text goes back to its box rather than show as sent.
+                                    let (source, detail) = if reply.operation == Operation::Chat {
+                                        (Source::Chat, format!("The server asked Flexspeak to slow down. Try again in about {seconds} seconds."))
+                                    } else {
+                                        (Source::Flood, format!("The server asked Flexspeak to slow down, so the {} didn't go through. Try again in about {seconds} seconds.", reply.operation.label()))
+                                    };
+                                    let _ = events.try_send(Event::Warning { source, detail });
                                 }
                             }
                             if reply.recovered { let _ = events.try_send(Event::Recovered(Source::Flood)); }

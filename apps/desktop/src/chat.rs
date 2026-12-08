@@ -885,8 +885,18 @@ pub fn links(text: &str) -> Vec<Range<usize>> {
         let mut end = text[start..]
             .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '[' | ']'))
             .map_or(text.len(), |length| start + length);
-        // A full stop or bracket that ends the sentence isn't part of the address.
-        while text[start..end].ends_with(['.', ',', ';', ':', '!', '?', ')', '\'']) {
+        // A full stop or bracket that ends the sentence isn't part of the address, but one
+        // that closes a bracket inside it is (`…/wiki/Rust_(language)`).
+        loop {
+            let address = &text[start..end];
+            let ends = match address.chars().next_back() {
+                Some('.' | ',' | ';' | ':' | '!' | '?' | '\'') => true,
+                Some(')') => address.matches(')').count() > address.matches('(').count(),
+                _ => false,
+            };
+            if !ends {
+                break;
+            }
             end -= 1;
         }
         let address = &text[start..end];
@@ -987,7 +997,10 @@ pub fn outgoing(text: &str) -> Option<String> {
     }
     let mut out = String::with_capacity(text.len() + 16);
     let mut at = 0;
-    for link in links(text) {
+    for link in links(text)
+        .into_iter()
+        .filter(|link| !tagged(text, link.start))
+    {
         out.push_str(&text[at..link.start]);
         out.push_str("[URL]");
         out.push_str(&text[link.clone()]);
@@ -1004,6 +1017,23 @@ pub fn outgoing(text: &str) -> Option<String> {
         out = text[..end].to_owned();
     }
     Some(out)
+}
+
+/// Whether an address at `start` is already written as BBCode: inside a tag (`[url=…]`), or
+/// right after an opening `[url]` or `[img]`. Wrapping it again would break the tag.
+fn tagged(text: &str, start: usize) -> bool {
+    let before = &text[..start];
+    let tag = |piece: Option<&str>, name: &str| {
+        piece.is_some_and(|piece| piece.eq_ignore_ascii_case(name))
+    };
+    if let Some(open) = before.rfind('[')
+        && !before[open..].contains(']')
+        && tag(before[open..].get(..4), "[url")
+    {
+        return true;
+    }
+    let tail = before.get(before.len().saturating_sub(5)..);
+    tag(tail, "[url]") || tag(tail, "[img]")
 }
 
 /// A short conversation that shows what a layout looks like, for setup and Settings.
@@ -1495,6 +1525,13 @@ mod tests {
         let found: Vec<_> = links(text).into_iter().map(|range| &text[range]).collect();
         assert_eq!(found, ["https://example.org/boss?id=3", "http://a.io/x"]);
         assert!(links("no links here, https:// alone").is_empty());
+        // A bracket the address opened is closed in it, even before a full stop.
+        let text = "(see https://en.wikipedia.org/wiki/Rust_(programming_language).)";
+        let found: Vec<_> = links(text).into_iter().map(|range| &text[range]).collect();
+        assert_eq!(
+            found,
+            ["https://en.wikipedia.org/wiki/Rust_(programming_language)"]
+        );
     }
 
     #[test]
@@ -1503,6 +1540,17 @@ mod tests {
         assert_eq!(
             outgoing(" see https://example.org now ").unwrap(),
             "see [URL]https://example.org[/URL] now"
+        );
+        // Addresses already written as BBCode go as they are.
+        for typed in [
+            "[url=https://example.org]notes[/url]",
+            "[URL]https://example.org[/URL] and [img]https://example.org/a.png[/img]",
+        ] {
+            assert_eq!(outgoing(typed).unwrap(), typed);
+        }
+        assert_eq!(
+            outgoing("[b]https://example.org[/b] [note https://a.io]").unwrap(),
+            "[b][URL]https://example.org[/URL][/b] [note [URL]https://a.io[/URL]]"
         );
         let long = "ä".repeat(MAX_BYTES);
         let sent = outgoing(&long).unwrap();
