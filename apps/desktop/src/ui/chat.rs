@@ -116,17 +116,37 @@ fn channel_label(name: &str) -> String {
     }
 }
 
-/// A line's text, with its web addresses as links that open in the browser.
-fn body(t: &Theme, content: &str, color: Color) -> El {
+/// A line's text, with its web addresses as links that open in the browser, and `me`, the
+/// places that name you, in strong `accent`.
+fn body(t: &Theme, content: &str, color: Color, me: &str) -> El {
     let found = chat::links(content);
-    let spans = found
+    let named: Vec<_> = if me.is_empty() {
+        Vec::new()
+    } else {
+        // A name inside an address is part of the address.
+        chat::mentions(content, me)
+            .into_iter()
+            .filter(|name| {
+                !found
+                    .iter()
+                    .any(|link| name.start < link.end && link.start < name.end)
+            })
+            .collect()
+    };
+    let mut spans: Vec<Span> = found
         .iter()
         .map(|range| {
             Span::new(range.start, range.end)
                 .color(t.accent)
                 .underline(t.accent.alpha(0.45))
         })
+        .chain(named.iter().map(|range| {
+            Span::new(range.start, range.end)
+                .color(t.accent)
+                .weight(650.0)
+        }))
         .collect();
+    spans.sort_by_key(|span| span.start);
     let mut body = rich(content.to_owned(), spans)
         .font(ty::BODY)
         .color(color)
@@ -250,8 +270,8 @@ fn day_line(t: &Theme, day: chrono::NaiveDate, today: chrono::NaiveDate) -> El {
         .child(rule())
 }
 
-/// One line of the history.
-fn line(t: &Theme, entry: &Entry, layout: Layout, here: u64) -> El {
+/// One line of the history. `me` is your name, to mark where a line that names you does.
+fn line(t: &Theme, entry: &Entry, layout: Layout, here: u64, me: &str) -> El {
     if entry.kind == Kind::Poke {
         return poke_line(t, entry);
     }
@@ -294,16 +314,20 @@ fn line(t: &Theme, entry: &Entry, layout: Layout, here: u64) -> El {
         .child(col().grow(1.0).min_w(0.0).gap(1.0).child(meta).child(
             match crate::monster::Unboxed::parse(&entry.text) {
                 Some(unboxed) => super::monster::unboxed_card(t, &unboxed),
-                None => body(t, &entry.text, t.text),
+                None => body(t, &entry.text, t.text, if entry.mention { me } else { "" }),
             },
         ));
-    // In the feed a private line sits on a tint, so it can't pass for channel talk.
-    if layout == Layout::Feed && entry.scope.is_private() {
-        line = line
-            .px(8.0)
-            .py(7.0)
-            .radius(8.0)
-            .fill(t.private.alpha(if t.dark { 0.10 } else { 0.07 }));
+    // In the feed a private line sits on a tint, so it can't pass for channel talk. A line
+    // that names you sits on the accent's, in either layout.
+    let card = if layout == Layout::Feed && entry.scope.is_private() {
+        Some(t.private.alpha(if t.dark { 0.10 } else { 0.07 }))
+    } else if entry.mention {
+        Some(t.accent.alpha(if t.dark { 0.12 } else { 0.09 }))
+    } else {
+        None
+    };
+    if let Some(fill) = card {
+        line = line.px(8.0).py(7.0).radius(8.0).fill(fill);
     }
     line
 }
@@ -374,10 +398,13 @@ struct Head<'a> {
     feed: bool,
     /// Each private conversation: its key, the person's name, and what's unread.
     peers: Vec<(&'a str, &'a str, u32)>,
-    /// Channels you have left that still have lines: number and name.
-    past: Vec<(u64, &'a str)>,
+    /// Channels you have left that still have lines: number, name, and what's unread there
+    /// (said before you left, while you were looking elsewhere).
+    past: Vec<(u64, &'a str, u32)>,
     unread_channel: u32,
     unread_server: u32,
+    /// Conversations with unsent text put aside, whose tabs say so.
+    drafts: Vec<&'a Scope>,
     tab_bar: TabBar,
     /// Whether the bar ends in the button that hides the column.
     hide: bool,
@@ -412,10 +439,21 @@ impl<'a> Head<'a> {
                 .collect(),
             past: chat
                 .past()
-                .map(|room| (room.id, room.name.as_str()))
+                .map(|room| {
+                    (
+                        room.id,
+                        room.name.as_str(),
+                        chat.unread(&Scope::Past(room.id)),
+                    )
+                })
                 .collect(),
             unread_channel: chat.unread(&Scope::Channel),
             unread_server: chat.unread(&Scope::Server),
+            // One Feed has one box, so nothing waits per conversation there.
+            drafts: match s.chat_options.layout {
+                Layout::Tabs => chat.parked().collect(),
+                Layout::Feed => Vec::new(),
+            },
             tab_bar: s.chat_options.tab_bar,
             hide,
             strip: Some(&s.ui.chat_strip),
@@ -436,8 +474,13 @@ impl<'a> Head<'a> {
     fn past_name(&self, id: u64) -> &'a str {
         self.past
             .iter()
-            .find(|(other, _)| *other == id)
-            .map_or("", |(_, name)| *name)
+            .find(|(other, ..)| *other == id)
+            .map_or("", |(_, name, _)| *name)
+    }
+
+    /// What's unread in every channel: the one you are in and those you have left.
+    fn unread_channels(&self) -> u32 {
+        self.unread_channel + self.past.iter().map(|(.., unread)| unread).sum::<u32>()
     }
 
     /// Whether a conversation's tab is the open one.
@@ -625,7 +668,10 @@ pub fn tab_key(scope: &Scope) -> String {
 
 /// One tab. The open one is underlined in its place's colour; a private one or a left channel's
 /// can be closed. A left channel's is fainter: it is there to read.
-fn tab(t: &Theme, lead: El, label: &str, scope: Scope, selected: bool, unread: u32) -> El {
+fn tab(t: &Theme, head: &Head, lead: El, label: &str, scope: Scope, unread: u32) -> El {
+    let selected = head.on(&scope);
+    // Unsent text put aside there: a pencil, so it isn't forgotten.
+    let draft = !selected && head.drafts.contains(&&scope);
     let color = tint(t, &scope);
     let key = tab_key(&scope);
     let close = match &scope {
@@ -641,7 +687,11 @@ fn tab(t: &Theme, lead: El, label: &str, scope: Scope, selected: bool, unread: u
     let mut tab = row()
         .key(key.clone())
         .role("tab")
-        .label(label.to_owned())
+        .label(if draft {
+            format!("{label}, unsent text")
+        } else {
+            label.to_owned()
+        })
         .checked(selected)
         .h(30.0)
         .px(7.0)
@@ -663,6 +713,9 @@ fn tab(t: &Theme, lead: El, label: &str, scope: Scope, selected: bool, unread: u
                 .max_w(96.0)
                 .truncate_fade(),
         );
+    if draft {
+        tab = tab.child(icon(&icons::PENCIL, 11.0).color(t.faint).a11y_hidden());
+    }
     if unread > 0 {
         tab = tab.child(badge(t, unread, color));
     }
@@ -777,10 +830,10 @@ fn tabs(t: &Theme, head: &Head) -> El {
         strip,
         tab(
             t,
+            head,
             glyph(t, &icons::HASH, &Scope::Channel, on(&Scope::Channel)),
             head.channel_name(),
             Scope::Channel,
-            on(&Scope::Channel),
             head.unread_channel,
         ),
         &Scope::Channel,
@@ -790,10 +843,10 @@ fn tabs(t: &Theme, head: &Head) -> El {
         strip,
         tab(
             t,
+            head,
             glyph(t, &icons::GLOBE, &Scope::Server, on(&Scope::Server)),
             "Server",
             Scope::Server,
-            on(&Scope::Server),
             head.unread_server,
         ),
         &Scope::Server,
@@ -801,29 +854,20 @@ fn tabs(t: &Theme, head: &Head) -> El {
     );
     for (key, name, unread) in &head.peers {
         let scope = Scope::Private((*key).to_owned());
-        let selected = on(&scope);
+        let tab = tab(t, head, avatar(name, 16.0), name, scope.clone(), *unread);
+        strip = add(strip, tab, &scope, *unread);
+    }
+    for (id, name, unread) in &head.past {
+        let scope = Scope::Past(*id);
         let tab = tab(
             t,
-            avatar(name, 16.0),
+            head,
+            glyph(t, &icons::HASH, &scope, on(&scope)),
             name,
             scope.clone(),
-            selected,
             *unread,
         );
         strip = add(strip, tab, &scope, *unread);
-    }
-    for (id, name) in &head.past {
-        let scope = Scope::Past(*id);
-        let selected = on(&scope);
-        let tab = tab(
-            t,
-            glyph(t, &icons::HASH, &scope, selected),
-            name,
-            scope.clone(),
-            selected,
-            0,
-        );
-        strip = add(strip, tab, &scope, 0);
     }
     side_by_side(t, head, strip, &keys)
 }
@@ -928,16 +972,16 @@ fn groups(t: &Theme, head: &Head) -> El {
             channel,
             t.accent,
             channel_open,
-            head.unread_channel,
+            head.unread_channels(),
             !head.past.is_empty(),
             Action::Target(Scope::Channel),
         ))
         .child(tab(
             t,
+            head,
             glyph(t, &icons::GLOBE, &Scope::Server, head.on(&Scope::Server)),
             "Server",
             Scope::Server,
-            head.on(&Scope::Server),
             head.unread_server,
         ));
     if !head.peers.is_empty() {
@@ -980,10 +1024,11 @@ fn hover_list(s: &mut App, tx: &mut Tx, list: List, inside: bool) {
         .for_each(|wake| tx.wake_after(wake));
 }
 
-/// One row of a list: what it leads with, a name, a note, and what's unread.
+/// One row of a list: what it leads with, a name, a note, unsent text, and what's unread.
 #[allow(clippy::too_many_arguments)]
 fn list_row(
     t: &Theme,
+    head: &Head,
     list: List,
     index: usize,
     lead: El,
@@ -995,10 +1040,15 @@ fn list_row(
     press: Action,
 ) -> El {
     let color = tint(t, &scope);
+    let draft = !chosen && head.drafts.contains(&&scope);
     let mut row = row()
         .key(format!("{}-row{index}", list.key()))
         .role("menuitemradio")
-        .label(name.to_owned())
+        .label(if draft {
+            format!("{name}, unsent text")
+        } else {
+            name.to_owned()
+        })
         .checked(chosen)
         .w_full()
         .h(30.0)
@@ -1031,6 +1081,9 @@ fn list_row(
                 .grow(1.0)
                 .min_w(0.0),
         );
+    if draft {
+        row = row.child(icon(&icons::PENCIL, 11.0).color(t.faint).a11y_hidden());
+    }
     if unread > 0 {
         row = row.child(badge(t, unread, color));
     }
@@ -1064,6 +1117,7 @@ fn list_rows(t: &Theme, head: &Head, list: List, narrow: bool) -> Vec<El> {
     let channel = |index: usize| {
         list_row(
             t,
+            head,
             list,
             index,
             glyph(t, &icons::HASH, &Scope::Channel, on(&Scope::Channel)),
@@ -1084,6 +1138,7 @@ fn list_rows(t: &Theme, head: &Head, list: List, narrow: bool) -> Vec<El> {
                 let (chosen, press) = (on(&scope), press(&scope));
                 list_row(
                     t,
+                    head,
                     list,
                     start + index,
                     avatar(name, 16.0),
@@ -1098,28 +1153,35 @@ fn list_rows(t: &Theme, head: &Head, list: List, narrow: bool) -> Vec<El> {
     };
     match list {
         List::Channels => std::iter::once(channel(0))
-            .chain(head.past.iter().enumerate().map(|(index, (id, name))| {
-                let scope = Scope::Past(*id);
-                let (chosen, press) = (on(&scope), press(&scope));
-                list_row(
-                    t,
-                    list,
-                    index + 1,
-                    glyph(t, &icons::HASH, &scope, chosen),
-                    name,
-                    "history",
-                    scope,
-                    chosen,
-                    0,
-                    press,
-                )
-            }))
+            .chain(
+                head.past
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (id, name, unread))| {
+                        let scope = Scope::Past(*id);
+                        let (chosen, press) = (on(&scope), press(&scope));
+                        list_row(
+                            t,
+                            head,
+                            list,
+                            index + 1,
+                            glyph(t, &icons::HASH, &scope, chosen),
+                            name,
+                            "history",
+                            scope,
+                            chosen,
+                            *unread,
+                            press,
+                        )
+                    }),
+            )
             .collect(),
         List::People => people(0).collect(),
         // Where a message can go: never a channel you have left.
         List::SendTo => std::iter::once(channel(0))
             .chain(std::iter::once(list_row(
                 t,
+                head,
                 list,
                 1,
                 glyph(t, &icons::GLOBE, &Scope::Server, on(&Scope::Server)),
@@ -1303,7 +1365,7 @@ fn filters(t: &Theme, head: &Head) -> El {
                     &label,
                     None,
                     selected || one,
-                    (head.unread_channel, t.accent),
+                    (head.unread_channels(), t.accent),
                     (!head.past.is_empty()).then_some(List::Channels),
                     Action::Filter(filter),
                 )
@@ -1314,7 +1376,8 @@ fn filters(t: &Theme, head: &Head) -> El {
                 &channel,
                 None,
                 selected,
-                (head.unread_channel, t.accent),
+                // The chip shows every channel's lines, the ones you left included.
+                (head.unread_channels(), t.accent),
                 None,
                 Action::Filter(filter),
             ),
@@ -1546,6 +1609,15 @@ fn composer(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
                     dispatch(s, tx, Message::Chat(Action::Send));
                     return true;
                 }
+                // Up in the empty box brings your last message here back.
+                if key.key == rune::Key::Up
+                    && !key.mods.shift
+                    && s.server().chat.draft.is_empty()
+                    && s.server().chat.last_own().is_some()
+                {
+                    dispatch(s, tx, Message::Chat(Action::Recall));
+                    return true;
+                }
                 // In the feed, Escape lets go of a private or server target.
                 let elsewhere = s.server().chat.target != Scope::Channel;
                 if key.key == rune::Key::Escape && feed && elsewhere {
@@ -1706,7 +1778,7 @@ fn panel(s: &App, t: &Theme, k: &Kit, docked: bool) -> El {
                     day = entry.day;
                     lines.push(day_line(t, day, today));
                 }
-                lines.push(line(t, entry, style, chat.here));
+                lines.push(line(t, entry, style, chat.here, &chat.me));
             }
             history(
                 t,
@@ -2012,6 +2084,7 @@ fn sample(t: &Theme, k: &Kit, layout: Layout, tab_bar: TabBar) -> El {
         past: Vec::new(),
         unread_channel: 0,
         unread_server: 0,
+        drafts: Vec::new(),
         tab_bar,
         hide: false,
         strip: None,
@@ -2023,7 +2096,7 @@ fn sample(t: &Theme, k: &Kit, layout: Layout, tab_bar: TabBar) -> El {
             // Enough to show one of each kind of tag.
             Layout::Feed => matches!(entry.id, 1 | 3 | 4),
         })
-        .map(|entry| line(t, entry, layout, 0))
+        .map(|entry| line(t, entry, layout, 0, ""))
         .collect();
     let mut to = recipient(t, &head);
     if layout == Layout::Feed {

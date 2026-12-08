@@ -182,6 +182,28 @@ impl Store {
         Ok(())
     }
 
+    /// Files what was kept under one name under another: a server's history kept under the
+    /// address it was reached by moves to its identity. Closed tabs keep the later of the two.
+    pub fn refile(&mut self, from: &str, to: &str) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        let change = self.db.transaction()?;
+        change.execute(
+            "UPDATE lines SET server = ?2 WHERE server = ?1",
+            params![from, to],
+        )?;
+        change.execute(
+            "INSERT INTO closed (server, scope, key, upto)
+             SELECT ?2, scope, key, upto FROM closed WHERE server = ?1
+             ON CONFLICT (server, scope, key) DO UPDATE SET upto = MAX(upto, excluded.upto)",
+            params![from, to],
+        )?;
+        change.execute("DELETE FROM closed WHERE server = ?1", params![from])?;
+        change.commit()?;
+        Ok(())
+    }
+
     /// A closed conversation was opened again.
     pub fn reopen(&mut self, server: &str, scope: &Scope) -> Result<()> {
         let (kind, key) = filed(scope, 0);
@@ -289,7 +311,7 @@ mod tests {
         let mut restored = Chat::default();
         restored.restore(loaded);
         assert!(restored.peers.is_empty(), "No tab");
-        restored.open(mara.clone(), "Mara");
+        restored.open(mara.clone(), "Mara", true);
         assert_eq!(
             restored.shown(crate::chat::Layout::Tabs).len(),
             1,
@@ -302,6 +324,30 @@ mod tests {
         store.close("one.example", &mara).unwrap();
         store.reopen("one.example", &mara).unwrap();
         assert!(store.load("one.example").unwrap().closed.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_history_filed_under_the_address_joins_the_servers_own() {
+        let root = folder("refile");
+        let mut store = Store::open(&root.join(FILE)).unwrap();
+        let mara = Scope::Private("uid-2".into());
+        let mut chat = Chat::default();
+        said(&mut chat, mara.clone(), "Mara", "psst");
+        store.append("one.example", &chat.unsaved()).unwrap();
+        store.close("one.example", &mara).unwrap();
+        said(&mut chat, Scope::Server, "Lukas", "restart at 4");
+        store.append("ts:abc", &chat.unsaved()).unwrap();
+
+        store.refile("one.example", "ts:abc").unwrap();
+        assert_eq!(store.load("one.example").unwrap(), Loaded::default());
+        let loaded = store.load("ts:abc").unwrap();
+        let texts: Vec<_> = loaded.lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, ["psst", "restart at 4"]);
+        assert_eq!(loaded.closed, std::slice::from_ref(&mara), "Still closed");
+        // Once moved there is nothing left to move.
+        store.refile("one.example", "ts:abc").unwrap();
+        assert_eq!(store.load("ts:abc").unwrap().lines.len(), 2);
         let _ = std::fs::remove_dir_all(root);
     }
 

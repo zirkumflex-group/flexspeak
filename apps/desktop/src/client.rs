@@ -450,6 +450,9 @@ impl Channel {
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub server: String,
+    /// The server's own identity, as TeamSpeak 3 writes a uid (base64 of the SHA-1 of its
+    /// public key): the same whichever address it was reached by.
+    pub server_uid: String,
     pub server_version: String,
     pub channels: Vec<Channel>,
     pub current: Option<Channel>,
@@ -1171,6 +1174,7 @@ fn snapshot(connection: &Connection, hide_system: bool) -> Result<Snapshot> {
         .cloned();
     Ok(Snapshot {
         server: state.server.name.clone(),
+        server_uid: state.server.public_key.get_uid(),
         server_version: state.server.version.clone(),
         channels,
         current,
@@ -1908,8 +1912,14 @@ async fn run_connection(
                                 // something you asked for that didn't happen gets a message.
                                 if !reply.operation.retried() {
                                     let seconds = flow.borrow().wait_seconds(Instant::now());
-                                    let _ = events.try_send(Event::Warning { source: Source::Flood, detail: format!(
-                                        "The server asked Flexspeak to slow down, so the {} didn't go through. Try again in about {seconds} seconds.", reply.operation.label()) });
+                                    // A message is refused as any other refusal is, so its
+                                    // text goes back to its box rather than show as sent.
+                                    let (source, detail) = if reply.operation == Operation::Chat {
+                                        (Source::Chat, format!("The server asked Flexspeak to slow down. Try again in about {seconds} seconds."))
+                                    } else {
+                                        (Source::Flood, format!("The server asked Flexspeak to slow down, so the {} didn't go through. Try again in about {seconds} seconds.", reply.operation.label()))
+                                    };
+                                    let _ = events.try_send(Event::Warning { source, detail });
                                 }
                             }
                             if reply.recovered { let _ = events.try_send(Event::Recovered(Source::Flood)); }

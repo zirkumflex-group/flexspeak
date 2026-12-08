@@ -184,6 +184,8 @@ pub struct Entry {
     pub day: NaiveDate,
     /// Seconds since 1970, UTC.
     pub at: i64,
+    /// Someone else's channel or server line that names you (`mentions`).
+    pub mention: bool,
 }
 
 /// A message as the connection reports it.
@@ -218,6 +220,9 @@ pub struct Room {
 pub enum Action {
     Draft(String),
     Send,
+    /// Up in the empty message box: your latest message to this conversation comes back, to
+    /// send again or correct. TeamSpeak can't edit a message once it is sent.
+    Recall,
     /// Shows a conversation (Tabs) and points the message box at it.
     Target(Scope),
     Filter(Filter),
@@ -290,9 +295,15 @@ pub struct Chat {
     pub filter: Filter,
     /// Tabs is on its All tab: every conversation together, tagged as the feed tags them.
     pub everything: bool,
+    /// What the message box holds, for `target`.
     pub draft: String,
     /// The last paste didn't fit and was cut at `MAX_BYTES`; cleared by the next edit.
     pub draft_cut: bool,
+    /// What was being written to other conversations when Tabs moved away from them, so a
+    /// tab gets its own text back and a half-written line never follows you to another.
+    parked: Vec<(Scope, String)>,
+    /// Your own name on this server, for the lines that mention you.
+    pub me: String,
     unread: Vec<(Scope, u32)>,
     /// Sent and not yet seen coming back, oldest first.
     sent: Vec<Sent>,
@@ -366,8 +377,18 @@ impl Chat {
         if self.here == id {
             return;
         }
-        self.here = id;
+        let left = std::mem::replace(&mut self.here, id);
+        // What is unread stays with the channel it was said in: the one you left keeps its
+        // count on its own tab, and one you come back to brings its count to the channel tab.
+        for (scope, _) in &mut self.unread {
+            if *scope == Scope::Channel {
+                *scope = Scope::Past(left);
+            } else if *scope == Scope::Past(id) {
+                *scope = Scope::Channel;
+            }
+        }
         if self.target == Scope::Past(id) {
+            self.park(&Scope::Channel);
             self.target = Scope::Channel;
         }
         if self.filter == Filter::Only(Scope::Past(id)) {
@@ -384,7 +405,9 @@ impl Chat {
     pub fn close_past(&mut self, id: u64) {
         self.rooms
             .retain(|room| room.id != id || room.id == self.here);
+        self.unread.retain(|(scope, _)| *scope != Scope::Past(id));
         if self.target == Scope::Past(id) {
+            self.park(&Scope::Channel);
             self.target = Scope::Channel;
         }
         if self.filter == Filter::Only(Scope::Past(id)) {
@@ -415,14 +438,26 @@ impl Chat {
     }
 
     /// The server refused a message: the oldest one waiting isn't coming back. Its text goes
-    /// back in the box unless something new is being written there.
-    pub fn refused(&mut self) {
+    /// back where it was written unless something new is being written there: in Tabs (`tabs`)
+    /// to its conversation's box, or put aside for that tab; in One Feed to the one box,
+    /// pointed where it was going.
+    pub fn refused(&mut self, tabs: bool) {
         if self.sent.is_empty() {
             return;
         }
         let lost = self.sent.remove(0);
-        if self.draft.trim().is_empty() {
-            self.draft = lost.draft;
+        // Someone whose tab was closed has no name to point the box at.
+        let known = match &lost.scope {
+            Scope::Private(key) => self.peer(key).is_some(),
+            _ => true,
+        };
+        if lost.scope == self.target || (!tabs && known) {
+            if self.draft.trim().is_empty() {
+                self.draft = lost.draft;
+                self.target = lost.scope;
+            }
+        } else if !self.parked.iter().any(|(scope, _)| *scope == lost.scope) {
+            self.parked.push((lost.scope, lost.draft));
         }
     }
 
@@ -540,6 +575,8 @@ impl Chat {
             });
         }
         let now = Local::now();
+        let text = plain(text);
+        let mention = self.names_me(&scope, kind, own, &text);
         self.entries.push_back(Entry {
             id: self.next,
             scope,
@@ -548,10 +585,11 @@ impl Chat {
             from,
             place,
             room,
-            text: plain(text),
+            text,
             time,
             day: now.date_naive(),
             at: now.timestamp(),
+            mention,
         });
         self.next += 1;
         self.version += 1;
@@ -608,6 +646,7 @@ impl Chat {
                 .timestamp_opt(line.at, 0)
                 .single()
                 .unwrap_or_else(Local::now);
+            let mention = self.names_me(&line.scope, line.kind, line.own, &line.text);
             self.entries.push_back(Entry {
                 id: self.next,
                 scope: line.scope,
@@ -620,6 +659,7 @@ impl Chat {
                 time: when.format("%H:%M").to_string(),
                 day: when.date_naive(),
                 at: line.at,
+                mention,
             });
             self.next += 1;
         }
@@ -638,15 +678,29 @@ impl Chat {
 
     /// Forgets every line and conversation, as clearing the history does.
     pub fn clear(&mut self) {
-        let (here, restored) = (self.here, self.restored);
+        let (here, restored, me) = (self.here, self.restored, std::mem::take(&mut self.me));
         *self = Self {
             here,
             restored,
+            me,
             version: self.version + 1,
             next: self.next,
             saved: self.next,
             ..Self::default()
         };
+    }
+
+    /// Your name on the server now. Lines said before keep whether they named you then.
+    pub fn set_me(&mut self, name: &str) {
+        if self.me != name {
+            self.me = name.to_owned();
+            self.version += 1;
+        }
+    }
+
+    /// Whether a line names you: someone else's message to the channel or the server.
+    fn names_me(&self, scope: &Scope, kind: Kind, own: bool, text: &str) -> bool {
+        !own && kind == Kind::Message && !scope.is_private() && !mentions(text, &self.me).is_empty()
     }
 
     /// Keeps a tab for this person, under the name they go by now.
@@ -672,7 +726,10 @@ impl Chat {
     }
 
     /// Shows a conversation and points the message box at it. A private one gets its tab.
-    pub fn open(&mut self, scope: Scope, name: &str) {
+    /// `park` is for Tabs, where each conversation keeps what was being written to it: the
+    /// box's text waits with the conversation it was for, and this one's comes back. One Feed
+    /// passes false: there the box keeps its text while you choose where it goes.
+    pub fn open(&mut self, scope: Scope, name: &str, park: bool) {
         if let Scope::Private(key) = &scope {
             self.remember(key, name);
         }
@@ -680,8 +737,49 @@ impl Chat {
         if !self.filter.shows(&scope) {
             self.filter = Filter::All;
         }
+        if park {
+            self.park(&scope);
+        }
         self.target = scope;
         self.everything = false;
+    }
+
+    /// Puts the box's text aside for the conversation it was written to, and takes out what
+    /// was put aside for `next`.
+    fn park(&mut self, next: &Scope) {
+        if *next == self.target {
+            return;
+        }
+        let draft = std::mem::take(&mut self.draft);
+        self.draft_cut = false;
+        if !draft.trim().is_empty() {
+            self.parked.retain(|(scope, _)| *scope != self.target);
+            self.parked.push((self.target.clone(), draft));
+        }
+        if let Some(index) = self.parked.iter().position(|(scope, _)| scope == next) {
+            self.draft = self.parked.remove(index).1;
+        }
+    }
+
+    /// The conversations with text put aside for them, to mark their tabs.
+    pub fn parked(&self) -> impl Iterator<Item = &Scope> {
+        self.parked.iter().map(|(scope, _)| scope)
+    }
+
+    /// Your own latest message in the conversation the box is pointed at, to write again.
+    pub fn last_own(&self) -> Option<&str> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| {
+                entry.own
+                    && entry.kind == Kind::Message
+                    && match &self.target {
+                        Scope::Channel => entry.scope == Scope::Channel && entry.room == self.here,
+                        scope => entry.scope == *scope,
+                    }
+            })
+            .map(|entry| entry.text.as_str())
     }
 
     /// Points the message box at a conversation, leaving what is shown as it is.
@@ -705,6 +803,8 @@ impl Chat {
         self.unread
             .retain(|(scope, _)| *scope != Scope::Private(key.to_owned()));
         if self.target == Scope::Private(key.to_owned()) {
+            // What was being written to them waits for the tab to open again.
+            self.park(&Scope::Channel);
             self.target = Scope::Channel;
         }
         if self.filter == Filter::Only(Scope::Private(key.to_owned())) {
@@ -854,8 +954,18 @@ pub fn links(text: &str) -> Vec<Range<usize>> {
         let mut end = text[start..]
             .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '[' | ']'))
             .map_or(text.len(), |length| start + length);
-        // A full stop or bracket that ends the sentence isn't part of the address.
-        while text[start..end].ends_with(['.', ',', ';', ':', '!', '?', ')', '\'']) {
+        // A full stop or bracket that ends the sentence isn't part of the address, but one
+        // that closes a bracket inside it is (`…/wiki/Rust_(language)`).
+        loop {
+            let address = &text[start..end];
+            let ends = match address.chars().next_back() {
+                Some('.' | ',' | ';' | ':' | '!' | '?' | '\'') => true,
+                Some(')') => address.matches(')').count() > address.matches('(').count(),
+                _ => false,
+            };
+            if !ends {
+                break;
+            }
             end -= 1;
         }
         let address = &text[start..end];
@@ -873,6 +983,65 @@ pub fn links(text: &str) -> Vec<Range<usize>> {
         from = end.max(start + 1);
     }
     found
+}
+
+/// Where `text` names someone called `name`, as byte ranges: the whole name, or its first
+/// word when that has three letters or more ("Theo" for "Theo Brandt", "theo" for
+/// "[TAG] theo"), in any case, standing alone rather than inside a longer word. A name with
+/// fewer than two letters or digits is never looked for.
+pub fn mentions(text: &str, name: &str) -> Vec<Range<usize>> {
+    let letters = |word: &str| word.chars().filter(|c| c.is_alphanumeric()).count();
+    let name = name.trim();
+    let mut wanted = Vec::with_capacity(2);
+    if letters(name) >= 2 {
+        wanted.push(name);
+    }
+    // A clan tag in brackets, or a word of symbols, is decoration rather than the name.
+    let first = name
+        .split_whitespace()
+        .filter(|word| !word.starts_with(['[', '(', '{', '<', '|']))
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .find(|word| letters(word) >= 3);
+    if let Some(first) = first
+        && first != name
+    {
+        wanted.push(first);
+    }
+    let alone = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+    let mut found: Vec<Range<usize>> = Vec::new();
+    for word in wanted {
+        for (at, _) in text.char_indices() {
+            let Some(end) = match_at(text, at, word) else {
+                continue;
+            };
+            if alone(text[..at].chars().next_back()) && alone(text[end..].chars().next()) {
+                found.push(at..end);
+            }
+        }
+    }
+    found.sort_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
+    // The first word inside a whole-name match is the same mention.
+    let mut kept: Vec<Range<usize>> = Vec::with_capacity(found.len());
+    for range in found {
+        if kept.last().is_none_or(|last| range.start >= last.end) {
+            kept.push(range);
+        }
+    }
+    kept
+}
+
+/// Where `word` ends if `text` holds it at byte `at`, ignoring case.
+fn match_at(text: &str, at: usize, word: &str) -> Option<usize> {
+    let mut rest = text[at..].char_indices();
+    let mut end = at;
+    for expected in word.chars() {
+        let (offset, found) = rest.next()?;
+        if !found.to_lowercase().eq(expected.to_lowercase()) {
+            return None;
+        }
+        end = at + offset + found.len_utf8();
+    }
+    Some(end)
 }
 
 /// What a link found by `links` opens: a bare `www.` address over https.
@@ -897,7 +1066,10 @@ pub fn outgoing(text: &str) -> Option<String> {
     }
     let mut out = String::with_capacity(text.len() + 16);
     let mut at = 0;
-    for link in links(text) {
+    for link in links(text)
+        .into_iter()
+        .filter(|link| !tagged(text, link.start))
+    {
         out.push_str(&text[at..link.start]);
         out.push_str("[URL]");
         out.push_str(&text[link.clone()]);
@@ -916,6 +1088,23 @@ pub fn outgoing(text: &str) -> Option<String> {
     Some(out)
 }
 
+/// Whether an address at `start` is already written as BBCode: inside a tag (`[url=…]`), or
+/// right after an opening `[url]` or `[img]`. Wrapping it again would break the tag.
+fn tagged(text: &str, start: usize) -> bool {
+    let before = &text[..start];
+    let tag = |piece: Option<&str>, name: &str| {
+        piece.is_some_and(|piece| piece.eq_ignore_ascii_case(name))
+    };
+    if let Some(open) = before.rfind('[')
+        && !before[open..].contains(']')
+        && tag(before[open..].get(..4), "[url")
+    {
+        return true;
+    }
+    let tail = before.get(before.len().saturating_sub(5)..);
+    tag(tail, "[url]") || tag(tail, "[img]")
+}
+
 /// A short conversation that shows what a layout looks like, for setup and Settings.
 pub fn demo() -> Vec<Entry> {
     let mara = || Scope::Private("mara".into());
@@ -931,6 +1120,7 @@ pub fn demo() -> Vec<Entry> {
         time: time.to_owned(),
         day: NaiveDate::default(),
         at: 0,
+        mention: false,
     };
     vec![
         line(
@@ -1022,7 +1212,7 @@ mod tests {
         assert_eq!(chat.shown(Layout::Feed)[0].from, "Mara");
         // A private message opens that person's tab.
         assert_eq!(chat.peers.len(), 1);
-        chat.open(Scope::Private("m".into()), "Mara");
+        chat.open(Scope::Private("m".into()), "Mara", true);
         assert_eq!(chat.shown(Layout::Tabs)[0].text, "psst");
     }
 
@@ -1060,11 +1250,11 @@ mod tests {
     fn closing_a_tab_returns_to_the_channel_and_keeps_the_lines() {
         let mut chat = Chat::default();
         chat.receive(incoming(Scope::Private("m".into()), "Mara", "hi"), "");
-        chat.open(Scope::Private("m".into()), "Mara");
+        chat.open(Scope::Private("m".into()), "Mara", true);
         chat.close_peer("m");
         assert_eq!(chat.target, Scope::Channel);
         assert!(chat.peers.is_empty());
-        chat.open(Scope::Private("m".into()), "Mara");
+        chat.open(Scope::Private("m".into()), "Mara", true);
         assert_eq!(chat.shown(Layout::Tabs).len(), 1);
     }
 
@@ -1103,18 +1293,19 @@ mod tests {
         // Refused: nothing is shown, and the text goes back in the empty box.
         let mut chat = Chat {
             draft: "hi all ".into(),
+            target: Scope::Server,
             ..Chat::default()
         };
         chat.sent(Scope::Server, "hi all", base);
         chat.draft.clear();
-        chat.refused();
+        chat.refused(true);
         assert!(!chat.overdue(base + Duration::from_secs(3), "Jan", "Lobby"));
         assert!(chat.is_empty_for_tests());
         assert_eq!(chat.draft, "hi all");
         // Something new in the box stays.
         chat.sent(Scope::Server, "hi all", base);
         chat.draft = "next".into();
-        chat.refused();
+        chat.refused(true);
         assert_eq!(chat.draft, "next");
     }
 
@@ -1138,7 +1329,7 @@ mod tests {
         assert_eq!(places, ["Lobby", "Raid night"]);
         assert!(Filter::Channel.shows(&Scope::Past(1)));
 
-        chat.open(Scope::Past(1), "");
+        chat.open(Scope::Past(1), "", true);
         assert_eq!(chat.shown(Layout::Tabs)[0].text, "in the lobby");
         // Going back makes it the channel tab again, with what was said before.
         chat.enter(1, "Lobby");
@@ -1151,6 +1342,156 @@ mod tests {
         chat.enter(3, "AFK");
         chat.enter(1, "Lobby");
         assert_eq!(chat.past().count(), 0);
+    }
+
+    #[test]
+    fn each_tab_keeps_what_was_being_written_to_it() {
+        let mut chat = Chat::default();
+        let mara = Scope::Private("m".into());
+        chat.enter(1, "Lobby");
+        chat.draft = "half a thought".into();
+        chat.open(mara.clone(), "Mara", true);
+        assert!(chat.draft.is_empty());
+        assert_eq!(chat.parked().collect::<Vec<_>>(), [&Scope::Channel]);
+        chat.draft = "psst".into();
+        chat.open(Scope::Channel, "", true);
+        assert_eq!(chat.draft, "half a thought");
+        assert_eq!(chat.parked().collect::<Vec<_>>(), [&mara]);
+        // Closing her tab keeps her text for when it opens again.
+        chat.open(mara.clone(), "Mara", true);
+        chat.close_peer("m");
+        assert_eq!(
+            (&chat.target, chat.draft.as_str()),
+            (&Scope::Channel, "half a thought")
+        );
+        chat.open(mara.clone(), "Mara", true);
+        assert_eq!(chat.draft, "psst");
+        // One Feed has one box: its text stays while you choose where it goes.
+        chat.open(Scope::Server, "", false);
+        assert_eq!(
+            (&chat.target, chat.draft.as_str()),
+            (&Scope::Server, "psst")
+        );
+        // Blank text isn't kept.
+        chat.draft = "  ".into();
+        chat.open(Scope::Channel, "", true);
+        assert_eq!(chat.draft, "half a thought");
+        assert!(!chat.parked().any(|scope| *scope == Scope::Server));
+    }
+
+    #[test]
+    fn a_refused_message_goes_back_to_the_tab_it_was_written_in() {
+        let base = Instant::now();
+        let mara = Scope::Private("m".into());
+        let mut chat = Chat::default();
+        chat.open(mara.clone(), "Mara", true);
+        chat.draft = "psst".into();
+        chat.sent(mara.clone(), "psst", base);
+        chat.draft.clear();
+        // By the time the server says no, the box is on the channel and has new text.
+        chat.open(Scope::Channel, "", true);
+        chat.draft = "hello all".into();
+        chat.refused(true);
+        assert_eq!(chat.draft, "hello all");
+        chat.open(mara, "Mara", true);
+        assert_eq!(chat.draft, "psst");
+    }
+
+    #[test]
+    fn one_feed_puts_a_refused_message_back_in_its_box_pointed_where_it_went() {
+        let base = Instant::now();
+        let mut chat = Chat::default();
+        chat.open(Scope::Server, "", false);
+        chat.draft = "restart at 5?".into();
+        chat.sent(Scope::Server, "restart at 5?", base);
+        chat.draft.clear();
+        chat.aim(Scope::Channel, "");
+        chat.refused(false);
+        assert_eq!(
+            (&chat.target, chat.draft.as_str()),
+            (&Scope::Server, "restart at 5?")
+        );
+        assert_eq!(chat.parked().count(), 0);
+    }
+
+    #[test]
+    fn unread_lines_stay_with_the_channel_they_were_said_in() {
+        let mut chat = Chat::default();
+        let counts = |chat: &Chat| (chat.unread(&Scope::Channel), chat.unread(&Scope::Past(1)));
+        chat.enter(1, "Lobby");
+        chat.receive(incoming(Scope::Channel, "Theo", "one"), "Lobby");
+        chat.mark_unread(&Scope::Channel);
+        chat.enter(2, "Games");
+        assert_eq!(counts(&chat), (0, 1), "On the Lobby's own tab");
+        chat.enter(1, "Lobby");
+        assert_eq!(counts(&chat), (1, 0), "Back on the channel tab");
+        // Closing a left channel's tab drops what it had unread.
+        chat.enter(2, "Games");
+        chat.close_past(1);
+        assert_eq!(counts(&chat), (0, 0));
+    }
+
+    #[test]
+    fn lines_that_name_you_are_marked() {
+        let found = |text: &str, name: &str| -> Vec<String> {
+            mentions(text, name)
+                .into_iter()
+                .map(|range| text[range].to_owned())
+                .collect()
+        };
+        assert_eq!(found("theo, pull now", "Theo"), ["theo"]);
+        assert_eq!(
+            found("Theo Brandt is late. Theo?", "Theo Brandt"),
+            ["Theo Brandt", "Theo"]
+        );
+        assert_eq!(
+            found("ask [ZX] Mara or mara", "[ZX] Mara"),
+            ["[ZX] Mara", "mara"]
+        );
+        assert_eq!(found("JÜRGEN!", "Jürgen"), ["JÜRGEN"]);
+        assert!(found("theory", "Theo").is_empty(), "Inside a longer word");
+        assert!(found("j is here", "J").is_empty(), "Too short to look for");
+
+        let mut chat = Chat::default();
+        chat.set_me("Theo Brandt");
+        chat.enter(1, "Lobby");
+        let mut marked = |scope: Scope, own: bool, text: &str| {
+            let line = Incoming {
+                own,
+                ..incoming(scope, "Ines", text)
+            };
+            chat.receive(line, "Lobby")
+                .is_some_and(|entry| entry.mention)
+        };
+        assert!(marked(Scope::Channel, false, "theo, pull now"));
+        assert!(marked(Scope::Server, false, "Theo: restart at 4"));
+        assert!(!marked(Scope::Channel, false, "theory"));
+        assert!(!marked(Scope::Channel, true, "theo here"), "Your own line");
+        assert!(
+            !marked(Scope::Private("i".into()), false, "theo?"),
+            "A private line is for you anyway"
+        );
+    }
+
+    #[test]
+    fn your_last_message_comes_back_for_the_conversation_it_was_said_in() {
+        let mut chat = Chat::default();
+        let own = |scope: Scope, text: &str| Incoming {
+            own: true,
+            ..incoming(scope, "Me", text)
+        };
+        chat.enter(1, "Lobby");
+        assert_eq!(chat.last_own(), None);
+        chat.receive(own(Scope::Channel, "brb 5"), "Lobby");
+        chat.receive(own(Scope::Server, "restart at 4"), "Lobby");
+        chat.receive(incoming(Scope::Channel, "Theo", "k"), "Lobby");
+        assert_eq!(chat.last_own(), Some("brb 5"));
+        chat.open(Scope::Server, "", true);
+        assert_eq!(chat.last_own(), Some("restart at 4"));
+        // Another channel starts without one.
+        chat.open(Scope::Channel, "", true);
+        chat.enter(2, "Games");
+        assert_eq!(chat.last_own(), None);
     }
 
     #[test]
@@ -1195,7 +1536,7 @@ mod tests {
         // The message box can be pointed elsewhere without leaving it.
         chat.aim(Scope::Server, "");
         assert!(chat.everything);
-        chat.open(Scope::Server, "");
+        chat.open(Scope::Server, "", true);
         assert!(!chat.everything && !chat.tagged(Layout::Tabs));
     }
 
@@ -1270,6 +1611,13 @@ mod tests {
         let found: Vec<_> = links(text).into_iter().map(|range| &text[range]).collect();
         assert_eq!(found, ["https://example.org/boss?id=3", "http://a.io/x"]);
         assert!(links("no links here, https:// alone").is_empty());
+        // A bracket the address opened is closed in it, even before a full stop.
+        let text = "(see https://en.wikipedia.org/wiki/Rust_(programming_language).)";
+        let found: Vec<_> = links(text).into_iter().map(|range| &text[range]).collect();
+        assert_eq!(
+            found,
+            ["https://en.wikipedia.org/wiki/Rust_(programming_language)"]
+        );
     }
 
     #[test]
@@ -1278,6 +1626,17 @@ mod tests {
         assert_eq!(
             outgoing(" see https://example.org now ").unwrap(),
             "see [URL]https://example.org[/URL] now"
+        );
+        // Addresses already written as BBCode go as they are.
+        for typed in [
+            "[url=https://example.org]notes[/url]",
+            "[URL]https://example.org[/URL] and [img]https://example.org/a.png[/img]",
+        ] {
+            assert_eq!(outgoing(typed).unwrap(), typed);
+        }
+        assert_eq!(
+            outgoing("[b]https://example.org[/b] [note https://a.io]").unwrap(),
+            "[b][URL]https://example.org[/URL][/b] [note [URL]https://a.io[/URL]]"
         );
         let long = "ä".repeat(MAX_BYTES);
         let sent = outgoing(&long).unwrap();
