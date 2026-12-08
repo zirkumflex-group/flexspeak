@@ -27,6 +27,9 @@
 //! | `POST /v1/caffeine` | [`CaffeineQuery`] | [`CaffeineLevels`]; hidden people are left out |
 //! | `GET /v1/settings` | | [`SyncedSettings`]; 404 if nothing was saved yet |
 //! | `PUT /v1/settings` | [`PutSettings`] | [`SettingsSaved`]; 409 `conflict` if another computer saved first |
+//! | `GET /v1/chat/server` | | [`ChatServer`]; 404 if this backend keeps no channel chat |
+//! | `GET /v1/chat/lines?channel=…&identity=…` | | [`ChatLines`], oldest first; 403 `absent` unless that identity is yours and in that channel |
+//! | `POST /v1/chat/lines` | [`SaveChatLines`] | [`ChatSaved`]; 403 `absent` as above |
 //! | `GET /health` | | 200 |
 //!
 //! # Signing in
@@ -58,6 +61,24 @@
 //! The app asks for a [`Challenge`], signs [`link_message`] with the identity's private key
 //! (ECDSA over P-256 with SHA-256, the signature DER-encoded, as `tsproto` signs), and sends
 //! [`LinkIdentity`]. The server verifies it and works out the uid itself.
+//!
+//! # Saved channel chat
+//!
+//! A backend can keep what is said in the channels of one TeamSpeak server, its own, so someone
+//! who joins a channel later sees what was said there before. TeamSpeak keeps no channel text,
+//! so the apps in a channel send what they see; plain TeamSpeak users' lines are kept too.
+//!
+//! - [`ChatServer`] names the server, by the uid TeamSpeak 6 gives it. An app compares that
+//!   with the server it is on and stays quiet anywhere else, so the backend never learns which
+//!   other servers someone uses.
+//! - Both calls take the identity the app is connected with. It must be linked to the account,
+//!   and the backend asks the TeamSpeak server whether it is in that channel: right now to read,
+//!   or within the last [`CHAT_SAVE_GRACE`] seconds to save, for lines sent just after leaving.
+//! - A line is kept only if its writer is in the channel, or was lately, by the server's list;
+//!   the name kept is the one the server gives. Every app there sends the same lines, and the
+//!   backend keeps one copy: each app's copy matches a stored line at most once, so something
+//!   said twice stays twice.
+//! - Lines are kept [`CHAT_KEPT_SECONDS`], at most [`CHAT_KEPT_LINES`] for each channel.
 
 pub mod monster;
 
@@ -122,6 +143,11 @@ pub mod problem {
     pub const TAKEN: &str = "taken";
     /// 409: another computer saved the settings first. Fetch them and start from those.
     pub const CONFLICT: &str = "conflict";
+    /// 403: that identity isn't linked to the account, or isn't in that channel on the
+    /// backend's TeamSpeak server.
+    pub const ABSENT: &str = "absent";
+    /// 503: the backend can't ask its TeamSpeak server just now.
+    pub const UNAVAILABLE: &str = "unavailable";
     /// 5xx.
     pub const SERVER: &str = "server";
 }
@@ -369,6 +395,90 @@ pub struct SettingsSaved {
     pub updated_at: i64,
 }
 
+/// How long a channel's lines are kept, in seconds.
+pub const CHAT_KEPT_SECONDS: i64 = 30 * 24 * 3600;
+/// The most lines kept for a channel; the oldest go first.
+pub const CHAT_KEPT_LINES: usize = 500;
+/// The most lines one [`SaveChatLines`] carries.
+pub const CHAT_SAVE_LINES: usize = 50;
+/// How long after seeing a line an app may still save it, in milliseconds.
+pub const CHAT_SAVE_WITHIN_MS: u32 = 10 * 60 * 1000;
+/// How long after leaving a channel an app may still save what was said there, in seconds.
+pub const CHAT_SAVE_GRACE: i64 = 120;
+/// The longest line, in bytes: TeamSpeak's own limit for a message.
+pub const CHAT_LINE_BYTES: usize = 1024;
+
+/// The TeamSpeak server whose channels this backend keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatServer {
+    /// Its uid as TeamSpeak 6 writes it: base64 of the SHA-256 of its public key as TeamSpeak
+    /// writes that (`EccKeyPubP256::to_ts`).
+    pub uid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLinesQuery {
+    /// The channel's id on that server.
+    pub channel: u64,
+    /// The identity the app is connected with: its uid as [`LinkedIdentity::uid`] writes it,
+    /// or as the server shows it.
+    pub identity: String,
+}
+
+/// A channel's kept lines, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLines {
+    pub lines: Vec<ChatLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLine {
+    /// The line's own number, which never changes; [`ChatSaved`] answers it too.
+    pub id: i64,
+    /// When it was said, in Unix milliseconds by the backend's clock.
+    pub at: i64,
+    /// Who said it: their uid as the server shows it.
+    pub uid: String,
+    /// Their name on the server then.
+    pub name: String,
+    pub text: String,
+}
+
+/// Lines an app saw said in the channel it is in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveChatLines {
+    pub channel: u64,
+    /// As in [`ChatLinesQuery::identity`].
+    pub identity: String,
+    /// At most [`CHAT_SAVE_LINES`], in the order they were said.
+    pub lines: Vec<NewChatLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewChatLine {
+    /// Made up by the app for this line (1 to 64 characters), so sending it again after a lost
+    /// answer doesn't keep it twice.
+    pub key: String,
+    /// How long before sending the app saw it, in milliseconds. The backend dates the line by
+    /// its own clock from this, so computers whose clocks disagree still agree on the line.
+    pub ago_ms: u32,
+    /// The writer's uid as the server shows it; empty when the app can't tell, and then the
+    /// name finds them.
+    pub uid: String,
+    /// The writer's name as the app saw it.
+    pub name: String,
+    /// At most [`CHAT_LINE_BYTES`].
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSaved {
+    /// For each line sent, in order: the kept line's id, a line kept before when another app
+    /// sent it first; or nothing when it isn't kept, because its writer isn't in the channel
+    /// and wasn't lately, or it was seen too long ago.
+    pub ids: Vec<Option<i64>>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,6 +525,22 @@ mod tests {
         .unwrap();
         assert!(!can.legacy);
         assert_eq!(can.rarity, Rarity::Rare);
+    }
+
+    #[test]
+    fn a_save_says_which_lines_were_kept() {
+        let saved = ChatSaved {
+            ids: vec![Some(7), None],
+        };
+        assert_eq!(
+            serde_json::to_string(&saved).unwrap(),
+            r#"{"ids":[7,null]}"#
+        );
+        let line: NewChatLine =
+            serde_json::from_str(r#"{"key":"a1","ago_ms":1500,"uid":"","name":"Max","text":"hi"}"#)
+                .unwrap();
+        assert_eq!(line.ago_ms, 1500);
+        assert!(line.uid.is_empty());
     }
 
     #[test]

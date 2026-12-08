@@ -69,6 +69,20 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, problem::CONFLICT, message)
     }
 
+    pub fn absent(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, problem::ABSENT, message)
+    }
+
+    /// The TeamSpeak server couldn't be asked; `why` goes to the log, not to the caller.
+    pub fn unavailable(why: &str) -> Self {
+        tracing::warn!("TeamSpeak WebQuery: {why}");
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            problem::UNAVAILABLE,
+            "The TeamSpeak server can't be asked just now. Try again in a moment.",
+        )
+    }
+
     pub fn server() -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,

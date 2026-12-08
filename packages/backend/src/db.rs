@@ -134,6 +134,38 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at INTEGER NOT NULL,
     data TEXT NOT NULL
 );
+
+-- What was said in the channels of the TeamSpeak server the backend serves, as the apps there
+-- saw it (chat.rs). Kept 30 days, at most 500 lines for each channel.
+CREATE TABLE IF NOT EXISTS chat_lines (
+    id INTEGER PRIMARY KEY,
+    -- The TeamSpeak server's uid, as TeamSpeak 6 writes it.
+    server TEXT NOT NULL,
+    channel INTEGER NOT NULL,
+    -- Unix milliseconds, by the backend's clock.
+    at INTEGER NOT NULL,
+    -- Who said it, as the server listed them then.
+    uid TEXT NOT NULL,
+    name TEXT NOT NULL,
+    text TEXT NOT NULL,
+    -- The account whose app sent it first; NULL once that account is gone.
+    uploader INTEGER REFERENCES users (id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS chat_lines_by_channel ON chat_lines (server, channel, at);
+CREATE INDEX IF NOT EXISTS chat_lines_by_writer ON chat_lines (uid);
+
+-- Which identity's app sent which line, under the key that app gave it: each app's copy of a
+-- line is matched to a kept line once, and a line sent again after a lost answer is found by
+-- its key. Kept an hour, past the time an app may still send a line.
+CREATE TABLE IF NOT EXISTS chat_claims (
+    claimant TEXT NOT NULL,
+    key TEXT NOT NULL,
+    line INTEGER NOT NULL REFERENCES chat_lines (id) ON DELETE CASCADE,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (claimant, key)
+);
+CREATE INDEX IF NOT EXISTS chat_claims_by_line ON chat_claims (line, claimant);
+CREATE INDEX IF NOT EXISTS chat_claims_by_time ON chat_claims (at);
 "#;
 
 /// Opens (and if need be creates) the database in `dir`, moving it to its new name first.
@@ -184,6 +216,7 @@ pub fn sweep(conn: &Connection, now: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", [now])?;
     conn.execute("DELETE FROM tickets WHERE expires_at <= ?1", [now])?;
     conn.execute("DELETE FROM challenges WHERE expires_at <= ?1", [now])?;
+    crate::chat::sweep(conn, now * 1000)?;
     Ok(())
 }
 
