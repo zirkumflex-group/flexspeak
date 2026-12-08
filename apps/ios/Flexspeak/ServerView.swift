@@ -4,6 +4,7 @@ import SwiftUI
 /// bar, which floats over it.
 struct ServerView: View {
     @Environment(Voice.self) private var voice
+    @Environment(Monster.self) private var monster
     @Environment(\.scenePhase) private var scenePhase
     @State private var showingStatistics = false
     @State private var showingSettings = false
@@ -50,19 +51,23 @@ struct ServerView: View {
             .toolbar {
                 titleItem
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button { monster.open() } label: {
+                        Image(systemName: "bolt")
+                    }
+                    .accessibilityLabel("Monster")
                     Button { openChat(.channel) } label: {
                         Image(systemName: voice.unreadTotal > 0 ? "bubble.left.fill" : "bubble.left")
                             .foregroundStyle(voice.unreadTotal > 0 ? Palette.accent : Palette.text)
                     }
                     .accessibilityLabel(voice.unreadTotal > 0 ? "Chat, \(voice.unreadTotal) unread" : "Chat")
-                    Button { showingStatistics = true } label: {
-                        Image(systemName: "chart.xyaxis.line")
+                    // Four buttons don't fit beside the server's name, so the two used least share one.
+                    Menu {
+                        Button("Statistics", systemImage: "chart.xyaxis.line") { showingStatistics = true }
+                        Button("Settings", systemImage: "gearshape") { showingSettings = true }
+                    } label: {
+                        Image(systemName: "ellipsis")
                     }
-                    .accessibilityLabel("Statistics")
-                    Button { showingSettings = true } label: {
-                        Image(systemName: "gearshape")
-                    }
-                    .accessibilityLabel("Settings")
+                    .accessibilityLabel("More")
                 }
             }
             // The title bar's icons are plain ink, as on desktop; the accent is for selection.
@@ -258,12 +263,23 @@ struct ServerView: View {
     private func memberRow(_ member: Member, in channel: Channel) -> some View {
         HStack(spacing: 8) {
             voiceMark(member).frame(width: 20, height: 20)
-            Text(member.name)
-                .font(.callout)
-                .foregroundStyle(Palette.text)
-                .lineLimit(1)
-            if member.isSelf {
-                Text("you").font(.footnote).foregroundStyle(Palette.faint)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    Text(member.name)
+                        .font(.callout)
+                        .foregroundStyle(Palette.text)
+                        .lineLimit(1)
+                    if member.isSelf {
+                        Text("you").font(.footnote).foregroundStyle(Palette.faint)
+                    }
+                }
+                // The caffeine in them, on a line of its own so a long name gives up no room.
+                if let mg = caffeine(member) {
+                    Text("\(mg) mg")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Palette.faint)
+                        .accessibilityLabel("\(mg) milligrams of caffeine")
+                }
             }
             Spacer()
             if voice.streamers.contains(member.id) {
@@ -293,6 +309,17 @@ struct ServerView: View {
                 }
             }
         }
+    }
+
+    /// Whole milligrams, and nothing under one: yours from your own cans, other people's from
+    /// the collection server, which tells only of linked accounts that aren't hidden.
+    private func caffeine(_ member: Member) -> Int? {
+        guard monster.besideNames, monster.signedIn else { return nil }
+        if member.isSelf {
+            let mg = Int(monster.caffeine.mg.rounded())
+            return mg >= 1 ? mg : nil
+        }
+        return member.uid.flatMap { monster.levels[$0] }
     }
 
     /// The voice column, where TeamSpeak keeps it: a quiet dot that grows and glows while the

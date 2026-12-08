@@ -100,6 +100,7 @@ struct RoutePicker: UIViewRepresentable {
 
 struct SettingsView: View {
     @Environment(Voice.self) private var voice
+    @Environment(Monster.self) private var monster
     @Environment(\.dismiss) private var dismiss
     @State private var liveActivity = LiveActivityChoice.current
 
@@ -132,12 +133,13 @@ struct SettingsView: View {
                 } header: {
                     Text("Live Activity")
                 } footer: {
-                    Text("On the Lock Screen and in the Dynamic Island while you are connected, with mute and deafen.")
+                    Text("On the Lock Screen and in the Dynamic Island: your channel with mute and deafen while you are connected, or the caffeine in you by the Monster estimate.")
                 }
                 .listRowBackground(Palette.surface)
                 .onChange(of: liveActivity) { _, choice in
                     LiveActivityChoice.current = choice
                     ChannelActivity.shared.sync(with: voice)
+                    CaffeineActivity.shared.sync(with: monster)
                 }
 
                 Section {

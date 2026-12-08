@@ -25,16 +25,16 @@ use tokio::sync::mpsc;
 /// Receives each event as JSON, on a background thread. The text is valid only during the call.
 pub type Callback = extern "C" fn(*const c_char, *mut c_void);
 
-struct Sink {
-    callback: Callback,
-    context: *mut c_void,
+pub(crate) struct Sink {
+    pub(crate) callback: Callback,
+    pub(crate) context: *mut c_void,
 }
 
 // The Swift side owns the context for the app's lifetime and accepts calls from any thread.
 unsafe impl Send for Sink {}
 
 impl Sink {
-    fn send(&self, event: &Value) {
+    pub(crate) fn send(&self, event: &Value) {
         if let Ok(text) = CString::new(event.to_string()) {
             (self.callback)(text.as_ptr(), self.context);
         }
@@ -50,7 +50,7 @@ pub struct Session {
     share: Arc<AtomicU64>,
 }
 
-unsafe fn text(pointer: *const c_char) -> String {
+pub(crate) unsafe fn text(pointer: *const c_char) -> String {
     if pointer.is_null() {
         return String::new();
     }

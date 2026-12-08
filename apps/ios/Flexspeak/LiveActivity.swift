@@ -4,13 +4,14 @@ import Foundation
 /// Settings › Live Activity: what shows on the Lock Screen and in the Dynamic Island while
 /// connected.
 enum LiveActivityChoice: String, CaseIterable, Identifiable {
-    case off, channel
+    case off, channel, caffeine
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .off: "Off"
         case .channel: "Connected channel"
+        case .caffeine: "Caffeine"
         }
     }
 
@@ -83,6 +84,58 @@ final class ChannelActivity {
         pending?.cancel()
         pending = nil
         wanted = nil
+        shown = nil
+        guard let activity else { return }
+        self.activity = nil
+        Task { await activity.end(nil, dismissalPolicy: .immediate) }
+    }
+}
+
+/// Keeps the caffeine Live Activity in step with the estimate: there while the choice is
+/// Caffeine and there is caffeine to speak of, whether connected or not. It can only be started
+/// with the app in front, and changes when the app hears of a new can or a minute has passed.
+@MainActor
+final class CaffeineActivity {
+    static let shared = CaffeineActivity()
+
+    private var activity: Activity<CaffeineActivityAttributes>?
+    private var shown: CaffeineActivityAttributes.ContentState?
+
+    private init() {}
+
+    func clearLeftovers() {
+        for stale in Activity<CaffeineActivityAttributes>.activities {
+            Task { await stale.end(nil, dismissalPolicy: .immediate) }
+        }
+    }
+
+    func sync(with monster: Monster) {
+        let curve = monster.caffeine
+        guard LiveActivityChoice.current == .caffeine, monster.signedIn, curve.mg >= 1 else {
+            end()
+            return
+        }
+        let date = { (seconds: Int?) in seconds.map { Date(timeIntervalSince1970: TimeInterval($0)) } }
+        let state = CaffeineActivityAttributes.ContentState(
+            mg: Int(curve.mg.rounded()), asOf: date(curve.now) ?? .now,
+            sleepAt: date(curve.sleepAt), lowAt: date(curve.lowAt), cansToday: curve.today
+        )
+        // The figure counts as old after a quarter of an hour without the app.
+        let content = ActivityContent(state: state, staleDate: state.asOf.addingTimeInterval(15 * 60))
+        guard let activity else {
+            guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+            self.activity = try? Activity.request(
+                attributes: CaffeineActivityAttributes(sleepMg: curve.sleepMg), content: content
+            )
+            shown = state
+            return
+        }
+        guard state != shown else { return }
+        shown = state
+        Task { await activity.update(content) }
+    }
+
+    func end() {
         shown = nil
         guard let activity else { return }
         self.activity = nil

@@ -71,7 +71,8 @@ server:
 xcrun simctl launch <sim> io.zirkumflex.flexspeak --scene sharing --appearance light --theme ember
 ```
 
-Scenes: `server`, `talking`, `sharing`, `watch`, `chat`, `statistics`, `settings`, `share`; without
+Scenes: `server`, `talking`, `sharing`, `watch`, `chat`, `statistics`, `settings`, `share`,
+`monster` (which shows what the collection server holds, not made-up cans); without
 `--scene` the app starts on Connect. A new state gets a new scene in `Scenes.swift`.
 
 ## Chat, notifications, Live Activity
@@ -95,7 +96,39 @@ Scenes: `server`, `talking`, `sharing`, `watch`, `chat`, `statistics`, `settings
 - **Live Activity** (`LiveActivity.swift`, `FlexspeakActivity/`): the connected channel, who is
   heard, and mute and deafen as buttons that work without opening the app (`LiveActivityIntent`
   runs in the app's process and posts to it). Needs no App Group and no paid team. Updates are
-  gathered to one a second. The caffeine activity from issue #114 waits for Monster on iOS.
+  gathered to one a second. The other choice is the caffeine estimate (below): the level, cans
+  today, and a countdown to sleep-ready that the system runs by itself. Its figure is only as
+  fresh as the app's last run and is marked "≈" after a quarter of an hour.
+
+## Monster and signing in
+
+The page is the desktop's, underneath: `rust/src/collection.rs` compiles the desktop's
+`monster.rs` (the rules, the sign-in state machine in `monster/online.rs`) and `backend_api.rs`
+(the collection server's client) into the library and runs what the tracker asks for, as
+`main.rs` does on desktop. Swift sends it JSON commands (`flexspeak_collection_command`) and
+draws the JSON state it answers with (`Monster.swift`, `MonsterView.swift`, `SignInView.swift`).
+Flavours, rarities, the caffeine curve and the board's figures all come from Rust, so the phone
+never works one out differently.
+
+- Signing in: email and code, then the passkey page in an in-app Safari sheet (the app asks
+  the server until the page is done, as desktop does), then linking Flexspeak's own TeamSpeak
+  identity. The session is kept in a file beside the identity, as on desktop outside Windows;
+  the Keychain would be the better place.
+- The page: the caffeine in you with its curve, Add a Can (search, favourites, popular), the
+  card opening, your board's ten figures, your cards, the leaderboard and other people's
+  boards, and the estimate's three options. Cards are drawn plainly: no 3D can, no shaders.
+- Outside the page: caffeine beside names in the tree (yours from your cans, others' from the
+  server), the card you open announced in your channel when the identity is linked, a low
+  caffeine notification set by the system's clock, and the caffeine Live Activity.
+- Not there: settings sync (the desktop's `settings.rs` is its whole settings file, and the
+  phone has few of them), the Flavours tab and a flavour's page, the year heatmap, lighting a
+  row when someone else opens a card, and cans kept on the phone without an account.
+
+The server is the one the build was made for (`FLEXSPEAK_BACKEND_URL` in `.cargo/config.toml`).
+A debug build takes another with `--backend http://localhost:8787`; run one beside the
+simulator with `DEV_CODE=123456 PASSKEYS=off PUBLIC_URL=http://localhost:8787 cargo run` in
+`packages/backend`, and `--scene monster` opens the page on it. Passkeys were not tried: they
+need the real host name.
 
 **A server to test against.** Don't test chat, pokes or reconnecting on the real server. A
 throwaway TeamSpeak 6 server does it: the official `teamspeaksystems/teamspeak6-server` image
@@ -213,7 +246,7 @@ Waiting on feedback: whether playback is still choppy on the phone (Statistics s
 ## Still missing compared with desktop
 
 Sound with screen sharing, camera sharing, multiple servers, push-to-talk, voice activation, the
-bundled extra themes (More Themes), Monster and signing in, and chat history across connections.
+bundled extra themes (More Themes), settings sync, and chat history across connections.
 
 ## Rules to keep
 

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ConnectView: View {
     @Environment(Voice.self) private var voice
+    @Environment(Monster.self) private var monster
     @AppStorage("address") private var address = "ts.zirkumflex.io"
     @AppStorage("nickname") private var nickname = ""
     @State private var password = ""
@@ -21,6 +22,14 @@ struct ConnectView: View {
                         .font(.largeTitle.bold())
                         .foregroundStyle(Palette.text)
                     Spacer()
+                    Button { monster.open() } label: {
+                        Image(systemName: "bolt")
+                            .font(.title3)
+                            .frame(width: 32, height: 32)
+                            .foregroundStyle(Palette.muted)
+                    }
+                    .glassIconButton()
+                    .accessibilityLabel("Monster")
                     Button { showingSettings = true } label: {
                         Image(systemName: "gearshape")
                             .font(.title3)

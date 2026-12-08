@@ -11,7 +11,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     /// What can raise a notification; each has its own switch in Settings.
     enum Kind: String, CaseIterable, Identifiable {
-        case poke, direct, channel, server, stream, request, connection
+        case poke, direct, channel, server, stream, request, connection, caffeine
 
         var id: String { rawValue }
         var title: String {
@@ -23,6 +23,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             case .stream: "Someone goes live in your channel"
             case .request: "Someone asks to watch your share"
             case .connection: "Connection lost and restored"
+            case .caffeine: "Caffeine running low"
             }
         }
         /// Messages to everyone are quiet until asked for; what is meant for you is on.
@@ -41,6 +42,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
     private var switches: [Kind: Bool] = [:]
     weak var voice: Voice?
+    weak var monster: Monster?
 
     private override init() {
         super.init()
@@ -154,8 +156,13 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let stream = info["stream"] as? String
         let client = info["client"] as? Int
         let name = info["name"] as? String
+        let monster = info["monster"] != nil
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
+                if monster {
+                    Notifier.shared.monster?.open()
+                    return
+                }
                 guard let voice = Notifier.shared.voice else { return }
                 switch action {
                 case "reply":
@@ -177,11 +184,13 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// The app is in front: nothing is posted then, and nothing left over is shown.
+    /// The app is in front: nothing is posted then, and nothing left over is shown. The low
+    /// caffeine notice is set by the clock, so it shows wherever the app is.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([])
+        let timed = notification.request.content.userInfo["monster"] != nil
+        completionHandler(timed ? [.banner, .sound] : [])
     }
 }

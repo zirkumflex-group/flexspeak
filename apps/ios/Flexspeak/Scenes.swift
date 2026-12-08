@@ -5,9 +5,22 @@ import Foundation
 // the simulator without joining a real server. Debug builds only.
 //
 //   --scene server | talking | sharing | watch | chat | statistics | settings | share
+//   --scene monster     the Monster page, on the server `--backend http://…` names
 //   --theme flexspeak | grove | ocean | ember | iris     --appearance system | light | dark
 
 extension Voice {
+    /// A collection server to use in place of the one the build was made for (`--backend`, debug
+    /// builds only): a local one for testing. Empty keeps the built-in one.
+    static var testBackend: String {
+        #if DEBUG
+        let arguments = ProcessInfo.processInfo.arguments
+        if let index = arguments.firstIndex(of: "--backend"), arguments.indices.contains(index + 1) {
+            return arguments[index + 1]
+        }
+        #endif
+        return ""
+    }
+
     /// The app's state at launch: empty, or a preview scene when a debug build is asked for one.
     static func launched() -> Voice {
         let voice = Voice()
@@ -18,7 +31,12 @@ extension Voice {
         }
         if let theme = value("--theme").flatMap(ThemeName.init) { Look.shared.theme = theme }
         if let appearance = value("--appearance").flatMap(Appearance.init) { Look.shared.appearance = appearance }
-        if let scene = value("--scene") { voice.show(scene: scene) }
+        // The Monster page has no made-up state: it opens on whatever `--backend` holds.
+        if value("--scene") == "monster" {
+            voice.openingSheet = "monster"
+        } else if let scene = value("--scene") {
+            voice.show(scene: scene)
+        }
         #endif
         return voice
     }

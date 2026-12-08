@@ -46,3 +46,21 @@ struct ToggleDeafenIntent: LiveActivityIntent {
         return .result()
     }
 }
+
+/// The caffeine in you, by the Monster estimate. The curve is known ahead, so the activity is
+/// given the moments it reaches and counts down to them by itself; the figure for now is only
+/// as fresh as the app's last update, and says so once it is old.
+struct CaffeineActivityAttributes: ActivityAttributes {
+    struct ContentState: Codable, Hashable {
+        /// Milligrams at `asOf`.
+        var mg: Int
+        var asOf: Date
+        /// When it falls under the sleep mark; nil once it is there.
+        var sleepAt: Date?
+        /// When it falls under the level the low notice goes by, if that is on.
+        var lowAt: Date?
+        var cansToday: Int
+    }
+
+    var sleepMg: Int
+}

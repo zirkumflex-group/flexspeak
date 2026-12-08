@@ -6,6 +6,7 @@ import WidgetKit
 struct FlexspeakActivityBundle: WidgetBundle {
     var body: some Widget {
         ChannelLiveActivity()
+        CaffeineLiveActivity()
     }
 }
 
@@ -113,5 +114,93 @@ private struct Controls: View {
         .buttonStyle(.borderedProminent)
         .buttonBorderShape(.circle)
         .foregroundStyle(.white)
+    }
+}
+
+/// The caffeine estimate: the level, and a countdown to sleep-ready that runs by itself.
+struct CaffeineLiveActivity: Widget {
+    var body: some WidgetConfiguration {
+        ActivityConfiguration(for: CaffeineActivityAttributes.self) { context in
+            HStack(spacing: 14) {
+                Level(state: context.state, stale: context.isStale).font(.title2.weight(.semibold))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Caffeine").font(.caption.weight(.semibold)).foregroundStyle(Ink.muted)
+                    SleepReady(state: context.state, sleepMg: context.attributes.sleepMg)
+                        .font(.subheadline)
+                        .foregroundStyle(.white)
+                }
+                Spacer(minLength: 8)
+                Cans(count: context.state.cansToday)
+            }
+            .padding(16)
+            .activityBackgroundTint(Ink.canvas.opacity(0.85))
+            .activitySystemActionForegroundColor(.white)
+        } dynamicIsland: { context in
+            DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) {
+                    Level(state: context.state, stale: context.isStale)
+                        .font(.title3.weight(.semibold))
+                        .padding(.leading, 10)
+                }
+                DynamicIslandExpandedRegion(.trailing) {
+                    Cans(count: context.state.cansToday).padding(.trailing, 10)
+                }
+                DynamicIslandExpandedRegion(.bottom) {
+                    SleepReady(state: context.state, sleepMg: context.attributes.sleepMg)
+                        .font(.caption)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 10)
+                }
+            } compactLeading: {
+                Image(systemName: "bolt.fill").foregroundStyle(Ink.accent)
+            } compactTrailing: {
+                Text("\(context.state.mg) mg").monospacedDigit().foregroundStyle(.white)
+            } minimal: {
+                Image(systemName: "bolt.fill").foregroundStyle(Ink.accent)
+            }
+        }
+    }
+}
+
+private struct Level: View {
+    let state: CaffeineActivityAttributes.ContentState
+    let stale: Bool
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 3) {
+            Image(systemName: "bolt.fill").font(.caption).foregroundStyle(Ink.accent)
+            // Old by now: the app hasn't run for a while, so it is "about".
+            Text("\(stale ? "≈" : "")\(state.mg)").monospacedDigit().foregroundStyle(.white)
+            Text("mg").font(.caption).foregroundStyle(Ink.muted)
+        }
+    }
+}
+
+/// When the estimate falls under the sleep mark, counted down by the system's clock.
+private struct SleepReady: View {
+    let state: CaffeineActivityAttributes.ContentState
+    let sleepMg: Int
+
+    var body: some View {
+        if let at = state.sleepAt, at > state.asOf {
+            HStack(spacing: 4) {
+                Image(systemName: "moon.fill").foregroundStyle(Ink.muted)
+                Text("Sleep-ready in")
+                Text(at, style: .relative).monospacedDigit()
+            }
+        } else {
+            Label("Sleep-ready (under \(sleepMg) mg)", systemImage: "moon.fill")
+        }
+    }
+}
+
+private struct Cans: View {
+    let count: Int
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text("\(count)").font(.headline.monospacedDigit()).foregroundStyle(.white)
+            Text(count == 1 ? "can today" : "cans today").font(.caption2).foregroundStyle(Ink.muted)
+        }
     }
 }
