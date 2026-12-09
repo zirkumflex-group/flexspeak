@@ -899,6 +899,67 @@ mod native {
     const RECONNECT_GRACE: Duration = Duration::from_secs(10);
     /// How often a share nobody watches yet captures, to keep its checks alive.
     const IDLE_FRAME: Duration = Duration::from_secs(1);
+    /// How often each viewer's connection is read for the log.
+    const VIEWER_STATS: Duration = Duration::from_secs(2);
+
+    /// Each viewer's connection, read together. A viewer whose stats don't come in time is
+    /// left out of that round.
+    type ViewerStats = LocalBoxFuture<'static, Vec<(PeerKey, Vec<libwebrtc::stats::RtcStats>)>>;
+
+    fn viewer_stats<'a>(peers: impl Iterator<Item = (&'a PeerKey, &'a Peer)>) -> ViewerStats {
+        let asks: Vec<_> = peers
+            .filter(|(_, peer)| peer.answered)
+            .map(|(id, peer)| {
+                let (id, pc) = (*id, peer.pc.clone());
+                async move {
+                    let stats = tokio::time::timeout(Duration::from_secs(2), pc.get_stats()).await;
+                    (id, stats.ok().and_then(Result::ok).unwrap_or_default())
+                }
+            })
+            .collect();
+        futures::future::join_all(asks).boxed_local()
+    }
+
+    /// How a viewer's video goes out, with debug logging on: what the encoder aims for and what
+    /// holds it back, what the viewer asked for again and lost. Totals since they joined, except
+    /// the target, the frame rate and the round trip.
+    fn log_viewer(id: PeerKey, stats: &[libwebrtc::stats::RtcStats]) {
+        use libwebrtc::stats::RtcStats;
+        let Some(out) = stats.iter().find_map(|stat| match stat {
+            RtcStats::OutboundRtp(stat) if stat.stream.kind == "video" => Some(stat),
+            _ => None,
+        }) else {
+            return;
+        };
+        let remote = stats.iter().find_map(|stat| match stat {
+            RtcStats::RemoteInboundRtp(stat) if stat.remote_inbound.local_id == out.rtc.id => {
+                Some(stat)
+            }
+            _ => None,
+        });
+        tracing::debug!(
+            target: "flexspeak::stream",
+            viewer = id.client,
+            serial = id.serial,
+            target_kbps = (out.outbound.target_bitrate / 1000.0).round(),
+            bytes = out.sent.bytes_sent,
+            fps = out.outbound.frames_per_second,
+            width = out.outbound.frame_width,
+            height = out.outbound.frame_height,
+            frames_encoded = out.outbound.frames_encoded,
+            frames_sent = out.outbound.frames_sent,
+            keyframes = out.outbound.key_frames_encoded,
+            huge_frames = out.outbound.huge_frames_sent,
+            nacks = out.outbound.nack_count,
+            keyframe_requests = out.outbound.pli_count + out.outbound.fir_count,
+            retransmitted = out.outbound.retransmitted_packets_sent,
+            limited_by = ?out.outbound.quality_limitation_reason,
+            lost = remote.map(|remote| remote.received.packets_lost),
+            rtt_ms = remote.map(|remote| (remote.remote_inbound.round_trip_time * 1000.0).round()),
+            encoder = out.outbound.encoder_implementation.as_str(),
+            "viewer stats"
+        );
+    }
     /// The shortest time between two pictures of your own preview: 30 a second is plenty for a
     /// picture you only glance at, and leaves the encoder its time.
     const PREVIEW_FRAME: Duration = Duration::from_millis(33);
@@ -1377,6 +1438,8 @@ mod native {
         let start = Instant::now();
         let mut last_video = Instant::now();
         let mut last_stats = Instant::now();
+        let mut last_viewer_stats = Instant::now();
+        let mut reading_viewers: Option<ViewerStats> = None;
         let mut frames = 0;
         let mut audio_frames = 0;
         let mut level = 0.0_f32;
@@ -1558,6 +1621,14 @@ mod native {
                             let _ = events.try_send(Output::Stats { video:frames,audio:audio_frames,level });
                             level = 0.0; last_stats = Instant::now();
                         }
+                        if reading_viewers.is_none() && last_viewer_stats.elapsed() >= VIEWER_STATS && tracing::enabled!(target: "flexspeak::stream", tracing::Level::DEBUG) {
+                            last_viewer_stats = Instant::now();
+                            reading_viewers = Some(viewer_stats(peers.iter()));
+                        }
+                    }
+                    read = async { match &mut reading_viewers { Some(reading) => reading.await, None => std::future::pending().await } } => {
+                        reading_viewers = None;
+                        for (id, stats) in read { log_viewer(id, &stats); }
                     }
                 }
             }

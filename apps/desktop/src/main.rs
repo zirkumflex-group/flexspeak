@@ -952,6 +952,16 @@ fn trace_stream(session: u64, event: &streaming::Event) {
             decoded_frames = stats.decoded_frames,
             media = ?stats.media,
             audio = stats.audio,
+            lost = stats.receive.lost,
+            nacks = stats.receive.nacks,
+            retransmitted = stats.receive.retransmitted,
+            keyframe_requests = stats.receive.keyframe_requests,
+            keyframes = stats.receive.keyframes,
+            frames_dropped = stats.receive.frames_dropped,
+            freezes = stats.receive.freezes,
+            freeze_seconds = (stats.receive.freeze_seconds * 10.0).round() / 10.0,
+            jitter_ms = stats.receive.jitter_ms.round(),
+            rtt_ms = stats.receive.rtt_ms.round(),
             "stats"
         ),
         Event::Catalog(streams) => tracing::debug!(
