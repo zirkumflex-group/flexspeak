@@ -16,6 +16,8 @@ Up to five streams can be watched at once, each with its own receiver, picture a
 
 Streams running in the channel that you haven't joined appear as the same boxes, with **Watch** in the centre and the name, publisher, viewer count and audio below. With nothing watched they fill the pane as the same grid. Beside watched streams they share the grid, or line up under the focused stream, up to four tiles; any further ones become **Also live** buttons.
 
+**Auto-join streams**, in someone's right-click menu, joins each stream they start in your channel, and the ones they already run there when you turn it on. If such a watch fails (the video connection drops, the server doesn't answer, or no picture arrives), Flexspeak tries it again by itself after 3, 10 and 30 seconds, and only reports the failure once those tries are used up. The tries start over once the stream has gone five minutes without failing. A request the publisher declined, or didn't answer, is never sent again by itself.
+
 Watching and sharing are independent. If you share system audio while watching a stream, the sound of that stream is on the output being captured, so your viewers hear it too; a publisher watching you back hears themselves.
 
 ## Several servers

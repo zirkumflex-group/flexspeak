@@ -408,6 +408,8 @@ struct ServerSession {
     /// Who you were watching when the connection dropped, by identity, to watch again once it
     /// is back and they are still live.
     rewatch: Vec<String>,
+    /// Streams of people you auto-watch whose watch failed, by stream, to be tried again.
+    watch_retries: HashMap<String, WatchRetry>,
     /// The channel you asked to join, to tell that apart from being moved.
     expected_channel: Option<u64>,
     quiet_channel_change: bool,
@@ -513,6 +515,7 @@ impl ServerSession {
             refusal: None,
             catalog_seen: false,
             rewatch: Vec::new(),
+            watch_retries: HashMap::new(),
             resume_until: None,
             id,
             name,
@@ -1260,6 +1263,59 @@ fn auto_watch_streams(
         .collect();
     let mut watched = session.streaming.watched();
     auto_watchable(&session.streaming, &new, &mut watched)
+}
+
+/// Whether whoever shares as `publisher` is someone in `people`, the ones picked for auto-watch.
+fn picked_for_auto_watch(
+    channels: &[client::Channel],
+    publisher: u16,
+    people: &BTreeSet<String>,
+) -> bool {
+    channels
+        .iter()
+        .flat_map(|channel| &channel.members)
+        .any(|member| member.id == publisher && !member.is_self && people.contains(&member.uid))
+}
+
+/// When a failed watch of someone you auto-watch is tried again: soon at first, then less
+/// often. After the last try it waits for you, as any failed watch does.
+const WATCH_RETRIES: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(3),
+    std::time::Duration::from_secs(10),
+    std::time::Duration::from_secs(30),
+];
+/// How long a stream must go without failing for its tries to start over.
+const WATCH_RETRY_RESET: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The tries at a stream of someone you auto-watch since its watch failed.
+#[derive(Debug, Clone, Copy)]
+struct WatchRetry {
+    tries: usize,
+    failed: Instant,
+    /// When to try next: none once the tries are used up or the last one went out.
+    due: Option<Instant>,
+}
+
+/// Notes that the watch of `stream` failed, and returns how long until it is tried again if
+/// it still may be.
+fn retry_watch(
+    retries: &mut HashMap<String, WatchRetry>,
+    stream: &str,
+    now: Instant,
+) -> Option<std::time::Duration> {
+    let retry = retries.entry(stream.to_owned()).or_insert(WatchRetry {
+        tries: 0,
+        failed: now,
+        due: None,
+    });
+    if now.saturating_duration_since(retry.failed) >= WATCH_RETRY_RESET {
+        retry.tries = 0;
+    }
+    retry.failed = now;
+    let delay = WATCH_RETRIES.get(retry.tries).copied();
+    retry.tries += usize::from(delay.is_some());
+    retry.due = delay.map(|delay| now + delay);
+    delay
 }
 
 /// Lays a server's streams out as saved: where the others go and whether details show.
@@ -2215,6 +2271,77 @@ impl App {
             .then(|| self.session(id).map(|session| session.title().to_owned()))
             .flatten();
         self.alerts.raise_in(id.0, server, source, detail);
+    }
+
+    /// Lines up another try at a failed watch of someone you auto-watch, unless its tries are
+    /// used up. True if one is coming.
+    fn retry_failed_watch(&mut self, id: hub::SessionId, stream: &streaming::StreamInfo) -> bool {
+        let picked = self.session(id).is_some_and(|session| {
+            session.connected
+                && picked_for_auto_watch(
+                    &session.state.channels,
+                    stream.publisher,
+                    &self.auto_watch,
+                )
+        });
+        let Some(session) = self.session_mut(id).filter(|_| picked) else {
+            return false;
+        };
+        let delay = retry_watch(&mut session.watch_retries, &stream.id, Instant::now());
+        let tries = session
+            .watch_retries
+            .get(&stream.id)
+            .map_or(0, |retry| retry.tries);
+        tracing::info!(
+            target: "flexspeak::stream",
+            session = id.0,
+            stream = stream.id.as_str(),
+            tries,
+            again_in_s = delay.map_or(0, |delay| delay.as_secs()),
+            "auto-watched stream failed; {}",
+            if delay.is_some() { "trying again" } else { "no tries left" }
+        );
+        delay.is_some()
+    }
+
+    /// The failed watches due another try, by session: still live, not watched, and shared by
+    /// someone still picked for auto-watch.
+    fn due_watch_retries(&mut self, now: Instant) -> Vec<(hub::SessionId, String)> {
+        let people = &self.auto_watch;
+        let mut due = Vec::new();
+        for session in &mut self.sessions {
+            session.watch_retries.retain(|_, retry| {
+                retry.due.is_some()
+                    || now.saturating_duration_since(retry.failed) < WATCH_RETRY_RESET
+            });
+            let mut watched = session.streaming.watched();
+            for (stream, retry) in &mut session.watch_retries {
+                if retry.due.is_none_or(|at| at > now) {
+                    continue;
+                }
+                retry.due = None;
+                if !session.connected {
+                    continue;
+                }
+                let live: Vec<_> = session
+                    .streaming
+                    .catalog
+                    .iter()
+                    .filter(|live| {
+                        &live.id == stream
+                            && picked_for_auto_watch(
+                                &session.state.channels,
+                                live.publisher,
+                                people,
+                            )
+                    })
+                    .cloned()
+                    .collect();
+                let again = auto_watchable(&session.streaming, &live, &mut watched);
+                due.extend(again.into_iter().map(|stream| (session.id, stream)));
+            }
+        }
+        due
     }
 
     fn begin_alert(&mut self, source: Source) {
@@ -5635,6 +5762,15 @@ impl App {
                     let (own, channel) = (own.to_owned(), channel.to_owned());
                     session.chat.overdue(now, &own, &channel);
                 }
+                for (id, stream) in self.due_watch_retries(now) {
+                    tracing::info!(
+                        target: "flexspeak::stream",
+                        session = id.0,
+                        stream = stream.as_str(),
+                        "trying a failed watch again"
+                    );
+                    self.send_to(id, client::Command::WatchStream(stream));
+                }
                 self.cpu_history
                     .push(now, self.process_usage.cpu_percent.map(f64::from));
                 self.ram_history.push(
@@ -6940,8 +7076,21 @@ impl App {
                     if session.streaming.watching.iter().any(|w| w.generation == *generation));
                 session.streaming.update(event.clone());
                 match &event {
-                    streaming::Event::State { phase, detail, .. } => match phase {
-                        streaming::Phase::Failed => self.raise_for(id, Source::StreamWatch, detail),
+                    streaming::Event::State {
+                        phase,
+                        detail,
+                        stream,
+                        ..
+                    } => match phase {
+                        // Someone you auto-watch is tried again a few times before you hear of
+                        // it, unless they said no.
+                        streaming::Phase::Failed => {
+                            if streaming::publisher_said_no(detail)
+                                || !self.retry_failed_watch(id, stream)
+                            {
+                                self.raise_for(id, Source::StreamWatch, detail)
+                            }
+                        }
                         streaming::Phase::Stopped
                             if on_screen && !streaming::ended_as_expected(detail) =>
                         {
@@ -10182,6 +10331,127 @@ mod tests {
         assert!(app.edited_settings().auto_watch.is_empty());
         assert!(joined(&mut app, vec![]).is_empty());
         assert!(joined(&mut app, vec![stream(other.id)]).is_empty());
+    }
+
+    #[test]
+    fn a_failed_watch_of_someone_picked_is_tried_again_a_few_times() {
+        let (mut app, mut commands) = session_fixture();
+        if !streaming::AVAILABLE {
+            return;
+        }
+        let id = app.active.unwrap();
+        let other = app
+            .server()
+            .state
+            .current_members()
+            .iter()
+            .find(|member| !member.is_self)
+            .unwrap()
+            .clone();
+        let stream = streaming::StreamInfo {
+            id: format!("stream-{}", other.id),
+            publisher: other.id,
+            name: "Screen".into(),
+            viewers: 0,
+            has_audio: true,
+            server_relayed: false,
+        };
+        let catalog = streaming::Event::Catalog(vec![stream.clone()]);
+        let _ = app.update(Message::Backend(id, client::Event::Streaming(catalog)));
+        let fail = |app: &mut App, generation: u64| {
+            let event = streaming::Event::State {
+                generation,
+                slot: 0,
+                stream: stream.clone(),
+                phase: streaming::Phase::Failed,
+                detail: "The video connection was interrupted. Watch again to reconnect.".into(),
+            };
+            let _ = app.update(Message::Backend(id, client::Event::Streaming(event)));
+        };
+        let mut tried = |app: &mut App, after: u64| {
+            let later = Instant::now() + std::time::Duration::from_secs(after);
+            for (id, stream) in app.due_watch_retries(later) {
+                app.send_to(id, client::Command::WatchStream(stream));
+            }
+            let mut tries = 0;
+            while let Ok(command) = commands.try_recv() {
+                tries += usize::from(matches!(command, client::Command::WatchStream(_)));
+            }
+            tries
+        };
+
+        let reported = |app: &App| {
+            app.alerts
+                .history()
+                .filter(|logged| logged.source == Source::StreamWatch)
+                .map(|logged| logged.reports)
+                .sum::<u32>()
+        };
+        // Nobody picked: a failed watch waits for you, and says so.
+        fail(&mut app, 1);
+        assert_eq!(tried(&mut app, 60), 0);
+        assert_eq!(reported(&app), 1);
+
+        // Picked: tried again three times, later each time, without a word until the last.
+        let _ = app.update(Message::ToggleAutoWatch(other.id));
+        assert_eq!(tried(&mut app, 0), 1, "joined at once as it is live");
+        for (generation, delay) in [(2, 3), (3, 10), (4, 30)] {
+            fail(&mut app, generation);
+            assert_eq!(reported(&app), 1, "a try is coming");
+            assert_eq!(tried(&mut app, delay - 1), 0, "not before {delay} s");
+            assert_eq!(tried(&mut app, delay), 1);
+        }
+        fail(&mut app, 5);
+        assert_eq!(tried(&mut app, 600), 0, "then it waits for you");
+        assert_eq!(reported(&app), 2);
+
+        // A publisher who declines, or doesn't answer, is not asked again, even with tries
+        // to spare.
+        app.server_mut().watch_retries.clear();
+        for (generation, detail) in [
+            (6, "The publisher declined the viewing request"),
+            (7, "Mara didn't answer your request."),
+        ] {
+            let event = streaming::Event::State {
+                generation,
+                slot: 0,
+                stream: stream.clone(),
+                phase: streaming::Phase::Failed,
+                detail: detail.into(),
+            };
+            let _ = app.update(Message::Backend(id, client::Event::Streaming(event)));
+            assert_eq!(tried(&mut app, 600), 0, "{detail}");
+        }
+        assert!(streaming::publisher_said_no(
+            "The streamer didn't answer your request."
+        ));
+        assert!(!streaming::publisher_said_no(
+            "The video connection was interrupted. Watch again to reconnect."
+        ));
+
+        // A try that finds the stream gone leaves it.
+        let soon = Instant::now();
+        app.server_mut().watch_retries.insert(
+            "gone".into(),
+            WatchRetry {
+                tries: 1,
+                failed: soon,
+                due: Some(soon),
+            },
+        );
+        assert_eq!(tried(&mut app, 1), 0);
+
+        // A failure long after the last starts the tries over.
+        let mut retries = HashMap::new();
+        let now = Instant::now();
+        assert_eq!(
+            retry_watch(&mut retries, "s", now + WATCH_RETRY_RESET),
+            Some(WATCH_RETRIES[0])
+        );
+        assert_eq!(
+            retry_watch(&mut retries, "s", now + WATCH_RETRY_RESET * 2),
+            Some(WATCH_RETRIES[0])
+        );
     }
 
     #[test]
