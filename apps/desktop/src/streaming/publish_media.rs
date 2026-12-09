@@ -264,63 +264,78 @@ mod native {
             anyhow!("Screen capture is unavailable. Check screen-recording permission.")
         })
     }
-    /// The screen source the system calls primary. Its position among display devices is
-    /// also the capturer's id for it.
+    /// The capturer's id for the main screen: the screen the system calls primary, else the
+    /// first one on. The capturer numbers screens by their place among display devices,
+    /// counting the ones that are off.
     #[cfg(target_os = "windows")]
-    fn primary_screen() -> Option<u64> {
+    fn main_screen() -> Option<u64> {
         use windows_sys::Win32::Graphics::Gdi::{
-            DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, EnumDisplayDevicesW,
+            DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW,
+            EnumDisplayDevicesW,
         };
-        (0..16_u32).find_map(|index| {
+        let mut first = None;
+        for index in 0..64_u32 {
             // SAFETY: zeroed is valid for this plain struct, whose size is set as the call needs.
-            unsafe {
+            let flags = unsafe {
                 let mut device: DISPLAY_DEVICEW = std::mem::zeroed();
                 device.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
-                (EnumDisplayDevicesW(std::ptr::null(), index, &mut device, 0) != 0
-                    && device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE != 0)
-                    .then_some(u64::from(index))
+                if EnumDisplayDevicesW(std::ptr::null(), index, &mut device, 0) == 0 {
+                    break;
+                }
+                device.StateFlags
+            };
+            if flags & DISPLAY_DEVICE_ACTIVE == 0 {
+                continue;
             }
-        })
+            if flags & DISPLAY_DEVICE_PRIMARY_DEVICE != 0 {
+                return Some(u64::from(index));
+            }
+            first.get_or_insert(u64::from(index));
+        }
+        first
     }
 
+    /// Runs every 15 seconds on Home. On Windows it asks the system directly: a capturer starts
+    /// a graphics device each time, which took about 180 ms, kept 2 handles and could hold up
+    /// the microphone.
     #[cfg(not(target_os = "ios"))]
     pub fn quick_sources() -> Result<Vec<ShareSource>> {
-        #[cfg(target_os = "macos")]
-        let main = Some(MAIN_DISPLAY);
-        #[cfg(target_os = "windows")]
-        let main = {
-            let screens = capturer(false, false)?.get_source_list();
-            let primary = primary_screen();
-            screens
-                .iter()
-                .find(|screen| Some(screen.id()) == primary)
-                .or(screens.first())
-                .map(|screen| screen.id())
+        let screen = |id| ShareSource {
+            kind: SourceKind::Screen(Some(id)),
+            name: "Main screen".into(),
         };
-        let mut quick: Vec<ShareSource> = main
-            .map(|id| ShareSource {
-                kind: SourceKind::Screen(Some(id)),
-                name: "Main screen".into(),
-            })
-            .into_iter()
-            .collect();
-        let is_game = super::super::games::detector();
-        quick.extend(
-            capturer(true, false)?
-                .get_source_list()
-                .into_iter()
-                .find(|window| is_game(window.id()))
-                .map(|window| ShareSource {
-                    kind: SourceKind::Window(window.id()),
-                    name: window
-                        .title()
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(160)
-                        .collect(),
+        #[cfg(target_os = "macos")]
+        {
+            let mut quick = vec![screen(MAIN_DISPLAY)];
+            let is_game = super::super::games::detector();
+            quick.extend(
+                capturer(true, false)?
+                    .get_source_list()
+                    .into_iter()
+                    .find(|window| is_game(window.id()))
+                    .map(|window| ShareSource {
+                        kind: SourceKind::Window(window.id()),
+                        name: window
+                            .title()
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(160)
+                            .collect(),
+                    }),
+            );
+            Ok(quick)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut quick: Vec<ShareSource> = main_screen().map(screen).into_iter().collect();
+            quick.extend(
+                super::super::games::game_window().map(|(id, name)| ShareSource {
+                    kind: SourceKind::Window(id),
+                    name,
                 }),
-        );
-        Ok(quick)
+            );
+            Ok(quick)
+        }
     }
 
     #[cfg(not(target_os = "ios"))]
@@ -376,7 +391,7 @@ mod native {
         #[cfg(target_os = "windows")]
         {
             let mut sources = Vec::new();
-            let primary = primary_screen();
+            let primary = main_screen();
             for window in [false, true] {
                 for (index, source) in capturer(window, false)?
                     .get_source_list()
@@ -1565,6 +1580,80 @@ mod native {
         use super::*;
         use crate::streaming::{Surface, rtc};
         use libwebrtc::video_frame::VideoBuffer;
+
+        /// The quick check runs every 15 seconds for as long as the app is open, so it must
+        /// leave nothing behind. Ignored: it reads this computer's real screens and windows.
+        #[cfg(target_os = "windows")]
+        #[test]
+        #[ignore = "Reads the real desktop; run by hand to measure the quick-share check"]
+        fn quick_checks_leave_no_handles_behind() {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+            let handles = || {
+                let mut count = 0_u32;
+                // SAFETY: the pseudo-handle names this process; the count is a plain out value.
+                unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+                i64::from(count)
+            };
+            // The first check loads what stays loaded for good.
+            let found = quick_sources().expect("quick sources");
+            let before = handles();
+            let started = Instant::now();
+            for _ in 0..40 {
+                quick_sources().expect("quick sources");
+            }
+            let grown = handles() - before;
+            eprintln!(
+                "40 quick checks: {grown} handles more, {:?} each; found {found:?}",
+                started.elapsed() / 40
+            );
+            assert!(grown <= 8, "40 quick checks left {grown} handles behind");
+            // What one click shares has to be something the capturer can open.
+            for quick in &found {
+                let (window, id) = match quick.kind {
+                    SourceKind::Screen(Some(id)) => (false, id),
+                    SourceKind::Window(id) => (true, id),
+                    _ => continue,
+                };
+                let listed = capturer(window, false).expect("capturer").get_source_list();
+                assert!(
+                    listed.iter().any(|source| source.id() == id),
+                    "the capturer doesn't list {quick:?}"
+                );
+            }
+        }
+
+        /// The game window is looked up without the capturer, so its filter has to keep to
+        /// windows the capturer lists. Checked with every window, since a game may not be open.
+        #[cfg(target_os = "windows")]
+        #[test]
+        #[ignore = "Reads the real desktop; run by hand"]
+        fn windows_found_without_the_capturer_are_ones_it_lists() {
+            let ours: Vec<(u64, String)> =
+                super::super::super::games::capturable_windows(|_| true).collect();
+            let listed: Vec<(u64, String)> = capturer(true, false)
+                .expect("capturer")
+                .get_source_list()
+                .iter()
+                .map(|source| (source.id(), source.title()))
+                .collect();
+            let missing: Vec<_> = ours
+                .iter()
+                .filter(|(id, _)| !listed.iter().any(|(listed, _)| listed == id))
+                .collect();
+            let extra: Vec<_> = listed
+                .iter()
+                .filter(|(id, _)| !ours.iter().any(|(ours, _)| ours == id))
+                .collect();
+            eprintln!(
+                "{} windows found, {} listed by the capturer; only found: {missing:?}; only \
+                 listed: {extra:?}",
+                ours.len(),
+                listed.len()
+            );
+            assert!(!ours.is_empty(), "no windows found");
+            assert!(missing.is_empty(), "the capturer doesn't list {missing:?}");
+        }
+
         #[test]
         fn system_audio_keeps_stereo_and_surround_center_without_invalid_samples() {
             assert_eq!(stereo_sample(&[0.75_f32, -0.25]), [0.75, -0.25]);
