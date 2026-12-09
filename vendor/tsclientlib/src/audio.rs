@@ -45,6 +45,12 @@ const SPEED_CHANGE_STEPS: usize = 100;
 const INITIAL_BUFFER_SAMPLES: usize = 2 * USUAL_FRAME_SIZE;
 /// Speeding-up never takes the buffer below this many queued packets.
 const MIN_BUFFER_PACKETS: u8 = 1;
+/// The most a talker's buffer grows for packets that came after their turn: 8 frames, 160 ms.
+/// A packet later than that is dropped without growing it, as a one-off.
+const MAX_LATE_FRAMES: u8 = 8;
+/// Frames played as received, with none of them late, before that growth shrinks by one
+/// frame: 30 s of speech.
+const LATE_DECAY_FRAMES: u32 = 1500;
 /// The usual amount of samples in a frame.
 ///
 /// Use 48 kHz, 20 ms frames (50 per second) and mono data (1 channel).
@@ -140,6 +146,14 @@ pub struct AudioQueue {
 	last_buffer_size_max: SlidingWindowMinimum<Reverse<u8>>,
 	/// Buffered for this duration.
 	buffered_for_samples: usize,
+	/// Frames the buffer holds on top for packets that come late. Each packet dropped for
+	/// coming after its turn adds how late it was, up to `MAX_LATE_FRAMES`; speeding up never
+	/// takes the buffer below it, and it shrinks a frame after `LATE_DECAY_FRAMES` clean ones.
+	late_frames: u8,
+	/// Frames played as received since the last late packet or shrink.
+	clean_frames: u32,
+	/// Frames still to fill in ahead of the queue, to make it that much longer now.
+	stretch_frames: u8,
 }
 
 /// What became of incoming voice, counted in packets.
@@ -153,16 +167,20 @@ pub struct VoiceStats {
 	pub recovered: u64,
 	/// Received but not played: too late, a duplicate, or the queue was full.
 	pub dropped: u64,
+	/// Of `dropped`, the ones that came after their turn had been filled in. Each makes that
+	/// talker's buffer longer.
+	pub late: u64,
 	/// Talkers taken away because nothing arrived for too long.
 	pub timed_out: u64,
 }
 
 impl VoiceStats {
-	fn add(&mut self, other: Self) {
+	pub fn add(&mut self, other: Self) {
 		self.played += other.played;
 		self.concealed += other.concealed;
 		self.recovered += other.recovered;
 		self.dropped += other.dropped;
+		self.late += other.late;
 		self.timed_out += other.timed_out;
 	}
 }
@@ -171,6 +189,12 @@ impl VoiceStats {
 pub struct AudioHandler<Id: Clone + Debug + Eq + Hash + PartialEq = ClientId> {
 	queues: HashMap<Id, AudioQueue>,
 	stats: VoiceStats,
+	/// The same, for each talker.
+	talker_stats: HashMap<Id, VoiceStats>,
+	/// How much longer each talker's buffer was for late packets when their last utterance
+	/// ended, and the clean frames since: `AudioQueue::late_frames`, `AudioQueue::clean_frames`.
+	/// The next one starts from there instead of learning it again.
+	late: HashMap<Id, (u8, u32)>,
 }
 
 impl<T: Copy + Default + Ord> SlidingWindowMinimum<T> {
@@ -242,6 +266,9 @@ impl AudioQueue {
 			last_buffer_size_min: SlidingWindowMinimum::new(LAST_BUFFER_SIZE_COUNT),
 			last_buffer_size_max: SlidingWindowMinimum::<Reverse<u8>>::new(LAST_BUFFER_SIZE_COUNT),
 			buffered_for_samples: 0,
+			late_frames: 0,
+			clean_frames: 0,
+			stretch_frames: 0,
 		};
 		res.add_buffer_size(0);
 		res.add_packet(packet)?;
@@ -253,6 +280,10 @@ impl AudioQueue {
 	}
 	pub fn is_whispering(&self) -> bool {
 		self.whispering
+	}
+	/// Frames this talker's buffer holds on top for packets that come late.
+	pub fn late_frames(&self) -> u8 {
+		self.late_frames
 	}
 
 	/// Size is in samples.
@@ -295,6 +326,15 @@ impl AudioQueue {
 		let id = packet.data().data().id();
 		let packet = QueuePacket { packet, samples, id };
 		if id.wrapping_sub(self.next_id) > MAX_BUFFER_PACKETS as u16 {
+			// It came after its turn was filled in. From now on the buffer holds that much
+			// more, filled in at once ahead of the queue, so the next one that late is in time.
+			let late_by = self.next_id.wrapping_sub(id);
+			if (1..=u16::from(MAX_LATE_FRAMES)).contains(&late_by) {
+				let target = self.late_frames.saturating_add(late_by as u8).min(MAX_LATE_FRAMES);
+				self.stretch_frames = self.stretch_frames.saturating_add(target - self.late_frames);
+				self.late_frames = target;
+				self.clean_frames = 0;
+			}
 			return Err(Error::TooLate { wanted: self.next_id, got: id });
 		}
 
@@ -330,9 +370,15 @@ impl AudioQueue {
 		Ok(())
 	}
 
-	fn decode_packet(&mut self, packet: Option<&QueuePacket>, fec: bool) -> Result<()> {
+	/// `inserted`: filled in on top, to make the buffer longer, rather than for a missing packet.
+	fn decode_packet(
+		&mut self,
+		packet: Option<&QueuePacket>,
+		fec: bool,
+		inserted: bool,
+	) -> Result<()> {
 		let _span = self.span.clone().entered();
-		trace!(has_packet = packet.is_some(), fec, "Decoding packet");
+		trace!(has_packet = packet.is_some(), fec, inserted, "Decoding packet");
 		let packet_data;
 		let len;
 		if let Some(p) = packet {
@@ -369,9 +415,16 @@ impl AudioQueue {
 			self.concealed_samples = 0;
 			self.stalled_samples = 0;
 			self.stats.played += 1;
+			if self.late_frames > 0 {
+				self.clean_frames += 1;
+				if self.clean_frames >= LATE_DECAY_FRAMES {
+					self.late_frames -= 1;
+					self.clean_frames = 0;
+				}
+			}
 		} else if fec {
 			self.stats.recovered += 1;
-		} else {
+		} else if !inserted {
 			self.stats.concealed += 1;
 		}
 
@@ -426,6 +479,20 @@ impl AudioQueue {
 		while self.decoded_buffer.len() < len {
 			trace!(decoded_buffer = self.decoded_buffer.len(), len, "get_next_data");
 
+			// Longer for a late packet: a frame filled in ahead of what is queued, which then
+			// plays a frame later. With nothing queued, waiting does the same.
+			if self.stretch_frames > 0
+				&& self.packet_buffer.front().is_some_and(|packet| packet.samples > 0)
+			{
+				self.stretch_frames -= 1;
+				debug!(late_frames = self.late_frames, "Lengthening buffer for late packets");
+				self.decode_packet(None, false, true)?;
+				if self.last_packet_samples == 0 {
+					break;
+				}
+				continue;
+			}
+
 			// Decode a packet
 			if let Some(packet) = self.packet_buffer.pop_front() {
 				if packet.packet.data().data().data().len() <= 1 {
@@ -452,19 +519,19 @@ impl AudioQueue {
 					debug!(need = cur_id, have = packet.id, "Audio packet loss");
 					if packet.id == self.next_id {
 						// Can use forward-error-correction
-						self.decode_packet(Some(&packet), true)?;
+						self.decode_packet(Some(&packet), true, false)?;
 					} else {
-						self.decode_packet(None, false)?;
+						self.decode_packet(None, false, false)?;
 					}
 					self.packet_buffer_samples += packet.samples;
 					self.packet_buffer.push_front(packet);
 				} else {
-					self.decode_packet(Some(&packet), false)?;
+					self.decode_packet(Some(&packet), false, false)?;
 				}
 			} else {
 				debug!("No packets in queue");
 				// Packet loss or end of stream
-				self.decode_packet(None, false)?;
+				self.decode_packet(None, false, false)?;
 				self.stalled_samples += self.last_packet_samples;
 			}
 
@@ -494,7 +561,7 @@ impl AudioQueue {
 				if let Some(p) = self.packet_buffer.front() {
 					self.next_id = p.id;
 				}
-			} else if min > dev.max(MIN_BUFFER_PACKETS) {
+			} else if min > dev.max(MIN_BUFFER_PACKETS).max(self.late_frames) {
 				// Speed-up
 				debug!(
 					min,
@@ -600,7 +667,12 @@ fn catch_up_leaves_no_steps_in_a_tone() {
 
 impl<Id: Clone + Debug + Eq + Hash + PartialEq> Default for AudioHandler<Id> {
 	fn default() -> Self {
-		Self { queues: Default::default(), stats: Default::default() }
+		Self {
+			queues: Default::default(),
+			stats: Default::default(),
+			talker_stats: Default::default(),
+			late: Default::default(),
+		}
 	}
 }
 
@@ -624,6 +696,11 @@ impl<Id: Clone + Debug + Eq + Hash + PartialEq> AudioHandler<Id> {
 	/// What became of incoming voice since this was last called.
 	pub fn take_stats(&mut self) -> VoiceStats {
 		std::mem::take(&mut self.stats)
+	}
+
+	/// What became of each talker's voice since this was last called.
+	pub fn drain_talker_stats(&mut self) -> impl Iterator<Item = (Id, VoiceStats)> + '_ {
+		self.talker_stats.drain()
 	}
 
 	/// The most packets any talker has waiting to be played.
@@ -655,6 +732,7 @@ impl<Id: Clone + Debug + Eq + Hash + PartialEq> AudioHandler<Id> {
 			if queue.concealed_samples >= MAX_CONCEALED_SAMPLES {
 				debug!(concealed_samples = queue.concealed_samples, "Removing talker");
 				self.stats.timed_out += 1;
+				self.talker_stats.entry(id.clone()).or_default().timed_out += 1;
 				to_remove.push(id.clone());
 				continue;
 			}
@@ -674,11 +752,22 @@ impl<Id: Clone + Debug + Eq + Hash + PartialEq> AudioHandler<Id> {
 					}
 				}
 			}
-			self.stats.add(std::mem::take(&mut queue.stats));
+			let stats = std::mem::take(&mut queue.stats);
+			if stats != VoiceStats::default() {
+				self.stats.add(stats);
+				self.talker_stats.entry(id.clone()).or_default().add(stats);
+			}
 		}
 
 		for id in &to_remove {
-			self.queues.remove(id);
+			// What the talker's network needed lasts beyond the utterance.
+			if let Some(queue) = self.queues.remove(id) {
+				if queue.late_frames > 0 {
+					self.late.insert(id.clone(), (queue.late_frames, queue.clean_frames));
+				} else {
+					self.late.remove(id);
+				}
+			}
 		}
 		to_remove
 	}
@@ -695,8 +784,22 @@ impl<Id: Clone + Debug + Eq + Hash + PartialEq> AudioHandler<Id> {
 
 		if let Some(queue) = self.queues.get_mut(&id) {
 			if let Err(error) = queue.add_packet(packet) {
-				if matches!(error, Error::TooLate { .. } | Error::Duplicate(_) | Error::QueueFull) {
-					self.stats.dropped += 1;
+				let mut dropped = VoiceStats::default();
+				match error {
+					Error::TooLate { wanted, got }
+						if (1..=MAX_BUFFER_PACKETS as u16).contains(&wanted.wrapping_sub(got)) =>
+					{
+						dropped.dropped = 1;
+						dropped.late = 1;
+					}
+					Error::TooLate { .. } | Error::Duplicate(_) | Error::QueueFull => {
+						dropped.dropped = 1;
+					}
+					_ => {}
+				}
+				if dropped != VoiceStats::default() {
+					self.stats.add(dropped);
+					self.talker_stats.entry(id).or_default().add(dropped);
 				}
 				return Err(error);
 			}
@@ -709,7 +812,13 @@ impl<Id: Clone + Debug + Eq + Hash + PartialEq> AudioHandler<Id> {
 			let _span = info_span!("audio queue", client = ?id);
 			trace!("Adding talker");
 			let mut queue = AudioQueue::new(packet)?;
-			queue.buffering_samples = INITIAL_BUFFER_SAMPLES;
+			// A talker whose packets came late before starts with the buffer that needed.
+			if let Some(&(late_frames, clean_frames)) = self.late.get(&id) {
+				queue.late_frames = late_frames;
+				queue.clean_frames = clean_frames;
+			}
+			queue.buffering_samples =
+				INITIAL_BUFFER_SAMPLES.max(usize::from(queue.late_frames) * USUAL_FRAME_SIZE);
 			self.queues.insert(id.clone(), queue);
 			Ok(Some(id))
 		}
@@ -1179,7 +1288,131 @@ mod test {
 			a.push(SimulateAction::FillBuffer(USUAL_FRAME_SIZE, Some(id)));
 		}
 		a.push(SimulateAction::ReceivePacket(1, false));
-		a.push(SimulateAction::Check(Box::new(|h| assert_eq!(h.stats.dropped, 1))));
+		a.push(SimulateAction::Check(Box::new(|h| {
+			assert_eq!(h.stats.dropped, 1);
+			assert_eq!(h.stats.late, 1);
+			assert_eq!(h.talker_stats[&ClientId(0)].late, 1);
+			// Two frames after its turn: the buffer grows by two.
+			assert_eq!(h.queues[&ClientId(0)].late_frames, 2);
+		})));
 		simulate(a)
+	}
+
+	#[test]
+	fn a_late_packet_makes_the_buffer_longer_so_the_next_one_is_in_time() -> Result<()> {
+		use SimulateAction::*;
+		let queued = |h: &AudioHandler<ClientId>| {
+			h.queues[&ClientId(0)].packet_buffer.iter().map(|p| p.id).collect::<Vec<_>>()
+		};
+		// A packet arrives for every frame played, and the queue plays one behind.
+		let mut a = vec![CreateEncoder, ReceivePacket(0, true), ReceivePacket(1, true)];
+		a.push(FillBuffer(USUAL_FRAME_SIZE, Some(0)));
+		a.push(ReceivePacket(2, true));
+		a.push(FillBuffer(USUAL_FRAME_SIZE, Some(1)));
+		// 3 comes after 4, by when its turn was rebuilt from 4.
+		a.push(FillBuffer(USUAL_FRAME_SIZE, Some(2)));
+		a.push(ReceivePacket(4, true));
+		a.push(FillBuffer(USUAL_FRAME_SIZE, None));
+		a.push(ReceivePacket(3, false));
+		a.push(Check(Box::new(|h| {
+			let queue = &h.queues[&ClientId(0)];
+			assert_eq!((queue.late_frames, queue.stretch_frames), (1, 1));
+			assert_eq!((h.stats.dropped, h.stats.late), (1, 1));
+		})));
+		// A frame is filled in ahead of 4, so the queue plays two behind from now on.
+		a.push(ReceivePacket(5, true));
+		a.push(FillBuffer(USUAL_FRAME_SIZE, None));
+		a.push(Check(Box::new(move |h| assert_eq!(queued(h), [4, 5]))));
+		a.push(ReceivePacket(6, true));
+		a.push(FillBuffer(USUAL_FRAME_SIZE, Some(4)));
+		a.push(ReceivePacket(7, true));
+		a.push(FillBuffer(USUAL_FRAME_SIZE, Some(5)));
+		// 8 comes after 9 just as 3 came after 4, and is still in time.
+		a.push(FillBuffer(USUAL_FRAME_SIZE, Some(6)));
+		a.push(ReceivePacket(9, true));
+		a.push(FillBuffer(USUAL_FRAME_SIZE, Some(7)));
+		a.push(ReceivePacket(8, true));
+		a.push(FillBuffer(USUAL_FRAME_SIZE, Some(8)));
+		a.push(FillBuffer(USUAL_FRAME_SIZE, Some(9)));
+		a.push(Check(Box::new(|h| {
+			assert_eq!((h.stats.dropped, h.stats.late), (1, 1));
+			// The frame filled in on top is not counted as a missing one: only 3's turn is.
+			assert_eq!(h.stats.recovered + h.stats.concealed, 1);
+			assert_eq!(h.stats.played, 9);
+		})));
+		simulate(a)
+	}
+
+	#[test]
+	fn a_packet_too_late_to_wait_for_leaves_the_buffer_as_it_is() -> Result<()> {
+		let mut a = vec![SimulateAction::CreateEncoder];
+		for id in 0..20 {
+			a.push(SimulateAction::ReceivePacket(id, true));
+			a.push(SimulateAction::FillBuffer(USUAL_FRAME_SIZE, Some(id)));
+		}
+		a.push(SimulateAction::ReceivePacket(5, false));
+		a.push(SimulateAction::Check(Box::new(|h| {
+			assert_eq!(h.stats.late, 1);
+			assert_eq!(h.queues[&ClientId(0)].late_frames, 0);
+		})));
+		simulate(a)
+	}
+
+	fn voice_encoder() -> Encoder {
+		Encoder::new(
+			audiopus::SampleRate::Hz48000,
+			audiopus::Channels::Mono,
+			audiopus::Application::Voip,
+		)
+		.unwrap()
+	}
+
+	#[test]
+	fn the_longer_buffer_shrinks_after_a_while_without_late_packets() {
+		let encoder = voice_encoder();
+		let id = ClientId(0);
+		let mut handler = AudioHandler::<ClientId>::new();
+		let mut buf = vec![0.0; USUAL_FRAME_SIZE * CHANNEL_NUM];
+		handler.handle_packet(id, voice_packet(&encoder, 0)).unwrap();
+		let queue = handler.queues.get_mut(&id).unwrap();
+		queue.buffering_samples = 0;
+		queue.late_frames = 2;
+		queue.clean_frames = LATE_DECAY_FRAMES - 2;
+		handler.handle_packet(id, voice_packet(&encoder, 1)).unwrap();
+		handler.fill_buffer(&mut buf);
+		assert_eq!(handler.queues[&id].late_frames, 2);
+		handler.fill_buffer(&mut buf);
+		assert_eq!(handler.queues[&id].late_frames, 1);
+		assert_eq!(handler.queues[&id].clean_frames, 0);
+	}
+
+	#[test]
+	fn a_talker_whose_packets_came_late_starts_with_the_longer_buffer() {
+		let encoder = voice_encoder();
+		let id = ClientId(0);
+		let mut handler = AudioHandler::<ClientId>::new();
+		let mut buf = vec![0.0; USUAL_FRAME_SIZE * CHANNEL_NUM];
+		handler.handle_packet(id, voice_packet(&encoder, 0)).unwrap();
+		handler.queues.get_mut(&id).unwrap().late_frames = 3;
+		let end = OutAudio::new(&AudioData::S2C {
+			id: 1,
+			codec: CodecType::OpusVoice,
+			from: 0,
+			data: &[],
+		});
+		handler
+			.handle_packet(id, InAudioBuf::try_new(Direction::S2C, end.into_vec()).unwrap())
+			.unwrap();
+		for _ in 0..3 {
+			handler.fill_buffer(&mut buf);
+		}
+		assert!(handler.queues.is_empty(), "the utterance ended");
+		handler.handle_packet(id, voice_packet(&encoder, 40)).unwrap();
+		let queue = &handler.queues[&id];
+		assert_eq!(queue.late_frames, 3);
+		assert_eq!(queue.buffering_samples, 3 * USUAL_FRAME_SIZE);
+		// Someone new starts with the usual wait.
+		handler.handle_packet(ClientId(1), voice_packet(&encoder, 0)).unwrap();
+		assert_eq!(handler.queues[&ClientId(1)].buffering_samples, INITIAL_BUFFER_SAMPLES);
 	}
 }

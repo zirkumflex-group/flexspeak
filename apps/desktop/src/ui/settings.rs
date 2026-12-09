@@ -2418,6 +2418,19 @@ fn audio_rows(s: &App, _cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El
     let volume = s.playback_volume.percent();
     let inputs: Vec<String> = s.devices.inputs.iter().map(|d| d.name.clone()).collect();
     let outputs: Vec<String> = s.devices.outputs.iter().map(|d| d.name.clone()).collect();
+    // A chosen device that's unplugged stays chosen, and says so.
+    let shown = |chosen: &Option<crate::audio::DeviceChoice>,
+                 devices: &[crate::audio::DeviceChoice]| {
+        chosen.as_ref().map(|chosen| {
+            if devices.contains(chosen) {
+                chosen.name.clone()
+            } else {
+                format!("{} (not connected)", chosen.name)
+            }
+        })
+    };
+    let input = shown(&s.input, &s.devices.inputs);
+    let output = shown(&s.output, &s.devices.outputs);
     let testing = busy && s.loopback;
     let input_status: String = if busy {
         s.microphone_status().to_string()
@@ -2437,7 +2450,7 @@ fn audio_rows(s: &App, _cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El
                     s,
                     "input-device",
                     inputs,
-                    s.input.as_ref().map(|d| d.name.as_str()),
+                    input.as_deref(),
                     if s.devices.inputs.is_empty() {
                         "No microphone detected"
                     } else {
@@ -2475,7 +2488,7 @@ fn audio_rows(s: &App, _cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El
                     s,
                     "output-device",
                     outputs,
-                    s.output.as_ref().map(|d| d.name.as_str()),
+                    output.as_deref(),
                     if s.devices.outputs.is_empty() {
                         "No playback device detected"
                     } else {

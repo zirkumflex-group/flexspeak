@@ -849,7 +849,13 @@ impl Core {
                     };
                     queue.volume = talker.volume();
                     if metered {
-                        levels.played(line.id, id.0, talker.played());
+                        levels.played(line.id, id.0, talker.played(), queue.late_frames());
+                    }
+                }
+                // Taken either way, so turning debug logging on doesn't report a backlog.
+                for (id, stats) in incoming.drain_talker_stats() {
+                    if metered {
+                        levels.packets(line.id, id.0, stats);
                     }
                 }
             }

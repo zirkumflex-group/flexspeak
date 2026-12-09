@@ -264,63 +264,78 @@ mod native {
             anyhow!("Screen capture is unavailable. Check screen-recording permission.")
         })
     }
-    /// The screen source the system calls primary. Its position among display devices is
-    /// also the capturer's id for it.
+    /// The capturer's id for the main screen: the screen the system calls primary, else the
+    /// first one on. The capturer numbers screens by their place among display devices,
+    /// counting the ones that are off.
     #[cfg(target_os = "windows")]
-    fn primary_screen() -> Option<u64> {
+    fn main_screen() -> Option<u64> {
         use windows_sys::Win32::Graphics::Gdi::{
-            DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, EnumDisplayDevicesW,
+            DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW,
+            EnumDisplayDevicesW,
         };
-        (0..16_u32).find_map(|index| {
+        let mut first = None;
+        for index in 0..64_u32 {
             // SAFETY: zeroed is valid for this plain struct, whose size is set as the call needs.
-            unsafe {
+            let flags = unsafe {
                 let mut device: DISPLAY_DEVICEW = std::mem::zeroed();
                 device.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
-                (EnumDisplayDevicesW(std::ptr::null(), index, &mut device, 0) != 0
-                    && device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE != 0)
-                    .then_some(u64::from(index))
+                if EnumDisplayDevicesW(std::ptr::null(), index, &mut device, 0) == 0 {
+                    break;
+                }
+                device.StateFlags
+            };
+            if flags & DISPLAY_DEVICE_ACTIVE == 0 {
+                continue;
             }
-        })
+            if flags & DISPLAY_DEVICE_PRIMARY_DEVICE != 0 {
+                return Some(u64::from(index));
+            }
+            first.get_or_insert(u64::from(index));
+        }
+        first
     }
 
+    /// Runs every 15 seconds on Home. On Windows it asks the system directly: a capturer starts
+    /// a graphics device each time, which took about 180 ms, kept 2 handles and could hold up
+    /// the microphone.
     #[cfg(not(target_os = "ios"))]
     pub fn quick_sources() -> Result<Vec<ShareSource>> {
-        #[cfg(target_os = "macos")]
-        let main = Some(MAIN_DISPLAY);
-        #[cfg(target_os = "windows")]
-        let main = {
-            let screens = capturer(false, false)?.get_source_list();
-            let primary = primary_screen();
-            screens
-                .iter()
-                .find(|screen| Some(screen.id()) == primary)
-                .or(screens.first())
-                .map(|screen| screen.id())
+        let screen = |id| ShareSource {
+            kind: SourceKind::Screen(Some(id)),
+            name: "Main screen".into(),
         };
-        let mut quick: Vec<ShareSource> = main
-            .map(|id| ShareSource {
-                kind: SourceKind::Screen(Some(id)),
-                name: "Main screen".into(),
-            })
-            .into_iter()
-            .collect();
-        let is_game = super::super::games::detector();
-        quick.extend(
-            capturer(true, false)?
-                .get_source_list()
-                .into_iter()
-                .find(|window| is_game(window.id()))
-                .map(|window| ShareSource {
-                    kind: SourceKind::Window(window.id()),
-                    name: window
-                        .title()
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(160)
-                        .collect(),
+        #[cfg(target_os = "macos")]
+        {
+            let mut quick = vec![screen(MAIN_DISPLAY)];
+            let is_game = super::super::games::detector();
+            quick.extend(
+                capturer(true, false)?
+                    .get_source_list()
+                    .into_iter()
+                    .find(|window| is_game(window.id()))
+                    .map(|window| ShareSource {
+                        kind: SourceKind::Window(window.id()),
+                        name: window
+                            .title()
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(160)
+                            .collect(),
+                    }),
+            );
+            Ok(quick)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut quick: Vec<ShareSource> = main_screen().map(screen).into_iter().collect();
+            quick.extend(
+                super::super::games::game_window().map(|(id, name)| ShareSource {
+                    kind: SourceKind::Window(id),
+                    name,
                 }),
-        );
-        Ok(quick)
+            );
+            Ok(quick)
+        }
     }
 
     #[cfg(not(target_os = "ios"))]
@@ -376,7 +391,7 @@ mod native {
         #[cfg(target_os = "windows")]
         {
             let mut sources = Vec::new();
-            let primary = primary_screen();
+            let primary = main_screen();
             for window in [false, true] {
                 for (index, source) in capturer(window, false)?
                     .get_source_list()
@@ -884,6 +899,67 @@ mod native {
     const RECONNECT_GRACE: Duration = Duration::from_secs(10);
     /// How often a share nobody watches yet captures, to keep its checks alive.
     const IDLE_FRAME: Duration = Duration::from_secs(1);
+    /// How often each viewer's connection is read for the log.
+    const VIEWER_STATS: Duration = Duration::from_secs(2);
+
+    /// Each viewer's connection, read together. A viewer whose stats don't come in time is
+    /// left out of that round.
+    type ViewerStats = LocalBoxFuture<'static, Vec<(PeerKey, Vec<libwebrtc::stats::RtcStats>)>>;
+
+    fn viewer_stats<'a>(peers: impl Iterator<Item = (&'a PeerKey, &'a Peer)>) -> ViewerStats {
+        let asks: Vec<_> = peers
+            .filter(|(_, peer)| peer.answered)
+            .map(|(id, peer)| {
+                let (id, pc) = (*id, peer.pc.clone());
+                async move {
+                    let stats = tokio::time::timeout(Duration::from_secs(2), pc.get_stats()).await;
+                    (id, stats.ok().and_then(Result::ok).unwrap_or_default())
+                }
+            })
+            .collect();
+        futures::future::join_all(asks).boxed_local()
+    }
+
+    /// How a viewer's video goes out, with debug logging on: what the encoder aims for and what
+    /// holds it back, what the viewer asked for again and lost. Totals since they joined, except
+    /// the target, the frame rate and the round trip.
+    fn log_viewer(id: PeerKey, stats: &[libwebrtc::stats::RtcStats]) {
+        use libwebrtc::stats::RtcStats;
+        let Some(out) = stats.iter().find_map(|stat| match stat {
+            RtcStats::OutboundRtp(stat) if stat.stream.kind == "video" => Some(stat),
+            _ => None,
+        }) else {
+            return;
+        };
+        let remote = stats.iter().find_map(|stat| match stat {
+            RtcStats::RemoteInboundRtp(stat) if stat.remote_inbound.local_id == out.rtc.id => {
+                Some(stat)
+            }
+            _ => None,
+        });
+        tracing::debug!(
+            target: "flexspeak::stream",
+            viewer = id.client,
+            serial = id.serial,
+            target_kbps = (out.outbound.target_bitrate / 1000.0).round(),
+            bytes = out.sent.bytes_sent,
+            fps = out.outbound.frames_per_second,
+            width = out.outbound.frame_width,
+            height = out.outbound.frame_height,
+            frames_encoded = out.outbound.frames_encoded,
+            frames_sent = out.outbound.frames_sent,
+            keyframes = out.outbound.key_frames_encoded,
+            huge_frames = out.outbound.huge_frames_sent,
+            nacks = out.outbound.nack_count,
+            keyframe_requests = out.outbound.pli_count + out.outbound.fir_count,
+            retransmitted = out.outbound.retransmitted_packets_sent,
+            limited_by = ?out.outbound.quality_limitation_reason,
+            lost = remote.map(|remote| remote.received.packets_lost),
+            rtt_ms = remote.map(|remote| (remote.remote_inbound.round_trip_time * 1000.0).round()),
+            encoder = out.outbound.encoder_implementation.as_str(),
+            "viewer stats"
+        );
+    }
     /// The shortest time between two pictures of your own preview: 30 a second is plenty for a
     /// picture you only glance at, and leaves the encoder its time.
     const PREVIEW_FRAME: Duration = Duration::from_millis(33);
@@ -1123,8 +1199,15 @@ mod native {
         // A candidate there is no room for is left out: the connection has others, and a
         // burst from several viewers at once must not end the share. A lost state change
         // would, so only those count as overflow.
+        // Nobody can reach a virtual machine's adapter (see `adapters`).
+        let adapters = crate::streaming::adapters::VirtualAdapters::current();
         peer.pc.on_ice_candidate(Some(Box::new(move |c| {
-            let _ = tx.try_send(Callback::Candidate(id,serde_json::json!({"cmd":"iceCandidate","args":{"sdp":c.candidate(),"mid":c.sdp_mid(),"mLine":c.sdp_mline_index()}})));
+            let sdp = c.candidate();
+            if adapters.hosts(&sdp) {
+                tracing::debug!(target: "flexspeak::stream", "candidate on a virtual machine adapter left out");
+                return;
+            }
+            let _ = tx.try_send(Callback::Candidate(id,serde_json::json!({"cmd":"iceCandidate","args":{"sdp":sdp,"mid":c.sdp_mid(),"mLine":c.sdp_mline_index()}})));
         })));
         peer.pc
             .on_connection_state_change(Some(Box::new(move |state| {
@@ -1362,6 +1445,8 @@ mod native {
         let start = Instant::now();
         let mut last_video = Instant::now();
         let mut last_stats = Instant::now();
+        let mut last_viewer_stats = Instant::now();
+        let mut reading_viewers: Option<ViewerStats> = None;
         let mut frames = 0;
         let mut audio_frames = 0;
         let mut level = 0.0_f32;
@@ -1543,6 +1628,14 @@ mod native {
                             let _ = events.try_send(Output::Stats { video:frames,audio:audio_frames,level });
                             level = 0.0; last_stats = Instant::now();
                         }
+                        if reading_viewers.is_none() && last_viewer_stats.elapsed() >= VIEWER_STATS && tracing::enabled!(target: "flexspeak::stream", tracing::Level::DEBUG) {
+                            last_viewer_stats = Instant::now();
+                            reading_viewers = Some(viewer_stats(peers.iter()));
+                        }
+                    }
+                    read = async { match &mut reading_viewers { Some(reading) => reading.await, None => std::future::pending().await } } => {
+                        reading_viewers = None;
+                        for (id, stats) in read { log_viewer(id, &stats); }
                     }
                 }
             }
@@ -1565,6 +1658,80 @@ mod native {
         use super::*;
         use crate::streaming::{Surface, rtc};
         use libwebrtc::video_frame::VideoBuffer;
+
+        /// The quick check runs every 15 seconds for as long as the app is open, so it must
+        /// leave nothing behind. Ignored: it reads this computer's real screens and windows.
+        #[cfg(target_os = "windows")]
+        #[test]
+        #[ignore = "Reads the real desktop; run by hand to measure the quick-share check"]
+        fn quick_checks_leave_no_handles_behind() {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+            let handles = || {
+                let mut count = 0_u32;
+                // SAFETY: the pseudo-handle names this process; the count is a plain out value.
+                unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+                i64::from(count)
+            };
+            // The first check loads what stays loaded for good.
+            let found = quick_sources().expect("quick sources");
+            let before = handles();
+            let started = Instant::now();
+            for _ in 0..40 {
+                quick_sources().expect("quick sources");
+            }
+            let grown = handles() - before;
+            eprintln!(
+                "40 quick checks: {grown} handles more, {:?} each; found {found:?}",
+                started.elapsed() / 40
+            );
+            assert!(grown <= 8, "40 quick checks left {grown} handles behind");
+            // What one click shares has to be something the capturer can open.
+            for quick in &found {
+                let (window, id) = match quick.kind {
+                    SourceKind::Screen(Some(id)) => (false, id),
+                    SourceKind::Window(id) => (true, id),
+                    _ => continue,
+                };
+                let listed = capturer(window, false).expect("capturer").get_source_list();
+                assert!(
+                    listed.iter().any(|source| source.id() == id),
+                    "the capturer doesn't list {quick:?}"
+                );
+            }
+        }
+
+        /// The game window is looked up without the capturer, so its filter has to keep to
+        /// windows the capturer lists. Checked with every window, since a game may not be open.
+        #[cfg(target_os = "windows")]
+        #[test]
+        #[ignore = "Reads the real desktop; run by hand"]
+        fn windows_found_without_the_capturer_are_ones_it_lists() {
+            let ours: Vec<(u64, String)> =
+                super::super::super::games::capturable_windows(|_| true).collect();
+            let listed: Vec<(u64, String)> = capturer(true, false)
+                .expect("capturer")
+                .get_source_list()
+                .iter()
+                .map(|source| (source.id(), source.title()))
+                .collect();
+            let missing: Vec<_> = ours
+                .iter()
+                .filter(|(id, _)| !listed.iter().any(|(listed, _)| listed == id))
+                .collect();
+            let extra: Vec<_> = listed
+                .iter()
+                .filter(|(id, _)| !ours.iter().any(|(ours, _)| ours == id))
+                .collect();
+            eprintln!(
+                "{} windows found, {} listed by the capturer; only found: {missing:?}; only \
+                 listed: {extra:?}",
+                ours.len(),
+                listed.len()
+            );
+            assert!(!ours.is_empty(), "no windows found");
+            assert!(missing.is_empty(), "the capturer doesn't list {missing:?}");
+        }
+
         #[test]
         fn system_audio_keeps_stereo_and_surround_center_without_invalid_samples() {
             assert_eq!(stereo_sample(&[0.75_f32, -0.25]), [0.75, -0.25]);

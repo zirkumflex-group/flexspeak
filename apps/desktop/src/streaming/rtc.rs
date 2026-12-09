@@ -215,8 +215,15 @@ mod native {
         {
             let tx = callbacks.clone();
             let full = overflow.clone();
+            let adapters = crate::streaming::adapters::VirtualAdapters::current();
             pc.on_ice_candidate(Some(Box::new(move |candidate| {
-                let event = Callback::Candidate(json!({"cmd":"iceCandidate", "args":{"sdp":candidate.candidate(), "mid":candidate.sdp_mid(), "mLine":candidate.sdp_mline_index()}}));
+                let sdp = candidate.candidate();
+                // Nobody can reach a virtual machine's adapter (see `adapters`).
+                if adapters.hosts(&sdp) {
+                    tracing::debug!(target: "flexspeak::stream", "candidate on a virtual machine adapter left out");
+                    return;
+                }
+                let event = Callback::Candidate(json!({"cmd":"iceCandidate", "args":{"sdp":sdp, "mid":candidate.sdp_mid(), "mLine":candidate.sdp_mline_index()}}));
                 if tx.try_send(event).is_err() { full.store(true, Ordering::Relaxed); }
             })));
         }
@@ -456,7 +463,20 @@ mod native {
             counters.frames_decoded = u64::from(inbound.inbound.frames_decoded);
             counters.frames_dropped = u64::from(inbound.inbound.frames_dropped);
             counters.freezes = inbound.inbound.freeze_count;
+            counters.keyframe_requests = inbound.inbound.pli_count + inbound.inbound.fir_count;
             counters.decode_seconds = inbound.inbound.total_decode_time;
+            summary.receive = crate::streaming::Receive {
+                lost: inbound.received.packets_lost,
+                nacks: inbound.inbound.nack_count,
+                retransmitted: inbound.inbound.retransmitted_packets_received,
+                keyframe_requests: counters.keyframe_requests,
+                keyframes: inbound.inbound.key_frames_decoded,
+                frames_dropped: inbound.inbound.frames_dropped,
+                freezes: inbound.inbound.freeze_count,
+                freeze_seconds: inbound.inbound.total_freeze_duration,
+                jitter_ms: inbound.received.jitter * 1000.0,
+                rtt_ms: 0.0,
+            };
             summary.packets = inbound.received.packets_received;
             summary.bytes = inbound.inbound.bytes_received;
             summary.decoded_frames = inbound.inbound.frames_decoded as u64;
@@ -492,6 +512,7 @@ mod native {
                 .packets_received
                 .saturating_add(pair.responses_received)
                 .saturating_add(pair.requests_received);
+            summary.receive.rtt_ms = pair.current_round_trip_time * 1000.0;
             let local = stats.iter().find_map(|stat| match stat {
                 RtcStats::LocalCandidate(c) if c.rtc.id == pair.local_candidate_id => {
                     Some(&c.local_candidate)
@@ -638,6 +659,11 @@ mod native {
                 colors.len(),
                 final_stats.ice_path
             );
+            println!("Receive: {:?}", final_stats.receive);
+            // A clean local link: nothing lost, and the first keyframe was decoded.
+            assert_eq!(final_stats.receive.lost, 0);
+            assert!(final_stats.receive.keyframes >= 1);
+            assert!(final_stats.receive.rtt_ms >= 0.0);
             receiver.cancel.send(true)?;
             tokio::time::timeout(Duration::from_secs(5), async {
                 while receiver.output.recv().await.is_some() {}

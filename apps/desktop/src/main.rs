@@ -161,6 +161,9 @@ fn main() -> anyhow::Result<()> {
         diagnostics::tidy_later();
         session_end::install();
         tray::allow();
+        // Rune ends the process once the app has quit and never returns from `run`, so the
+        // log's last line is written from its last step.
+        rune::fast_exit(diagnostics::session_end);
     }
     ui::run(ui::Launch {
         restore_place: !tool,
@@ -405,6 +408,8 @@ struct ServerSession {
     /// Who you were watching when the connection dropped, by identity, to watch again once it
     /// is back and they are still live.
     rewatch: Vec<String>,
+    /// Streams of people you auto-watch whose watch failed, by stream, to be tried again.
+    watch_retries: HashMap<String, WatchRetry>,
     /// The channel you asked to join, to tell that apart from being moved.
     expected_channel: Option<u64>,
     quiet_channel_change: bool,
@@ -510,6 +515,7 @@ impl ServerSession {
             refusal: None,
             catalog_seen: false,
             rewatch: Vec::new(),
+            watch_retries: HashMap::new(),
             resume_until: None,
             id,
             name,
@@ -949,6 +955,16 @@ fn trace_stream(session: u64, event: &streaming::Event) {
             decoded_frames = stats.decoded_frames,
             media = ?stats.media,
             audio = stats.audio,
+            lost = stats.receive.lost,
+            nacks = stats.receive.nacks,
+            retransmitted = stats.receive.retransmitted,
+            keyframe_requests = stats.receive.keyframe_requests,
+            keyframes = stats.receive.keyframes,
+            frames_dropped = stats.receive.frames_dropped,
+            freezes = stats.receive.freezes,
+            freeze_seconds = (stats.receive.freeze_seconds * 10.0).round() / 10.0,
+            jitter_ms = stats.receive.jitter_ms.round(),
+            rtt_ms = stats.receive.rtt_ms.round(),
             "stats"
         ),
         Event::Catalog(streams) => tracing::debug!(
@@ -1247,6 +1263,59 @@ fn auto_watch_streams(
         .collect();
     let mut watched = session.streaming.watched();
     auto_watchable(&session.streaming, &new, &mut watched)
+}
+
+/// Whether whoever shares as `publisher` is someone in `people`, the ones picked for auto-watch.
+fn picked_for_auto_watch(
+    channels: &[client::Channel],
+    publisher: u16,
+    people: &BTreeSet<String>,
+) -> bool {
+    channels
+        .iter()
+        .flat_map(|channel| &channel.members)
+        .any(|member| member.id == publisher && !member.is_self && people.contains(&member.uid))
+}
+
+/// When a failed watch of someone you auto-watch is tried again: soon at first, then less
+/// often. After the last try it waits for you, as any failed watch does.
+const WATCH_RETRIES: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(3),
+    std::time::Duration::from_secs(10),
+    std::time::Duration::from_secs(30),
+];
+/// How long a stream must go without failing for its tries to start over.
+const WATCH_RETRY_RESET: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The tries at a stream of someone you auto-watch since its watch failed.
+#[derive(Debug, Clone, Copy)]
+struct WatchRetry {
+    tries: usize,
+    failed: Instant,
+    /// When to try next: none once the tries are used up or the last one went out.
+    due: Option<Instant>,
+}
+
+/// Notes that the watch of `stream` failed, and returns how long until it is tried again if
+/// it still may be.
+fn retry_watch(
+    retries: &mut HashMap<String, WatchRetry>,
+    stream: &str,
+    now: Instant,
+) -> Option<std::time::Duration> {
+    let retry = retries.entry(stream.to_owned()).or_insert(WatchRetry {
+        tries: 0,
+        failed: now,
+        due: None,
+    });
+    if now.saturating_duration_since(retry.failed) >= WATCH_RETRY_RESET {
+        retry.tries = 0;
+    }
+    retry.failed = now;
+    let delay = WATCH_RETRIES.get(retry.tries).copied();
+    retry.tries += usize::from(delay.is_some());
+    retry.due = delay.map(|delay| now + delay);
+    delay
 }
 
 /// Lays a server's streams out as saved: where the others go and whether details show.
@@ -2204,6 +2273,77 @@ impl App {
         self.alerts.raise_in(id.0, server, source, detail);
     }
 
+    /// Lines up another try at a failed watch of someone you auto-watch, unless its tries are
+    /// used up. True if one is coming.
+    fn retry_failed_watch(&mut self, id: hub::SessionId, stream: &streaming::StreamInfo) -> bool {
+        let picked = self.session(id).is_some_and(|session| {
+            session.connected
+                && picked_for_auto_watch(
+                    &session.state.channels,
+                    stream.publisher,
+                    &self.auto_watch,
+                )
+        });
+        let Some(session) = self.session_mut(id).filter(|_| picked) else {
+            return false;
+        };
+        let delay = retry_watch(&mut session.watch_retries, &stream.id, Instant::now());
+        let tries = session
+            .watch_retries
+            .get(&stream.id)
+            .map_or(0, |retry| retry.tries);
+        tracing::info!(
+            target: "flexspeak::stream",
+            session = id.0,
+            stream = stream.id.as_str(),
+            tries,
+            again_in_s = delay.map_or(0, |delay| delay.as_secs()),
+            "auto-watched stream failed; {}",
+            if delay.is_some() { "trying again" } else { "no tries left" }
+        );
+        delay.is_some()
+    }
+
+    /// The failed watches due another try, by session: still live, not watched, and shared by
+    /// someone still picked for auto-watch.
+    fn due_watch_retries(&mut self, now: Instant) -> Vec<(hub::SessionId, String)> {
+        let people = &self.auto_watch;
+        let mut due = Vec::new();
+        for session in &mut self.sessions {
+            session.watch_retries.retain(|_, retry| {
+                retry.due.is_some()
+                    || now.saturating_duration_since(retry.failed) < WATCH_RETRY_RESET
+            });
+            let mut watched = session.streaming.watched();
+            for (stream, retry) in &mut session.watch_retries {
+                if retry.due.is_none_or(|at| at > now) {
+                    continue;
+                }
+                retry.due = None;
+                if !session.connected {
+                    continue;
+                }
+                let live: Vec<_> = session
+                    .streaming
+                    .catalog
+                    .iter()
+                    .filter(|live| {
+                        &live.id == stream
+                            && picked_for_auto_watch(
+                                &session.state.channels,
+                                live.publisher,
+                                people,
+                            )
+                    })
+                    .cloned()
+                    .collect();
+                let again = auto_watchable(&session.streaming, &live, &mut watched);
+                due.extend(again.into_iter().map(|stream| (session.id, stream)));
+            }
+        }
+        due
+    }
+
     fn begin_alert(&mut self, source: Source) {
         match self.active.filter(|_| source.server_scoped()) {
             Some(id) => self.alerts.begin_in(id.0, source),
@@ -2513,14 +2653,15 @@ impl App {
     /// that are open, so a change applies during a session too.
     fn save_audio(&mut self) {
         self.audio_unsaved = false;
-        let input = self.input.as_ref().map(|device| device.id.clone());
-        let output = self.output.as_ref().map(|device| device.id.clone());
+        let (input, output) = (self.input.clone(), self.output.clone());
         let volume = self.playback_volume.percent();
         let (processing, transmission) = (self.audio_processing, self.transmission);
         self.save_preference(
             |saved| {
-                saved.input_device_id = input;
-                saved.output_device_id = output;
+                saved.input_device_id = input.as_ref().map(|device| device.id.clone());
+                saved.input_device_name = input.map(|device| device.name);
+                saved.output_device_id = output.as_ref().map(|device| device.id.clone());
+                saved.output_device_name = output.map(|device| device.name);
                 saved.playback_volume_percent = volume;
                 saved.audio_processing = processing;
                 saved.transmission = transmission;
@@ -2528,6 +2669,55 @@ impl App {
             "That audio choice applies for now but was not saved",
         );
         self.retune_audio();
+    }
+
+    /// Saves the chosen devices' names with their ids, and the new id Windows gave a device
+    /// found by its name, so both find it next time. Only a choice that was saved, and only once
+    /// it's plugged in: a default stays unsaved, and an unplugged one stays as saved.
+    fn remember_devices(&mut self) {
+        let Some(saved) = &self.saved else {
+            return;
+        };
+        let plugged_in = |chosen: &Option<audio::DeviceChoice>,
+                          devices: &[audio::DeviceChoice],
+                          id: &Option<String>,
+                          name: &Option<String>| {
+            chosen
+                .as_ref()
+                .filter(|chosen| id.is_some() && devices.contains(chosen))
+                .filter(|chosen| {
+                    id.as_deref() != Some(&chosen.id) || name.as_deref() != Some(&chosen.name)
+                })
+                .cloned()
+        };
+        let input = plugged_in(
+            &self.input,
+            &self.devices.inputs,
+            &saved.input_device_id,
+            &saved.input_device_name,
+        );
+        let output = plugged_in(
+            &self.output,
+            &self.devices.outputs,
+            &saved.output_device_id,
+            &saved.output_device_name,
+        );
+        if input.is_none() && output.is_none() {
+            return;
+        }
+        self.save_preference(
+            |saved| {
+                if let Some(input) = input {
+                    saved.input_device_id = Some(input.id);
+                    saved.input_device_name = Some(input.name);
+                }
+                if let Some(output) = output {
+                    saved.output_device_id = Some(output.id);
+                    saved.output_device_name = Some(output.name);
+                }
+            },
+            "The audio devices were found but not saved",
+        );
     }
 
     /// Reopens whatever audio is running, a server's or the microphone test's, with the
@@ -2764,6 +2954,7 @@ impl App {
 
     fn load_settings(&mut self, path: PathBuf) {
         let mut forget_session = false;
+        let mut loaded = false;
         match settings::load(&path) {
             Ok(Some(mut saved)) => {
                 tracing::info!(
@@ -2795,6 +2986,7 @@ impl App {
                 self.settings_sync = settings_sync::SettingsSync::new(saved.settings_sync_version);
                 self.apply_settings(saved);
                 self.onboarding = None;
+                loaded = true;
             }
             Ok(None) => self.begin_setup(),
             Err(error) => {
@@ -2805,6 +2997,10 @@ impl App {
         self.settings_path = Some(path);
         if forget_session {
             self.forget_backend_session_file();
+        }
+        // Once the file is known to be good and where it is.
+        if loaded {
+            self.remember_devices();
         }
     }
 
@@ -3301,24 +3497,20 @@ impl App {
         if self.idle() && self.address.trim() != first.trim() {
             self.password.clear();
         }
-        self.input = match &saved.input_device_id {
-            Some(id) => self
-                .devices
-                .inputs
-                .iter()
-                .find(|device| &device.id == id)
-                .cloned(),
-            None => self.devices.input.clone(),
-        };
-        self.output = match &saved.output_device_id {
-            Some(id) => self
-                .devices
-                .outputs
-                .iter()
-                .find(|device| &device.id == id)
-                .cloned(),
-            None => self.devices.output.clone(),
-        };
+        self.input = audio::restore_choice(
+            &self.devices.inputs,
+            saved.input_device_id.as_deref(),
+            saved.input_device_name.as_deref(),
+            self.devices.input.as_ref(),
+            "Your saved microphone",
+        );
+        self.output = audio::restore_choice(
+            &self.devices.outputs,
+            saved.output_device_id.as_deref(),
+            saved.output_device_name.as_deref(),
+            self.devices.output.as_ref(),
+            "Your saved playback device",
+        );
         self.saved = Some(saved.clone());
         // A running session keeps the address it connected to.
         if self.idle() {
@@ -3404,6 +3596,8 @@ impl App {
             },
             input_device_id: self.input.as_ref().map(|device| device.id.clone()),
             output_device_id: self.output.as_ref().map(|device| device.id.clone()),
+            input_device_name: self.input.as_ref().map(|device| device.name.clone()),
+            output_device_name: self.output.as_ref().map(|device| device.name.clone()),
             footer_hidden: self.footer_hidden,
             log_pane: self.log_pane,
             sidebar_width: (self.sidebar_width != ui::SIDEBAR_WIDTH).then_some(self.sidebar_width),
@@ -4037,6 +4231,7 @@ impl App {
                         "The update restarts without returning to this session: {error}"
                     );
                 }
+                diagnostics::ending_because("restarting to update");
                 self.update(Message::Quit)
             }
         }
@@ -5050,12 +5245,22 @@ impl App {
             }
             Message::WatchStream(id) => {
                 if self.live() && self.tab == Tab::Home {
+                    // Your own Watch takes over from a try that is still to come.
+                    self.server_mut().watch_retries.remove(&id);
                     self.begin_alert(Source::StreamWatch);
                     self.begin_alert(Source::StreamFrame);
                     self.command(client::Command::WatchStream(id));
                 }
             }
             Message::StopWatching(id) => {
+                // A try that is still to come must not undo your own Stop.
+                let retries = &mut self.server_mut().watch_retries;
+                match &id {
+                    Some(id) => {
+                        retries.remove(id);
+                    }
+                    None => retries.clear(),
+                }
                 if self.command(client::Command::StopWatching(id.clone())) {
                     match id {
                         Some(id) => self.server_mut().streaming.forget(&id),
@@ -5567,6 +5772,15 @@ impl App {
                     let (own, channel) = (own.to_owned(), channel.to_owned());
                     session.chat.overdue(now, &own, &channel);
                 }
+                for (id, stream) in self.due_watch_retries(now) {
+                    tracing::info!(
+                        target: "flexspeak::stream",
+                        session = id.0,
+                        stream = stream.as_str(),
+                        "trying a failed watch again"
+                    );
+                    self.send_to(id, client::Command::WatchStream(stream));
+                }
                 self.cpu_history
                     .push(now, self.process_usage.cpu_percent.map(f64::from));
                 self.ram_history.push(
@@ -5640,26 +5854,26 @@ impl App {
                 self.alerts.begin(Source::Audio);
                 match audio::devices() {
                     Ok(devices) => {
-                        // A chosen device that's unplugged stays chosen while connected: the
-                        // hub stands in for it and goes back to it once it returns.
-                        let keep = !self.idle();
-                        if !keep
-                            && !self
-                                .input
-                                .as_ref()
-                                .is_some_and(|d| devices.inputs.contains(d))
-                        {
-                            self.input = devices.input.clone();
-                        }
-                        if !keep
-                            && !self
-                                .output
-                                .as_ref()
-                                .is_some_and(|d| devices.outputs.contains(d))
-                        {
-                            self.output = devices.output.clone();
+                        // A chosen device that's unplugged stays chosen: the hub stands in for
+                        // it and goes back to it once it returns. One Windows gave a new id is
+                        // found by its name.
+                        for (chosen, list, default) in [
+                            (&mut self.input, &devices.inputs, &devices.input),
+                            (&mut self.output, &devices.outputs, &devices.output),
+                        ] {
+                            match chosen {
+                                Some(device) => {
+                                    if let Some(found) =
+                                        audio::find_choice(list, &device.id, Some(&device.name))
+                                    {
+                                        *device = found.clone();
+                                    }
+                                }
+                                None => *chosen = default.clone(),
+                            }
                         }
                         self.devices = devices;
+                        self.remember_devices();
                         self.alerts.recover(Source::Audio);
                     }
                     Err(error) => self
@@ -6154,6 +6368,7 @@ impl App {
                     {
                         tracing::warn!("The installed copy opens without this session: {error}");
                     }
+                    diagnostics::ending_because("restarting as the installed copy");
                     return self.update(Message::Quit);
                 }
                 Err(error) => {
@@ -6871,8 +7086,21 @@ impl App {
                     if session.streaming.watching.iter().any(|w| w.generation == *generation));
                 session.streaming.update(event.clone());
                 match &event {
-                    streaming::Event::State { phase, detail, .. } => match phase {
-                        streaming::Phase::Failed => self.raise_for(id, Source::StreamWatch, detail),
+                    streaming::Event::State {
+                        phase,
+                        detail,
+                        stream,
+                        ..
+                    } => match phase {
+                        // Someone you auto-watch is tried again a few times before you hear of
+                        // it, unless they said no.
+                        streaming::Phase::Failed => {
+                            if streaming::publisher_said_no(detail)
+                                || !self.retry_failed_watch(id, stream)
+                            {
+                                self.raise_for(id, Source::StreamWatch, detail)
+                            }
+                        }
                         streaming::Phase::Stopped
                             if on_screen && !streaming::ended_as_expected(detail) =>
                         {
@@ -9485,10 +9713,64 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
         app.apply_settings(settings::Settings {
             input_device_id: Some("unplugged-microphone".into()),
+            input_device_name: Some("Desk Microphone".into()),
             ..Default::default()
         });
-        assert!(app.input.is_none());
+        // Still chosen, so connecting works: the hub stands in for it until it's back.
+        assert_eq!(
+            app.input,
+            Some(audio::DeviceChoice {
+                id: "unplugged-microphone".into(),
+                name: "Desk Microphone".into(),
+            })
+        );
         assert!(app.output.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saved_devices_are_found_by_name_under_a_new_id_and_kept_while_unplugged() {
+        let (mut app, root) = setup_fixture("device-names");
+        let path = root.join("settings.json");
+        std::fs::create_dir_all(&root).unwrap();
+        // Saved before names were: ids only, one of them gone for good.
+        let saved = settings::Settings {
+            input_device_id: Some("mic-b".into()),
+            output_device_id: Some("old-speaker-id".into()),
+            ..Default::default()
+        };
+        settings::save(&path, &saved).unwrap();
+        app.load_settings(path.clone());
+        assert_eq!(app.input.as_ref().unwrap().name, "Microphone B");
+        assert_eq!(
+            app.output.as_ref().unwrap().name,
+            "Your saved playback device",
+            "unplugged and unnamed, it stays chosen"
+        );
+        let stored = settings::load(&path).unwrap().unwrap();
+        assert_eq!(stored.input_device_name.as_deref(), Some("Microphone B"));
+        assert_eq!(stored.output_device_id.as_deref(), Some("old-speaker-id"));
+        assert_eq!(stored.output_device_name, None, "nothing is made up for it");
+        assert!(
+            app.input.is_some() && app.output.is_some(),
+            "a missing device doesn't stop a session"
+        );
+
+        // Windows gave the microphone a new id; its name finds it, and the new id is kept.
+        let mut renamed = stored.clone();
+        renamed.input_device_id = Some("mic-b-before".into());
+        settings::save(&path, &renamed).unwrap();
+        let (mut restarted, _) = setup_fixture("device-names-restart");
+        restarted.load_settings(path.clone());
+        assert_eq!(restarted.input.as_ref().unwrap().id, "mic-b");
+        assert_eq!(
+            settings::load(&path)
+                .unwrap()
+                .unwrap()
+                .input_device_id
+                .as_deref(),
+            Some("mic-b")
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -10059,6 +10341,144 @@ mod tests {
         assert!(app.edited_settings().auto_watch.is_empty());
         assert!(joined(&mut app, vec![]).is_empty());
         assert!(joined(&mut app, vec![stream(other.id)]).is_empty());
+    }
+
+    #[test]
+    fn a_failed_watch_of_someone_picked_is_tried_again_a_few_times() {
+        let (mut app, mut commands) = session_fixture();
+        if !streaming::AVAILABLE {
+            return;
+        }
+        let id = app.active.unwrap();
+        let other = app
+            .server()
+            .state
+            .current_members()
+            .iter()
+            .find(|member| !member.is_self)
+            .unwrap()
+            .clone();
+        let stream = streaming::StreamInfo {
+            id: format!("stream-{}", other.id),
+            publisher: other.id,
+            name: "Screen".into(),
+            viewers: 0,
+            has_audio: true,
+            server_relayed: false,
+        };
+        let catalog = streaming::Event::Catalog(vec![stream.clone()]);
+        let _ = app.update(Message::Backend(id, client::Event::Streaming(catalog)));
+        let fail = |app: &mut App, generation: u64| {
+            let event = streaming::Event::State {
+                generation,
+                slot: 0,
+                stream: stream.clone(),
+                phase: streaming::Phase::Failed,
+                detail: "The video connection was interrupted. Watch again to reconnect.".into(),
+            };
+            let _ = app.update(Message::Backend(id, client::Event::Streaming(event)));
+        };
+        let mut tried = |app: &mut App, after: u64| {
+            let later = Instant::now() + std::time::Duration::from_secs(after);
+            for (id, stream) in app.due_watch_retries(later) {
+                app.send_to(id, client::Command::WatchStream(stream));
+            }
+            let mut tries = 0;
+            while let Ok(command) = commands.try_recv() {
+                tries += usize::from(matches!(command, client::Command::WatchStream(_)));
+            }
+            tries
+        };
+
+        let reported = |app: &App| {
+            app.alerts
+                .history()
+                .filter(|logged| logged.source == Source::StreamWatch)
+                .map(|logged| logged.reports)
+                .sum::<u32>()
+        };
+        // Nobody picked: a failed watch waits for you, and says so.
+        fail(&mut app, 1);
+        assert_eq!(tried(&mut app, 60), 0);
+        assert_eq!(reported(&app), 1);
+
+        // Picked: tried again three times, later each time, without a word until the last.
+        let _ = app.update(Message::ToggleAutoWatch(other.id));
+        assert_eq!(tried(&mut app, 0), 1, "joined at once as it is live");
+        for (generation, delay) in [(2, 3), (3, 10), (4, 30)] {
+            fail(&mut app, generation);
+            assert_eq!(reported(&app), 1, "a try is coming");
+            assert_eq!(tried(&mut app, delay - 1), 0, "not before {delay} s");
+            assert_eq!(tried(&mut app, delay), 1);
+        }
+        fail(&mut app, 5);
+        assert_eq!(tried(&mut app, 600), 0, "then it waits for you");
+        assert_eq!(reported(&app), 2);
+
+        // A publisher who declines, or doesn't answer, is not asked again, even with tries
+        // to spare.
+        app.server_mut().watch_retries.clear();
+        for (generation, detail) in [
+            (6, "The publisher declined the viewing request"),
+            (7, "Mara didn't answer your request."),
+        ] {
+            let event = streaming::Event::State {
+                generation,
+                slot: 0,
+                stream: stream.clone(),
+                phase: streaming::Phase::Failed,
+                detail: detail.into(),
+            };
+            let _ = app.update(Message::Backend(id, client::Event::Streaming(event)));
+            assert_eq!(tried(&mut app, 600), 0, "{detail}");
+        }
+        assert!(streaming::publisher_said_no(
+            "The streamer didn't answer your request."
+        ));
+        assert!(!streaming::publisher_said_no(
+            "The video connection was interrupted. Watch again to reconnect."
+        ));
+
+        // Your own Watch or Stop takes over from a try that is still to come.
+        for (generation, own) in [
+            (8, Message::WatchStream(stream.id.clone())),
+            (9, Message::StopWatching(Some(stream.id.clone()))),
+        ] {
+            let watch = usize::from(matches!(own, Message::WatchStream(_)));
+            app.server_mut().watch_retries.clear();
+            fail(&mut app, generation);
+            assert!(app.server().watch_retries.contains_key(&stream.id));
+            let _ = app.update(own);
+            assert!(!app.server().watch_retries.contains_key(&stream.id));
+            assert!(
+                tried(&mut app, 600) <= watch,
+                "only your own Watch went out"
+            );
+        }
+
+        // A try that finds the stream gone leaves it.
+        let soon = Instant::now();
+        app.server_mut().watch_retries.insert(
+            "gone".into(),
+            WatchRetry {
+                tries: 1,
+                failed: soon,
+                due: Some(soon),
+            },
+        );
+        assert_eq!(tried(&mut app, 1), 0);
+
+        // A failure long after the last starts the tries over.
+        let mut retries = HashMap::new();
+        let now = Instant::now();
+        assert_eq!(
+            retry_watch(&mut retries, "s", now + WATCH_RETRY_RESET),
+            Some(WATCH_RETRIES[0])
+        );
+        assert_eq!(
+            retry_watch(&mut retries, "s", now + WATCH_RETRY_RESET * 2),
+            Some(WATCH_RETRIES[0])
+        );
     }
 
     #[test]

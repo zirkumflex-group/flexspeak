@@ -32,6 +32,9 @@ const LEFT_STREAM: &str = "You or the publisher left the stream";
 const CHANGED_CHANNELS: &str = "Stopped after changing channels";
 const LEFT_VIEW: &str = "Stopped when switching servers or leaving the server view";
 const CONNECTION_ENDED: &str = "The server connection ended";
+const DECLINED: &str = "The publisher declined the viewing request";
+/// How a request to watch that was never answered ends, after who it went to.
+const UNANSWERED: &str = "didn't answer your request.";
 
 /// Whether a watch that stopped this way ended as expected, so it may end without a word.
 pub fn ended_as_expected(detail: &str) -> bool {
@@ -43,6 +46,12 @@ pub fn ended_as_expected(detail: &str) -> bool {
         CONNECTION_ENDED,
     ]
     .contains(&detail)
+}
+
+/// Whether a failed watch ended on the publisher's say: they declined the request, or let it
+/// go unanswered. Asking again by itself would only pester them.
+pub fn publisher_said_no(detail: &str) -> bool {
+    detail == DECLINED || detail.ends_with(UNANSWERED)
 }
 
 struct Watch {
@@ -479,11 +488,15 @@ impl Session {
                     true
                 }
             });
-            let _ = self.send(
-                protocol::join(&watch.info, true),
-                Pending::Control(watch.generation),
-                Operation::StreamLeave,
-            );
+            // A stream the server has already ended has nothing left to leave: TeamSpeak 6
+            // answers a leave for it with an error (id 0x1603).
+            if detail != PUBLISHER_STOPPED {
+                let _ = self.send(
+                    protocol::join(&watch.info, true),
+                    Pending::Control(watch.generation),
+                    Operation::StreamLeave,
+                );
+            }
             drop(watch);
         }
     }
@@ -540,8 +553,8 @@ impl Session {
                 Some(client.name.to_string())
             });
             let detail = match name.filter(|name| !name.is_empty()) {
-                Some(name) => format!("{name} didn't answer your request."),
-                None => "The streamer didn't answer your request.".to_owned(),
+                Some(name) => format!("{name} {UNANSWERED}"),
+                None => format!("The streamer {UNANSWERED}"),
             };
             self.stop_one(connection, generation, Phase::Failed, &detail);
         }
@@ -833,12 +846,7 @@ impl Session {
                     }
                     let signal = if name == "notifyrespondjoinstreamrequest" {
                         if args.get("decision").map(String::as_str) != Some("1") {
-                            self.stop_one(
-                                connection,
-                                generation,
-                                Phase::Failed,
-                                "The publisher declined the viewing request",
-                            );
+                            self.stop_one(connection, generation, Phase::Failed, DECLINED);
                             continue;
                         }
                         protocol::offer(args.get("offer").map_or("", String::as_str)).map(Some)

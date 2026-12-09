@@ -37,6 +37,9 @@ pub struct Counters {
     pub frames_decoded: u64,
     pub frames_dropped: u64,
     pub freezes: u32,
+    /// Keyframes asked of the streamer (PLI and FIR), which this end does when what arrived
+    /// can't be decoded.
+    pub keyframe_requests: u32,
     pub decode_seconds: f64,
     /// Everything that arrived on the connection: media, control reports and keepalives.
     pub link_packets: u64,
@@ -142,9 +145,21 @@ impl Tracker {
             .frames_dropped
             .saturating_sub(previous.frames_dropped);
         let decode_time = (counters.decode_seconds - previous.decode_seconds).max(0.0);
+        // Frames arrive but none is decoded: the picture is frozen, usually waiting for a
+        // keyframe after loss. The receiver counts the freeze only once it ends.
+        if received > 0 && decoded == 0 {
+            return Media::Choppy;
+        }
+        // Frames dropped while a keyframe was asked for couldn't be decoded for what was lost
+        // before them, not for this computer.
+        let keyframe_asked = counters.keyframe_requests > previous.keyframe_requests;
         // Decoding a second's frames took most of that second.
         let slow = decoded > 0 && decode_time >= 0.8;
-        if slow || (received >= 5 && dropped as f64 / received as f64 >= DROPPED_SHARE) {
+        let dropping = received >= 5 && dropped as f64 / received as f64 >= DROPPED_SHARE;
+        if dropping && keyframe_asked {
+            return Media::Choppy;
+        }
+        if slow || dropping {
             return Media::Decoding;
         }
         if counters.freezes > previous.freezes {
@@ -351,6 +366,42 @@ mod tests {
             ..flowing(second)
         };
         assert_eq!(run(&mut slow, start, 0..6, dropping), Media::Decoding);
+
+        // The same drops while keyframes are asked for: what was lost before them, not this
+        // computer.
+        let mut waiting = Tracker::default();
+        let asking = |second: u64| Counters {
+            keyframe_requests: second as u32,
+            ..dropping(second)
+        };
+        assert_eq!(run(&mut waiting, start, 0..6, asking), Media::Choppy);
+    }
+
+    #[test]
+    fn frames_arriving_without_any_decoded_read_as_frozen() {
+        // A freeze is only counted once it ends; meanwhile packets and frames still arrive.
+        let start = Instant::now();
+        let mut tracker = Tracker::default();
+        run(&mut tracker, start, 0..5, flowing);
+        let stuck = |second: u64| Counters {
+            frames_decoded: flowing(4).frames_decoded,
+            decode_seconds: flowing(4).decode_seconds,
+            ..flowing(second)
+        };
+        assert_eq!(
+            run(&mut tracker, start, 5..7, stuck),
+            Media::Good,
+            "still within the hold"
+        );
+        assert_eq!(run(&mut tracker, start, 7..9, stuck), Media::Choppy);
+        // A still screen sends no frames at all: that is a pause, not a freeze.
+        let mut still = Tracker::default();
+        run(&mut still, start, 0..5, flowing);
+        let quiet = |second: u64| Counters {
+            link_packets: 500 + second,
+            ..flowing(4)
+        };
+        assert_eq!(run(&mut still, start, 5..11, quiet), Media::Paused);
     }
 
     #[test]

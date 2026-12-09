@@ -96,7 +96,10 @@ mod windows {
             WM_QUERYENDSESSION => 1,
             WM_ENDSESSION => {
                 if wparam != 0 {
+                    crate::diagnostics::ending_because("Windows is signing out or shutting down");
                     super::client::stop_all(super::SESSION_END_LIMIT);
+                    // Windows may end the process any time after this returns.
+                    crate::diagnostics::session_end();
                 }
                 0
             }

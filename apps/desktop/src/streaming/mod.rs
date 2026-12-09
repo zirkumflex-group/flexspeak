@@ -1,3 +1,4 @@
+mod adapters;
 #[cfg(target_os = "ios")]
 pub mod broadcast;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -21,7 +22,7 @@ pub use publish_media::sources as share_sources;
 pub use publish_media::still as share_still;
 
 pub(crate) use rtc::Output as MediaEvent;
-pub use session::{Session, ended_as_expected};
+pub use session::{Session, ended_as_expected, publisher_said_no};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -87,6 +88,31 @@ pub struct Stats {
     /// Whether stream audio arrives, so its volume control shows even when the share was
     /// announced without audio and turned it on later.
     pub audio: bool,
+    /// How the video arrives, as running totals since the watch began, for the log.
+    pub receive: Receive,
+}
+
+/// A watched stream's video on the way in: what went missing and what was done about it.
+/// Totals since the watch began, except `jitter_ms` and `rtt_ms`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Receive {
+    /// Packets lost on the way.
+    pub lost: i64,
+    /// Lost packets asked for again (NACK), and the packets on the resend stream: those
+    /// answers, and the bandwidth probes sent there too.
+    pub nacks: u32,
+    pub retransmitted: u64,
+    /// Keyframes asked for (PLI and FIR), when what arrived couldn't be decoded, and decoded.
+    pub keyframe_requests: u32,
+    pub keyframes: u32,
+    /// Frames dropped instead of shown.
+    pub frames_dropped: u32,
+    /// Freezes the receiver counted, and how long they lasted together.
+    pub freezes: u32,
+    pub freeze_seconds: f64,
+    /// Packet arrival jitter, and the round trip to the streamer.
+    pub jitter_ms: f64,
+    pub rtt_ms: f64,
 }
 
 #[derive(Debug, Clone)]

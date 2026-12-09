@@ -11,8 +11,10 @@
 //! and turned up. Someone who really drops further than that stays as quiet as they made
 //! themselves until they reconnect, which is the safe way round. The gain follows that level
 //! slowly, as a fader would, not as a compressor: shouting stays louder than talking. It holds
-//! while they are silent, is capped both ways, and peaks it pushes too far are eased down by
-//! the output's limiter.
+//! while they are silent and is capped both ways. It also never turns anyone up so far that
+//! their recent peaks would pass [`CEILING`]: a talker whose loudest moments are far above
+//! their level is turned up less, rather than leaving the output's limiter to flatten each
+//! one. Only the level ever turns anyone down; the ceiling just holds a boost back.
 //!
 //! A stream's sound is measured the same way, with its own [`Tuning`] ([`STREAMS`]): a quiet
 //! scene stays quiet, as a pause in speech does, and the stream's level as a whole is what
@@ -75,6 +77,12 @@ const REACH: f32 = 15.0;
 const BLOCK_FRAMES: usize = 4800;
 /// Blocks of speech before the level is trusted: until then the gain may rise faster.
 const SETTLED_BLOCKS: f64 = 20.0;
+/// How high a boost may lift their recent peaks, in dBFS: under the knee where the output's
+/// limiter starts (−1.9 dBFS), with a little room for the next peak to be higher.
+const CEILING: f32 = -3.0;
+/// How fast a remembered peak is let go, in dB per block of speech: a decibel per second of
+/// speech.
+const PEAK_RELEASE: f32 = 0.1;
 
 /// A second-order filter section in transposed direct form II.
 #[derive(Debug, Clone, Copy)]
@@ -142,13 +150,16 @@ fn loudness(energy: f64) -> f32 {
 pub struct Leveler {
     tuning: Tuning,
     filters: [[Section; 2]; 2],
-    /// K-weighted energy and frames of the block being filled.
+    /// K-weighted energy, frames and highest sample of the block being filled.
     energy: f64,
     frames: usize,
+    block_peak: f32,
     /// Every block above the floor; the gate hangs from it.
     ungated: Running,
     /// The blocks above the gate: their speech.
     speech: Running,
+    /// The highest peak of their recent speech in dBFS: taken at once, let go slowly.
+    peak: Option<f32>,
     /// The gain in use, in dB. It moves towards what `speech` asks for.
     gain: f32,
 }
@@ -167,8 +178,10 @@ impl Leveler {
             filters: [K_WEIGHTING; 2],
             energy: 0.0,
             frames: 0,
+            block_peak: 0.0,
             ungated: Running::default(),
             speech: Running::default(),
+            peak: None,
             gain: 0.0,
         }
     }
@@ -195,6 +208,7 @@ impl Leveler {
         for frame in stereo.as_chunks::<2>().0 {
             for (filter, &sample) in self.filters.iter_mut().zip(frame) {
                 let sample = if sample.is_finite() { sample } else { 0.0 };
+                self.block_peak = self.block_peak.max(sample.abs());
                 let weighted = k_weighted(filter, sample);
                 self.energy += weighted * weighted;
             }
@@ -202,8 +216,9 @@ impl Leveler {
             if self.frames == BLOCK_FRAMES {
                 // The mean over both channels, so one voice reads the same in mono and stereo.
                 let energy = std::mem::take(&mut self.energy) / (2 * BLOCK_FRAMES) as f64;
+                let peak = std::mem::take(&mut self.block_peak);
                 self.frames = 0;
-                self.block(energy);
+                self.block(energy, peak);
             }
         }
         self.approach(self.wanted(), stereo.len() / 2);
@@ -214,7 +229,7 @@ impl Leveler {
         self.approach(0.0, frames);
     }
 
-    fn block(&mut self, energy: f64) {
+    fn block(&mut self, energy: f64, peak: f32) {
         let level = loudness(energy);
         if level < FLOOR {
             return;
@@ -229,10 +244,14 @@ impl Leveler {
         }
         if level >= gate {
             self.speech.add(energy, memory);
+            let peak = 20.0 * peak.max(1e-6).log10();
+            let held = self.peak.map_or(peak, |held| held - PEAK_RELEASE);
+            self.peak = Some(peak.max(held));
         }
     }
 
-    /// The gain their speech asks for; none until they have spoken.
+    /// The gain their speech asks for; none until they have spoken. A boost stops where it
+    /// would lift their recent peaks past [`CEILING`].
     fn wanted(&self) -> f32 {
         let Tuning {
             target,
@@ -240,9 +259,13 @@ impl Leveler {
             max_cut,
             ..
         } = self.tuning;
-        self.speech
-            .level()
-            .map_or(0.0, |level| (target - level).clamp(-max_cut, max_boost))
+        let Some(level) = self.speech.level() else {
+            return 0.0;
+        };
+        let headroom = self
+            .peak
+            .map_or(max_boost, |peak| (CEILING - peak).max(0.0));
+        (target - level).clamp(-max_cut, max_boost).min(headroom)
     }
 
     fn approach(&mut self, wanted: f32, frames: usize) {
@@ -420,6 +443,68 @@ mod tests {
         assert!(leveler.gain_db() > 15.0, "no jump");
         leveler.rest(48_000 * 2);
         assert_eq!(leveler.gain_db(), 0.0);
+    }
+
+    /// [`talk`] at `level` dBFS RMS with a click at `click` dBFS peak in every syllable, as
+    /// plosives and laughs stand out of a voice.
+    fn talk_with_clicks(leveler: &mut Leveler, level: f32, click: f32, seconds: f32) {
+        let amplitude = 10f32.powf(level / 20.0) * std::f32::consts::SQRT_2 / 3f32.sqrt();
+        let click = 10f32.powf(click / 20.0);
+        let samples: Vec<f32> = (0..(48_000.0 * seconds) as usize)
+            .flat_map(|frame| {
+                let time = frame as f32 / 48_000.0;
+                let voiced = time % 0.4 < 0.25;
+                let voice: f32 = [180.0, 540.0, 1260.0]
+                    .iter()
+                    .map(|harmonic| (std::f32::consts::TAU * harmonic * time).sin())
+                    .sum();
+                let sample = if !voiced {
+                    0.0
+                } else if frame % 19_200 == 2_400 {
+                    click
+                } else {
+                    amplitude * voice
+                };
+                [sample, sample]
+            })
+            .collect();
+        for piece in samples.chunks(960) {
+            leveler.hear(piece);
+        }
+    }
+
+    #[test]
+    fn a_boost_never_lifts_recent_peaks_past_the_ceiling() {
+        // A quiet talker whose words carry sharp peaks 25 dB over their level: the level asks
+        // for about 16 dB, the peaks leave room for 7.
+        let mut leveler = Leveler::default();
+        talk_with_clicks(&mut leveler, -36.0, -10.0, 20.0);
+        let gain = leveler.gain_db();
+        assert!((6.9..7.4).contains(&gain), "{gain}");
+        // The same voice without them is turned up all the way to the target.
+        let mut smooth = Leveler::default();
+        talk(&mut smooth, -36.0, -90.0, 20.0);
+        assert!(smooth.gain_db() > 15.0, "{}", smooth.gain_db());
+        // Once the peaks stop, the boost comes back at a decibel a second of speech.
+        talk(&mut leveler, -36.0, -90.0, 5.0);
+        let back = leveler.gain_db() - gain;
+        assert!((3.0..=6.0).contains(&back), "{back}");
+        talk(&mut leveler, -36.0, -90.0, 30.0);
+        assert!((leveler.gain_db() - smooth.gain_db()).abs() < 0.2);
+    }
+
+    #[test]
+    fn the_ceiling_holds_a_boost_back_but_never_cuts() {
+        // A little under the target and already peaking past the ceiling: not turned up, and
+        // not turned down either.
+        let mut leveler = Leveler::default();
+        talk_with_clicks(&mut leveler, -23.0, -1.0, 20.0);
+        assert_eq!(leveler.gain_db(), 0.0);
+        // Too loud is still brought down by the level, however high the peaks.
+        let mut loud = Leveler::default();
+        talk_with_clicks(&mut loud, -8.0, -0.5, 20.0);
+        let played = loud.level().unwrap() + loud.gain_db();
+        assert!((played - VOICES.target).abs() < 0.5, "{played}");
     }
 
     #[test]

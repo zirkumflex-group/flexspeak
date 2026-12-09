@@ -88,20 +88,19 @@ pub fn detector() -> impl Fn(u64) -> bool {
     move |id| games.contains(&id)
 }
 
-/// A test for "is this window id a game".
+/// The game window nearest the front, if one is open: its window id, which is also the window
+/// capturer's id for it, and its title. Read with plain window calls, since it runs every few
+/// seconds: listing windows through a capturer starts a graphics device each time.
 #[cfg(target_os = "windows")]
-pub fn detector() -> impl Fn(u64) -> bool {
+pub fn game_window() -> Option<(u64, String)> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
-    |id| {
-        let mut pid = 0_u32;
-        // SAFETY: a stale window handle only makes these calls fail; each pointer is valid.
+    let installed_as_game = |pid: u32| {
+        // SAFETY: a process that has ended only makes these calls fail; each pointer is valid.
         unsafe {
-            GetWindowThreadProcessId(id as _, &mut pid);
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if process.is_null() {
                 return false;
@@ -117,7 +116,77 @@ pub fn detector() -> impl Fn(u64) -> bool {
             CloseHandle(process);
             read != 0 && in_game_folder(&String::from_utf16_lossy(&path[..length as usize]))
         }
+    };
+    let mut games = std::collections::HashMap::new();
+    capturable_windows(|pid| *games.entry(pid).or_insert_with(|| installed_as_game(pid))).next()
+}
+
+/// Top-level windows the window capturer lists, front to back, whose process `wanted` accepts
+/// (it gets the process id): shown and not minimized, on the taskbar (not owned by another
+/// window unless marked as an app window), no tool window, not hidden by the system, titled.
+/// This app's own windows are left out.
+#[cfg(target_os = "windows")]
+pub(super) fn capturable_windows(
+    mut wanted: impl FnMut(u32) -> bool,
+) -> impl Iterator<Item = (u64, String)> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW,
+    };
+
+    unsafe extern "system" fn visit(hwnd: HWND, list: LPARAM) -> i32 {
+        // SAFETY: `list` is the Vec passed below, which outlives the enumeration.
+        unsafe { (*(list as *mut Vec<HWND>)).push(hwnd) };
+        1
     }
+    let mut windows: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only adds to the Vec, which outlives the call.
+    unsafe { EnumWindows(Some(visit), &mut windows as *mut Vec<HWND> as LPARAM) };
+    // SAFETY: no arguments.
+    let own = unsafe { GetCurrentProcessId() };
+    windows.into_iter().filter_map(move |hwnd| {
+        // SAFETY: a window that has closed since it was listed only makes these calls fail;
+        // each pointer is valid for the size given.
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return None;
+            }
+            let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (!GetWindow(hwnd, GW_OWNER).is_null() && style & WS_EX_APPWINDOW == 0)
+                || style & WS_EX_TOOLWINDOW != 0
+            {
+                return None;
+            }
+            let mut cloaked = 0_u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            ) == 0
+                && cloaked != 0
+            {
+                return None;
+            }
+            let mut pid = 0_u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 || pid == own || GetWindowTextLengthW(hwnd) <= 0 || !wanted(pid) {
+                return None;
+            }
+            let mut title = [0_u16; 500];
+            let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+            let title: String = String::from_utf16_lossy(&title[..length.max(0) as usize])
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(160)
+                .collect();
+            (!title.is_empty()).then_some((hwnd as u64, title))
+        }
+    })
 }
 
 #[cfg(test)]
