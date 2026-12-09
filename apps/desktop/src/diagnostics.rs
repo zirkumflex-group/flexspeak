@@ -183,9 +183,25 @@ pub fn discard() {
     }
 }
 
-/// The last line of a run that closed normally.
+/// Written once: Rune's quit hook and Windows ending the session can both reach it.
+static ENDED: AtomicBool = AtomicBool::new(false);
+/// Why the run is ending, when something other than a quit ends it.
+static END_REASON: OnceLock<&'static str> = OnceLock::new();
+
+/// Says why the run is about to end, for its `session end` line. The first reason stays.
+pub fn ending_because(reason: &'static str) {
+    END_REASON.set(reason).ok();
+}
+
+/// The last line of a run that closed normally, written once. Rune ends the process as soon as
+/// the app has quit, without returning from `run` (`rune::fast_exit`), so `main` hands this to
+/// that hook; code after `run` only runs on an orderly or failed exit.
 pub fn session_end() {
-    tracing::info!(target: "flexspeak::session", "session end");
+    if ENDED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let reason = END_REASON.get().copied().unwrap_or("quit");
+    tracing::info!(target: "flexspeak::session", reason, "session end");
     flush(Duration::from_secs(2));
 }
 

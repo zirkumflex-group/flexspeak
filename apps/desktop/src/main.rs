@@ -161,6 +161,9 @@ fn main() -> anyhow::Result<()> {
         diagnostics::tidy_later();
         session_end::install();
         tray::allow();
+        // Rune ends the process once the app has quit and never returns from `run`, so the
+        // log's last line is written from its last step.
+        rune::fast_exit(diagnostics::session_end);
     }
     ui::run(ui::Launch {
         restore_place: !tool,
@@ -4037,6 +4040,7 @@ impl App {
                         "The update restarts without returning to this session: {error}"
                     );
                 }
+                diagnostics::ending_because("restarting to update");
                 self.update(Message::Quit)
             }
         }
@@ -6154,6 +6158,7 @@ impl App {
                     {
                         tracing::warn!("The installed copy opens without this session: {error}");
                     }
+                    diagnostics::ending_because("restarting as the installed copy");
                     return self.update(Message::Quit);
                 }
                 Err(error) => {
