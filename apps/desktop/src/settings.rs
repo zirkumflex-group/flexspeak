@@ -27,6 +27,10 @@ pub struct Settings {
     /// by one in `user_audio`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub even_out_voices: bool,
+    /// Brings every watched stream's sound to one level, a little under voices
+    /// (`crate::leveler::STREAMS`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub even_out_streams: bool,
     pub audio_processing: crate::audio_processing::Settings,
     pub transmission: crate::transmission::Settings,
     pub keybinds: Keybinds,
@@ -529,6 +533,12 @@ pub struct Synced {
         deserialize_with = "lenient",
         skip_serializing_if = "Option::is_none"
     )]
+    pub even_out_streams: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sounds: Option<crate::sounds::Settings>,
     #[serde(
         default,
@@ -635,6 +645,7 @@ impl Synced {
             sound_cues: Some(settings.sound_cues),
             hide_system_clients: Some(settings.hide_system_clients),
             even_out_voices: Some(settings.even_out_voices),
+            even_out_streams: Some(settings.even_out_streams),
             sounds: Some(settings.sounds.clone()),
             share: Some(settings.share),
             stream_view: Some(settings.stream_view),
@@ -716,6 +727,9 @@ impl Synced {
         if let Some(on) = self.even_out_voices {
             settings.even_out_voices = on;
         }
+        if let Some(on) = self.even_out_streams {
+            settings.even_out_streams = on;
+        }
         if let Some(sounds) = self.sounds {
             settings.sounds = sounds;
         }
@@ -764,6 +778,7 @@ impl Default for Settings {
             nickname: "Flexspeak".into(),
             playback_volume_percent: 100,
             even_out_voices: false,
+            even_out_streams: false,
             audio_processing: crate::audio_processing::Settings::default(),
             transmission: crate::transmission::Settings::default(),
             keybinds: Keybinds::default(),
@@ -1210,6 +1225,7 @@ mod tests {
             sound_cues: false,
             hide_system_clients: false,
             even_out_voices: true,
+            even_out_streams: true,
             user_audio: BTreeMap::from([(
                 "uid-1".into(),
                 UserAudio {
@@ -1238,6 +1254,7 @@ mod tests {
         assert!(!onto.sound_cues);
         assert!(!onto.hide_system_clients);
         assert!(onto.even_out_voices);
+        assert!(onto.even_out_streams);
         assert_eq!(onto.user_audio, from.user_audio);
         assert_eq!(onto.stream_volumes, from.stream_volumes);
         assert_eq!(onto.stream_muted, from.stream_muted);

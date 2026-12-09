@@ -1829,7 +1829,7 @@ a=rtpmap:45 AV1/90000
                                 let [r, g, b] = [0, 1, 2].map(|c| i32::from(pixels[(90*320+160)*4+c]));
                                 ensure!(r > g + 60 && r > b + 60, "The picture must stay red, got {r} {g} {b}");
                             }
-                            let mut pcm = [0.0_f32;960]; surface.mix_audio(&mut pcm);
+                            let mut pcm = [0.0_f32;960]; surface.mix_audio(&mut pcm, &mut |_, _| {});
                             let block_peak = pcm.iter().map(|v| v.abs()).fold(0.0_f32,f32::max);
                             if block_peak > 0.01 { decoded_audio += 1; } peak = peak.max(block_peak);
                         },
@@ -1862,7 +1862,7 @@ a=rtpmap:45 AV1/90000
             .await?;
             assert!(surface.take().is_none());
             let mut pcm = [0.0; 960];
-            surface.mix_audio(&mut pcm);
+            surface.mix_audio(&mut pcm, &mut |_, _| {});
             assert!(pcm.iter().all(|v| *v == 0.0));
             Ok(())
         }

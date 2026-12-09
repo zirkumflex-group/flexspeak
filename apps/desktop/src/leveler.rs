@@ -1,5 +1,6 @@
-//! Evens out how loud the people you hear are: each talker gets a slow gain of their own that
-//! brings their speech to one level, before the volume you set for them.
+//! Evens out how loud the people you hear are, and the streams you watch: each talker, and
+//! each stream, gets a slow gain of its own that brings it to one level, before the volume you
+//! set for it.
 //!
 //! The level is measured as broadcast loudness is (ITU-R BS.1770): K-weighted, in 100 ms
 //! blocks, and gated twice, so silence, breaths and a noisy room between words don't count.
@@ -12,14 +13,57 @@
 //! slowly, as a fader would, not as a compressor: shouting stays louder than talking. It holds
 //! while they are silent, is capped both ways, and peaks it pushes too far are eased down by
 //! the output's limiter.
+//!
+//! A stream's sound is measured the same way, with its own [`Tuning`] ([`STREAMS`]): a quiet
+//! scene stays quiet, as a pause in speech does, and the stream's level as a whole is what
+//! is evened out.
 
-/// Where every talker's speech is brought to, in LKFS per channel. Well-set microphones arrive
-/// around here, so they are left nearly as they are.
-pub const TARGET: f32 = -20.0;
-/// The most a talker is turned up, in dB. Their noise rises with them, so not without end.
-pub const MAX_BOOST: f32 = 20.0;
-/// The most a talker is turned down, in dB.
-pub const MAX_CUT: f32 = 20.0;
+/// How a leveler follows what it hears: where it brings the level, how far it may go, and how
+/// fast.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tuning {
+    /// Where the level is brought to, in LKFS per channel.
+    pub target: f32,
+    /// The most it is turned up, in dB. Noise rises with it, so not without end.
+    pub max_boost: f32,
+    /// The most it is turned down, in dB.
+    pub max_cut: f32,
+    /// Blocks the running levels look back over.
+    memory_blocks: f64,
+    /// How fast the gain rises once the level is settled, in dB per second of audio.
+    rise: f32,
+    /// How fast it rises while the level is new.
+    early_rise: f32,
+    /// How fast it falls. Too loud is corrected sooner than too quiet.
+    fall: f32,
+}
+
+/// For voices. Well-set microphones arrive around −20 LKFS, so they are left nearly as they
+/// are; about 8 s of speech is remembered, and the gain rises quickly while a level is new,
+/// since people speak in short bursts.
+pub const VOICES: Tuning = Tuning {
+    target: -20.0,
+    max_boost: 20.0,
+    max_cut: 20.0,
+    memory_blocks: 80.0,
+    rise: 6.0,
+    early_rise: 12.0,
+    fall: 12.0,
+};
+
+/// For the sound of a stream: a game, a video, music. It is brought 3 dB under voices, so the
+/// people talking stay clear over it. It is turned up less and more slowly than a voice and
+/// down twice as fast: a stream that opens on a quiet menu and then turns loud would otherwise
+/// play the loud part boosted until the gain caught up.
+pub const STREAMS: Tuning = Tuning {
+    target: -23.0,
+    max_boost: 12.0,
+    max_cut: 20.0,
+    memory_blocks: 100.0,
+    rise: 3.0,
+    early_rise: 6.0,
+    fall: 24.0,
+};
 
 /// Blocks quieter than this are silence, as in BS.1770.
 const FLOOR: f32 = -70.0;
@@ -29,14 +73,8 @@ const GATE: f32 = 10.0;
 const REACH: f32 = 15.0;
 /// 100 ms at 48 kHz: short enough that one word settles a level.
 const BLOCK_FRAMES: usize = 4800;
-/// Blocks the running levels look back over: about 8 s of speech.
-const MEMORY_BLOCKS: f64 = 80.0;
 /// Blocks of speech before the level is trusted: until then the gain may rise faster.
 const SETTLED_BLOCKS: f64 = 20.0;
-/// How fast the gain rises once the level is settled, in dB per second of their audio.
-const RISE: f32 = 6.0;
-/// How fast it falls, and rises while the level is new. Too loud is corrected sooner.
-const FALL: f32 = 12.0;
 
 /// A second-order filter section in transposed direct form II.
 #[derive(Debug, Clone, Copy)]
@@ -76,7 +114,7 @@ pub(crate) fn k_weighted(filter: &mut [Section; 2], sample: f32) -> f64 {
 }
 
 /// A mean of block energies that forgets: plain at first, so the first blocks count in full,
-/// then weighted towards the last [`MEMORY_BLOCKS`].
+/// then weighted towards the last `memory` blocks.
 #[derive(Debug, Clone, Copy, Default)]
 struct Running {
     energy: f64,
@@ -84,8 +122,8 @@ struct Running {
 }
 
 impl Running {
-    fn add(&mut self, energy: f64) {
-        self.blocks = (self.blocks + 1.0).min(MEMORY_BLOCKS);
+    fn add(&mut self, energy: f64, memory: f64) {
+        self.blocks = (self.blocks + 1.0).min(memory);
         self.energy += (energy - self.energy) / self.blocks;
     }
 
@@ -99,9 +137,10 @@ fn loudness(energy: f64) -> f32 {
     (-0.691 + 10.0 * energy.max(1e-12).log10()) as f32
 }
 
-/// One talker's level and the gain that evens it out.
+/// One talker's, or one stream's, level and the gain that evens it out.
 #[derive(Debug, Clone)]
 pub struct Leveler {
+    tuning: Tuning,
     filters: [[Section; 2]; 2],
     /// K-weighted energy and frames of the block being filled.
     energy: f64,
@@ -114,9 +153,17 @@ pub struct Leveler {
     gain: f32,
 }
 
+/// A leveler for a voice.
 impl Default for Leveler {
     fn default() -> Self {
+        Self::new(VOICES)
+    }
+}
+
+impl Leveler {
+    pub fn new(tuning: Tuning) -> Self {
         Self {
+            tuning,
             filters: [K_WEIGHTING; 2],
             energy: 0.0,
             frames: 0,
@@ -125,9 +172,7 @@ impl Default for Leveler {
             gain: 0.0,
         }
     }
-}
 
-impl Leveler {
     /// The gain to play this talker at, in dB.
     pub fn gain_db(&self) -> f32 {
         self.gain
@@ -174,7 +219,8 @@ impl Leveler {
         if level < FLOOR {
             return;
         }
-        self.ungated.add(energy);
+        let memory = self.tuning.memory_blocks;
+        self.ungated.add(energy, memory);
         let mut gate = self.ungated.level().map_or(FLOOR, |ungated| ungated - GATE);
         if self.speech.blocks >= SETTLED_BLOCKS
             && let Some(speech) = self.speech.level()
@@ -182,28 +228,34 @@ impl Leveler {
             gate = gate.max(speech - REACH);
         }
         if level >= gate {
-            self.speech.add(energy);
+            self.speech.add(energy, memory);
         }
     }
 
     /// The gain their speech asks for; none until they have spoken.
     fn wanted(&self) -> f32 {
+        let Tuning {
+            target,
+            max_boost,
+            max_cut,
+            ..
+        } = self.tuning;
         self.speech
             .level()
-            .map_or(0.0, |level| (TARGET - level).clamp(-MAX_CUT, MAX_BOOST))
+            .map_or(0.0, |level| (target - level).clamp(-max_cut, max_boost))
     }
 
     fn approach(&mut self, wanted: f32, frames: usize) {
         let seconds = frames as f32 / 48_000.0;
         let rise = if self.speech.blocks < SETTLED_BLOCKS {
-            FALL
+            self.tuning.early_rise
         } else {
-            RISE
+            self.tuning.rise
         };
         self.gain = if wanted > self.gain {
             (self.gain + rise * seconds).min(wanted)
         } else {
-            (self.gain - FALL * seconds).max(wanted)
+            (self.gain - self.tuning.fall * seconds).max(wanted)
         };
     }
 }
@@ -266,7 +318,7 @@ mod tests {
             talk(&mut leveler, arrives, -90.0, 20.0);
             let played = leveler.level().unwrap() + leveler.gain_db();
             assert!(
-                (played - TARGET).abs() < 0.5,
+                (played - VOICES.target).abs() < 0.5,
                 "{arrives} dB plays at {played} LKFS"
             );
         }
@@ -290,17 +342,17 @@ mod tests {
     fn the_gain_is_capped_both_ways() {
         let mut faint = Leveler::default();
         talk(&mut faint, -62.0, -90.0, 20.0);
-        assert_eq!(faint.gain_db(), MAX_BOOST);
+        assert_eq!(faint.gain_db(), VOICES.max_boost);
         // Louder than anything a sample can hold: only the cap stops the cut.
         let mut screaming = Leveler {
             speech: Running {
                 energy: 1e3,
-                blocks: MEMORY_BLOCKS,
+                blocks: VOICES.memory_blocks,
             },
             ..Leveler::default()
         };
         screaming.approach(screaming.wanted(), 48_000 * 10);
-        assert_eq!(screaming.gain_db(), -MAX_CUT);
+        assert_eq!(screaming.gain_db(), -VOICES.max_cut);
     }
 
     #[test]
@@ -377,5 +429,96 @@ mod tests {
         leveler.hear(&[]);
         assert_eq!(leveler.gain_db(), 0.0);
         assert!(leveler.gain().is_finite());
+    }
+
+    /// A stream's sound rather than speech: four tones swelling and fading by about 2 dB a
+    /// second, with no pauses, at `level` dBFS RMS, fed in 10 ms pieces as the mixer does.
+    fn play(leveler: &mut Leveler, level: f32, seconds: f32) {
+        let amplitude = 10f32.powf(level / 20.0) / std::f32::consts::SQRT_2;
+        let samples: Vec<f32> = (0..(48_000.0 * seconds) as usize)
+            .flat_map(|frame| {
+                let time = frame as f32 / 48_000.0;
+                let swell = 1.0 + 0.25 * (std::f32::consts::TAU * time).sin();
+                let chord: f32 = [110.0, 440.0, 1320.0, 3300.0]
+                    .iter()
+                    .map(|tone| (std::f32::consts::TAU * tone * time).sin())
+                    .sum();
+                let sample = amplitude * swell * chord;
+                [sample, sample]
+            })
+            .collect();
+        for piece in samples.chunks(960) {
+            leveler.hear(piece);
+        }
+    }
+
+    #[test]
+    fn streams_settle_a_little_under_voices() {
+        assert_eq!(STREAMS.target, VOICES.target - 3.0);
+        for arrives in [-34.0, -23.0, -12.0] {
+            let mut leveler = Leveler::new(STREAMS);
+            play(&mut leveler, arrives, 30.0);
+            let played = leveler.level().unwrap() + leveler.gain_db();
+            assert!(
+                (played - STREAMS.target).abs() < 0.5,
+                "{arrives} dB plays at {played} LKFS"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stream_is_turned_up_less_than_a_voice() {
+        let mut leveler = Leveler::new(STREAMS);
+        play(&mut leveler, -50.0, 30.0);
+        assert_eq!(leveler.gain_db(), STREAMS.max_boost);
+        assert!(
+            leveler.gain_db() < VOICES.max_boost,
+            "a voice could go further"
+        );
+    }
+
+    #[test]
+    fn a_quiet_opening_does_not_leave_a_loud_stream_boosted() {
+        // How loud the loud part reads on its own.
+        let mut alone = Leveler::new(STREAMS);
+        play(&mut alone, -12.0, 20.0);
+        let loud = alone.level().unwrap();
+        // How far over the target it plays at the gain in use.
+        let over = |leveler: &Leveler| loud + leveler.gain_db() - STREAMS.target;
+
+        // Two seconds of a quiet menu are turned up...
+        let mut leveler = Leveler::new(STREAMS);
+        play(&mut leveler, -45.0, 2.0);
+        assert!(leveler.gain_db() > 6.0, "{}", leveler.gain_db());
+        assert!(leveler.gain_db() <= STREAMS.max_boost);
+        // ...then the game starts, 33 dB louder. Within a second the boost is gone and the
+        // cut well on its way.
+        play(&mut leveler, -12.0, 1.0);
+        assert!(
+            over(&leveler) < 6.0,
+            "{} dB too loud after a second",
+            over(&leveler)
+        );
+        play(&mut leveler, -12.0, 9.0);
+        assert!(
+            over(&leveler) < 2.0,
+            "{} dB too loud after ten seconds",
+            over(&leveler)
+        );
+    }
+
+    #[test]
+    fn a_quiet_scene_in_a_stream_stays_quiet() {
+        let mut leveler = Leveler::new(STREAMS);
+        play(&mut leveler, -14.0, 20.0);
+        let settled = leveler.gain_db();
+        // Twenty seconds of a scene 20 dB quieter, as a film's or a game's quiet part, is not
+        // turned up to the level of the rest.
+        play(&mut leveler, -34.0, 20.0);
+        assert!(
+            (leveler.gain_db() - settled).abs() < 1.0,
+            "{} after {settled}",
+            leveler.gain_db()
+        );
     }
 }

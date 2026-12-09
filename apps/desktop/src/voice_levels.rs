@@ -4,7 +4,9 @@
 //! heard is measured, since the people talking may use another client. A person reads
 //! "1:23 -43.2/-29.0 x1.50 auto+18.0 music": server and client id, their level and peak as
 //! decoded, your volume for them, the gain evening them out (`crate::leveler`, only while it is
-//! on for them), and whether they send with the music codec.
+//! on for them), and whether they send with the music codec. Each watched stream with sound
+//! reads the same way under `streams`, by the slot its picture is in: "0 -14.2/-3.0 x0.50
+//! auto-8.8".
 //!
 //! Your own microphone is measured too, while it is not muted: in three bands at three points
 //! (as captured, after WebRTC's processing, as sent), with echo cancellation's own figures and
@@ -248,6 +250,8 @@ struct Talker {
 pub struct VoiceLevels {
     /// By server and client id. Names stay out of the log.
     talkers: BTreeMap<(u64, u16), Talker>,
+    /// Watched streams with sound, by slot.
+    streams: BTreeMap<usize, Talker>,
     next: Instant,
 }
 
@@ -255,6 +259,7 @@ impl Default for VoiceLevels {
     fn default() -> Self {
         Self {
             talkers: BTreeMap::new(),
+            streams: BTreeMap::new(),
             next: Instant::now() + EVERY,
         }
     }
@@ -277,7 +282,14 @@ impl VoiceLevels {
         }
     }
 
-    /// Writes a line once a second when anyone was heard, then starts over.
+    /// One watched stream's audio as it arrived, before its volume, and how it was played.
+    pub fn stream(&mut self, slot: usize, samples: &[f32], played: Played) {
+        let stream = self.streams.entry(slot).or_default();
+        stream.meter.add(samples);
+        stream.played = played;
+    }
+
+    /// Writes a line once a second when anyone, or any stream, was heard, then starts over.
     pub fn report(&mut self, now: Instant, engine: &mut EngineLevels, volume_percent: u8) {
         if now < self.next {
             return;
@@ -286,21 +298,30 @@ impl VoiceLevels {
         let output = engine.output.take();
         let limited = std::mem::take(&mut engine.limited);
         report_mic(engine);
+        // Near silence is a talker between words, or a stream with nothing playing.
         let heard: Vec<String> = std::mem::take(&mut self.talkers)
             .into_iter()
             .filter_map(|((line, client), mut talker)| {
-                // Near silence is a talker between words.
                 let level = talker.meter.take().filter(|level| level.peak >= 1e-4)?;
                 Some(format!("{line}:{client} {level} {}", talker.played))
             })
             .collect();
-        if heard.is_empty() {
+        let streams: Vec<String> = std::mem::take(&mut self.streams)
+            .into_iter()
+            .filter_map(|(slot, mut stream)| {
+                let level = stream.meter.take().filter(|level| level.peak >= 1e-4)?;
+                Some(format!("{slot} {level} {}", stream.played))
+            })
+            .collect();
+        if heard.is_empty() && streams.is_empty() {
             return;
         }
+        let streams = (!streams.is_empty()).then(|| streams.join(", "));
         tracing::debug!(
             target: "flexspeak::voice",
             talkers = heard.len(),
             heard = heard.join(", ").as_str(),
+            streams = streams.as_deref(),
             output = output.map(tracing::field::display),
             // 96 stereo samples are a millisecond; rounded to a tenth.
             limited_ms = (limited as f64 / 9.6).round() / 10.0,
@@ -394,6 +415,26 @@ mod tests {
         assert!(levels.talkers.is_empty());
         assert_eq!(engine.limited, 0);
         assert_eq!(engine.output.take(), None);
+    }
+
+    #[test]
+    fn streams_are_kept_by_slot_and_cleared_after_each_report() {
+        let mut levels = VoiceLevels::default();
+        let evened = Played {
+            volume: 0.5,
+            evened: Some(-8.84),
+            music: false,
+        };
+        levels.stream(1, &[0.2; 8], Played::default());
+        levels.stream(1, &[0.1; 8], evened);
+        levels.stream(0, &[0.0; 8], Played::default());
+        assert_eq!(levels.streams.len(), 2);
+        assert_eq!(levels.streams[&1].played, evened);
+        assert_eq!(evened.to_string(), "x0.50 auto-8.8");
+        let mut engine = EngineLevels::default();
+        levels.report(Instant::now() + EVERY, &mut engine, 100);
+        assert!(levels.streams.is_empty());
+        assert!(levels.talkers.is_empty());
     }
 
     #[test]
