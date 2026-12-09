@@ -5245,12 +5245,22 @@ impl App {
             }
             Message::WatchStream(id) => {
                 if self.live() && self.tab == Tab::Home {
+                    // Your own Watch takes over from a try that is still to come.
+                    self.server_mut().watch_retries.remove(&id);
                     self.begin_alert(Source::StreamWatch);
                     self.begin_alert(Source::StreamFrame);
                     self.command(client::Command::WatchStream(id));
                 }
             }
             Message::StopWatching(id) => {
+                // A try that is still to come must not undo your own Stop.
+                let retries = &mut self.server_mut().watch_retries;
+                match &id {
+                    Some(id) => {
+                        retries.remove(id);
+                    }
+                    None => retries.clear(),
+                }
                 if self.command(client::Command::StopWatching(id.clone())) {
                     match id {
                         Some(id) => self.server_mut().streaming.forget(&id),
@@ -10428,6 +10438,23 @@ mod tests {
         assert!(!streaming::publisher_said_no(
             "The video connection was interrupted. Watch again to reconnect."
         ));
+
+        // Your own Watch or Stop takes over from a try that is still to come.
+        for (generation, own) in [
+            (8, Message::WatchStream(stream.id.clone())),
+            (9, Message::StopWatching(Some(stream.id.clone()))),
+        ] {
+            let watch = usize::from(matches!(own, Message::WatchStream(_)));
+            app.server_mut().watch_retries.clear();
+            fail(&mut app, generation);
+            assert!(app.server().watch_retries.contains_key(&stream.id));
+            let _ = app.update(own);
+            assert!(!app.server().watch_retries.contains_key(&stream.id));
+            assert!(
+                tried(&mut app, 600) <= watch,
+                "only your own Watch went out"
+            );
+        }
 
         // A try that finds the stream gone leaves it.
         let soon = Instant::now();
