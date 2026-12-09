@@ -2138,9 +2138,7 @@ fn controls(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El 
         .filter(|on| *on)
         .count() as f32;
     let slider_width = if large { 120.0 } else { 64.0 };
-    // The button that evens the stream out comes and goes with the slider.
-    let slider_room = slider_width + 8.0 + size::ICON_BUTTON;
-    let name_room = width - 36.0 - buttons * (size::ICON_BUTTON + 8.0) - slider_room - 8.0;
+    let name_room = width - 36.0 - buttons * (size::ICON_BUTTON + 8.0) - slider_width - 8.0;
     let lines_width =
         |title: &str, subtitle: &str| text_width(title, 13.0).max(text_width(subtitle, 11.0));
     let name_width = if large {
@@ -2157,7 +2155,11 @@ fn controls(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El 
             })
             .fold(0.0, f32::max)
     };
-    let volume_slider = audio && name_room >= name_width.min(if large { 220.0 } else { 160.0 });
+    let name_wants = name_width.min(if large { 220.0 } else { 160.0 });
+    let volume_slider = audio && name_room >= name_wants;
+    // The button that evens the stream out joins the slider where the name leaves room for both,
+    // and goes first.
+    let even_out = volume_slider && name_room - (size::ICON_BUTTON + 8.0) >= name_wants;
     let mut bar = row()
         .key("controls")
         .w_full()
@@ -2232,7 +2234,9 @@ fn controls(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El 
                     )),
                 ),
             );
-            bar = bar.child(even_out_button(s, t, watch));
+            if even_out {
+                bar = bar.child(even_out_button(s, t, watch));
+            }
         }
     }
     if hide_others {
