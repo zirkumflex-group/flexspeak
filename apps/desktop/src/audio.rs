@@ -207,19 +207,73 @@ pub fn devices() -> Result<Devices> {
     })
 }
 
+/// The chosen device in a list: the one with its id, else the first with its name. Windows can
+/// give a device a new id and keep its name (a driver update, another USB port).
+pub fn find_choice<'a>(
+    devices: &'a [DeviceChoice],
+    id: &str,
+    name: Option<&str>,
+) -> Option<&'a DeviceChoice> {
+    devices.iter().find(|device| device.id == id).or_else(|| {
+        let name = name.filter(|name| !name.is_empty())?;
+        devices.iter().find(|device| device.name == name)
+    })
+}
+
+/// A saved choice among the devices there now: by id, else by name. One that isn't plugged in
+/// stays chosen, so a session can start while the audio hub stands in for it until it's back;
+/// `unnamed` names it when it was saved without a name. With nothing saved, the default.
+pub fn restore_choice(
+    devices: &[DeviceChoice],
+    id: Option<&str>,
+    name: Option<&str>,
+    default: Option<&DeviceChoice>,
+    unnamed: &str,
+) -> Option<DeviceChoice> {
+    let Some(id) = id else {
+        return default.cloned();
+    };
+    Some(find_choice(devices, id, name).cloned().unwrap_or_else(|| {
+        DeviceChoice {
+            id: id.to_owned(),
+            name: name
+                .filter(|name| !name.is_empty())
+                .unwrap_or(unnamed)
+                .to_owned(),
+        }
+    }))
+}
+
+/// The system's device for a choice, found by id, else by name (`find_choice`).
+fn locate(selected: &DeviceChoice, input: bool) -> Result<Option<Device>> {
+    let host = cpal::default_host();
+    let devices: Vec<Device> = if input {
+        host.input_devices()?.collect()
+    } else {
+        host.output_devices()?.collect()
+    };
+    let by_id = devices
+        .iter()
+        .position(|d| d.id().is_ok_and(|id| id.to_string() == selected.id));
+    // Names are read only when the id is gone: each one asks the driver.
+    let found = by_id.or_else(|| {
+        if selected.name.is_empty() {
+            return None;
+        }
+        devices.iter().position(|d| {
+            d.description()
+                .is_ok_and(|description| description.name() == selected.name)
+        })
+    });
+    Ok(found.map(|index| devices.into_iter().nth(index).expect("found in the list")))
+}
+
 /// The chosen device while it's plugged in, else the system's default, else `None`.
 pub(crate) fn stand_in(selected: &DeviceChoice, input: bool) -> Option<DeviceChoice> {
-    let host = cpal::default_host();
-    let devices = if input {
-        host.input_devices()
-    } else {
-        host.output_devices()
-    }
-    .ok()?;
-    let mut devices = devices;
-    if devices.any(|d| d.id().is_ok_and(|id| id.to_string() == selected.id)) {
+    if locate(selected, input).ok()?.is_some() {
         return Some(selected.clone());
     }
+    let host = cpal::default_host();
     let default = if input {
         host.default_input_device()
     } else {
@@ -229,21 +283,12 @@ pub(crate) fn stand_in(selected: &DeviceChoice, input: bool) -> Option<DeviceCho
 }
 
 pub(crate) fn find_device(selected: &DeviceChoice, input: bool) -> Result<Device> {
-    let host = cpal::default_host();
-    let devices = if input {
-        host.input_devices()?
-    } else {
-        host.output_devices()?
-    };
-    devices
-        .into_iter()
-        .find(|d| d.id().is_ok_and(|id| id.to_string() == selected.id))
-        .with_context(|| {
-            format!(
-                "Device '{}' is no longer available. Refresh devices and reconnect.",
-                selected.name
-            )
-        })
+    locate(selected, input)?.with_context(|| {
+        format!(
+            "Device '{}' is no longer available. Refresh devices and reconnect.",
+            selected.name
+        )
+    })
 }
 
 fn config(device: &Device, input: bool) -> Result<SupportedStreamConfig> {

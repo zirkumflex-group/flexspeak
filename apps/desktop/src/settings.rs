@@ -38,6 +38,12 @@ pub struct Settings {
     pub input_device_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_device_id: Option<String>,
+    /// The chosen devices' names: they find a device again when Windows gives it a new id, and
+    /// name it while it's unplugged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_device_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_device_name: Option<String>,
     /// The footer shows only the connection status and ping; it starts expanded.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub footer_hidden: bool,
@@ -784,6 +790,8 @@ impl Default for Settings {
             keybinds: Keybinds::default(),
             input_device_id: None,
             output_device_id: None,
+            input_device_name: None,
+            output_device_name: None,
             footer_hidden: false,
             log_pane: LogPane::default(),
             sidebar_width: None,
@@ -1305,6 +1313,8 @@ mod tests {
             playback_volume_percent: 30,
             input_device_id: Some("input-id".into()),
             output_device_id: Some("output-id".into()),
+            input_device_name: Some("Desk Microphone".into()),
+            output_device_name: Some("Headset".into()),
             keybinds: Keybinds {
                 toggle_mute: "F8".into(),
                 ..Keybinds::default()
@@ -1356,6 +1366,8 @@ mod tests {
         assert_eq!(here.playback_volume_percent, 30);
         assert_eq!(here.input_device_id, before.input_device_id);
         assert_eq!(here.output_device_id, before.output_device_id);
+        assert_eq!(here.input_device_name, before.input_device_name);
+        assert_eq!(here.output_device_name, before.output_device_name);
         assert_eq!(here.keybinds, before.keybinds);
         assert_eq!(here.window, before.window);
         assert_eq!(here.sidebar_width, before.sidebar_width);

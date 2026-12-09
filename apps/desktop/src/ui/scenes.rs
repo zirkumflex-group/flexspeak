@@ -172,6 +172,7 @@ pub const SCENES: &[Scene] = &[
     ("settings-audio", settings_audio),
     ("settings-audio-ptt", settings_audio_ptt),
     ("settings-audio-even-out", settings_audio_even_out),
+    ("settings-audio-unplugged", settings_audio_unplugged),
     ("member-volume-even-out", member_volume_even_out),
     ("member-volume-left-out", member_volume_left_out),
     ("settings-streaming", settings_streaming),
@@ -3304,6 +3305,15 @@ fn settings_audio(s: &mut App) {
 fn settings_audio_even_out(s: &mut App) {
     settings_at(s, SettingsPage::Audio);
     s.even_out_voices = true;
+}
+
+/// The chosen microphone isn't plugged in: it stays chosen, and says so.
+fn settings_audio_unplugged(s: &mut App) {
+    settings_at(s, SettingsPage::Audio);
+    s.input = Some(crate::audio::DeviceChoice {
+        id: "unplugged".into(),
+        name: "Yeti Stereo Microphone".into(),
+    });
 }
 
 /// Someone's volume while voices are evened out: they can be left out of it.

@@ -2516,14 +2516,15 @@ impl App {
     /// that are open, so a change applies during a session too.
     fn save_audio(&mut self) {
         self.audio_unsaved = false;
-        let input = self.input.as_ref().map(|device| device.id.clone());
-        let output = self.output.as_ref().map(|device| device.id.clone());
+        let (input, output) = (self.input.clone(), self.output.clone());
         let volume = self.playback_volume.percent();
         let (processing, transmission) = (self.audio_processing, self.transmission);
         self.save_preference(
             |saved| {
-                saved.input_device_id = input;
-                saved.output_device_id = output;
+                saved.input_device_id = input.as_ref().map(|device| device.id.clone());
+                saved.input_device_name = input.map(|device| device.name);
+                saved.output_device_id = output.as_ref().map(|device| device.id.clone());
+                saved.output_device_name = output.map(|device| device.name);
                 saved.playback_volume_percent = volume;
                 saved.audio_processing = processing;
                 saved.transmission = transmission;
@@ -2531,6 +2532,55 @@ impl App {
             "That audio choice applies for now but was not saved",
         );
         self.retune_audio();
+    }
+
+    /// Saves the chosen devices' names with their ids, and the new id Windows gave a device
+    /// found by its name, so both find it next time. Only a choice that was saved, and only once
+    /// it's plugged in: a default stays unsaved, and an unplugged one stays as saved.
+    fn remember_devices(&mut self) {
+        let Some(saved) = &self.saved else {
+            return;
+        };
+        let plugged_in = |chosen: &Option<audio::DeviceChoice>,
+                          devices: &[audio::DeviceChoice],
+                          id: &Option<String>,
+                          name: &Option<String>| {
+            chosen
+                .as_ref()
+                .filter(|chosen| id.is_some() && devices.contains(chosen))
+                .filter(|chosen| {
+                    id.as_deref() != Some(&chosen.id) || name.as_deref() != Some(&chosen.name)
+                })
+                .cloned()
+        };
+        let input = plugged_in(
+            &self.input,
+            &self.devices.inputs,
+            &saved.input_device_id,
+            &saved.input_device_name,
+        );
+        let output = plugged_in(
+            &self.output,
+            &self.devices.outputs,
+            &saved.output_device_id,
+            &saved.output_device_name,
+        );
+        if input.is_none() && output.is_none() {
+            return;
+        }
+        self.save_preference(
+            |saved| {
+                if let Some(input) = input {
+                    saved.input_device_id = Some(input.id);
+                    saved.input_device_name = Some(input.name);
+                }
+                if let Some(output) = output {
+                    saved.output_device_id = Some(output.id);
+                    saved.output_device_name = Some(output.name);
+                }
+            },
+            "The audio devices were found but not saved",
+        );
     }
 
     /// Reopens whatever audio is running, a server's or the microphone test's, with the
@@ -2767,6 +2817,7 @@ impl App {
 
     fn load_settings(&mut self, path: PathBuf) {
         let mut forget_session = false;
+        let mut loaded = false;
         match settings::load(&path) {
             Ok(Some(mut saved)) => {
                 tracing::info!(
@@ -2798,6 +2849,7 @@ impl App {
                 self.settings_sync = settings_sync::SettingsSync::new(saved.settings_sync_version);
                 self.apply_settings(saved);
                 self.onboarding = None;
+                loaded = true;
             }
             Ok(None) => self.begin_setup(),
             Err(error) => {
@@ -2808,6 +2860,10 @@ impl App {
         self.settings_path = Some(path);
         if forget_session {
             self.forget_backend_session_file();
+        }
+        // Once the file is known to be good and where it is.
+        if loaded {
+            self.remember_devices();
         }
     }
 
@@ -3304,24 +3360,20 @@ impl App {
         if self.idle() && self.address.trim() != first.trim() {
             self.password.clear();
         }
-        self.input = match &saved.input_device_id {
-            Some(id) => self
-                .devices
-                .inputs
-                .iter()
-                .find(|device| &device.id == id)
-                .cloned(),
-            None => self.devices.input.clone(),
-        };
-        self.output = match &saved.output_device_id {
-            Some(id) => self
-                .devices
-                .outputs
-                .iter()
-                .find(|device| &device.id == id)
-                .cloned(),
-            None => self.devices.output.clone(),
-        };
+        self.input = audio::restore_choice(
+            &self.devices.inputs,
+            saved.input_device_id.as_deref(),
+            saved.input_device_name.as_deref(),
+            self.devices.input.as_ref(),
+            "Your saved microphone",
+        );
+        self.output = audio::restore_choice(
+            &self.devices.outputs,
+            saved.output_device_id.as_deref(),
+            saved.output_device_name.as_deref(),
+            self.devices.output.as_ref(),
+            "Your saved playback device",
+        );
         self.saved = Some(saved.clone());
         // A running session keeps the address it connected to.
         if self.idle() {
@@ -3407,6 +3459,8 @@ impl App {
             },
             input_device_id: self.input.as_ref().map(|device| device.id.clone()),
             output_device_id: self.output.as_ref().map(|device| device.id.clone()),
+            input_device_name: self.input.as_ref().map(|device| device.name.clone()),
+            output_device_name: self.output.as_ref().map(|device| device.name.clone()),
             footer_hidden: self.footer_hidden,
             log_pane: self.log_pane,
             sidebar_width: (self.sidebar_width != ui::SIDEBAR_WIDTH).then_some(self.sidebar_width),
@@ -5644,26 +5698,26 @@ impl App {
                 self.alerts.begin(Source::Audio);
                 match audio::devices() {
                     Ok(devices) => {
-                        // A chosen device that's unplugged stays chosen while connected: the
-                        // hub stands in for it and goes back to it once it returns.
-                        let keep = !self.idle();
-                        if !keep
-                            && !self
-                                .input
-                                .as_ref()
-                                .is_some_and(|d| devices.inputs.contains(d))
-                        {
-                            self.input = devices.input.clone();
-                        }
-                        if !keep
-                            && !self
-                                .output
-                                .as_ref()
-                                .is_some_and(|d| devices.outputs.contains(d))
-                        {
-                            self.output = devices.output.clone();
+                        // A chosen device that's unplugged stays chosen: the hub stands in for
+                        // it and goes back to it once it returns. One Windows gave a new id is
+                        // found by its name.
+                        for (chosen, list, default) in [
+                            (&mut self.input, &devices.inputs, &devices.input),
+                            (&mut self.output, &devices.outputs, &devices.output),
+                        ] {
+                            match chosen {
+                                Some(device) => {
+                                    if let Some(found) =
+                                        audio::find_choice(list, &device.id, Some(&device.name))
+                                    {
+                                        *device = found.clone();
+                                    }
+                                }
+                                None => *chosen = default.clone(),
+                            }
                         }
                         self.devices = devices;
+                        self.remember_devices();
                         self.alerts.recover(Source::Audio);
                     }
                     Err(error) => self
@@ -9490,10 +9544,64 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
         app.apply_settings(settings::Settings {
             input_device_id: Some("unplugged-microphone".into()),
+            input_device_name: Some("Desk Microphone".into()),
             ..Default::default()
         });
-        assert!(app.input.is_none());
+        // Still chosen, so connecting works: the hub stands in for it until it's back.
+        assert_eq!(
+            app.input,
+            Some(audio::DeviceChoice {
+                id: "unplugged-microphone".into(),
+                name: "Desk Microphone".into(),
+            })
+        );
         assert!(app.output.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saved_devices_are_found_by_name_under_a_new_id_and_kept_while_unplugged() {
+        let (mut app, root) = setup_fixture("device-names");
+        let path = root.join("settings.json");
+        std::fs::create_dir_all(&root).unwrap();
+        // Saved before names were: ids only, one of them gone for good.
+        let saved = settings::Settings {
+            input_device_id: Some("mic-b".into()),
+            output_device_id: Some("old-speaker-id".into()),
+            ..Default::default()
+        };
+        settings::save(&path, &saved).unwrap();
+        app.load_settings(path.clone());
+        assert_eq!(app.input.as_ref().unwrap().name, "Microphone B");
+        assert_eq!(
+            app.output.as_ref().unwrap().name,
+            "Your saved playback device",
+            "unplugged and unnamed, it stays chosen"
+        );
+        let stored = settings::load(&path).unwrap().unwrap();
+        assert_eq!(stored.input_device_name.as_deref(), Some("Microphone B"));
+        assert_eq!(stored.output_device_id.as_deref(), Some("old-speaker-id"));
+        assert_eq!(stored.output_device_name, None, "nothing is made up for it");
+        assert!(
+            app.input.is_some() && app.output.is_some(),
+            "a missing device doesn't stop a session"
+        );
+
+        // Windows gave the microphone a new id; its name finds it, and the new id is kept.
+        let mut renamed = stored.clone();
+        renamed.input_device_id = Some("mic-b-before".into());
+        settings::save(&path, &renamed).unwrap();
+        let (mut restarted, _) = setup_fixture("device-names-restart");
+        restarted.load_settings(path.clone());
+        assert_eq!(restarted.input.as_ref().unwrap().id, "mic-b");
+        assert_eq!(
+            settings::load(&path)
+                .unwrap()
+                .unwrap()
+                .input_device_id
+                .as_deref(),
+            Some("mic-b")
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
