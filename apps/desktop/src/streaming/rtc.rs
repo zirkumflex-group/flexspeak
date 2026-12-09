@@ -215,8 +215,15 @@ mod native {
         {
             let tx = callbacks.clone();
             let full = overflow.clone();
+            let adapters = crate::streaming::adapters::VirtualAdapters::current();
             pc.on_ice_candidate(Some(Box::new(move |candidate| {
-                let event = Callback::Candidate(json!({"cmd":"iceCandidate", "args":{"sdp":candidate.candidate(), "mid":candidate.sdp_mid(), "mLine":candidate.sdp_mline_index()}}));
+                let sdp = candidate.candidate();
+                // Nobody can reach a virtual machine's adapter (see `adapters`).
+                if adapters.hosts(&sdp) {
+                    tracing::debug!(target: "flexspeak::stream", "candidate on a virtual machine adapter left out");
+                    return;
+                }
+                let event = Callback::Candidate(json!({"cmd":"iceCandidate", "args":{"sdp":sdp, "mid":candidate.sdp_mid(), "mLine":candidate.sdp_mline_index()}}));
                 if tx.try_send(event).is_err() { full.store(true, Ordering::Relaxed); }
             })));
         }

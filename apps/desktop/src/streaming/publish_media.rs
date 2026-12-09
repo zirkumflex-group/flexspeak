@@ -1199,8 +1199,15 @@ mod native {
         // A candidate there is no room for is left out: the connection has others, and a
         // burst from several viewers at once must not end the share. A lost state change
         // would, so only those count as overflow.
+        // Nobody can reach a virtual machine's adapter (see `adapters`).
+        let adapters = crate::streaming::adapters::VirtualAdapters::current();
         peer.pc.on_ice_candidate(Some(Box::new(move |c| {
-            let _ = tx.try_send(Callback::Candidate(id,serde_json::json!({"cmd":"iceCandidate","args":{"sdp":c.candidate(),"mid":c.sdp_mid(),"mLine":c.sdp_mline_index()}})));
+            let sdp = c.candidate();
+            if adapters.hosts(&sdp) {
+                tracing::debug!(target: "flexspeak::stream", "candidate on a virtual machine adapter left out");
+                return;
+            }
+            let _ = tx.try_send(Callback::Candidate(id,serde_json::json!({"cmd":"iceCandidate","args":{"sdp":sdp,"mid":c.sdp_mid(),"mLine":c.sdp_mline_index()}})));
         })));
         peer.pc
             .on_connection_state_change(Some(Box::new(move |state| {
