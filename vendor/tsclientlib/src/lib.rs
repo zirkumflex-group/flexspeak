@@ -1547,7 +1547,7 @@ impl ConnectedConnection {
 				// stream that is already gone). The reply still settles the command it answers,
 				// as a failure, instead of leaving it to wait until it times out.
 				if let Some((return_code, id)) = unknown_error_reply(raw) {
-					info!(
+					warn!(
 						id,
 						return_code, "Command failed with an error id this library doesn't know"
 					);
