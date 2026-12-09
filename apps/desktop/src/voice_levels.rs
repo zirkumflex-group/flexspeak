@@ -4,9 +4,11 @@
 //! heard is measured, since the people talking may use another client. A person reads
 //! "1:23 -43.2/-29.0 x1.50 auto+18.0 music": server and client id, their level and peak as
 //! decoded, your volume for them, the gain evening them out (`crate::leveler`, only while it is
-//! on for them), and whether they send with the music codec. Each watched stream with sound
-//! reads the same way under `streams`, by the slot its picture is in: "0 -14.2/-3.0 x0.50
-//! auto-8.8".
+//! on for them), and whether they send with the music codec. Then what became of their packets
+//! in that second (`Packets`): "packets 48 rebuilt 1 late 1 +20ms" is 48 played as received,
+//! one rebuilt from the packet after it, one that came after its turn, and a jitter buffer 20 ms
+//! longer for late packets. Each watched stream with sound reads the same way under `streams`,
+//! by the slot its picture is in, without packets: "0 -14.2/-3.0 x0.50 auto-8.8".
 //!
 //! Your own microphone is measured too, while it is not muted: in three bands at three points
 //! (as captured, after WebRTC's processing, as sent), with echo cancellation's own figures and
@@ -239,11 +241,44 @@ impl fmt::Display for Played {
     }
 }
 
+/// What became of one person's voice packets since the last report, counted by the jitter
+/// buffer, and how much longer that buffer is for their late packets.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Packets {
+    pub stats: tsclientlib::audio::VoiceStats,
+    /// Frames of 20 ms held on top for packets that came late (`AudioQueue::late_frames`).
+    pub late_frames: u8,
+}
+
+impl fmt::Display for Packets {
+    /// As in "packets 48 rebuilt 1 late 1 +20ms": played as received, then only what happened.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let stats = &self.stats;
+        write!(formatter, "packets {}", stats.played)?;
+        for (count, name) in [
+            (stats.recovered, "rebuilt"),
+            (stats.concealed, "filled"),
+            (stats.late, "late"),
+            (stats.dropped.saturating_sub(stats.late), "dropped"),
+            (stats.timed_out, "timed-out"),
+        ] {
+            if count > 0 {
+                write!(formatter, " {name} {count}")?;
+            }
+        }
+        if self.late_frames > 0 {
+            write!(formatter, " +{}ms", u32::from(self.late_frames) * 20)?;
+        }
+        Ok(())
+    }
+}
+
 /// One person heard on one server.
 #[derive(Debug, Default)]
 struct Talker {
     meter: Meter,
     played: Played,
+    packets: Packets,
 }
 
 #[derive(Debug)]
@@ -275,11 +310,23 @@ impl VoiceLevels {
             .add(samples);
     }
 
-    /// How a talker heard since the last report is played.
-    pub fn played(&mut self, line: u64, client: u16, played: Played) {
+    /// How a talker heard since the last report is played, and how much longer their jitter
+    /// buffer is for late packets.
+    pub fn played(&mut self, line: u64, client: u16, played: Played, late_frames: u8) {
         if let Some(talker) = self.talkers.get_mut(&(line, client)) {
             talker.played = played;
+            talker.packets.late_frames = late_frames;
         }
+    }
+
+    /// What became of a talker's packets since the jitter buffer was last asked.
+    pub fn packets(&mut self, line: u64, client: u16, stats: tsclientlib::audio::VoiceStats) {
+        self.talkers
+            .entry((line, client))
+            .or_default()
+            .packets
+            .stats
+            .add(stats);
     }
 
     /// One watched stream's audio as it arrived, before its volume, and how it was played.
@@ -303,7 +350,10 @@ impl VoiceLevels {
             .into_iter()
             .filter_map(|((line, client), mut talker)| {
                 let level = talker.meter.take().filter(|level| level.peak >= 1e-4)?;
-                Some(format!("{line}:{client} {level} {}", talker.played))
+                Some(format!(
+                    "{line}:{client} {level} {} {}",
+                    talker.played, talker.packets
+                ))
             })
             .collect();
         let streams: Vec<String> = std::mem::take(&mut self.streams)
@@ -390,10 +440,26 @@ mod tests {
             volume: 0.5,
             ..Played::default()
         };
-        levels.played(1, 7, half);
-        levels.played(3, 7, half);
+        levels.played(1, 7, half, 2);
+        levels.played(3, 7, half, 0);
         assert_eq!(levels.talkers.len(), 2);
         assert_eq!(levels.talkers[&(1, 7)].played, half);
+        levels.packets(
+            1,
+            7,
+            tsclientlib::audio::VoiceStats {
+                played: 48,
+                recovered: 1,
+                dropped: 2,
+                late: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            levels.talkers[&(1, 7)].packets.to_string(),
+            "packets 48 rebuilt 1 late 1 dropped 1 +40ms"
+        );
+        assert_eq!(Packets::default().to_string(), "packets 0");
         assert_eq!(levels.talkers[&(2, 7)].played, Played::default());
         assert_eq!(half.to_string(), "x0.50");
         let evened = Played {
