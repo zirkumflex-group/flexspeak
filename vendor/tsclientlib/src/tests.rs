@@ -14,6 +14,18 @@ fn parse_msg(msg: &str) -> InMessage {
 	InMessage::new(&header.header(), msg.as_bytes()).unwrap()
 }
 
+#[test]
+fn an_error_reply_with_an_unknown_id_still_settles_its_command() {
+	assert_eq!(
+		crate::unknown_error_reply(b"error id=5635 msg=stream\\snot\\sfound return_code=17"),
+		Some((17, 5635))
+	);
+	// One the library knows is parsed as usual, and other commands are left alone.
+	assert_eq!(crate::unknown_error_reply(b"error id=0 msg=ok return_code=17"), None);
+	assert_eq!(crate::unknown_error_reply(b"error id=5635 msg=no\\scode"), None);
+	assert_eq!(crate::unknown_error_reply(b"notifystreamstopped id=5635"), None);
+}
+
 fn test_iconid(input: &str, expected: u32) {
 	create_logger();
 

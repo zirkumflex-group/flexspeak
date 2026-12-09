@@ -488,11 +488,15 @@ impl Session {
                     true
                 }
             });
-            let _ = self.send(
-                protocol::join(&watch.info, true),
-                Pending::Control(watch.generation),
-                Operation::StreamLeave,
-            );
+            // A stream the server has already ended has nothing left to leave: TeamSpeak 6
+            // answers a leave for it with an error (id 0x1603).
+            if detail != PUBLISHER_STOPPED {
+                let _ = self.send(
+                    protocol::join(&watch.info, true),
+                    Pending::Control(watch.generation),
+                    Operation::StreamLeave,
+                );
+            }
             drop(watch);
         }
     }

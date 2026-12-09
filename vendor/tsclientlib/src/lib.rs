@@ -1487,6 +1487,30 @@ impl<'a> Stream for EventStream<'a> {
 	}
 }
 
+/// The return code and error id of an `error` reply whose id isn't in [`TsError`], which
+/// `InMessage` can't parse. `None` for anything else, or a reply without a return code.
+fn unknown_error_reply(raw: &[u8]) -> Option<(u16, u32)> {
+	let text = std::str::from_utf8(raw).ok()?;
+	let mut parts = text.split(' ');
+	if parts.next()? != "error" {
+		return None;
+	}
+	let (mut return_code, mut id) = (None, None);
+	for part in parts {
+		if let Some(value) = part.strip_prefix("return_code=") {
+			return_code = value.parse().ok();
+		} else if let Some(value) = part.strip_prefix("id=") {
+			id = value.parse().ok();
+		}
+	}
+	let id: u32 = id?;
+	let known = <TsError as num_traits::FromPrimitive>::from_u32(id).is_some();
+	if known {
+		return None;
+	}
+	Some((return_code?, id))
+}
+
 impl ConnectedConnection {
 	fn handle_command(
 		&mut self,
@@ -1519,7 +1543,23 @@ impl ConnectedConnection {
 		{
 			Ok(r) => r,
 			Err(error) => {
-				warn!(%error, "Failed to parse message");
+				// TeamSpeak 6 answers with error ids this library doesn't list (0x1603 for a
+				// stream that is already gone). The reply still settles the command it answers,
+				// as a failure, instead of leaving it to wait until it times out.
+				if let Some((return_code, id)) = unknown_error_reply(raw) {
+					info!(
+						id,
+						return_code, "Command failed with an error id this library doesn't know"
+					);
+					let result =
+						Err(CommandError { error: TsError::Undefined, missing_permission: None });
+					stream_items.push_back(Ok(StreamItem::MessageResult(
+						MessageHandle(return_code),
+						result,
+					)));
+				} else {
+					warn!(%error, "Failed to parse message");
+				}
 				return None;
 			}
 		};
