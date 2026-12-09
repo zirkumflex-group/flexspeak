@@ -853,7 +853,11 @@ impl Core {
                     }
                 }
             }
-            surfaces.mix_audio(stereo);
+            surfaces.mix_audio(stereo, |slot, samples, played| {
+                if metered {
+                    levels.stream(slot, samples, played);
+                }
+            });
         })?;
         levels.report(now, &mut engine.levels, self.open.volume.percent());
         let mut heard = tsclientlib::audio::VoiceStats::default();
@@ -1326,7 +1330,7 @@ mod tests {
             .get(0)
             .publish_audio(generation, &[16384, 16384]);
         let mut silent = [0.0; 2];
-        rig.core.surfaces.mix_audio(&mut silent);
+        rig.core.surfaces.mix_audio(&mut silent, |_, _, _| {});
         assert_eq!(
             silent, [0.0; 2],
             "deafening the active server silences its streams"
@@ -1339,7 +1343,7 @@ mod tests {
             .get(0)
             .publish_audio(generation, &[16384, 16384]);
         let mut silent = [0.0; 2];
-        rig.core.surfaces.mix_audio(&mut silent);
+        rig.core.surfaces.mix_audio(&mut silent, |_, _, _| {});
         assert_eq!(silent, [0.0; 2], "no active server, no stream audio");
     }
 

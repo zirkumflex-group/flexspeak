@@ -2618,31 +2618,52 @@ fn processing_with(s: &App, change: impl FnOnce(&mut audio_processing::Settings)
     Message::AudioProcessing(next)
 }
 
-/// How the streams of others show on the stage.
+/// How the streams of others show on the stage, and how they sound.
 fn watching_section(s: &App, t: &Theme, k: &Kit) -> Section {
     Section::boxed(
         "watching",
         "Watching",
-        "watch streams stage view",
-        vec![item(
-            "Hide streams you haven't joined",
-            "hide streams not joined unjoined unwatched others previews also live stage",
-            form_row(
-                t,
+        "watch streams stage view sound",
+        vec![
+            item(
                 "Hide streams you haven't joined",
-                Some(
-                    "Only the streams you watch take room on the stage. The others wait in a row of buttons, one click from joining.",
-                ),
-                switch(
-                    "hide-unjoined",
+                "hide streams not joined unjoined unwatched others previews also live stage",
+                form_row(
+                    t,
                     "Hide streams you haven't joined",
-                    s.stream_view.hide_unjoined,
-                    true,
-                    k,
-                    |_, on| Message::HideUnjoinedStreams(on),
+                    Some(
+                        "Only the streams you watch take room on the stage. The others wait in a row of buttons, one click from joining.",
+                    ),
+                    switch(
+                        "hide-unjoined",
+                        "Hide streams you haven't joined",
+                        s.stream_view.hide_unjoined,
+                        true,
+                        k,
+                        |_, on| Message::HideUnjoinedStreams(on),
+                    ),
                 ),
             ),
-        )],
+            item(
+                "Even out streams",
+                "even out streams stream sound audio level loudness quiet loud normalize normalise equalize volume",
+                form_row(
+                    t,
+                    "Even out streams",
+                    Some(
+                        "Turns quiet streams up and loud ones down, to sit a little under voices. The button beside a stream's volume switches it for that stream.",
+                    ),
+                    switch(
+                        "even-out-streams",
+                        "Even out streams",
+                        s.even_out_streams,
+                        true,
+                        k,
+                        |_, on| Message::EvenOutStreams(on),
+                    ),
+                ),
+            ),
+        ],
     )
 }
 

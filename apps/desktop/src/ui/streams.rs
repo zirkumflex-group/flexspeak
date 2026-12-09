@@ -2025,7 +2025,8 @@ fn preview(s: &App, t: &Theme, stream: &streaming::StreamInfo, supported: bool, 
     tile_frame(t, &stream.id, t.hairline, video.child(offer))
 }
 
-/// A stream's volume slider: up to 300%, remembered for each streamer.
+/// A stream's volume slider: up to 300%. Each stream has its own, and each streamer's streams
+/// start where theirs were left.
 const STREAM_VOLUME: Range = Range {
     min: 0,
     max: streaming::MAX_VOLUME as i32,
@@ -2071,13 +2072,13 @@ fn hide_preview_button(t: &Theme, key: u64) -> El {
     )
 }
 
-/// Mutes a stream's sound, or brings it back; a stream without sound gets nothing.
+/// Mutes a stream's sound, or brings it back; a stream without sound gets nothing. The
+/// streamer's other streams keep their own.
 fn mute_button(s: &App, t: &Theme, watch: &Watching, variant: Variant) -> El {
-    let publisher = watch.stream.publisher;
     if !(watch.stream.has_audio || watch.stats.audio) {
         return el();
     }
-    let muted = s.server().streaming.volume(publisher) == 0;
+    let muted = s.server().streaming.volume(&watch.stream.id) == 0;
     icon_button(
         t,
         "stream-mute",
@@ -2092,7 +2093,26 @@ fn mute_button(s: &App, t: &Theme, watch: &Watching, variant: Variant) -> El {
             "Mute stream"
         },
         variant,
-        Some(Message::ToggleStreamMute(publisher)),
+        Some(Message::ToggleStreamMute(watch.stream.id.clone())),
+    )
+}
+
+/// Evens out a stream's sound, lit while it does, or plays it as it comes. It sits beside the
+/// stream's volume and switches that stream alone; Settings > Streaming > Even out streams
+/// says how every stream starts.
+fn even_out_button(s: &App, t: &Theme, watch: &Watching) -> El {
+    let on = s.server().streaming.evened(&watch.stream.id);
+    icon_button(
+        t,
+        "stream-even-out",
+        &icons::FOLD_VERTICAL,
+        if on {
+            "Evening out this stream's sound. Play it as it comes"
+        } else {
+            "Even out this stream's sound: quiet parts up, loud ones down"
+        },
+        if on { Variant::Active } else { Variant::Ghost },
+        Some(Message::ToggleStreamEvenOut(watch.stream.id.clone())),
     )
 }
 
@@ -2104,7 +2124,7 @@ fn text_width(line: &str, points: f32) -> f32 {
 fn controls(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El {
     let id = watch.stream.id.clone();
     let publisher = watch.stream.publisher;
-    let volume = s.server().streaming.volume(publisher);
+    let volume = s.server().streaming.volume(&id);
     let receiving = watch.phase == streaming::Phase::Receiving;
     let (title, subtitle) = stream_lines(s, &watch.stream);
     let audio = watch.stream.has_audio || watch.stats.audio;
@@ -2118,7 +2138,9 @@ fn controls(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El 
         .filter(|on| *on)
         .count() as f32;
     let slider_width = if large { 120.0 } else { 64.0 };
-    let name_room = width - 36.0 - buttons * (size::ICON_BUTTON + 8.0) - slider_width - 8.0;
+    // The button that evens the stream out comes and goes with the slider.
+    let slider_room = slider_width + 8.0 + size::ICON_BUTTON;
+    let name_room = width - 36.0 - buttons * (size::ICON_BUTTON + 8.0) - slider_room - 8.0;
     let lines_width =
         |title: &str, subtitle: &str| text_width(title, 13.0).max(text_width(subtitle, 11.0));
     let name_width = if large {
@@ -2191,12 +2213,18 @@ fn controls(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El 
                         format!("{volume}%"),
                         STREAM_VOLUME,
                         Some(100),
-                        move |s: &App| i32::from(s.server().streaming.volume(publisher)),
-                        move |value| {
-                            Message::StreamVolume(
-                                publisher,
-                                value.clamp(0, STREAM_VOLUME.max) as u16,
-                            )
+                        {
+                            let id = id.clone();
+                            move |s: &App| i32::from(s.server().streaming.volume(&id))
+                        },
+                        {
+                            let id = id.clone();
+                            move |value| {
+                                Message::StreamVolume(
+                                    id.clone(),
+                                    value.clamp(0, STREAM_VOLUME.max) as u16,
+                                )
+                            }
                         },
                     )
                     .help(format!(
@@ -2204,6 +2232,7 @@ fn controls(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El 
                     )),
                 ),
             );
+            bar = bar.child(even_out_button(s, t, watch));
         }
     }
     if hide_others {

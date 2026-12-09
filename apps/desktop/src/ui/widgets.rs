@@ -458,7 +458,8 @@ pub fn slider(
 }
 
 /// [`slider`] with a resting value, such as 100% on a volume: a tick marks it, a drag that
-/// passes close to it settles on it, and a double-click goes back to it.
+/// passes close to it settles on it, and a double-click goes back to it. Its callbacks may
+/// hold what they name, such as a stream's ID.
 #[allow(clippy::too_many_arguments)]
 pub fn slider_with_home(
     t: &Theme,
@@ -468,8 +469,8 @@ pub fn slider_with_home(
     spoken: String,
     range: Range,
     home: Option<i32>,
-    current: impl Fn(&App) -> i32 + Copy + 'static,
-    on_change: impl Fn(i32) -> Message + Copy + 'static,
+    current: impl Fn(&App) -> i32 + Clone + 'static,
+    on_change: impl Fn(i32) -> Message + Clone + 'static,
 ) -> El {
     let fraction = range.fraction(value);
     let knob = 16.0;
@@ -514,9 +515,12 @@ pub fn slider_with_home(
         .w_full()
         .h(height)
         .cursor(rune::Cursor::Pointer)
-        .on_step(move |s: &mut App, steps, tx| {
-            let next = (current(s) + steps * range.key_step).clamp(range.min, range.max);
-            dispatch(s, tx, on_change(next));
+        .on_step({
+            let (current, on_change) = (current.clone(), on_change.clone());
+            move |s: &mut App, steps, tx| {
+                let next = (current(s) + steps * range.key_step).clamp(range.min, range.max);
+                dispatch(s, tx, on_change(next));
+            }
         })
         .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| {
             let next = to_value(d.x, d.w);

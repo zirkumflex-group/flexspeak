@@ -212,9 +212,13 @@ struct App {
     user_audio: BTreeMap<String, settings::UserAudio>,
     /// Settings > Audio > Even out voices. Saved straight away when changed.
     even_out_voices: bool,
+    /// Settings > Streaming > Even out streams. Saved straight away when changed; the voice
+    /// tick reads it from the stream surfaces.
+    even_out_streams: bool,
     /// `user_audio` and `even_out_voices` as the voice threads read them.
     listening: Arc<client::Listening>,
-    /// Each streamer's stream volume, by identity, as saved.
+    /// Each streamer's stream volume, by identity, as saved: where their streams start. Each
+    /// stream then has its own for as long as it runs.
     stream_volumes: BTreeMap<String, u16>,
     /// When a stream volume last changed without being saved; saved a moment after a drag.
     stream_volumes_changed: Option<Instant>,
@@ -1419,6 +1423,7 @@ enum Message {
     /// Whether "Even out voices" applies to the person the volume dialog is open for.
     UserEvenOut(bool),
     EvenOutVoices(bool),
+    EvenOutStreams(bool),
     CloseUserVolume,
     /// Silences or restores a person for you alone.
     ToggleUserMute(u16),
@@ -1602,10 +1607,12 @@ enum Message {
     StreamsFullscreen,
     /// Trades two watched streams' places.
     SwapStreams(String, String),
-    /// A publisher's stream volume, in percent, up to `streaming::MAX_VOLUME`.
-    StreamVolume(u16, u16),
-    /// Mutes a publisher's stream, or brings back the volume it had.
-    ToggleStreamMute(u16),
+    /// One watched stream's volume, by stream ID, in percent, up to `streaming::MAX_VOLUME`.
+    StreamVolume(String, u16),
+    /// Mutes one watched stream, by stream ID, or brings back the volume it had.
+    ToggleStreamMute(String),
+    /// Evens out one watched stream's sound, by stream ID, or stops, whatever the setting.
+    ToggleStreamEvenOut(String),
     ToggleStreamStats,
     /// The share dialog for one running share, or with `None` for starting another.
     OpenShare(Option<u64>),
@@ -1818,6 +1825,7 @@ impl App {
             appearance: settings::Appearance::default(),
             user_audio: BTreeMap::new(),
             even_out_voices: false,
+            even_out_streams: false,
             listening: Arc::default(),
             stream_volumes: BTreeMap::new(),
             stream_volumes_changed: None,
@@ -2651,15 +2659,48 @@ impl App {
         );
     }
 
-    /// Keeps whether a streamer's stream is muted, by identity, so it starts that way the
-    /// next time they share. Saved at once: a mute is one click, not a drag.
-    fn remember_stream_mute(&mut self, publisher: u16) {
-        let muted = self.server().streaming.volume(publisher) == 0;
-        let Some(uid) = self
-            .find_member(publisher)
+    /// Who to remember a watched stream's volume or mute for: its streamer's identity, once
+    /// every stream of theirs you hear is at that stream's volume. With two of their streams,
+    /// muting one leaves their next stream as it was; muting both is kept.
+    fn stream_streamer(&self, stream: &str) -> Option<String> {
+        let streaming = &self.server().streaming;
+        let publisher = streaming
+            .watches()
+            .find(|w| w.stream.id == stream)?
+            .stream
+            .publisher;
+        let volume = streaming.volume(stream);
+        if streaming
+            .heard_from(publisher)
+            .any(|(_, other)| other != volume)
+        {
+            return None;
+        }
+        self.find_member(publisher)
             .filter(|member| !member.uid.is_empty())
             .map(|member| member.uid.clone())
-        else {
+    }
+
+    /// Settings > Streaming > Even out streams. A change puts every watched stream on it, on
+    /// every server, the ones switched by their own button too; settings loaded again without
+    /// a change leave those as they are.
+    fn set_even_out_streams(&mut self, on: bool) {
+        let changed = self.even_out_streams != on || self.home.streaming.surfaces.even_out() != on;
+        self.even_out_streams = on;
+        self.home.streaming.surfaces.set_even_out(on);
+        if changed {
+            self.home.streaming.follow_even_out();
+            for session in &mut self.sessions {
+                session.streaming.follow_even_out();
+            }
+        }
+    }
+
+    /// Keeps whether a streamer's stream is muted, by identity, so it starts that way the
+    /// next time they share. Saved at once: a mute is one click, not a drag.
+    fn remember_stream_mute(&mut self, stream: &str) {
+        let muted = self.server().streaming.volume(stream) == 0;
+        let Some(uid) = self.stream_streamer(stream) else {
             return;
         };
         let changed = if muted {
@@ -2744,6 +2785,7 @@ impl App {
                     sound_cues = saved.sound_cues,
                     hide_system_clients = saved.hide_system_clients,
                     even_out_voices = saved.even_out_voices,
+                    even_out_streams = saved.even_out_streams,
                     interface_size = saved.interface_size,
                     close_button = ?saved.close_button,
                     auto_download_updates = saved.auto_download_updates,
@@ -3308,6 +3350,7 @@ impl App {
         self.user_audio = saved.user_audio;
         self.even_out_voices = saved.even_out_voices;
         self.sync_listening();
+        self.set_even_out_streams(saved.even_out_streams);
         self.stream_volumes = saved.stream_volumes;
         self.stream_muted = saved.stream_muted;
         self.auto_watch = saved.auto_watch;
@@ -3379,6 +3422,7 @@ impl App {
             sound_cues: self.sound_cues,
             hide_system_clients: self.hide_system_clients.load(Ordering::Relaxed),
             even_out_voices: self.even_out_voices,
+            even_out_streams: self.even_out_streams,
             sounds: self.sounds.clone(),
             share: self.share_defaults,
             streaming: self.stream_options,
@@ -5076,15 +5120,11 @@ impl App {
                 }
             }
             Message::SwapStreams(from, to) => self.server_mut().streaming.swap(&from, &to),
-            Message::StreamVolume(publisher, percent) => {
+            Message::StreamVolume(stream, percent) => {
                 let percent = percent.min(streaming::MAX_VOLUME);
-                self.server_mut().streaming.set_volume(publisher, percent);
-                // Kept for this streamer by identity, so their stream starts there next time.
-                if let Some(uid) = self
-                    .find_member(publisher)
-                    .filter(|member| !member.uid.is_empty())
-                    .map(|member| member.uid.clone())
-                {
+                self.server_mut().streaming.set_volume(&stream, percent);
+                // Kept for this streamer by identity, so their streams start there next time.
+                if let Some(uid) = self.stream_streamer(&stream) {
                     if percent == 100 {
                         self.stream_volumes.remove(&uid);
                     } else {
@@ -5093,13 +5133,17 @@ impl App {
                     self.stream_volumes_changed = Some(Instant::now());
                 }
                 // Moving the volume unmutes.
-                self.remember_stream_mute(publisher);
+                self.remember_stream_mute(&stream);
             }
             // The mute is kept for this streamer; the saved volume stays what it was, for
             // when they are unmuted.
-            Message::ToggleStreamMute(publisher) => {
-                self.server_mut().streaming.toggle_mute(publisher);
-                self.remember_stream_mute(publisher);
+            Message::ToggleStreamMute(stream) => {
+                self.server_mut().streaming.toggle_mute(&stream);
+                self.remember_stream_mute(&stream);
+            }
+            // For this share only: the setting says how every stream starts.
+            Message::ToggleStreamEvenOut(stream) => {
+                self.server_mut().streaming.toggle_even_out(&stream);
             }
             Message::ToggleStreamStats => {
                 self.server_mut().streaming.show_stats = !self.server().streaming.show_stats;
@@ -6192,6 +6236,13 @@ impl App {
                     "Evening out voices applies for now but was not saved",
                 );
             }
+            Message::EvenOutStreams(on) => {
+                self.set_even_out_streams(on);
+                self.save_preference(
+                    |saved| saved.even_out_streams = on,
+                    "Evening out streams applies for now but was not saved",
+                );
+            }
             // Saved here rather than on every step of the slider.
             Message::CloseUserVolume => {
                 if self.ui.user_volume.take().is_some() {
@@ -6794,9 +6845,9 @@ impl App {
                     }
                 }
                 // A streamer's stream starts at the volume saved for them, and muted if that
-                // is how you left it.
+                // is how you left it. From there each of their streams has its own.
                 if let streaming::Event::State { stream, .. } = &event
-                    && !session.streaming.volumes.contains_key(&stream.publisher)
+                    && !session.streaming.volumes.contains_key(&stream.id)
                     && let Some(uid) = session
                         .state
                         .channels
@@ -6809,9 +6860,9 @@ impl App {
                     if self.stream_muted.contains(uid) {
                         session
                             .streaming
-                            .start_muted(stream.publisher, volume.unwrap_or(100));
+                            .start_muted(&stream.id, volume.unwrap_or(100));
                     } else if let Some(volume) = volume {
-                        session.streaming.volumes.insert(stream.publisher, volume);
+                        session.streaming.volumes.insert(stream.id.clone(), volume);
                     }
                 }
                 // Your own Stop forgets the stream first, so only an end you didn't ask for
@@ -9937,6 +9988,10 @@ mod tests {
         let _ = app.update(Message::EvenOutVoices(true));
         assert!(app.listening.even_out.load(Ordering::Relaxed));
         assert!(app.edited_settings().even_out_voices);
+        assert!(
+            !app.edited_settings().even_out_streams,
+            "streams are their own switch"
+        );
         let _ = app.update(Message::OpenUserVolume(other.id));
         let _ = app.update(Message::UserEvenOut(false));
         assert_eq!(person(&app).map(|person| person.even_out), Some(false));
@@ -10858,20 +10913,23 @@ mod tests {
         let (mut app, _commands) = session_fixture();
         let id = app.active.unwrap();
         let _ = app.update(Message::Backend(id, watch_event(2, 900)));
-        let _ = app.update(Message::StreamVolume(2, 1000));
-        assert_eq!(app.server().streaming.volume(2), streaming::MAX_VOLUME);
+        let _ = app.update(Message::StreamVolume("stream-2".into(), 1000));
+        assert_eq!(
+            app.server().streaming.volume("stream-2"),
+            streaming::MAX_VOLUME
+        );
         assert!((app.server().streaming.surfaces.get(0).volume() - 3.0).abs() < 1e-6);
-        let _ = app.update(Message::StreamVolume(2, 250));
+        let _ = app.update(Message::StreamVolume("stream-2".into(), 250));
         assert_eq!(app.stream_volumes.get("uid-2"), Some(&250));
         assert!(app.stream_volumes_changed.is_some(), "saved a moment later");
 
         // Unmuting brings 250% back, and the saved volume stays through a mute.
-        let _ = app.update(Message::ToggleStreamMute(2));
-        assert_eq!(app.server().streaming.volume(2), 0);
+        let _ = app.update(Message::ToggleStreamMute("stream-2".into()));
+        assert_eq!(app.server().streaming.volume("stream-2"), 0);
         assert_eq!(app.stream_volumes.get("uid-2"), Some(&250));
         assert!(app.stream_muted.contains("uid-2"));
-        let _ = app.update(Message::ToggleStreamMute(2));
-        assert_eq!(app.server().streaming.volume(2), 250);
+        let _ = app.update(Message::ToggleStreamMute("stream-2".into()));
+        assert_eq!(app.server().streaming.volume("stream-2"), 250);
         assert!(app.stream_muted.is_empty());
 
         // A later session starts Mara's stream at her saved volume, even under a new client id.
@@ -10879,11 +10937,139 @@ mod tests {
         later.stream_volumes = app.stream_volumes.clone();
         let id = later.active.unwrap();
         let _ = later.update(Message::Backend(id, watch_event(2, 901)));
-        assert_eq!(later.server().streaming.volume(2), 250);
+        assert_eq!(later.server().streaming.volume("stream-2"), 250);
         assert!((later.server().streaming.surfaces.get(0).volume() - 2.5).abs() < 1e-6);
         // Back at 100% the streamer is forgotten again.
-        let _ = later.update(Message::StreamVolume(2, 100));
+        let _ = later.update(Message::StreamVolume("stream-2".into(), 100));
         assert!(later.stream_volumes.is_empty());
+    }
+
+    /// One of a streamer's streams, in its own slot, with or without sound.
+    fn stream_event(id: &str, publisher: u16, slot: usize, has_audio: bool) -> client::Event {
+        client::Event::Streaming(streaming::Event::State {
+            generation: 900 + slot as u64,
+            slot,
+            stream: streaming::StreamInfo {
+                id: id.into(),
+                publisher,
+                name: "Screen share".into(),
+                viewers: 1,
+                has_audio,
+                server_relayed: false,
+            },
+            phase: streaming::Phase::Receiving,
+            detail: String::new(),
+        })
+    }
+
+    #[test]
+    fn two_streams_of_one_streamer_keep_their_own_volumes() {
+        let (mut app, _commands) = session_fixture();
+        app.stream_volumes.insert("uid-2".into(), 60);
+        let id = app.active.unwrap();
+        // Mara shares two windows with sound, and her camera without.
+        for (slot, (stream, sound)) in [("a", true), ("b", true), ("camera", false)]
+            .into_iter()
+            .enumerate()
+        {
+            let _ = app.update(Message::Backend(id, stream_event(stream, 2, slot, sound)));
+        }
+        let volume = |app: &App, stream: &str| app.server().streaming.volume(stream);
+        assert_eq!(
+            (volume(&app, "a"), volume(&app, "b")),
+            (60, 60),
+            "where hers start"
+        );
+
+        // Muting one leaves the other playing. It isn't kept for her: her next stream
+        // shouldn't start muted because one of two was.
+        let _ = app.update(Message::ToggleStreamMute("b".into()));
+        assert_eq!((volume(&app, "a"), volume(&app, "b")), (60, 0));
+        assert_eq!(app.server().streaming.surfaces.get(0).volume(), 0.6);
+        assert_eq!(app.server().streaming.surfaces.get(1).volume(), 0.0);
+        assert!(app.stream_muted.is_empty());
+        let _ = app.update(Message::StreamVolume("a".into(), 150));
+        assert_eq!(volume(&app, "b"), 0, "moving one doesn't unmute the other");
+        assert_eq!(
+            app.stream_volumes.get("uid-2"),
+            Some(&60),
+            "not kept while they differ"
+        );
+
+        // Once both agree, that is kept; her silent camera has no say.
+        let _ = app.update(Message::StreamVolume("b".into(), 150));
+        assert_eq!(app.stream_volumes.get("uid-2"), Some(&150));
+        let _ = app.update(Message::ToggleStreamMute("a".into()));
+        assert!(app.stream_muted.is_empty());
+        let _ = app.update(Message::ToggleStreamMute("b".into()));
+        assert!(app.stream_muted.contains("uid-2"));
+        let _ = app.update(Message::ToggleStreamMute("a".into()));
+        assert!(
+            app.stream_muted.contains("uid-2"),
+            "kept until both are unmuted"
+        );
+        assert_eq!(volume(&app, "a"), 150);
+        let _ = app.update(Message::ToggleStreamMute("b".into()));
+        assert!(app.stream_muted.is_empty());
+        assert_eq!(
+            app.edited_settings().stream_volumes.get("uid-2"),
+            Some(&150)
+        );
+    }
+
+    #[test]
+    fn streams_are_evened_out_from_settings_and_the_switch() {
+        let (mut app, _commands) = session_fixture();
+        assert!(!app.home.streaming.surfaces.even_out());
+        let _ = app.update(Message::EvenOutStreams(true));
+        assert!(app.home.streaming.surfaces.even_out());
+        assert!(
+            app.server().streaming.surfaces.even_out(),
+            "one switch for every server"
+        );
+        assert!(app.edited_settings().even_out_streams);
+        assert!(!app.edited_settings().even_out_voices);
+        let _ = app.update(Message::EvenOutStreams(false));
+        assert!(!app.home.streaming.surfaces.even_out());
+
+        let mut saved = app.edited_settings();
+        saved.even_out_streams = true;
+        app.apply_settings(saved);
+        assert!(app.even_out_streams);
+        assert!(app.home.streaming.surfaces.even_out());
+    }
+
+    #[test]
+    fn a_stream_is_evened_out_by_its_own_button() {
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        for (slot, stream) in ["a", "b"].into_iter().enumerate() {
+            let _ = app.update(Message::Backend(id, stream_event(stream, 2, slot, true)));
+        }
+        let evened = |app: &App| {
+            let streaming = &app.server().streaming;
+            [0, 1].map(|slot| streaming.surfaces.get(slot).even_out())
+        };
+        let _ = app.update(Message::ToggleStreamEvenOut("b".into()));
+        assert_eq!(evened(&app), [false, true]);
+        assert!(app.server().streaming.evened("b"));
+        assert!(
+            !app.edited_settings().even_out_streams,
+            "one stream's button leaves the setting"
+        );
+
+        // Settings loaded again without a change keep the stream's own choice.
+        app.apply_settings(app.edited_settings());
+        assert_eq!(evened(&app), [false, true]);
+
+        // The setting puts every stream on it.
+        let _ = app.update(Message::EvenOutStreams(true));
+        assert_eq!(evened(&app), [true, true]);
+        let _ = app.update(Message::ToggleStreamEvenOut("a".into()));
+        assert_eq!(evened(&app), [false, true]);
+        let _ = app.update(Message::EvenOutStreams(false));
+        assert_eq!(evened(&app), [false, false]);
+        assert!(!app.server().streaming.evened("a"));
     }
 
     #[test]
@@ -10891,8 +11077,8 @@ mod tests {
         let (mut app, _commands) = session_fixture();
         let id = app.active.unwrap();
         let _ = app.update(Message::Backend(id, watch_event(2, 900)));
-        let _ = app.update(Message::StreamVolume(2, 60));
-        let _ = app.update(Message::ToggleStreamMute(2));
+        let _ = app.update(Message::StreamVolume("stream-2".into(), 60));
+        let _ = app.update(Message::ToggleStreamMute("stream-2".into()));
         assert!(app.stream_muted.contains("uid-2"));
         assert!(app.edited_settings().stream_muted.contains("uid-2"));
 
@@ -10902,10 +11088,10 @@ mod tests {
         later.stream_muted = app.stream_muted.clone();
         let id = later.active.unwrap();
         let _ = later.update(Message::Backend(id, watch_event(2, 901)));
-        assert_eq!(later.server().streaming.volume(2), 0);
+        assert_eq!(later.server().streaming.volume("stream-2"), 0);
         assert!(later.server().streaming.surfaces.get(0).volume().abs() < 1e-6);
-        let _ = later.update(Message::ToggleStreamMute(2));
-        assert_eq!(later.server().streaming.volume(2), 60);
+        let _ = later.update(Message::ToggleStreamMute("stream-2".into()));
+        assert_eq!(later.server().streaming.volume("stream-2"), 60);
         assert!(later.stream_muted.is_empty());
 
         // Someone muted with no volume of their own comes back at 100%.
@@ -10913,13 +11099,13 @@ mod tests {
         plain.stream_muted.insert("uid-2".into());
         let id = plain.active.unwrap();
         let _ = plain.update(Message::Backend(id, watch_event(2, 902)));
-        assert_eq!(plain.server().streaming.volume(2), 0);
+        assert_eq!(plain.server().streaming.volume("stream-2"), 0);
         // Moving the volume unmutes, and that is remembered too.
-        let _ = plain.update(Message::StreamVolume(2, 80));
+        let _ = plain.update(Message::StreamVolume("stream-2".into(), 80));
         assert!(plain.stream_muted.is_empty());
-        let _ = plain.update(Message::ToggleStreamMute(2));
-        let _ = plain.update(Message::ToggleStreamMute(2));
-        assert_eq!(plain.server().streaming.volume(2), 80);
+        let _ = plain.update(Message::ToggleStreamMute("stream-2".into()));
+        let _ = plain.update(Message::ToggleStreamMute("stream-2".into()));
+        assert_eq!(plain.server().streaming.volume("stream-2"), 80);
     }
 
     #[test]
@@ -10984,8 +11170,13 @@ mod tests {
         assert!(app.server().streaming.focused.is_none());
         let _ = app.update(Message::FocusStream(Some("b".into())));
         assert_eq!(app.server().streaming.stage().unwrap().stream.id, "b");
-        let _ = app.update(Message::StreamVolume(3, 30));
-        assert_eq!(app.server().streaming.volume(3), 30);
+        let _ = app.update(Message::StreamVolume("b".into(), 30));
+        assert_eq!(app.server().streaming.volume("b"), 30);
+        assert_eq!(
+            app.server().streaming.volume("a"),
+            100,
+            "the other keeps its own"
+        );
         assert!((app.server().streaming.surfaces.get(1).volume() - 0.3).abs() < 1e-6);
         let _ = app.update(Message::StopWatching(Some("b".into())));
         assert!(matches!(

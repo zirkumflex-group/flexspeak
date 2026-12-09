@@ -175,6 +175,11 @@ pub const SCENES: &[Scene] = &[
     ("member-volume-even-out", member_volume_even_out),
     ("member-volume-left-out", member_volume_left_out),
     ("settings-streaming", settings_streaming),
+    ("settings-streaming-even-out", settings_streaming_even_out),
+    (
+        "settings-streaming-even-out-light",
+        settings_streaming_even_out_light,
+    ),
     ("settings-picker", settings_picker),
     ("settings-auto-connect", settings_auto_connect),
     ("settings-default-channel", settings_default_channel),
@@ -311,6 +316,8 @@ pub const SCENES: &[Scene] = &[
     ("watching-trouble-thumbnail", watching_trouble_thumbnail),
     ("watching-trouble-hover", watching_trouble_hover),
     ("watching-loud", watching_loud),
+    ("watching-same-streamer", watching_same_streamer),
+    ("watching-same-streamer-light", watching_same_streamer_light),
     ("sharing-live-audio", sharing_live_audio),
     ("install", install),
     ("close-prompt", close_prompt),
@@ -3334,6 +3341,17 @@ fn settings_streaming(s: &mut App) {
     };
 }
 
+/// Streams evened out, under Watching.
+fn settings_streaming_even_out(s: &mut App) {
+    settings_streaming(s);
+    s.even_out_streams = true;
+}
+
+fn settings_streaming_even_out_light(s: &mut App) {
+    settings_streaming_even_out(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
 /// Adding a server, from the home card's + or Settings.
 fn settings_auto_connect(s: &mut App) {
     settings_page(s);
@@ -4697,7 +4715,7 @@ fn watching_focus_hover(s: &mut App) {
 fn watching_focus(s: &mut App) {
     watching_grid(s);
     s.server_mut().streaming.focused = Some("s2".into());
-    s.server_mut().streaming.set_volume(4, 40);
+    s.server_mut().streaming.set_volume("s2", 40);
 }
 
 /// One watched stream's picture reads as `media`.
@@ -4798,7 +4816,32 @@ fn watching_trouble_thumbnail(s: &mut App) {
 /// A quiet streamer turned up past 100%, with the bar showing.
 fn watching_loud(s: &mut App) {
     watching_solo_hover(s);
-    s.server_mut().streaming.set_volume(2, 250);
+    s.server_mut().streaming.set_volume("s1", 250);
+}
+
+/// Two windows Mara shares, both with her computer's sound: one muted, the pointer over it,
+/// while the other plays at full volume, evened out by its own button.
+fn watching_same_streamer(s: &mut App) {
+    use crate::streaming::Phase;
+    watch(
+        s,
+        &[
+            ("s1", 2, "Screen share", Phase::Receiving),
+            ("s2", 2, "Screen share", Phase::Receiving),
+        ],
+    );
+    s.server_mut().streaming.toggle_mute("s2");
+    s.server_mut().streaming.toggle_even_out("s1");
+    s.ui.streams_hover = true;
+    s.ui.stream_hover = Some("s2".into());
+}
+
+/// The same two streams in a light palette, the pointer over the one still playing and evened
+/// out.
+fn watching_same_streamer_light(s: &mut App) {
+    watching_same_streamer(s);
+    s.ui.stream_hover = Some("s1".into());
+    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// The open "You are sharing" dialog with system audio on: quality and sound change live.
@@ -7104,14 +7147,14 @@ mod tests {
         let mut rt = runtime(watching_grid_hover, (1400.0, 900.0));
         settle(&mut rt);
         hover(&mut rt, "tile-s2");
-        let before = rt.state.server().streaming.volume(4);
+        let before = rt.state.server().streaming.volume("s2");
         let (x, y) = rt.find("stream-volume").expect("a slider in the bar");
         rt.pointer_down(x, y);
         rt.pointer_move(x + 30.0, y);
         rt.frame(1.0 / 60.0);
         rt.pointer_up(x + 30.0, y);
         settle(&mut rt);
-        assert_ne!(rt.state.server().streaming.volume(4), before);
+        assert_ne!(rt.state.server().streaming.volume("s2"), before);
         assert!(rt.state.ui.tile_drag.is_none(), "not a drag of the stream");
         assert!(rt.state.server().streaming.focused.is_none());
     }

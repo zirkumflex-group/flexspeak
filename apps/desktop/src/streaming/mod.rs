@@ -163,10 +163,14 @@ pub struct View {
     pub show_stats: bool,
     /// The share dialog is open.
     pub share_open: bool,
-    /// Each publisher's stream volume in percent. The app seeds it from the saved volumes.
-    pub volumes: std::collections::HashMap<u16, u16>,
+    /// Each stream's volume in percent, by stream ID, so two streams of one person can play
+    /// at their own. The app seeds a stream from the volume saved for its publisher.
+    pub volumes: std::collections::HashMap<String, u16>,
     /// The volume a muted stream had, to go back to when it is unmuted.
-    unmuted: std::collections::HashMap<u16, u16>,
+    unmuted: std::collections::HashMap<String, u16>,
+    /// Streams evened out, or not, by their own button, by stream ID. The others do as
+    /// Settings > Streaming > Even out streams says.
+    evened: std::collections::HashMap<String, bool>,
     /// Generations stopped from this window, so a late state from them can't bring them back.
     stopped: u64,
     pub notice: String,
@@ -188,6 +192,7 @@ impl Default for View {
             share_open: false,
             volumes: std::collections::HashMap::new(),
             unmuted: std::collections::HashMap::new(),
+            evened: std::collections::HashMap::new(),
             stopped: 0,
             notice: String::new(),
             surfaces: Arc::new(Surfaces::default()),
@@ -301,41 +306,84 @@ impl View {
         };
         self.focused = Some(replacement.to_owned());
     }
-    /// A watched stream's volume in percent; streams start at 100%.
-    pub fn volume(&self, publisher: u16) -> u16 {
-        self.volumes.get(&publisher).copied().unwrap_or(100)
+    /// A watched stream's volume in percent, by stream ID; streams start at 100%.
+    pub fn volume(&self, stream: &str) -> u16 {
+        self.volumes.get(stream).copied().unwrap_or(100)
     }
-    /// Mutes a stream, or brings it back to the volume it had.
-    pub fn toggle_mute(&mut self, publisher: u16) {
-        match self.volume(publisher) {
+    /// Mutes a stream, or brings it back to the volume it had. The publisher's other streams
+    /// keep theirs.
+    pub fn toggle_mute(&mut self, stream: &str) {
+        match self.volume(stream) {
             0 => {
-                let back = self.unmuted.remove(&publisher).unwrap_or(100);
-                self.set_volume(publisher, back);
+                let back = self.unmuted.remove(stream).unwrap_or(100);
+                self.set_volume(stream, back);
             }
             volume => {
-                self.set_volume(publisher, 0);
-                self.unmuted.insert(publisher, volume);
+                self.set_volume(stream, 0);
+                self.unmuted.insert(stream.to_owned(), volume);
             }
         }
     }
-    /// Starts a publisher's stream muted, as it was left, with `volume` to come back to.
-    pub fn start_muted(&mut self, publisher: u16, volume: u16) {
-        self.set_volume(publisher, 0);
+    /// Starts a stream muted, as its publisher's streams were left, with `volume` to come back
+    /// to.
+    pub fn start_muted(&mut self, stream: &str, volume: u16) {
+        self.set_volume(stream, 0);
         if volume > 0 {
-            self.unmuted.insert(publisher, volume.min(MAX_VOLUME));
+            self.unmuted
+                .insert(stream.to_owned(), volume.min(MAX_VOLUME));
         }
     }
-    /// Sets a publisher's stream volume, up to [`MAX_VOLUME`]; above 100% it is amplified.
-    pub fn set_volume(&mut self, publisher: u16, percent: u16) {
+    /// Sets one stream's volume, up to [`MAX_VOLUME`]; above 100% it is amplified.
+    pub fn set_volume(&mut self, stream: &str, percent: u16) {
         let percent = percent.min(MAX_VOLUME);
-        self.unmuted.remove(&publisher);
-        self.volumes.insert(publisher, percent);
-        for watch in &self.watching {
-            if watch.stream.publisher == publisher {
-                self.surfaces
-                    .get(watch.slot)
-                    .set_volume(f32::from(percent) / 100.0);
-            }
+        self.unmuted.remove(stream);
+        self.volumes.insert(stream.to_owned(), percent);
+        if let Some(watch) = self
+            .watching
+            .iter()
+            .find(|watch| watch.own.is_none() && watch.stream.id == stream)
+        {
+            self.surfaces
+                .get(watch.slot)
+                .set_volume(f32::from(percent) / 100.0);
+        }
+    }
+    /// The streams of `publisher` you watch that have sound, each with its volume.
+    pub fn heard_from(&self, publisher: u16) -> impl Iterator<Item = (&Watching, u16)> {
+        self.watches()
+            .filter(move |watch| {
+                watch.stream.publisher == publisher && (watch.stream.has_audio || watch.stats.audio)
+            })
+            .map(|watch| (watch, self.volume(&watch.stream.id)))
+    }
+    /// Whether a stream's sound is evened out: as its own button left it, else as Settings >
+    /// Streaming > Even out streams says.
+    pub fn evened(&self, stream: &str) -> bool {
+        self.evened
+            .get(stream)
+            .copied()
+            .unwrap_or_else(|| self.surfaces.even_out())
+    }
+    /// Evens out one stream's sound, or stops, for as long as that share runs or until the
+    /// setting changes. Your other streams stay as they are.
+    pub fn toggle_even_out(&mut self, stream: &str) {
+        let on = !self.evened(stream);
+        self.evened.insert(stream.to_owned(), on);
+        if let Some(watch) = self
+            .watching
+            .iter()
+            .find(|watch| watch.own.is_none() && watch.stream.id == stream)
+        {
+            self.surfaces.get(watch.slot).set_even_out(on);
+        }
+    }
+    /// Every stream does as Settings > Streaming > Even out streams says again, as it was just
+    /// changed, the ones switched by their own button too.
+    pub fn follow_even_out(&mut self) {
+        self.evened.clear();
+        let on = self.surfaces.even_out();
+        for watch in self.watches() {
+            self.surfaces.get(watch.slot).set_even_out(on);
         }
     }
     pub fn reset(&mut self) {
@@ -413,7 +461,8 @@ impl View {
                 if index.is_none() && generation <= self.stopped {
                     return;
                 }
-                let publisher = stream.publisher;
+                let volume = self.volume(&stream.id);
+                let evened = self.evened(&stream.id);
                 let entry = Watching {
                     stream,
                     slot,
@@ -434,10 +483,9 @@ impl View {
                     Some(index) => self.watching[index] = entry,
                     None => self.watching.push(entry),
                 }
-                let volume = self.volume(publisher);
-                self.surfaces
-                    .get(slot)
-                    .set_volume(f32::from(volume) / 100.0);
+                let surface = self.surfaces.get(slot);
+                surface.set_volume(f32::from(volume) / 100.0);
+                surface.set_even_out(evened);
             }
             Event::Stats { generation, stats } => {
                 if let Some(watch) = self
@@ -478,12 +526,16 @@ impl View {
 /// One surface per watched stream, shared with the session and the audio callback.
 pub struct Surfaces {
     slots: [Arc<Surface>; SLOTS],
+    /// Settings > Streaming > Even out streams: whether streams start evened out, on every
+    /// server.
+    even_out: AtomicBool,
 }
 
 impl Default for Surfaces {
     fn default() -> Self {
         Self {
             slots: std::array::from_fn(|_| Arc::new(Surface::default())),
+            even_out: AtomicBool::new(false),
         }
     }
 }
@@ -502,10 +554,24 @@ impl Surfaces {
             surface.set_audio_enabled(enabled);
         }
     }
-    /// Adds every watched stream's audio, each at its own volume.
-    pub fn mix_audio(&self, stereo: &mut [f32]) {
-        for surface in &self.slots {
-            surface.mix_audio(stereo);
+    /// Whether streams start evened out. Each view puts the streams it shows on it
+    /// ([`View::follow_even_out`]).
+    pub fn set_even_out(&self, on: bool) {
+        self.even_out.store(on, Ordering::Relaxed);
+    }
+    pub fn even_out(&self) -> bool {
+        self.even_out.load(Ordering::Relaxed)
+    }
+    /// Adds every watched stream's audio, each at its own volume and, while that stream is
+    /// evened out, at the gain that evens it out. `heard` gets each stream's slot, its audio as
+    /// it arrived and how it was played, for the log.
+    pub fn mix_audio(
+        &self,
+        stereo: &mut [f32],
+        mut heard: impl FnMut(usize, &[f32], crate::voice_levels::Played),
+    ) {
+        for (slot, surface) in self.slots.iter().enumerate() {
+            surface.mix_audio(stereo, &mut |samples, played| heard(slot, samples, played));
         }
     }
 }
@@ -566,12 +632,25 @@ struct SurfaceState {
 
 /// Stream audio, apart from the pictures: the voice tick that mixes it never waits behind a
 /// frame copy.
-#[derive(Default)]
 struct AudioState {
     generation: u64,
     active: bool,
     samples: std::collections::VecDeque<[f32; 2]>,
     disabled: bool,
+    /// This stream's level and the gain evening it out, learned anew for each watch.
+    leveler: crate::leveler::Leveler,
+}
+
+impl Default for AudioState {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            active: false,
+            samples: Default::default(),
+            disabled: false,
+            leveler: crate::leveler::Leveler::new(crate::leveler::STREAMS),
+        }
+    }
 }
 
 /// A stream's own volume, 0–300%, as `f32` bits.
@@ -590,6 +669,8 @@ pub struct Surface {
     audio: Mutex<AudioState>,
     waker: Mutex<Option<rune::Waker>>,
     volume: Volume,
+    /// This stream's sound is brought to one level with the others (`crate::leveler::STREAMS`).
+    even_out: std::sync::atomic::AtomicBool,
     /// Set while no painter draws this stream: a new frame of the same shape then doesn't
     /// wake the window, which would redraw everything for a picture nobody sees.
     hidden: std::sync::atomic::AtomicBool,
@@ -613,6 +694,14 @@ impl Surface {
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.volume.0.load(Ordering::Relaxed))
     }
+    /// Whether this stream's sound is evened out; switched off, its gain eases back to none.
+    pub fn set_even_out(&self, on: bool) {
+        self.even_out.store(on, Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    pub fn even_out(&self) -> bool {
+        self.even_out.load(Ordering::Relaxed)
+    }
     pub fn begin(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
         state.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -632,6 +721,7 @@ impl Surface {
         audio.generation = generation;
         audio.active = true;
         audio.samples.clear();
+        audio.leveler = crate::leveler::Leveler::new(crate::leveler::STREAMS);
         drop(audio);
         self.presented.store(0, Ordering::Relaxed);
         generation
@@ -820,18 +910,55 @@ impl Surface {
                 .push_back([f32::from(frame[0]) / 32768.0, f32::from(frame[1]) / 32768.0]);
         }
     }
-    pub fn mix_audio(&self, stereo: &mut [f32]) {
+    /// Adds what has arrived of this stream's audio, up to `stereo`'s length, at its volume and,
+    /// while it is evened out, at the gain evening it out; that gain then rests back to none.
+    fn mix_audio(
+        &self,
+        stereo: &mut [f32],
+        heard: &mut dyn FnMut(&[f32], crate::voice_levels::Played),
+    ) {
+        let even_out = self.even_out.load(Ordering::Relaxed);
         let mut audio = self.audio.lock().unwrap();
         if !audio.active || audio.disabled {
             return;
         }
+        let AudioState {
+            samples, leveler, ..
+        } = &mut *audio;
+        let frames = samples.len().min(stereo.len() / 2);
+        if frames == 0 {
+            return;
+        }
+        // The queue may wrap: its oldest frames come in up to two pieces.
+        let (front, back) = samples.as_slices();
+        let front = &front[..front.len().min(frames)];
+        let pieces = [front, &back[..frames - front.len()]];
+        let pieces = pieces.into_iter().filter(|piece| !piece.is_empty());
+        for piece in pieces.clone() {
+            if even_out {
+                leveler.hear(piece.as_flattened());
+            } else {
+                leveler.rest(piece.len());
+            }
+        }
         let volume = self.volume();
-        for frame in stereo.as_chunks_mut::<2>().0 {
-            let Some([left, right]) = audio.samples.pop_front() else {
-                break;
-            };
-            frame[0] += left * volume;
-            frame[1] += right * volume;
+        let played = crate::voice_levels::Played {
+            volume,
+            evened: even_out.then(|| leveler.gain_db()),
+            music: false,
+        };
+        for piece in pieces {
+            heard(piece.as_flattened(), played);
+        }
+        let gain = volume * leveler.gain();
+        for (frame, [left, right]) in stereo
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(samples.drain(..frames))
+        {
+            frame[0] += left * gain;
+            frame[1] += right * gain;
         }
     }
 }
@@ -850,6 +977,12 @@ pub(crate) fn i601_pixel(y: u8, u: u8, v: u8) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mixes one surface as the voice tick does.
+    fn mix(surface: &Surface, stereo: &mut [f32]) {
+        surface.mix_audio(stereo, &mut |_, _| {});
+    }
+
     #[test]
     fn stream_audio_is_bounded_scoped_and_deafen_discards_backlog() {
         let surface = Surface::default();
@@ -857,23 +990,203 @@ mod tests {
         surface.publish_audio(first, &vec![16384; 20000]);
         assert_eq!(surface.audio.lock().unwrap().samples.len(), 3840);
         let mut mixed = [0.25, -0.25];
-        surface.mix_audio(&mut mixed);
+        mix(&surface, &mut mixed);
         assert_eq!(mixed, [0.75, 0.25]);
         surface.set_audio_enabled(false);
         surface.publish_audio(first, &[16384; 4]);
         surface.set_audio_enabled(true);
         let mut silent = [0.0; 2];
-        surface.mix_audio(&mut silent);
+        mix(&surface, &mut silent);
         assert_eq!(silent, [0.0; 2]);
         let next = surface.begin();
         surface.publish_audio(first, &[16384; 4]);
-        surface.mix_audio(&mut silent);
+        mix(&surface, &mut silent);
         assert_eq!(silent, [0.0; 2]);
         surface.publish_audio(next, &[16384; 4]);
         surface.end(next);
-        surface.mix_audio(&mut silent);
+        mix(&surface, &mut silent);
         assert_eq!(silent, [0.0; 2]);
     }
+
+    #[test]
+    fn a_queue_that_wrapped_mixes_in_order() {
+        let surface = Surface::default();
+        let generation = surface.begin();
+        // Filled to the bound, then one frame more: the oldest goes and the queue wraps.
+        surface.publish_audio(generation, &vec![0; 3840 * 2]);
+        surface.publish_audio(generation, &[16384, -16384]);
+        let mut mixed = vec![0.0; 3840 * 2];
+        mix(&surface, &mut mixed);
+        assert_eq!(mixed[mixed.len() - 2..], [0.5, -0.5]);
+        assert!(mixed[..mixed.len() - 2].iter().all(|sample| *sample == 0.0));
+        assert!(surface.audio.lock().unwrap().samples.is_empty());
+    }
+
+    /// 10 ms of a 1 kHz tone at about −12 dBFS RMS, as a stream's decoder hands it over.
+    fn tone_block(block: usize) -> Vec<i16> {
+        (0..480)
+            .flat_map(|frame| {
+                let time = (block * 480 + frame) as f32 / 48_000.0;
+                let sample =
+                    (0.35 * (std::f32::consts::TAU * 1000.0 * time).sin() * 32767.0) as i16;
+                [sample, sample]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_loud_stream_is_evened_out_only_while_that_is_on() {
+        let surfaces = Surfaces::default();
+        let generation = surfaces.get(0).begin();
+        surfaces.get(0).set_volume(0.5);
+        let mut block = 0;
+        // Plays `seconds` of the tone; returns the last block's gain over what arrived, and
+        // what the log was told.
+        let mut play = |surfaces: &Surfaces, seconds: usize| {
+            let mut last = (0.0, None);
+            for _ in 0..seconds * 100 {
+                let pcm = tone_block(block);
+                block += 1;
+                surfaces.get(0).publish_audio(generation, &pcm);
+                let mut stereo = [0.0; 960];
+                let mut told = None;
+                let mut heard = Vec::new();
+                surfaces.mix_audio(&mut stereo, |slot, samples, played| {
+                    assert_eq!(slot, 0);
+                    heard.extend_from_slice(samples);
+                    told = Some(played);
+                });
+                let arrived: Vec<f32> = pcm.iter().map(|s| f32::from(*s) / 32768.0).collect();
+                assert_eq!(heard, arrived, "as it arrived, before any gain");
+                let peak = |samples: &[f32]| samples.iter().fold(0f32, |m, s| m.max(s.abs()));
+                last = (peak(&stereo) / peak(&arrived), told);
+            }
+            last
+        };
+        let (gain, told) = play(&surfaces, 1);
+        assert_eq!(gain, 0.5, "off: only the stream's volume");
+        assert_eq!(told.unwrap().evened, None);
+        assert_eq!(told.unwrap().volume, 0.5);
+
+        surfaces.get(0).set_even_out(true);
+        let (gain, told) = play(&surfaces, 3);
+        let evened = told.unwrap().evened.unwrap();
+        assert!(evened < -6.0, "a loud stream is turned down: {evened} dB");
+        let expected = 0.5 * 10f32.powf(evened / 20.0);
+        assert!((gain - expected).abs() < 1e-3, "{gain} against {expected}");
+
+        // Off again, it eases back to its own level rather than jumping there.
+        surfaces.get(0).set_even_out(false);
+        let (gain, told) = play(&surfaces, 1);
+        assert!(gain > expected && gain < 0.5, "{gain}");
+        assert_eq!(told.unwrap().evened, None);
+        let (gain, _) = play(&surfaces, 5);
+        assert!((gain - 0.5).abs() < 1e-6, "{gain}");
+
+        // A new watch on the slot learns its level anew.
+        surfaces.get(0).set_even_out(true);
+        let _ = play(&surfaces, 2);
+        let next = surfaces.get(0).begin();
+        assert!(next > generation);
+        assert_eq!(surfaces.get(0).audio.lock().unwrap().leveler.gain_db(), 0.0);
+    }
+
+    #[test]
+    fn two_streams_of_one_publisher_keep_their_own_volumes() {
+        let mut view = View::default();
+        for (slot, id) in ["a", "b"].into_iter().enumerate() {
+            let generation = view.surfaces.get(slot).begin();
+            view.update(Event::State {
+                generation,
+                slot,
+                stream: StreamInfo {
+                    has_audio: true,
+                    ..info(id, 7)
+                },
+                phase: Phase::Receiving,
+                detail: String::new(),
+            });
+        }
+        view.toggle_mute("b");
+        assert_eq!((view.volume("a"), view.volume("b")), (100, 0));
+        assert_eq!(view.surfaces.get(0).volume(), 1.0);
+        assert_eq!(view.surfaces.get(1).volume(), 0.0);
+        view.set_volume("a", 40);
+        assert_eq!(view.surfaces.get(0).volume(), 0.4);
+        assert_eq!(
+            view.surfaces.get(1).volume(),
+            0.0,
+            "the muted one stays muted"
+        );
+        let heard: Vec<_> = view
+            .heard_from(7)
+            .map(|(watch, volume)| (watch.stream.id.as_str(), volume))
+            .collect();
+        assert_eq!(heard, [("a", 40), ("b", 0)]);
+        assert_eq!(view.heard_from(8).count(), 0);
+
+        // A later state of one stream keeps that stream's own volume.
+        let generation = view.watching[1].generation;
+        view.update(Event::State {
+            generation,
+            slot: 1,
+            stream: info("b", 7),
+            phase: Phase::Receiving,
+            detail: "again".into(),
+        });
+        assert_eq!(view.surfaces.get(1).volume(), 0.0);
+        view.toggle_mute("b");
+        assert_eq!(view.volume("b"), 100);
+        assert_eq!(view.surfaces.get(1).volume(), 1.0);
+        assert_eq!(view.volume("a"), 40);
+
+        // Starting muted remembers the volume to come back to.
+        view.start_muted("a", 60);
+        assert_eq!(view.surfaces.get(0).volume(), 0.0);
+        view.toggle_mute("a");
+        assert_eq!(view.volume("a"), 60);
+    }
+
+    #[test]
+    fn each_stream_is_evened_out_on_its_own_until_the_setting_changes() {
+        let mut view = View::default();
+        let evened = |view: &View| [0, 1].map(|slot| view.surfaces.get(slot).even_out());
+        receiving(&mut view, "a", 0);
+        receiving(&mut view, "b", 1);
+        assert_eq!(evened(&view), [false, false], "the setting is off");
+
+        view.toggle_even_out("b");
+        assert!(view.evened("b") && !view.evened("a"));
+        assert_eq!(evened(&view), [false, true]);
+        // A later state of the stream keeps what its button said.
+        let generation = view.watching[1].generation;
+        view.update(Event::State {
+            generation,
+            slot: 1,
+            stream: info("b", 7),
+            phase: Phase::Receiving,
+            detail: "again".into(),
+        });
+        assert_eq!(evened(&view), [false, true]);
+
+        // Turning the setting on evens out every stream, and a new one starts that way.
+        view.surfaces.set_even_out(true);
+        view.follow_even_out();
+        assert_eq!(evened(&view), [true, true]);
+        receiving(&mut view, "c", 2);
+        assert!(view.surfaces.get(2).even_out());
+        view.toggle_even_out("a");
+        assert_eq!(evened(&view), [false, true]);
+        assert!(view.evened("c"));
+
+        // Off again, every stream follows, the one switched by its button too.
+        view.surfaces.set_even_out(false);
+        view.follow_even_out();
+        assert_eq!(evened(&view), [false, false]);
+        assert!(!view.surfaces.get(2).even_out());
+        assert!(!view.evened("a"));
+    }
+
     fn info(id: &str, publisher: u16) -> StreamInfo {
         StreamInfo {
             id: id.into(),
@@ -1042,7 +1355,7 @@ mod tests {
         surfaces.get(1).publish_audio(b, &[16384, 16384]);
         surfaces.get(1).set_volume(0.5);
         let mut mixed = [0.0; 2];
-        surfaces.mix_audio(&mut mixed);
+        surfaces.mix_audio(&mut mixed, |_, _, _| {});
         assert_eq!(mixed, [0.75, 0.75]);
     }
 
