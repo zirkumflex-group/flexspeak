@@ -39,7 +39,58 @@ struct Capture {
     /// Whether the microphone is sent. Muted, it is still captured and processed, but its
     /// level reads as silence.
     sending: AtomicBool,
-    discontinuity: Arc<AtomicBool>,
+    discontinuity: Arc<Discontinuity>,
+}
+
+/// What cut the microphone audio. The device callbacks set it and the worker takes it, then
+/// drops what was queued and starts over.
+#[derive(Default)]
+struct Discontinuity(AtomicU8);
+
+impl Discontinuity {
+    /// The microphone queue was full: the worker hadn't taken its audio for a quarter second.
+    const PILED_UP: u8 = 1;
+    /// The system lost microphone audio before it reached the app (a capture xrun).
+    const MIC_GLITCH: u8 = 2;
+    /// Playback ran dry or late in the system (a playback xrun), which puts echo cancellation
+    /// out of step with the microphone.
+    const PLAYBACK_GLITCH: u8 = 4;
+    /// The queue of played audio for echo cancellation was full: the worker hadn't taken it.
+    const ECHO_PILED_UP: u8 = 8;
+
+    fn set(&self, cause: u8) {
+        self.0.fetch_or(cause, Ordering::Release);
+    }
+
+    fn take(&self) -> u8 {
+        self.0.swap(0, Ordering::AcqRel)
+    }
+}
+
+/// The gaps in the microphone audio since the last log line about them, by cause, so the line
+/// tells the app falling behind from the system dropping audio.
+#[derive(Debug, Default, PartialEq)]
+struct Gaps {
+    times: u32,
+    piled_up: u32,
+    mic_glitches: u32,
+    playback_glitches: u32,
+    echo_piled_up: u32,
+    /// The longest the worker had been away when it found one. A quarter second or more means
+    /// it was held up; the usual 10 ms means the system dropped audio, or handed over a burst.
+    away: Duration,
+}
+
+impl Gaps {
+    fn count(&mut self, causes: u8, away: Duration) {
+        let had = |cause| u32::from(causes & cause != 0);
+        self.times += 1;
+        self.piled_up += had(Discontinuity::PILED_UP);
+        self.mic_glitches += had(Discontinuity::MIC_GLITCH);
+        self.playback_glitches += had(Discontinuity::PLAYBACK_GLITCH);
+        self.echo_piled_up += had(Discontinuity::ECHO_PILED_UP);
+        self.away = self.away.max(away);
+    }
 }
 
 impl Capture {
@@ -389,10 +440,12 @@ pub struct AudioEngine {
     last_frame: Option<Instant>,
     /// Whether processed microphone audio goes on to the voice gate and encoder.
     sending: bool,
-    /// Microphone audio dropped for piling up since `gaps_logged`, which keeps the log line to
-    /// one a second when the worker can't keep up for a while.
-    gaps: u32,
+    /// Gaps in the microphone audio since `gaps_logged`, which keeps the log line to one a
+    /// second while they keep coming.
+    gaps: Gaps,
     gaps_logged: Option<Instant>,
+    /// When the worker last ran `tick`, for how long it had been away when it finds a gap.
+    ticked: Option<Instant>,
     reference: Option<Reference>,
     input_clock: ResampleClock,
     input_device_rate: u32,
@@ -441,7 +494,7 @@ impl AudioEngine {
             ?transmission,
             "audio devices opening"
         );
-        let discontinuity = Arc::new(AtomicBool::new(false));
+        let discontinuity = Arc::new(Discontinuity::default());
         let capture = Arc::new(Capture {
             samples: ArrayQueue::new(input_config.sample_rate() as usize / 4),
             generation: AtomicU64::new(0),
@@ -537,7 +590,7 @@ impl AudioEngine {
     /// playback queue directly.
     #[cfg(test)]
     pub fn without_devices(transmission: crate::transmission::Settings) -> Result<Self> {
-        let discontinuity = Arc::new(AtomicBool::new(false));
+        let discontinuity = Arc::new(Discontinuity::default());
         Self::assemble(
             None,
             Arc::new(Capture {
@@ -591,8 +644,9 @@ impl AudioEngine {
             packet_boundary: crate::transmission::PacketBoundary::default(),
             last_frame: None,
             sending: false,
-            gaps: 0,
+            gaps: Gaps::default(),
             gaps_logged: None,
+            ticked: None,
             reference,
             input_clock: ResampleClock::default(),
             input_device_rate,
@@ -715,6 +769,19 @@ impl AudioEngine {
         self.chimes = Chimes::default();
     }
 
+    /// The gaps to log now: the first at once, later ones at most a line a second, so a run of
+    /// them reads as one line that says how many there were.
+    fn gaps_due(&mut self, now: Instant) -> Option<Gaps> {
+        let recent = self
+            .gaps_logged
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1));
+        if self.gaps.times == 0 || recent {
+            return None;
+        }
+        self.gaps_logged = Some(now);
+        Some(std::mem::take(&mut self.gaps))
+    }
+
     pub fn level(&self) -> f32 {
         f32::from_bits(self.capture.level.load(Ordering::Relaxed))
     }
@@ -751,18 +818,27 @@ impl AudioEngine {
         if let Some(error) = self.errors.pop() {
             bail!("Audio device failed: {error}");
         }
-        if self.capture.discontinuity.swap(false, Ordering::AcqRel) {
-            self.gaps += 1;
-            if self
-                .gaps_logged
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
-            {
-                tracing::info!(
-                    times = std::mem::take(&mut self.gaps),
-                    "Microphone audio piled up unprocessed; dropped and started over"
-                );
-                self.gaps_logged = Some(Instant::now());
-            }
+        let now = Instant::now();
+        let away = self
+            .ticked
+            .replace(now)
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        let causes = self.capture.discontinuity.take();
+        if causes != 0 {
+            self.gaps.count(causes, away);
+        }
+        if let Some(gaps) = self.gaps_due(now) {
+            tracing::info!(
+                times = gaps.times,
+                piled_up = gaps.piled_up,
+                mic_glitches = gaps.mic_glitches,
+                playback_glitches = gaps.playback_glitches,
+                echo_piled_up = gaps.echo_piled_up,
+                away_ms = gaps.away.as_millis() as u64,
+                "Microphone audio had a gap; dropped what was queued and started over"
+            );
+        }
+        if causes != 0 {
             self.reset_capture(false)?;
         }
         if let Some(reference) = &mut self.reference {
@@ -1232,7 +1308,7 @@ where
                     ))
                     .is_err()
                 {
-                    capture.discontinuity.store(true, Ordering::Release);
+                    capture.discontinuity.set(Discontinuity::PILED_UP);
                     break;
                 }
             }
@@ -1247,7 +1323,7 @@ where
         },
         move |error| {
             if error.kind() == cpal::ErrorKind::Xrun {
-                failure.store(true, Ordering::Release);
+                failure.set(Discontinuity::MIC_GLITCH);
             }
             report_stream_error(error, &errors);
         },
@@ -1289,7 +1365,7 @@ fn play_alone_now(
         let _ = queue.push([value; 2]);
     }
     let errors = Arc::new(ArrayQueue::new(4));
-    let discontinuity = Arc::new(AtomicBool::new(false));
+    let discontinuity = Arc::new(Discontinuity::default());
     macro_rules! output_stream {
         ($t:ty) => {
             make_output::<$t>(
@@ -1458,7 +1534,7 @@ fn make_output<T>(
     errors: Arc<ArrayQueue<String>>,
     volume: Arc<PlaybackVolume>,
     reference: Option<Arc<ArrayQueue<Timed<[f32; 2]>>>>,
-    discontinuity: Arc<AtomicBool>,
+    discontinuity: Arc<Discontinuity>,
     count_gaps: bool,
 ) -> Result<Stream>
 where
@@ -1500,7 +1576,7 @@ where
         },
         move |error| {
             if error.kind() == cpal::ErrorKind::Xrun {
-                failure.store(true, Ordering::Release);
+                failure.set(Discontinuity::PLAYBACK_GLITCH);
             }
             report_stream_error(error, &errors);
         },
@@ -1514,7 +1590,7 @@ fn record_playback<T: SizedSample>(
     rate: u32,
     at: Option<Instant>,
     reference: &ArrayQueue<Timed<[f32; 2]>>,
-    discontinuity: &AtomicBool,
+    discontinuity: &Discontinuity,
 ) where
     f32: FromSample<T>,
 {
@@ -1533,7 +1609,7 @@ fn record_playback<T: SizedSample>(
             })
             .is_err()
         {
-            discontinuity.store(true, Ordering::Release);
+            discontinuity.set(Discontinuity::ECHO_PILED_UP);
             break;
         }
     }
@@ -1935,7 +2011,7 @@ mod tests {
             generation: AtomicU64::new(0),
             level: AtomicU32::new(0),
             sending: AtomicBool::new(false),
-            discontinuity: Arc::new(AtomicBool::new(false)),
+            discontinuity: Arc::default(),
         };
         capture.clear(true);
         let before_mute = capture.generation.load(Ordering::Acquire);
@@ -1998,7 +2074,7 @@ mod tests {
                 0.25,
             );
             let reference = ArrayQueue::new(3);
-            let dropped = AtomicBool::new(false);
+            let dropped = Discontinuity::default();
             record_playback(&submitted, channels, 48000, Some(now), &reference, &dropped);
             for (index, actual) in submitted.chunks_exact(channels).enumerate() {
                 let sample = reference.pop().unwrap();
@@ -2011,11 +2087,12 @@ mod tests {
                 assert_eq!(sample.value, [left, right]);
                 assert_eq!(sample.at, sample_time(Some(now), index, 48000));
             }
-            assert!(!dropped.load(Ordering::Relaxed));
+            assert_eq!(dropped.take(), 0);
             let small = ArrayQueue::new(1);
             record_playback(&submitted, channels, 48000, Some(now), &small, &dropped);
-            assert!(
-                dropped.load(Ordering::Relaxed),
+            assert_eq!(
+                dropped.take(),
+                Discontinuity::ECHO_PILED_UP,
                 "Overflow must request a DSP reset"
             );
         }
@@ -2043,6 +2120,53 @@ mod tests {
                 produced += count;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn microphone_gaps_are_logged_by_cause_at_most_once_a_second() -> Result<()> {
+        let mut engine = AudioEngine::without_devices(crate::transmission::Settings::default())?;
+        // A gap a device callback reports is taken by the next tick, which starts over.
+        engine.capture.discontinuity.set(Discontinuity::MIC_GLITCH);
+        engine.tick(false, |_| {})?;
+        assert_eq!(engine.capture.discontinuity.take(), 0);
+        assert_eq!(
+            engine.gaps,
+            Gaps::default(),
+            "the first one is logged at once"
+        );
+
+        let start = Instant::now() + Duration::from_secs(2);
+        let both = Discontinuity::PILED_UP | Discontinuity::ECHO_PILED_UP;
+        engine.gaps.count(both, Duration::from_millis(300));
+        assert_eq!(
+            engine.gaps_due(start),
+            Some(Gaps {
+                times: 1,
+                piled_up: 1,
+                echo_piled_up: 1,
+                away: Duration::from_millis(300),
+                ..Gaps::default()
+            })
+        );
+        engine
+            .gaps
+            .count(Discontinuity::PLAYBACK_GLITCH, Duration::from_millis(10));
+        let glitches = Discontinuity::MIC_GLITCH | Discontinuity::PLAYBACK_GLITCH;
+        engine.gaps.count(glitches, Duration::from_millis(12));
+        assert_eq!(engine.gaps_due(start + Duration::from_millis(500)), None);
+        assert_eq!(
+            engine.gaps_due(start + Duration::from_secs(1)),
+            Some(Gaps {
+                times: 2,
+                mic_glitches: 1,
+                playback_glitches: 2,
+                away: Duration::from_millis(12),
+                ..Gaps::default()
+            }),
+            "held ones follow a second after the last line, without waiting for another gap"
+        );
+        assert_eq!(engine.gaps_due(start + Duration::from_secs(5)), None);
         Ok(())
     }
 
