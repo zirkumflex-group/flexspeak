@@ -80,6 +80,9 @@ pub struct Stats {
     pub packets: u64,
     pub bytes: u64,
     pub decoded_frames: u64,
+    /// The pictures the window painted since the watch began, for the log: far fewer than
+    /// `decoded_frames` on a stream in view means frames arrive but never reach the screen.
+    pub shown_frames: u64,
     pub fps: f64,
     pub width: u32,
     pub height: u32,
@@ -525,11 +528,12 @@ impl View {
         }
     }
     /// Notes the newest frame each decoder showed. Planes reach the GPU without the UI thread;
-    /// this only tracks what the view describes. True when a picture appeared or changed shape.
-    pub fn sync_frame(&mut self) -> bool {
-        let mut changed = false;
+    /// this tracks what the view describes, and which new pictures the window still has to paint.
+    pub fn sync_frame(&mut self) -> Synced {
+        let mut synced = Synced::default();
         for watch in &mut self.watching {
-            let Some(frame) = self.surfaces.get(watch.slot).latest() else {
+            let surface = self.surfaces.get(watch.slot);
+            let Some(frame) = surface.latest() else {
                 continue;
             };
             if frame.generation != watch.generation {
@@ -540,13 +544,24 @@ impl View {
                 continue;
             }
             watch.frame = Some(frame);
-            changed |= previous.is_none_or(|previous| {
+            synced.reshaped |= previous.is_none_or(|previous| {
                 (previous.width, previous.height, previous.rotation)
                     != (frame.width, frame.height, frame.rotation)
             });
+            synced.fresh |= surface.shown();
         }
-        changed
+        synced
     }
+}
+
+/// What [`View::sync_frame`] found since it last ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Synced {
+    /// A picture appeared or changed shape: the view lays it out again.
+    pub reshaped: bool,
+    /// A stream on screen has a newer picture. Rune paints a wake only when the poll asks for
+    /// something, so the window asks for its next frame, which uploads the picture.
+    pub fresh: bool,
 }
 
 /// One surface per watched stream, shared with the session and the audio callback.
@@ -778,7 +793,6 @@ impl Surface {
         self.hidden.store(!shown, Ordering::Relaxed);
     }
     /// Whether a painter drew this stream last time.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     pub(crate) fn shown(&self) -> bool {
         !self.hidden.load(Ordering::Relaxed)
     }
@@ -1251,27 +1265,59 @@ mod tests {
             height: h,
             pixels: vec![255; (w * h * 4) as usize],
         };
-        assert!(!view.sync_frame(), "No picture before the first frame");
+        let (reshaped, fresh) = (
+            Synced {
+                reshaped: true,
+                fresh: true,
+            },
+            Synced {
+                reshaped: false,
+                fresh: true,
+            },
+        );
+        assert_eq!(
+            view.sync_frame(),
+            Synced::default(),
+            "No picture before the first frame"
+        );
         surface.publish(generation, image(4, 2), 0.0);
-        assert!(view.sync_frame(), "The first frame shows the picture");
+        assert_eq!(
+            view.sync_frame(),
+            reshaped,
+            "The first frame shows the picture"
+        );
         assert_eq!(surface.latest().map(|f| (f.width, f.height)), Some((4, 2)));
         for _ in 0..3 {
             surface.publish(generation, image(4, 2), 0.0);
         }
-        assert!(
-            !view.sync_frame(),
-            "Same-shape frames redraw without the view"
+        assert_eq!(
+            view.sync_frame(),
+            fresh,
+            "Same-shape frames ask for a frame, not the view"
+        );
+        assert_eq!(
+            view.sync_frame(),
+            Synced::default(),
+            "A picture is painted once"
         );
         assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 4);
         surface.publish(generation, image(2, 4), 0.0);
-        assert!(view.sync_frame());
+        assert_eq!(view.sync_frame(), reshaped);
         assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 5);
-        // Off screen, only a change of shape wakes the window.
+        // Off screen, only a change of shape wakes the window, and nothing asks for a frame.
         surface.set_shown(false);
         surface.publish(generation, image(2, 4), 0.0);
         assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 5);
+        assert_eq!(view.sync_frame(), Synced::default());
         surface.publish(generation, image(4, 2), 0.0);
         assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 6);
+        assert_eq!(
+            view.sync_frame(),
+            Synced {
+                reshaped: true,
+                fresh: false,
+            }
+        );
         surface.set_shown(true);
         // A stale end leaves the session's pictures; its own end frees them.
         surface.end(generation + 1000);
@@ -1281,8 +1327,9 @@ mod tests {
         assert_eq!(surface.latest(), None);
         assert!(surface.state.lock().unwrap().picture.is_none());
         surface.publish(generation, image(4, 2), 0.0);
-        assert!(
-            !view.sync_frame(),
+        assert_eq!(
+            view.sync_frame(),
+            Synced::default(),
             "A closed session cannot bring the picture back"
         );
     }
@@ -1306,7 +1353,7 @@ mod tests {
             },
             0.0,
         );
-        assert!(view.sync_frame());
+        assert!(view.sync_frame().reshaped);
         assert!(view.watching[0].frame.is_some() && view.watching[1].frame.is_none());
         view.forget("b");
         assert!(view.focused.is_none());

@@ -971,6 +971,7 @@ fn trace_stream(session: u64, event: &streaming::Event) {
             packets = stats.packets,
             bytes = stats.bytes,
             decoded_frames = stats.decoded_frames,
+            shown_frames = stats.shown_frames,
             media = ?stats.media,
             audio = stats.audio,
             lost = stats.receive.lost,

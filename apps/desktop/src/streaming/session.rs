@@ -893,6 +893,13 @@ impl Session {
                 .try_send(input)
                 .map_err(|_| anyhow!("The video receiver is busy or stopped"))?;
         } else if let Input::Offer(sdp) = input {
+            // A publisher without RTX pads its video stream, and lost padding freezes AV1.
+            tracing::info!(
+                target: "flexspeak::stream",
+                publisher = watch.info.publisher,
+                rtx = protocol::video_rtx(&sdp),
+                "watch offer"
+            );
             watch.receiver = Some(rtc::start(
                 sdp,
                 std::mem::take(&mut watch.candidates),
@@ -1028,7 +1035,10 @@ impl Session {
                         .take(256)
                         .collect();
                 }
-                self.emit(Event::Stats { generation, stats });
+                self.emit(Event::Stats {
+                    generation,
+                    stats: *stats,
+                });
             }
             Some(rtc::Output::Failed(error)) => {
                 self.stop_one(connection, generation, Phase::Failed, &error)
