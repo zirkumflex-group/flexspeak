@@ -24,14 +24,6 @@ exclude = ["packages/backend", "infra/mirror"]
 # (≈3 extra CI minutes per runner). Its runtime benefit was never measured; Opus is C.
 strip = "debuginfo"
 
-[profile.dev.package.rune]
-# Rune de7bf5d paints every plain text field through a `TextSpec::content_str` whose debug
-# assertion ("INPUT_PLAIN_CONTENT TextSpec read without sibling InputSpec", el/text_spec.rs) it
-# trips itself (runtime/paint/content/text/glyphs.rs, `piece_bytes`, since Rune #5975), so a debug
-# build or test panics on the first text field drawn. Release builds have no debug assertions.
-# Remove at the next Rune bump once that read uses `display_str`.
-debug-assertions = false
-
 [profile.release.build-override]
 # macOS 27 rejects misaligned LINKEDIT pools in stripped procedural-macro dylibs.
 # Keep build-time plugins loadable; the application remains optimized and stripped.
