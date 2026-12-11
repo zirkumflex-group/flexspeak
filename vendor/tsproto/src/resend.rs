@@ -802,7 +802,8 @@ impl Resender {
 					let p_type = full_rec.packet.data().header().packet_type();
 					let p_stat = PacketStat::from(p_type, false);
 					let len = full_rec.packet.data().data().len() as u32
-						+ UDP_HEADER_SIZE + IPV4_HEADER_SIZE;
+						+ UDP_HEADER_SIZE
+						+ IPV4_HEADER_SIZE;
 					con.resender.stats_counter.handle_loss_outgoing(&full_rec.packet, p_stat, len);
 					con.resender.stats.handle_loss_outgoing(p_stat, u64::from(len));
 
