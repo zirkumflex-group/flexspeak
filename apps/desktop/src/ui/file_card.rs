@@ -235,7 +235,7 @@ fn shown(t: &Theme, k: &Kit, previews: &Previews, shared: &Shared, ready: &Ready
                         .label(label)
                         .help("Show full size")
                         .cursor(rune::Cursor::Pointer)
-                        .on_press_tx(send(Message::ChatPreviewOpen(shared.token.clone()))),
+                        .on_press(send(Message::ChatPreviewOpen(shared.token.clone()))),
                 ),
             )
         }
@@ -345,8 +345,10 @@ fn text_preview(
 /// Code or plain text in the mono face, coloured as `lang` when it has one.
 fn code(t: &Theme, k: &Kit, lang: Option<&str>, source: &str) -> El {
     let spans: Vec<Span> = match lang {
-        Some(lang) => rune_kit::syntax::SyntaxTheme::from_kit(k)
-            .spans(&rune_kit::syntax::highlight(Some(lang), source), 0),
+        Some(lang) => rune_kit::syntax::SyntaxTheme::from_kit(k).spans(
+            &rune_kit::syntax::Highlighter::builtin().highlight(Some(lang), source),
+            0,
+        ),
         None => Vec::new(),
     };
     rich(source.to_owned(), spans)

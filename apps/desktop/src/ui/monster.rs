@@ -675,7 +675,7 @@ fn leaderboard(s: &App, t: &Theme) -> Vec<El> {
                 .focusable(true)
                 .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
                 .on_hover_change(hovering(key))
-                .on_press_tx(send(Message::MonsterShow(target)))
+                .on_press(send(Message::MonsterShow(target)))
                 .child(place(t, shown_place))
                 .child(avatar(t, &person.name, 32.0, person.you))
                 .child(
@@ -1314,7 +1314,7 @@ fn reel_view(reveal: &Reveal, reel: &Reel, reduced: bool) -> El {
         .transition(Transition::opacity())
         .motion(motion::SETTLE)
         .cursor(rune::Cursor::Pointer)
-        .on_press_tx(send(Message::MonsterRevealSkip))
+        .on_press(send(Message::MonsterRevealSkip))
         .child(window)
         .child(marker)
         .child(skip)
@@ -1415,7 +1415,7 @@ fn large_card(can: Option<&Can>, reveal: Option<&Reveal>, empty: &str, reduced: 
                 "Opening a card".to_owned()
             })
             .cursor(rune::Cursor::Pointer)
-            .on_press_tx(send(Message::MonsterRevealSkip))
+            .on_press(send(Message::MonsterRevealSkip))
             .child(revealing(reveal, can, reduced)),
     )
 }
@@ -1600,7 +1600,7 @@ fn flavour_buttons(t: &Theme, flavours: &[(usize, u32)], open: bool) -> El {
                 .hover(t.wash(0.06))
                 .press_scale(0.97)
                 .motion(motion::QUICK)
-                .on_press_tx(send(Message::MonsterConfirm(Some(index))))
+                .on_press(send(Message::MonsterConfirm(Some(index))))
         } else {
             button.disabled(true).dim(0.5)
         };
@@ -2517,7 +2517,7 @@ fn flavours(t: &Theme, board: &Board) -> El {
                 .cursor(rune::Cursor::Pointer)
                 .hover(t.wash(0.06))
                 .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
-                .on_press_tx(send(Message::MonsterShow(target)))
+                .on_press(send(Message::MonsterShow(target)))
                 .child(dot(color, 8.0))
                 .child(text(name.to_owned()).font(ty::SMALL).color(t.text))
                 .child(faint(t, format!("{:.1}%", count as f32 / total * 100.0))),
@@ -2671,7 +2671,7 @@ fn tile(
         .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
         .press_scale(0.97)
         .motion(motion::QUICK)
-        .on_press_tx(send(Message::MonsterSelect(can.identity())))
+        .on_press(send(Message::MonsterSelect(can.identity())))
         .child(card(can, SMALL_CARD, look, reduced))
 }
 
@@ -2795,7 +2795,7 @@ fn flavour_tile(
         .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
         .press_scale(0.97)
         .motion(motion::QUICK)
-        .on_press_tx(send(Message::MonsterShow(Section::Flavour(index))))
+        .on_press(send(Message::MonsterShow(Section::Flavour(index))))
         .child(face)
         .child(rarities)
 }

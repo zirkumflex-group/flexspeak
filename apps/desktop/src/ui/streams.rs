@@ -1576,7 +1576,7 @@ fn moves(video: El, stream: &streaming::StreamInfo, mode: Mode) -> El {
 fn double_click_fullscreen(video: El) -> El {
     video
         .help("Double-click for full screen")
-        .on_double_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_double_press(|s: &mut App, tx: &mut Tx| {
             let on = s.ui.fullscreen.is_none();
             dispatch(s, tx, Message::StreamFullscreen(on));
         })
@@ -2508,7 +2508,7 @@ fn screen_tiles(s: &App, t: &Theme) -> El {
             tile = tile
                 .focusable(true)
                 .cursor(rune::Cursor::Pointer)
-                .on_press_tx(super::send(Message::ShareSource(source.clone())));
+                .on_press(super::send(Message::ShareSource(source.clone())));
         }
         tiles = tiles.child(tile);
     }
@@ -2620,7 +2620,7 @@ fn source_rows(s: &App, t: &Theme, k: &Kit, group: SourceGroup) -> El {
                 .cursor(rune::Cursor::Pointer)
                 .hover(t.wash(0.05))
                 .press(t.wash(0.09))
-                .on_press_tx(super::send(Message::ShareSource((*source).clone())))
+                .on_press(super::send(Message::ShareSource((*source).clone())))
         };
         rows = rows.child(line);
     }

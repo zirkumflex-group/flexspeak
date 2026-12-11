@@ -417,9 +417,15 @@ type Warmed = (FxRenderer, super::can3d::Warm);
 
 /// Builds every card shader and the cans' pipelines for targets of `format`. Done on another
 /// thread from the window's first frame, because built when the first card showed they held
-/// that frame for 300 to 400 ms on a MacBook. Isolated layers draw into `Rgba16Float`, and
-/// `set_srgb_blend` moves the target to the other sRGB variant of `format`, as `prepare` does.
-fn warm(device: &wgpu::Device, format: wgpu::TextureFormat, srgb: bool) -> Warmed {
+/// that frame for 300 to 400 ms on a MacBook. Isolated layers draw into `layer` (Rune's
+/// `layer_format`: 8-bit on an SDR window, `Rgba16Float` on HDR), and `set_srgb_blend` moves the
+/// target to the other sRGB variant of `format`, as `prepare` does.
+fn warm(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    layer: wgpu::TextureFormat,
+    srgb: bool,
+) -> Warmed {
     let mut fx = new_renderer(device, format);
     let blended = if srgb {
         format.remove_srgb_suffix()
@@ -427,9 +433,9 @@ fn warm(device: &wgpu::Device, format: wgpu::TextureFormat, srgb: bool) -> Warme
         format.add_srgb_suffix()
     };
     fx.add_format(device, blended);
-    fx.add_format(device, wgpu::TextureFormat::Rgba16Float);
+    fx.add_format(device, layer);
     fx.build_every_pipeline();
-    let cans = super::can3d::warm(device, &[format, wgpu::TextureFormat::Rgba16Float]);
+    let cans = super::can3d::warm(device, &[format, layer]);
     (fx, cans)
 }
 
@@ -470,6 +476,7 @@ impl Effects {
         if self.warmed_for != Some(key) {
             self.warmed_for = Some(key);
             let (device, format, srgb) = (f.device.clone(), f.format, f.srgb_blend());
+            let layer = f.ui.layer_format();
             let (start, started) = channel();
             match std::thread::Builder::new()
                 .name("card shaders".to_owned())
@@ -479,7 +486,7 @@ impl Effects {
                     if started.recv_timeout(WARM_AFTER) == Err(RecvTimeoutError::Disconnected) {
                         return None;
                     }
-                    Some(warm(&device, format, srgb))
+                    Some(warm(&device, format, layer, srgb))
                 }) {
                 Ok(thread) => self.warming = Some((key, start, thread)),
                 Err(error) => tracing::warn!("Card shaders aren't built ahead: {error}"),
@@ -594,7 +601,7 @@ impl Compositor<App> for Effects {
             .map(|(_, fx)| fx);
         if let Some(fx) = fx.as_mut() {
             fx.set_srgb_blend(f.srgb_blend());
-            fx.add_format(device, wgpu::TextureFormat::Rgba16Float);
+            fx.add_format(device, f.ui.layer_format());
             let frame = FxFrame {
                 viewport: [size.0, size.1],
                 scale: 1.0,

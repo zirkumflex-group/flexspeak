@@ -708,7 +708,7 @@ fn rail_entry(t: &Theme, session: &crate::ServerSession, active: bool) -> El {
         .label(name)
         .focusable(true)
         .cursor(rune::Cursor::Pointer)
-        .on_press_tx(send(Message::SwitchServer(session.id)))
+        .on_press(send(Message::SwitchServer(session.id)))
         .on_secondary_press({
             let id = session.id;
             move |s: &mut App, point: PointerPress, _: &mut Tx| {
@@ -784,7 +784,7 @@ fn server_rail(s: &App, t: &Theme, k: &Kit) -> El {
                     .focusable(true)
                     .cursor(rune::Cursor::Pointer)
                     .hover(t.wash(0.08))
-                    .on_press_tx(send(Message::OpenServerPicker))
+                    .on_press(send(Message::OpenServerPicker))
                     .child(icon(&icons::PLUS, 18.0).color(t.muted).a11y_hidden()),
             ),
         );
@@ -1283,7 +1283,7 @@ fn log_people(s: &App, t: &Theme, k: &Kit) -> El {
             .center_y()
             .radius(radius::ROW)
             .hover(t.wash(0.08))
-            .on_press_tx(send(message))
+            .on_press(send(message))
             .child(
                 text(name)
                     .font(ty::SMALL)
@@ -1662,7 +1662,7 @@ fn quick_share(s: &App, t: &Theme) -> Option<El> {
                 .press(t.wash(0.14))
                 .focusable(true)
                 .cursor(rune::Cursor::Pointer)
-                .on_press_tx(send(Message::QuickShare(source.clone())))
+                .on_press(send(Message::QuickShare(source.clone())))
                 .child(
                     icon(streams::quick_icon(source), 12.0)
                         .color(t.muted)
@@ -1907,7 +1907,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                         .cursor(rune::Cursor::Pointer)
                         .hover(t.wash(0.05))
                         .press(t.wash(0.09))
-                        .on_press_tx(send(Message::Join(id)))
+                        .on_press(send(Message::Join(id)))
                         .on_key(move |s: &mut App, key: &rune::KeyEvent, tx: &mut Tx| {
                             if key.key != rune::Key::Enter {
                                 return false;
@@ -1944,7 +1944,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                         .focusable(true)
                         .cursor(rune::Cursor::Pointer)
                         .hover(t.wash(0.06))
-                        .on_press_tx(send(Message::ToggleChannel(channel.id)))
+                        .on_press(send(Message::ToggleChannel(channel.id)))
                         .child(
                             icon(&icons::CHEVRON_RIGHT, 12.0)
                                 .color(t.faint)

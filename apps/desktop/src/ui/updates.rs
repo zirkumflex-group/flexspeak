@@ -412,7 +412,7 @@ fn earlier_toggle(t: &Theme, count: usize, open: bool) -> El {
         .press(t.wash(0.09))
         .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
         .motion(motion::QUICK)
-        .on_press_tx(|s: &mut App, _| s.ui.changelog_open = !s.ui.changelog_open)
+        .on_press(|s: &mut App| s.ui.changelog_open = !s.ui.changelog_open)
         .child(
             text("Earlier versions")
                 .font(ty::BODY)

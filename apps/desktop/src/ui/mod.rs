@@ -1311,12 +1311,13 @@ pub fn run(launch: Launch) {
             traffic_lights: Some((20.0, 19.0)),
             drag_regions: true,
         })
-        .window_options(rune::WindowOptions {
-            borderless: cfg!(windows),
-            visible: !hidden,
-            position: place.map(|place| (place.x, place.y)),
-            physical_size: place.map(|place| (place.width, place.height)),
-            ..Default::default()
+        .window_options({
+            let mut options = rune::WindowOptions::default()
+                .borderless(cfg!(windows))
+                .visible(!hidden);
+            options.position = place.map(|place| (place.x, place.y));
+            options.physical_size = place.map(|place| (place.width, place.height));
+            options
         })
         .compositor(fx::Effects::default())
         .keep_running()
@@ -1419,7 +1420,7 @@ fn window_controls(s: &App, t: &Theme) -> El {
                         .color(t.text)
                         .a11y_hidden(),
                 )
-                .on_press_tx(|_: &mut App, _| crate::window_icon::minimize()),
+                .on_press(|_: &mut App| crate::window_icon::minimize()),
         )
         .child(
             control(
@@ -1442,7 +1443,7 @@ fn window_controls(s: &App, t: &Theme) -> El {
                 .color(t.text)
                 .a11y_hidden(),
             )
-            .on_press_tx(|_: &mut App, _| crate::window_icon::toggle_maximized()),
+            .on_press(|_: &mut App| crate::window_icon::toggle_maximized()),
         )
         .child(
             control("window-close", "Close Flexspeak")
@@ -1450,6 +1451,6 @@ fn window_controls(s: &App, t: &Theme) -> El {
                 .press(theme::rgb(0xc42b1c).alpha(0.9))
                 .on_hover_change(|s: &mut App, hovering, _| s.ui.close_hover = hovering)
                 .child(icon(&icons::CAPTION_CLOSE, 10.0).color(glyph).a11y_hidden())
-                .on_press_tx(send(Message::Close)),
+                .on_press(send(Message::Close)),
         )
 }
