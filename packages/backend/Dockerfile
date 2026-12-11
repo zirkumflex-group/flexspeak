@@ -2,7 +2,7 @@
 #   docker build -f packages/backend/Dockerfile -t flexspeak-backend .
 
 # The same Rust as rust-toolchain.toml, so the image builds what CI checks.
-FROM rust:1.99.1-trixie AS build
+FROM rust:1.100.1-trixie AS build
 WORKDIR /src
 
 # Dependencies first, against a stand-in for the server's code, so changing only the server

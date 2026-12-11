@@ -2,7 +2,7 @@
 name = "flexspeak-ios"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 description = "The Flexspeak voice session, for the SwiftUI iOS app"
 publish = false
 
