@@ -10,7 +10,9 @@ if [ "$CONFIGURATION" = "Release" ]; then profile=release; flag=--release; else 
 # The library (rust/) is a member of the workspace at the repository root, which holds `target/`.
 cd "$SRCROOT/../.."
 # A clean environment: Xcode's SDK settings break Cargo's host and C dependency builds.
-env -i HOME="$HOME" PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin" \
+# Cargo is in ~/.cargo/bin from rustup's own installer, and in /opt/homebrew/opt/rustup/bin
+# from Homebrew's rustup, as on GitHub's macOS runners.
+env -i HOME="$HOME" PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/bin:/bin" \
   CMAKE_POLICY_VERSION_MINIMUM=3.5 \
   IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}" \
   cargo build --locked -p flexspeak-ios --target "$target" $flag
