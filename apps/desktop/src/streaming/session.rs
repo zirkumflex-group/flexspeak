@@ -1035,7 +1035,10 @@ impl Session {
                         .take(256)
                         .collect();
                 }
-                self.emit(Event::Stats { generation, stats });
+                self.emit(Event::Stats {
+                    generation,
+                    stats: *stats,
+                });
             }
             Some(rtc::Output::Failed(error)) => {
                 self.stop_one(connection, generation, Phase::Failed, &error)

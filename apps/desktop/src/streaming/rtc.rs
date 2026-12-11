@@ -12,7 +12,8 @@ pub enum Output {
     Signal(Value),
     TransportConnected,
     Playing,
-    Stats(Stats),
+    /// Once a second; boxed, as it is far larger than the rest.
+    Stats(Box<Stats>),
     Failed(String),
 }
 
@@ -333,7 +334,8 @@ mod native {
                             }
                             summary.audio = audio_packets > last_audio_packets;
                             last_audio_packets = audio_packets;
-                            let _ = output.try_send(Output::Stats(summary));
+                            summary.shown_frames = surface.presented();
+                            let _ = output.try_send(Output::Stats(Box::new(summary)));
                         }
                     }
                 }
@@ -620,7 +622,7 @@ mod native {
                                     if answered { add_candidate(&pc, candidate).await; } else { pending.push(candidate); }
                                 }
                             },
-                            Some(Output::Stats(stats)) => { decoded = stats.decoded_frames; final_stats = stats; },
+                            Some(Output::Stats(stats)) => { decoded = stats.decoded_frames; final_stats = *stats; },
                             Some(Output::Failed(error)) => bail!("{error}"),
                             Some(_) => {},
                             None => bail!("Receiver exited before video was validated"),

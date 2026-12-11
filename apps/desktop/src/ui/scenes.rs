@@ -5369,6 +5369,50 @@ mod tests {
         assert!(!peek.open(now));
     }
 
+    /// Rune paints a wake only when the poll asks for something. A decoder's new picture of
+    /// the same shape changes no view, so the poll has to ask for the frame that shows it.
+    #[test]
+    fn a_new_picture_on_screen_asks_for_the_next_frame() {
+        let mut rt = runtime(watching, (1400.0, 900.0));
+        rt.poll = Some(super::super::poll);
+        // Only the pictures wake the window here.
+        rt.state.next_usage_tick = Instant::now() + Duration::from_secs(3600);
+        settle(&mut rt);
+        let away = |rt: &Runtime<App>| rt.wake_deadline().map(|at| at - rt.clock());
+        assert!(
+            away(&rt).is_some_and(|after| after > 60.0),
+            "at rest nothing is due: {:?}",
+            away(&rt)
+        );
+        let (slot, generation) = {
+            let watch = &rt.state.server().streaming.watching[0];
+            (watch.slot, watch.generation)
+        };
+        let surface = rt.state.server().streaming.surfaces.get(slot).clone();
+        surface.publish(generation, demo_picture(slot), 0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            away(&rt).is_some_and(|after| after <= 0.0),
+            "a new picture asks for the next frame: {:?}",
+            away(&rt)
+        );
+        settle(&mut rt);
+        assert!(
+            away(&rt).is_some_and(|after| after > 60.0),
+            "once it is shown, nothing more: {:?}",
+            away(&rt)
+        );
+        // A picture nothing draws asks for no frame.
+        surface.set_shown(false);
+        surface.publish(generation, demo_picture(slot), 0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            away(&rt).is_some_and(|after| after > 60.0),
+            "an unseen picture waits: {:?}",
+            away(&rt)
+        );
+    }
+
     #[test]
     fn one_server_hides_the_rail_and_a_second_brings_it_back() {
         let mut rt = runtime(connected_quiet, (900.0, 790.0));

@@ -950,9 +950,15 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     .flatten()
     .fold(s.next_usage_tick, Instant::min);
     tx.wake_after(wake.saturating_duration_since(now));
+    let synced = s.server_mut().streaming.sync_frame();
     // Under Statistics streams keep running unseen; their frames don't redraw the window.
-    if s.server_mut().streaming.sync_frame() && s.tab == Tab::Home {
+    if synced.reshaped && s.tab == Tab::Home {
         changed = true;
+    }
+    // A new picture of the same shape changes no view. Rune skips painting a wake whose poll
+    // asks for nothing, so ask for the next frame: it uploads the picture without a rebuild.
+    if synced.fresh && !unseen {
+        tx.wake_after(Duration::ZERO);
     }
     changed |= s.ui.rail_peek.expired(now);
     // Back on screen, one frame shows everything that changed meanwhile.
