@@ -34,7 +34,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # The video compositor and rune-fx need wgpu's types; the same version and features Rune already builds.
 # Cargo.lock holds wgpu, wgpu-core, wgpu-types and wgpu-naga-bridge at 30.0.1, the release Rune's
 # own lock file and its patched wgpu-hal and naga are on; after `cargo update`, put them back with
-# `cargo update -p <crate> --precise 30.0.1`.
+# `cargo update -p <crate> --precise 30.0.1`, and the wgpu-core-deps-* crates on the versions
+# Rune's lock file has (30.0.1; wgpu-core-deps-emscripten 30.0.2).
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
 rubato = { version = "5.0.1", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
