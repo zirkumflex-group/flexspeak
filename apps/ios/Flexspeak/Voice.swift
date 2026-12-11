@@ -498,8 +498,12 @@ final class Voice {
             status = event.text ?? ""
         case "connected":
             audioDescription = event.text ?? ""
-            muted = true
-            deafened = false
+            // A new session starts muted. A connection the session brought back by itself keeps
+            // the microphone as it was, and so must the buttons, or they show muted while it talks.
+            if phase != .connected {
+                muted = true
+                deafened = false
+            }
             phase = .connected
             if reconnecting {
                 reconnecting = false

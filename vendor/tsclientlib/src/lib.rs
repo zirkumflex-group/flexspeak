@@ -30,10 +30,11 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::prelude::*;
 use futures::prelude::*;
+use rand::RngExt;
 use thiserror::Error;
 use time::OffsetDateTime;
 use tokio::io::AsyncWriteExt;
@@ -172,16 +173,38 @@ fn temporary_disconnect(error: &client::Error) -> Option<TemporaryDisconnectReas
 }
 
 /// How long each reconnect attempt waits before sending its first packet. Later attempts keep
-/// the last delay.
-const RECONNECT_DELAYS: [Duration; 4] = [
+/// the last delay: a server that stays down is asked less and less often, and once a minute
+/// from about three minutes on, so a long outage costs a few packets a minute.
+const RECONNECT_DELAYS: [Duration; 11] = [
 	Duration::from_secs(1),
 	Duration::from_secs(2),
 	Duration::from_secs(5),
 	Duration::from_secs(10),
+	Duration::from_secs(10),
+	Duration::from_secs(10),
+	Duration::from_secs(15),
+	Duration::from_secs(20),
+	Duration::from_secs(30),
+	Duration::from_secs(45),
+	Duration::from_secs(60),
 ];
+
+/// Where the delays start for a server that stopped answering or shut down: a restart takes a
+/// few seconds, and asking sooner only adds packets.
+const SERVER_DOWN_STEP: usize = 3;
+
+/// A connection that held this long counts as back: when it drops again, the delays start over
+/// instead of going on from where the last reconnect got through.
+const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 
 fn reconnect_delay(step: usize) -> Duration {
 	RECONNECT_DELAYS[step.min(RECONNECT_DELAYS.len() - 1)]
+}
+
+/// The delay of `step` and up to a quarter more, so the clients a server restart sent away
+/// don't all come back in the same instant.
+fn reconnect_wait(step: usize) -> Duration {
+	reconnect_delay(step).mul_f64(1.0 + rand::rng().random_range(0.0..0.25))
 }
 
 fn next_reconnect_step(step: usize) -> usize {
@@ -190,35 +213,62 @@ fn next_reconnect_step(step: usize) -> usize {
 
 /// Where the reconnect delays start. When our own network refused packets, the server is most
 /// likely fine and a new socket works at once. When the server stopped answering or shut down,
-/// trying again right away only adds packets, so start at the longest delay.
-fn first_reconnect_step(reason: TemporaryDisconnectReason) -> usize {
-	match reason {
-		TemporaryDisconnectReason::Network(_) | TemporaryDisconnectReason::Requested => 0,
+/// trying again right away only adds packets.
+///
+/// `previous` is the step the last reconnect got through at, when the connection it made lasted
+/// less than [`STABLE_CONNECTION`]: a server that keeps falling over is asked less often each
+/// time, rather than every few seconds forever. A reconnect asked for starts at once.
+fn first_reconnect_step(reason: TemporaryDisconnectReason, previous: Option<usize>) -> usize {
+	let start = match reason {
+		TemporaryDisconnectReason::Requested => return 0,
+		TemporaryDisconnectReason::Network(_) => 0,
 		TemporaryDisconnectReason::Timeout(_) | TemporaryDisconnectReason::Serverstop => {
-			RECONNECT_DELAYS.len() - 1
+			SERVER_DOWN_STEP
 		}
+	};
+	previous.map_or(start, |step| start.max(next_reconnect_step(step)))
+}
+
+/// Whether a failed reconnect attempt should be tried again. It is, unless the server turned us
+/// away on purpose or the attempt can't work as it is. While a server restarts it can answer
+/// with silence, a closed connection or "booting" before it takes clients again, and while the
+/// internet is down there is no name resolution, no socket or a refused send.
+fn retry_reconnect(error: &Error) -> bool {
+	match error {
+		Error::ConnectTs(error) => !matches!(
+			error,
+			TsError::ServerInvalidPassword | TsError::ConnectFailedBanned | TsError::BanFlooding
+		),
+		// Every address failed. None at all is what DNS answers while the internet is down.
+		Error::ConnectFailed { errors, .. } => errors.iter().all(retry_reconnect),
+		// The server is another one now, or our identity can't be made to fit.
+		Error::ServerUidMismatch(_)
+		| Error::IdentityCreate(_)
+		| Error::IdentityLevel(_)
+		| Error::IdentityLevelCorrupted { .. }
+		| Error::IdentityLevelIncreaseFailedThread => false,
+		_ => true,
 	}
 }
 
-/// Whether a failed reconnect attempt should be tried again: the server did not answer, or the
-/// network was not usable yet (no socket, no name resolution, a refused send).
-fn retry_reconnect(error: &Error) -> bool {
-	match error {
-		Error::ResolveAddress(_) => true,
-		// The name resolved to no address at all: while the internet is down, DNS answers
-		// nothing rather than an error. Only reconnects get here, so a mistyped address on the
-		// first connect still fails at once.
-		Error::ConnectFailed { errors, .. } if errors.is_empty() => true,
-		Error::ConnectFailed { errors, .. } => errors.iter().any(|error| {
-			matches!(
-				error,
-				Error::Io(_)
-					| Error::Connect(client::Error::TsProto(
-						tsproto::Error::Timeout(_) | tsproto::Error::Network(_)
-					))
-			)
-		}),
-		_ => false,
+/// Replaces what was queued from a lost connection with the news that it was lost and how long
+/// until the next attempt, then the audio it no longer allows. Whatever was queued described the
+/// lost connection: a consumer reading it would look for a state that is gone.
+fn lost_items(
+	queue: &mut VecDeque<Result<StreamItem>>,
+	reason: TemporaryDisconnectReason,
+	delay: Duration,
+	could_send: bool,
+	could_receive: bool,
+) {
+	queue.clear();
+	queue.push_back(Ok(StreamItem::DisconnectedTemporarily(reason)));
+	queue.push_back(Ok(StreamItem::NextReconnect { delay, failed: None }));
+	if could_send {
+		queue.push_back(Ok(StreamItem::AudioChange(AudioEvent::CanSendAudio(false))));
+	}
+	if could_receive {
+		queue.push_back(Ok(StreamItem::AudioChange(AudioEvent::CanReceiveAudio(false))));
 	}
 }
 
@@ -305,7 +355,15 @@ pub enum StreamItem {
 	IdentityLevelIncreased,
 	/// The connection timed out or the server shut down. The connection will be
 	/// rebuilt automatically.
+	///
+	/// Nothing queued from the lost connection comes after it: the next items are a
+	/// [`NextReconnect`](Self::NextReconnect) and the audio changes the loss brought.
 	DisconnectedTemporarily(TemporaryDisconnectReason),
+	/// A reconnect waits `delay` before its next attempt, after the attempt before it failed with
+	/// `failed`, if one did. It follows every [`DisconnectedTemporarily`](Self::DisconnectedTemporarily)
+	/// and every failed attempt, and comes with no delay when [`Connection::reconnect`] cut a wait
+	/// short.
+	NextReconnect { delay: Duration, failed: Option<Error> },
 	/// The result of sending a message.
 	///
 	/// The [`MessageHandle`] is the return value of [`OutCommandExt::send_with_result`].
@@ -347,6 +405,11 @@ pub struct Connection {
 	span: Span,
 	options: ConnectOptions,
 	stream_items: VecDeque<Result<StreamItem>>,
+	/// When the connection that is up was made, and the reconnect step it got through at
+	/// (`None` for the first connect).
+	connected: Option<(Instant, Option<usize>)>,
+	/// When the reconnect that is waiting sends its first packet.
+	retry_at: Option<Instant>,
 }
 
 struct ConnectedConnection {
@@ -376,6 +439,8 @@ enum ConnectionState {
 		/// We get the improved identity here.
 		recv: oneshot::Receiver<Identity>,
 		state: Arc<Mutex<IdentityIncreaseLevelState>>,
+		/// The reconnect step it interrupted, so the attempt after it is still a reconnect.
+		reconnect: Option<usize>,
 	},
 	Connected {
 		con: ConnectedConnection,
@@ -529,16 +594,14 @@ impl Connection {
 		EventStream(self)
 	}
 
-	/// Connect to a server.
-	///
-	/// A reconnect first waits the delay of its step in [`RECONNECT_DELAYS`], so it does not spam
-	/// packets while the internet or the server is down.
+	/// Connect to a server after `delay`: a reconnect waits, so it does not spam packets while the
+	/// internet or the server is down.
 	async fn connect(
 		options: ConnectOptions,
-		reconnect: Option<usize>,
+		delay: Duration,
 	) -> Result<(client::Client, data::Connection)> {
-		if let Some(step) = reconnect {
-			tokio::time::sleep(reconnect_delay(step)).await;
+		if !delay.is_zero() {
+			tokio::time::sleep(delay).await;
 		}
 
 		let resolved = match &options.address {
@@ -717,8 +780,8 @@ impl Connection {
 	}
 
 	/// If this returns `None`, the level was increased and we should try
-	/// connecting again.
-	fn increase_identity_level(&mut self, needed: u8) -> Result<()> {
+	/// connecting again. `reconnect` is the reconnect step the attempt that asked for it was at.
+	fn increase_identity_level(&mut self, needed: u8, reconnect: Option<usize>) -> Result<()> {
 		if needed > 20 {
 			return Err(Error::IdentityLevel(needed));
 		}
@@ -741,8 +804,36 @@ impl Connection {
 			let _ = send.send(identity);
 		});
 
-		self.state = ConnectionState::IdentityLevelIncreasing { recv, state };
+		self.state = ConnectionState::IdentityLevelIncreasing { recv, state, reconnect };
 		Ok(())
+	}
+
+	/// Makes the attempt of reconnect step `step`, after `delay`.
+	fn schedule_reconnect(&mut self, step: usize, delay: Duration) {
+		let fut = Self::connect(self.options.clone(), delay);
+		self.state = ConnectionState::Connecting(Box::pin(fut.in_current_span()), Some(step));
+		self.retry_at = Some(Instant::now() + delay);
+	}
+
+	/// The connection is lost and a new one is on its way: the first thing the event stream
+	/// yields is that it was lost, and nothing queued from it comes after. Returns how long the
+	/// first attempt waits.
+	fn lose_connection(
+		&mut self,
+		reason: TemporaryDisconnectReason,
+		could_send: bool,
+		could_receive: bool,
+	) -> Duration {
+		let previous = self
+			.connected
+			.take()
+			.filter(|(at, _)| at.elapsed() < STABLE_CONNECTION)
+			.and_then(|(_, step)| step);
+		let step = first_reconnect_step(reason, previous);
+		let delay = reconnect_wait(step);
+		self.schedule_reconnect(step, delay);
+		lost_items(&mut self.stream_items, reason, delay, could_send, could_receive);
+		delay
 	}
 
 	/// Adds a `return_code` to the command and returns if the corresponding
@@ -1019,34 +1110,40 @@ impl Connection {
 	/// as far as that one packet gets there, so it doesn't keep showing us twice.
 	///
 	/// Yields [`StreamItem::DisconnectedTemporarily`] with
-	/// [`TemporaryDisconnectReason::Requested`]. Does nothing unless connected.
+	/// [`TemporaryDisconnectReason::Requested`]. While a reconnect waits for its next attempt,
+	/// makes that attempt now instead and yields a [`StreamItem::NextReconnect`] with no delay.
+	/// Does nothing otherwise: during a first connect, or while an attempt is under way.
 	pub fn reconnect(&mut self) {
-		let ConnectionState::Connected { con, book } = &mut self.state else {
-			return;
-		};
-		let can_send = Self::intern_can_send_audio(book, &self.options);
-		let can_receive = Self::intern_can_receive_audio(book, &self.options);
-		let packet = book.disconnect(DisconnectOptions::new());
-		if con.client.send_packet(packet.into_packet()).is_ok() {
-			// Give the packet one chance to leave before the socket closes.
-			let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-			let _ = con.client.poll_next_unpin(&mut cx);
+		match &mut self.state {
+			ConnectionState::Connected { con, book } => {
+				let could_send = Self::intern_can_send_audio(book, &self.options);
+				let could_receive = Self::intern_can_receive_audio(book, &self.options);
+				let packet = book.disconnect(DisconnectOptions::new());
+				if con.client.send_packet(packet.into_packet()).is_ok() {
+					// Give the packet one chance to leave before the socket closes.
+					let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+					let _ = con.client.poll_next_unpin(&mut cx);
+				}
+				let delay = self.lose_connection(
+					TemporaryDisconnectReason::Requested,
+					could_send,
+					could_receive,
+				);
+				info!(retry_in = ?delay, "Reconnecting on request");
+			}
+			ConnectionState::Connecting(_, Some(step))
+				if self.retry_at.is_some_and(|at| at > Instant::now()) =>
+			{
+				let step = *step;
+				info!("Reconnecting now instead of after the wait");
+				self.schedule_reconnect(step, Duration::ZERO);
+				self.stream_items.push_back(Ok(StreamItem::NextReconnect {
+					delay: Duration::ZERO,
+					failed: None,
+				}));
+			}
+			_ => {}
 		}
-		info!("Reconnecting on request");
-		let step = first_reconnect_step(TemporaryDisconnectReason::Requested);
-		let fut = Self::connect(self.options.clone(), Some(step));
-		self.state = ConnectionState::Connecting(Box::pin(fut.in_current_span()), Some(step));
-		if can_send {
-			self.stream_items
-				.push_back(Ok(StreamItem::AudioChange(AudioEvent::CanSendAudio(false))));
-		}
-		if can_receive {
-			self.stream_items
-				.push_back(Ok(StreamItem::AudioChange(AudioEvent::CanReceiveAudio(false))));
-		}
-		self.stream_items.push_back(Ok(StreamItem::DisconnectedTemporarily(
-			TemporaryDisconnectReason::Requested,
-		)));
 	}
 
 	/// Send audio to the server.
@@ -1271,7 +1368,8 @@ impl Connection {
 			ConnectionState::Connecting(fut, reconnect) => match fut.poll_unpin(cx) {
 				Poll::Pending => Poll::Pending,
 				Poll::Ready(Err(Error::IdentityLevel(level))) => {
-					if let Err(e) = self.increase_identity_level(level) {
+					let reconnect = *reconnect;
+					if let Err(e) = self.increase_identity_level(level, reconnect) {
 						return Poll::Ready(Some(Err(e)));
 					}
 					Poll::Ready(Some(Ok(StreamItem::IdentityLevelIncreasing(level))))
@@ -1280,16 +1378,23 @@ impl Connection {
 					if let Some(step) = *reconnect {
 						if retry_reconnect(&e) {
 							let next = next_reconnect_step(step);
-							info!(error = %e, retry_in = ?reconnect_delay(next), "Reconnect failed, trying again");
-							let fut =
-								Self::connect(self.options.clone(), Some(next)).in_current_span();
-							self.state = ConnectionState::Connecting(Box::pin(fut), Some(next));
-							return self.poll_next(cx);
+							let delay = reconnect_wait(next);
+							// A warning, as the drop was, so the app's log has the server's own
+							// words: at most one line a minute once the waits are long.
+							warn!(error = %e, retry_in = ?delay, "Reconnect failed, trying again");
+							self.schedule_reconnect(next, delay);
+							return Poll::Ready(Some(Ok(StreamItem::NextReconnect {
+								delay,
+								failed: Some(e),
+							})));
 						}
 					}
+					self.retry_at = None;
 					Poll::Ready(Some(Err(e)))
 				}
 				Poll::Ready(Ok((client, book))) => {
+					self.connected = Some((Instant::now(), *reconnect));
+					self.retry_at = None;
 					let con = ConnectedConnection {
 						client,
 						cur_return_code: 0,
@@ -1317,18 +1422,22 @@ impl Connection {
 					]))))
 				}
 			},
-			ConnectionState::IdentityLevelIncreasing { recv, .. } => match recv.poll_unpin(cx) {
-				Poll::Pending => Poll::Pending,
-				Poll::Ready(Err(_)) => {
-					Poll::Ready(Some(Err(Error::IdentityLevelIncreaseFailedThread)))
+			ConnectionState::IdentityLevelIncreasing { recv, reconnect, .. } => {
+				match recv.poll_unpin(cx) {
+					Poll::Pending => Poll::Pending,
+					Poll::Ready(Err(_)) => {
+						Poll::Ready(Some(Err(Error::IdentityLevelIncreaseFailedThread)))
+					}
+					Poll::Ready(Ok(identity)) => {
+						let reconnect = *reconnect;
+						self.options.identity = Some(identity);
+						let fut = Self::connect(self.options.clone(), Duration::ZERO);
+						self.state =
+							ConnectionState::Connecting(Box::pin(fut.in_current_span()), reconnect);
+						Poll::Ready(Some(Ok(StreamItem::IdentityLevelIncreased)))
+					}
 				}
-				Poll::Ready(Ok(identity)) => {
-					self.options.identity = Some(identity);
-					let fut = Self::connect(self.options.clone(), None);
-					self.state = ConnectionState::Connecting(Box::pin(fut.in_current_span()), None);
-					Poll::Ready(Some(Ok(StreamItem::IdentityLevelIncreased)))
-				}
-			},
+			}
 			ConnectionState::Connected { con, book } => match loop {
 				match con.client.poll_next_unpin(cx) {
 					Poll::Pending => break Poll::Pending,
@@ -1344,16 +1453,11 @@ impl Connection {
 
 						if let Some(reason) = temporary_disconnect(&e) {
 							// Reconnect on a timeout or a network error
-							let step = first_reconnect_step(reason);
-							warn!(error = %e, retry_in = ?reconnect_delay(step), "Connection failed, reconnecting");
-							let fut = Self::connect(self.options.clone(), Some(step));
-							self.state = ConnectionState::Connecting(
-								Box::pin(fut.in_current_span()),
-								Some(step),
-							);
-							return Poll::Ready(Some(Ok(StreamItem::DisconnectedTemporarily(
-								reason,
-							))));
+							let could_send = Self::intern_can_send_audio(book, &self.options);
+							let could_receive = Self::intern_can_receive_audio(book, &self.options);
+							let delay = self.lose_connection(reason, could_send, could_receive);
+							warn!(error = %e, retry_in = ?delay, "Connection failed, reconnecting");
+							return Poll::Ready(self.stream_items.pop_front());
 						} else {
 							break Poll::Ready(Some(Err(Error::ConnectionFailed(e))));
 						}
@@ -1397,26 +1501,12 @@ impl Connection {
 								&mut self.options,
 								cmd,
 							) {
-								let step = first_reconnect_step(reason);
-								warn!(retry_in = ?reconnect_delay(step), "Server shut down, reconnecting");
-								let fut = Self::connect(self.options.clone(), Some(step));
-								self.state = ConnectionState::Connecting(
-									Box::pin(fut.in_current_span()),
-									Some(step),
-								);
-								if prev_can_send {
-									self.stream_items.push_back(Ok(StreamItem::AudioChange(
-										AudioEvent::CanSendAudio(false),
-									)));
-								}
-								if prev_can_receive {
-									self.stream_items.push_back(Ok(StreamItem::AudioChange(
-										AudioEvent::CanReceiveAudio(false),
-									)));
-								}
-								self.stream_items
-									.push_back(Ok(StreamItem::DisconnectedTemporarily(reason)));
-								return Poll::Ready(Some(self.stream_items.pop_front().unwrap()));
+								// What the shutdown queued (our own client leaving, everyone
+								// else's) went with it.
+								let delay =
+									self.lose_connection(reason, prev_can_send, prev_can_receive);
+								warn!(retry_in = ?delay, "Server shut down, reconnecting");
+								return Poll::Ready(self.stream_items.pop_front());
 							}
 
 							let new_can_send = Self::intern_can_send_audio(book, &self.options);
@@ -1995,13 +2085,15 @@ impl ConnectOptions {
 		}));
 
 		// Try all addresses
-		let fut = Connection::connect(self.clone(), None);
+		let fut = Connection::connect(self.clone(), Duration::ZERO);
 
 		Ok(Connection {
 			state: ConnectionState::Connecting(Box::pin(fut.in_current_span()), None),
 			span: span.exit(),
 			options: self,
 			stream_items,
+			connected: None,
+			retry_at: None,
 		})
 	}
 

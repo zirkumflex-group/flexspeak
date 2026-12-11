@@ -18,7 +18,7 @@ Flexspeak is a native Rust desktop client for TeamSpeak voice servers. The UI us
 - A Statistics page with CPU and RAM history, connection metrics, on-demand traces and a memory breakdown, and connection health and resource readings in the footer. See [statistics](statistics.md).
 - Notices for connection, audio, command and streaming problems, with duplicate suppression and adaptive server-command pacing. See [error handling](error-handling.md).
 - A release opened from Downloads, a disk image or an unpacked ZIP offers to **install itself**, so updates replace the installed copy, and in-app updates from GitHub Releases. See [releases](releases.md#installing-from-a-download).
-- A persistent local TeamSpeak identity. Temporary network interruptions use the protocol library's reconnect behavior.
+- A persistent local TeamSpeak identity. A dropped connection comes back by itself, after a server restart too, asking less often while the server stays away. See [lost connections](error-handling.md#lost-connections).
 
 The prefilled server address is `ts.zirkumflex.io`; it stays editable. The microphone starts muted on every connection. Audio effects default to off. See [audio controls and platform limits](controls-and-settings.md#audio-processing-options).
 

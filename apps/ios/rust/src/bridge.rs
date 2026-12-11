@@ -523,6 +523,11 @@ fn stream(stream: &StreamInfo) -> Value {
 fn encode(event: Event) -> Value {
     match event {
         Event::Status(text) => json!({ "type": "status", "text": text }),
+        Event::Reconnecting { wait, cause } => json!({
+            "type": "reconnecting",
+            "waitMs": u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            "text": cause.sentence(),
+        }),
         Event::Connected(audio) => json!({ "type": "connected", "text": audio }),
         Event::State(state) => snapshot(&state),
         Event::Activity(list) => json!({

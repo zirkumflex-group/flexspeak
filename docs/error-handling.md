@@ -11,6 +11,20 @@ Problems show as notice cards stacked under the title bar (`apps/desktop/src/ui/
 - While Settings is open the cards sit in the bottom corner, clear of its header.
 - Missing/stale peer telemetry and unsupported-platform capabilities remain status and tooltip information, not notices.
 
+## Lost connections
+
+A connection that drops keeps its window: the last known channels and chat stay, dimmed, under one strip that says Connection lost, why (the server shut down, is restarting, isn't answering, is full; the network or the server's address is unreachable), and when it is tried next, with Try Now and Disconnect. The drop plays its sound once and adds one line to the server log; the attempts after it add no card, sound or line, and Reconnected says when one gets through. Mute and deafen changes made meanwhile apply once it's back.
+
+The protocol library schedules the attempts on its own (`vendor/tsclientlib`, `RECONNECT_DELAYS`), for as long as it takes:
+
+- After a server shutdown or a server that stopped answering, the first try waits 10 s, then 10, 10, 15, 20, 30 and 45 s, then once a minute. After the network refused a packet it starts at 1 s.
+- Each wait is up to a quarter longer at random, so everyone a restart dropped doesn't come back in the same second.
+- A connection that drops again within a minute of coming back carries on up the ladder instead of starting over.
+- A server that answers it is starting, stopping or full is asked again later. A wrong password, a ban or a server whose identity changed ends it with the usual card, since asking again can't help.
+- Try Now skips the wait. Reconnect now, in the Connection unstable band, drops a connection that has gone quiet and tries a new one after a second, with nothing to explain on the strip but "Reconnecting…".
+
+Only a connection that was up retries indefinitely. A first connect that gets nowhere still gives up after 40 seconds with a card.
+
 ## Audio buffer glitches
 
 CPAL's `ErrorKind::Xrun` reports a buffer underrun/overrun while the audio stream continues. On Windows, WASAPI emits it for a capture-buffer discontinuity. Input and output callbacks keep `Xrun` out of the fatal-error queue, so a glitch does not stop the voice session or local microphone test with **Audio unavailable**. Repeated glitches cannot fill that queue or crowd out a later device failure. Device removal, stream invalidation, permission errors and other failures still use the existing stop/error path. This prevents a recoverable glitch from disconnecting the session; it does not eliminate audio dropouts caused by device or scheduling delays. See [CPAL's error categories](https://docs.rs/cpal/0.18.2/cpal/enum.ErrorKind.html#variant.Xrun).

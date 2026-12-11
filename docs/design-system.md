@@ -90,7 +90,7 @@ Springs, not curves: `QUICK` (0.22 s) for hover, `SETTLE` (0.38 s, slight bounce
 - Pages swap with a short cross-fade.
 - The saved-server card fades in on launch.
 - The search field's liquid-metal ring flows while Settings is open, so the window keeps drawing only then; under Reduce Motion it rests on one pose.
-- Pulsing dots mark work in progress: connecting, pending server audio, live streams, recording.
+- Pulsing dots mark work in progress: connecting, pending server audio, live streams, recording. A dropped server's dot pulses only while an attempt to reach it is under way; between attempts it holds still and the strip counts down on the 1 s tick, so a server that stays away for hours doesn't keep the window drawing.
 - Members, stream rows, viewer requests and peer details fade in and out as they appear and leave.
 
 Idle windows draw nothing; only the 1 s usage tick and pulse loops (sampled at 12 fps, shown only for short-lived work) request frames.
