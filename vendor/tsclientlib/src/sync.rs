@@ -254,6 +254,8 @@ impl Stream for SyncConnection {
 						StreamItem::DisconnectedTemporarily(reason) => {
 							SyncStreamItem::DisconnectedTemporarily(reason)
 						}
+						// Its wait and its failures stay inside the reconnect here.
+						StreamItem::NextReconnect { .. } => continue,
 						StreamItem::MessageResult(handle, res) => {
 							if let Some(send) = self.commands.remove(&handle) {
 								let _ = send.send(res.map_err(|e| e.into()));

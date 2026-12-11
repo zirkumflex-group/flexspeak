@@ -831,9 +831,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         let resources = footer::resources(s);
         let connection = s.footer_connection_status();
         let old_style = style(s);
-        // Histories and time-dependent member health remain visible on these pages.
+        // Histories and time-dependent member health remain visible on these pages, and so does
+        // the countdown to a dropped server's next try.
         let ticking_view = s.tab == Tab::Statistics
             || (s.server().connected && (!s.footer_hidden || s.tab == Tab::Home))
+            || (s.server().outage.is_some()
+                && !s.server().connected
+                && matches!(s.tab, Tab::Home | Tab::Monster))
             || s.onboarding.is_some()
             || s.settings_page.is_some()
             || s.recording.is_some();

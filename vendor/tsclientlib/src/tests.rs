@@ -89,10 +89,11 @@ fn reconnect_retries_while_the_network_is_unusable() {
 	assert!(crate::retry_reconnect(&failed(crate::Error::Connect(
 		tsproto::client::Error::TsProto(tsproto::Error::Timeout("init"))
 	))));
-	// The server answered and refused: retrying would not change that.
-	assert!(!crate::retry_reconnect(&failed(crate::Error::Connect(
+	// A server going down or coming up closes the connection or never sends initserver.
+	assert!(crate::retry_reconnect(&failed(crate::Error::Connect(
 		tsproto::client::Error::ConnectionEnd
 	))));
+	assert!(crate::retry_reconnect(&failed(crate::Error::InitserverTimeout)));
 	// The name resolved to nothing, as DNS does while the internet is down: try again.
 	assert!(crate::retry_reconnect(&crate::Error::ConnectFailed {
 		address: "server".into(),
@@ -101,19 +102,52 @@ fn reconnect_retries_while_the_network_is_unusable() {
 }
 
 #[test]
+fn reconnect_retries_a_server_that_is_restarting_but_not_one_that_turned_us_away() {
+	use crate::TsError;
+	for answer in [
+		TsError::ServerIsBooting,
+		TsError::ServerIsNotRunning,
+		TsError::ServerIsShuttingDown,
+		TsError::AccountingNotStarted,
+		TsError::ServerMaxclientsReached,
+		// The connection we lost is still there until the server notices.
+		TsError::ClientTooManyClonesConnected,
+	] {
+		assert!(crate::retry_reconnect(&crate::Error::ConnectTs(answer)), "{:?}", answer);
+	}
+	for answer in
+		[TsError::ServerInvalidPassword, TsError::ConnectFailedBanned, TsError::BanFlooding]
+	{
+		assert!(!crate::retry_reconnect(&crate::Error::ConnectTs(answer)), "{:?}", answer);
+	}
+	assert!(!crate::retry_reconnect(&crate::Error::IdentityLevelCorrupted { needed: 9, have: 9 }));
+	// One address refusing on purpose is enough to stop.
+	assert!(!crate::retry_reconnect(&crate::Error::ConnectFailed {
+		address: "server".into(),
+		errors: vec![
+			crate::Error::InitserverTimeout,
+			crate::Error::ConnectTs(TsError::ServerInvalidPassword)
+		],
+	}));
+}
+
+fn ladder(start: usize, steps: usize) -> Vec<u64> {
+	std::iter::successors(Some(start), |&step| Some(crate::next_reconnect_step(step)))
+		.take(steps)
+		.map(crate::reconnect_delay)
+		.map(|delay| delay.as_secs())
+		.collect()
+}
+
+#[test]
 fn reconnect_waits_less_when_our_own_network_refused() {
 	use std::time::Duration;
-	let network = crate::first_reconnect_step(crate::TemporaryDisconnectReason::Network(
-		std::io::ErrorKind::Other,
-	));
+	let network = crate::first_reconnect_step(
+		crate::TemporaryDisconnectReason::Network(std::io::ErrorKind::Other),
+		None,
+	);
 	assert_eq!(crate::reconnect_delay(network), Duration::from_secs(1));
-	let delays: Vec<_> =
-		std::iter::successors(Some(network), |&step| Some(crate::next_reconnect_step(step)))
-			.take(6)
-			.map(crate::reconnect_delay)
-			.map(|delay| delay.as_secs())
-			.collect();
-	assert_eq!(delays, [1, 2, 5, 10, 10, 10]);
+	assert_eq!(ladder(network, 6), [1, 2, 5, 10, 10, 10]);
 
 	// The server not answering or shutting down keeps the old 10 seconds.
 	for reason in [
@@ -121,8 +155,83 @@ fn reconnect_waits_less_when_our_own_network_refused() {
 		crate::TemporaryDisconnectReason::Serverstop,
 	] {
 		assert_eq!(
-			crate::reconnect_delay(crate::first_reconnect_step(reason)),
+			crate::reconnect_delay(crate::first_reconnect_step(reason, None)),
 			Duration::from_secs(10)
 		);
 	}
+}
+
+#[test]
+fn a_server_that_stays_down_is_asked_less_and_less_often() {
+	let start = crate::first_reconnect_step(crate::TemporaryDisconnectReason::Serverstop, None);
+	// Every 10 s while a restart is likely, then slower, then once a minute for good.
+	assert_eq!(ladder(start, 12), [10, 10, 10, 15, 20, 30, 45, 60, 60, 60, 60, 60]);
+}
+
+#[test]
+fn a_connection_that_drops_again_soon_goes_on_to_longer_delays() {
+	use crate::TemporaryDisconnectReason::{Network, Requested, Serverstop, Timeout};
+	// It came back at the 30 s step and fell over within a minute: the next wait is longer.
+	assert_eq!(
+		crate::reconnect_delay(crate::first_reconnect_step(Serverstop, Some(8))).as_secs(),
+		45
+	);
+	assert_eq!(
+		crate::reconnect_delay(crate::first_reconnect_step(Timeout("ping"), Some(10))).as_secs(),
+		60
+	);
+	// Back at the first try: the ladder still moves on rather than starting over.
+	assert_eq!(crate::first_reconnect_step(Serverstop, Some(3)), 4);
+	assert_eq!(crate::first_reconnect_step(Network(std::io::ErrorKind::Other), Some(0)), 1);
+	// Asked for, it is at once.
+	assert_eq!(crate::first_reconnect_step(Requested, Some(9)), 0);
+}
+
+#[test]
+fn every_wait_is_its_delay_and_up_to_a_quarter_more() {
+	for step in 0..crate::RECONNECT_DELAYS.len() {
+		let delay = crate::reconnect_delay(step);
+		for _ in 0..50 {
+			let wait = crate::reconnect_wait(step);
+			assert!(wait >= delay && wait < delay.mul_f64(1.25), "{}: {:?}", step, wait);
+		}
+	}
+}
+
+#[test]
+fn a_lost_connection_is_reported_before_anything_queued_from_it() {
+	use crate::{AudioEvent, StreamItem};
+	use std::time::Duration;
+	let mut queue = std::collections::VecDeque::new();
+	// What a server's shutdown queues: our own client leaving, then a result for a command.
+	queue.push_back(Ok(StreamItem::BookEvents(Vec::new())));
+	queue.push_back(Ok(StreamItem::MessageResult(crate::MessageHandle(7), Ok(()))));
+	crate::lost_items(
+		&mut queue,
+		crate::TemporaryDisconnectReason::Serverstop,
+		Duration::from_secs(11),
+		true,
+		true,
+	);
+	let items: Vec<_> = queue.into_iter().map(Result::unwrap).collect();
+	assert!(matches!(
+		items.as_slice(),
+		[
+			StreamItem::DisconnectedTemporarily(crate::TemporaryDisconnectReason::Serverstop),
+			StreamItem::NextReconnect { delay, failed: None },
+			StreamItem::AudioChange(AudioEvent::CanSendAudio(false)),
+			StreamItem::AudioChange(AudioEvent::CanReceiveAudio(false)),
+		] if *delay == Duration::from_secs(11)
+	));
+
+	// Audio that wasn't allowed before isn't reported as stopping.
+	let mut queue = std::collections::VecDeque::new();
+	crate::lost_items(
+		&mut queue,
+		crate::TemporaryDisconnectReason::Timeout("ping"),
+		Duration::from_secs(10),
+		false,
+		false,
+	);
+	assert_eq!(queue.len(), 2);
 }

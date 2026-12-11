@@ -26,6 +26,15 @@ pub const SCENES: &[Scene] = &[
     ("servers-switched", servers_switched),
     ("servers-connecting", servers_connecting),
     ("server-reconnecting", server_reconnecting),
+    ("server-reconnecting-waiting", server_reconnecting_waiting),
+    (
+        "server-reconnecting-requested",
+        server_reconnecting_requested,
+    ),
+    (
+        "server-reconnecting-waiting-light",
+        server_reconnecting_waiting_light,
+    ),
     ("server-unstable", server_unstable),
     ("server-unstable-severe", server_unstable_severe),
     ("servers-picker", servers_picker),
@@ -617,13 +626,44 @@ fn servers_connecting(s: &mut App) {
     s.activate(Some(friends));
 }
 
-/// The connection dropped: the last known channels and chat stay, dimmed, under one line.
+/// The server shut down: the last known channels and chat stay, dimmed, under one line, while
+/// an attempt to reconnect is under way.
 fn server_reconnecting(s: &mut App) {
     connected(s);
     let session = s.server_mut();
     session.connected = false;
     session.reconnecting = true;
     session.status = crate::client::CONNECTION_LOST.into();
+    session.outage = Some(crate::Outage {
+        cause: client::Cause::ServerStopped,
+        next_try: Instant::now(),
+    });
+}
+
+/// Between two attempts: the line says why the server isn't back and when it is tried next,
+/// and Try Now doesn't wait.
+fn server_reconnecting_waiting(s: &mut App) {
+    server_reconnecting(s);
+    s.server_mut().outage = Some(crate::Outage {
+        cause: client::Cause::Restarting,
+        next_try: Instant::now() + Duration::from_millis(11_500),
+    });
+}
+
+/// Reconnect now, from the Connection unstable band: a new connection is on its way, and there
+/// is nothing to explain.
+fn server_reconnecting_requested(s: &mut App) {
+    server_reconnecting(s);
+    s.server_mut().outage = Some(crate::Outage {
+        cause: client::Cause::Requested,
+        next_try: Instant::now(),
+    });
+}
+
+fn server_reconnecting_waiting_light(s: &mut App) {
+    server_reconnecting_waiting(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+    s.appearance.light_theme = settings::ThemeName::Ocean;
 }
 
 /// Still connected, but the server has answered nothing for a while: an amber band over the

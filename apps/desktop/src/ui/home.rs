@@ -11,8 +11,8 @@ use rune_kit::{Kit, MenuItem, TextInput, context_menu};
 
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{
-    Variant, body, button, card, divider, faint, heading, icon_button, icon_button_with, meter,
-    muted, overline, pulse, scroll_page, struck,
+    Variant, body, button, card, divider, faint, heading, icon_button, icon_button_with, lit_dot,
+    meter, muted, overline, pulse, scroll_page, struck,
 };
 use super::{RailPeek, chat, dispatch, footer, icons, members, monster, send, statistics, streams};
 use crate::{App, Message, Tab, client, usage};
@@ -300,9 +300,12 @@ fn unstable_window(t: &Theme, (seconds, health): (u64, usage::Health), window: E
 }
 
 /// The server's last known channels and chat, dimmed and out of reach, under one line saying
-/// the connection is coming back.
+/// the connection is coming back, why it isn't yet, and when it is next tried. The dot pulses
+/// only while an attempt is under way, so a server that stays away for hours doesn't keep the
+/// window drawing.
 fn reconnecting_window(s: &App, t: &Theme, window: El) -> El {
     let session = s.server();
+    let wait = session.retry_in(Instant::now());
     let strip = row()
         .key("reconnecting-strip")
         .w_full()
@@ -311,8 +314,28 @@ fn reconnecting_window(s: &App, t: &Theme, window: El) -> El {
         .gap(8.0)
         .center_y()
         .fill(t.chrome)
-        .child(pulse(t.fair))
-        .child(muted(t, client::CONNECTION_LOST).grow(1.0).min_w(0.0))
+        .child(if wait.is_some() {
+            lit_dot(t.fair)
+        } else {
+            pulse(t.fair)
+        })
+        .child(text("Connection lost").font(ty::BODY_STRONG).color(t.text))
+        .child(
+            muted(
+                t,
+                reconnect_detail(session.outage.map(|outage| outage.cause), wait),
+            )
+            .grow(1.0)
+            .min_w(0.0),
+        )
+        .child(button(
+            t,
+            "reconnect-now",
+            "Try Now",
+            None,
+            Variant::Secondary,
+            (wait.is_some() && !session.stopping).then_some(Message::Reconnect),
+        ))
         .child(button(
             t,
             "cancel-reconnecting",
@@ -344,6 +367,27 @@ fn reconnecting_window(s: &App, t: &Theme, window: El) -> El {
                         .on_press(|_: &mut App| {}),
                 ),
         )
+}
+
+/// What the reconnecting strip says after "Connection lost": why it isn't back yet, then when it
+/// is tried next, in whole seconds rounded up so it never reads 0 while it still waits.
+fn reconnect_detail(cause: Option<client::Cause>, wait: Option<std::time::Duration>) -> String {
+    let next = match wait {
+        Some(wait) => {
+            let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+            format!("trying again in {seconds} s")
+        }
+        None => "reconnecting…".to_owned(),
+    };
+    match cause {
+        // Asked for, there is nothing to explain.
+        None | Some(client::Cause::Requested) => {
+            let mut next = next;
+            next[..1].make_ascii_uppercase();
+            next
+        }
+        Some(cause) => format!("{} · {next}", cause.sentence()),
+    }
 }
 
 /// The saved servers, each with its own Connect. Only a microphone test holds them back.

@@ -401,6 +401,8 @@ struct ServerSession {
     log: server_log::Log,
     /// The connection dropped and is coming back.
     reconnecting: bool,
+    /// Why it isn't back yet and when it is next tried, once the client has said.
+    outage: Option<Outage>,
     /// Why the connection is ending, as the client read it from the server's answer.
     refusal: Option<client::Refusal>,
     /// The first list of streams after joining shows who was already live, not who just went live.
@@ -512,6 +514,7 @@ impl ServerSession {
             kicked: false,
             log: server_log::Log::default(),
             reconnecting: false,
+            outage: None,
             refusal: None,
             catalog_seen: false,
             rewatch: Vec::new(),
@@ -578,6 +581,15 @@ impl ServerSession {
         } else {
             self.address.trim()
         }
+    }
+
+    /// How long until a dropped connection is tried again, while it waits to be; `None` while an
+    /// attempt is under way, or when the connection hasn't dropped.
+    fn retry_in(&self, now: Instant) -> Option<std::time::Duration> {
+        self.outage
+            .filter(|_| self.reconnecting && !self.connected)
+            .map(|outage| outage.next_try.saturating_duration_since(now))
+            .filter(|wait| !wait.is_zero())
     }
 
     /// Goes to `channel` once connected, with the microphone as a new session has it.
@@ -854,6 +866,12 @@ fn trace_event(id: hub::SessionId, event: &client::Event) {
         }
         Event::Warning { source, detail } => tracing::warn!(
             target: "flexspeak::connection", session, ?source, detail = detail.as_str(), "warning"
+        ),
+        // One line per attempt, about once a minute at most once the server has been away a
+        // while; the library's own line before it has the error.
+        Event::Reconnecting { wait, cause } => tracing::info!(
+            target: "flexspeak::connection", session, wait_s = wait.as_secs_f32(), ?cause,
+            "reconnecting"
         ),
         Event::Recovered(source) => {
             tracing::info!(target: "flexspeak::connection", session, ?source, "recovered")
@@ -1286,6 +1304,16 @@ const WATCH_RETRIES: [std::time::Duration; 3] = [
 ];
 /// How long a stream must go without failing for its tries to start over.
 const WATCH_RETRY_RESET: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// A dropped connection on its way back, as the client last described it. The client tries
+/// again by itself, less often the longer the server stays away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Outage {
+    /// Why it isn't back yet.
+    cause: client::Cause,
+    /// When the next attempt starts; one is under way once this has passed.
+    next_try: Instant,
+}
 
 /// The tries at a stream of someone you auto-watch since its watch failed.
 #[derive(Debug, Clone, Copy)]
@@ -6766,7 +6794,16 @@ impl App {
                 session.network_usage.stop();
                 session.connection_usage = usage::ConnectionUsage::default();
             }
+            // Nothing to hear or show beyond the strip: the attempts come quietly until one
+            // gets through, which "Reconnected" says.
+            client::Event::Reconnecting { wait, cause } => {
+                session.outage = session.reconnecting.then(|| Outage {
+                    cause,
+                    next_try: Instant::now() + wait,
+                });
+            }
             client::Event::Connected(detail) => {
+                session.outage = None;
                 if !loopback {
                     let back = std::mem::take(&mut session.reconnecting);
                     let (sound, words) = if back {
@@ -11082,6 +11119,70 @@ mod tests {
         assert_eq!(log.get(0).unwrap().name, "You");
         assert_eq!(log.get(1).unwrap().action, "Connection lost");
         assert_eq!(log.get(2).unwrap().action, "Reconnected");
+    }
+
+    #[test]
+    fn a_server_that_stays_away_is_tried_again_quietly_and_counted_down() {
+        use std::time::Duration;
+        let (mut app, mut commands) = session_fixture();
+        let id = app.active.unwrap();
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Status(client::CONNECTION_LOST.into()),
+        ));
+        app.played_sounds.clear();
+        let entries = app.server().log.len();
+        let failed = |wait: u64| client::Event::Reconnecting {
+            wait: Duration::from_secs(wait),
+            cause: client::Cause::Restarting,
+        };
+        for wait in [10, 15, 20] {
+            let _ = app.update(Message::Backend(id, failed(wait)));
+        }
+        assert!(app.played_sounds.is_empty(), "an attempt makes no sound");
+        assert!(app.alerts.current().is_none(), "nor a card");
+        assert_eq!(app.server().log.len(), entries, "nor a line in the log");
+        let outage = app.server().outage.unwrap();
+        assert_eq!(outage.cause, client::Cause::Restarting);
+        let wait = app.server().retry_in(Instant::now()).unwrap();
+        assert!(wait > Duration::from_secs(19) && wait <= Duration::from_secs(20));
+        // The wait is over: the strip says an attempt is under way.
+        assert_eq!(
+            app.server()
+                .retry_in(Instant::now() + Duration::from_secs(21)),
+            None
+        );
+
+        while commands.try_recv().is_ok() {}
+        let _ = app.update(Message::Reconnect);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::Reconnect)
+        ));
+
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Connected(String::new()),
+        ));
+        assert_eq!(app.played_sounds, [sounds::Sound::Reconnected]);
+        assert!(app.server().outage.is_none());
+        assert_eq!(app.server().retry_in(Instant::now()), None);
+    }
+
+    #[test]
+    fn a_countdown_shows_only_while_the_server_is_away() {
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        // Still connected, a stray report changes nothing.
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Reconnecting {
+                wait: std::time::Duration::from_secs(10),
+                cause: client::Cause::NoAnswer,
+            },
+        ));
+        assert!(app.server().outage.is_none());
+        assert_eq!(app.server().retry_in(Instant::now()), None);
     }
 
     #[test]

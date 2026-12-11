@@ -507,6 +507,85 @@ const WHISPER_GAP: Duration = Duration::from_secs(3);
 /// What the status says when the connection dropped and is being re-established.
 pub const CONNECTION_LOST: &str = "Connection lost. Reconnecting…";
 
+/// Why a dropped connection isn't back yet, in the reconnecting strip's words: what ended it,
+/// then what each attempt since ran into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// The server said it was shutting down.
+    ServerStopped,
+    /// The server stopped answering, or hasn't answered an attempt.
+    NoAnswer,
+    /// The server answered that it is starting or stopping.
+    Restarting,
+    /// The network refused to send, or no socket could be opened.
+    Network,
+    /// The server's name didn't resolve, as happens while the internet is down.
+    Lookup,
+    Full,
+    /// Any other answer that turned the attempt away; the library's words are in the log.
+    Refused,
+    /// You asked for a new connection.
+    Requested,
+}
+
+impl Cause {
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::ServerStopped => "The server shut down",
+            Self::NoAnswer => "The server isn't answering",
+            Self::Restarting => "The server is restarting",
+            Self::Network => "The network isn't available",
+            Self::Lookup => "The server's address can't be looked up",
+            Self::Full => "The server is full",
+            Self::Refused => "The server turned the connection away",
+            Self::Requested => "Starting a new connection",
+        }
+    }
+
+    fn of_loss(reason: tsclientlib::TemporaryDisconnectReason) -> Self {
+        use tsclientlib::TemporaryDisconnectReason as Reason;
+        match reason {
+            Reason::Serverstop => Self::ServerStopped,
+            Reason::Timeout(_) => Self::NoAnswer,
+            Reason::Network(_) => Self::Network,
+            Reason::Requested => Self::Requested,
+        }
+    }
+
+    fn of_attempt(error: &tsclientlib::Error) -> Self {
+        use tsclientlib::{Error, TsError};
+        match error {
+            Error::ConnectTs(
+                TsError::ServerIsBooting
+                | TsError::ServerIsNotRunning
+                | TsError::ServerIsShuttingDown
+                | TsError::ServerDeploymentActive
+                | TsError::AccountingNotStarted,
+            ) => Self::Restarting,
+            Error::ConnectTs(TsError::ServerMaxclientsReached) => Self::Full,
+            Error::ConnectTs(_) => Self::Refused,
+            Error::ResolveAddress(_) => Self::Lookup,
+            Error::ConnectFailed { errors, .. } => match errors.as_slice() {
+                [] => Self::Lookup,
+                // Each address failed its own way; the last one says it.
+                [.., last] => Self::of_attempt(last),
+            },
+            other => {
+                // A socket that couldn't be opened, or a send the network refused, wherever it
+                // sits in the chain.
+                let mut source: Option<&(dyn std::error::Error + 'static)> = Some(other);
+                while let Some(error) = source {
+                    if error.is::<std::io::Error>() {
+                        return Self::Network;
+                    }
+                    source = error.source();
+                }
+                Self::NoAnswer
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityKind {
     Connected,
@@ -713,6 +792,13 @@ pub enum Event {
     /// People arriving, moving and leaving since the last update.
     Activity(Vec<Activity>),
     Status(String),
+    /// The connection dropped and comes back by itself: the next attempt starts in `wait` (with
+    /// none, one is being made now), and `cause` says why it isn't back yet. Sent after the
+    /// [`CONNECTION_LOST`] status and after every attempt that failed.
+    Reconnecting {
+        wait: Duration,
+        cause: Cause,
+    },
     Connected(String),
     State(Snapshot),
     /// The clients heard right now, sent whenever the set changes.
@@ -1598,9 +1684,14 @@ async fn run_connection(
         let mut subscription: Option<(Ticket, bool)> = None;
         let mut subscribed: Option<bool> = None;
         let mut connected = false;
+        // Whether a connection was ever made: only a first connect gives up after a while. One
+        // that dropped keeps coming back for as long as the library keeps trying.
+        let mut been_connected = false;
+        // Why a dropped connection isn't back yet, for the reconnecting strip.
+        let mut cause = Cause::NoAnswer;
         // The server kicked or banned you, which it says just before it closes the connection.
         let mut sent_away: Option<Refusal> = None;
-        let mut deadline = Instant::now();
+        let deadline = Instant::now();
         let mut sent = 0;
         let mut received = 0;
         let mut last_meter = Instant::now();
@@ -1631,6 +1722,39 @@ async fn run_connection(
         // Stats pages waiting on the server: each question asked, and what has come back.
         let mut stats_tickets: HashMap<Ticket, (ClientId, StatsPart)> = HashMap::new();
         let mut stats_requests: HashMap<ClientId, StatsRequest> = HashMap::new();
+        // The connection dropped and the library is making a new one, so whatever belonged to the
+        // old one goes: when the library says it dropped, or at once when we asked it to, before
+        // anything else here can read a state that is no longer there.
+        macro_rules! lose {
+            ($reason:expr) => {{
+                cause = Cause::of_loss($reason);
+                unstable = false;
+                streams.reset();
+                *flow.borrow_mut() = Flow::default();
+                // The new connection numbers its commands afresh, so nothing still waiting on an
+                // old one may take a new one's reply.
+                chats.clear();
+                requests.clear();
+                stats_tickets.clear();
+                stats_requests.clear();
+                controls.reconnect(Instant::now());
+                subscription = None;
+                subscribed = None;
+                connected = false;
+                audio.set_can_send(false);
+                audio.set_silent(true);
+                audio.clear_playback();
+                server_usage = None;
+                pending_info = None;
+                channel_polls = ChannelPolls::default();
+                pending_join = None;
+                last_voice = None;
+                speakers.clear();
+                let network = traffic.reset_transport(Instant::now());
+                let _ = events.try_send(Event::Usage { network, connection: ConnectionUsage::default() });
+                let _ = events.try_send(Event::Status(CONNECTION_LOST.into()));
+            }};
+        }
         loop {
             let step = {
                 let mut stream = connection.events();
@@ -1649,26 +1773,38 @@ async fn run_connection(
             };
             match step {
                 Step::Command(None | Some(Command::Stop)) => break,
+                // A mute or deafen holds here at once, and reaches the server as soon as there is
+                // one: now, or when a dropped connection is back. The tree changes only when the
+                // server says so.
+                Step::Command(Some(Command::Mute(value))) => {
+                    controls.desired.muted = value;
+                    if value { audio.set_can_send(false); }
+                    controls.changed(&mut flow.borrow_mut(), Instant::now());
+                    let _ = events.try_send(Event::Controls { confirmed: controls.confirmed, pending: controls.pending.is_some() || controls.confirmed != Some(controls.desired) });
+                },
+                Step::Command(Some(Command::Deafen(value))) => {
+                    controls.desired.deafened = value;
+                    audio.set_silent(value || !connected);
+                    audio.clear_playback();
+                    audio.set_can_send(false);
+                    controls.changed(&mut flow.borrow_mut(), Instant::now());
+                    let _ = events.try_send(Event::Controls { confirmed: controls.confirmed, pending: controls.pending.is_some() || controls.confirmed != Some(controls.desired) });
+                },
+                // Connected, a new connection; waiting for the next attempt, that attempt now.
+                Step::Command(Some(Command::Reconnect)) => {
+                    connection.reconnect();
+                    if connected && connection.get_state().is_err() {
+                        lose!(tsclientlib::TemporaryDisconnectReason::Requested);
+                    }
+                },
                 Step::Command(Some(command)) => {
                     if !connected { continue; }
                     let state = connection.get_state()?;
                     // These only queue a packet: nothing the tree shows can have changed yet.
                     let tree_unchanged = matches!(command, Command::Chat(..) | Command::Poke(..) | Command::RequestGroups | Command::MemberStats(_) | Command::Retune(_));
                     match command {
-                        Command::Mute(value) => {
-                            controls.desired.muted = value;
-                            if value { audio.set_can_send(false); }
-                            controls.changed(&mut flow.borrow_mut(), Instant::now());
-                            let _ = events.try_send(Event::Controls { confirmed: controls.confirmed, pending: controls.pending.is_some() || controls.confirmed != Some(controls.desired) });
-                        },
-                        Command::Deafen(value) => {
-                            controls.desired.deafened = value;
-                            audio.set_silent(value || !connected);
-                            audio.clear_playback();
-                            audio.set_can_send(false);
-                            controls.changed(&mut flow.borrow_mut(), Instant::now());
-                            let _ = events.try_send(Event::Controls { confirmed: controls.confirmed, pending: controls.pending.is_some() || controls.confirmed != Some(controls.desired) });
-                        },
+                        // Handled above, whether connected or not.
+                        Command::Mute(_) | Command::Deafen(_) | Command::Reconnect => {},
                         Command::Join(id, password) => {
                             if flow.borrow().cooling_down(Instant::now()) {
                                 let _ = events.try_send(Event::Warning { source: Source::Flood, detail: flow.borrow().flood_detail(Operation::Join, Instant::now()) });
@@ -1689,7 +1825,6 @@ async fn run_connection(
                             }
                         },
                         Command::RefreshStreams => streams.refresh(&mut connection),
-                        Command::Reconnect => connection.reconnect(),
                         Command::Refresh => {}
                         Command::WatchStream(id) => {
                             if flow.borrow().cooling_down(Instant::now()) {
@@ -1807,12 +1942,20 @@ async fn run_connection(
                         let _ = events.try_send(Event::State(snapshot(&connection, hide_system.load(Ordering::Relaxed))?));
                     }
                 },
+                // Between connections only news of getting one back is read. Anything else came
+                // from the lost one, and would look for a state that is gone.
+                Step::Network(Some(Ok(event))) if connection.get_state().is_err() && !matches!(event,
+                    StreamItem::DisconnectedTemporarily(_) | StreamItem::NextReconnect { .. }
+                    | StreamItem::IdentityLevelIncreasing(_) | StreamItem::IdentityLevelIncreased) => {
+                    tracing::debug!(target: "flexspeak::connection", "dropped an event from a lost connection");
+                },
                 Step::Network(Some(Ok(event))) => match event {
                     StreamItem::BookEvents(changes) => {
                         // The first batch is everyone already here, not people arriving.
                         let first_batch = !connected;
                         if !connected {
                             connected = true;
+                            been_connected = true;
                             traffic.reset_transport(Instant::now());
                             last_usage = Instant::now();
                             server_info_enabled = true;
@@ -1937,29 +2080,13 @@ async fn run_connection(
                         }
                     },
                     StreamItem::IdentityLevelIncreasing(level) => { let _ = events.try_send(Event::Status(format!("Preparing server identity (security level {level})…"))); },
-                    StreamItem::DisconnectedTemporarily(_) => {
-                        unstable = false;
-                        streams.reset();
-                        *flow.borrow_mut() = Flow::default();
-                        // The new connection numbers its commands afresh.
-                        chats.clear();
-                        controls.reconnect(Instant::now());
-                        subscription = None;
-                        subscribed = None;
-                        connected = false;
-                        deadline = Instant::now();
-                        audio.set_can_send(false);
-                        audio.set_silent(true);
-                        audio.clear_playback();
-                        server_usage = None;
-                        pending_info = None;
-                        channel_polls = ChannelPolls::default();
-                        pending_join = None;
-                        last_voice = None;
-                        speakers.clear();
-                        let network = traffic.reset_transport(Instant::now());
-                        let _ = events.try_send(Event::Usage { network, connection: ConnectionUsage::default() });
-                        let _ = events.try_send(Event::Status(CONNECTION_LOST.into()));
+                    // One we asked for was handled when we asked.
+                    StreamItem::DisconnectedTemporarily(reason) => if connected { lose!(reason); },
+                    StreamItem::NextReconnect { delay, failed } => {
+                        if let Some(error) = &failed {
+                            cause = Cause::of_attempt(error);
+                        }
+                        let _ = events.try_send(Event::Reconnecting { wait: delay, cause });
                     },
                     StreamItem::MessageResult(handle, result) => {
                         let reply = flow.borrow_mut().result(handle, result, Instant::now());
@@ -2099,7 +2226,8 @@ async fn run_connection(
                 },
                 Step::Tick => {
                     if events.is_closed() { break; }
-                    if !connected && deadline.elapsed() > Duration::from_secs(40) { return Err(anyhow::anyhow!("Connection timed out after 40 seconds.").context(Refusal::TimedOut)); }
+                    // A first connect that gets nowhere gives up; a dropped one doesn't.
+                    if !connected && !been_connected && deadline.elapsed() > Duration::from_secs(40) { return Err(anyhow::anyhow!("Connection timed out after 40 seconds.").context(Refusal::TimedOut)); }
                     {
                         // A device going away is reported, never a reason to disconnect.
                         let trouble = audio.trouble();
@@ -2352,6 +2480,52 @@ pub fn probe(address: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_reconnect_says_why_in_words() {
+        use tsclientlib::{Error, TsError};
+        let cause = |error: Error| Cause::of_attempt(&error);
+        assert_eq!(
+            cause(Error::ConnectTs(TsError::ServerIsBooting)),
+            Cause::Restarting
+        );
+        assert_eq!(
+            cause(Error::ConnectTs(TsError::ServerMaxclientsReached)),
+            Cause::Full
+        );
+        assert_eq!(
+            cause(Error::ConnectTs(TsError::ClientTooManyClonesConnected)),
+            Cause::Refused
+        );
+        assert_eq!(cause(Error::InitserverTimeout), Cause::NoAnswer);
+        assert_eq!(
+            cause(Error::Io(std::io::Error::from_raw_os_error(10055))),
+            Cause::Network
+        );
+        // A name that resolved to nothing, as while the internet is down.
+        assert_eq!(
+            cause(Error::ConnectFailed {
+                address: "ts.example.org".into(),
+                errors: Vec::new(),
+            }),
+            Cause::Lookup
+        );
+        // Each address failed its own way: the last one tried says it.
+        assert_eq!(
+            cause(Error::ConnectFailed {
+                address: "ts.example.org".into(),
+                errors: vec![
+                    Error::InitserverTimeout,
+                    Error::ConnectTs(TsError::ServerIsShuttingDown),
+                ],
+            }),
+            Cause::Restarting
+        );
+        assert_eq!(
+            Cause::of_loss(tsclientlib::TemporaryDisconnectReason::Serverstop),
+            Cause::ServerStopped
+        );
+    }
 
     #[test]
     fn a_server_uid_as_teamspeak_6_writes_it() {
