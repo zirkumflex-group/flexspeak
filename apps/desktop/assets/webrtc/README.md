@@ -1,9 +1,9 @@
 # Native WebRTC notices
 
 `LICENSE.md` is copied unchanged from the macOS ARM64 native WebRTC SDK used by
-`libwebrtc` 0.4.2 / `webrtc-sys` 0.3.55 / `webrtc-sys-build` 0.3.21.
+`libwebrtc` 0.5.0 / `webrtc-sys` 0.4.0 / `webrtc-sys-build` 0.3.22.
 
-Source artifact: <https://github.com/livekit/rust-sdks/releases/download/webrtc-a545de4/webrtc-mac-arm64-release.zip>.
+Source artifact: <https://github.com/livekit/rust-sdks/releases/download/webrtc-a6e4448/webrtc-mac-arm64-release.zip>.
 
 Mac and Windows packages include these WebRTC and bundled dependency notices.
 The same native artifact supplies streaming, microphone APM processing and VAD.
