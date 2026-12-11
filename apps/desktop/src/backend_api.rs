@@ -339,9 +339,8 @@ pub(crate) fn sending_client() -> Result<reqwest::Client, Problem> {
 }
 
 fn build_client(read_timeout: Option<Duration>) -> Result<reqwest::Client, Problem> {
-    // As the updater: TLS through ring, installed once; installing twice is harmless.
-    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; ring stays,
-    // since it builds without a C toolchain.
+    // As the updater: TLS through ring, installed once; installing twice is harmless. rustls
+    // 0.23.48 marks ring's provider deprecated, as ring has no post-quantum key exchange.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let builder = reqwest::Client::builder()
