@@ -83,10 +83,10 @@ objc2-user-notifications = { version = "0.3.2", default-features = false, featur
 tray-icon = { version = "0.26.1", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-libwebrtc = "=0.4.2"
+libwebrtc = "=0.5.0"
 # Named only to switch off libaom's software AV1 encoder: AV1 is then offered only
 # when a hardware encoder (NVENC) provides it, and sharing otherwise stays on VP8.
-webrtc-sys = { version = "=0.3.55", features = ["no-software-av1-encoder"] }
+webrtc-sys = { version = "=0.4.0", features = ["no-software-av1-encoder"] }
 
 [target.'cfg(windows)'.dependencies]
 # Experimental fast capture (src/streaming/wgc.rs): Windows Graphics Capture and the D3D11
@@ -101,4 +101,4 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 cc = "1"
 embed-resource = "3"
 # Keep this aligned with the helper used by the pinned libwebrtc dependency.
-webrtc-sys-build = "=0.3.21"
+webrtc-sys-build = "=0.3.22"

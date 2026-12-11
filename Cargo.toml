@@ -40,10 +40,10 @@ parley_engine = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748e
 naga = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92" }
 # webrtc-sys with the NVENC hardware encoders built on Windows, from
-# zirkumflex-group/rust-sdks, branch flexspeak/windows-nvenc-0.3.55 (based on webrtc-sys v0.3.55).
-# The rev is also tagged flexspeak/webrtc-sys-v0.3.55-nvenc.1 there, so it stays fetchable.
-webrtc-sys = { git = "https://github.com/zirkumflex-group/rust-sdks", rev = "2647243225ea09e049216b238dbe3fac7537427a" }
-webrtc-sys-build = { git = "https://github.com/zirkumflex-group/rust-sdks", rev = "2647243225ea09e049216b238dbe3fac7537427a" }
+# zirkumflex-group/rust-sdks, branch flexspeak/windows-nvenc-0.4.0 (based on webrtc-sys v0.4.0).
+# The rev is also tagged flexspeak/webrtc-sys-v0.4.0-nvenc.1 there, so it stays fetchable.
+webrtc-sys = { git = "https://github.com/zirkumflex-group/rust-sdks", rev = "496fdbf120da395188fe772cdd60aa41c234c20e" }
+webrtc-sys-build = { git = "https://github.com/zirkumflex-group/rust-sdks", rev = "496fdbf120da395188fe772cdd60aa41c234c20e" }
 # cpal 0.18.2 with one change: the macOS loopback tap leaves the app's own sound out, so
 # shared system audio does not echo the call back to viewers. Windows does the same in
 # apps/desktop/src/streaming/process_audio.rs.
