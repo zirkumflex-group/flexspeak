@@ -1158,7 +1158,16 @@ mod native {
         factory: &PeerConnectionFactory,
         hardware_av1: bool,
     ) -> Vec<RtpCodecCapability> {
-        let codecs = factory.get_rtp_sender_capabilities(MediaType::Video).codecs;
+        pick_video_codecs(
+            &factory.get_rtp_sender_capabilities(MediaType::Video).codecs,
+            hardware_av1,
+        )
+    }
+    /// [`video_codecs`] out of the codecs the factory can send.
+    fn pick_video_codecs(
+        codecs: &[RtpCodecCapability],
+        hardware_av1: bool,
+    ) -> Vec<RtpCodecCapability> {
         let named = |name: &'static str| {
             codecs
                 .iter()
@@ -1932,6 +1941,39 @@ a=rtpmap:96 VP8/90000
 ";
             assert!(!rtx_for_every_video_codec(none));
             assert!(!rtx_for_every_video_codec("v=0\n"));
+        }
+
+        /// CI runs no native tests, so this guards RTX in the offer: without it, AV1 freezes.
+        #[test]
+        fn video_codecs_include_rtx() {
+            // As the factory lists them: each name once, RTX without parameters.
+            let listed = [
+                "video/VP8",
+                "video/rtx",
+                "video/H264",
+                "video/AV1",
+                "video/red",
+                "video/ulpfec",
+            ]
+            .map(|mime_type| RtpCodecCapability {
+                channels: None,
+                clock_rate: Some(90000),
+                mime_type: mime_type.into(),
+                sdp_fmtp_line: None,
+            });
+            let picked = |hardware_av1| {
+                pick_video_codecs(&listed, hardware_av1)
+                    .into_iter()
+                    .map(|codec| codec.mime_type)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(picked(false), ["video/VP8", "video/rtx"]);
+            let with_av1: &[&str] = if cfg!(target_os = "windows") {
+                &["video/AV1", "video/VP8", "video/rtx"]
+            } else {
+                &["video/VP8", "video/rtx"]
+            };
+            assert_eq!(picked(true), with_av1);
         }
 
         #[test]
