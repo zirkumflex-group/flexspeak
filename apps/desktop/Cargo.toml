@@ -23,11 +23,11 @@ global-hotkey = "0.11"
 # Update checks and downloads. TLS through rustls on ring: no extra C toolchain on any platform.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
 # native-file-dialog: the system's own picker, for the files sent in chat.
-rune = { git = "https://github.com/anomalyco/rune", rev = "de7bf5db69a0cdb2ffc68b80703eb8d91edd874f", features = ["native-file-dialog"] }
-rune-fx = { git = "https://github.com/anomalyco/rune", rev = "de7bf5db69a0cdb2ffc68b80703eb8d91edd874f" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92", features = ["native-file-dialog"] }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92" }
 # Markdown, and rune-kit's code highlighter (80 lexers): files sent in chat show rendered
 # Markdown and coloured code (src/chat_preview.rs).
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "de7bf5db69a0cdb2ffc68b80703eb8d91edd874f", default-features = false, features = ["markdown", "syntax"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92", default-features = false, features = ["markdown", "syntax"] }
 # Pictures sent in chat, decoded to thumbnails off the window's thread. The version and formats
 # rune-image already builds.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }

@@ -35,7 +35,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rubato = { version = "5.0.1", default-features = false }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "de7bf5db69a0cdb2ffc68b80703eb8d91edd874f" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

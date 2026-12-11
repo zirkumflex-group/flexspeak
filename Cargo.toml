@@ -34,11 +34,11 @@ strip = "none"
 # doesn't reach the app that builds it, so each app repeats them; without winit's, macOS doesn't
 # build at all. Keep the rev and the list in step with Rune's [patch.crates-io] when it is bumped
 # (the AccessKit adapters are Rune's own path dependencies since its PR #4613, so need no patch).
-winit = { git = "https://github.com/anomalyco/rune", rev = "de7bf5db69a0cdb2ffc68b80703eb8d91edd874f" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "de7bf5db69a0cdb2ffc68b80703eb8d91edd874f" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "de7bf5db69a0cdb2ffc68b80703eb8d91edd874f" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "de7bf5db69a0cdb2ffc68b80703eb8d91edd874f" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "de7bf5db69a0cdb2ffc68b80703eb8d91edd874f" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92" }
 # webrtc-sys with the NVENC hardware encoders built on Windows, from
 # zirkumflex-group/rust-sdks, branch flexspeak/windows-nvenc-0.3.55 (based on webrtc-sys v0.3.55).
 # The rev is also tagged flexspeak/webrtc-sys-v0.3.55-nvenc.1 there, so it stays fetchable.
