@@ -1148,6 +1148,12 @@ mod native {
     /// leaves libaom's software AV1 encoder out, because it is slower than VP8. macOS's
     /// VideoToolbox factory can still list a software AV1 encoder, so there AV1 is not
     /// offered at all. VP8 always follows, for viewers that cannot decode AV1.
+    ///
+    /// RTX comes last, so resends and bandwidth-probe padding get a stream of their own.
+    /// Without it libwebrtc pads on the video stream itself, and an AV1 viewer, which chains
+    /// frames by sequence number alone, needs every padding packet too: one lost (padding is
+    /// never resent), or a padding burst outrunning a resend (it keeps 100 sequence numbers of
+    /// it), freezes the picture until the viewer asks for a keyframe 3 s later.
     fn video_codecs(
         factory: &PeerConnectionFactory,
         hardware_av1: bool,
@@ -1162,6 +1168,7 @@ mod native {
         named("video/AV1")
             .filter(|_| hardware_av1 && cfg!(target_os = "windows"))
             .chain(named("video/VP8"))
+            .chain(named("video/rtx"))
             .collect()
     }
     #[allow(clippy::too_many_arguments)]
@@ -1861,6 +1868,72 @@ mod native {
             Some(rtpmap.split('/').next()?.to_owned())
         }
 
+        /// Whether every video codec on the SDP's video line has an RTX payload type pointing
+        /// at it (`a=fmtp:<rtx> apt=<codec>`), so resends and padding get a stream of their own.
+        fn rtx_for_every_video_codec(sdp: &str) -> bool {
+            let Some(payloads) = sdp
+                .lines()
+                .find(|l| l.starts_with("m=video"))
+                .map(|l| l.split(' ').skip(3).collect::<Vec<_>>())
+            else {
+                return false;
+            };
+            let codec = |payload: &str| {
+                let prefix = format!("a=rtpmap:{payload} ");
+                sdp.lines()
+                    .find_map(|l| l.strip_prefix(prefix.as_str()))
+                    .and_then(|rtpmap| rtpmap.split('/').next())
+                    .map(str::to_ascii_lowercase)
+            };
+            let resent: Vec<&str> = payloads
+                .iter()
+                .filter(|p| codec(p).as_deref() == Some("rtx"))
+                .filter_map(|p| {
+                    let prefix = format!("a=fmtp:{p} apt=");
+                    let apt = sdp.lines().find_map(|l| l.strip_prefix(prefix.as_str()))?;
+                    apt.split(';').next()
+                })
+                .collect();
+            let media: Vec<&str> = payloads
+                .iter()
+                .copied()
+                .filter(|p| {
+                    codec(p).is_some_and(|c| {
+                        !matches!(c.as_str(), "rtx" | "red" | "ulpfec" | "flexfec-03")
+                    })
+                })
+                .collect();
+            !media.is_empty() && media.iter().all(|p| resent.contains(p))
+        }
+
+        #[test]
+        fn rtx_for_every_video_codec_needs_one_per_codec() {
+            let both = "v=0
+m=video 9 UDP/TLS/RTP/SAVPF 45 46 96 97
+a=rtpmap:45 AV1/90000
+a=rtpmap:46 rtx/90000
+a=fmtp:46 apt=45
+a=rtpmap:96 VP8/90000
+a=rtpmap:97 rtx/90000
+a=fmtp:97 apt=96;rtx-time=3000
+";
+            assert!(rtx_for_every_video_codec(both));
+            let vp8_without = "v=0
+m=video 9 UDP/TLS/RTP/SAVPF 45 46 96
+a=rtpmap:45 AV1/90000
+a=rtpmap:46 rtx/90000
+a=fmtp:46 apt=45
+a=rtpmap:96 VP8/90000
+";
+            assert!(!rtx_for_every_video_codec(vp8_without));
+            let none = "v=0
+m=video 9 UDP/TLS/RTP/SAVPF 96
+a=rtpmap:96 VP8/90000
+";
+            assert!(!rtx_for_every_video_codec(none));
+            assert!(!rtx_for_every_video_codec("v=0\n"));
+        }
+
         #[test]
         fn first_video_codec_reads_the_preferred_payload() {
             let sdp = "v=0
@@ -1877,6 +1950,75 @@ a=rtpmap:45 AV1/90000
                 ),
                 None
             );
+        }
+
+        #[tokio::test]
+        #[ignore = "Native codec integration; builds an offer and an answer, opens no sockets"]
+        async fn offer_and_answer_carry_rtx_for_every_video_codec() -> Result<()> {
+            use libwebrtc::peer_connection::AnswerOptions;
+            let factory = PeerConnectionFactory::default();
+            factory.set_adm_recording_enabled(false);
+            factory.set_adm_playout_enabled(false);
+            let source = NativeVideoSource::new(
+                VideoResolution {
+                    width: 320,
+                    height: 180,
+                },
+                true,
+            );
+            let track = factory.create_video_track("test-screen", source);
+            let sender = factory.create_peer_connection(RtcConfiguration::default())?;
+            let transceiver = sender.add_transceiver(
+                MediaStreamTrack::Video(track),
+                RtpTransceiverInit {
+                    direction: RtpTransceiverDirection::SendOnly,
+                    stream_ids: vec!["screen-share".into()],
+                    send_encodings: vec![],
+                },
+            )?;
+            transceiver.set_codec_preferences(video_codecs(&factory, true))?;
+            // Only offers and answers: the ICE ports open with a local description.
+            let offer = sender
+                .create_offer(OfferOptions::default())
+                .await?
+                .to_string();
+            ensure!(
+                rtx_for_every_video_codec(&offer) && offer.contains("a=ssrc-group:FID"),
+                "The offer must pair every video codec with RTX:\n{offer}"
+            );
+            let viewer = factory.create_peer_connection(RtcConfiguration::default())?;
+            viewer.add_transceiver_for_media(
+                MediaType::Video,
+                RtpTransceiverInit {
+                    direction: RtpTransceiverDirection::RecvOnly,
+                    stream_ids: vec![],
+                    send_encodings: vec![],
+                },
+            )?;
+            viewer
+                .set_remote_description(SessionDescription::parse(&offer, SdpType::Offer)?)
+                .await?;
+            let answer = viewer
+                .create_answer(AnswerOptions::default())
+                .await?
+                .to_string();
+            ensure!(
+                rtx_for_every_video_codec(&answer),
+                "The viewer's answer must keep RTX:\n{answer}"
+            );
+            let lines = |sdp: &str| {
+                sdp.lines()
+                    .filter(|l| {
+                        l.starts_with("m=video")
+                            || l.contains(" rtx/")
+                            || l.contains("apt=")
+                            || l.starts_with("a=ssrc-group")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            };
+            println!("offer: {}\nanswer: {}", lines(&offer), lines(&answer));
+            Ok(())
         }
 
         #[tokio::test]
@@ -1916,6 +2058,10 @@ a=rtpmap:45 AV1/90000
                 sdp.contains("m=video") && sdp.contains("m=audio"),
                 "Offer must contain both tracks"
             );
+            ensure!(
+                rtx_for_every_video_codec(&sdp) && sdp.contains("a=ssrc-group:FID"),
+                "Every offered video codec needs RTX, so padding stays off the video stream"
+            );
             let surface = Arc::new(Surface::default());
             let generation = surface.begin();
             let mut receiver =
@@ -1923,6 +2069,7 @@ a=rtpmap:45 AV1/90000
             ensure!(
                 video_codecs(&factory, false)
                     .iter()
+                    .filter(|c| !c.mime_type.eq_ignore_ascii_case("video/rtx"))
                     .all(|c| c.mime_type.eq_ignore_ascii_case("video/VP8")),
                 "Without the hardware AV1 option only VP8 may be offered"
             );
@@ -1956,6 +2103,7 @@ a=rtpmap:45 AV1/90000
                             Some(rtc::Output::Signal(value)) if value["cmd"] == "answer" => {
                                 let sdp = value["args"]["answer"].as_str().context("Missing answer")?;
                                 ensure!(!sdp.contains("a=sendrecv") && !sdp.contains("a=sendonly"),"Receiver must not send media");
+                                ensure!(rtx_for_every_video_codec(sdp), "The viewer must accept RTX for its video codec");
                                 negotiated = first_video_codec(sdp);
                                 sender.pc.set_remote_description(SessionDescription::parse(sdp,SdpType::Answer)?).await?;
                                 answered = true;

@@ -169,6 +169,28 @@ pub fn offer(sdp: &str) -> Result<Input> {
     Ok(Input::Offer(sdp.into()))
 }
 
+/// The codecs of an SDP's video section in the order offered, e.g. `["AV1", "rtx", "VP8", "rtx"]`.
+pub fn offered_video(sdp: &str) -> Vec<String> {
+    let mut lines = sdp.lines().skip_while(|line| !line.starts_with("m=video "));
+    let Some(media) = lines.next() else {
+        return Vec::new();
+    };
+    let section: Vec<&str> = lines.take_while(|line| !line.starts_with("m=")).collect();
+    media
+        .split(' ')
+        .skip(3)
+        .map(|payload| {
+            let prefix = format!("a=rtpmap:{payload} ");
+            section
+                .iter()
+                .find_map(|line| line.strip_prefix(prefix.as_str()))
+                .and_then(|map| map.split('/').next())
+                .unwrap_or(payload)
+                .to_owned()
+        })
+        .collect()
+}
+
 pub fn incoming_signal(value: &str) -> Result<Option<Input>> {
     ensure!(
         value.len() <= MAX_SDP_BYTES + 1024,
@@ -227,6 +249,18 @@ pub fn answer(sdp: String) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn offered_video_lists_the_video_section_in_order() {
+        let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n\
+                   m=video 9 UDP/TLS/RTP/SAVPF 45 46 96 97 98\r\na=rtpmap:45 AV1/90000\r\n\
+                   a=rtpmap:46 rtx/90000\r\na=fmtp:46 apt=45\r\na=rtpmap:96 VP8/90000\r\n\
+                   a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\nm=application 9 UDP/DTLS/SCTP\r\n\
+                   a=rtpmap:98 not-video/90000\r\n";
+        // A payload without a name in its own section keeps its number.
+        assert_eq!(offered_video(sdp), ["AV1", "rtx", "VP8", "rtx", "98"]);
+        assert!(offered_video("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n").is_empty());
+    }
+
     #[test]
     fn public_camera_advertises_selected_bitrate_source_and_access() {
         use super::super::publishing::{Access, Quality, SourceKind};
