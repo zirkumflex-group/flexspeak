@@ -606,8 +606,8 @@ fn compact_catch_up(buffer: &mut Vec<f32>, start: usize, frames: usize) {
 				at(index + 2, channel),
 			);
 			buffer[start + out * CHANNEL_NUM + channel] = b + 0.5
-				* t * (c - a
-				+ t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)));
+				* t
+				* (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)));
 		}
 	}
 	buffer.truncate(start + kept * CHANNEL_NUM);

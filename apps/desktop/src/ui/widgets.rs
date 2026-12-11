@@ -106,7 +106,7 @@ fn surface(t: &Theme, e: El, v: Variant, enabled: bool, on: Option<Message>) -> 
             .hover(s.hover)
             .press(s.press)
             .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
-            .on_press_tx(send(message)),
+            .on_press(send(message)),
         None => e.disabled(true).dim(0.42),
     }
 }
@@ -710,7 +710,7 @@ pub fn choice_with_help(
                 .hover(t.wash(0.06))
                 .press(t.wash(0.10))
                 .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
-                .on_press_tx(send(message))
+                .on_press(send(message))
         };
         if !help.is_empty() {
             option = option.help(help);

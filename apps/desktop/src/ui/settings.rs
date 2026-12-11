@@ -854,7 +854,7 @@ fn result(t: &Theme, hits: &Rc<[Hit]>, index: usize, hit: &Hit, picked: bool) ->
         .press(t.wash(0.09))
         .motion(motion::QUICK)
         .on_hover(move |s: &mut App| s.ui.settings_pick = index)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             if let Some(hit) = hits.get(index) {
                 open_hit(s, tx, hit);
             }
@@ -971,7 +971,7 @@ fn nav_item(t: &Theme, page: SettingsPage, active: bool) -> El {
         .press(t.wash(0.09))
         .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
         .motion(motion::QUICK)
-        .on_press_tx(send(Message::OpenSettings(page)))
+        .on_press(send(Message::OpenSettings(page)))
         .child(icon(page_icon(page), 15.0).color(ink).a11y_hidden())
         .child(
             text(page.title())
@@ -2192,7 +2192,7 @@ fn extra_orb(
         .press(t.wash(0.14))
         .focus_ring(2.0, 3.0, t.accent.alpha(0.7))
         .motion(motion::QUICK)
-        .on_press_tx(send(Message::Appearance(next)));
+        .on_press(send(Message::Appearance(next)));
     if selected {
         orb = orb.outline(2.0, 3.0, t.accent);
     }
@@ -2231,7 +2231,7 @@ fn scheme_card(t: &Theme, current: &Appearance, scheme: ColorScheme) -> El {
         .press(t.wash(0.08))
         .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
         .motion(motion::QUICK)
-        .on_press_tx(send(Message::Appearance(Appearance {
+        .on_press(send(Message::Appearance(Appearance {
             scheme,
             ..current.clone()
         })))
@@ -2375,7 +2375,7 @@ fn orb(t: &Theme, current: &Appearance, name: ThemeName, dark: bool) -> El {
         .press(t.wash(0.14))
         .focus_ring(2.0, 3.0, t.accent.alpha(0.7))
         .motion(motion::QUICK)
-        .on_press_tx(send(Message::Appearance(next)));
+        .on_press(send(Message::Appearance(next)));
     if selected {
         e = e.outline(2.0, 3.0, t.accent).child(
             el().key("badge")
@@ -2799,7 +2799,7 @@ fn sound_group_row(s: &App, t: &Theme, k: &Kit, group: crate::sounds::Group, ope
         .focusable(true)
         .cursor(rune::Cursor::Pointer)
         .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
-        .on_press_tx(move |s: &mut App, _| {
+        .on_press(move |s: &mut App| {
             if !s.ui.sound_groups.remove(&group) {
                 s.ui.sound_groups.insert(group);
             }

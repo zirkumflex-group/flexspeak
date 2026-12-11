@@ -2,7 +2,7 @@
 name = "flexspeak"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 description = "A minimal native TeamSpeak voice client"
 
 [features]
@@ -19,22 +19,23 @@ cpu-time = "1"
 crossbeam-queue = "0.3"
 directories = "6"
 futures = "0.3"
-global-hotkey = "0.10"
+global-hotkey = "0.11"
 # Update checks and downloads. TLS through rustls on ring: no extra C toolchain on any platform.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
 # native-file-dialog: the system's own picker, for the files sent in chat.
-rune = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d", features = ["native-file-dialog"] }
-rune-fx = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
-# Markdown, and with it rune-kit's code highlighter (80 lexers): files sent in chat show
-# rendered Markdown and coloured code (src/chat_preview.rs).
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d", default-features = false, features = ["markdown"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92", features = ["native-file-dialog"] }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92" }
+# Markdown, and rune-kit's code highlighter (80 lexers): files sent in chat show rendered
+# Markdown and coloured code (src/chat_preview.rs).
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92", default-features = false, features = ["markdown", "syntax"] }
 # Pictures sent in chat, decoded to thumbnails off the window's thread. The version and formats
 # rune-image already builds.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 # The video compositor and rune-fx need wgpu's types; the same version and features Rune already builds.
 # Cargo.lock holds wgpu, wgpu-core, wgpu-types and wgpu-naga-bridge at 30.0.1, the release Rune's
 # own lock file and its patched wgpu-hal and naga are on; after `cargo update`, put them back with
-# `cargo update -p <crate> --precise 30.0.1`.
+# `cargo update -p <crate> --precise 30.0.1`, and the wgpu-core-deps-* crates on the versions
+# Rune's lock file has (30.0.1; wgpu-core-deps-emscripten 30.0.2).
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
 rubato = { version = "5.0.1", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
@@ -63,10 +64,11 @@ tsproto-types = { git = "https://github.com/ReSpeak/tsclientlib", rev = "ee3bc6f
 base64 = "0.23"
 nnnoiseless = { version = "0.5.2", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
-# The tray icon's SVG renderer. Keep it on the version Rune builds (crates/rune/Cargo.toml),
-# so the tree carries one resvg/usvg/tiny-skia, not two.
-resvg = { version = "0.45.1", default-features = false }
+rusqlite = { version = "0.44", features = ["bundled"] }
+# The tray icon's SVG renderer. Keep it on the version Rune builds (its root Cargo.toml),
+# so the tree carries one resvg/usvg/tiny-skia, not two (on Linux, Rune's sctk-adwaita still
+# brings an older tiny-skia of its own).
+resvg = { version = "0.50", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
@@ -81,10 +83,10 @@ objc2-user-notifications = { version = "0.3.2", default-features = false, featur
 tray-icon = { version = "0.26.1", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-libwebrtc = "=0.4.2"
+libwebrtc = "=0.5.0"
 # Named only to switch off libaom's software AV1 encoder: AV1 is then offered only
 # when a hardware encoder (NVENC) provides it, and sharing otherwise stays on VP8.
-webrtc-sys = { version = "=0.3.55", features = ["no-software-av1-encoder"] }
+webrtc-sys = { version = "=0.4.0", features = ["no-software-av1-encoder"] }
 
 [target.'cfg(windows)'.dependencies]
 # Experimental fast capture (src/streaming/wgc.rs): Windows Graphics Capture and the D3D11
@@ -99,4 +101,4 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 cc = "1"
 embed-resource = "3"
 # Keep this aligned with the helper used by the pinned libwebrtc dependency.
-webrtc-sys-build = "=0.3.21"
+webrtc-sys-build = "=0.3.22"

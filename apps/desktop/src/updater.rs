@@ -755,7 +755,9 @@ impl Updater {
 
 fn client() -> Result<reqwest::Client, String> {
     // reqwest is built without a default provider so TLS uses ring, which needs no C toolchain
-    // beyond the one Rust already has. Installing twice is harmless.
+    // beyond the one Rust already has. Installing twice is harmless. rustls 0.23.48 marks
+    // ring's provider deprecated, as ring has no post-quantum key exchange.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .user_agent(concat!("Flexspeak/", env!("CARGO_PKG_VERSION")))
@@ -767,6 +769,8 @@ fn client() -> Result<reqwest::Client, String> {
 
 /// The mirror is a box at home: give up on it quickly when it's away, since GitHub is next.
 fn mirror_client() -> Result<reqwest::Client, String> {
+    // ring, as in `client` (deprecated since rustls 0.23.48: no post-quantum key exchange).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .user_agent(concat!("Flexspeak/", env!("CARGO_PKG_VERSION")))

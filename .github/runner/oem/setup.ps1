@@ -51,22 +51,22 @@ if (-not (Test-Path 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTo
         '--add', 'Microsoft.VisualStudio.Workload.VCTools', '--includeRecommended')
 }
 if (-not (Test-Path 'C:\Program Files\Git\bin\bash.exe')) {
-    Install (Download 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/Git-2.56.1-64-bit.exe') @(
+    Install (Download 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/Git-2.56.1.2-64-bit.exe') @(
         '/VERYSILENT', '/NORESTART', '/NOCANCEL', '/SP-')
 }
 # bash for `shell: bash`. Not Git's usr\bin: its link.exe would shadow MSVC's linker.
 Add-MachinePath 'C:\Program Files\Git\bin'
 if (-not (Test-Path 'C:\Program Files\Python314\python.exe')) {
-    Install (Download 'https://www.python.org/ftp/python/3.14.10/python-3.14.10-amd64.exe') @(
+    Install (Download 'https://www.python.org/ftp/python/3.14.11/python-3.14.11-amd64.exe') @(
         '/quiet', 'InstallAllUsers=1', 'PrependPath=1', 'Include_test=0')
 }
 if (-not (Test-Path 'C:\Program Files\PowerShell\7\pwsh.exe')) {
-    $zip = Download 'https://github.com/PowerShell/PowerShell/releases/download/v7.7.0/PowerShell-7.7.0-win-x64.zip'
+    $zip = Download 'https://github.com/PowerShell/PowerShell/releases/download/v7.7.1/PowerShell-7.7.1-win-x64.zip'
     Expand-Archive $zip 'C:\Program Files\PowerShell\7' -Force
 }
 Add-MachinePath 'C:\Program Files\PowerShell\7'
 if (-not (Test-Path 'C:\Program Files\CMake\bin\cmake.exe')) {
-    $msi = Download 'https://github.com/Kitware/CMake/releases/download/v4.4.5/cmake-4.4.5-windows-x86_64.msi'
+    $msi = Download 'https://github.com/Kitware/CMake/releases/download/v4.5.1/cmake-4.5.1-windows-x86_64.msi'
     Install 'msiexec.exe' @('/i', $msi, '/qn', 'ADD_CMAKE_TO_PATH=System')
 }
 [Environment]::SetEnvironmentVariable('RUSTUP_HOME', 'C:\rust\rustup', 'Machine')
@@ -91,7 +91,7 @@ Add-MpPreference -ExclusionProcess 'cargo.exe', 'rustc.exe', 'link.exe', 'cl.exe
 Copy-Item -Force C:\OEM\allow-job.ps1 C:\ci\allow-job.ps1
 
 if (-not $Token) { Write-Host 'Tools installed; no -Token, so the runners were left alone.'; exit 0 }
-$runnerZip = Download 'https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-win-x64-2.338.2.zip'
+$runnerZip = Download 'https://github.com/actions/runner/releases/download/v2.339.0/actions-runner-win-x64-2.339.0.zip'
 foreach ($n in 1..$Runners) {
     $dir = "C:\actions-runner\$n"
     if (Test-Path "$dir\.runner") { Write-Host "Runner $n is already configured"; continue }

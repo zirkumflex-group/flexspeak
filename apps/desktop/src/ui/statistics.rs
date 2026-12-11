@@ -392,7 +392,7 @@ fn client_connections(s: &App, cx: &mut Cx<App>, t: &Theme) -> El {
                     .cursor(rune::Cursor::Pointer)
                     .hover(t.wash(0.04))
                     .press(t.wash(0.08))
-                    .on_press_tx(send(Message::ToggleClient(member.id)));
+                    .on_press(send(Message::ToggleClient(member.id)));
             }
             clients = clients.child(header);
             if expanded {

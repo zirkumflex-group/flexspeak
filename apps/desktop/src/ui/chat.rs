@@ -221,7 +221,7 @@ fn place_tag(t: &Theme, entry: &Entry, here: u64) -> El {
         .help("Write here")
         .cursor(rune::Cursor::Pointer)
         .hover(color.alpha(0.10))
-        .on_press_tx(send(Message::Chat(Action::Target(target))))
+        .on_press(send(Message::Chat(Action::Target(target))))
 }
 
 /// A poke, kept as history: a bell where the avatar would be, faint text, the note in italics
@@ -336,7 +336,7 @@ fn line(
             .label(help.clone())
             .help(help)
             .cursor(rune::Cursor::Pointer)
-            .on_press_tx(send(Message::Chat(Action::MessageFrom(entry.id))));
+            .on_press(send(Message::Chat(Action::MessageFrom(entry.id))));
     }
     let mut meta = row().w_full().gap(6.0).center_y().child(name);
     if entry.own {
@@ -677,7 +677,7 @@ fn side_by_side(t: &Theme, head: &Head, strip: El, tabs: &[(String, u32, bool)])
             .hover(t.wash(0.06))
             .press(t.wash(0.10))
             .focus_ring(2.0, -2.0, t.accent.alpha(0.7))
-            .on_press_tx(move |_: &mut App, tx: &mut Tx| tx.scroll_into_view(first.clone()))
+            .on_press(move |_: &mut App, tx: &mut Tx| tx.scroll_into_view(first.clone()))
             .child(
                 icon(&icons::CHEVRON_RIGHT, 12.0)
                     .color(t.muted)
@@ -785,7 +785,7 @@ fn tab(t: &Theme, head: &Head, lead: El, label: &str, scope: Scope, unread: u32)
                     .cursor(rune::Cursor::Pointer)
                     .hover(t.wash(0.10))
                     .child(icon(&icons::X, 11.0).color(t.muted).a11y_hidden())
-                    .on_press_tx(send(Message::Chat(close))),
+                    .on_press(send(Message::Chat(close))),
             );
         }
         tab.child(underline(color))
@@ -795,7 +795,7 @@ fn tab(t: &Theme, head: &Head, lead: El, label: &str, scope: Scope, unread: u32)
             .hover(t.wash(0.06))
             .press(t.wash(0.10))
             .focus_ring(2.0, -2.0, t.accent.alpha(0.7))
-            .on_press_tx(send(Message::Chat(Action::Target(scope))))
+            .on_press(send(Message::Chat(Action::Target(scope))))
     }
 }
 
@@ -853,7 +853,7 @@ fn all_tab(t: &Theme, selected: bool) -> El {
             .hover(t.wash(0.06))
             .press(t.wash(0.10))
             .focus_ring(2.0, -2.0, t.accent.alpha(0.7))
-            .on_press_tx(send(Message::Chat(Action::Everything)));
+            .on_press(send(Message::Chat(Action::Everything)));
     }
     tab
 }
@@ -963,7 +963,7 @@ fn group_tab(
         .hover(t.wash(0.06))
         .press(t.wash(0.10))
         .focus_ring(2.0, -2.0, t.accent.alpha(0.7))
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             dispatch(s, tx, Message::Chat(press.clone()));
             // A press lists the others at once, as pointing does after a moment.
             if more {
@@ -1114,7 +1114,7 @@ fn list_row(
         .hover(t.wash(0.07))
         .press(t.wash(0.11))
         .focus_ring(2.0, -2.0, t.accent.alpha(0.7))
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             s.ui.chat_lists[list as usize] = RailPeek::default();
             dispatch(s, tx, Message::Chat(press.clone()));
         })
@@ -1370,7 +1370,7 @@ fn chip(
             .hover(t.wash(0.06))
             .press(t.wash(0.10))
             .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            .on_press(move |s: &mut App, tx: &mut Tx| {
                 dispatch(s, tx, Message::Chat(press.clone()));
                 if let Some(list) = list {
                     s.ui.chat_lists[list as usize].press();
@@ -1633,7 +1633,7 @@ fn inline_button(t: &Theme, key: &str, label: &str, help: &str, message: Message
         .hover(t.wash(0.06))
         .press(t.wash(0.10))
         .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
-        .on_press_tx(send(message))
+        .on_press(send(message))
         .child(text(label.to_owned()).font(ty::SMALL_STRONG).color(t.text))
 }
 
@@ -1770,7 +1770,7 @@ fn composer(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
                     .cursor(rune::Cursor::Pointer)
                     .hover(t.wash(0.10))
                     .child(icon(&icons::X, 12.0).color(t.muted).a11y_hidden())
-                    .on_press_tx(send(Message::Chat(head.aim(Scope::Channel)))),
+                    .on_press(send(Message::Chat(head.aim(Scope::Channel)))),
             );
         }
     }
@@ -2264,7 +2264,7 @@ fn fresh(s: &App, t: &Theme, layout: Layout) -> Option<El> {
                     .hover(t.wash(0.06))
                     .press(t.wash(0.10))
                     .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
-                    .on_press_tx(|_: &mut App, tx: &mut Tx| tx.scroll_to_bottom(HISTORY))
+                    .on_press(|_: &mut App, tx: &mut Tx| tx.scroll_to_bottom(HISTORY))
                     .child(
                         icon(&icons::CHEVRON_DOWN, 12.0)
                             .color(t.muted)
@@ -2324,7 +2324,7 @@ pub fn edge(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 .into_iter()
                 .for_each(|wake| tx.wake_after(wake));
         })
-        .on_press_tx(send(Message::Chat(Action::Toggle)));
+        .on_press(send(Message::Chat(Action::Toggle)));
     if !open {
         let top = (height - length) / 2.0;
         strip = strip.child(
@@ -2590,7 +2590,7 @@ pub fn layout_choice(s: &App, t: &Theme, k: &Kit) -> El {
                 .press(t.wash(0.08))
                 .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
                 .motion(motion::QUICK)
-                .on_press_tx(send(Message::Chat(Action::Layout(layout))))
+                .on_press(send(Message::Chat(Action::Layout(layout))))
                 .child(
                     el().w_full()
                         .h(302.0)
