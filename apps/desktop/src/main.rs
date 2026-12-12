@@ -77,6 +77,9 @@ const QUIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
 const RESUME_CHANNEL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// At most one system notification this often; the rest of a burst only flashes the taskbar.
 const TOAST_GAP: std::time::Duration = std::time::Duration::from_secs(10);
+/// Why system audio stayed off on a running share.
+const NO_SYSTEM_AUDIO_DEVICE: &str =
+    "No output device was found to take it from. Your share carries on without sound.";
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -272,6 +275,8 @@ struct App {
     nickname: String,
     password: String,
     devices: audio::Devices,
+    /// Reads the device list again; tests swap in a fixed one.
+    list_devices: fn() -> anyhow::Result<audio::Devices>,
     input: Option<audio::DeviceChoice>,
     output: Option<audio::DeviceChoice>,
     /// Saved servers. Adding, editing or removing one saves the list straight away.
@@ -1962,6 +1967,11 @@ impl App {
             input: devices.input.clone(),
             output: devices.output.clone(),
             devices,
+            list_devices: if cfg!(test) {
+                || Ok(audio::Devices::default())
+            } else {
+                audio::devices
+            },
             address: "ts.zirkumflex.io".into(),
             nickname: "Flexspeak".into(),
             password: String::new(),
@@ -2567,13 +2577,8 @@ impl App {
             return Task::none();
         }
         self.begin_alert(Source::StreamPublish);
-        let sharing = &self.server().streaming.sharing;
-        let audio = if sharing.audio {
-            let Some(device) = sharing
-                .audio_device
-                .clone()
-                .or_else(|| self.devices.output.clone())
-            else {
+        let audio = if self.server().streaming.sharing.audio {
+            let Some(device) = self.system_audio_device() else {
                 self.raise_active(
                     Source::StreamPublish,
                     "Choose an output device for system audio",
@@ -2584,7 +2589,7 @@ impl App {
         } else {
             None
         };
-        let quality = sharing.quality;
+        let quality = self.server().streaming.sharing.quality;
         let settings::Streaming {
             fast_capture,
             hardware_av1,
@@ -2613,10 +2618,18 @@ impl App {
 
     /// Sends the dialog's audio and quality to the running share it shows, if it shows one.
     fn configure_share(&mut self) {
-        let sharing = &self.server().streaming.sharing;
-        let Some(key) = sharing.editing_share().map(|share| share.key) else {
+        let Some(key) = self
+            .server()
+            .streaming
+            .sharing
+            .editing_share()
+            .map(|share| share.key)
+        else {
             return;
         };
+        // Sliders land here many times a second, so this reads no devices; turning audio on
+        // already looked for one.
+        let sharing = &self.server().streaming.sharing;
         let audio = sharing
             .audio
             .then(|| {
@@ -2631,6 +2644,35 @@ impl App {
             quality: sharing.quality,
         };
         self.command(client::Command::ConfigureSharing(key, live));
+    }
+
+    /// The output a share takes system audio from: the one picked in the share dialog, else
+    /// the system's default. A list read before any output was ready (a headset still
+    /// connecting at sign-in) has no default and is never read again by itself, so it is read
+    /// again here before giving up.
+    fn system_audio_device(&mut self) -> Option<audio::DeviceChoice> {
+        if let Some(device) = &self.server().streaming.sharing.audio_device {
+            return Some(device.clone());
+        }
+        if self.devices.output.is_none() {
+            match (self.list_devices)() {
+                Ok(devices) => self.devices = devices,
+                Err(error) => tracing::warn!("Could not read the audio devices again: {error:#}"),
+            }
+        }
+        self.devices.output.clone()
+    }
+
+    /// Turning system audio on for a running share: finds the device, or says why there is
+    /// none rather than leaving the share silent. Its last failure is set aside first, so the
+    /// message shows again even after it was closed.
+    fn system_audio_for_running_share(&mut self) -> Option<audio::DeviceChoice> {
+        self.begin_alert(Source::StreamAudio);
+        let device = self.system_audio_device();
+        if device.is_none() {
+            self.raise_active(Source::StreamAudio, NO_SYSTEM_AUDIO_DEVICE);
+        }
+        device
     }
 
     fn remember_share(&mut self) {
@@ -5574,6 +5616,9 @@ impl App {
                 sharing.finish_preview(&source, still);
             }
             Message::ShareAudio(audio) => {
+                // On a running share without a device the switch stays off, as the button does.
+                let running = self.server().streaming.sharing.editing_share().is_some();
+                let audio = audio && (!running || self.system_audio_for_running_share().is_some());
                 self.server_mut().streaming.sharing.audio = audio;
                 self.configure_share();
             }
@@ -5644,25 +5689,29 @@ impl App {
                 self.command(client::Command::DecideViewer(key, id, allow));
             }
             Message::ShareSystemAudio(key, on) => {
-                let sharing = &self.server().streaming.sharing;
-                let Some(share) = sharing.share(key) else {
+                let Some(quality) = self
+                    .server()
+                    .streaming
+                    .sharing
+                    .share(key)
+                    .map(|share| share.quality)
+                else {
                     return Task::none();
                 };
-                let audio = on
-                    .then(|| {
-                        sharing
-                            .audio_device
-                            .clone()
-                            .or_else(|| self.devices.output.clone())
-                    })
-                    .flatten();
-                let live = streaming::LiveShare {
-                    audio,
-                    quality: share.quality,
+                let audio = if on {
+                    // Without a device, turning on would change nothing and say nothing.
+                    let Some(device) = self.system_audio_for_running_share() else {
+                        return Task::none();
+                    };
+                    Some(device)
+                } else {
+                    None
                 };
+                let live = streaming::LiveShare { audio, quality };
                 // The open dialog showing this share follows.
+                let sharing = &mut self.server_mut().streaming.sharing;
                 if sharing.editing == Some(key) {
-                    self.server_mut().streaming.sharing.audio = on;
+                    sharing.audio = on;
                 }
                 self.command(client::Command::ConfigureSharing(key, live));
             }
@@ -11661,6 +11710,73 @@ mod tests {
             Ok(client::Command::ConfigureSharing(1, live)) => assert_eq!(live.audio, Some(output)),
             other => panic!("Unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_share_audio_button_reads_the_devices_again_or_says_why_it_cannot() {
+        // Launched before any output was ready: the list has no default.
+        let (mut app, mut commands) = session_fixture();
+        share_running(&mut app);
+        let no_device = |app: &App| {
+            app.alerts.current().is_some_and(|alert| {
+                alert.source == Source::StreamAudio && alert.detail == NO_SYSTEM_AUDIO_DEVICE
+            })
+        };
+        let _ = app.update(Message::ShareSystemAudio(1, true));
+        assert!(commands.try_recv().is_err(), "no device, nothing to send");
+        assert!(no_device(&app));
+        // Closed and pressed again, it says so again.
+        let _ = app.update(Message::DismissAlert(app.alerts.current().unwrap().id));
+        assert!(app.alerts.current().is_none());
+        let _ = app.update(Message::ShareSystemAudio(1, true));
+        assert!(no_device(&app));
+        // The dialog's switch on the running share says the same and stays off.
+        app.server_mut().streaming.sharing.editing = Some(1);
+        let _ = app.update(Message::DismissAlert(app.alerts.current().unwrap().id));
+        let _ = app.update(Message::ShareAudio(true));
+        assert!(no_device(&app));
+        assert!(!app.server().streaming.sharing.audio);
+        while commands.try_recv().is_ok() {}
+
+        // The headset is ready now; the button finds it without a trip to Settings.
+        app.list_devices = || {
+            let headset = audio::DeviceChoice {
+                id: "headset".into(),
+                name: "Headset".into(),
+            };
+            Ok(audio::Devices {
+                outputs: vec![headset.clone()],
+                output: Some(headset),
+                ..Default::default()
+            })
+        };
+        let _ = app.update(Message::ShareSystemAudio(1, true));
+        match commands.try_recv() {
+            Ok(client::Command::ConfigureSharing(1, live)) => {
+                assert_eq!(
+                    live.audio.map(|device| device.id).as_deref(),
+                    Some("headset")
+                );
+            }
+            other => panic!("Unexpected command: {other:?}"),
+        }
+        assert!(app.alerts.current().is_none(), "the old message is gone");
+        assert!(
+            app.server().streaming.sharing.audio,
+            "the open dialog follows"
+        );
+        assert_eq!(
+            app.devices.outputs.len(),
+            1,
+            "the share dialog lists it too"
+        );
+
+        // Turning it off needs no device.
+        let _ = app.update(Message::ShareSystemAudio(1, false));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::ConfigureSharing(1, live)) if live.audio.is_none()
+        ));
     }
 
     #[test]

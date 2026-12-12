@@ -2113,7 +2113,13 @@ impl Share {
                 self.status.audio_level = level;
                 self.emit(link);
             }
-            publish_media::Output::Warning(detail) => link.warn(detail),
+            // The share carries on, so this is no "Screen sharing stopped".
+            publish_media::Output::Warning(detail) => {
+                let _ = link.events.try_send(client::Event::Warning {
+                    source: Source::StreamAudio,
+                    detail,
+                });
+            }
             publish_media::Output::StandardCapture(detail) => {
                 self.fast_capture = false;
                 let _ = link.events.try_send(client::Event::Warning {
