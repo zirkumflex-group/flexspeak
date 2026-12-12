@@ -269,6 +269,15 @@ pub const SCENES: &[Scene] = &[
     ("sharing-alone", sharing_alone),
     ("sharing-sound", sharing_sound),
     ("sharing-audio-off", sharing_audio_off),
+    ("sharing-audio-no-device", sharing_audio_no_device),
+    (
+        "sharing-audio-no-device-light",
+        sharing_audio_no_device_light,
+    ),
+    (
+        "sharing-dialog-audio-no-device",
+        sharing_dialog_audio_no_device,
+    ),
     ("sharing-preview", sharing_preview),
     ("sharing-preview-hover", sharing_preview_hover),
     ("sharing-two", sharing_two),
@@ -4171,6 +4180,33 @@ fn sharing_audio_off(s: &mut App) {
     first_share(s).system_audio = false;
 }
 
+/// The sound button was pressed with no output device to take system audio from: it stays
+/// off and a notice says why, rather than nothing happening.
+fn sharing_audio_no_device(s: &mut App) {
+    sharing_audio_off(s);
+    no_system_audio_device(s);
+}
+
+fn sharing_audio_no_device_light(s: &mut App) {
+    sharing_audio_no_device(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+    s.appearance.light_theme = settings::ThemeName::Ocean;
+}
+
+/// The same from the open dialog of the running share: its System audio switch stays off.
+fn sharing_dialog_audio_no_device(s: &mut App) {
+    sharing_stream_options(s);
+    s.server_mut().streaming.sharing.audio = false;
+    first_share(s).system_audio = false;
+    no_system_audio_device(s);
+}
+
+fn no_system_audio_device(s: &mut App) {
+    let id = s.active.expect("connected").0;
+    s.alerts
+        .raise_in(id, None, Source::StreamAudio, crate::NO_SYSTEM_AUDIO_DEVICE);
+}
+
 /// The open dialog of a running share says that AV1 and fast capture are both in use.
 fn sharing_stream_options(s: &mut App) {
     sharing(s);
@@ -5553,6 +5589,11 @@ mod tests {
             },
         );
         s.server_mut().streaming.sharing.editing = Some(1);
+        // Sound on a running share needs an output to take it from.
+        s.devices.output = Some(crate::audio::DeviceChoice {
+            id: "speakers".into(),
+            name: "Speakers".into(),
+        });
         let _ = s.update(Message::ShareQuality(Preset::Performance.quality()));
         let _ = s.update(Message::ShareAudio(true));
         let _ = s.update(Message::ShareAccess(Access::Private));

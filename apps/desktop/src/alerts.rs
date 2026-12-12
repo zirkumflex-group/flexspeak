@@ -37,6 +37,8 @@ pub enum Source {
     StreamPublish,
     /// Fast capture gave up during a share, which carries on with the standard capture.
     StreamCapture,
+    /// System audio couldn't be turned on for a running share, which carries on without it.
+    StreamAudio,
     Poke,
     /// A text message the server didn't take.
     Chat,
@@ -83,6 +85,7 @@ impl Source {
                 | Self::StreamFrame
                 | Self::StreamPublish
                 | Self::StreamCapture
+                | Self::StreamAudio
         )
     }
 
@@ -134,6 +137,7 @@ impl Source {
             Self::StreamFrame => "Video frame dropped",
             Self::StreamPublish => "Screen sharing stopped",
             Self::StreamCapture => "Sharing with standard capture",
+            Self::StreamAudio => "System audio not shared",
             Self::Poke => "Poke not sent",
             Self::Chat => "Message not sent",
             Self::ChatHistory => "Chat history not saved",

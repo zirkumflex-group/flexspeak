@@ -52,8 +52,8 @@ pub enum Output {
         audio: u64,
         level: f32,
     },
-    /// Something went wrong that the share carries on without, such as system audio that
-    /// could not be opened after a change.
+    /// System audio could not be opened after a change; the share carries on without it.
+    /// Shown as "System audio not shared", so other problems need a variant of their own.
     Warning(String),
     /// Fast capture gave up during the share, which carries on with the standard capture.
     StandardCapture(String),

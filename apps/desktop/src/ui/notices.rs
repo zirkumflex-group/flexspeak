@@ -200,6 +200,7 @@ pub fn glyph(source: Source) -> &'static Icon {
         | Source::StreamFrame
         | Source::StreamPublish
         | Source::StreamCapture => &icons::SCREEN_SHARE,
+        Source::StreamAudio => &icons::VOLUME_OFF,
         Source::Install => &icons::DOWNLOAD,
         _ => &icons::TRIANGLE_ALERT,
     }
