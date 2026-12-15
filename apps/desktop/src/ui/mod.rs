@@ -231,6 +231,17 @@ pub struct TileDrag {
     pub target: Option<String>,
 }
 
+/// A click on a watched stream.
+#[derive(Debug, Clone)]
+pub struct TileClick {
+    pub id: String,
+    /// Where, in window points.
+    pub at: (f32, f32),
+    pub when: Instant,
+    /// The stage as it was before the click changed it.
+    pub before: crate::streaming::Arrangement,
+}
+
 /// Who the volume dialog is adjusting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserVolumeTarget {
@@ -333,12 +344,11 @@ pub struct UiState {
     pub streams_bar_hover: bool,
     /// The stream tile under the pointer, which shows its bar over its picture.
     pub stream_hover: Option<String>,
-    /// The last click on a stream landed on the stage, so a double-click there began there,
-    /// not on the grid tile it replaced.
-    pub stage_click: bool,
-    /// The stream fills the screen: `Some` holds whether the other streams were tucked away
-    /// before, to put them back after.
-    pub fullscreen: Option<bool>,
+    /// The last click on a stream, which the next one may make a double-click.
+    pub tile_click: Option<TileClick>,
+    /// The streams fill the screen: `Some` holds how the stage was arranged before, to put it
+    /// back after.
+    pub fullscreen: Option<crate::streaming::Arrangement>,
     /// Whether the window was last asked to go full screen, so it is asked only on a change.
     pub window_fullscreen: bool,
     /// The share dialog shows its Advanced tab: resolution, frame rate and bitrates one by one.
@@ -431,7 +441,7 @@ impl Default for UiState {
             streams_idle: false,
             streams_bar_hover: false,
             stream_hover: None,
-            stage_click: false,
+            tile_click: None,
             fullscreen: None,
             window_fullscreen: false,
             share_advanced: false,
@@ -608,8 +618,10 @@ fn own_place(s: &App) -> Option<(u64, u16)> {
 /// Takes the window full screen while a stream should fill it, and back when it ends: you
 /// left, the streams stopped or another page opened.
 fn sync_fullscreen(s: &mut App, tx: &mut Tx) {
-    if s.ui.fullscreen.is_some() && !streams::fullscreen_allowed(s) {
-        s.ui.fullscreen = None;
+    if !streams::fullscreen_allowed(s)
+        && let Some(before) = s.ui.fullscreen.take()
+    {
+        s.server_mut().streaming.arrange(before);
     }
     let want = s.ui.fullscreen.is_some();
     if want != s.ui.window_fullscreen {
@@ -1005,7 +1017,7 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
     // Escape brings a full-screen stream back into the window before anything else.
     if key.key == rune::Key::Escape && s.ui.fullscreen.is_some() && s.settings_page.is_none() {
-        dispatch(s, tx, Message::StreamFullscreen(false));
+        dispatch(s, tx, Message::LeaveFullscreen);
         return true;
     }
     // F takes the streams full screen as they are laid out, or brings them back, as video
@@ -1020,7 +1032,7 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         let message = if s.ui.fullscreen.is_none() {
             Message::StreamsFullscreen
         } else {
-            Message::StreamFullscreen(false)
+            Message::LeaveFullscreen
         };
         dispatch(s, tx, message);
         return true;
@@ -1073,6 +1085,16 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     {
         let back = s.back();
         dispatch(s, tx, back);
+        return true;
+    }
+    // On the stage it climbs one level too: hidden streams come back, then the grid does.
+    if key.key == rune::Key::Escape
+        && s.onboarding.is_none()
+        && s.settings_page.is_none()
+        && !s.ui.chat_input.focused
+        && let Some(message) = streams::step_back(s)
+    {
+        dispatch(s, tx, message);
         return true;
     }
     false

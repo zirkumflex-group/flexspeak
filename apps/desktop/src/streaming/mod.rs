@@ -161,6 +161,16 @@ pub enum Strip {
     Beside,
 }
 
+/// Where everything on the stage was, to put it back once full screen gives it up.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Arrangement {
+    focused: Option<String>,
+    grid: bool,
+    pub others_hidden: bool,
+    order: Vec<String>,
+    grid_order: Vec<String>,
+}
+
 /// One stream being watched, as the view knows it.
 #[derive(Debug, Clone)]
 pub struct Watching {
@@ -184,6 +194,14 @@ pub struct View {
     pub watching: Vec<Watching>,
     /// The stream filling the stage, by ID; the others shrink to a strip.
     pub focused: Option<String>,
+    /// You chose the grid, so streams that join share it. Otherwise the first one you watch
+    /// stays large and the rest start small.
+    grid: bool,
+    /// The stream last made large, to go back to from the grid.
+    last_focused: Option<String>,
+    /// The grid's order from before one stream was made large, so that trading the large stream
+    /// with the small ones leaves the grid as it was.
+    grid_order: Vec<String>,
     pub strip: Strip,
     /// The other streams are tucked away so the one on the stage fills the pane; a tab at its
     /// foot brings them back.
@@ -215,6 +233,9 @@ impl Default for View {
             streamers: std::collections::HashSet::new(),
             watching: Vec::new(),
             focused: None,
+            grid: false,
+            last_focused: None,
+            grid_order: Vec::new(),
             strip: Strip::default(),
             others_hidden: false,
             show_stats: false,
@@ -275,13 +296,7 @@ impl View {
                     .any(|(own, _, generation, _)| *own == key && *generation == watch.generation)
             })
         });
-        if self
-            .focused
-            .as_ref()
-            .is_some_and(|id| !self.watching.iter().any(|watch| &watch.stream.id == id))
-        {
-            self.focused = None;
-        }
+        self.keep_one_large();
         for (key, slot, generation, source) in shown {
             if let Some(watch) = self
                 .watching
@@ -309,6 +324,7 @@ impl View {
                 own: Some(key),
             });
         }
+        self.start_small();
     }
     pub fn watching(&self, id: &str) -> Option<&Watching> {
         self.watching.iter().find(|watch| watch.stream.id == id)
@@ -321,6 +337,112 @@ impl View {
             None => None,
         }
     }
+    /// Makes a watched stream the large one. From the grid the others line up around it; with
+    /// one large already, the two trade places, so nothing else on the stage moves and the same
+    /// click again trades them back.
+    pub fn focus(&mut self, id: &str) {
+        if self.watching(id).is_none() || self.focused.as_deref() == Some(id) {
+            return;
+        }
+        self.grid = false;
+        match self.focused.clone() {
+            Some(large) => self.swap(&large, id),
+            None => {
+                self.grid_order = self.order();
+                self.focused = Some(id.to_owned());
+            }
+        }
+        self.last_focused = self.focused.clone();
+    }
+    /// Makes a stream large without naming it: the one that last was, else the first you watch.
+    pub fn focus_any(&mut self) {
+        let last = self.last_focused.as_deref();
+        let id = last
+            .and_then(|id| self.watching(id))
+            .or_else(|| self.watches().next())
+            .or_else(|| self.watching.first())
+            .map(|watch| watch.stream.id.clone());
+        if let Some(id) = id {
+            self.focus(&id);
+        }
+    }
+    /// Back to the grid, with every stream showing and where it was before one was made large.
+    pub fn show_grid(&mut self) {
+        self.focused = None;
+        self.grid = true;
+        self.others_hidden = false;
+        let order = std::mem::take(&mut self.grid_order);
+        self.put_in_order(&order);
+    }
+    /// After a stream left: if it was the large one, another takes its place, so one ending
+    /// doesn't change the layout. The others come back, since it was this stream they were
+    /// hidden for. A stream left alone needs no focus to fill the stage.
+    fn keep_one_large(&mut self) {
+        let Some(id) = self.focused.take() else {
+            return;
+        };
+        if self.watching(&id).is_some() {
+            self.focused = Some(id);
+            return;
+        }
+        self.others_hidden = false;
+        if self.watching.len() > 1 {
+            let next = self.watches().next().or_else(|| self.watching.first());
+            self.focused = next.map(|watch| watch.stream.id.clone());
+        } else {
+            self.grid_order.clear();
+        }
+    }
+    /// After a stream joined one that had the stage to itself: the one you were watching stays
+    /// large and the new one starts small beside it, unless you chose the grid. Your own
+    /// picture gives the stage to a stream you watch.
+    fn start_small(&mut self) {
+        if self.grid || self.focused.is_some() || self.watching.len() < 2 {
+            return;
+        }
+        let large = self.watches().next().or_else(|| self.watching.first());
+        if let Some(id) = large.map(|watch| watch.stream.id.clone()) {
+            self.focus(&id);
+        }
+        // Hidden before it joined, so the new one would be too.
+        self.others_hidden = false;
+    }
+    fn order(&self) -> Vec<String> {
+        let ids = self.watching.iter().map(|watch| watch.stream.id.clone());
+        ids.collect()
+    }
+    /// Sorts the watched streams as `order` has them; ones it doesn't know keep their order
+    /// after the rest.
+    fn put_in_order(&mut self, order: &[String]) {
+        self.watching.sort_by_key(|watch| {
+            let place = order.iter().position(|id| *id == watch.stream.id);
+            place.unwrap_or(usize::MAX)
+        });
+    }
+    /// How the stage is arranged now, for [`Self::arrange`].
+    pub fn arrangement(&self) -> Arrangement {
+        Arrangement {
+            focused: self.focused.clone(),
+            grid: self.grid,
+            others_hidden: self.others_hidden,
+            order: self.order(),
+            grid_order: self.grid_order.clone(),
+        }
+    }
+    /// Puts the stage back as it was. If the stream that was large has ended since, the one
+    /// that is large now stays so.
+    pub fn arrange(&mut self, was: Arrangement) {
+        self.put_in_order(&was.order);
+        self.grid = was.grid;
+        self.grid_order = was.grid_order;
+        self.others_hidden = was.others_hidden;
+        match was.focused {
+            Some(id) if self.watching(&id).is_none() => self.others_hidden = false,
+            focused => self.focused = focused,
+        }
+        // One had the stage to itself then, and others have joined since.
+        self.start_small();
+    }
     /// Trades two watched streams' places. If one was on the stage, the other takes it.
     pub fn swap(&mut self, from: &str, to: &str) {
         let place = |id: &str| self.watching.iter().position(|w| w.stream.id == id);
@@ -331,9 +453,17 @@ impl View {
         let replacement = match self.focused.as_deref() {
             Some(id) if id == from => to,
             Some(id) if id == to => from,
-            _ => return,
+            _ => {
+                // Two small streams rearranged by hand: the grid keeps that too.
+                let place = |id: &str| self.grid_order.iter().position(|other| other == id);
+                if let (Some(a), Some(b)) = (place(from), place(to)) {
+                    self.grid_order.swap(a, b);
+                }
+                return;
+            }
         };
         self.focused = Some(replacement.to_owned());
+        self.last_focused = self.focused.clone();
     }
     /// A watched stream's volume in percent, by stream ID; streams start at 100%.
     pub fn volume(&self, stream: &str) -> u16 {
@@ -436,7 +566,7 @@ impl View {
             self.surfaces.get(watch.slot).end(watch.generation);
             self.stopped = self.stopped.max(watch.generation);
         }
-        self.focused = None;
+        self.keep_one_large();
     }
     /// Forgets one watched stream at once, before the session confirms it stopped.
     pub fn forget(&mut self, id: &str) {
@@ -449,9 +579,7 @@ impl View {
             self.surfaces.get(watch.slot).end(watch.generation);
             self.stopped = self.stopped.max(watch.generation);
         }
-        if self.focused.as_deref() == Some(id) {
-            self.focused = None;
-        }
+        self.keep_one_large();
     }
     pub fn update(&mut self, event: Event) {
         match event {
@@ -480,10 +608,8 @@ impl View {
                 }
                 if !phase.active() {
                     if let Some(index) = index {
-                        let watch = self.watching.remove(index);
-                        if self.focused.as_deref() == Some(watch.stream.id.as_str()) {
-                            self.focused = None;
-                        }
+                        self.watching.remove(index);
+                        self.keep_one_large();
                     }
                     return;
                 }
@@ -510,7 +636,10 @@ impl View {
                         watch.detail = entry.detail;
                     }
                     Some(index) => self.watching[index] = entry,
-                    None => self.watching.push(entry),
+                    None => {
+                        self.watching.push(entry);
+                        self.start_small();
+                    }
                 }
                 let surface = self.surfaces.get(slot);
                 surface.set_volume(f32::from(volume) / 100.0);
@@ -1341,8 +1470,14 @@ mod tests {
         let b = receiving(&mut view, "b", 1);
         assert_ne!(a, b, "Generations are unique across surfaces");
         assert_eq!(view.watching.len(), 2);
+        assert_eq!(
+            view.stage().map(|w| w.generation),
+            Some(a),
+            "The second starts small"
+        );
+        view.show_grid();
         assert!(view.stage().is_none(), "Two streams share the stage");
-        view.focused = Some("b".into());
+        view.focus("b");
         assert_eq!(view.stage().map(|w| w.generation), Some(b));
         view.surfaces.get(0).publish(
             a,
@@ -1417,6 +1552,88 @@ mod tests {
             "an ended share takes its picture along"
         );
         assert!(!view.sharing.active());
+    }
+
+    #[test]
+    fn a_stream_that_joins_starts_small_unless_you_chose_the_grid() {
+        let large = |view: &View| view.stage().map(|w| w.stream.id.clone());
+        let mut view = View::default();
+        receiving(&mut view, "a", 0);
+        view.others_hidden = true;
+        receiving(&mut view, "b", 1);
+        assert_eq!(large(&view).as_deref(), Some("a"));
+        assert!(!view.others_hidden, "the one that joined shows");
+        receiving(&mut view, "c", 2);
+        assert_eq!(large(&view).as_deref(), Some("a"));
+        // The grid, once chosen, outlasts a stream that ends and comes back.
+        view.show_grid();
+        view.forget("b");
+        view.forget("c");
+        assert_eq!(large(&view).as_deref(), Some("a"), "alone on the stage");
+        receiving(&mut view, "b", 1);
+        assert_eq!(large(&view), None, "the grid again");
+        // Until one is made large.
+        view.focus("b");
+        view.forget("a");
+        view.forget("b");
+        receiving(&mut view, "d", 0);
+        receiving(&mut view, "e", 1);
+        assert_eq!(large(&view).as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn a_stream_that_joined_during_full_screen_is_small_after_it() {
+        let mut view = View::default();
+        receiving(&mut view, "a", 0);
+        let before = view.arrangement();
+        view.focus("a");
+        view.others_hidden = true;
+        receiving(&mut view, "b", 1);
+        assert!(view.others_hidden, "full screen keeps to its stream");
+        view.arrange(before);
+        assert_eq!(view.stage().map(|w| w.stream.id.as_str()), Some("a"));
+        assert!(!view.others_hidden);
+    }
+
+    #[test]
+    fn the_large_stream_ending_hands_the_stage_to_the_next() {
+        let mut view = View::default();
+        for (slot, id) in ["a", "b", "c"].into_iter().enumerate() {
+            receiving(&mut view, id, slot);
+        }
+        view.focus("b");
+        view.others_hidden = true;
+        view.forget("b");
+        assert_eq!(view.stage().map(|w| w.stream.id.as_str()), Some("a"));
+        assert!(
+            !view.others_hidden,
+            "they were hidden for the one that ended"
+        );
+        view.forget("a");
+        assert_eq!(view.focused, None, "one left needs no focus");
+        assert_eq!(view.stage().map(|w| w.stream.id.as_str()), Some("c"));
+    }
+
+    #[test]
+    fn an_arrangement_comes_back_unless_its_large_stream_ended() {
+        let mut view = View::default();
+        for (slot, id) in ["a", "b", "c"].into_iter().enumerate() {
+            receiving(&mut view, id, slot);
+        }
+        view.show_grid();
+        let grid = view.arrangement();
+        view.focus("c");
+        view.focus("a");
+        view.others_hidden = true;
+        view.arrange(grid.clone());
+        assert_eq!(view.arrangement(), grid);
+        view.focus("b");
+        view.others_hidden = true;
+        let alone = view.arrangement();
+        view.forget("b");
+        view.arrange(alone);
+        assert_eq!(view.focused.as_deref(), Some("a"), "still one large");
+        assert!(!view.others_hidden);
     }
 
     #[test]

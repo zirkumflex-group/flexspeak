@@ -284,6 +284,9 @@ pub const SCENES: &[Scene] = &[
     ("sharing-two-watching", sharing_two_watching),
     ("share-another", share_another),
     ("watching", watching),
+    ("watching-light", watching_light),
+    ("watching-second", watching_second),
+    ("watching-second-light", watching_second_light),
     ("watching-solo", watching_solo),
     ("watching-solo-hover", watching_solo_hover),
     ("watching-fullscreen", watching_fullscreen),
@@ -297,6 +300,7 @@ pub const SCENES: &[Scene] = &[
     ("watching-hide-unjoined-hover", watching_hide_unjoined_hover),
     ("watching-two-hide-unjoined", watching_two_hide_unjoined),
     ("sharing-watching", sharing_watching),
+    ("watching-crowded", watching_crowded),
     ("watching-five", watching_five),
     ("watching-five-below", watching_five_below),
     ("watching-five-beside", watching_five_beside),
@@ -4390,7 +4394,8 @@ fn share_another(s: &mut App) {
     let _ = s.update(crate::Message::OpenShare(None));
 }
 
-/// Streams watched without frames yet: what a fresh view looks like before video arrives.
+/// Streams watched side by side, without frames yet: what a fresh view looks like before video
+/// arrives.
 fn watch(s: &mut App, streams: &[(&str, u16, &str, crate::streaming::Phase)]) {
     connected(s);
     for (slot, (id, publisher, name, phase)) in streams.iter().enumerate() {
@@ -4416,6 +4421,9 @@ fn watch(s: &mut App, streams: &[(&str, u16, &str, crate::streaming::Phase)]) {
         if *phase == crate::streaming::Phase::Receiving {
             surface.publish(generation, demo_picture(slot), 0.0);
         }
+    }
+    if streams.len() > 1 {
+        s.server_mut().streaming.show_grid();
     }
     s.server_mut().streaming.sync_frame();
 }
@@ -4523,7 +4531,7 @@ fn watching_solo_hover(s: &mut App) {
 /// The stream fills the screen: no header, sidebar, chat or status bar, its bar on hover.
 fn watching_fullscreen(s: &mut App) {
     watching_solo_hover(s);
-    s.ui.fullscreen = Some(false);
+    s.ui.fullscreen = Some(s.server().streaming.arrangement());
     s.ui.window_fullscreen = true;
 }
 
@@ -4552,6 +4560,49 @@ fn watching(s: &mut App) {
             has_audio: false,
             server_relayed: false,
         });
+}
+
+fn watching_light(s: &mut App) {
+    watching(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// Right after pressing Watch on the second stream: it starts small and the first stays large.
+fn watching_second(s: &mut App) {
+    use crate::streaming::{Event, Phase};
+    watching(s);
+    let stream = s.server().streaming.catalog.last().unwrap().clone();
+    let generation = s.server_mut().streaming.surfaces.get(1).begin();
+    s.server_mut().streaming.update(Event::State {
+        generation,
+        slot: 1,
+        stream,
+        phase: Phase::Negotiating,
+        detail: String::new(),
+    });
+}
+
+fn watching_second_light(s: &mut App) {
+    watching_second(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// Five watched and more on offer than share the pane, so the grid scrolls in pairs.
+fn watching_crowded(s: &mut App) {
+    watching_five(s);
+    for id in 0..8 {
+        s.server_mut()
+            .streaming
+            .catalog
+            .push(crate::streaming::StreamInfo {
+                id: format!("extra-{id}"),
+                publisher: 4,
+                name: format!("Screen {id}"),
+                viewers: 1,
+                has_audio: false,
+                server_relayed: false,
+            });
+    }
 }
 
 /// A 2560x1440 source shrunk into the stage: one-pixel lines show whether downscaling
@@ -4721,7 +4772,7 @@ fn multiview_four(s: &mut App) {
 /// Four streams full screen as the grid lays them out: nothing else on the screen.
 fn multiview_fullscreen(s: &mut App) {
     multiview_four(s);
-    s.ui.fullscreen = Some(false);
+    s.ui.fullscreen = Some(s.server().streaming.arrangement());
     s.ui.window_fullscreen = true;
 }
 
@@ -7300,18 +7351,273 @@ mod tests {
         settle(&mut rt);
         key(&mut rt, rune::Key::Text("f".into()), false);
         settle(&mut rt);
-        assert_eq!(rt.state.ui.fullscreen, Some(false));
+        assert!(rt.state.ui.fullscreen.is_some());
         assert!(
             !rt.state.server().streaming.others_hidden,
             "nothing tucked away"
         );
         assert!(
-            rt.find("strip").is_some(),
-            "the others stay where they were"
+            rect(&rt, "tile-s1")[1] > rect(&rt, "tile-s2")[1],
+            "the others stay below the large one"
         );
         key(&mut rt, rune::Key::Escape, false);
         settle(&mut rt);
         assert_eq!(rt.state.ui.fullscreen, None);
+        assert_eq!(
+            rt.state.server().streaming.focused.as_deref(),
+            Some("s2"),
+            "one Escape leaves full screen and nothing more"
+        );
+    }
+
+    /// Where an element is drawn this frame, part way through its spring, and how many of it
+    /// there are: an element built anew fades in while its old self fades out.
+    fn drawn(rt: &Runtime<App>, key: &str) -> ([f32; 4], usize) {
+        let count = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some(key))
+            .count();
+        (
+            rt.presented(key).unwrap_or_else(|| panic!("no {key}")).0,
+            count,
+        )
+    }
+
+    /// Watching a second stream keeps the first where it was: only the new one changes.
+    #[test]
+    fn a_second_stream_takes_the_place_of_its_offer() {
+        let mut offered = runtime(watching, (1280.0, 800.0));
+        settle(&mut offered);
+        let mut watched = runtime(watching_second, (1280.0, 800.0));
+        settle(&mut watched);
+        assert_eq!(rect(&offered, "tile-s1"), rect(&watched, "tile-s1"));
+        assert_eq!(rect(&offered, "tile-s2"), rect(&watched, "tile-s2"));
+    }
+
+    /// A grid too full to share the pane scrolls in pairs, both columns inside the pane.
+    #[test]
+    fn a_scrolling_grid_keeps_both_columns_in_the_pane() {
+        let mut rt = runtime(watching_crowded, (900.0, 640.0));
+        settle(&mut rt);
+        assert!(rt.find("streams-scroll").is_some(), "too many to fit");
+        let pane = rect(&rt, "tiles");
+        let (left, right) = (rect(&rt, "tile-s1"), rect(&rt, "tile-s2"));
+        assert!((left[0] - pane[0]).abs() < 1.0, "{left:?} in {pane:?}");
+        let end = |r: [f32; 4]| r[0] + r[2];
+        assert!(
+            (end(right) - end(pane)).abs() < 1.0,
+            "{right:?} in {pane:?}"
+        );
+        assert!((right[0] - end(left) - 10.0).abs() < 1.0, "one gap apart");
+        assert!((left[1] - pane[1]).abs() < 1.0, "from the top");
+    }
+
+    /// Presses `key` and follows `tile` for a few frames: it must set off from where it was
+    /// and be on its way, not there yet and not drawn twice.
+    fn glides(rt: &mut Runtime<App>, key: &str, tile: &str) {
+        let before = rect(rt, tile);
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        let after = rect(rt, tile);
+        let (now, count) = drawn(rt, tile);
+        assert_eq!(count, 1, "{tile} is one element through the change");
+        let part = |side: usize| (now[side] - before[side]) / (after[side] - before[side]);
+        let side = (0..4)
+            .max_by(|a, b| {
+                (after[*a] - before[*a])
+                    .abs()
+                    .total_cmp(&(after[*b] - before[*b]).abs())
+            })
+            .unwrap();
+        assert!(
+            (0.05..0.97).contains(&part(side)),
+            "pressing {key}: {tile} went {:.2} of the way from {before:?} to {after:?}",
+            part(side)
+        );
+        // The picture inside keeps to its box on the way.
+        let video = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("video"))
+            .any(|e| (0..4).all(|side| (e.target[side] - after[side]).abs() < 2.5));
+        assert!(video, "a picture fills {tile}");
+        settle(rt);
+        settle(rt);
+    }
+
+    #[test]
+    fn streams_glide_between_layouts_rather_than_blink() {
+        let mut rt = runtime(watching_five, (1400.0, 900.0));
+        settle(&mut rt);
+        glides(&mut rt, "tile-s3", "tile-s3");
+        assert_eq!(rt.state.server().streaming.focused.as_deref(), Some("s3"));
+        glides(&mut rt, "layout-beside", "tile-s1");
+        glides(&mut rt, "tile-s1", "tile-s3");
+        glides(&mut rt, "layout-grid", "tile-s1");
+        assert_eq!(rt.state.server().streaming.focused, None);
+    }
+
+    #[test]
+    fn clicking_a_small_stream_trades_places_and_the_grid_keeps_its_order() {
+        let mut rt = runtime(watching_five, (1400.0, 900.0));
+        settle(&mut rt);
+        let grid = ["s1", "s2", "s3", "s4", "s5"];
+        click(&mut rt, "tile-s1");
+        let still = ["s2", "s4", "s5"].map(|id| rect(&rt, &format!("tile-{id}")));
+        let slot = rect(&rt, "tile-s3");
+        click(&mut rt, "tile-s3");
+        assert_eq!(rt.state.server().streaming.focused.as_deref(), Some("s3"));
+        assert_eq!(rect(&rt, "tile-s1"), slot, "the two trade places");
+        assert_eq!(
+            ["s2", "s4", "s5"].map(|id| rect(&rt, &format!("tile-{id}"))),
+            still,
+            "and nothing else moves"
+        );
+        key(&mut rt, rune::Key::Escape, false);
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.server().streaming.focused,
+            None,
+            "Escape: the grid"
+        );
+        assert_eq!(order(&rt), grid, "as it was");
+        // Back to one large: the stream that last was.
+        click(&mut rt, "layout-below");
+        assert_eq!(rt.state.server().streaming.focused.as_deref(), Some("s3"));
+    }
+
+    fn double_click(rt: &mut Runtime<App>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            // Long enough for another stream to slide under the pointer.
+            for _ in 0..10 {
+                rt.frame(1.0 / 60.0);
+            }
+        }
+        settle(rt);
+    }
+
+    #[test]
+    fn a_double_click_takes_any_stream_full_screen_and_leaving_puts_the_layout_back() {
+        for tile in ["s1", "s3", "s5"] {
+            let mut rt = runtime(watching_five, (1400.0, 900.0));
+            settle(&mut rt);
+            double_click(&mut rt, &format!("tile-{tile}"));
+            let streaming = &rt.state.server().streaming;
+            assert!(rt.state.ui.fullscreen.is_some());
+            assert_eq!(streaming.focused.as_deref(), Some(tile), "the one clicked");
+            assert!(streaming.others_hidden, "on its own");
+            key(&mut rt, rune::Key::Escape, false);
+            settle(&mut rt);
+            let streaming = &rt.state.server().streaming;
+            assert!(rt.state.ui.fullscreen.is_none());
+            assert_eq!(streaming.focused, None, "back in the grid it came from");
+            assert!(!streaming.others_hidden);
+            assert_eq!(order(&rt), ["s1", "s2", "s3", "s4", "s5"]);
+        }
+        // A small stream beside a large one: the large one is large again after.
+        let mut rt = runtime(watching_five_below, (1400.0, 900.0));
+        settle(&mut rt);
+        double_click(&mut rt, "tile-s4");
+        assert_eq!(rt.state.server().streaming.focused.as_deref(), Some("s4"));
+        double_click(&mut rt, "tile-s4");
+        assert!(rt.state.ui.fullscreen.is_none(), "a second one leaves");
+        assert_eq!(rt.state.server().streaming.focused.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn a_layout_picked_in_full_screen_stays_when_leaving_it() {
+        let mut rt = runtime(watching_five_below, (1400.0, 900.0));
+        settle(&mut rt);
+        double_click(&mut rt, "tile-s2");
+        assert!(rt.state.server().streaming.others_hidden);
+        let (x, y) = rt.find("stage").unwrap();
+        rt.pointer_move(x + 5.0, y);
+        settle(&mut rt);
+        click(&mut rt, "layout-grid");
+        key(&mut rt, rune::Key::Escape, false);
+        settle(&mut rt);
+        let streaming = &rt.state.server().streaming;
+        assert_eq!(streaming.focused, None);
+        assert!(!streaming.others_hidden, "no stream left hidden behind");
+    }
+
+    #[test]
+    fn a_click_that_wobbles_still_counts() {
+        let mut rt = runtime(watching_five, (1400.0, 900.0));
+        settle(&mut rt);
+        let (x, y) = rt.find("tile-s2").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 5.0, y + 2.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x + 5.0, y + 2.0);
+        settle(&mut rt);
+        assert_eq!(rt.state.server().streaming.focused.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn escape_brings_hidden_streams_back_before_the_grid() {
+        let mut rt = runtime(multiview_three_below, (1400.0, 900.0));
+        settle(&mut rt);
+        hover(&mut rt, "tile-s2");
+        click(&mut rt, "hide-others");
+        assert!(rt.find("tile-s1").is_none());
+        key(&mut rt, rune::Key::Escape, false);
+        settle(&mut rt);
+        assert!(rt.find("tile-s1").is_some());
+        assert_eq!(rt.state.server().streaming.focused.as_deref(), Some("s2"));
+        key(&mut rt, rune::Key::Escape, false);
+        settle(&mut rt);
+        assert_eq!(rt.state.server().streaming.focused, None);
+    }
+
+    #[test]
+    fn one_stream_with_others_on_offer_has_the_layout_buttons() {
+        let mut rt = runtime(watching, (1400.0, 900.0));
+        settle(&mut rt);
+        let (main, offer) = (rect(&rt, "tile-s1"), rect(&rt, "tile-s2"));
+        assert!(offer[1] >= main[1] + main[3], "below: {main:?} {offer:?}");
+        click(&mut rt, "layout-grid");
+        assert_eq!(rect(&rt, "tile-s1"), main, "nothing to share a grid with");
+        click(&mut rt, "layout-beside");
+        let (main, offer) = (rect(&rt, "tile-s1"), rect(&rt, "tile-s2"));
+        assert!(offer[0] >= main[0] + main[2], "beside: {main:?} {offer:?}");
+    }
+
+    #[test]
+    fn resting_on_a_picture_shows_no_tooltip() {
+        let mut rt = runtime(watching_five, (1400.0, 900.0));
+        settle(&mut rt);
+        hover(&mut rt, "tile-s1");
+        rt.frame(rt.help_delay + 0.2);
+        assert!(rt.help_tooltip().is_none());
+    }
+
+    #[test]
+    fn the_stream_under_the_pointer_shows_its_bar_after_a_switch() {
+        let mut rt = runtime(watching_five, (1400.0, 900.0));
+        settle(&mut rt);
+        let (x, y) = rt.find("tile-s5").unwrap();
+        click(&mut rt, "tile-s5");
+        settle(&mut rt);
+        let under = ["s1", "s2", "s3", "s4", "s5"].into_iter().find(|id| {
+            let [left, top, width, height] = rect(&rt, &format!("tile-{id}"));
+            (left..left + width).contains(&x) && (top..top + height).contains(&y)
+        });
+        assert_eq!(rt.state.ui.stream_hover.as_deref(), under);
     }
 
     #[test]
@@ -7382,7 +7688,7 @@ mod tests {
             rt.frame(1.0 / 60.0);
         }
         settle(&mut rt);
-        assert_eq!(rt.state.ui.fullscreen, Some(false));
+        assert!(rt.state.ui.fullscreen.is_some());
         assert!(rt.state.server().streaming.others_hidden);
         assert_eq!(rt.state.server().streaming.focused.as_deref(), Some("s4"));
         click(&mut rt, "fullscreen");
@@ -7394,7 +7700,11 @@ mod tests {
         assert_eq!(rt.state.server().streaming.focused, None);
 
         click(&mut rt, "layout-below");
-        assert_eq!(rt.state.server().streaming.focused.as_deref(), Some("s2"));
+        assert_eq!(
+            rt.state.server().streaming.focused.as_deref(),
+            Some("s4"),
+            "the stream that last was large"
+        );
         click(&mut rt, "layout-grid");
         assert_eq!(rt.state.server().streaming.focused, None);
 

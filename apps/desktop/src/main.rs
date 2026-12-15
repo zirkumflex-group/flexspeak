@@ -1698,16 +1698,18 @@ enum Message {
     WatchStream(String),
     /// Stops one stream by ID, or all of them.
     StopWatching(Option<String>),
-    /// Puts one stream on the stage, or shows every watched stream side by side.
-    FocusStream(Option<String>),
+    /// Puts one stream on the stage; one already there trades places with it.
+    FocusStream(String),
     /// The grid for `None`, or a stream on the stage with the others in this strip.
     StreamLayout(Option<streaming::Strip>),
     /// Tuck the streams around the stage away, or bring them back.
     HideOtherStreams(bool),
-    /// The large stream fills the screen, or comes back into the window.
-    StreamFullscreen(bool),
+    /// One stream fills the screen on its own.
+    StreamAlone(String),
     /// Every stream fills the screen as the stage lays them out now.
     StreamsFullscreen,
+    /// Full screen ends, and the stage goes back to how it was before.
+    LeaveFullscreen,
     /// Trades two watched streams' places.
     SwapStreams(String, String),
     /// One watched stream's volume, by stream ID, in percent, up to `streaming::MAX_VOLUME`.
@@ -2230,8 +2232,13 @@ impl App {
         if self.active == id {
             return;
         }
+        let before = self.ui.fullscreen.take();
         let others_hidden = {
             let old = self.server_mut();
+            // Full screen hides the others only for as long as it lasts.
+            if let Some(before) = before {
+                old.streaming.arrange(before);
+            }
             // The session stops these streams itself; this clears them from the screen now.
             old.streaming.clear_picture();
             old.streaming.share_open = false;
@@ -2892,6 +2899,13 @@ impl App {
             self.user_audio.insert(uid, audio);
         }
         self.sync_listening();
+    }
+
+    /// A layout picked in full screen is the one to keep when leaving it.
+    fn keep_arrangement(&mut self) {
+        if self.ui.fullscreen.is_some() {
+            self.ui.fullscreen = Some(self.server().streaming.arrangement());
+        }
     }
 
     /// Saves the streams' layout and details toggle as they are on screen now.
@@ -5340,62 +5354,55 @@ impl App {
                 }
             }
             Message::FocusStream(id) => {
-                let focused = id.filter(|id| self.server().streaming.watching(id).is_some());
-                let streaming = &mut self.server_mut().streaming;
-                // Back to the grid shows every stream, so nothing stays tucked away.
-                streaming.others_hidden &= focused.is_some();
-                streaming.focused = focused;
+                self.server_mut().streaming.focus(&id);
+                self.keep_arrangement();
             }
             Message::HideOtherStreams(hidden) => {
                 self.server_mut().streaming.others_hidden = hidden;
+                self.keep_arrangement();
             }
-            // The large stream, or the first one, takes the whole screen with the others
-            // tucked away; leaving puts them back as they were.
-            Message::StreamFullscreen(true) => {
-                if self.ui.fullscreen.is_none() && ui::fullscreen_allowed(self) {
+            // One stream takes the whole screen with the others tucked away; leaving puts
+            // everything back as it was.
+            Message::StreamAlone(id) => {
+                if ui::fullscreen_allowed(self) && self.server().streaming.watching(&id).is_some() {
+                    let before = self.server().streaming.arrangement();
+                    self.ui.fullscreen.get_or_insert(before);
                     let streaming = &mut self.server_mut().streaming;
-                    if streaming.stage().is_none() {
-                        streaming.focused = streaming
-                            .watching
-                            .first()
-                            .map(|watch| watch.stream.id.clone());
-                    }
-                    let hidden = std::mem::replace(&mut streaming.others_hidden, true);
-                    self.ui.fullscreen = Some(hidden);
+                    streaming.focus(&id);
+                    streaming.others_hidden = true;
                 }
             }
             // The whole stage takes the screen as it is, every stream where it was.
             Message::StreamsFullscreen => {
-                if self.ui.fullscreen.is_none() && ui::fullscreen_allowed(self) {
-                    self.ui.fullscreen = Some(self.server().streaming.others_hidden);
+                if ui::fullscreen_allowed(self) {
+                    let before = self.server().streaming.arrangement();
+                    self.ui.fullscreen.get_or_insert(before);
                 }
             }
-            Message::StreamFullscreen(false) => {
-                if let Some(hidden) = self.ui.fullscreen.take() {
-                    self.server_mut().streaming.others_hidden = hidden;
+            Message::LeaveFullscreen => {
+                if let Some(before) = self.ui.fullscreen.take() {
+                    self.server_mut().streaming.arrange(before);
                 }
             }
             Message::StreamLayout(None) => {
-                // The grid shows every stream, so nothing stays tucked away.
-                let streaming = &mut self.server_mut().streaming;
-                streaming.focused = None;
-                streaming.others_hidden = false;
+                self.server_mut().streaming.show_grid();
+                self.keep_arrangement();
             }
             Message::StreamLayout(Some(strip)) => {
                 // Choosing where the others go means showing them.
                 self.server_mut().streaming.others_hidden = false;
                 self.server_mut().streaming.strip = strip;
                 self.save_stream_view();
-                if self.server().streaming.stage().is_none() {
-                    self.server_mut().streaming.focused = self
-                        .server()
-                        .streaming
-                        .watching
-                        .first()
-                        .map(|watch| watch.stream.id.clone());
+                // Chosen by hand, so the stream stays large when you join another.
+                if self.server().streaming.focused.is_none() {
+                    self.server_mut().streaming.focus_any();
                 }
+                self.keep_arrangement();
             }
-            Message::SwapStreams(from, to) => self.server_mut().streaming.swap(&from, &to),
+            Message::SwapStreams(from, to) => {
+                self.server_mut().streaming.swap(&from, &to);
+                self.keep_arrangement();
+            }
             Message::StreamVolume(stream, percent) => {
                 let percent = percent.min(streaming::MAX_VOLUME);
                 self.server_mut().streaming.set_volume(&stream, percent);
@@ -9532,9 +9539,6 @@ mod tests {
             !app.server().streaming.others_hidden,
             "choosing where the others go shows them"
         );
-        let _ = app.update(Message::HideOtherStreams(true));
-        let _ = app.update(Message::FocusStream(None));
-        assert!(!app.server().streaming.others_hidden);
     }
 
     /// One share running on the shown server, key 1, as its publisher reports it.
@@ -11804,9 +11808,10 @@ mod tests {
             ));
         }
         assert_eq!(app.server().streaming.watching.len(), 2);
-        let _ = app.update(Message::FocusStream(Some("missing".into())));
-        assert!(app.server().streaming.focused.is_none());
-        let _ = app.update(Message::FocusStream(Some("b".into())));
+        assert_eq!(app.server().streaming.stage().unwrap().stream.id, "a");
+        let _ = app.update(Message::FocusStream("missing".into()));
+        assert_eq!(app.server().streaming.stage().unwrap().stream.id, "a");
+        let _ = app.update(Message::FocusStream("b".into()));
         assert_eq!(app.server().streaming.stage().unwrap().stream.id, "b");
         let _ = app.update(Message::StreamVolume("b".into(), 30));
         assert_eq!(app.server().streaming.volume("b"), 30);
