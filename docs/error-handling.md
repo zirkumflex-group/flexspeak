@@ -21,7 +21,7 @@ The protocol library schedules the attempts on its own (`vendor/tsclientlib`, `R
 - Each wait is up to a quarter longer at random, so everyone a restart dropped doesn't come back in the same second.
 - A connection that drops again within a minute of coming back carries on up the ladder instead of starting over.
 - A server that answers it is starting, stopping or full is asked again later. A wrong password, a ban or a server whose identity changed ends it with the usual card, since asking again can't help.
-- Try Now skips the wait. Reconnect now, in the Connection unstable band, drops a connection that has gone quiet and tries a new one after a second, with nothing to explain on the strip but "Reconnecting…".
+- Try Now skips the wait. Reconnect Now, in the Connection unstable band, drops a connection that has gone quiet and tries a new one after a second, with nothing to explain on the strip but "Reconnecting…".
 
 Only a connection that was up retries indefinitely. A first connect that gets nowhere still gives up after 40 seconds with a card.
 

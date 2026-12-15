@@ -2,8 +2,8 @@
 
 use rune::{Color, El, el, icon, row, text};
 
-use super::theme::{Theme, ty};
-use super::widgets::{Variant, icon_button, vertical_divider};
+use super::theme::{Theme, size, ty};
+use super::widgets::{Variant, icon_button, lead, vertical_divider};
 use super::{charts, icons};
 use crate::{App, Message, usage};
 
@@ -21,12 +21,14 @@ fn status_pill(s: &App, t: &Theme) -> El {
     row()
         .key("health-pill")
         .h(24.0)
-        .gap(6.0)
+        .gap(size::LEAD_GAP)
         .center_y()
         .help(detail)
         .label(format!("Connection {label}"))
         .motion(super::theme::motion::READING)
-        .child(el().size(6.0, 6.0).radius(3.0).fill(color).a11y_hidden())
+        .child(lead(
+            el().size(6.0, 6.0).radius(3.0).fill(color).a11y_hidden(),
+        ))
         .child(text(label).font(ty::SMALL).color(color).a11y_hidden())
 }
 
@@ -101,8 +103,8 @@ fn readings(s: &App, t: &Theme) -> El {
     row()
         .gap(16.0)
         .center_y()
-        .flex_wrap()
         .child(reading(t, &icons::CPU, "CPU", r.cpu.0, r.cpu.1, r.cpu_help))
+        .child(vertical_divider(t, 14.0))
         .child(reading(
             t,
             &icons::MEMORY,
@@ -137,6 +139,12 @@ fn ping(s: &App, t: &Theme) -> El {
         )
 }
 
+/// Whether a window this wide has room for every reading with its sparkline. A narrower one
+/// shows the figures alone, so none of them is pushed out of sight.
+pub(super) fn sparklines_fit(width: f32) -> bool {
+    width >= 940.0
+}
+
 fn toggle(t: &Theme, hidden: bool) -> El {
     icon_button(
         t,
@@ -154,6 +162,7 @@ fn toggle(t: &Theme, hidden: bool) -> El {
         Variant::Ghost,
         Some(Message::ToggleFooter),
     )
+    .h(24.0)
 }
 
 pub fn view(s: &App, t: &Theme) -> El {
@@ -173,14 +182,15 @@ pub fn view(s: &App, t: &Theme) -> El {
             .child(el().grow(1.0))
             .child(toggle(t, true))
     } else if show_connection {
-        // One slim line, as a native status bar: each reading with its own sparkline, the strip
-        // scrolling sideways when the window is too narrow for all of them.
+        // One slim line, as a native status bar: each reading with its own sparkline while they
+        // fit. The strip scrolls sideways should even the figures outgrow the window.
         let mut strip = row().gap(16.0).center_y();
         for (index, item) in charts::inline(
             t,
             "footer",
             s.server().connection_usage,
             &s.server().connection_history,
+            sparklines_fit(s.window_size.0),
         )
         .into_iter()
         .enumerate()
@@ -195,6 +205,7 @@ pub fn view(s: &App, t: &Theme) -> El {
             .gap(16.0)
             .center_y()
             .child(status_pill(s, t))
+            .child(vertical_divider(t, 14.0))
             .child(
                 el().key("footer-charts")
                     .grow(1.0)
@@ -215,11 +226,13 @@ pub fn view(s: &App, t: &Theme) -> El {
             .child(readings(s, t))
             .child(toggle(t, false))
     };
-    // Sits on the window background under the cards, without a rule of its own.
+    // On the window's background. Its words start where the sidebar's and the title bar's do,
+    // and its chevron stands under the close button's glyph.
     el().key("footer")
         .w_full()
-        .h(40.0)
-        .px(8.0)
+        .h(size::FOOTER)
+        .pl(size::EDGE)
+        .pr(9.0)
         .center_y()
         .child(content)
 }

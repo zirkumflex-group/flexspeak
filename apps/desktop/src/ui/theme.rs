@@ -174,7 +174,19 @@ pub mod size {
     /// Fields and pickers on the trailing side of a settings row.
     pub const FORM_CONTROL: f32 = 300.0;
     pub const HEADER: f32 = 40.0;
+    /// The status bar along the window's foot.
+    pub const FOOTER: f32 = 32.0;
+    /// The line each panel of the connected window opens with: the server, the stage and the
+    /// chat, so their names share one centre line.
+    pub const PANEL_HEADER: f32 = 44.0;
     pub const SIDEBAR: f32 = 260.0;
+    /// The window frame's one grid, from the left edge of the title bar, the sidebar and the
+    /// status bar. Fills (a row's highlight, a button) keep `EDGE` clear on both sides. The mark
+    /// that leads a line is centred in the `LEAD` column after it, and words start `LEAD_GAP`
+    /// after that, so every mark and every first word stands under the one above.
+    pub const EDGE: f32 = 12.0;
+    pub const LEAD: f32 = 18.0;
+    pub const LEAD_GAP: f32 = 10.0;
     pub const CHART_MIN_WIDTH: f32 = 110.0;
     /// A channel or a person in the channel tree: taller than a list row, for the larger names.
     pub const TREE_ROW: f32 = 28.0;

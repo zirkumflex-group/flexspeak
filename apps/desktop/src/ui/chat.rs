@@ -17,7 +17,7 @@ use rune_kit::{Kit, MenuItem, context_menu};
 
 use super::home::tile_colour;
 use super::theme::{Theme, motion, radius, shadow, size, ty};
-use super::widgets::{Variant, button, divider, icon_button, meter};
+use super::widgets::{Variant, button, divider, edge_handle, icon_button, meter};
 use super::{ChatToast, RailPeek, dispatch, file_card, icons, notices, send};
 use crate::chat::{self, Action, Entry, Filter, Kind, Layout, Scope, TabBar};
 use crate::chat_files::{self, Outgoing, Staged};
@@ -596,6 +596,9 @@ fn bar(t: &Theme, strip: El, head: &Head) -> El {
     bar_with(t, scrolling(strip), head, None)
 }
 
+/// A tab's height in the bar.
+const TAB_HEIGHT: f32 = 30.0;
+
 /// The key of the bar's sideways viewport.
 const STRIP: &str = "chat-bar-strip";
 
@@ -615,7 +618,7 @@ fn bar_with(t: &Theme, strip: El, head: &Head, mark: Option<El>) -> El {
     row()
         .key("chat-bar")
         .w_full()
-        .h(40.0)
+        .h(size::PANEL_HEADER)
         .pl(8.0)
         .pr(6.0)
         .gap(4.0)
@@ -746,7 +749,7 @@ fn tab(t: &Theme, head: &Head, lead: El, label: &str, scope: Scope, unread: u32)
             label.to_owned()
         })
         .checked(selected)
-        .h(30.0)
+        .h(TAB_HEIGHT)
         .px(7.0)
         .gap(5.0)
         .center_y()
@@ -799,9 +802,10 @@ fn tab(t: &Theme, head: &Head, lead: El, label: &str, scope: Scope, unread: u32)
     }
 }
 
-/// The mark under the open tab.
+/// The mark under the open tab, on the bar's own hairline.
 fn underline(color: Color) -> El {
-    el().pin(Some(8.0), None, Some(8.0), Some(-5.0))
+    let drop = (size::PANEL_HEADER - TAB_HEIGHT) / 2.0;
+    el().pin(Some(8.0), None, Some(8.0), Some(-drop))
         .h(2.0)
         .radius(1.0)
         .fill(color)
@@ -828,7 +832,7 @@ fn all_tab(t: &Theme, selected: bool) -> El {
         .label("All")
         .help("Every conversation together")
         .checked(selected)
-        .h(30.0)
+        .h(TAB_HEIGHT)
         .px(7.0)
         .gap(5.0)
         .center_y()
@@ -951,7 +955,7 @@ fn group_tab(
         .role("tab")
         .label(label.to_owned())
         .checked(selected)
-        .h(30.0)
+        .h(TAB_HEIGHT)
         .px(7.0)
         .gap(5.0)
         .center_y()
@@ -1307,11 +1311,13 @@ fn lists(s: &App, t: &Theme, layer: &mut Vec<El>) {
         layer.push(match list {
             // Above the message box, growing upwards.
             List::SendTo => {
-                let top = anchor.map_or(window_h - 40.0 - 84.0, |rect| rect[1]);
+                let top = anchor.map_or(window_h - size::FOOTER - 84.0, |rect| rect[1]);
                 card.pin(Some(left), None, None, Some(window_h - top + 4.0))
             }
             _ => {
-                let bottom = anchor.map_or(size::HEADER + 36.0, |rect| rect[1] + rect[3]);
+                let bottom = anchor.map_or(size::HEADER + size::PANEL_HEADER - 4.0, |rect| {
+                    rect[1] + rect[3]
+                });
                 card.absolute(left, bottom + 6.0)
             }
         });
@@ -2292,8 +2298,9 @@ pub fn edge(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     // A list hanging off the peeking column keeps it up.
     let open = s.ui.chat_peek_open(now) || s.ui.chat_lists.iter().any(|list| list.open(now));
     let near = s.ui.chat_peek.inside();
-    let height = (s.window_size.1 - size::HEADER - 40.0).max(80.0);
-    let (thick, length) = if near { (5.0, 60.0) } else { (3.0, 44.0) };
+    let height = (s.window_size.1 - size::HEADER - size::FOOTER).max(80.0);
+    // A little stronger than the rail's: it may lie over a picture.
+    let ([thick, length], handle) = edge_handle(t, near, 0.8);
     let chat = &s.server().chat;
     let dot = if chat.unread_private() > 0 {
         Some(t.private)
@@ -2327,14 +2334,7 @@ pub fn edge(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .on_press(send(Message::Chat(Action::Toggle)));
     if !open {
         let top = (height - length) / 2.0;
-        strip = strip.child(
-            el().absolute(EDGE - 2.0 - thick, top)
-                .size(thick, length)
-                .radius(thick / 2.0)
-                .fill(if near { t.muted } else { t.faint })
-                .motion(motion::QUICK)
-                .a11y_hidden(),
-        );
+        strip = strip.child(el().absolute(EDGE - 2.0 - thick, top).child(handle));
         let private = chat.unread_private();
         if private > 0 {
             // A private message is for you: its count shows, not just a dot.
@@ -2363,7 +2363,12 @@ pub fn edge(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         let peek = panel(s, t, k, false);
         layer.push(
             el().key("chat-peek")
-                .pin(None, Some(size::HEADER + 8.0), Some(8.0), Some(48.0))
+                .pin(
+                    None,
+                    Some(size::HEADER + 8.0),
+                    Some(8.0),
+                    Some(size::FOOTER + 8.0),
+                )
                 .w(width(s))
                 .radius(radius::PANE)
                 .clip_rounded(radius::PANE)

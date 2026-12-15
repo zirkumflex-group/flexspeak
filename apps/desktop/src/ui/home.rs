@@ -11,8 +11,9 @@ use rune_kit::{Kit, MenuItem, TextInput, context_menu};
 
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{
-    Variant, body, button, card, divider, faint, heading, icon_button, icon_button_with, lit_dot,
-    meter, muted, overline, pulse, scroll_page, struck,
+    Variant, body, button, card, divider, edge_handle, faint, heading, icon_button,
+    icon_button_with, lead, lit_dot, meter, muted, overline, pulse, scroll_page, struck,
+    vertical_divider,
 };
 use super::{RailPeek, chat, dispatch, footer, icons, members, monster, send, statistics, streams};
 use crate::{App, Message, Tab, client, usage};
@@ -52,10 +53,15 @@ pub fn normal(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>
         Tab::Statistics => "page-statistics",
         Tab::Monster => "page-monster",
     };
+    // Over panels, the title bar and the status bar each end in the hairline that parts the
+    // panels from one another; the saved servers stand on the window's own background.
+    let framed = s.tab != Tab::Home || server_window(s);
+    let rule = || framed.then(|| divider(t));
     col()
         .w_full()
         .h_full()
         .child(header(s, cx, t, k))
+        .children(rule())
         .child(
             el().key("pages").grow(1.0).min_h(0.0).w_full().child(
                 col()
@@ -69,21 +75,33 @@ pub fn normal(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>
                     .child(page),
             ),
         )
+        .children(rule())
         .child(footer::view(s, t))
 }
 
 fn header(s: &App, cx: &mut Cx<App>, t: &Theme, _k: &Kit) -> El {
+    // The logo stands over the rail while that shows, and the title over the sidebar; without
+    // the rail both keep to the sidebar's own columns.
+    let (start, gap) = if rail_shown(s) {
+        let start = (RAIL - size::LEAD) / 2.0;
+        (start, RAIL + size::EDGE - start - size::LEAD)
+    } else {
+        (size::EDGE, size::LEAD_GAP)
+    };
     let mut bar = row()
         .key("header")
         .h(size::HEADER)
         .w_full()
-        .pl(INSET + cx.titlebar_inset())
+        .pl(start + cx.titlebar_inset())
         .pr(if cfg!(windows) { 150.0 } else { 12.0 })
         .gap(size::GAP)
         .center_y()
         .window_drag();
-    if s.tab != Tab::Home {
-        bar = bar.child(icon_button(
+    // On a page of its own the way back takes the logo's place, so the title stays put.
+    let mark = if s.tab == Tab::Home {
+        icon(&icons::FLEXSPEAK, 18.0).color(t.accent).a11y_hidden()
+    } else {
+        icon_button(
             t,
             "back",
             &icons::ARROW_LEFT,
@@ -94,8 +112,10 @@ fn header(s: &App, cx: &mut Cx<App>, t: &Theme, _k: &Kit) -> El {
             },
             Variant::Ghost,
             Some(s.back()),
-        ));
-    }
+        )
+        // Centred on the column, which is narrower than the button.
+        .mx((size::LEAD - size::ICON_BUTTON) / 2.0)
+    };
     // Connected, the sidebar names the server; the title bar just names the app, quietly,
     // as a native window's caption does.
     let (title, ink) = match s.tab {
@@ -105,7 +125,7 @@ fn header(s: &App, cx: &mut Cx<App>, t: &Theme, _k: &Kit) -> El {
         Tab::Monster => (monster::header_title(s), t.text),
     };
     bar = bar
-        .child(icon(&icons::FLEXSPEAK, 18.0).color(t.accent).a11y_hidden())
+        .child(lead(mark).mr(gap - size::GAP))
         .child(text(title).font(ty::HEADING).color(ink).truncate());
     bar = bar.child(el().grow(1.0));
     // The Monster page leads the buttons on the right, a page of its own like Statistics.
@@ -175,6 +195,13 @@ fn server_window(s: &App) -> bool {
             .any(|session| session.connected || session.reconnecting)
 }
 
+/// Whether the rail stands open at the window's left edge: beside a first connect, and once
+/// there are two servers to switch between. With one it waits behind the edge.
+fn rail_shown(s: &App) -> bool {
+    let connecting = !s.server().connected && !s.server().reconnecting;
+    s.tab != Tab::Statistics && server_window(s) && (connecting || s.rail_sessions().count() > 1)
+}
+
 fn home(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
     rail_menu(s, k, layer);
     // A server coming back from a dropped connection keeps its window: only a first connect
@@ -186,6 +213,7 @@ fn home(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> E
                 .w_full()
                 .h_full()
                 .child(server_rail(s, t, k))
+                .child(vertical_rule(t))
                 .child(pane(t).grow(1.0).min_w(0.0).child(connecting_pane(s, t)));
         }
         // One server has nothing to switch between, so the rail waits behind the edge.
@@ -202,7 +230,12 @@ fn home(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> E
         let window = row()
             .w_full()
             .h_full()
-            .children((!hidden).then(|| server_rail(s, t, k)))
+            .children(
+                (!hidden)
+                    .then(|| [server_rail(s, t, k), vertical_rule(t)])
+                    .into_iter()
+                    .flatten(),
+            )
             .child(sidebar(s, cx, t, k, layer))
             .child(sidebar_edge(s, t))
             .child(if s.tab == Tab::Monster {
@@ -254,11 +287,18 @@ fn unstable_window(t: &Theme, (seconds, health): (u64, usage::Health), window: E
         .key("unstable-band")
         .w_full()
         .h(40.0)
-        .gap(10.0)
+        .pl(size::EDGE)
+        .gap(size::LEAD_GAP)
         .center_y()
         .fill(t.chrome.mix(color, 0.16))
-        .child(el().w(3.0).h_full().fill(color).a11y_hidden())
-        .child(pulse(color))
+        .child(
+            el().absolute(0.0, 0.0)
+                .w(3.0)
+                .h_full()
+                .fill(color)
+                .a11y_hidden(),
+        )
+        .child(lead(pulse(color)))
         .child(text("Connection unstable").font(ty::BODY_STRONG).color(t.text))
         .child(
             muted(
@@ -271,10 +311,10 @@ fn unstable_window(t: &Theme, (seconds, health): (u64, usage::Health), window: E
             .min_w(0.0),
         )
         .child(
-            el().pr(size::CARD_PAD).child(button(
+            el().pr(size::EDGE).child(button(
                 t,
                 "reconnect-now",
-                "Reconnect now",
+                "Reconnect Now",
                 None,
                 Variant::Secondary,
                 Some(Message::Reconnect),
@@ -309,16 +349,16 @@ fn reconnecting_window(s: &App, t: &Theme, window: El) -> El {
     let strip = row()
         .key("reconnecting-strip")
         .w_full()
-        .h(36.0)
-        .px(size::CARD_PAD)
-        .gap(8.0)
+        .h(40.0)
+        .px(size::EDGE)
+        .gap(size::LEAD_GAP)
         .center_y()
         .fill(t.chrome)
-        .child(if wait.is_some() {
+        .child(lead(if wait.is_some() {
             lit_dot(t.fair)
         } else {
             pulse(t.fair)
-        })
+        }))
         .child(text("Connection lost").font(ty::BODY_STRONG).color(t.text))
         .child(
             muted(
@@ -410,11 +450,13 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
     let mut content = col().w_full().gap(14.0);
     if let Some(saved) = s.saved.as_ref().filter(|_| !s.servers.is_empty()) {
         content = content.child(
+            // Steps in by the rows' own padding, so the heading stands over their tiles.
             row()
                 .w_full()
+                .px(8.0)
                 .gap(8.0)
                 .center_y()
-                .child(overline(t, "Saved servers").grow(1.0))
+                .child(heading(t, "Saved servers").grow(1.0))
                 // Who you connect as: a plain caption, not a control.
                 .child(
                     text(format!("Connect as {}", saved.nickname))
@@ -455,7 +497,7 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
                     .child(list),
             ),
         );
-        let mut status = row().w_full().gap(8.0).center_y();
+        let mut status = row().w_full().px(8.0).gap(8.0).center_y();
         if !s.idle() && !s.server().stopping {
             status = status.child(pulse(if s.loopback { t.live } else { t.accent }));
         }
@@ -482,7 +524,7 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
         );
     } else {
         content = content
-            .child(overline(t, "Saved servers"))
+            .px(8.0)
             .child(super::widgets::title(t, "No saved server yet"))
             .child(body(t, "Add a server and choose your nickname to connect."))
             .child(
@@ -500,7 +542,8 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
     let hero = card(t)
         .key("saved-server")
         .max_w(560.0)
-        .padding(20.0)
+        .padding(12.0)
+        .py(16.0)
         .child(content);
     // A snapshot is one frame: it shows the card settled, not the first frame of its fade.
     let hero = if super::snapping() {
@@ -803,7 +846,7 @@ fn rail_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
 
 /// The servers you're connected to, down the left of the window.
 fn server_rail(s: &App, t: &Theme, k: &Kit) -> El {
-    let mut tiles = col().w_full().pt(6.0).pb(12.0).gap(12.0);
+    let mut tiles = col().w_full().pt(10.0).pb(12.0).gap(12.0);
     for session in s.rail_sessions() {
         tiles = tiles.child(rail_entry(t, session, s.active == Some(session.id)));
     }
@@ -839,21 +882,21 @@ fn server_rail(s: &App, t: &Theme, k: &Kit) -> El {
         .child(scroll_page(k, "rail-scroll", tiles))
 }
 
-/// Reaches into the sidebar's empty padding: Windows keeps the outer 8 pt for resizing.
-const RAIL_EDGE: f32 = 20.0;
+/// Reaches into the sidebar's empty padding, since Windows keeps the outer 8 pt for resizing, and
+/// stops short of the chevrons, which fold channels and the log.
+const RAIL_EDGE: f32 = 15.0;
 /// The tile, its status icons, the divider and the +, with the rail's own padding.
-const RAIL_PEEK_HEIGHT: f32 = 150.0;
+const RAIL_PEEK_HEIGHT: f32 = 154.0;
 
 /// The rail while hidden: a handle on the window's edge that opens it on hover.
 fn rail_edge(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let peek = s.ui.rail_peek;
     let open = peek.open(Instant::now()) || s.ui.rail_menu.is_some();
     let near = peek.inside();
-    let height = (s.window_size.1 - size::HEADER - 40.0).max(80.0);
-    let (width, length) = if near { (4.0, 56.0) } else { (2.0, 32.0) };
+    let height = (s.window_size.1 - size::HEADER - size::FOOTER).max(80.0);
     // A handle, not a status light: it stays quiet while people talk, and at rest it is only
     // a hint, so it doesn't read as a mark on the window's edge.
-    let ink = if near { t.muted } else { t.faint.alpha(0.45) };
+    let ([_, length], handle) = edge_handle(t, near, 0.5);
     let mut strip = el()
         .key("rail-edge")
         .role("button")
@@ -872,14 +915,7 @@ fn rail_edge(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         })
         .on_press(|s: &mut App| s.ui.rail_peek.press());
     if !open {
-        strip = strip.child(
-            el().absolute(2.0, (height - length) / 2.0)
-                .size(width, length)
-                .radius(width / 2.0)
-                .fill(ink)
-                .motion(motion::QUICK)
-                .a11y_hidden(),
-        );
+        strip = strip.child(el().absolute(2.0, (height - length) / 2.0).child(handle));
     }
     layer.push(strip);
     if open {
@@ -951,9 +987,10 @@ fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -
     members::ghost(s, t, layer);
     let all = s.subscribe_all.load(std::sync::atomic::Ordering::Relaxed);
     let name = s.server().state.server.clone();
-    // The tree's root, as TeamSpeak draws it: the server's glyph in the column the channels
-    // indent from, its name one step above theirs, and how many people are on it. No tile:
-    // the rail owns those, and with one server there is nothing to tell apart.
+    // The tree's root, as TeamSpeak draws it: the server's glyph in the column of the chevrons,
+    // its name over the channels' own glyphs and one step above their names, and how many people
+    // are on it. No tile: the rail owns those, and with one server there is nothing to tell
+    // apart. As tall as the stage's and the chat's headers, so the three names share a line.
     let online: usize = s
         .server()
         .state
@@ -964,11 +1001,13 @@ fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -
     let server = row()
         .key("server-root")
         .w_full()
-        .h(size::CONTROL)
-        .pl(8.0)
-        .gap(8.0)
+        .h(size::PANEL_HEADER)
+        .px(size::EDGE)
+        .gap(6.0)
         .center_y()
-        .child(icon(&icons::SERVER, 14.0).color(t.muted).a11y_hidden())
+        .child(
+            lead(icon(&icons::SERVER, 15.0).color(t.muted).a11y_hidden()).mr(size::LEAD_GAP - 6.0),
+        )
         .child(
             text(name)
                 .font(ty::SERVER)
@@ -980,8 +1019,8 @@ fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -
         // Only while every channel is in view: otherwise the count would be your own channel's.
         .children((all && online > 0).then(|| {
             text(format!("{online} online"))
-                .font(ty::CAPTION)
-                .color(t.faint)
+                .font(ty::SMALL)
+                .color(t.muted)
                 .a11y_hidden()
         }))
         .child(icon_button(
@@ -1000,23 +1039,32 @@ fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -
     pane(t)
         .key("sidebar")
         .w(f32::from(s.sidebar_width))
-        .padding(12.0)
-        .pt(8.0)
-        .gap(4.0)
         .child(server)
-        // The channel list takes the free height, so the voice controls sit at the bottom.
-        .child(scroll_page(
-            k,
-            "channel-scroll",
-            channel_tree(s, t).pr(8.0).pb(8.0),
-        ))
+        // The channel list takes the free height, so the voice controls sit at the bottom. Its
+        // scroll bar runs in the sidebar's margin, between the rows and the edge's grip.
+        .child(
+            col()
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .pr(GRIP)
+                .child(scroll_page(
+                    k,
+                    "channel-scroll",
+                    channel_tree(s, t)
+                        .pl(size::EDGE)
+                        .pr(size::EDGE - GRIP)
+                        .pb(8.0),
+                )),
+        )
         .children(selection_bar(s, t))
         .children(server_log(s, cx, t, k))
         .child(voice_controls(s, t))
 }
 
 /// The hairline between the sidebar and the stage, which drags to resize the sidebar; a
-/// double-click puts it back. Its grip is wider than the line, on the panels' own colours.
+/// double-click puts it back. Its grip is wider than the line: it lies over the sidebar's
+/// margin, so the sidebar's own hairlines meet this one and a picture starts right at it.
 fn sidebar_edge(s: &App, t: &Theme) -> El {
     let resizing = s.ui.sidebar_resizing;
     row()
@@ -1024,7 +1072,8 @@ fn sidebar_edge(s: &App, t: &Theme) -> El {
         .role("separator")
         .label("Resize the sidebar")
         .help("Drag to resize the sidebar · double-click to reset it")
-        .w(5.0)
+        .w(GRIP + 1.0)
+        .ml(-GRIP)
         .h_full()
         .cursor(rune::Cursor::ResizeColumn)
         .on_drag(|s: &mut App, d: &mut Drag, tx: &mut Tx| match d.phase {
@@ -1047,17 +1096,39 @@ fn sidebar_edge(s: &App, t: &Theme) -> El {
                 dispatch(s, tx, Message::SaveSidebarWidth);
             }
         })
-        .child(el().w(2.0).h_full().fill(t.surface).a11y_hidden())
+        .child(el().w(GRIP).h_full().a11y_hidden())
         .child(
             el().w(1.0)
                 .h_full()
                 .fill(if resizing { t.accent } else { t.hairline })
                 .a11y_hidden(),
         )
-        .child(el().w(2.0).h_full().fill(t.stage).a11y_hidden())
+}
+
+/// How far the grip that resizes the sidebar reaches into the sidebar's margin.
+const GRIP: f32 = 4.0;
+/// Where words start in the sidebar, from its left edge.
+const WORDS: f32 = size::EDGE + size::LEAD + size::LEAD_GAP;
+/// What a row of the sidebar keeps clear inside its own right edge, so the last thing on it
+/// stands under the header's button.
+const ROW_PAD: f32 = 8.0;
+
+/// The chevron that folds a channel or the log, turned down while it is open.
+fn chevron(t: &Theme, collapsed: bool) -> El {
+    icon(&icons::CHEVRON_RIGHT, 12.0)
+        .color(t.faint)
+        .rotate(if collapsed {
+            0.0
+        } else {
+            std::f32::consts::FRAC_PI_2
+        })
+        .motion(motion::QUICK)
+        .a11y_hidden()
 }
 
 const LOG_ROW: f32 = 24.0;
+/// The space under the log: as much as its splitter leaves over the heading.
+const LOG_GAP: f32 = 4.0;
 /// The log's list never gets shorter than two events while open.
 const LOG_MIN: f32 = LOG_ROW * 2.0;
 /// Dragged shorter than this, the log folds down to its heading.
@@ -1079,10 +1150,8 @@ fn log_splitter(s: &App, t: &Theme, max: f32) -> El {
         .help("Drag to resize the server log · double-click to fold it")
         .w_full()
         .h(SPLITTER)
-        .radius(radius::ROW)
         .center()
         .cursor(rune::Cursor::ResizeRow)
-        .hover(t.wash(0.04))
         .on_drag(
             move |s: &mut App, d: &mut Drag, tx: &mut Tx| match d.phase {
                 Phase::Down => {
@@ -1152,7 +1221,7 @@ fn server_log(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> Option<El> {
                 .h(rows)
                 .gap(6.0)
                 .center()
-                .child(faint(t, "No events match"))
+                .child(muted(t, "No events match"))
                 .child(button(
                     t,
                     "log-clear",
@@ -1193,7 +1262,7 @@ fn server_log(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> Option<El> {
         col()
             .key("server-log")
             .w_full()
-            .gap(4.0)
+            .pb(LOG_GAP)
             .child(log_splitter(s, t, max))
             .on_hover_change(|s: &mut App, hovering, _| s.ui.log_hover = hovering)
             .child(log_bar(s, t, k))
@@ -1205,27 +1274,47 @@ fn server_log(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> Option<El> {
 /// The heading, or while searching the search field and the person filter.
 fn log_bar(s: &App, t: &Theme, k: &Kit) -> El {
     let log = &s.server().log;
-    let bar = row().w_full().h(size::CONTROL).gap(6.0).center_y();
+    let bar = row()
+        .w_full()
+        .h(size::CONTROL)
+        .px(size::EDGE)
+        .gap(6.0)
+        .center_y();
     let collapsed = s.log_pane.collapsed;
-    let fold = icon_button(
-        t,
-        "log-fold",
-        if collapsed {
-            &icons::CHEVRON_UP
-        } else {
-            &icons::CHEVRON_DOWN
-        },
-        if collapsed {
+    if !log.searching || collapsed {
+        // It folds as a channel does: the chevron leads, and the whole heading is the button.
+        let help = if collapsed {
             "Show the server log"
         } else {
             "Fold the server log"
-        },
-        Variant::Ghost,
-        Some(Message::ToggleLog),
-    );
-    if !log.searching || collapsed {
+        };
+        let fold = row()
+            .key("log-fold")
+            .role("button")
+            .label(help)
+            .help(help)
+            .expanded(!collapsed)
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .gap(size::LEAD_GAP)
+            .center_y()
+            .radius(radius::ROW)
+            .focusable(true)
+            .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
+            .cursor(rune::Cursor::Pointer)
+            .hover(t.wash(0.05))
+            .press(t.wash(0.09))
+            .on_press(send(Message::ToggleLog))
+            .child(lead(chevron(t, collapsed)))
+            .child(
+                text("Server log")
+                    .font(ty::SMALL_STRONG)
+                    .color(t.muted)
+                    .a11y_hidden(),
+            );
         return bar
-            .child(overline(t, "Server log").ml(6.0).grow(1.0))
+            .child(fold)
             // Faint until the pointer is over the log, so it can be found without hovering.
             .children((!collapsed).then(|| {
                 icon_button(
@@ -1236,10 +1325,9 @@ fn log_bar(s: &App, t: &Theme, k: &Kit) -> El {
                     Variant::Ghost,
                     Some(Message::LogSearch(true)),
                 )
-                .opacity(if s.ui.log_hover { 1.0 } else { 0.4 })
+                .opacity(if s.ui.log_hover { 1.0 } else { 0.5 })
                 .motion(motion::QUICK)
-            }))
-            .child(fold);
+            }));
     }
     let placeholder = match log.person() {
         Some(person) => format!("Search {person}"),
@@ -1351,10 +1439,10 @@ fn log_people(s: &App, t: &Theme, k: &Kit) -> El {
     }
     col()
         .key("log-people-menu")
-        // Under the search bar, below the splitter and the log's 4 pt gap.
+        // Under the search bar, level with the button that opens it.
         .absolute(
-            f32::from(s.sidebar_width) - 24.0 - WIDTH,
-            SPLITTER + 4.0 + size::CONTROL + 4.0,
+            f32::from(s.sidebar_width) - size::EDGE - WIDTH,
+            SPLITTER + size::CONTROL + 4.0,
         )
         .w(WIDTH)
         .padding(4.0)
@@ -1422,14 +1510,20 @@ fn log_section_content(s: &App, t: &Theme, index: usize) -> El {
     };
     let mut hour = col().w_full();
     if let Some(day) = &section.day {
-        hour = hour.child(faint(t, day.clone()).pl(6.0).py(4.0));
+        hour = hour.child(
+            text(day.clone())
+                .font(ty::SMALL_STRONG)
+                .color(t.muted)
+                .pl(WORDS)
+                .py(4.0),
+        );
     }
     hour = hour.child(
         row()
             .w_full()
             .h(20.0)
-            .pl(21.0)
-            .pr(8.0)
+            .pl(WORDS)
+            .pr(size::EDGE + ROW_PAD)
             .center_y()
             .fill(t.surface)
             .sticky_top(0.0)
@@ -1465,7 +1559,7 @@ fn log_row(s: &App, t: &Theme, index: usize) -> El {
         .center()
         .child(el().absolute(3.0, 0.0).w(1.0).h_full().fill(t.hairline))
         .child(el().size(7.0, 7.0).radius(3.5).fill(color));
-    let lead = if entry.name.is_empty() {
+    let named = if entry.name.is_empty() {
         0
     } else {
         entry.name.len() + 1
@@ -1485,15 +1579,16 @@ fn log_row(s: &App, t: &Theme, index: usize) -> El {
         .map(mark)
         .into_iter()
         .collect();
-    // The event keeps room for about 18 characters before it shortens as well.
-    let action_room = (entry.action.chars().count() as f32 * 6.0).min(110.0);
+    // The event keeps room for about 13 characters before it shortens as well. That leaves the
+    // narrowest sidebar enough for a short name beside it.
+    let action_room = (entry.action.chars().count() as f32 * 6.3).min(84.0);
     let help = format!("{words}\n{}", entry.at.format("%A, %-d %B %Y, %H:%M:%S"));
     let line = row()
         .grow(1.0)
         .min_w(0.0)
         .gap(4.0)
         .center_y()
-        .children((lead > 0).then(|| {
+        .children((named > 0).then(|| {
             rich(entry.name.clone(), name_spans)
                 .font(ty::SMALL)
                 .color(t.text)
@@ -1513,11 +1608,11 @@ fn log_row(s: &App, t: &Theme, index: usize) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
-        .pl(6.0)
-        .pr(8.0)
+        .pl(size::EDGE)
+        .pr(size::EDGE + ROW_PAD)
         .help(help.clone())
         .label(help)
-        .child(marker)
+        .child(lead(marker).mr(size::LEAD_GAP - 8.0))
         .child(line)
         .child(text(entry.time.clone()).font(ty::NUMERIC).color(t.faint))
 }
@@ -1530,7 +1625,8 @@ fn selection_bar(s: &App, t: &Theme) -> Option<El> {
     Some(
         row()
             .key("selection")
-            .w_full()
+            .mx(size::EDGE)
+            .mb(8.0)
             .gap(8.0)
             .px(10.0)
             .py(6.0)
@@ -1564,7 +1660,7 @@ fn voice_controls(s: &App, t: &Theme) -> El {
     // Deafening keeps the microphone off, but the mute button still changes your own mute,
     // which is what you get back once you undeafen. The icon shows what is sent: nothing.
     let deafened_open = s.server().deafened && !s.server().muted && s.server().state.can_talk;
-    let mut controls = row().w_full().gap(size::GAP);
+    let mut controls = row().w_full().gap(6.0).center_y();
     for (key, glyph, label, message, off, on) in [
         (
             "mute",
@@ -1597,17 +1693,27 @@ fn voice_controls(s: &App, t: &Theme) -> El {
             Some(off) => struck(t, off, &icons::STRIKE, 16.0),
             None => icon(glyph, 16.0).color(t.text).a11y_hidden(),
         };
-        controls = controls.child(dock_button(icon_button_with(
+        let mut button = dock_button(icon_button_with(
             t,
             key,
             glyph,
             label,
             Variant::Secondary,
             on.then_some(message),
-        )));
+        ));
+        // How loud you are sits on the microphone's own button, and only while it is on.
+        if key == "mute" && off.is_none() {
+            button = button.child(
+                el().pin(Some(8.0), None, Some(8.0), Some(3.0))
+                    .child(meter(t, "mic-level", s.microphone_meter_level(), t.good).h(3.0)),
+            );
+        }
+        controls = controls.child(button);
     }
     controls = controls
         .child(dock_button(share_button(s, t)))
+        // The way out stands apart from what you switch while you talk, as on a stream's bar.
+        .child(vertical_divider(t, 20.0).mx(2.0))
         .child(dock_button(icon_button(
             t,
             "disconnect",
@@ -1616,17 +1722,23 @@ fn voice_controls(s: &App, t: &Theme) -> El {
             Variant::Hangup,
             (!s.server().stopping).then_some(Message::Stop),
         )));
-    let speaking = s.microphone_meter_level();
-    // The bar sits at the foot of the sidebar with no frame or rule of its own; the meter under the
-    // buttons shows when you are heard.
-    let mut panel = col().key("voice").w_full().gap(8.0).pt(4.0);
+    // The foot of the sidebar, under a hairline across it: what you send, then the buttons. No
+    // frames inside, so it reads as one place rather than a stack of boxes.
+    let mut panel = col()
+        .w_full()
+        .px(size::EDGE)
+        .pt(10.0)
+        .pb(size::EDGE)
+        .gap(10.0);
     for share in &s.server().streaming.sharing.shares {
-        panel = panel.child(streams::share_card(t, share));
+        let narrow = s.sidebar_width < super::SIDEBAR_WIDTH;
+        panel = panel.child(streams::share_card(t, share, narrow));
     }
-    panel
-        .children(quick_share(s, t))
-        .child(controls)
-        .child(meter(t, "mic-level", speaking, t.good))
+    col()
+        .key("voice")
+        .w_full()
+        .child(divider(t))
+        .child(panel.children(quick_share(s, t)).child(controls))
 }
 
 /// One click to go live while other streams fill the pane, which offers the same itself when
@@ -1728,14 +1840,14 @@ fn quick_share(s: &App, t: &Theme) -> Option<El> {
             .key("quick-share")
             .w_full()
             .gap(6.0)
-            .child(overline(t, "Go live").ml(2.0))
+            .child(overline(t, "Go live").color(t.muted))
             .child(chips),
     )
 }
 
 /// The voice panel's buttons share its width evenly, a little taller than the rest.
 fn dock_button(button: El) -> El {
-    button.grow(1.0).h(32.0)
+    button.grow(1.0).h(34.0)
 }
 
 /// Opens the share dialog for another share; lit while you share.
@@ -1772,18 +1884,20 @@ fn share_button(s: &App, t: &Theme) -> El {
     )
 }
 
-/// How far a channel's subchannels step in.
+/// How far a channel's subchannels and its people step in: one level, so both line up below it.
 const CHANNEL_INDENT: f32 = 14.0;
-/// How far its members do: their icons and names line up with its subchannels', one level
-/// below the channel's own.
-const MEMBER_INDENT: f32 = 32.0;
-/// The extra space above each channel, on top of the tree's own gap, so a channel's people
-/// sit closer to it than to the channel after them.
+/// The glyph that leads a name in the tree, and the gap after it: a channel's speaker, or
+/// someone's voice dot.
+const TREE_GLYPH: f32 = 15.0;
+const TREE_GLYPH_GAP: f32 = 8.0;
+/// The extra space around a channel whose people show, on top of the tree's own gap, so they
+/// sit closer to it than to the channel after them. Empty channels follow one another evenly.
 const CHANNEL_GAP: f32 = 6.0;
 
 fn channel_tree(s: &App, t: &Theme) -> El {
     let mut tree = col().key("channels").w_full().gap(2.0);
     let mut hidden_below = None;
+    let mut people_above = false;
     let channels = &s.server().state.channels;
     for (index, channel) in channels.iter().enumerate() {
         if hidden_below.is_some_and(|depth| channel.depth > depth) {
@@ -1799,6 +1913,9 @@ fn channel_tree(s: &App, t: &Theme) -> El {
         if collapsed {
             hidden_below = Some(channel.depth);
         }
+        let people = !collapsed && !channel.members.is_empty();
+        let spaced = index > 0 && (people || people_above || channel.spacer().is_some());
+        people_above = people;
         let current = s
             .server()
             .state
@@ -1836,7 +1953,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
             format!("channel-{}", channel.id),
             (
                 channel,
-                (collapsed, foldable, index == 0),
+                (collapsed, foldable, spaced),
                 current,
                 member_versions,
                 t,
@@ -1849,9 +1966,13 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                 s.ui.drag.as_ref().and_then(|drag| drag.target),
             ),
             || {
+                let gap = if spaced { CHANNEL_GAP } else { 0.0 };
                 if let Some(spacer) = channel.spacer() {
-                    return spacer_row(t, channel.id, &spacer);
+                    return spacer_row(t, channel.id, &spacer).mt(gap);
                 }
+                // Every row runs the tree's full width, so its highlight does too; only what it
+                // holds steps in.
+                let step = channel.depth.min(8) as f32 * CHANNEL_INDENT;
                 let hint = if current {
                     "Current channel"
                 } else {
@@ -1896,11 +2017,11 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                     .role("button")
                     .label(channel.name.clone())
                     .help(hint)
-                    .grow(1.0)
-                    .min_w(0.0)
+                    .w_full()
                     .h(size::TREE_ROW)
-                    .px(8.0)
-                    .gap(8.0)
+                    .pl(step + size::LEAD + size::LEAD_GAP)
+                    .pr(ROW_PAD)
+                    .gap(TREE_GLYPH_GAP)
                     .center_y()
                     .radius(radius::ROW)
                     .motion(motion::QUICK)
@@ -1911,7 +2032,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                             } else {
                                 &icons::VOLUME
                             },
-                            15.0,
+                            TREE_GLYPH,
                         )
                         .color(if current { t.accent } else { t.faint })
                         .a11y_hidden(),
@@ -1930,6 +2051,18 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                         el().help("You can't see who is in this channel")
                             .label("Members not visible")
                             .child(icon(&icons::EYE_OFF, 13.0).color(t.faint)),
+                    );
+                }
+                // Folded, it still says how many people it holds.
+                if collapsed && !channel.members.is_empty() {
+                    let count = channel.members.len();
+                    let people = if count == 1 { "person" } else { "people" };
+                    name = name.child(
+                        text(count.to_string())
+                            .font(ty::NUMERIC)
+                            .color(if current { t.accent } else { t.muted })
+                            .help(format!("{count} {people} in this channel"))
+                            .label(format!("{count} {people}")),
                     );
                 }
                 let dropping =
@@ -1968,12 +2101,9 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                         },
                     );
                 }
-                // An empty channel keeps the arrow's space, so names stay lined up.
-                let disclosure = if !foldable {
-                    el().key("disclosure")
-                        .size(18.0, size::TREE_ROW)
-                        .a11y_hidden()
-                } else {
+                // Over the row's leading edge, so the row is one piece; nothing on a channel with
+                // nothing to fold.
+                let disclosure = foldable.then(|| {
                     el().key("disclosure")
                         .role("button")
                         .label(if collapsed {
@@ -1982,53 +2112,34 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                             "Collapse channel"
                         })
                         .expanded(!collapsed)
-                        .size(18.0, size::TREE_ROW)
+                        .absolute(step, 0.0)
+                        .size(size::LEAD, size::TREE_ROW)
                         .center()
                         .radius(6.0)
                         .focusable(true)
                         .cursor(rune::Cursor::Pointer)
                         .hover(t.wash(0.06))
                         .on_press(send(Message::ToggleChannel(channel.id)))
-                        .child(
-                            icon(&icons::CHEVRON_RIGHT, 12.0)
-                                .color(t.faint)
-                                .rotate(if collapsed {
-                                    0.0
-                                } else {
-                                    std::f32::consts::FRAC_PI_2
-                                })
-                                .motion(motion::QUICK)
-                                .a11y_hidden(),
-                        )
-                };
+                        .child(chevron(t, collapsed))
+                });
                 let mut node = col()
                     .key(format!("channel-{}", channel.id))
                     .w_full()
                     .gap(2.0)
-                    // A step above each channel sets its people apart from the next one.
-                    .mt(if index == 0 { 0.0 } else { CHANNEL_GAP })
-                    .pl(channel.depth.min(8) as f32 * CHANNEL_INDENT)
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(2.0)
-                            .center_y()
-                            .child(disclosure)
-                            .child(name),
-                    );
-                if !collapsed {
+                    .mt(gap)
+                    .child(el().w_full().child(name).children(disclosure));
+                if people {
                     let mut members = col()
                         .key("members")
                         .w_full()
                         .gap(2.0)
-                        .pl(MEMBER_INDENT)
                         .transition(Transition::opacity());
                     for member in &channel.members {
                         members = members.child(members::interactive(
                             s,
                             t,
                             member,
-                            member_row(s, t, member, current),
+                            member_row(s, t, member, current, step + CHANNEL_INDENT),
                         ));
                     }
                     node = node.child(members);
@@ -2139,12 +2250,11 @@ fn channel_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let _ = menu.build(k, layer);
 }
 
-/// The height of a member's name and what follows it on its line.
-const NAME_LINE: f32 = 20.0;
 /// The height of the caffeine level's line under a name.
 const LEVEL_LINE: f32 = 13.0;
 
-fn member_row(s: &App, t: &Theme, member: &client::Member, current: bool) -> El {
+/// One person, `step` in from where a channel's row starts.
+fn member_row(s: &App, t: &Theme, member: &client::Member, current: bool, step: f32) -> El {
     let mic_muted =
         member.mic_muted || (member.is_self && s.microphone_icon() == crate::Icon::MicOff);
     let sound_muted = member.sound_muted || (member.is_self && s.server().deafened);
@@ -2156,17 +2266,16 @@ fn member_row(s: &App, t: &Theme, member: &client::Member, current: bool) -> El 
     } else {
         Mic::On
     };
+    let words = step + size::LEAD + size::LEAD_GAP;
     let mut entry = row()
-        .key(format!("member-{}", member.id))
         .w_full()
         .h(size::TREE_ROW)
-        .px(4.0)
-        .gap(7.0)
+        .pl(words)
+        .pr(ROW_PAD)
+        .gap(TREE_GLYPH_GAP)
         .center_y()
-        .radius(radius::ROW)
-        .transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)))
         .child(voice_icon(t, talking, mic, sound_muted));
-    let mut name = row().gap(7.0).center_y().h(NAME_LINE).shrink().child(
+    let mut name = row().grow(1.0).min_w(0.0).gap(7.0).center_y().child(
         text(member.name.clone())
             // Someone talking reads in a heavier weight as well as by the ring.
             .font(if talking { ty::TREE_MEDIUM } else { ty::TREE })
@@ -2179,34 +2288,37 @@ fn member_row(s: &App, t: &Theme, member: &client::Member, current: bool) -> El 
     if member.is_self {
         name = name.child(text("(you)").font(ty::TREE).color(t.muted).a11y_hidden());
     }
-    let mut named = col().grow(1.0).min_w(0.0).child(name);
+    entry = entry.child(name);
     // The caffeine estimate is a note about the person too, quieter still, in whole milligrams.
-    // It gets a line of its own under the name, so a long name gives up no room for it; the
-    // row grows by that line.
-    if let Some(mg) = s.caffeine_beside(member, chrono::Utc::now().timestamp()) {
-        let level = crate::monster::caffeine_text(mg);
-        let whose = if member.is_self { "your" } else { "their" };
-        entry = entry.h(size::TREE_ROW + LEVEL_LINE);
-        named = named.child(
-            row().h(LEVEL_LINE).child(
-                text(level.clone())
-                    .key(format!("member-caffeine-{}", member.id))
-                    .font(ty::NUMERIC)
-                    .color(t.faint)
-                    .help(format!(
-                        "About {level} of caffeine, estimated from {whose} cans"
-                    ))
-                    .label(format!("about {level} of caffeine")),
-            ),
-        );
-    }
-    entry = entry.child(named);
+    // It gets a line of its own under the name, so a long name gives up no room for it. The row
+    // grows by that line, and what stands beside the name stays level with the name.
+    let level = s
+        .caffeine_beside(member, chrono::Utc::now().timestamp())
+        .map(|mg| {
+            let level = crate::monster::caffeine_text(mg);
+            let whose = if member.is_self { "your" } else { "their" };
+            row()
+                .h(LEVEL_LINE)
+                .mt(-4.0)
+                .mb(4.0)
+                .pl(words + TREE_GLYPH + TREE_GLYPH_GAP)
+                .child(
+                    text(level.clone())
+                        .key(format!("member-caffeine-{}", member.id))
+                        .font(ty::NUMERIC)
+                        .color(t.faint)
+                        .help(format!(
+                            "About {level} of caffeine, estimated from {whose} cans"
+                        ))
+                        .label(format!("about {level} of caffeine")),
+                )
+        });
+    let mut glow = None;
     if let Some(lit) = s.server().unboxed.get(&member.id)
         && let Some(level) = lit.glow(Instant::now() - lit.at)
     {
-        entry = entry
-            .child(monster::unboxed_glow(t, member.id, &lit.card, level))
-            .child(monster::unboxed_chip(t, &lit.card));
+        glow = Some(monster::unboxed_glow(t, member.id, &lit.card, level));
+        entry = entry.child(monster::unboxed_chip(t, &lit.card));
     }
     // Connection health only earns a place on the row when something is wrong; your own is
     // also in the footer.
@@ -2253,7 +2365,14 @@ fn member_row(s: &App, t: &Theme, member: &client::Member, current: bool) -> El 
                 )),
         );
     }
-    entry
+    col()
+        .key(format!("member-{}", member.id))
+        .w_full()
+        .radius(radius::ROW)
+        .transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)))
+        .children(glow)
+        .child(entry)
+        .children(level)
 }
 
 /// Private messages from this person you haven't read.
@@ -2297,7 +2416,8 @@ enum Mic {
 /// cross beside it when it's deactivated, otherwise a dim dot that grows and glows green while
 /// they talk.
 fn voice_icon(t: &Theme, talking: bool, mic: Mic, sound_muted: bool) -> El {
-    let slot = el().key("voice").size(20.0, 20.0).center();
+    // As wide as a channel's glyph, so it stands under one.
+    let slot = el().key("voice").size(TREE_GLYPH, 20.0).center();
     let muted = if sound_muted {
         Some((&icons::HEADPHONE_OFF_GLYPH, &icons::STRIKE, "Sound muted"))
     } else {

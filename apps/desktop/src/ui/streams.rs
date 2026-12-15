@@ -14,8 +14,8 @@ use rune_kit::{Checkbox, Dialog, Kit, SegmentedControl};
 
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{
-    Range, Variant, button, choice, choice_with_help, divider, faint, icon_button, lit_dot, meter,
-    muted, picker, pulse, scroll_page, slider, slider_with_home, vertical_divider,
+    Range, Variant, button, choice, choice_with_help, divider, faint, icon_button, lead, lit_dot,
+    meter, muted, picker, pulse, scroll_page, slider, slider_with_home, vertical_divider,
 };
 use super::{TileClick, TileDrag, dispatch, icons, theme};
 use crate::streaming::{
@@ -274,16 +274,13 @@ fn header_row(key: &'static str, title: El) -> El {
     row()
         .key(key)
         .w_full()
-        .h(STAGE_HEADER)
+        .h(size::PANEL_HEADER)
         .pl(STAGE_PAD + 2.0)
         .pr(STAGE_PAD)
         .gap(16.0)
         .center_y()
         .child(title)
 }
-
-/// The stage header's height.
-const STAGE_HEADER: f32 = 44.0;
 
 /// Your own shares, on the stage where the streams are: that you are live, and who watches.
 /// The controls for them stay beside the voice buttons.
@@ -920,36 +917,31 @@ fn notice(t: &Theme) -> El {
 }
 
 /// One of your shares while it runs, for the voice panel: what it shows and who watches,
-/// requests to watch, and the ways to see it, change it and stop it. The summary stays on one
-/// line.
-pub fn share_card(t: &Theme, status: &Status) -> El {
+/// requests to watch, and the ways to see it, change it and stop it. It lies on the panel
+/// itself, built as a large stream's bar is: the name over a muted line, then the quiet buttons,
+/// and the way out past a hairline. The summary stays on one line. In a sidebar narrower than
+/// usual the hairline goes and the buttons close up, so the name keeps its room.
+pub fn share_card(t: &Theme, status: &Status, narrow: bool) -> El {
     let key = status.key;
+    let gap = if narrow { 4.0 } else { 8.0 };
     let mut tile = col()
         .key(format!("sharing-status-{key}"))
         .w_full()
-        .gap(4.0)
-        // Room around the words; less on the buttons' side, which carry a margin of their own.
-        .pl(12.0)
-        .pr(8.0)
-        .pt(8.0)
-        .pb(10.0)
-        .mb(4.0)
-        .radius(radius::CARD)
-        // A plain well: the dot says live and Stop is the one red control, so the card needs
-        // no red of its own.
-        .fill(t.recess)
-        .border(1.0, t.hairline)
         .transition(Transition::opacity())
         .child(
             row()
                 .w_full()
-                .gap(8.0)
+                .gap(gap)
                 .center_y()
-                .child(if status.live {
-                    lit_dot(t.live)
-                } else {
-                    pulse(t.live)
-                })
+                // The dot says live and Stop is the one red control, so nothing else here is red.
+                .child(
+                    lead(if status.live {
+                        lit_dot(t.live)
+                    } else {
+                        pulse(t.live)
+                    })
+                    .mr(size::LEAD_GAP - gap),
+                )
                 .child(
                     text(capitalised(share_kind(status)))
                         .font(ty::BODY_STRONG)
@@ -961,7 +953,7 @@ pub fn share_card(t: &Theme, status: &Status) -> El {
                 // The quiet buttons sit together, a step apart from Stop.
                 .child(
                     row()
-                        .gap(2.0)
+                        .gap(if narrow { 0.0 } else { 2.0 })
                         .center_y()
                         .child(preview_toggle(t, status))
                         // A camera rarely sends system audio; its button shows once it does.
@@ -979,6 +971,7 @@ pub fn share_card(t: &Theme, status: &Status) -> El {
                             Some(Message::OpenShare(Some(key))),
                         )),
                 )
+                .children((!narrow).then(|| vertical_divider(t, 20.0)))
                 .child(icon_button(
                     t,
                     "stop-sharing",
@@ -992,10 +985,10 @@ pub fn share_card(t: &Theme, status: &Status) -> El {
         // only the source's name, which the tooltip still gives.
         .child(
             text(share_card_text(status))
-                .font(ty::CAPTION)
-                .color(t.faint)
+                .font(ty::SMALL)
+                .color(t.muted)
                 .truncate_fade()
-                .pr(4.0)
+                .pl(size::LEAD + size::LEAD_GAP)
                 .help(if status.detail.is_empty() {
                     share_summary_text(status)
                 } else {
@@ -1003,7 +996,11 @@ pub fn share_card(t: &Theme, status: &Status) -> El {
                 }),
         );
     for (id, name) in &status.requests {
-        tile = tile.child(request_row(t, status, *id, name));
+        tile = tile.child(
+            request_row(t, status, *id, name)
+                .pl(size::LEAD + size::LEAD_GAP)
+                .pt(8.0),
+        );
     }
     tile
 }
