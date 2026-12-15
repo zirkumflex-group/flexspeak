@@ -289,6 +289,8 @@ pub const SCENES: &[Scene] = &[
     ("watching-second-light", watching_second_light),
     ("watching-solo", watching_solo),
     ("watching-solo-hover", watching_solo_hover),
+    ("watching-solo-wide", watching_solo_wide),
+    ("watching-solo-wide-light", watching_solo_wide_light),
     ("watching-fullscreen", watching_fullscreen),
     ("watching-others-hidden", watching_others_hidden),
     ("watching-others-hidden-hover", watching_others_hidden_hover),
@@ -4528,6 +4530,26 @@ fn watching_solo_hover(s: &mut App) {
     s.ui.streams_hover = true;
 }
 
+/// A lone stream in a wide window with the chat folded away, its sound turned up and evened out,
+/// while streams you haven't joined are hidden: render at `--size 2560x1440 --scale 1`.
+fn watching_solo_wide(s: &mut App) {
+    use crate::streaming::Phase;
+    watch(s, &[("s1", 2, "Screen share", Phase::Receiving)]);
+    let streaming = &mut s.server_mut().streaming;
+    streaming.set_volume("s1", 175);
+    if !streaming.evened("s1") {
+        streaming.toggle_even_out("s1");
+    }
+    s.stream_view.hide_unjoined = true;
+    s.chat_options.hidden = true;
+    s.ui.streams_hover = true;
+}
+
+fn watching_solo_wide_light(s: &mut App) {
+    watching_solo_wide(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
 /// The stream fills the screen: no header, sidebar, chat or status bar, its bar on hover.
 fn watching_fullscreen(s: &mut App) {
     watching_solo_hover(s);
@@ -7618,6 +7640,48 @@ mod tests {
             (left..left + width).contains(&x) && (top..top + height).contains(&y)
         });
         assert_eq!(rt.state.ui.stream_hover.as_deref(), under);
+    }
+
+    #[test]
+    fn a_large_streams_bar_hugs_what_it_holds_and_names_its_buttons() {
+        let mut wide = runtime(watching_solo_wide, (2560.0, 1440.0));
+        settle(&mut wide);
+        let (bar, pane) = (rect(&wide, "solo-bar"), rect(&wide, "tiles"));
+        assert!(bar[2] < 800.0, "not stretched across the pane: {bar:?}");
+        let middle = |r: [f32; 4]| r[0] + r[2] / 2.0;
+        assert!((middle(bar) - middle(pane)).abs() < 1.0, "centred");
+        for key in ["stream-even-out", "fullscreen", "stop-watching"] {
+            assert!(rect(&wide, key)[2] > 60.0, "{key} has its words");
+        }
+        // Words give way before the slider, and the way out's go last.
+        let mut narrow = runtime(watching_solo_wide, (900.0, 640.0));
+        settle(&mut narrow);
+        assert!(narrow.find("stream-volume").is_some());
+        assert_eq!(rect(&narrow, "fullscreen")[2], 28.0, "its glyph alone");
+        assert!(rect(&narrow, "stop-watching")[2] > 60.0);
+        let mut small = runtime(watching_solo_wide, crate::MIN_SIZE);
+        settle(&mut small);
+        assert!(small.find("stream-volume").is_some());
+        let (bar, pane) = (rect(&small, "solo-bar"), rect(&small, "tiles"));
+        assert!(
+            bar[0] >= pane[0] && bar[0] + bar[2] <= pane[0] + pane[2],
+            "{bar:?} in {pane:?}"
+        );
+    }
+
+    #[test]
+    fn hiding_unjoined_streams_is_offered_only_while_there_are_some() {
+        let mut alone = runtime(watching_solo_wide, (1400.0, 900.0));
+        settle(&mut alone);
+        assert!(alone.find("refresh-streams").is_some());
+        assert!(alone.find("hide-unjoined").is_none(), "nothing to show");
+        let mut others = runtime(watching_hide_unjoined_hover, (1400.0, 900.0));
+        settle(&mut others);
+        let (x, y) = others.find("stage").unwrap();
+        others.pointer_move(x, y);
+        settle(&mut others);
+        click(&mut others, "hide-unjoined");
+        assert!(!others.state.stream_view.hide_unjoined);
     }
 
     #[test]

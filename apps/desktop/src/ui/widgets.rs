@@ -14,6 +14,9 @@ pub enum Variant {
     Secondary,
     Danger,
     Ghost,
+    /// A [`Variant::Ghost`] on a bar that floats over a picture, in primary ink: whatever the
+    /// picture shows through the bar, its controls stay easy to make out.
+    Floating,
     /// A toggled-on control (a selected page).
     Active,
     /// Ending the call: a plain control that turns red under the pointer, so at rest the only
@@ -63,6 +66,14 @@ fn skin(t: &Theme, v: Variant) -> Skin {
             ink: t.muted,
             hover: t.wash(0.06),
             press: t.wash(0.10),
+        },
+        Variant::Floating => Skin {
+            fill: Color::TRANSPARENT,
+            top: Color::TRANSPARENT,
+            bottom: Color::TRANSPARENT,
+            ink: t.text,
+            hover: t.wash(0.10),
+            press: t.wash(0.16),
         },
         Variant::Hangup => Skin {
             fill: t.raised,
