@@ -1,8 +1,8 @@
 //! The connected right pane: streams in your channel, watched on a stage that fills the pane.
 //!
-//! One watched stream fills the stage. With several, they share it in a grid until you focus
-//! one; the focused stream takes the stage and the others line up below or beside it. Dragging
-//! one stream onto another trades their places. Each stream has its own volume. Codec and
+//! One watched stream fills the stage. With several, the first stays large and the others line
+//! up below or beside it, or they share the stage in a grid once you choose that. Clicking one
+//! makes it large, and dragging one onto another trades their places. Each stream has its own volume. Codec and
 //! transport details hide behind the info button.
 //! Sharing your own screen starts from the empty pane's own buttons or the one beside
 //! Disconnect, in [`share_dialog`]. You can run several shares at once, such as a screen and a
@@ -17,7 +17,7 @@ use super::widgets::{
     Range, Variant, button, choice, choice_with_help, divider, faint, icon_button, lit_dot, meter,
     muted, picker, pulse, scroll_page, slider, slider_with_home,
 };
-use super::{TileDrag, dispatch, icons, theme};
+use super::{TileClick, TileDrag, dispatch, icons, theme};
 use crate::streaming::{
     self, Strip, Watching, health, publishing,
     publishing::{
@@ -35,9 +35,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) 
     let mut pane = col().key("streams").w_full().h_full();
     if on_stage(s) {
         let header = !floating_tools(s);
-        let (width, height) = pane_size(s, cx);
-        // Under the header the stage gives up its own top margin.
-        let room = (width, if header { height + STAGE_PAD } else { height });
+        let room = pane_size(s, cx);
         pane = pane.child(
             col()
                 .key("stage-area")
@@ -121,7 +119,7 @@ pub fn fullscreen(s: &App) -> bool {
     s.ui.fullscreen.is_some() && fullscreen_allowed(s)
 }
 
-fn fullscreen_button(s: &App, t: &Theme) -> El {
+fn fullscreen_button(s: &App, t: &Theme, id: &str) -> El {
     let on = fullscreen(s);
     icon_button(
         t,
@@ -135,12 +133,16 @@ fn fullscreen_button(s: &App, t: &Theme) -> El {
             "Leave full screen (Esc)"
         } else if s.server().streaming.watching.len() > 1 {
             // F takes every stream full screen; this button takes only this one.
-            "This stream alone, full screen"
+            "This stream alone, full screen (double-click)"
         } else {
             "Full screen (F)"
         },
         Variant::Ghost,
-        Some(Message::StreamFullscreen(!on)),
+        Some(if on {
+            Message::LeaveFullscreen
+        } else {
+            Message::StreamAlone(id.to_owned())
+        }),
     )
 }
 
@@ -338,7 +340,9 @@ fn tools(s: &App, t: &Theme, supported: bool, watching: bool) -> El {
                 Some(Message::ToggleStreamStats),
             )
         }));
-        if s.server().streaming.watching.len() > 1 {
+        let pictures = s.server().streaming.watching.len();
+        // Also around one stream with others on offer, which line up below or beside it too.
+        if pictures + offered(s).len() > 1 {
             let current = s
                 .server()
                 .streaming
@@ -349,7 +353,11 @@ fn tools(s: &App, t: &Theme, supported: bool, watching: bool) -> El {
                 (
                     "layout-grid",
                     &icons::LAYOUT_GRID,
-                    "Show every stream in a grid",
+                    if pictures > 1 {
+                        "Show every stream in a grid"
+                    } else {
+                        "Watch a second stream to see them in a grid"
+                    },
                     None,
                 ),
                 (
@@ -375,7 +383,8 @@ fn tools(s: &App, t: &Theme, supported: bool, watching: bool) -> El {
                     } else {
                         Variant::Ghost
                     },
-                    Some(Message::StreamLayout(layout)),
+                    // One picture has nothing to share a grid with.
+                    (pictures > 1 || layout.is_some()).then_some(Message::StreamLayout(layout)),
                 ));
             }
             let on = fullscreen(s);
@@ -394,7 +403,7 @@ fn tools(s: &App, t: &Theme, supported: bool, watching: bool) -> El {
                 },
                 Variant::Ghost,
                 Some(if on {
-                    Message::StreamFullscreen(false)
+                    Message::LeaveFullscreen
                 } else {
                     Message::StreamsFullscreen
                 }),
@@ -1061,6 +1070,8 @@ fn request_row(t: &Theme, status: &Status, id: u16, name: &str) -> El {
 }
 
 /// Streams watched and not yet joined: one on the stage with the rest beneath it, or a grid.
+/// Every box sits on one canvas at a place worked out here, so a box is the same element in
+/// every layout and glides from its old place to its new one when the layout changes.
 fn stage(s: &App, t: &Theme, k: &Kit, supported: bool, space: (f32, f32), header: bool) -> El {
     let watching = &s.server().streaming.watching;
     let available = offered(s);
@@ -1075,6 +1086,7 @@ fn stage(s: &App, t: &Theme, k: &Kit, supported: bool, space: (f32, f32), header
     if header {
         area = area.pt(0.0);
     }
+    let canvas = col().key("tiles").grow(1.0).min_h(0.0).w_full();
     if solo(s) {
         // One stream and nothing else to show: it fills the pane edge to edge, as a player does.
         let main = s
@@ -1082,38 +1094,42 @@ fn stage(s: &App, t: &Theme, k: &Kit, supported: bool, space: (f32, f32), header
             .streaming
             .stage()
             .expect("a lone watched stream is on the stage");
-        let width = space.0 + 2.0 * STAGE_PAD;
-        return area.padding(0.0).child(tile(s, t, main, Mode::Solo, width));
+        let picture = tile(s, t, main, Mode::Solo, space.0);
+        return area
+            .padding(0.0)
+            .child(canvas.child(picture.absolute(0.0, 0.0).w_full().h_full()));
     }
     let Some(main) = s.server().streaming.stage() else {
-        let count = watching.len() + available.len();
-        let layout = grid_layout(count, space);
-        let sizes: Vec<(f32, f32)> = layout
-            .rows
-            .iter()
-            .zip(&layout.cells)
-            .flat_map(|(boxes, size)| std::iter::repeat_n(*size, *boxes))
-            .collect();
-        let shapes = watching
+        let shapes: Vec<f32> = watching
             .iter()
             .map(aspect)
-            .chain(available.iter().map(|_| WIDE));
+            .chain(available.iter().map(|_| WIDE))
+            .collect();
+        let layout = grid_layout(shapes.len(), space);
+        let (places, tall) = grid_places(&shapes, &layout, space);
         let boxes = watching
             .iter()
-            .zip(&sizes)
-            .map(|(watch, size)| tile(s, t, watch, Mode::Grid, fitted_width(*size, aspect(watch))))
+            .zip(&places)
+            .map(|(watch, place)| placed(tile(s, t, watch, Mode::Grid, place[2]), *place))
             .chain(
                 available
                     .iter()
-                    .map(|stream| preview(s, t, stream, supported, Mode::Grid)),
+                    .zip(&places[watching.len()..])
+                    .map(|(stream, place)| {
+                        placed(preview(s, t, stream, supported, Mode::Grid), *place)
+                    }),
             );
-        let cells = boxes
-            .zip(shapes)
-            .zip(&sizes)
-            .map(|((content, shape), size)| cell(content, *size, shape))
-            .collect::<Vec<_>>();
+        let canvas = if layout.fitted {
+            canvas.children(boxes)
+        } else {
+            canvas.child(scroll_page(
+                k,
+                "streams-scroll",
+                el().key("grid").w_full().h(tall).children(boxes),
+            ))
+        };
         return area
-            .child(grid(k, cells, &layout))
+            .child(canvas)
             .children(also_live(s, t, supported, &tucked));
     };
     let others: Vec<&Watching> = watching
@@ -1122,109 +1138,38 @@ fn stage(s: &App, t: &Theme, k: &Kit, supported: bool, space: (f32, f32), header
         .collect();
     let room = MAX_STRIP.saturating_sub(others.len()).min(available.len());
     let (previews, overflow) = available.split_at(room);
-    let shape = aspect(main);
-    let small = others.len() + previews.len();
-    let count = small.max(1) as f32;
-    let (width, height) = space;
-    // The large stream takes all it can use and at least two thirds of the pane; the others
-    // share what it leaves, at least a strip's worth, and no more than fills the pane's width
-    // or height with them.
-    let layout = s.server().streaming.strip;
-    let (stage_room, strip) = match layout {
-        _ if small == 0 => (space, 0.0),
-        Strip::Below => {
-            let across = (width - GRID_GAP * (count - 1.0)) / count;
-            let strip = (height - GRID_GAP - width / shape)
-                .min(across / WIDE)
-                .min((height - GRID_GAP) / 3.0)
-                .max(STRIP_HEIGHT);
-            ((width, height - GRID_GAP - strip), strip)
-        }
-        Strip::Beside => {
-            let down = (height - GRID_GAP * (count - 1.0)) / count;
-            let least = (width * 0.2).clamp(160.0, 320.0);
-            let strip = (width - GRID_GAP - height * shape)
-                .min(down * WIDE)
-                .min((width - GRID_GAP) / 3.0)
-                .max(least);
-            ((width - GRID_GAP - strip, height), strip)
-        }
-    };
-    // A stream not yet watched gets the full offer where its box has room for it.
-    let roomy = match layout {
-        Strip::Below => strip,
-        Strip::Beside => strip / WIDE,
-    } >= 220.0;
-    let thumbnails: Vec<(El, f32)> = others
-        .into_iter()
-        .map(|watch| (tile(s, t, watch, Mode::Thumbnail, 0.0), aspect(watch)))
-        .chain(previews.iter().map(|stream| {
-            let mode = if roomy { Mode::Grid } else { Mode::Thumbnail };
-            (preview(s, t, stream, supported, mode), WIDE)
-        }))
+    let shapes: Vec<f32> = others
+        .iter()
+        .map(|watch| aspect(watch))
+        .chain(previews.iter().map(|_| WIDE))
         .collect();
-    let main = col()
-        .key("stage-room")
-        .min_w(0.0)
-        .min_h(0.0)
-        .center()
-        .child(
-            tile(s, t, main, Mode::Stage, fitted_width(stage_room, shape))
-                .grow(0.0)
-                .aspect_fit(shape),
+    let (large, small) = strip_places(s.server().streaming.strip, aspect(main), &shapes, space);
+    let canvas = canvas
+        // Over the small ones where they cross on the way to their places.
+        .child(placed(tile(s, t, main, Mode::Stage, large[2]), large).paint_order(1))
+        .children(
+            others
+                .iter()
+                .zip(&small)
+                .map(|(watch, place)| placed(tile(s, t, watch, Mode::Thumbnail, place[2]), *place)),
+        )
+        .children(
+            previews
+                .iter()
+                .zip(&small[others.len()..])
+                .map(|(stream, place)| {
+                    // A stream not yet watched gets the full offer where its box has room for it.
+                    let mode = if place[3] >= 220.0 {
+                        Mode::Grid
+                    } else {
+                        Mode::Thumbnail
+                    };
+                    placed(preview(s, t, stream, supported, mode), *place)
+                }),
         );
-    area = match layout {
-        _ if thumbnails.is_empty() => area.child(main.w_full().grow(1.0)),
-        Strip::Below => {
-            let size = (strip * WIDE, strip);
-            // Both sized to what they show and centred together, so what neither can use
-            // gathers at the pane's edges rather than between them.
-            let stage = stage_room.1.min(width / shape);
-            area.justify_center()
-                .child(main.w_full().h(stage).shrink())
-                .child(
-                    row()
-                        .key("strip")
-                        .w_full()
-                        .h(strip)
-                        .gap(GRID_GAP)
-                        .justify_center()
-                        .children(
-                            thumbnails
-                                .into_iter()
-                                .map(|(content, shape)| cell(content, size, shape)),
-                        ),
-                )
-        }
-        Strip::Beside => {
-            let size = (strip, strip / WIDE);
-            area.child(
-                row()
-                    .key("stage-row")
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .w_full()
-                    .gap(GRID_GAP)
-                    .justify_center()
-                    .child(main.h_full().w(stage_room.0.min(height * shape)).shrink())
-                    .child(
-                        col()
-                            .key("strip")
-                            .w(strip)
-                            .h_full()
-                            .gap(GRID_GAP)
-                            .justify_center()
-                            .children(
-                                thumbnails
-                                    .into_iter()
-                                    .map(|(content, shape)| cell(content, size, shape)),
-                            ),
-                    ),
-            )
-        }
-    };
     let rest: Vec<_> = overflow.iter().chain(&tucked).copied().collect();
-    area.children(also_live(s, t, supported, &rest))
+    area.child(canvas)
+        .children(also_live(s, t, supported, &rest))
 }
 
 /// A row of buttons, one per stream with no box of its own on the stage: those past what fits
@@ -1315,10 +1260,10 @@ const MIN_PICTURE_WIDTH: f32 = 200.0;
 /// Everything around the stage in the window: header, footer and margins.
 const CHROME_HEIGHT: f32 = 150.0;
 
-/// The room inside the stage. Reading its layout re-runs the view when the window resizes;
+/// The room the streams have. Reading its layout re-runs the view when the window resizes;
 /// until it has been laid out, estimate from the window.
 fn pane_size(s: &App, cx: &mut Cx<App>) -> (f32, f32) {
-    cx.layout_size("stage").map_or_else(
+    cx.layout_size("tiles").map_or_else(
         || {
             let (width, height) = s.window_size;
             (
@@ -1326,7 +1271,7 @@ fn pane_size(s: &App, cx: &mut Cx<App>) -> (f32, f32) {
                 height - CHROME_HEIGHT,
             )
         },
-        |[width, height]| (width - 2.0 * STAGE_PAD, height - 2.0 * STAGE_PAD),
+        |[width, height]| (width, height),
     )
 }
 
@@ -1431,55 +1376,124 @@ fn grid_layout(count: usize, (width, height): (f32, f32)) -> GridLayout {
     }
 }
 
-/// The widest a box of this shape gets in a cell, for sizing what floats over it.
-fn fitted_width((width, height): (f32, f32), aspect: f32) -> f32 {
-    width.min(height * aspect)
+/// A box on the stage: its left and top on the canvas, its width and its height.
+type Place = [f32; 4];
+
+/// Puts a box at its place on the canvas.
+fn placed(content: El, [x, y, width, height]: Place) -> El {
+    content.absolute(x, y).size(width, height)
 }
 
-/// A cell of the given size that holds a box of the given shape, as large as fits, in its
-/// middle. A stale pane size can make the cell larger than its row; it then shrinks, and the
-/// box with it.
-fn cell(content: El, (width, height): (f32, f32), aspect: f32) -> El {
-    col()
-        .w(width)
-        .h(height)
-        .min_w(0.0)
-        .min_h(0.0)
-        .shrink()
-        .center()
-        .child(content.grow(0.0).aspect_fit(aspect))
+/// The largest box of this shape that fits a room, in its middle.
+fn fitted([x, y, width, height]: Place, aspect: f32) -> Place {
+    let wide = width.min(height * aspect);
+    let tall = wide / aspect;
+    let (left, top) = ((width - wide) / 2.0, (height - tall) / 2.0);
+    [x + left, y + top, wide, tall]
 }
 
-/// The grid: rows of cells, each the size its row was given, centred in the pane. A fitted grid
-/// sits in the middle of the pane; one that doesn't fit scrolls.
-fn grid(k: &Kit, cells: Vec<El>, layout: &GridLayout) -> El {
-    let mut grid = col().key("grid").w_full().gap(GRID_GAP);
-    if layout.fitted {
-        grid = grid.grow(1.0).min_h(0.0).justify_center();
-    }
-    let mut cells = cells.into_iter();
-    for (index, (boxes, (_, height))) in layout.rows.iter().zip(&layout.cells).enumerate() {
-        grid = grid.child(
-            row()
-                .key(format!("grid-row-{index}"))
-                .w_full()
-                .h(*height)
-                .min_h(0.0)
-                .shrink()
-                .gap(GRID_GAP)
-                .justify_center()
-                .children(cells.by_ref().take(*boxes)),
-        );
-    }
-    if layout.fitted {
-        grid
+/// Where the grid puts each box, rows centred in the pane, and how tall they are together. A
+/// fitted grid sits in the middle of the pane; one that doesn't fit starts at its top.
+fn grid_places(
+    shapes: &[f32],
+    layout: &GridLayout,
+    (width, height): (f32, f32),
+) -> (Vec<Place>, f32) {
+    let gaps = GRID_GAP * (layout.cells.len() as f32 - 1.0);
+    let tall = layout.cells.iter().map(|cell| cell.1).sum::<f32>() + gaps;
+    let mut y = if layout.fitted {
+        (height - tall) / 2.0
     } else {
-        scroll_page(k, "streams-scroll", grid)
+        0.0
+    };
+    let mut places = Vec::with_capacity(shapes.len());
+    let mut shapes = shapes.iter();
+    for (&boxes, &(wide, high)) in layout.rows.iter().zip(&layout.cells) {
+        let across = boxes as f32 * (wide + GRID_GAP) - GRID_GAP;
+        let left = (width - across) / 2.0;
+        for (index, shape) in shapes.by_ref().take(boxes).enumerate() {
+            let x = left + index as f32 * (wide + GRID_GAP);
+            places.push(fitted([x, y, wide, high], *shape));
+        }
+        y += high + GRID_GAP;
+    }
+    (places, tall)
+}
+
+/// Where the large stream goes and where the small ones do. The large one takes all it can use
+/// and at least two thirds of the pane; the others share what it leaves, at least a strip's
+/// worth, and no more than fills the pane's width or height with them. They sit side by side
+/// with even gaps whatever their shapes, and the two are centred together, so what neither can
+/// use gathers at the pane's edges rather than between them.
+fn strip_places(
+    strip: Strip,
+    shape: f32,
+    small: &[f32],
+    (width, height): (f32, f32),
+) -> (Place, Vec<Place>) {
+    let count = small.len().max(1) as f32;
+    let gaps = GRID_GAP * (count - 1.0);
+    // Each small box as large as the strip lets it be, then all shrunk alike if they are
+    // together longer than the pane.
+    let sized = |room: (f32, f32), along: fn(&Place) -> f32, length: f32| -> Vec<Place> {
+        let boxes = small
+            .iter()
+            .map(|shape| fitted([0.0, 0.0, room.0, room.1], *shape));
+        let boxes: Vec<Place> = boxes.collect();
+        let total: f32 = boxes.iter().map(along).sum();
+        let scale = ((length - gaps) / total.max(1.0)).clamp(0.0, 1.0);
+        let shrunk = boxes
+            .iter()
+            .map(|[_, _, w, h]| [0.0, 0.0, w * scale, h * scale]);
+        shrunk.collect()
+    };
+    match strip {
+        Strip::Below => {
+            let across = (width - gaps) / count;
+            let strip = (height - GRID_GAP - width / shape)
+                .min(across / WIDE)
+                .min((height - GRID_GAP) / 3.0)
+                .max(STRIP_HEIGHT);
+            let stage = (height - GRID_GAP - strip).min(width / shape).max(0.0);
+            let top = (height - stage - GRID_GAP - strip) / 2.0;
+            let mut places = sized((strip * WIDE, strip), |place| place[2], width);
+            let total = places.iter().map(|place| place[2]).sum::<f32>() + gaps;
+            let mut x = (width - total) / 2.0;
+            for place in &mut places {
+                place[0] = x;
+                place[1] = top + stage + GRID_GAP + (strip - place[3]) / 2.0;
+                x += place[2] + GRID_GAP;
+            }
+            (fitted([0.0, top, width, stage], shape), places)
+        }
+        Strip::Beside => {
+            let down = (height - gaps) / count;
+            let least = (width * 0.2).clamp(160.0, 320.0);
+            let strip = (width - GRID_GAP - height * shape)
+                .min(down * WIDE)
+                .min((width - GRID_GAP) / 3.0)
+                .max(least);
+            let stage = (width - GRID_GAP - strip).min(height * shape).max(0.0);
+            let left = (width - stage - GRID_GAP - strip) / 2.0;
+            let mut places = sized((strip, strip / WIDE), |place| place[3], height);
+            let total = places.iter().map(|place| place[3]).sum::<f32>() + gaps;
+            let mut y = (height - total) / 2.0;
+            for place in &mut places {
+                place[0] = left + stage + GRID_GAP + (strip - place[2]) / 2.0;
+                place[1] = y;
+                y += place[3] + GRID_GAP;
+            }
+            (fitted([left, 0.0, stage, height], shape), places)
+        }
     }
 }
 
-/// How far the pointer travels before a press on a stream becomes a drag.
-const DRAG_START: f32 = 4.0;
+/// How far the pointer travels before a press on a stream becomes a drag. A click on something
+/// this large is often made on the move, so it takes a little more than a button would.
+const DRAG_START: f32 = 8.0;
+
+/// How soon a second click makes a double-click, as Windows has it.
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The watched stream whose tile holds an element, from its key path. The longest match wins,
 /// so one stream's ID being the start of another's can't pick the wrong one.
@@ -1494,20 +1508,12 @@ fn watched_in_path(s: &App, path: &str) -> Option<String> {
         .cloned()
 }
 
-/// A click puts the stream on the stage, a double-click on the stage takes it full screen (or
-/// back), and a drag onto another stream trades their places. The second click of a
-/// double-click on a grid tile lands on the stage it just moved to, so it counts there only
-/// when the first click did too.
+/// A click makes the stream the large one, a double-click takes it full screen on its own (or
+/// back), and a drag onto another stream trades their places.
 fn movable(video: El, stream: &streaming::StreamInfo, mode: Mode) -> El {
-    let on_stage = matches!(mode, Mode::Stage | Mode::Solo);
     moves(video, stream, mode)
         .role("button")
         .label(format!("Move or focus {}", stream.name))
-        .help(if on_stage {
-            "Drag onto another stream to swap · double-click for full screen"
-        } else {
-            "Click to make this the large stream · drag onto another stream to swap"
-        })
 }
 
 /// What a press on a stream does, without naming the element: the picture is the stream's
@@ -1517,13 +1523,15 @@ fn moves(video: El, stream: &streaming::StreamInfo, mode: Mode) -> El {
     let id = stream.id.clone();
     let on_stage = matches!(mode, Mode::Stage | Mode::Solo);
     video
-        .cursor(rune::Cursor::Pointer)
-        .on_pointer_move_local(|s: &mut App, p, tx: &mut Tx| {
-            s.ui.row_origin = (p.window_x - p.x, p.window_y - p.y);
-            tx.live_only();
+        // A single click does nothing to the large stream, so it doesn't ask for one.
+        .cursor(if on_stage {
+            rune::Cursor::Default
+        } else {
+            rune::Cursor::Pointer
         })
         .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| {
-            let at = super::drag_point(s, d);
+            let [x, y] = d.window_point();
+            let at = (x, y);
             match d.phase {
                 Phase::Down => s.ui.tile_drag = None,
                 Phase::Move => {
@@ -1556,30 +1564,72 @@ fn moves(video: El, stream: &streaming::StreamInfo, mode: Mode) -> El {
                             ..
                         }) => dispatch(s, tx, Message::SwapStreams(from, to)),
                         Some(_) => {}
-                        None if !on_stage => {
-                            s.ui.stage_click = false;
-                            dispatch(s, tx, Message::FocusStream(Some(id.clone())))
-                        }
-                        None if d.clicks >= 2 && s.ui.stage_click => {
-                            s.ui.stage_click = false;
-                            let on = s.ui.fullscreen.is_none();
-                            dispatch(s, tx, Message::StreamFullscreen(on));
-                        }
-                        None => s.ui.stage_click = true,
+                        None => clicked(s, tx, &id, at, on_stage),
                     }
                 }
             }
         })
 }
 
+/// A click on a watched stream. The first makes it large at once, rather than wait to see if a
+/// second follows. By then another stream may have moved under the pointer, so a second click
+/// on the same spot is always about the stream the first one hit, and full screen gives back
+/// the layout from before either.
+fn clicked(s: &mut App, tx: &mut Tx, id: &str, at: (f32, f32), on_stage: bool) {
+    let now = std::time::Instant::now();
+    let first = s.ui.tile_click.take().filter(|first| {
+        now.duration_since(first.when) < DOUBLE_CLICK
+            && (first.at.0 - at.0).hypot(first.at.1 - at.1) < DRAG_START
+    });
+    if let Some(first) = first {
+        if fullscreen(s) && solo(s) {
+            dispatch(s, tx, Message::LeaveFullscreen);
+            return;
+        }
+        s.server_mut().streaming.arrange(first.before.clone());
+        if let Some(before) = &mut s.ui.fullscreen {
+            *before = first.before;
+        }
+        dispatch(s, tx, Message::StreamAlone(first.id));
+        return;
+    }
+    s.ui.tile_click = Some(TileClick {
+        id: id.to_owned(),
+        at,
+        when: now,
+        before: s.server().streaming.arrangement(),
+    });
+    if !on_stage {
+        dispatch(s, tx, Message::FocusStream(id.to_owned()));
+    }
+}
+
 /// A double-click on a lone stream takes it full screen, or back.
-fn double_click_fullscreen(video: El) -> El {
-    video
-        .help("Double-click for full screen")
-        .on_double_press(|s: &mut App, tx: &mut Tx| {
-            let on = s.ui.fullscreen.is_none();
-            dispatch(s, tx, Message::StreamFullscreen(on));
-        })
+fn double_click_fullscreen(video: El, id: &str) -> El {
+    let id = id.to_owned();
+    video.on_double_press(move |s: &mut App, tx: &mut Tx| {
+        let message = if s.ui.fullscreen.is_none() {
+            Message::StreamAlone(id.clone())
+        } else {
+            Message::LeaveFullscreen
+        };
+        dispatch(s, tx, message);
+    })
+}
+
+/// What Escape does on the stage: brings hidden streams back, then goes from one large stream
+/// to the grid.
+pub fn step_back(s: &App) -> Option<Message> {
+    let streaming = &s.server().streaming;
+    if s.tab != crate::Tab::Home {
+        None
+    } else if streaming.others_hidden && others(s) > 0 {
+        Some(Message::HideOtherStreams(false))
+    } else if streaming.focused.is_some() && streaming.watching.len() > 1 {
+        Some(Message::StreamLayout(None))
+    } else {
+        None
+    }
 }
 
 /// The label that follows the pointer while a stream is dragged.
@@ -1681,7 +1731,7 @@ fn tile(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El {
     if several {
         video = movable(video, &watch.stream, mode);
     } else {
-        video = double_click_fullscreen(video);
+        video = double_click_fullscreen(video, &id);
     }
     if s.server().streaming.show_stats && mode != Mode::Thumbnail && watch.own.is_none() {
         video = video.child(stats(s, watch).absolute(10.0, 10.0));
@@ -1720,9 +1770,9 @@ fn tile(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El {
                     t,
                     "focus",
                     &icons::ZOOM_IN,
-                    "Make this the large stream",
+                    "Make this the large stream (drag it onto another to swap)",
                     Variant::Secondary,
-                    Some(Message::FocusStream(Some(id.clone()))),
+                    Some(Message::FocusStream(id.clone())),
                 )))
                 .child(el().grow(1.0)),
         );
@@ -1835,7 +1885,13 @@ fn tile(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El {
     // stays while it connects, so the picture has the whole box.
     let overlay = (bar_up || !receiving).then(|| {
         col()
-            .key("tile-overlay")
+            // A bar of its own in each size, so when the stream changes size one bar fades into
+            // the next rather than its buttons sliding over each other.
+            .key(match mode {
+                Mode::Thumbnail => "tile-overlay-small",
+                Mode::Grid => "tile-overlay-grid",
+                Mode::Stage | Mode::Solo => "tile-overlay-large",
+            })
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
@@ -2259,13 +2315,13 @@ fn controls(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El 
             t,
             "unfocus",
             &icons::LAYOUT_GRID,
-            "Show every stream side by side",
+            "Show every stream side by side (Esc)",
             Variant::Ghost,
-            Some(Message::FocusStream(None)),
+            Some(Message::StreamLayout(None)),
         ));
     }
     if large {
-        bar = bar.child(fullscreen_button(s, t));
+        bar = bar.child(fullscreen_button(s, t, &id));
     }
     if let Some(key) = watch.own {
         return bar.child(hide_preview_button(t, key));
