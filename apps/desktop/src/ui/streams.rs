@@ -15,7 +15,7 @@ use rune_kit::{Checkbox, Dialog, Kit, SegmentedControl};
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{
     Range, Variant, button, choice, choice_with_help, divider, faint, icon_button, lit_dot, meter,
-    muted, picker, pulse, scroll_page, slider, slider_with_home,
+    muted, picker, pulse, scroll_page, slider, slider_with_home, vertical_divider,
 };
 use super::{TileClick, TileDrag, dispatch, icons, theme};
 use crate::streaming::{
@@ -119,9 +119,48 @@ pub fn fullscreen(s: &App) -> bool {
     s.ui.fullscreen.is_some() && fullscreen_allowed(s)
 }
 
-fn fullscreen_button(s: &App, t: &Theme, id: &str) -> El {
+/// A bar that floats over a picture: nearly solid and frosted, so what it holds stays readable
+/// over anything.
+fn frosted(t: &Theme, bar: El) -> El {
+    bar.fill(t.surface.alpha(0.94))
+        .border(1.0, t.hairline)
+        .backdrop_blur(12.0)
+}
+
+/// A button on one of the stage's bars: led by its glyph and named in `words` where the bar has
+/// room for them, the glyph alone where it doesn't. `help` is its tooltip either way.
+fn bar_button(
+    t: &Theme,
+    key: &str,
+    glyph: &'static rune::Icon,
+    words: Option<&str>,
+    help: &str,
+    variant: Variant,
+    on: Option<Message>,
+) -> El {
+    match words {
+        Some(words) => button(t, key, words, Some(glyph), variant, on).help(help),
+        None => icon_button(t, key, glyph, help, variant, on),
+    }
+}
+
+/// How wide a [`bar_button`] with words is: its padding, glyph and gap, then the words.
+fn worded_width(words: &str) -> f32 {
+    24.0 + 14.0 + 6.0 + text_width(words, 13.0)
+}
+
+/// What the full screen button in a stream's bar says it does.
+fn fullscreen_words(s: &App) -> &'static str {
+    if fullscreen(s) {
+        "Exit Full Screen"
+    } else {
+        "Full Screen"
+    }
+}
+
+fn fullscreen_button(s: &App, t: &Theme, id: &str, words: bool) -> El {
     let on = fullscreen(s);
-    icon_button(
+    bar_button(
         t,
         "fullscreen",
         if on {
@@ -129,6 +168,7 @@ fn fullscreen_button(s: &App, t: &Theme, id: &str) -> El {
         } else {
             &icons::MAXIMIZE
         },
+        words.then(|| fullscreen_words(s)),
         if on {
             "Leave full screen (Esc)"
         } else if s.server().streaming.watching.len() > 1 {
@@ -137,7 +177,7 @@ fn fullscreen_button(s: &App, t: &Theme, id: &str) -> El {
         } else {
             "Full screen (F)"
         },
-        Variant::Ghost,
+        Variant::Floating,
         Some(if on {
             Message::LeaveFullscreen
         } else {
@@ -301,8 +341,7 @@ fn share_kind(share: &Status) -> &'static str {
     }
 }
 
-/// The toolbar floating over a lone stream, at the top right. The solid, frosted backing keeps
-/// the icons readable over any picture.
+/// The toolbar floating over a lone stream or full screen, at the top right.
 fn stage_tools(s: &App, t: &Theme, supported: bool, watching: bool) -> El {
     row()
         .key("stage-tools")
@@ -311,32 +350,42 @@ fn stage_tools(s: &App, t: &Theme, supported: bool, watching: bool) -> El {
         .px(STAGE_PAD + 8.0)
         .child(el().grow(1.0))
         .child(
-            holds_overlays(tools(s, t, supported, watching))
+            frosted(t, holds_overlays(tools(s, t, supported, watching)))
                 .padding(4.0)
                 .radius(radius::CARD)
-                .fill(t.surface.alpha(0.86))
-                .border(1.0, t.hairline)
-                .backdrop_blur(12.0)
                 .transition(Transition::opacity()),
         )
 }
 
 fn tools(s: &App, t: &Theme, supported: bool, watching: bool) -> El {
-    let mut bar = row().key("streams-tools").gap(10.0).center_y();
+    // Over a picture nothing around the tools says what they are for, so they carry their words
+    // there. The stage header has its title and more tools to hold, and keeps to glyphs.
+    let floating = floating_tools(s);
+    let words = floating && s.window_size.0 >= NARROW_TOOLS;
+    let plain = if floating {
+        Variant::Floating
+    } else {
+        Variant::Ghost
+    };
+    let mut bar = row()
+        .key("streams-tools")
+        .gap(if floating { 4.0 } else { 10.0 })
+        .center_y();
     let watched = s.server().streaming.watched();
     if watching {
         let on = s.server().streaming.show_stats;
         bar = bar.children((watched > 0).then(|| {
-            icon_button(
+            bar_button(
                 t,
                 "stream-stats",
                 &icons::INFO,
+                words.then_some("Details"),
                 if on {
                     "Hide stream details"
                 } else {
                     "Show stream details: codec, resolution, frame rate, transport"
                 },
-                if on { Variant::Active } else { Variant::Ghost },
+                if on { Variant::Active } else { plain },
                 Some(Message::ToggleStreamStats),
             )
         }));
@@ -381,14 +430,14 @@ fn tools(s: &App, t: &Theme, supported: bool, watching: bool) -> El {
                     if current == layout {
                         Variant::Active
                     } else {
-                        Variant::Ghost
+                        plain
                     },
                     // One picture has nothing to share a grid with.
                     (pictures > 1 || layout.is_some()).then_some(Message::StreamLayout(layout)),
                 ));
             }
             let on = fullscreen(s);
-            bar = bar.child(icon_button(
+            bar = bar.child(bar_button(
                 t,
                 "fullscreen-all",
                 if on {
@@ -396,12 +445,13 @@ fn tools(s: &App, t: &Theme, supported: bool, watching: bool) -> El {
                 } else {
                     &icons::MAXIMIZE
                 },
+                words.then(|| fullscreen_words(s)),
                 if on {
                     "Leave full screen (Esc)"
                 } else {
                     "Every stream full screen, as laid out here (F)"
                 },
-                Variant::Ghost,
+                plain,
                 Some(if on {
                     Message::LeaveFullscreen
                 } else {
@@ -430,31 +480,43 @@ fn tools(s: &App, t: &Theme, supported: bool, watching: bool) -> El {
             }
         }
     }
-    let hide = s.stream_view.hide_unjoined;
-    if hide || !unwatched(s).is_empty() {
-        bar = bar.child(icon_button(
+    // Only while there are streams it would show or hide; Settings > Streaming always has it.
+    if !unwatched(s).is_empty() {
+        let hide = s.stream_view.hide_unjoined;
+        bar = bar.child(bar_button(
             t,
             "hide-unjoined",
-            if hide { &icons::EYE_OFF } else { &icons::EYE },
+            // With words it shows what pressing it does; alone, the lit glyph shows how it is.
+            if hide != words {
+                &icons::EYE_OFF
+            } else {
+                &icons::EYE
+            },
+            words.then_some(if hide {
+                "Show Unjoined"
+            } else {
+                "Hide Unjoined"
+            }),
             if hide {
                 "Show streams you haven't joined"
             } else {
                 "Hide streams you haven't joined"
             },
-            if hide {
+            if hide && !words {
                 Variant::Active
             } else {
-                Variant::Ghost
+                plain
             },
             Some(Message::HideUnjoinedStreams(!hide)),
         ));
     }
-    bar.child(icon_button(
+    bar.child(bar_button(
         t,
         "refresh-streams",
         &icons::REFRESH,
+        words.then_some("Refresh"),
         "Look for streams again",
-        Variant::Ghost,
+        plain,
         supported.then_some(Message::RefreshStreams),
     ))
 }
@@ -1814,12 +1876,13 @@ fn tile(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El {
                         .map(|chips| holds_overlays(chips.justify_center())),
                 )
                 .child(
-                    holds_overlays(controls(s, t, watch, mode, width))
-                        .key("solo-bar")
-                        .radius(radius::CARD)
-                        .fill(t.surface.alpha(0.86))
-                        .border(1.0, t.hairline)
-                        .backdrop_blur(12.0),
+                    frosted(
+                        t,
+                        holds_overlays(controls(s, t, watch, mode, width - 2.0 * STAGE_PAD)),
+                    )
+                    .key("solo-bar")
+                    .self_center()
+                    .radius(radius::CARD),
                 )
                 .transition(Transition::opacity())
         });
@@ -1865,12 +1928,12 @@ fn tile(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El {
                 own_share(s, key).map_or("You", share_title).to_owned(),
                 dot,
             )
-            .child(hide_preview_button(t, key)),
+            .child(hide_preview_button(t, key, false)),
             None => thumbnail_label(s, t, watch.stream.publisher, dot).child(mute_button(
                 s,
                 t,
                 watch,
-                Variant::Ghost,
+                Variant::Floating,
             )),
         }
     } else {
@@ -1898,16 +1961,14 @@ fn tile(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El {
             .justify_end()
             .padding(if thumbnail { 4.0 } else { 8.0 })
             .child(
-                holds_overlays(bar)
+                frosted(t, holds_overlays(bar))
                     .key("tile-bar")
+                    .self_center()
                     .radius(if thumbnail {
                         radius::CONTROL
                     } else {
                         radius::CARD
-                    })
-                    .fill(t.surface.alpha(0.86))
-                    .border(1.0, t.hairline)
-                    .backdrop_blur(12.0),
+                    }),
             )
             .transition(Transition::opacity())
     });
@@ -2117,13 +2178,14 @@ fn own_share(s: &App, key: u64) -> Option<&Status> {
 }
 
 /// Takes your own picture off the stage; the share itself runs on.
-fn hide_preview_button(t: &Theme, key: u64) -> El {
-    icon_button(
+fn hide_preview_button(t: &Theme, key: u64, words: bool) -> El {
+    bar_button(
         t,
         "hide-preview",
         &icons::EYE_OFF,
+        words.then_some(HIDE_PREVIEW),
         "Hide your preview. Your share carries on",
-        Variant::Ghost,
+        Variant::Floating,
         Some(Message::PreviewShare(Some(key), false)),
     )
 }
@@ -2156,18 +2218,23 @@ fn mute_button(s: &App, t: &Theme, watch: &Watching, variant: Variant) -> El {
 /// Evens out a stream's sound, lit while it does, or plays it as it comes. It sits beside the
 /// stream's volume and switches that stream alone; Settings > Streaming > Even out streams
 /// says how every stream starts.
-fn even_out_button(s: &App, t: &Theme, watch: &Watching) -> El {
+fn even_out_button(s: &App, t: &Theme, watch: &Watching, words: bool) -> El {
     let on = s.server().streaming.evened(&watch.stream.id);
-    icon_button(
+    bar_button(
         t,
         "stream-even-out",
         &icons::FOLD_VERTICAL,
+        words.then_some(EVEN_OUT),
         if on {
             "Evening out this stream's sound. Play it as it comes"
         } else {
             "Even out this stream's sound: quiet parts up, loud ones down"
         },
-        if on { Variant::Active } else { Variant::Ghost },
+        if on {
+            Variant::Active
+        } else {
+            Variant::Floating
+        },
         Some(Message::ToggleStreamEvenOut(watch.stream.id.clone())),
     )
 }
@@ -2177,6 +2244,22 @@ fn text_width(line: &str, points: f32) -> f32 {
     line.chars().count() as f32 * points * 0.56
 }
 
+/// The words on a large stream's bar, beside Full Screen.
+const EVEN_OUT: &str = "Even Out";
+const STOP_WATCHING: &str = "Stop Watching";
+const HIDE_PREVIEW: &str = "Hide Preview";
+/// The gap between the things on a stream's bar.
+const BAR_GAP: f32 = 8.0;
+/// Room for the volume in figures, up to 300%.
+const VOLUME_FIGURES: f32 = 34.0;
+/// The widest a large stream's name gets before it is cut short.
+const LARGE_NAME: f32 = 260.0;
+/// The widest bar over a box in the grid. Past it the name and the buttons drift apart.
+const GRID_BAR: f32 = 560.0;
+
+/// A stream's bar: who and what it is, then its sound, its size and the way out. Over a large
+/// stream it is as wide as what it holds and its buttons carry words; `width` is the most it
+/// may take. What doesn't fit gives way, the words first and the name last.
 fn controls(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El {
     let id = watch.stream.id.clone();
     let publisher = watch.stream.publisher;
@@ -2185,18 +2268,22 @@ fn controls(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El 
     let (title, subtitle) = stream_lines(s, &watch.stream);
     let audio = watch.stream.has_audio || watch.stats.audio;
     let large = matches!(mode, Mode::Stage | Mode::Solo);
+    let width = if large { width } else { width.min(GRID_BAR) };
     let hide_others = mode == Mode::Stage && others(s) > 0;
     let unfocus = mode == Mode::Stage && s.server().streaming.watching.len() > 1;
-    // The name matters more than the slider: the slider shows only where the name still fits
-    // beside it, or where a large stream leaves the name ample room anyway.
     let buttons = [audio, hide_others, unfocus, large, true]
         .into_iter()
         .filter(|on| *on)
         .count() as f32;
-    let slider_width = if large { 120.0 } else { 64.0 };
-    let name_room = width - 36.0 - buttons * (size::ICON_BUTTON + 8.0) - slider_width - 8.0;
-    let lines_width =
-        |title: &str, subtitle: &str| text_width(title, 13.0).max(text_width(subtitle, 11.0));
+    let (title_font, subtitle_font) = if large {
+        (ty::SUBTITLE, ty::SMALL)
+    } else {
+        (ty::BODY_STRONG, ty::CAPTION)
+    };
+    let (title_size, subtitle_size) = if large { (14.0, 11.5) } else { (13.0, 11.0) };
+    let lines_width = |title: &str, subtitle: &str| {
+        text_width(title, title_size).max(text_width(subtitle, subtitle_size))
+    };
     let name_width = if large {
         lines_width(&title, &subtitle)
     } else {
@@ -2212,53 +2299,84 @@ fn controls(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El 
             .fold(0.0, f32::max)
     };
     let name_wants = name_width.min(if large { 220.0 } else { 160.0 });
-    let volume_slider = audio && name_room >= name_wants;
-    // The button that evens the stream out joins the slider where the name leaves room for both,
-    // and goes first.
-    let even_out = volume_slider && name_room - (size::ICON_BUTTON + 8.0) >= name_wants;
+    // The name matters more than anything beside it. Each of these shows only where the name
+    // still fits beside it and everything before it, so the last here is the first to go.
+    let mut room = width - 36.0 - buttons * (size::ICON_BUTTON + BAR_GAP);
+    let mut fits = |wanted: bool, cost: f32| {
+        let fits = wanted && room - cost >= name_wants;
+        if fits {
+            room -= cost;
+        }
+        fits
+    };
+    let more = |words: &str| worded_width(words) - size::ICON_BUTTON;
+    let slider_width = if large { 120.0 } else { 64.0 };
+    let volume_slider = fits(audio, slider_width + BAR_GAP);
+    let even_out = fits(volume_slider, size::ICON_BUTTON + BAR_GAP);
+    // The hairlines between a large stream's name, sound, size and way out.
+    let rules = if audio { 3.0 } else { 2.0 };
+    let ruled = fits(large && even_out == audio, rules * (1.0 + BAR_GAP));
+    // The way out keeps its words longest: no glyph says it as plainly.
+    let leave = if watch.own.is_some() {
+        HIDE_PREVIEW
+    } else {
+        STOP_WATCHING
+    };
+    let leave_words = fits(ruled, more(leave));
+    let figures = fits(leave_words && audio, VOLUME_FIGURES + BAR_GAP);
+    let words = fits(
+        leave_words && figures == audio,
+        more(fullscreen_words(s)) + if audio { more(EVEN_OUT) } else { 0.0 },
+    );
+    let rule = || ruled.then(|| vertical_divider(t, 20.0));
+    let name = col()
+        .key("stream-name")
+        .min_w(0.0)
+        .gap(1.0)
+        .help(if watch.own.is_some() {
+            "Your own picture, as viewers get it. Only you see it here.".to_owned()
+        } else {
+            format!("{} · {}", watch.stream.name, publisher_name(s, publisher))
+        })
+        .child(text(title).font(title_font).color(t.text).truncate_fade())
+        .child(
+            text(if receiving {
+                subtitle
+            } else {
+                format!("{subtitle} · {}", watch.phase.label())
+            })
+            .font(subtitle_font)
+            .color(t.muted)
+            .truncate_fade(),
+        );
+    // A large stream's bar is as wide as what it holds, so its controls sit beside the name; a
+    // box in the grid has them at its trailing edge, under each other.
+    let name = if large {
+        name.max_w(LARGE_NAME)
+    } else {
+        name.grow(1.0)
+    };
     let mut bar = row()
         .key("controls")
-        .w_full()
+        .max_w(width)
         .px(10.0)
         .py(8.0)
-        .gap(8.0)
+        .gap(BAR_GAP)
         .center_y()
         .child(if receiving {
             lit_dot(t.live)
         } else {
             pulse(t.fair)
         })
-        .child(
-            col()
-                .key("stream-name")
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .help(if watch.own.is_some() {
-                    "Your own picture, as viewers get it. Only you see it here.".to_owned()
-                } else {
-                    format!("{} · {}", watch.stream.name, publisher_name(s, publisher))
-                })
-                .child(
-                    text(title)
-                        .font(ty::BODY_STRONG)
-                        .color(t.text)
-                        .truncate_fade(),
-                )
-                .child(
-                    text(if receiving {
-                        subtitle
-                    } else {
-                        format!("{subtitle} · {}", watch.phase.label())
-                    })
-                    .font(ty::CAPTION)
-                    .color(t.faint)
-                    .truncate_fade(),
-                ),
-        );
+        .child(name);
+    if !large {
+        bar = bar.w_full();
+    }
     // A share can turn its audio on after it was announced without; audio arriving counts.
     if audio {
-        bar = bar.child(mute_button(s, t, watch, Variant::Ghost));
+        bar = bar
+            .children(rule())
+            .child(mute_button(s, t, watch, Variant::Floating));
         // In a narrow box the name matters more; the large stream brings the slider back.
         if volume_slider {
             bar = bar.child(
@@ -2290,11 +2408,19 @@ fn controls(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El 
                     )),
                 ),
             );
+            if figures {
+                bar = bar.child(
+                    el().w(VOLUME_FIGURES)
+                        .a11y_hidden()
+                        .child(text(format!("{volume}%")).font(ty::NUMERIC).color(t.text)),
+                );
+            }
             if even_out {
-                bar = bar.child(even_out_button(s, t, watch));
+                bar = bar.child(even_out_button(s, t, watch, words));
             }
         }
     }
+    bar = bar.children(rule());
     if hide_others {
         let beside = s.server().streaming.strip == Strip::Beside;
         bar = bar.child(icon_button(
@@ -2306,7 +2432,7 @@ fn controls(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El 
                 &icons::PANEL_BOTTOM_CLOSE
             },
             "Hide the other streams so this one fills the pane",
-            Variant::Ghost,
+            Variant::Floating,
             Some(Message::HideOtherStreams(true)),
         ));
     }
@@ -2316,22 +2442,29 @@ fn controls(s: &App, t: &Theme, watch: &Watching, mode: Mode, width: f32) -> El 
             "unfocus",
             &icons::LAYOUT_GRID,
             "Show every stream side by side (Esc)",
-            Variant::Ghost,
+            Variant::Floating,
             Some(Message::StreamLayout(None)),
         ));
     }
     if large {
-        bar = bar.child(fullscreen_button(s, t, &id));
+        bar = bar.child(fullscreen_button(s, t, &id, words));
     }
+    bar = bar.children(rule());
     if let Some(key) = watch.own {
-        return bar.child(hide_preview_button(t, key));
+        return bar.child(hide_preview_button(t, key, leave_words));
     }
-    bar.child(icon_button(
+    bar.child(bar_button(
         t,
         "stop-watching",
-        &icons::X,
+        // With its words it is the button Stop All is; a bare square says nothing, an × does.
+        if leave_words { &icons::STOP } else { &icons::X },
+        leave_words.then_some(STOP_WATCHING),
         "Stop watching",
-        Variant::Ghost,
+        if leave_words {
+            Variant::Secondary
+        } else {
+            Variant::Floating
+        },
         Some(Message::StopWatching(Some(id))),
     ))
 }
