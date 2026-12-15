@@ -793,6 +793,25 @@ pub fn pulse(color: Color) -> El {
     })
 }
 
+/// The mark that leads a line of the window's frame, centred in the column every such mark
+/// shares (`size::LEAD`): the logo, the server's glyph, a chevron, a status dot.
+pub fn lead(mark: El) -> El {
+    el().w(size::LEAD).center().child(mark)
+}
+
+/// The handle a hidden panel leaves on the window's edge, the same on either side. It stays a
+/// hint until the pointer is near. `rest` is how strong it is until then.
+pub fn edge_handle(t: &Theme, near: bool, rest: f32) -> ([f32; 2], El) {
+    let (width, length) = if near { (4.0, 56.0) } else { (2.0, 32.0) };
+    let handle = el()
+        .size(width, length)
+        .radius(width / 2.0)
+        .fill(if near { t.muted } else { t.faint.alpha(rest) })
+        .motion(motion::QUICK)
+        .a11y_hidden();
+    ([width, length], handle)
+}
+
 /// A steady lit dot for long-lived states (a live stream, sharing).
 pub fn lit_dot(color: Color) -> El {
     el().size(8.0, 8.0).radius(4.0).fill(color).a11y_hidden()

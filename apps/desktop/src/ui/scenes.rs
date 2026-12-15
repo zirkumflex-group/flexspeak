@@ -291,6 +291,12 @@ pub const SCENES: &[Scene] = &[
     ("watching-solo-hover", watching_solo_hover),
     ("watching-solo-wide", watching_solo_wide),
     ("watching-solo-wide-light", watching_solo_wide_light),
+    ("evening", evening),
+    ("evening-light", evening_light),
+    ("evening-servers", evening_servers),
+    ("evening-narrow", evening_narrow),
+    ("evening-broad", evening_broad),
+    ("channel-tree-folded", channel_tree_folded),
     ("watching-fullscreen", watching_fullscreen),
     ("watching-others-hidden", watching_others_hidden),
     ("watching-others-hidden-hover", watching_others_hidden_hover),
@@ -665,7 +671,7 @@ fn server_reconnecting_waiting(s: &mut App) {
     });
 }
 
-/// Reconnect now, from the Connection unstable band: a new connection is on its way, and there
+/// Reconnect Now, from the Connection unstable band: a new connection is on its way, and there
 /// is nothing to explain.
 fn server_reconnecting_requested(s: &mut App) {
     server_reconnecting(s);
@@ -3237,9 +3243,13 @@ fn settings_general(s: &mut App) {
 
 /// Ten hours of a busy server, running past midnight.
 fn server_log(s: &mut App) {
+    connected(s);
+    server_log_lines(s);
+}
+
+fn server_log_lines(s: &mut App) {
     use crate::server_log::Tone;
     use chrono::{Duration, NaiveDate};
-    connected(s);
     let start = NaiveDate::from_ymd_opt(2026, 11, 8)
         .unwrap()
         .and_hms_opt(14, 16, 0)
@@ -4550,6 +4560,95 @@ fn watching_solo_wide_light(s: &mut App) {
     s.appearance.scheme = settings::ColorScheme::Light;
 }
 
+/// A usual evening, for the frame around the picture: one server whose channels are mostly empty,
+/// your share running while you watch a friend's, caffeine beside names, and the log and the chat
+/// folded away. Render at `--size 2560x1440 --scale 1` as well as at the usual size.
+fn evening(s: &mut App) {
+    watching_solo_wide(s);
+    server_log_lines(s);
+    s.log_pane.collapsed = true;
+    let now = chrono::Utc::now().timestamp();
+    s.monster.cans.push(crate::monster::Can {
+        id: 1,
+        flavour: "ultra-white".into(),
+        at: now - 7 * 3600,
+        rarity: crate::monster::Rarity::Common,
+        seed: 0,
+    });
+    s.levels.set("uid-2", vec![now - 9 * 3600]);
+    let place = |id, name: &str, members| client::Channel {
+        id,
+        name: name.into(),
+        members,
+        members_visible: true,
+        join_access: client::JoinAccess::Allowed,
+        ..client::Channel::default()
+    };
+    let own = place(
+        2,
+        "Night shift",
+        vec![
+            member(1, "Jan", true, false),
+            member(2, "Mara", false, false),
+            member(3, "Jukebox | Late night radio", false, false),
+        ],
+    );
+    s.server_mut().state.channels = vec![
+        place(1, "Lobby", vec![member(4, "Ines", false, true)]),
+        own.clone(),
+        place(3, "Gym", Vec::new()),
+        place(4, "Reading room", Vec::new()),
+        place(5, "Music", Vec::new()),
+        place(6, "AFK", Vec::new()),
+    ];
+    s.server_mut().state.current = Some(own);
+    s.server_mut().streaming.streamers.insert(2);
+    share_sources(s);
+    add_share(
+        s,
+        crate::streaming::publishing::Status {
+            key: 1,
+            source: "Main screen".into(),
+            access: crate::streaming::publishing::Access::Public,
+            viewers: vec![(2, "Mara".into(), true)],
+            ..live_share()
+        },
+    );
+}
+
+fn evening_light(s: &mut App) {
+    evening(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// The sidebar dragged as narrow as it goes, and as wide.
+fn evening_narrow(s: &mut App) {
+    evening(s);
+    s.log_pane.collapsed = false;
+    s.sidebar_width = super::sidebar_width(Some(0));
+}
+
+fn evening_broad(s: &mut App) {
+    evening(s);
+    s.log_pane.collapsed = false;
+    s.sidebar_width = super::sidebar_width(Some(u16::MAX));
+}
+
+/// Channels folded away, yours among them: each says how many people it holds.
+fn channel_tree_folded(s: &mut App) {
+    evening(s);
+    s.server_mut().collapsed_channels = [1, 2].into();
+}
+
+/// The same with a second server, whose rail then stays open at the window's edge.
+fn evening_servers(s: &mut App) {
+    evening(s);
+    let id = add_session(s, "Friday Squad", "friday.example.net");
+    if let Some(session) = s.sessions.iter_mut().find(|session| session.id == id) {
+        session.connected = true;
+    }
+}
+
 /// The stream fills the screen: no header, sidebar, chat or status bar, its bar on hover.
 fn watching_fullscreen(s: &mut App) {
     watching_solo_hover(s);
@@ -5365,6 +5464,7 @@ fn update_check_failed(s: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::super::home::{initials, tile_colour};
+    use super::super::{footer, theme};
     use super::*;
     use rune::{Env, Runtime};
 
@@ -5571,6 +5671,60 @@ mod tests {
             "Friday Squad isn't connected"
         );
         assert!(rt.find("picker-connect-0").is_none(), "Zirkumflex is");
+    }
+
+    /// The chevron lies over the channel's row, and a click on the row joins.
+    #[test]
+    fn a_channels_chevron_folds_it_without_joining() {
+        let mut rt = runtime(evening, (1280.0, 800.0));
+        settle(&mut rt);
+        let ([x, y, _, _], _) = rt.presented("channel-1").unwrap();
+        let press = |rt: &mut Runtime<App>, x: f32| {
+            let y = y + theme::size::TREE_ROW / 2.0;
+            rt.pointer_move(x, y);
+            rt.frame(1.0 / 60.0);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            settle(rt);
+        };
+        let chevron = x + theme::size::LEAD / 2.0;
+        press(&mut rt, chevron);
+        assert!(rt.state.server().collapsed_channels.contains(&1));
+        assert_eq!(rt.state.server().expected_channel, None);
+        press(&mut rt, chevron);
+        assert!(!rt.state.server().collapsed_channels.contains(&1));
+        assert_eq!(rt.state.server().expected_channel, None);
+        press(&mut rt, x + 100.0);
+        assert_eq!(rt.state.server().expected_channel, Some(1));
+    }
+
+    #[test]
+    fn the_logs_heading_folds_and_unfolds_it() {
+        let mut rt = runtime(evening, (1280.0, 800.0));
+        settle(&mut rt);
+        let folded = rt.state.log_pane.collapsed;
+        click(&mut rt, "log-fold");
+        assert_eq!(rt.state.log_pane.collapsed, !folded);
+        click(&mut rt, "log-fold");
+        assert_eq!(rt.state.log_pane.collapsed, folded);
+    }
+
+    /// A window too narrow for the sparklines drops them, and gets them back as it widens.
+    #[test]
+    fn the_status_bar_follows_the_windows_width() {
+        let mut rt = runtime(evening, (1280.0, 800.0));
+        settle(&mut rt);
+        assert!(footer::sparklines_fit(rt.state.window_size.0));
+        let wide = rt.presented("footer-Ping").unwrap().0[0];
+        rt.set_viewport((760.0, 560.0), 2.0);
+        settle(&mut rt);
+        let narrow = rt.presented("footer-Ping").unwrap().0[0];
+        assert!(narrow < wide - 60.0, "{narrow} against {wide}");
+        rt.set_viewport((1280.0, 800.0), 2.0);
+        settle(&mut rt);
+        // The readings' spring may still be a fraction of a point from its end.
+        let again = rt.presented("footer-Ping").unwrap().0[0];
+        assert!((again - wide).abs() < 0.5, "{again} against {wide}");
     }
 
     #[test]

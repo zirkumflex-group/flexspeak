@@ -1240,10 +1240,11 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         // Settings reads it for its margins. Recording it must not commit: a committing layout
         // handler would re-run layout every frame.
         .on_layout_tx(move |s: &mut App, r: [f32; 4], tx: &mut Tx| {
-            // The one width that changes the view: where the chat column docks or folds away.
+            // The widths that change the view: where the chat column docks or folds away, and
+            // where the status bar has room for its sparklines.
             let at = chat::dock_window(s);
-            let docks = |width: f32| width >= at;
-            let crossed = docks(s.window_size.0) != docks(r[2]);
+            let band = |width: f32| (width >= at, footer::sparklines_fit(width));
+            let crossed = band(s.window_size.0) != band(r[2]);
             s.window_size = (r[2], r[3]);
             s.ui.window_zoom = zoom;
             // Also when the window grew or shrank past what the interface size fits in.

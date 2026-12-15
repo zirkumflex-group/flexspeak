@@ -125,13 +125,14 @@ Last 60 s · auto-scaled · shaded band: ping variation",
     )
 }
 
-/// The status bar's connection readings, one line each: label, value, then a small sparkline.
-/// Idle time stays out; it says nothing about the connection.
+/// The status bar's connection readings, one line each: label, value, then a small sparkline
+/// where there is room for it. Idle time stays out; it says nothing about the connection.
 pub fn inline(
     t: &Theme,
     scope: &str,
     quality: usage::ConnectionUsage,
     history: &ConnectionHistory,
+    sparklines: bool,
 ) -> Vec<El> {
     let p = paint(t);
     readings(quality)
@@ -156,7 +157,7 @@ pub fn inline(
                         .color(t.reading(reading.health))
                         .a11y_hidden(),
                 )
-                .child(
+                .children(sparklines.then(|| {
                     rune::memo(
                         format!("spark-{scope}-{}", reading.short),
                         (
@@ -172,8 +173,8 @@ pub fn inline(
                     )
                     .w(SPARK_WIDTH)
                     .h(16.0)
-                    .a11y_hidden(),
-                )
+                    .a11y_hidden()
+                }))
         })
         .collect()
 }
