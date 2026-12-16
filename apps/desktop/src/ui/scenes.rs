@@ -293,6 +293,16 @@ pub const SCENES: &[Scene] = &[
     ("watching-solo-wide-light", watching_solo_wide_light),
     ("evening", evening),
     ("evening-light", evening_light),
+    ("evening-watching", evening_watching),
+    ("evening-watching-light", evening_watching_light),
+    ("evening-talking", evening_talking),
+    ("evening-game", evening_game),
+    ("evening-share-open", evening_share_open),
+    ("evening-share-open-narrow", evening_share_open_narrow),
+    ("sharing-open", sharing_open),
+    ("sharing-two-open", sharing_two_open),
+    ("evening-log", evening_log),
+    ("evening-no-log", evening_no_log),
     ("evening-servers", evening_servers),
     ("evening-narrow", evening_narrow),
     ("evening-broad", evening_broad),
@@ -2278,7 +2288,7 @@ fn member_states(s: &mut App) {
             }
         }
     }
-    // Theo turned down to 30%, which his row marks.
+    // Theo turned down to 30%, which his row doesn't show: only muting him would.
     s.user_audio.insert(
         "uid-3".into(),
         settings::UserAudio {
@@ -4619,6 +4629,101 @@ fn evening(s: &mut App) {
 fn evening_light(s: &mut App) {
     evening(s);
     s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// The evening as it looks most of the time: watching a friend's screen with your microphone
+/// muted and nothing of your own shared, so going live is one click above the voice buttons,
+/// and a music bot you turned down, which its row doesn't show, sits in the channel under a name
+/// too long for the row.
+/// Render at `--size 2560x1440 --scale 1`.
+fn evening_watching(s: &mut App) {
+    use crate::streaming::publishing::{ShareSource, SourceKind};
+    evening(s);
+    s.server_mut().streaming.sharing.shares.clear();
+    s.server_mut().muted = true;
+    s.level = 0.0;
+    s.transmitting = false;
+    for channel in &mut s.server_mut().state.channels {
+        if channel.id == 1 {
+            channel.members.clear();
+        }
+        for member in &mut channel.members {
+            if member.id == 2 {
+                member.mic_muted = true;
+            }
+        }
+    }
+    s.user_audio.insert(
+        "uid-3".into(),
+        settings::UserAudio {
+            volume_percent: 40,
+            ..settings::UserAudio::default()
+        },
+    );
+    s.ui.quick_sources = vec![ShareSource {
+        kind: SourceKind::Screen(Some(0)),
+        name: "Main screen".into(),
+    }];
+}
+
+/// The same while you talk, with your microphone's level showing.
+fn evening_talking(s: &mut App) {
+    evening_watching(s);
+    s.server_mut().muted = false;
+    s.level = 0.3;
+    s.transmitting = true;
+    s.server_mut().talking = [1].into();
+}
+
+fn evening_watching_light(s: &mut App) {
+    evening_watching(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// Your share with who watches listed under its count, as the card stays once opened.
+fn evening_share_open(s: &mut App) {
+    evening(s);
+    s.share_viewers_open = true;
+}
+
+/// The same in the narrowest sidebar, where the preview joins the list.
+fn evening_share_open_narrow(s: &mut App) {
+    evening_share_open(s);
+    s.sidebar_width = super::sidebar_width(Some(0));
+}
+
+/// Two shares with who watches listed, each under its own line.
+fn sharing_two_open(s: &mut App) {
+    sharing_two(s);
+    s.share_viewers_open = true;
+}
+
+/// A private share open on who watches, with someone asking to.
+fn sharing_open(s: &mut App) {
+    sharing(s);
+    s.share_viewers_open = true;
+}
+
+/// The same with a game running, so there are two ways to go live with one click.
+fn evening_game(s: &mut App) {
+    use crate::streaming::publishing::{ShareSource, SourceKind};
+    evening_watching(s);
+    s.ui.quick_sources.push(ShareSource {
+        kind: SourceKind::Window(2),
+        name: "Counter-Strike 2".into(),
+    });
+}
+
+/// The same with the server log open under the channels.
+fn evening_log(s: &mut App) {
+    evening_watching(s);
+    s.log_pane.collapsed = false;
+}
+
+/// Nothing in the log yet, so the sidebar has no log under the channels.
+fn evening_no_log(s: &mut App) {
+    evening_watching(s);
+    s.server_mut().log = Default::default();
 }
 
 /// The sidebar dragged as narrow as it goes, and as wide.

@@ -1036,6 +1036,10 @@ fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -
             if all { Variant::Ghost } else { Variant::Active },
             Some(Message::ToggleSubscribeAll),
         ));
+    // One hairline parts the channels from the foot of the sidebar: the log's splitter while
+    // the log shows, otherwise the voice bar's own.
+    let log = server_log(s, cx, t, k);
+    let ruled = log.is_none();
     pane(t)
         .key("sidebar")
         .w(f32::from(s.sidebar_width))
@@ -1058,8 +1062,8 @@ fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -
                 )),
         )
         .children(selection_bar(s, t))
-        .children(server_log(s, cx, t, k))
-        .child(voice_controls(s, t))
+        .children(log)
+        .child(voice_controls(s, t, ruled))
 }
 
 /// The hairline between the sidebar and the stage, which drags to resize the sidebar; a
@@ -1655,7 +1659,9 @@ fn selection_bar(s: &App, t: &Theme) -> Option<El> {
     )
 }
 
-fn voice_controls(s: &App, t: &Theme) -> El {
+/// The foot of the sidebar: your shares, going live, the voice buttons and your microphone's
+/// level. `ruled` draws the hairline over it, for when no log stands between it and the channels.
+fn voice_controls(s: &App, t: &Theme, ruled: bool) -> El {
     let enabled = s.server().connected && !s.loopback && !s.server().stopping;
     // Deafening keeps the microphone off, but the mute button still changes your own mute,
     // which is what you get back once you undeafen. The icon shows what is sent: nothing.
@@ -1693,22 +1699,14 @@ fn voice_controls(s: &App, t: &Theme) -> El {
             Some(off) => struck(t, off, &icons::STRIKE, 16.0),
             None => icon(glyph, 16.0).color(t.text).a11y_hidden(),
         };
-        let mut button = dock_button(icon_button_with(
+        controls = controls.child(dock_button(icon_button_with(
             t,
             key,
             glyph,
             label,
             Variant::Secondary,
             on.then_some(message),
-        ));
-        // How loud you are sits on the microphone's own button, and only while it is on.
-        if key == "mute" && off.is_none() {
-            button = button.child(
-                el().pin(Some(8.0), None, Some(8.0), Some(3.0))
-                    .child(meter(t, "mic-level", s.microphone_meter_level(), t.good).h(3.0)),
-            );
-        }
-        controls = controls.child(button);
+        )));
     }
     controls = controls
         .child(dock_button(share_button(s, t)))
@@ -1722,8 +1720,9 @@ fn voice_controls(s: &App, t: &Theme) -> El {
             Variant::Hangup,
             (!s.server().stopping).then_some(Message::Stop),
         )));
-    // The foot of the sidebar, under a hairline across it: what you send, then the buttons. No
-    // frames inside, so it reads as one place rather than a stack of boxes.
+    // What you send, then the buttons, with no frames inside, so it reads as one place rather
+    // than a stack of boxes. Your microphone's meter runs under the whole row, its track always
+    // there so nothing moves when you mute: it fills while you are heard.
     let mut panel = col()
         .w_full()
         .px(size::EDGE)
@@ -1732,18 +1731,21 @@ fn voice_controls(s: &App, t: &Theme) -> El {
         .gap(10.0);
     for share in &s.server().streaming.sharing.shares {
         let narrow = s.sidebar_width < super::SIDEBAR_WIDTH;
-        panel = panel.child(streams::share_card(t, share, narrow));
+        panel = panel.child(streams::share_card(t, share, narrow, s.share_viewers_open));
     }
+    let voice = col().w_full().gap(8.0).child(controls).child(meter(
+        t,
+        "mic-level",
+        s.microphone_meter_level(),
+        t.good,
+    ));
     col()
         .key("voice")
         .w_full()
-        .child(divider(t))
-        .child(panel.children(quick_share(s, t)).child(controls))
+        .children(ruled.then(|| divider(t)))
+        .child(panel.children(quick_share(s, t)).child(voice))
 }
 
-/// One click to go live while other streams fill the pane, which offers the same itself when
-/// it is empty: your main screen, then the game you're playing. Plain until you are live;
-/// the live colour belongs to streams that are running.
 /// The microphone button's tooltip: why it is on or off, what a click does with its global
 /// key, and how you talk in push-to-talk or voice activation.
 fn microphone_help(s: &App, deafened_open: bool) -> String {
@@ -1791,6 +1793,9 @@ fn with_key(mut help: String, key: &str) -> String {
     help
 }
 
+/// One click to go live while other streams fill the pane, which offers the same itself when
+/// it is empty: your main screen, then the game you're playing. Plain until you are live;
+/// the live colour belongs to streams that are running.
 fn quick_share(s: &App, t: &Theme) -> Option<El> {
     let sources = streams::quick_sources(s);
     if sources.is_empty() || !streams::on_stage(s) {
@@ -1942,6 +1947,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                         .is_some_and(|drag| drag.ids.contains(&member.id)),
                     s.is_streaming(member),
                     s.user_audio(&member.uid).muted,
+                    // The row's tooltip names the volume you set.
                     s.user_audio(&member.uid).volume_percent,
                     private_unread(s, member),
                 )
@@ -2344,16 +2350,10 @@ fn member_row(s: &App, t: &Theme, member: &client::Member, current: bool, step: 
         entry = entry
             .child(chat::badge(t, unread, t.private).help("Private messages you haven't read"));
     }
-    let audio = s.user_audio(&member.uid);
-    if !member.is_self && !audio.muted && !member.uid.is_empty() && audio.volume_percent != 100 {
-        let help = format!("Volume {}% · set by you", audio.volume_percent);
-        entry = entry.child(
-            el().help(help.clone())
-                .label(help)
-                .child(icon(&icons::VOLUME_2, 13.0).color(t.faint)),
-        );
-    }
-    if !member.is_self && audio.muted {
+    // A volume you set for someone stays off the row, in their tooltip only: it changes nothing
+    // about them, and a speaker at the end of the row read as a channel's. Muting them does
+    // show, since then you hear nothing.
+    if !member.is_self && s.user_audio(&member.uid).muted {
         entry = entry.child(
             el().help("Muted by you")
                 .label("Muted by you")
