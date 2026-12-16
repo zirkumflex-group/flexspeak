@@ -211,6 +211,8 @@ struct App {
     footer_hidden: bool,
     /// The server log's size; saved when a resize ends or it folds, like `footer_hidden`.
     log_pane: settings::LogPane,
+    /// Whether your share's card lists who watches; saved when toggled, like `footer_hidden`.
+    share_viewers_open: bool,
     /// The connected sidebar's width in points; saved when a resize ends.
     sidebar_width: u16,
     /// Saved straight to settings when changed, like `footer_hidden`.
@@ -1549,6 +1551,8 @@ enum Message {
     ToggleLog,
     /// A resize of the server log ended: keep its size.
     SaveLogPane,
+    /// Lists who watches your shares under their count, or folds the list away.
+    ToggleShareViewers,
     SaveSidebarWidth,
     SharePreview(
         streaming::publishing::ShareSource,
@@ -1926,6 +1930,7 @@ impl App {
             hide_system_clients: Arc::new(AtomicBool::new(true)),
             footer_hidden: false,
             log_pane: settings::LogPane::default(),
+            share_viewers_open: false,
             sidebar_width: ui::SIDEBAR_WIDTH,
             appearance: settings::Appearance::default(),
             user_audio: BTreeMap::new(),
@@ -3621,6 +3626,7 @@ impl App {
         self.keybind_draft = saved.keybinds;
         self.footer_hidden = saved.footer_hidden;
         self.log_pane = saved.log_pane;
+        self.share_viewers_open = saved.share_viewers_open;
         self.sidebar_width = ui::sidebar_width(saved.sidebar_width);
         self.updater.auto_download = saved.auto_download_updates;
         self.appearance = saved.appearance;
@@ -3685,6 +3691,7 @@ impl App {
             output_device_name: self.output.as_ref().map(|device| device.name.clone()),
             footer_hidden: self.footer_hidden,
             log_pane: self.log_pane,
+            share_viewers_open: self.share_viewers_open,
             sidebar_width: (self.sidebar_width != ui::SIDEBAR_WIDTH).then_some(self.sidebar_width),
             collapsed_channels: self
                 .saved
@@ -3820,6 +3827,15 @@ impl App {
                 }
             },
             "The folded channels apply for now but were not saved",
+        );
+    }
+
+    /// Lists who watches your shares, or folds the list back to the count, and stores that.
+    fn set_share_viewers_open(&mut self, open: bool) {
+        self.share_viewers_open = open;
+        self.save_preference(
+            |saved| saved.share_viewers_open = open,
+            "Who watches your share shows for now but the choice was not saved",
         );
     }
 
@@ -6627,6 +6643,9 @@ impl App {
                 self.save_log_pane();
             }
             Message::SaveLogPane => self.save_log_pane(),
+            Message::ToggleShareViewers => {
+                self.set_share_viewers_open(!self.share_viewers_open);
+            }
             Message::SaveSidebarWidth => {
                 let width = (self.sidebar_width != ui::SIDEBAR_WIDTH).then_some(self.sidebar_width);
                 self.save_preference(
@@ -9889,6 +9908,26 @@ mod tests {
         assert!(restarted.footer_hidden);
         let _ = restarted.update(Message::ToggleFooter);
         assert!(!settings::load(&path).unwrap().unwrap().footer_hidden);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn who_watches_your_share_stays_open_across_a_restart() {
+        let (mut app, root) = setup_fixture("share-viewers");
+        let path = root.join("settings.json");
+        settings::save(&path, &settings::Settings::default()).unwrap();
+        app.load_settings(path.clone());
+        assert!(
+            !app.share_viewers_open,
+            "a share starts with its count alone"
+        );
+        let _ = app.update(Message::ToggleShareViewers);
+        assert!(settings::load(&path).unwrap().unwrap().share_viewers_open);
+        let (mut restarted, _) = setup_fixture("share-viewers-restart");
+        restarted.load_settings(path.clone());
+        assert!(restarted.share_viewers_open);
+        let _ = restarted.update(Message::ToggleShareViewers);
+        assert!(!settings::load(&path).unwrap().unwrap().share_viewers_open);
         std::fs::remove_dir_all(root).unwrap();
     }
 

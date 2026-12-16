@@ -99,6 +99,10 @@ pub struct Settings {
     /// The server log's height under the channel list, and whether it is folded away.
     #[serde(skip_serializing_if = "LogPane::is_default")]
     pub log_pane: LogPane,
+    /// Your share in the sidebar lists who watches under its count, as it was left; it starts
+    /// with the count alone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub share_viewers_open: bool,
     /// The sidebar's width in points, when dragged away from the usual 260.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidebar_width: Option<u16>,
@@ -794,6 +798,7 @@ impl Default for Settings {
             output_device_name: None,
             footer_hidden: false,
             log_pane: LogPane::default(),
+            share_viewers_open: false,
             sidebar_width: None,
             collapsed_channels: BTreeMap::new(),
             auto_download_updates: true,
@@ -1331,6 +1336,7 @@ mod tests {
                 height: 200,
                 collapsed: true,
             },
+            share_viewers_open: true,
             collapsed_channels: BTreeMap::from([("voice.example".into(), BTreeSet::from([4]))]),
             streaming: Streaming {
                 hardware_av1: true,
@@ -1351,6 +1357,7 @@ mod tests {
             "window",
             "sidebar",
             "log_pane",
+            "share_viewers",
             "collapsed",
             "streaming",
             "skip_install",
@@ -1372,6 +1379,7 @@ mod tests {
         assert_eq!(here.window, before.window);
         assert_eq!(here.sidebar_width, before.sidebar_width);
         assert_eq!(here.log_pane, before.log_pane);
+        assert!(here.share_viewers_open);
         assert_eq!(here.collapsed_channels, before.collapsed_channels);
         assert_eq!(here.streaming, before.streaming);
         assert!(here.skip_install_prompt);
