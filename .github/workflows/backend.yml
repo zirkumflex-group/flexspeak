@@ -1,14 +1,12 @@
 name: Backend
 
 # The backend (packages/backend) and the contract it shares with the app (packages/api).
-# Not a required check, so it runs only when one of them changes.
+# "Backend passed" is meant to be a required check, so pull requests have no paths filter: a
+# filtered-out PR would never report it and could not merge (as in ci.yml). The changes job
+# decides whether there is anything to check; when there isn't, the other jobs are skipped and
+# "Backend passed" succeeds. Pushes to main keep the filter, because publish follows them.
 on:
   pull_request:
-    paths:
-      - packages/backend/**
-      - packages/api/**
-      - .dockerignore
-      - .github/workflows/backend.yml
   push:
     branches: [main]
     paths:
@@ -25,8 +23,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Whether this pull request touches the backend: the same paths as the push filter above. On a
+  # pull request the checkout is the merge commit, so its first parent is the base branch. A push
+  # to main only gets here through that filter.
+  changes:
+    name: Backend changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      backend: ${{ steps.diff.outputs.backend }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != pull_request ] || ! git diff --quiet HEAD^1 HEAD -- \
+            packages/backend packages/api .dockerignore .github/workflows/backend.yml; then
+            echo "backend=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "backend=false" >> "$GITHUB_OUTPUT"
+          fi
+
   check:
     name: Lint and test
+    needs: [changes]
+    if: needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -52,7 +78,8 @@ jobs:
   # built once.
   image:
     name: Docker image
-    if: github.event_name == 'pull_request'
+    needs: [changes]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -69,6 +96,25 @@ jobs:
           done
           docker logs backend
           exit 1
+
+  # The one status check to require: its name stays the same whether or not the backend changed.
+  # Skipped jobs pass only when the changes job found nothing to check.
+  passed:
+    name: Backend passed
+    needs: [changes, check, image]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          CHECK: ${{ needs.check.result }}
+          IMAGE: ${{ needs.image.result }}
+          EXPECTED: ${{ needs.changes.outputs.backend == 'true' && 'success' || 'skipped' }}
+        run: |
+          echo "Changes: $CHANGES, lint and test: $CHECK, image: $IMAGE (expected $EXPECTED)"
+          [ "$CHANGES" = success ] && [ "$CHECK" = "$EXPECTED" ] && [ "$IMAGE" = "$EXPECTED" ]
 
   # Every push to main that changes the backend (the paths above) publishes its image, after
   # the checks pass and the image it built starts. Hosts running packages/backend/deploy/compose.yaml pick up
