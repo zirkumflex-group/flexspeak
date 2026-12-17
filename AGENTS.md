@@ -10,19 +10,18 @@
 
 ## UI changes
 
-When a change adds, removes or alters visible UI, show the result inline in the thread before finishing: render every affected screen and state with `cargo run --release --locked --features tooling -- --snap <file>.png --scene <name>` (`--list-scenes` names them, and a new state gets a new scene; shipped builds leave the tooling out), then embed each PNG in your reply with Markdown image syntax and an absolute path. Done means each changed state is visible in the thread, including one that was removed from the UI.
+When a change alters visible UI, render each changed state with `--snap` (a new state gets a new scene; the app is a GUI-subsystem exe, so start a built one with `Start-Process -Wait` or it returns before the PNG exists) and embed the PNGs in your reply: done means every changed or removed state is visible in the thread. The PR gets the same shots plus before shots from `main`; [`docs/pr-screenshots.md`](docs/pr-screenshots.md) has the steps (they go on the `pr-screenshots` branch, never the PR branch, so `main` stays free of images).
 
-The PR carries the same screenshots, in a `## Screenshots` section of its description: one image per changed state, captioned with the scene name, plus a before shot (rendered from `main`) for a state that changed or was removed. Push the PNGs to the `pr-screenshots` branch in a folder named after the PR branch, never to the PR branch itself, so they stay out of `main`:
+## Working on this PC
 
-```sh
-wt=$(mktemp -d) && git worktree add --detach "$wt" && cd "$wt"
-git fetch origin pr-screenshots && git switch pr-screenshots || git switch --orphan pr-screenshots
-mkdir -p "<pr-branch>" && cp /path/to/*.png "<pr-branch>/"
-git add . && git commit -m "Screenshots for <pr-branch>" && git push origin pr-screenshots
-cd - && git worktree remove "$wt"
-```
+These hold for the maintainer's Windows machine, where most agent work runs; none of it shows in the code.
 
-Embed each by its raw URL: `![<scene>](https://raw.githubusercontent.com/zirkumflex-group/flexspeak/pr-screenshots/<pr-branch>/<file>.png)`. When the UI changes again during review, push the new shots under new file names, since GitHub caches images by URL, and update the section.
+- Builds need `CMAKE_POLICY_VERSION_MINIMUM=3.5` and the crt-static RUSTFLAGS; [`docs/development.md`](docs/development.md#building) has both. In a worktree under `.claude/worktrees` or `~/.t3/worktrees`, set `CARGO_TARGET_DIR` to a short path such as `C:\fs-target`, because the prebuilt libwebrtc headers pass Windows' 260-character path limit and webrtc-sys fails with missing absl headers. A running Flexspeak locks `target/release/flexspeak.exe`; rename it aside to build without closing it.
+- The vendored jitter-buffer tests are not in CI: after editing `vendor/tsclientlib`, run `cargo test --release --features audio --lib audio::` in that folder. CI's `cargo fmt --check` covers the vendored crates too, so fix every `Diff in` there by hand; "Incorrect newline style" lines come only from the local CRLF checkout.
+- `cargo fmt` on Windows can churn line endings in `vendor/tsclientlib`, and discarding that churn with `git checkout --` or `git restore` also discards any uncommitted edit there (it wiped a jitter-buffer change once), so leave it unstaged and stage your paths explicitly instead.
+- The user's own client is usually running, and Flexspeak is single-instance. Ask before closing it. Restart it through the desktop's shell (ShellExecute on the desktop window's `Shell.Application`), because anything started from an agent's shell, even with `Start-Process` or `explorer.exe`, stays in the agent's process job and dies when the agent's session ends.
+- Any test that plays sound on the real speakers stays at or below 2% of full scale and under 1 s, and say beforehand that it will play; a 30% tone was far too loud.
+- The live backend and the update mirror run on the maintainer's server, pinned to a commit, and don't update themselves from this repository. Their deploy steps are kept on that server. Change nothing there without the user's go-ahead in the current conversation.
 
 ## Changelog
 

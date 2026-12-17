@@ -6,6 +6,10 @@ The interface is built with [Rune](https://github.com/anomalyco/rune) and rune-k
 
 Flexspeak should read as a desktop app, not a web page: compact controls, flat grouped surfaces, labels beside their controls, and effects only where they carry state. The page title lives in the header, never repeated as a heading in the page.
 
+It keeps TeamSpeak's identity, because that is what its people know: the channel tree with people under their channels is the heart of the window, and the main pane is the stream display, since most evenings are spent streaming. Member tiles or a Discord-style "room" don't belong in the main pane. Judge a new idea by whether it makes the tree read better or makes going live and watching faster. In the tree, colour means state (see Layout), and a stream watched alone gets its whole picture, with no frame, caption or header taking room from it.
+
+Avoid the patterns that make an interface look generated: floating rounded cards with even gaps, boxes inside boxes, stat tiles, badge pills, icon-tile empty states with fine print, and section labels that repeat what is plain. Prefer panels edge to edge with one hairline between them, headings, plain tables and list rows.
+
 ## Surfaces
 
 Every token comes from one of ten palettes: five themes (Flexspeak, Grove, Ocean, Ember, Iris), each light and dark, chosen in Settings › Color Scheme and Themes. `Theme::new(name, dark)` builds one; views take the current one from `ui::theme(s)` and never name colours themselves. Themes change the tinted neutrals and the accent; status, live and chart colours are shared, with darker variants for light palettes. Hover, press and track overlays use `wash(alpha)`, which is white on dark palettes and black on light ones, and wells use `recess`.
