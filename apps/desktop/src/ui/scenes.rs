@@ -410,6 +410,7 @@ pub const SCENES: &[Scene] = &[
     ("chat-hidden-private", chat_hidden_private),
     ("chat-hidden-settings", chat_hidden_settings),
     ("chat-hidden-fullscreen", chat_hidden_fullscreen),
+    ("chat-hidden-collection", chat_hidden_collection),
     ("chat-over", chat_over),
     ("chat-over-light", chat_over_light),
     ("chat-over-feed", chat_over_feed),
@@ -418,6 +419,7 @@ pub const SCENES: &[Scene] = &[
     ("chat-over-files", chat_over_files),
     ("chat-over-streams", chat_over_streams),
     ("chat-over-fullscreen", chat_over_fullscreen),
+    ("chat-over-collection", chat_over_collection),
     ("evening-chat-hidden", evening_chat_hidden),
     ("evening-chat-private", evening_chat_private),
     ("evening-chat-open", evening_chat_open),
@@ -1095,11 +1097,27 @@ fn chat_hidden_fullscreen(s: &mut App) {
     s.ui.window_fullscreen = true;
 }
 
+/// The collection takes the stream's place and the chat keeps its own: a message is still one
+/// line over the pane's corner.
+fn chat_hidden_collection(s: &mut App) {
+    chat_hidden_private(s);
+    stocked(s);
+    // Stocking starts from the saved defaults, which dock the chat.
+    s.chat_options.hidden = true;
+}
+
 /// The chat's box open over the stream's corner: the last lines and the message box.
 fn chat_over(s: &mut App) {
     chat_hidden(s);
     s.ui.chat_box = true;
     s.ui.chat_input.focused = true;
+}
+
+/// The same box over the collection.
+fn chat_over_collection(s: &mut App) {
+    chat_over(s);
+    stocked(s);
+    s.chat_options.hidden = true;
 }
 
 fn chat_over_light(s: &mut App) {
