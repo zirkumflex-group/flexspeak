@@ -121,7 +121,7 @@ pub fn fullscreen(s: &App) -> bool {
 
 /// A bar that floats over a picture: nearly solid and frosted, so what it holds stays readable
 /// over anything.
-fn frosted(t: &Theme, bar: El) -> El {
+pub(super) fn frosted(t: &Theme, bar: El) -> El {
     bar.fill(t.surface.alpha(0.94))
         .border(1.0, t.hairline)
         .backdrop_blur(12.0)

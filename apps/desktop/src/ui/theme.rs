@@ -193,8 +193,6 @@ pub mod size {
 }
 
 pub mod radius {
-    /// The hidden rail's peek, floating over the window's edge.
-    pub const PANE: f32 = 12.0;
     pub const CARD: f32 = 10.0;
     pub const CONTROL: f32 = 6.0;
     pub const ROW: f32 = 6.0;

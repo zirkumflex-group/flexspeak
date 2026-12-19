@@ -45,13 +45,14 @@ pub type StreamJob = dyn FnOnce(&dyn Fn(Message)) -> Message + Send;
 /// How often the one-click share suggestions look for a game again.
 const QUICK_SOURCE_REFRESH: Duration = Duration::from_secs(15);
 
-/// The server rail while it hides behind the left edge: with one server it only needs to show
-/// when asked. Derived from when the pointer last came or went, so views stay pure.
+/// A list that hangs open while the pointer rests on what opens it, or on the list: the chat's
+/// grouped tabs and its To line. Derived from when the pointer last came or went, so views stay
+/// pure.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct RailPeek {
-    /// The pointer is over the edge strip.
+pub struct HoverList {
+    /// The pointer is over what opens it.
     strip: bool,
-    /// The pointer is over the open rail.
+    /// The pointer is over the open list.
     card: bool,
     /// Opened from the keyboard, so no pointer will close it.
     pinned: bool,
@@ -61,12 +62,12 @@ pub struct RailPeek {
     drawn: bool,
 }
 
-impl RailPeek {
-    /// Long enough that crossing the edge on the way somewhere else doesn't open it.
+impl HoverList {
+    /// Long enough that crossing it on the way somewhere else doesn't open it.
     const OPEN_AFTER: Duration = Duration::from_millis(160);
-    /// Forgives the pointer briefly slipping off the rail.
+    /// Forgives the pointer briefly slipping off the list.
     const CLOSE_AFTER: Duration = Duration::from_millis(280);
-    /// A wake just past either delay redraws the rail in its new state.
+    /// A wake just past either delay redraws the list in its new state.
     const WAKE: [Duration; 2] = [Duration::from_millis(170), Duration::from_millis(290)];
 
     fn inside(&self) -> bool {
@@ -103,7 +104,7 @@ impl RailPeek {
         }
     }
 
-    /// Whether the rail's delay has run out since the last draw.
+    /// Whether the list's delay has run out since the last draw.
     fn expired(&mut self, now: Instant) -> bool {
         let open = self.open(now);
         std::mem::replace(&mut self.drawn, open) != open
@@ -112,14 +113,19 @@ impl RailPeek {
     fn unpin(&mut self) -> bool {
         std::mem::take(&mut self.pinned)
     }
-
-    /// Holds it open, or lets it go, from the keyboard.
-    pub fn toggle_pin(&mut self) {
-        self.pinned = !self.pinned;
-    }
 }
 
-/// A message shown at the top right while the chat column is hidden.
+/// What the servers' menu hangs from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServersMenu {
+    /// The server's name, at the head of the sidebar.
+    Name,
+    /// The rail's +.
+    Rail,
+}
+
+/// A message shown while the chat column is hidden: a line over the corner of the stage, or a
+/// notice card where the stage is out of view.
 #[derive(Debug, Clone)]
 pub struct ChatToast {
     pub entry: crate::chat::Entry,
@@ -252,8 +258,8 @@ pub struct UserVolumeTarget {
 /// Interface-only state: field editors and the open picker.
 pub struct UiState {
     pub user_volume: Option<UserVolumeTarget>,
-    /// The rail's + is open, listing saved servers to connect to.
-    pub server_picker: bool,
+    /// The servers' menu is open, and what it hangs from.
+    pub servers_menu: Option<ServersMenu>,
     pub address: TextEdit,
     pub nickname: TextEdit,
     pub password: TextEdit,
@@ -301,9 +307,11 @@ pub struct UiState {
     pub channel_menu: Option<(u64, rune::PointerPress)>,
     /// The context menu's Move submenu is open.
     pub move_menu: bool,
-    pub rail_peek: RailPeek,
-    /// The chat column while it hides behind the right edge, as the rail does behind the left.
-    pub chat_peek: RailPeek,
+    /// The hidden chat's box is open over the stage. It stays until it is closed: a press on
+    /// the stream leaves it be.
+    pub chat_box: bool,
+    /// The box's list of conversations is open (Tabs).
+    pub chat_box_menu: bool,
     pub chat_input: TextEdit,
     /// A message line's menu is open: the line's id, and where it was right-clicked.
     pub chat_line_menu: Option<(u64, rune::PointerPress)>,
@@ -312,14 +320,14 @@ pub struct UiState {
     /// Where the side-by-side bar and its tabs lie, to find tabs scrolled out of sight.
     pub chat_strip: ChatStrip,
     pub chat_toast: Option<ChatToast>,
-    /// The pointer is over the pop-up, which keeps it up.
+    /// The pointer is over the new message, which keeps it up.
     pub chat_toast_hover: bool,
     /// The chat was asked back while "hide while watching" had it hidden; lasts until the
     /// streams end.
     pub chat_over_stream: bool,
     /// The lists that open under the pointer in the chat column: the channel group, the people
     /// group, and the message box's choice of where to send (`chat::List`).
-    pub chat_lists: [RailPeek; 3],
+    pub chat_lists: [HoverList; 3],
     /// Clear History was pressed once and waits for the press that confirms it.
     pub chat_clear_armed: bool,
     /// Files are being dragged over the chat, to send there.
@@ -386,7 +394,7 @@ pub struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         Self {
-            server_picker: false,
+            servers_menu: None,
             address: TextEdit::new(""),
             nickname: TextEdit::new(""),
             password: TextEdit::new("").secure(),
@@ -417,8 +425,8 @@ impl Default for UiState {
             rail_menu: None,
             channel_menu: None,
             move_menu: false,
-            rail_peek: RailPeek::default(),
-            chat_peek: RailPeek::default(),
+            chat_box: false,
+            chat_box_menu: false,
             chat_input: TextEdit::new(""),
             chat_line_menu: None,
             chat_back: false,
@@ -466,10 +474,9 @@ impl Default for UiState {
 }
 
 impl UiState {
-    /// Whether the hidden chat column is peeking over the stage: the pointer is on its handle or
-    /// on it, or its message box is being typed in.
-    pub fn chat_peek_open(&self, now: Instant) -> bool {
-        self.chat_peek.open(now) || self.chat_input.focused
+    /// Whether the hidden chat's box is open over the stage.
+    pub fn chat_box_open(&self) -> bool {
+        self.chat_box
     }
 }
 
@@ -932,8 +939,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if !s.server().streaming.active() {
         s.ui.chat_over_stream = false;
     }
-    if s.ui.chat_peek.expired(now) {
-        s.chat_seen();
+    // The box is the hidden chat's: docked, or with nobody to write to, there is none.
+    if s.ui.chat_box && (s.chat_docked() || !s.live()) {
+        s.ui.chat_box = false;
         changed = true;
     }
     for list in &mut s.ui.chat_lists {
@@ -972,7 +980,6 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if synced.fresh && !unseen {
         tx.wake_after(Duration::ZERO);
     }
-    changed |= s.ui.rail_peek.expired(now);
     // Back on screen, one frame shows everything that changed meanwhile.
     (changed && !unseen) || appeared
 }
@@ -1015,6 +1022,25 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         dispatch(s, tx, Message::LogSearch(false));
         return true;
     }
+    // Escape closes a list of the chat's held open from the keyboard.
+    if key.key == rune::Key::Escape
+        && s.ui
+            .chat_lists
+            .iter_mut()
+            .fold(false, |any, list| list.unpin() | any)
+    {
+        return true;
+    }
+    // Then it puts the chat's box away: it lies over the stream, full screen or not.
+    if key.key == rune::Key::Escape
+        && s.settings_page.is_none()
+        && s.onboarding.is_none()
+        && !s.chat_docked()
+        && s.ui.chat_box_open()
+    {
+        dispatch(s, tx, Message::ChatBox(false));
+        return true;
+    }
     // Escape brings a full-screen stream back into the window before anything else.
     if key.key == rune::Key::Escape && s.ui.fullscreen.is_some() && s.settings_page.is_none() {
         dispatch(s, tx, Message::LeaveFullscreen);
@@ -1035,20 +1061,6 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             Message::LeaveFullscreen
         };
         dispatch(s, tx, message);
-        return true;
-    }
-    if key.key == rune::Key::Escape && s.ui.rail_peek.unpin() {
-        return true;
-    }
-    if key.key == rune::Key::Escape && s.ui.chat_peek.unpin() {
-        return true;
-    }
-    if key.key == rune::Key::Escape
-        && s.ui
-            .chat_lists
-            .iter_mut()
-            .fold(false, |any, list| list.unpin() | any)
-    {
         return true;
     }
     // ⇧⌘C hides the chat column or brings it back.

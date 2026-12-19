@@ -1751,7 +1751,7 @@ fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
                     form_row(
                         t,
                         "Show new messages",
-                        Some("A pop-up at the top right for 5 seconds."),
+                        Some("One line over the corner of the stream for 5 seconds. Press it to answer."),
                         switch(
                             "chat-popups",
                             "Show new messages",
@@ -1772,7 +1772,7 @@ fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
                     form_row(
                         t,
                         "Only private messages",
-                        Some("Channel and server messages just light the dot."),
+                        Some("Channel and server messages just light the dot on the chat button."),
                         switch(
                             "chat-popups-private",
                             "Only private messages",
@@ -1793,7 +1793,7 @@ fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
                     form_row(
                         t,
                         "Hide chat while watching a stream",
-                        Some("Folds it to the edge while a stream is on the stage."),
+                        Some("The stream gets the room, and the chat opens over its corner."),
                         switch(
                             "chat-hide-watching",
                             "Hide chat while watching a stream",
@@ -1814,9 +1814,9 @@ fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
         .note(group_note(
             t,
             if cfg!(target_os = "macos") {
-                "Hide the chat with the button at its top right or ⇧⌘C. A handle on the window's right edge brings it back."
+                "Hide the chat with the button at its top right or ⇧⌘C. The chat button in the title bar then opens it over the corner of the stream, and docks it again from there."
             } else {
-                "Hide the chat with the button at its top right or Ctrl+Shift+C. A handle on the window's right edge brings it back."
+                "Hide the chat with the button at its top right or Ctrl+Shift+C. The chat button in the title bar then opens it over the corner of the stream, and docks it again from there."
             },
         )),
     ]
