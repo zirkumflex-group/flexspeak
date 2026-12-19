@@ -1487,9 +1487,6 @@ enum Message {
     SwitchServer(hub::SessionId),
     /// Ends one server's connection, or cancels it while it's still connecting.
     StopServer(hub::SessionId),
-    /// The rail's + opens the list of saved servers to connect to, then closes.
-    OpenServerPicker,
-    CloseServerPicker,
     AddServer,
     EditServer(usize),
     ServerAutoConnect(usize, bool),
@@ -1802,6 +1799,8 @@ enum Message {
     CancelSetup,
     /// Text chat: writing, sending, and what the chat column shows.
     Chat(chat::Action),
+    /// Opens the hidden chat's box over the stage and holds it there, or puts it away.
+    ChatBox(bool),
 }
 
 /// "a", "a and b", "a, b and c".
@@ -2262,7 +2261,7 @@ impl App {
         self.ui.groups_menu = None;
         self.ui.drag = None;
         self.ui.tile_drag = None;
-        self.ui.server_picker = false;
+        self.ui.servers_menu = None;
         let new = self.server_mut();
         apply_stream_view(&mut new.streaming, view);
         new.streaming.others_hidden = others_hidden;
@@ -5999,7 +5998,7 @@ impl App {
                     .arrive_in
                     .take()
                     .or_else(|| default_channel.map(|channel| (channel, String::new())));
-                self.ui.server_picker = false;
+                self.ui.servers_menu = None;
                 self.password = self
                     .server_passwords
                     .get(&address)
@@ -6031,7 +6030,7 @@ impl App {
                 return task;
             }
             Message::AddServer => {
-                self.ui.server_picker = false;
+                self.ui.servers_menu = None;
                 if self.onboarding.is_none() {
                     let alone = self.settings_page.is_none();
                     if alone {
@@ -6197,13 +6196,6 @@ impl App {
                     self.activate(Some(id));
                 }
             }
-            Message::OpenServerPicker => {
-                if self.onboarding.is_none() && !self.loopback {
-                    self.ui.rail_peek = ui::RailPeek::default();
-                    self.ui.server_picker = true;
-                }
-            }
-            Message::CloseServerPicker => self.ui.server_picker = false,
             Message::Mute => self.toggle_mute(),
             Message::Deafen => self.toggle_deafen(),
             Message::Join(id) => {
@@ -6523,6 +6515,13 @@ impl App {
             }
             Message::Appearance(appearance) => self.set_appearance(appearance),
             Message::Chat(action) => return self.chat_action(action),
+            Message::ChatBox(open) => {
+                if open && self.live() && !self.chat_docked() {
+                    self.chat_box_show();
+                } else {
+                    self.chat_box_hide();
+                }
+            }
             Message::OpenSettingsFolder => self.open_settings_folder(),
             Message::OpenUserVolume(id) => {
                 if let Some(member) = self.find_member(id).filter(|m| !m.uid.is_empty()) {
@@ -7904,7 +7903,7 @@ impl App {
         let file = session.staged.add(source.clone(), name.clone(), size)?;
         session.chat.attached.push(file);
         if self.active == Some(id) {
-            self.ui.chat_input.focused = self.chat_showing(Instant::now());
+            self.ui.chat_input.focused = self.chat_showing();
         }
         if chat_preview::Kind::of(&name) != chat_preview::Kind::Image {
             return Ok(Task::none());
@@ -8381,7 +8380,7 @@ impl App {
     }
 
     // ---- text chat ----
-    /// Whether the chat column is docked beside the stage, rather than behind the window's edge.
+    /// Whether the chat column is docked beside the stage, rather than hidden behind its button.
     fn chat_docked(&self) -> bool {
         !self.chat_options.hidden
             && self.window_size.0 >= ui::chat_dock_window(self)
@@ -8390,23 +8389,24 @@ impl App {
                 && !self.ui.chat_over_stream)
     }
 
-    /// Whether the chat is on screen right now: docked, or peeking over the stage.
-    fn chat_showing(&self, now: Instant) -> bool {
+    /// Whether the chat is on screen right now: docked, or open over the stage.
+    fn chat_showing(&self) -> bool {
         self.live()
             // In the background, a message waits as unread for you to come back.
             && self.window_focused
             && !self.window_hidden
-            && self.tab == Tab::Home
+            // The collection takes the stage and leaves the chat where it is.
+            && self.tab != Tab::Statistics
             && self.onboarding.is_none()
             // Settings covers it.
             && self.settings_page.is_none()
-            && (self.chat_docked() || self.ui.chat_peek_open(now))
+            && (self.chat_docked() || self.ui.chat_box_open())
     }
 
     /// Clears the unread counts of what the chat has on screen, and its pop-up.
     fn chat_seen(&mut self) {
         // Read back, the lines below wait under the "new messages" control.
-        if self.chat_showing(Instant::now()) && !self.ui.chat_back {
+        if self.chat_showing() && !self.ui.chat_back {
             let layout = self.chat_options.layout;
             self.server_mut().chat.mark_seen(layout);
             self.ui.chat_toast = None;
@@ -8421,7 +8421,7 @@ impl App {
         let now = Instant::now();
         let (layout, options) = (self.chat_options.layout, self.chat_options);
         let active = self.active == Some(id);
-        let showing = active && self.chat_showing(now);
+        let showing = active && self.chat_showing();
         let back = self.ui.chat_back;
         // A private message is for you alone, and so is a line that names you: in the
         // background they sound and flash the taskbar. Other channel and server messages only
@@ -8500,6 +8500,26 @@ impl App {
             .open(chat::Scope::Private(key), &name, park);
         self.chat_reveal();
         self.chat_seen();
+        self.chat_focus();
+    }
+
+    /// Brings the stage back into view for a message answered from its notice: out of Settings,
+    /// and off a page that has no stage.
+    fn chat_come_back(&mut self) {
+        if self.settings_page.is_some() {
+            self.close_settings();
+        }
+        if self.tab == Tab::Statistics {
+            let _ = self.update(Message::ShowTab(Tab::Home));
+        }
+    }
+
+    /// Puts the caret in the message box. Where the column isn't docked, that opens the chat's
+    /// box over the stage.
+    fn chat_focus(&mut self) {
+        if !self.chat_docked() {
+            self.ui.chat_box = true;
+        }
         self.ui.chat_input.focused = true;
     }
 
@@ -8533,6 +8553,38 @@ impl App {
         if self.chat_options.hide_while_watching && self.server().streaming.watched() > 0 {
             self.ui.chat_over_stream = true;
         }
+    }
+
+    /// Opens the hidden chat's box over the stage and holds it there, ready to type in. Tabs
+    /// show one conversation at a time, so it opens on one with something unread, a private one
+    /// first, unless the open one has some itself.
+    fn chat_box_show(&mut self) {
+        let chat = &self.server().chat;
+        if self.chat_options.layout == chat::Layout::Tabs
+            && !chat.everything
+            && chat.unread(&chat.target) == 0
+        {
+            let waiting = chat
+                .peers
+                .iter()
+                .map(|peer| chat::Scope::Private(peer.key.clone()))
+                .chain([chat::Scope::Channel, chat::Scope::Server])
+                .find(|scope| chat.unread(scope) > 0);
+            if let Some(scope) = waiting {
+                self.chat_open(scope);
+            }
+        }
+        self.ui.chat_box = true;
+        self.ui.chat_input.focused = true;
+        self.chat_seen();
+    }
+
+    /// Puts the chat's box away: neither held open nor kept up by its message box.
+    fn chat_box_hide(&mut self) {
+        self.ui.chat_box = false;
+        self.ui.chat_box_menu = false;
+        self.ui.chat_input.focused = false;
+        self.ui.chat_lists = Default::default();
     }
 
     /// Changes a chat setting and stores only that. Setup keeps it for its own save.
@@ -8621,7 +8673,7 @@ impl App {
             Action::Target(scope) => {
                 self.chat_open(scope);
                 self.chat_seen();
-                self.ui.chat_input.focused = self.chat_showing(Instant::now());
+                self.ui.chat_input.focused = self.chat_showing();
             }
             Action::Filter(filter) => {
                 self.server_mut().chat.filter = filter;
@@ -8644,7 +8696,7 @@ impl App {
                     _ => String::new(),
                 };
                 self.server_mut().chat.aim(scope, &name);
-                self.ui.chat_input.focused = self.chat_showing(Instant::now());
+                self.ui.chat_input.focused = self.chat_showing();
             }
             Action::Message(id) => {
                 if let Some(member) = self.find_member(id).filter(|member| !member.is_self) {
@@ -8715,28 +8767,33 @@ impl App {
                             ..self.chat_options
                         });
                     }
-                    // Or the message box would hold the column open as a peek.
-                    self.ui.chat_input.focused = false;
-                    self.ui.chat_peek = ui::RailPeek::default();
-                    self.ui.chat_lists = Default::default();
+                    // Or the message box would hold the chat open over the stage.
+                    self.chat_box_hide();
                 } else if self.window_size.0 < ui::chat_dock_window(self) {
-                    // No room to dock: hold the peek open instead, or let it go.
-                    self.ui.chat_peek.toggle_pin();
+                    // No room to dock: the box over the stage opens instead, or goes.
+                    if self.ui.chat_box_open() {
+                        self.chat_box_hide();
+                    } else {
+                        self.chat_box_show();
+                    }
                 } else {
                     self.chat_reveal();
+                    self.ui.chat_box = false;
                 }
                 self.chat_seen();
             }
             Action::Open(scope) => {
+                self.chat_come_back();
                 self.chat_open(scope);
                 self.chat_reveal();
                 self.chat_seen();
-                self.ui.chat_input.focused = true;
+                self.chat_focus();
             }
             Action::Reply(scope) => {
-                // The focused message box holds the column open over the stage.
+                // Answered where it showed: in the box over the stage, on that conversation.
+                self.chat_come_back();
                 self.chat_open(scope);
-                self.ui.chat_input.focused = true;
+                self.chat_focus();
                 self.chat_seen();
             }
             Action::DismissToast => self.ui.chat_toast = None,
@@ -13205,7 +13262,7 @@ mod tests {
         let id = app.active.unwrap();
         let mara = chat::Scope::Private("uid-2".into());
         let _ = app.update(Message::WindowFocus(false));
-        assert!(!app.chat_showing(Instant::now()));
+        assert!(!app.chat_showing());
         let _ = app.update(Message::Backend(
             id,
             chat_event(chat::Scope::Channel, "Theo", "back", false),
@@ -13223,7 +13280,7 @@ mod tests {
         assert!(app.played_sounds.contains(&sounds::Sound::PrivateMessage));
         // Back in front, the conversation on screen is read.
         let _ = app.update(Message::WindowFocus(true));
-        assert!(app.chat_showing(Instant::now()));
+        assert!(app.chat_showing());
         assert_eq!(app.server().chat.unread(&chat::Scope::Channel), 0);
         app.played_sounds.clear();
         let _ = app.update(Message::Backend(
@@ -13233,7 +13290,7 @@ mod tests {
         assert!(app.played_sounds.is_empty(), "In front, the chat shows it");
         // Hidden in the tray counts as the background too.
         app.window_hidden = true;
-        assert!(!app.chat_showing(Instant::now()));
+        assert!(!app.chat_showing());
     }
 
     #[test]
@@ -13279,7 +13336,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_chat_pops_messages_up_and_lights_its_handle() {
+    fn a_hidden_chat_shows_messages_and_lights_its_button() {
         let (mut app, _commands) = session_fixture();
         let id = app.active.unwrap();
         let mara = chat::Scope::Private("uid-2".into());
@@ -13314,9 +13371,10 @@ mod tests {
             chat_event(mara.clone(), "Mara", "psst", false),
         ));
         assert_eq!(app.ui.chat_toast.as_ref().unwrap().entry.scope, mara);
-        // Reply peeks the column on that conversation with the box ready.
+        // Reply opens the chat over the stage on that conversation, ready to type.
         let _ = app.update(Message::Chat(chat::Action::Reply(mara.clone())));
         assert!(app.ui.chat_toast.is_none() && app.ui.chat_input.focused);
+        assert!(app.ui.chat_box_open());
         assert!(app.chat_options.hidden, "A reply doesn't dock the column");
         assert_eq!(app.server().chat.target, mara);
         assert_eq!(app.server().chat.unread(&mara), 0);
@@ -13545,12 +13603,15 @@ mod tests {
         assert!(saved.chat.hidden);
         let _ = app.update(Message::Chat(chat::Action::Toggle));
         assert!(!settings::load(&path).unwrap().unwrap().chat.hidden);
-        // Too narrow to dock: the column peeks instead, and the choice stays as saved.
+        // Too narrow to dock: the chat opens over the stage instead, and the choice stays as
+        // saved.
         app.window_size = (crate::MIN_SIZE.0, 600.0);
         assert!(!app.chat_docked());
         let _ = app.update(Message::Chat(chat::Action::Toggle));
-        assert!(app.ui.chat_peek_open(Instant::now()));
+        assert!(app.ui.chat_box && app.ui.chat_box_open());
         assert!(!settings::load(&path).unwrap().unwrap().chat.hidden);
+        let _ = app.update(Message::Chat(chat::Action::Toggle));
+        assert!(!app.ui.chat_box_open(), "and goes again");
         let _ = std::fs::remove_dir_all(root);
     }
 }

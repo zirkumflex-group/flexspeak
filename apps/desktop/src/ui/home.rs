@@ -7,20 +7,23 @@ use rune::{
     Cx, Drag, El, GrowthSpec, Phase, PointerPress, ScrollSpec, Span, Transition, Tx, col, el, icon,
     rich, row, text,
 };
-use rune_kit::{Kit, MenuItem, TextInput, context_menu};
+use rune_kit::{Kit, Menu, MenuItem, Placement, TextInput, context_menu};
 
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{
-    Variant, body, button, card, divider, edge_handle, faint, heading, icon_button,
-    icon_button_with, lead, lit_dot, meter, muted, overline, pulse, scroll_page, struck,
-    vertical_divider,
+    Variant, body, button, card, divider, faint, heading, icon_button, icon_button_with, lead,
+    lit_dot, meter, muted, overline, pulse, scroll_page, struck, vertical_divider,
 };
-use super::{RailPeek, chat, dispatch, footer, icons, members, monster, send, statistics, streams};
+use super::{
+    ServersMenu, chat, dispatch, footer, icons, members, monster, send, statistics, streams,
+};
 use crate::{App, Message, Tab, client, usage};
 
 pub fn normal(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
     // Full screen, the streams are all there is: no header, sidebar, chat or status bar.
     if streams::fullscreen(s) {
+        // A message still shows over the picture's corner, and is answered there.
+        chat::over(s, t, k, layer, 0.0);
         // On black, as the monitor's own edge is, so the gaps between streams don't light up
         // in a light palette.
         return pane(t)
@@ -128,7 +131,12 @@ fn header(s: &App, cx: &mut Cx<App>, t: &Theme, _k: &Kit) -> El {
         .child(lead(mark).mr(gap - size::GAP))
         .child(text(title).font(ty::HEADING).color(ink).truncate());
     bar = bar.child(el().grow(1.0));
-    // The Monster page leads the buttons on the right, a page of its own like Statistics.
+    // While the chat column is hidden its button leads the others: it opens the chat over the
+    // stage's corner.
+    if stage_window(s) && !s.chat_docked() {
+        bar = bar.child(chat::title_button(s, t));
+    }
+    // The Monster page comes next, a page of its own like Statistics.
     let monster = s.tab == Tab::Monster;
     bar = bar.child(icon_button(
         t,
@@ -195,8 +203,20 @@ fn server_window(s: &App) -> bool {
             .any(|session| session.connected || session.reconnecting)
 }
 
-/// Whether the rail stands open at the window's left edge: beside a first connect, and once
-/// there are two servers to switch between. With one it waits behind the edge.
+/// Whether a server's window with its stage is up: connected or coming back, on Home or the
+/// collection.
+pub(super) fn stage_window(s: &App) -> bool {
+    let session = s.server();
+    server_window(s) && (session.connected || session.reconnecting) && s.tab != Tab::Statistics
+}
+
+/// Whether that stage is in view, with neither Settings nor setup over it.
+pub(super) fn stage_showing(s: &App) -> bool {
+    stage_window(s) && s.settings_page.is_none() && s.onboarding.is_none()
+}
+
+/// Whether the rail stands at the window's left edge: beside a first connect, and once there
+/// are two servers to switch between. With one, the server's name in the sidebar has the rest.
 fn rail_shown(s: &App) -> bool {
     let connecting = !s.server().connected && !s.server().reconnecting;
     s.tab != Tab::Statistics && server_window(s) && (connecting || s.rail_sessions().count() > 1)
@@ -204,6 +224,7 @@ fn rail_shown(s: &App) -> bool {
 
 fn home(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
     rail_menu(s, k, layer);
+    servers_overlay(s, k, layer);
     // A server coming back from a dropped connection keeps its window: only a first connect
     // shows the connecting pane.
     if server_window(s) {
@@ -216,16 +237,14 @@ fn home(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> E
                 .child(vertical_rule(t))
                 .child(pane(t).grow(1.0).min_w(0.0).child(connecting_pane(s, t)));
         }
-        // One server has nothing to switch between, so the rail waits behind the edge.
+        // One server has nothing to switch between, so there is no rail: its name in the
+        // sidebar lists the others.
         let hidden = s.rail_sessions().count() < 2;
-        if hidden {
-            rail_edge(s, t, k, layer);
-        }
-        // The chat column docks beside the stage, or waits behind the right edge as the rail
-        // does behind the left.
+        // The chat column docks beside the stage; hidden, the chat lives over the stage's
+        // corner.
         let chat = chat::column(s, t, k, layer);
         if chat.is_none() {
-            chat::edge(s, t, k, layer);
+            chat::over(s, t, k, layer, size::FOOTER);
         }
         let window = row()
             .w_full()
@@ -859,20 +878,30 @@ fn server_rail(s: &App, t: &Theme, k: &Kit) -> El {
         )
         .child(
             row().w_full().center().child(
-                el().key("rail-add")
-                    .role("button")
-                    .label("Connect to another server")
-                    .help("Connect to another server")
-                    .size(RAIL_TILE, RAIL_TILE)
-                    .radius(RAIL_TILE / 2.0)
-                    .center()
-                    .fill(t.surface)
-                    .border(1.0, t.hairline)
-                    .focusable(true)
-                    .cursor(rune::Cursor::Pointer)
-                    .hover(t.wash(0.08))
-                    .on_press(send(Message::OpenServerPicker))
-                    .child(icon(&icons::PLUS, 18.0).color(t.muted).a11y_hidden()),
+                Menu::new(SERVERS_RAIL)
+                    .open(s.ui.servers_menu == Some(ServersMenu::Rail))
+                    .trigger(
+                        el().key("rail-add")
+                            .role("button")
+                            .label("Connect to another server")
+                            .help("Connect to another server")
+                            .size(RAIL_TILE, RAIL_TILE)
+                            .radius(RAIL_TILE / 2.0)
+                            .center()
+                            .fill(t.surface)
+                            .border(1.0, t.hairline)
+                            .focusable(true)
+                            .cursor(rune::Cursor::Pointer)
+                            .hover(t.wash(0.08))
+                            .on_press(|s: &mut App| {
+                                s.ui.servers_menu = match s.ui.servers_menu {
+                                    Some(ServersMenu::Rail) => None,
+                                    _ => Some(ServersMenu::Rail),
+                                };
+                            })
+                            .child(icon(&icons::PLUS, 18.0).color(t.muted).a11y_hidden()),
+                    )
+                    .build_trigger(k),
             ),
         );
     col()
@@ -882,70 +911,182 @@ fn server_rail(s: &App, t: &Theme, k: &Kit) -> El {
         .child(scroll_page(k, "rail-scroll", tiles))
 }
 
-/// Reaches into the sidebar's empty padding, since Windows keeps the outer 8 pt for resizing, and
-/// stops short of the chevrons, which fold channels and the log.
-const RAIL_EDGE: f32 = 15.0;
-/// The tile, its status icons, the divider and the +, with the rail's own padding.
-const RAIL_PEEK_HEIGHT: f32 = 154.0;
+/// The servers' menu under the server's name, and beside the rail's +.
+const SERVERS: &str = "servers";
+const SERVERS_RAIL: &str = "servers-rail";
 
-/// The rail while hidden: a handle on the window's edge that opens it on hover.
-fn rail_edge(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
-    let peek = s.ui.rail_peek;
-    let open = peek.open(Instant::now()) || s.ui.rail_menu.is_some();
-    let near = peek.inside();
-    let height = (s.window_size.1 - size::HEADER - size::FOOTER).max(80.0);
-    // A handle, not a status light: it stays quiet while people talk, and at rest it is only
-    // a hint, so it doesn't read as a mark on the window's edge.
-    let ([_, length], handle) = edge_handle(t, near, 0.5);
-    let mut strip = el()
-        .key("rail-edge")
-        .role("button")
-        .label("Show servers")
-        .help("Show servers")
-        .absolute(0.0, size::HEADER)
-        .size(RAIL_EDGE, height)
-        .focusable(true)
-        .cursor(rune::Cursor::Pointer)
-        .on_hover_change(|s: &mut App, inside, tx: &mut Tx| {
-            s.ui.rail_peek
-                .hover(Instant::now(), |peek| peek.strip = inside);
-            RailPeek::WAKE
-                .into_iter()
-                .for_each(|wake| tx.wake_after(wake));
+/// A server's round initials at a menu row's size, in the hue its rail tile has.
+fn server_tile(name: &str, size: f32) -> El {
+    el().size(size, size)
+        .radius(size / 2.0)
+        .center()
+        .fill(tile_colour(name))
+        .child(
+            text(initials(name))
+                .font(rune::TextStyle::new((size * 0.44).round(), 650.0))
+                .color(rune::Color::WHITE),
+        )
+        .a11y_hidden()
+}
+
+/// What the servers' menu lists: under the name, the ones you are on while there are several,
+/// to switch between (`joined`; the rail's + stands beside their tiles); the saved ones, which
+/// a press connects to; and the way to add one.
+fn servers_menu(s: &App, key: &str, joined: bool) -> Menu {
+    let mut menu = Menu::new(key)
+        .label("Servers")
+        .min_width(220.0)
+        .on_close(|s: &mut App| s.ui.servers_menu = None);
+    let pick = |item: MenuItem, message: Message| {
+        item.on_select_tx(move |s: &mut App, tx: &mut Tx| {
+            s.ui.servers_menu = None;
+            dispatch(s, tx, message.clone());
         })
-        .on_press(|s: &mut App| s.ui.rail_peek.press());
-    if !open {
-        strip = strip.child(el().absolute(2.0, (height - length) / 2.0).child(handle));
+    };
+    let several = joined && s.rail_sessions().count() > 1;
+    for session in s.rail_sessions().filter(|_| several) {
+        let name = session.title().to_owned();
+        let active = s.active == Some(session.id);
+        let unread = session.chat.unread_private();
+        let mut item = MenuItem::new(name.clone())
+            .key(format!("servers-on-{}", session.id.0))
+            .lead(server_tile(&name, size::LEAD))
+            .checked(active);
+        if unread > 0 && !active {
+            item = item.badge(unread.min(99).to_string());
+        }
+        menu = menu.item(pick(item, Message::SwitchServer(session.id)));
     }
-    layer.push(strip);
-    if open {
-        layer.push(
-            col()
-                .key("rail-peek")
-                // Opens where the pointer already is, level with the handle.
-                .absolute(INSET, size::HEADER + (height - RAIL_PEEK_HEIGHT) / 2.0)
-                .w(RAIL)
-                .h(RAIL_PEEK_HEIGHT)
-                .radius(radius::PANE)
-                .fill(t.raised)
-                .border(1.0, t.hairline)
-                .box_shadow(super::theme::shadow(
-                    0.0,
-                    8.0,
-                    24.0,
-                    rune::Color::BLACK.alpha(0.4),
-                ))
-                .transition(rune::Transition::opacity().combined(rune::Transition::scale(0.98)))
-                .on_hover_change(|s: &mut App, inside, tx: &mut Tx| {
-                    s.ui.rail_peek
-                        .hover(Instant::now(), |peek| peek.card = inside);
-                    RailPeek::WAKE
-                        .into_iter()
-                        .for_each(|wake| tx.wake_after(wake));
-                })
-                .child(server_rail(s, t, k)),
+    let saved: Vec<_> = s
+        .servers
+        .iter()
+        .enumerate()
+        .filter(|(_, server)| s.session_at(&server.address).is_none())
+        .collect();
+    if several && !saved.is_empty() {
+        menu = menu.separator();
+    }
+    let rows = several || !saved.is_empty();
+    // One connection is asked for at a time.
+    let busy = s.permissions.pending.is_some();
+    for (index, server) in saved {
+        let name = server.title().to_owned();
+        let mut item = MenuItem::new(name.clone())
+            .key(format!("servers-saved-{index}"))
+            .lead(server_tile(&name, size::LEAD).opacity(0.75))
+            .shortcut("Connect")
+            .disabled(busy);
+        // A named server's address is its tooltip: the row has room for the name only.
+        if !server.name.trim().is_empty() {
+            item = item.help(server.address.clone());
+        }
+        menu = menu.item(pick(item, Message::Connect(index)));
+    }
+    if rows {
+        menu = menu.separator();
+    }
+    menu.item(pick(
+        MenuItem::new("Add Server…")
+            .key("servers-add")
+            .icon(&icons::PLUS),
+        Message::AddServer,
+    ))
+}
+
+/// The open servers' menu: hanging under the sidebar's first row, as wide as its rows, or
+/// beside the rail's +.
+fn servers_overlay(s: &App, k: &Kit, layer: &mut Vec<El>) {
+    match s.ui.servers_menu {
+        Some(ServersMenu::Name) => {
+            // Until the row has been laid out, where it stands with nothing above the window.
+            let left = if rail_shown(s) { RAIL + 1.0 } else { 0.0 };
+            let [x, y, wide, tall] = rune::memo::layout("server-root").unwrap_or([
+                left,
+                size::HEADER + 1.0,
+                f32::from(s.sidebar_width),
+                size::PANEL_HEADER,
+            ]);
+            let wide = (wide - 2.0 * INSET).max(200.0);
+            servers_menu(s, SERVERS, true)
+                .open(true)
+                .at(x + INSET, y + tall - 4.0)
+                .min_width(wide)
+                .max_width(wide)
+                .build_overlay(k, layer);
+        }
+        Some(ServersMenu::Rail) => servers_menu(s, SERVERS_RAIL, false)
+            .open(true)
+            .placement(Placement::RightStart)
+            .gutter(10.0)
+            .build_overlay(k, layer),
+        None => {}
+    }
+}
+
+/// The server's name at the head of the sidebar, which is also where the servers are: pressed,
+/// it lists the saved ones to connect to and, with several joined, the others to switch to. A
+/// right-click has this server's own menu, as its tile in the rail has.
+fn server_name(s: &App, t: &Theme, k: &Kit, name: String) -> El {
+    let open = s.ui.servers_menu == Some(ServersMenu::Name);
+    let id = s.server().id;
+    let mut switch = row()
+        .key("server-switch")
+        .role("button")
+        .label(format!("{name}, servers"))
+        .help("Switch server or connect to another")
+        .expanded(open)
+        .shrink()
+        .min_w(0.0)
+        .h(size::CONTROL)
+        .ml(-6.0)
+        .px(6.0)
+        .gap(5.0)
+        .center_y()
+        .radius(radius::ROW)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.wash(0.05))
+        .press(t.wash(0.09))
+        .on_press(|s: &mut App| {
+            s.ui.servers_menu = match s.ui.servers_menu {
+                Some(ServersMenu::Name) => None,
+                _ => Some(ServersMenu::Name),
+            };
+        })
+        .on_secondary_press(move |s: &mut App, point: PointerPress, _: &mut Tx| {
+            s.ui.rail_menu = Some((id, point));
+        })
+        .child(
+            text(name)
+                .font(ty::SERVER)
+                .color(t.text)
+                .truncate_fade()
+                .min_w(0.0),
+        )
+        .child(
+            icon(&icons::CHEVRON_DOWN, 12.0)
+                .color(if open { t.text } else { t.faint })
+                .a11y_hidden(),
         );
+    if open {
+        switch = switch.fill(t.wash(0.07));
     }
+    // Only as wide as the name: the rest of the row is not the button.
+    row()
+        .grow(1.0)
+        .min_w(0.0)
+        .center_y()
+        .child(
+            Menu::new(SERVERS)
+                .open(open)
+                .at(0.0, 0.0)
+                .trigger(switch)
+                .build_trigger(k)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(el().grow(1.0))
 }
 
 /// The main pane while the server on screen is still connecting or reconnecting.
@@ -989,8 +1130,9 @@ fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -
     let name = s.server().state.server.clone();
     // The tree's root, as TeamSpeak draws it: the server's glyph in the column of the chevrons,
     // its name over the channels' own glyphs and one step above their names, and how many people
-    // are on it. No tile: the rail owns those, and with one server there is nothing to tell
-    // apart. As tall as the stage's and the chat's headers, so the three names share a line.
+    // are on it. The name is also where the servers are: it opens their list. No tile: the rail
+    // owns those, and with one server there is nothing to tell apart. As tall as the stage's
+    // and the chat's headers, so the three names share a line.
     let online: usize = s
         .server()
         .state
@@ -1008,14 +1150,7 @@ fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -
         .child(
             lead(icon(&icons::SERVER, 15.0).color(t.muted).a11y_hidden()).mr(size::LEAD_GAP - 6.0),
         )
-        .child(
-            text(name)
-                .font(ty::SERVER)
-                .color(t.text)
-                .truncate_fade()
-                .grow(1.0)
-                .min_w(0.0),
-        )
+        .child(server_name(s, t, k, name))
         // Only while every channel is in view: otherwise the count would be your own channel's.
         .children((all && online > 0).then(|| {
             text(format!("{online} online"))

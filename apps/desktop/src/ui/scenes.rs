@@ -18,10 +18,10 @@ pub const SCENES: &[Scene] = &[
     ("setup", setup),
     ("devices", devices),
     ("servers", servers_rail),
-    ("rail-edge", rail_edge),
-    ("rail-edge-hover", rail_edge_hover),
-    ("rail-edge-open", rail_edge_open),
-    ("rail-edge-talking", rail_edge_talking),
+    ("server-switch", server_switch),
+    ("server-switch-two", server_switch_two),
+    ("server-switch-light", server_switch_light),
+    ("server-switch-narrow", server_switch_narrow),
     ("servers-poked", servers_poked),
     ("servers-switched", servers_switched),
     ("servers-connecting", servers_connecting),
@@ -37,7 +37,7 @@ pub const SCENES: &[Scene] = &[
     ),
     ("server-unstable", server_unstable),
     ("server-unstable-severe", server_unstable_severe),
-    ("servers-picker", servers_picker),
+    ("servers-add", servers_add),
     ("setup-ts6-offer", setup_ts6_offer),
     ("setup-ts6-server", setup_ts6_server),
     ("setup-ts6-devices", setup_ts6_devices),
@@ -406,11 +406,22 @@ pub const SCENES: &[Scene] = &[
     ("chat-tabs-stream", chat_tabs_stream),
     ("chat-feed-stream", chat_feed_stream),
     ("chat-hidden", chat_hidden),
-    ("chat-hidden-hover", chat_hidden_hover),
     ("chat-hidden-message", chat_hidden_message),
     ("chat-hidden-private", chat_hidden_private),
-    ("chat-peek", chat_peek),
-    ("chat-peek-feed", chat_peek_feed),
+    ("chat-hidden-settings", chat_hidden_settings),
+    ("chat-hidden-fullscreen", chat_hidden_fullscreen),
+    ("chat-over", chat_over),
+    ("chat-over-light", chat_over_light),
+    ("chat-over-feed", chat_over_feed),
+    ("chat-over-switch", chat_over_switch),
+    ("chat-over-to", chat_over_to),
+    ("chat-over-files", chat_over_files),
+    ("chat-over-streams", chat_over_streams),
+    ("chat-over-fullscreen", chat_over_fullscreen),
+    ("evening-chat-hidden", evening_chat_hidden),
+    ("evening-chat-private", evening_chat_private),
+    ("evening-chat-open", evening_chat_open),
+    ("evening-server-switch", evening_server_switch),
     ("chat-pokes-tabs", chat_pokes_tabs),
     ("chat-pokes-feed", chat_pokes_feed),
     ("chat-servers", chat_servers),
@@ -591,27 +602,32 @@ fn servers(s: &mut App) -> [hub::SessionId; 3] {
     [raid, work, friends]
 }
 
-/// One server: the rail waits behind the left edge.
-fn rail_edge(s: &mut App) {
+/// One server has no rail: its name in the sidebar opens the servers, the saved ones to
+/// connect to and the way to add one.
+fn server_switch(s: &mut App) {
     connected_quiet(s);
     s.server_mut().talking.clear();
+    s.ui.servers_menu = Some(super::ServersMenu::Name);
 }
 
-fn rail_edge_hover(s: &mut App) {
-    rail_edge(s);
-    s.ui.rail_peek.strip = true;
-    // Still waiting out the delay however long the capture takes.
-    s.ui.rail_peek.changed = Some(Instant::now() + std::time::Duration::from_secs(3600));
+/// On two servers the rail stands, and the name lists both above the saved ones.
+fn server_switch_two(s: &mut App) {
+    server_switch(s);
+    let friday = another_server(s, "Friday Squad", "voice.friday.gg:9988");
+    if let Some(session) = s.session_mut(friday) {
+        session.muted = true;
+    }
 }
 
-fn rail_edge_open(s: &mut App) {
-    connected_quiet(s);
-    s.ui.rail_peek.pinned = true;
+fn server_switch_light(s: &mut App) {
+    server_switch(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
-fn rail_edge_talking(s: &mut App) {
-    connected_quiet(s);
-    s.server_mut().talking = [2].into();
+/// The narrowest sidebar: the list is as wide as its rows.
+fn server_switch_narrow(s: &mut App) {
+    server_switch(s);
+    s.sidebar_width = super::sidebar_width(Some(0));
 }
 
 fn servers_rail(s: &mut App) {
@@ -711,9 +727,10 @@ fn server_unstable_severe(s: &mut App) {
     s.server_mut().connection_usage.server_silent_seconds = Some(18);
 }
 
-fn servers_picker(s: &mut App) {
+/// The rail's +: the saved servers you aren't on, beside it.
+fn servers_add(s: &mut App) {
     servers(s);
-    s.ui.server_picker = true;
+    s.ui.servers_menu = Some(super::ServersMenu::Rail);
 }
 
 /// A line of chat at a fixed time, so previews don't change with the clock. Someone the tree
@@ -1020,18 +1037,11 @@ fn chat_feed_stream(s: &mut App) {
     s.server_mut().chat.mark_seen(chat::Layout::Feed);
 }
 
-/// The column behind the right edge: a handle like the rail's, and nothing over the picture.
+/// The column hidden: nothing over the picture, and the chat's button in the title bar.
 fn chat_hidden(s: &mut App) {
     chat_tabs_stream(s);
     s.chat_options.hidden = true;
     s.server_mut().chat.mark_seen(chat::Layout::Feed);
-}
-
-fn chat_hidden_hover(s: &mut App) {
-    chat_hidden(s);
-    s.ui.chat_peek.strip = true;
-    // Still waiting out the delay however long the capture takes.
-    s.ui.chat_peek.changed = Some(Instant::now() + Duration::from_secs(3600));
 }
 
 fn chat_toast(s: &mut App, entry: chat::Entry) {
@@ -1042,7 +1052,7 @@ fn chat_toast(s: &mut App, entry: chat::Entry) {
     });
 }
 
-/// A channel message while hidden: the pop-up, and a blue dot on the handle.
+/// A channel message while hidden: one line over the stream's corner, and a dot on the button.
 fn chat_hidden_message(s: &mut App) {
     chat_hidden(s);
     let entry = say(
@@ -1057,7 +1067,7 @@ fn chat_hidden_message(s: &mut App) {
     chat_toast(s, entry);
 }
 
-/// A private one: violet edge on the pop-up, violet dot, and Mara marked in the tree.
+/// A private one: violet edge on the line, its count on the button, and Mara marked in the tree.
 fn chat_hidden_private(s: &mut App) {
     chat_hidden(s);
     let entry = say(
@@ -1072,15 +1082,107 @@ fn chat_hidden_private(s: &mut App) {
     chat_toast(s, entry);
 }
 
-/// The pointer on the handle: the chat peeks over the stream.
-fn chat_peek(s: &mut App) {
-    chat_hidden(s);
-    s.ui.chat_peek.pinned = true;
+/// Settings covers the stage, so a message that arrives then is a notice card.
+fn chat_hidden_settings(s: &mut App) {
+    chat_hidden_private(s);
+    s.settings_page = Some(SettingsPage::Sounds);
 }
 
-fn chat_peek_feed(s: &mut App) {
-    chat_peek(s);
+/// Full screen, a message still shows over the picture's corner.
+fn chat_hidden_fullscreen(s: &mut App) {
+    chat_hidden_private(s);
+    s.ui.fullscreen = Some(s.server().streaming.arrangement());
+    s.ui.window_fullscreen = true;
+}
+
+/// The chat's box open over the stream's corner: the last lines and the message box.
+fn chat_over(s: &mut App) {
+    chat_hidden(s);
+    s.ui.chat_box = true;
+    s.ui.chat_input.focused = true;
+}
+
+fn chat_over_light(s: &mut App) {
+    chat_over(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+fn chat_over_feed(s: &mut App) {
+    chat_over(s);
     s.chat_options.layout = chat::Layout::Feed;
+}
+
+/// Tabs' conversations listed from the box's title, Mara's with a message waiting.
+fn chat_over_switch(s: &mut App) {
+    chat_over(s);
+    say(
+        s,
+        mara(),
+        false,
+        "Mara",
+        "Mara",
+        "you coming? we're about to pull",
+        "21:12",
+    );
+    s.server_mut().chat.mark_unread(&mara());
+    s.ui.chat_box_menu = true;
+}
+
+/// One Feed's box pointed at Mara, with the list of places open over it.
+fn chat_over_to(s: &mut App) {
+    chat_over_feed(s);
+    s.server_mut().chat.open(mara(), MARA.1, true);
+    s.ui.chat_lists[2].pinned = true;
+}
+
+/// A file, an opened card and the server's own words read as plain lines there, and a file
+/// waits in the message box.
+fn chat_over_files(s: &mut App) {
+    chat_over_feed(s);
+    s.server_mut().chat.add(
+        chat::Scope::Server,
+        chat::Kind::Notice,
+        false,
+        "Zirkumflex".into(),
+        String::new(),
+        "Maintenance on Sunday from 03:00 to 05:00.",
+        "21:10".into(),
+    );
+    file_line(s, "Mara", "raid-notes-week-49.pdf", 2_400_000, "21:12", 1);
+    let card = crate::monster::Unboxed {
+        rarity: crate::monster::Rarity::Legendary,
+        flavour: "Ultra Gold".into(),
+        number: 487,
+    };
+    say(
+        s,
+        chat::Scope::Channel,
+        false,
+        "Theo",
+        "Lobby",
+        &card.announcement(),
+        "21:13",
+    );
+    s.server_mut().chat.mark_seen(chat::Layout::Feed);
+    s.server_mut().files_ready = true;
+    attach(s, "boss-timers.zip", 18_200_000);
+}
+
+/// Four streams: the box keeps to the corner of the stage.
+fn chat_over_streams(s: &mut App) {
+    multiview_four(s);
+    chat_talk(s);
+    s.chat_options.hidden = true;
+    s.server_mut().chat.mark_seen(chat::Layout::Feed);
+    s.ui.chat_box = true;
+    s.ui.chat_input.focused = true;
+}
+
+/// Full screen with the box open: answered without leaving the picture.
+fn chat_over_fullscreen(s: &mut App) {
+    chat_over(s);
+    s.ui.fullscreen = Some(s.server().streaming.arrangement());
+    s.ui.window_fullscreen = true;
 }
 
 fn chat_pokes(s: &mut App) {
@@ -4675,6 +4777,61 @@ fn evening_talking(s: &mut App) {
     s.server_mut().talking = [1].into();
 }
 
+/// The evening with the chat hidden, a few lines said in the channel: nothing over the
+/// picture, and the chat's button in the title bar.
+fn evening_chat_hidden(s: &mut App) {
+    use chat::Scope;
+    evening_watching(s);
+    for (own, from, text, time) in [
+        (
+            false,
+            "Mara",
+            "stream is up, tell me if it stutters",
+            "21:04",
+        ),
+        (true, "Jan", "looks clean, 60 fps here", "21:05"),
+        (
+            false,
+            "Mara",
+            "boss notes are at https://notes.zirkumflex.io/vault",
+            "21:06",
+        ),
+        (false, "Mara", "pulling in two minutes", "21:07"),
+    ] {
+        say(s, Scope::Channel, own, from, "Night shift", text, time);
+    }
+    s.chat_options.hidden = true;
+    s.server_mut().chat.mark_seen(chat::Layout::Feed);
+}
+
+/// A private message arrives: one line over the stream's corner, its count on the button.
+fn evening_chat_private(s: &mut App) {
+    evening_chat_hidden(s);
+    let entry = say(
+        s,
+        mara(),
+        false,
+        "Mara",
+        "Mara",
+        "you coming? we're about to pull",
+        "21:12",
+    );
+    chat_toast(s, entry);
+}
+
+/// The button pressed: the last lines over the message box, in the same corner.
+fn evening_chat_open(s: &mut App) {
+    evening_chat_hidden(s);
+    s.ui.chat_box = true;
+    s.ui.chat_input.focused = true;
+}
+
+/// The server's name pressed: the saved servers, each a press from connected.
+fn evening_server_switch(s: &mut App) {
+    evening_chat_hidden(s);
+    s.ui.servers_menu = Some(super::ServersMenu::Name);
+}
+
 fn evening_watching_light(s: &mut App) {
     evening_watching(s);
     s.appearance.scheme = settings::ColorScheme::Light;
@@ -5608,7 +5765,7 @@ mod tests {
         });
     }
 
-    fn peek_at(peek: &super::super::RailPeek, base: Instant, ms: u64) -> bool {
+    fn peek_at(peek: &super::super::HoverList, base: Instant, ms: u64) -> bool {
         peek.open(base + Duration::from_millis(ms))
     }
 
@@ -5639,15 +5796,15 @@ mod tests {
     }
 
     #[test]
-    fn the_hidden_rail_opens_after_a_pause_and_forgives_a_slip() {
+    fn a_hover_list_opens_after_a_pause_and_forgives_a_slip() {
         let base = Instant::now();
         let at = |ms| base + Duration::from_millis(ms);
-        let mut peek = super::super::RailPeek::default();
+        let mut peek = super::super::HoverList::default();
         assert!(!peek.open(base));
         peek.hover(at(0), |peek| peek.strip = true);
         assert!(
             !peek_at(&peek, base, 100),
-            "crossing the edge doesn't open it"
+            "crossing what opens it doesn't open it"
         );
         assert!(peek_at(&peek, base, 200));
 
@@ -5655,7 +5812,7 @@ mod tests {
         peek.hover(at(210), |peek| peek.strip = false);
         assert!(
             peek_at(&peek, base, 2000),
-            "resting on the open rail keeps it"
+            "resting on the open list keeps it"
         );
 
         peek.hover(at(2000), |peek| peek.card = false);
@@ -5674,9 +5831,9 @@ mod tests {
     }
 
     #[test]
-    fn the_keyboard_opens_the_hidden_rail_until_pressed_again() {
+    fn the_keyboard_holds_a_hover_list_open_until_pressed_again() {
         let now = Instant::now();
-        let mut peek = super::super::RailPeek::default();
+        let mut peek = super::super::HoverList::default();
         peek.press();
         assert!(peek.open(now));
         assert!(peek.unpin());
@@ -5728,54 +5885,85 @@ mod tests {
     }
 
     #[test]
-    fn one_server_hides_the_rail_and_a_second_brings_it_back() {
+    fn one_server_has_no_rail_and_its_name_lists_the_servers() {
+        use super::super::ServersMenu;
         let mut rt = runtime(connected_quiet, (900.0, 790.0));
         settle(&mut rt);
-        assert!(rt.find("server-rail").is_none());
-        let (x, y) = rt.find("rail-edge").expect("the handle");
-        rt.poll = Some(super::super::poll);
+        assert!(
+            rt.find("server-rail").is_none(),
+            "nothing to switch between"
+        );
+        assert!(rt.find("servers-menu").is_none());
+        click(&mut rt, "server-switch");
+        assert_eq!(rt.state.ui.servers_menu, Some(ServersMenu::Name));
+        assert!(
+            rt.find("servers-saved-1").is_some(),
+            "Friday Squad isn't connected"
+        );
+        assert!(rt.find("servers-saved-0").is_none(), "Zirkumflex is");
+        let only = rt.state.active.unwrap();
+        assert!(
+            rt.find(&format!("servers-on-{}", only.0)).is_none(),
+            "one server isn't a list to switch in"
+        );
+        key(&mut rt, rune::Key::Escape, false);
+        assert!(rt.state.ui.servers_menu.is_none(), "Escape puts it away");
+        // Pressed again while open, the name closes its list.
+        click(&mut rt, "server-switch");
+        click(&mut rt, "server-switch");
+        assert!(rt.state.ui.servers_menu.is_none());
+        click(&mut rt, "server-switch");
+        click(&mut rt, "servers-add");
+        assert!(rt.state.ui.servers_menu.is_none());
+        assert!(rt.state.server_editor.is_some(), "a new server to fill in");
+
+        // A right-click has this server's own menu, as its tile in the rail would.
+        let mut rt = runtime(connected_quiet, (900.0, 790.0));
+        settle(&mut rt);
+        let (x, y) = rt.find("server-switch").unwrap();
         rt.pointer_move(x, y);
         rt.frame(1.0 / 60.0);
-        assert!(
-            rt.find("rail-peek").is_none(),
-            "not until the pause is over"
-        );
-        assert!(
-            rt.wake_deadline().is_some(),
-            "something will wake the window"
-        );
-        std::thread::sleep(Duration::from_millis(200));
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
         settle(&mut rt);
-        assert!(
-            rt.find("rail-peek").is_some(),
-            "the delay redraws by itself"
-        );
-        assert!(rt.find("rail-add").is_some(), "the + stays reachable");
+        assert_eq!(rt.state.ui.rail_menu.map(|(open, _)| open), rt.state.active);
+        assert!(rt.state.ui.servers_menu.is_none());
 
+        // With several, the rail stands and the name switches between them too.
         let mut rt = runtime(servers_rail, (900.0, 790.0));
         settle(&mut rt);
         assert!(rt.find("server-rail").is_some());
-        assert!(rt.find("rail-edge").is_none());
+        let other = rt.state.sessions[1].id;
+        click(&mut rt, "server-switch");
+        click(&mut rt, &format!("servers-on-{}", other.0));
+        assert_eq!(rt.state.active, Some(other));
+        assert!(rt.state.ui.servers_menu.is_none());
     }
 
     #[test]
     fn clicking_tiles_switches_servers_and_the_plus_offers_the_rest() {
+        use super::super::ServersMenu;
         let mut rt = runtime(servers_rail, (900.0, 790.0));
         settle(&mut rt);
         let first = rt.state.active.unwrap();
         let other = rt.state.sessions[1].id;
         click(&mut rt, &format!("rail-{}", other.0));
         assert_eq!(rt.state.active, Some(other));
-        assert_eq!(rt.state.active, Some(other));
         click(&mut rt, &format!("rail-{}", first.0));
         assert_eq!(rt.state.active, Some(first));
         click(&mut rt, "rail-add");
-        assert!(rt.state.ui.server_picker);
+        assert_eq!(rt.state.ui.servers_menu, Some(ServersMenu::Rail));
         assert!(
-            rt.find("picker-connect-1").is_some(),
+            rt.find("servers-saved-1").is_some(),
             "Friday Squad isn't connected"
         );
-        assert!(rt.find("picker-connect-0").is_none(), "Zirkumflex is");
+        assert!(rt.find("servers-saved-0").is_none(), "Zirkumflex is");
+        assert!(
+            rt.find(&format!("servers-on-{}", other.0)).is_none(),
+            "the tiles beside it switch"
+        );
+        key(&mut rt, rune::Key::Escape, false);
+        assert!(rt.state.ui.servers_menu.is_none());
     }
 
     /// The chevron lies over the channel's row, and a click on the row joins.
@@ -6725,7 +6913,7 @@ mod tests {
         let mut rt = runtime(chat_tabs, (1180.0, 790.0));
         let root = temp_settings(&mut rt, "chat-column");
         settle(&mut rt);
-        assert!(rt.find("chat").is_some() && rt.find("chat-edge").is_none());
+        assert!(rt.find("chat").is_some() && rt.find("chat-button").is_none());
         assert_eq!(rt.state.server().chat.unread(&mara()), 2);
 
         click(&mut rt, "chat-tab-uid-2");
@@ -6749,7 +6937,10 @@ mod tests {
         click(&mut rt, "chat-hide");
         assert!(rt.state.chat_options.hidden);
         assert!(rt.find("chat").is_none(), "the stage has the room");
-        assert!(rt.find("chat-edge").is_some(), "a handle stays");
+        assert!(
+            rt.find("chat-button").is_some() && rt.find("chat-over").is_none(),
+            "its button stays, in the title bar"
+        );
         assert!(
             crate::settings::load(&root.join("settings.json"))
                 .unwrap()
@@ -6758,8 +6949,16 @@ mod tests {
                 .hidden,
             "saved right away"
         );
-        click(&mut rt, "chat-edge");
+        // The button opens the chat over the stage, which docks from there.
+        click(&mut rt, "chat-button");
+        assert!(rt.state.chat_options.hidden && rt.find("chat-over").is_some());
+        assert!(rt.state.ui.chat_input.focused, "ready to type");
+        click(&mut rt, "chat-button");
+        assert!(rt.find("chat-over").is_none(), "pressed again, it goes");
+        click(&mut rt, "chat-button");
+        click(&mut rt, "chat-dock");
         assert!(!rt.state.chat_options.hidden && rt.find("chat").is_some());
+        assert!(rt.find("chat-over").is_none() && rt.find("chat-button").is_none());
 
         // ⇧⌘C does the same from the keyboard.
         rt.key(rune::KeyEvent {
@@ -6776,11 +6975,35 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_window_folds_the_chat_column_to_its_handle() {
+    fn a_narrow_window_folds_the_chat_column_to_its_button() {
         let mut rt = runtime(chat_tabs, crate::MIN_SIZE);
         settle(&mut rt);
-        assert!(rt.find("chat").is_none() && rt.find("chat-edge").is_some());
+        assert!(rt.find("chat").is_none() && rt.find("chat-button").is_some());
         assert!(!rt.state.chat_options.hidden, "the choice itself stays");
+        click(&mut rt, "chat-button");
+        assert!(rt.find("chat-over").is_some());
+        assert!(rt.find("chat-dock").is_none(), "no room to dock it");
+        let ([_, y, _, tall], _) = rt.presented("chat-over").unwrap();
+        assert!(
+            y >= theme::size::HEADER && y + tall <= crate::MIN_SIZE.1 - theme::size::FOOTER,
+            "the box keeps to the stage: {y} + {tall}"
+        );
+        // ⇧⌘C can't dock here, so it opens the box and puts it away.
+        let toggle = |rt: &mut Runtime<App>| {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Command('c'),
+                mods: rune::Mods {
+                    shift: true,
+                    cmd: true,
+                    ..Default::default()
+                },
+            });
+            settle(rt);
+        };
+        toggle(&mut rt);
+        assert!(rt.find("chat-over").is_none());
+        toggle(&mut rt);
+        assert!(rt.find("chat-over").is_some());
         let mut rt = runtime(chat_tabs, (1180.0, 790.0));
         settle(&mut rt);
         assert!(rt.find("chat").is_some());
@@ -6948,29 +7171,116 @@ mod tests {
     }
 
     #[test]
-    fn a_pop_up_replies_in_a_peek_or_docks_the_chat() {
+    fn a_message_over_the_stage_is_answered_there() {
         let mut rt = runtime(chat_hidden_private, (1180.0, 790.0));
-        let root = temp_settings(&mut rt, "chat-toast");
+        let root = temp_settings(&mut rt, "chat-over");
         settle(&mut rt);
-        // A private message shows its count on the handle, not just a dot.
-        assert!(rt.find("chat-toast").is_some() && rt.find("chat-edge-count").is_some());
-        assert!(rt.find("chat-peek").is_none());
-        click(&mut rt, "chat-toast-reply");
-        assert!(rt.find("chat-toast").is_none());
+        // One line over the stage's corner, and its count on the title bar's button.
+        assert!(rt.find("chat-over-line").is_some() && rt.find("chat-button-count").is_some());
+        assert!(rt.find("chat-toast").is_none() && rt.find("chat-over").is_none());
+        click(&mut rt, "chat-over-answer");
+        assert!(rt.find("chat-over-line").is_none());
         assert!(
-            rt.find("chat-peek").is_some(),
-            "the chat peeks over the stage"
+            rt.find("chat-over").is_some(),
+            "the chat opens where it was"
         );
         assert!(rt.state.chat_options.hidden, "and stays hidden otherwise");
         assert_eq!(rt.state.server().chat.target, mara());
         assert_eq!(rt.state.server().chat.unread_private(), 0);
+        assert!(rt.state.ui.chat_input.focused, "ready to answer");
+        // Typing goes to the message, not to the stream's shortcuts.
+        key(&mut rt, rune::Key::Text("f".into()), false);
+        assert_eq!(rt.state.server().chat.draft, "f");
+        assert!(rt.state.ui.fullscreen.is_none());
+        // A press on the stream leaves the box be: only closing it puts it away.
+        click(&mut rt, "main-pane");
+        assert!(rt.find("chat-over").is_some());
+        click(&mut rt, "chat-over-close");
+        assert!(rt.find("chat-over").is_none());
+        click(&mut rt, "chat-button");
+        assert!(rt.find("chat-over").is_some());
+        key(&mut rt, rune::Key::Escape, false);
+        assert!(rt.find("chat-over").is_none(), "Escape closes it");
 
+        // A channel message leaves a dot, and its line can be put away unread.
         let mut rt = runtime(chat_hidden_message, (1180.0, 790.0));
-        let other = temp_settings(&mut rt, "chat-toast-open");
         settle(&mut rt);
+        assert!(rt.find("chat-over-line").is_some() && rt.find("chat-button-dot").is_some());
+        click(&mut rt, "chat-over-dismiss");
+        assert!(rt.find("chat-over-line").is_none() && rt.state.ui.chat_toast.is_none());
+        assert!(rt.find("chat-button-dot").is_some(), "still unread");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_box_over_the_stage_switches_conversations() {
+        let mut rt = runtime(chat_over, (1180.0, 790.0));
+        settle(&mut rt);
+        assert_eq!(rt.state.server().chat.target, chat::Scope::Channel);
+        click(&mut rt, "chat-over-switch");
+        assert!(rt.state.ui.chat_box_menu);
+        click(
+            &mut rt,
+            &format!("chat-over-pick-{}", super::super::chat::tab_key(&mara())),
+        );
+        assert!(!rt.state.ui.chat_box_menu);
+        assert_eq!(rt.state.server().chat.target, mara());
+        assert!(rt.find("chat-over").is_some(), "the box stays");
+        assert!(rt.state.ui.chat_input.focused, "ready to write there");
+        // One Feed has every conversation in one, so its box is just called Chat.
+        let mut rt = runtime(chat_over_feed, (1180.0, 790.0));
+        settle(&mut rt);
+        assert!(rt.find("chat-over").is_some() && rt.find("chat-over-switch").is_none());
+    }
+
+    #[test]
+    fn full_screen_keeps_the_chat_over_the_picture() {
+        let mut rt = runtime(chat_hidden_fullscreen, (1180.0, 790.0));
+        settle(&mut rt);
+        assert!(rt.find("header").is_none() && rt.find("chat-over-line").is_some());
+        click(&mut rt, "chat-over-answer");
+        assert!(rt.find("chat-over").is_some());
+        key(&mut rt, rune::Key::Escape, false);
+        assert!(
+            rt.find("chat-over").is_none(),
+            "Escape closes the box first"
+        );
+        assert!(
+            rt.state.ui.fullscreen.is_some(),
+            "and leaves the picture full"
+        );
+        key(&mut rt, rune::Key::Escape, false);
+        assert!(rt.state.ui.fullscreen.is_none());
+    }
+
+    #[test]
+    fn off_the_stage_a_message_is_a_notice_that_brings_the_chat_back() {
+        // Settings covers the stage: a notice card, not a line nobody would see.
+        let mut rt = runtime(chat_hidden_settings, (1180.0, 790.0));
+        settle(&mut rt);
+        assert!(rt.find("chat-toast").is_some() && rt.find("chat-over-line").is_none());
+
+        // Statistics has no stage either. Open Chat goes back to it and docks the column.
+        let mut rt = runtime(chat_hidden_message, (1180.0, 790.0));
+        let root = temp_settings(&mut rt, "chat-toast-open");
+        settle(&mut rt);
+        click(&mut rt, "Statistics");
+        assert!(rt.find("chat-toast").is_some() && rt.find("chat-over-line").is_none());
         click(&mut rt, "chat-toast-open");
+        assert_eq!(rt.state.tab, crate::Tab::Home);
         assert!(!rt.state.chat_options.hidden && rt.find("chat").is_some());
-        assert!(rt.find("chat-toast").is_none() && rt.find("chat-edge").is_none());
+        assert!(rt.find("chat-toast").is_none());
+
+        // Reply answers over the stage.
+        let mut rt = runtime(chat_hidden_private, (1180.0, 790.0));
+        let other = temp_settings(&mut rt, "chat-toast-reply");
+        settle(&mut rt);
+        click(&mut rt, "Statistics");
+        assert!(rt.find("chat-toast").is_some() && rt.find("chat-over-line").is_none());
+        click(&mut rt, "chat-toast-reply");
+        assert_eq!(rt.state.tab, crate::Tab::Home);
+        assert!(rt.state.chat_options.hidden && rt.find("chat-over").is_some());
+        assert_eq!(rt.state.server().chat.target, mara());
         for root in [root, other] {
             let _ = std::fs::remove_dir_all(root);
         }

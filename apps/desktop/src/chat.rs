@@ -78,9 +78,9 @@ impl Layout {
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub layout: Layout,
-    /// The column is tucked behind the window's right edge.
+    /// The column is hidden: the chat opens over the stage's corner instead.
     pub hidden: bool,
-    /// A new message pops up at the top right while the column is hidden.
+    /// A new message shows over the stage's corner while the column is hidden.
     pub popups: bool,
     /// Only private messages pop up; channel and server ones just light the dot.
     pub popups_private_only: bool,
@@ -314,11 +314,13 @@ pub enum Action {
     Narrow(Scope),
     /// Forgets every server's saved conversations. Asked twice before it happens.
     ClearHistory,
-    /// Hides the column behind the window's edge, or docks it again.
+    /// Hides the column, or docks it again. Where the window is too narrow to dock, opens the
+    /// chat over the stage or puts it away.
     Toggle,
     /// Docks the column on this conversation.
     Open(Scope),
-    /// Peeks the column on this conversation with the message box ready, from a pop-up.
+    /// Opens the chat over the stage on this conversation with the message box ready, from a
+    /// message that just arrived.
     Reply(Scope),
     DismissToast,
     Layout(Layout),

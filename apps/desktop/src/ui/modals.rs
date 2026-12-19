@@ -400,93 +400,6 @@ fn path_line(t: &Theme, label: &str, path: &std::path::Path) -> El {
         )
 }
 
-/// The rail's +: every saved server you aren't already on, each with its own Connect.
-fn server_picker(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
-    let mut list = col().w_full().gap(4.0);
-    for (index, server) in s.servers.iter().enumerate() {
-        if s.session_at(&server.address).is_some() {
-            continue;
-        }
-        let names = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(2.0)
-            .child(
-                text(server.title().to_owned())
-                    .font(ty::BODY_STRONG)
-                    .color(t.text)
-                    .truncate_fade(),
-            )
-            .children((!server.name.trim().is_empty()).then(|| {
-                text(server.address.clone())
-                    .font(ty::SMALL)
-                    .color(t.muted)
-                    .truncate_fade()
-            }));
-        list = list.child(
-            row()
-                .key(format!("picker-{index}"))
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .child(names)
-                .child(button(
-                    t,
-                    &format!("picker-connect-{index}"),
-                    "Connect",
-                    Some(&icons::CONNECT),
-                    Variant::Secondary,
-                    s.permissions
-                        .pending
-                        .is_none()
-                        .then_some(Message::Connect(index)),
-                )),
-        );
-    }
-    let empty = s
-        .servers
-        .iter()
-        .all(|server| s.session_at(&server.address).is_some());
-    let mut body = col().w_full().px(16.0).pb(16.0).gap(14.0);
-    if empty {
-        body = body.child(muted(t, "You're connected to all your saved servers."));
-    } else {
-        body = body.child(list);
-    }
-    body = body.child(
-        row()
-            .w_full()
-            .gap(size::GAP)
-            .center_y()
-            .child(button(
-                t,
-                "picker-add",
-                "Add Server",
-                Some(&icons::PLUS),
-                Variant::Ghost,
-                Some(Message::AddServer),
-            ))
-            .child(el().grow(1.0))
-            .child(button(
-                t,
-                "picker-close",
-                "Close",
-                None,
-                Variant::Secondary,
-                Some(Message::CloseServerPicker),
-            )),
-    );
-    Dialog::new("server-picker", "Connect to another server")
-        .open(true)
-        .fit()
-        .width(440.0)
-        .on_close(|s: &mut App| {
-            let _ = s.update(Message::CloseServerPicker);
-        })
-        .child(body)
-        .build(k, layer);
-}
-
 /// Writing a poke: an optional short message, sent with Return.
 const USER_VOLUME: Range = Range {
     min: 0,
@@ -846,8 +759,6 @@ pub fn build(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         install(s, t, k, layer, offer);
     } else if let Some(prompt) = &s.server_password_prompt {
         server_password(s, t, k, layer, prompt);
-    } else if s.ui.server_picker {
-        server_picker(s, t, k, layer);
     } else if let Some(draft) = &s.server().moderation {
         moderation(s, t, k, layer, draft);
     } else if let Some(draft) = &s.server().poke {
