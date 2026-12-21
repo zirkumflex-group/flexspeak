@@ -34,7 +34,7 @@ use tokio::sync::mpsc;
 
 use crate::{App, Message, Tab, client, shortcuts, usage};
 
-pub use chat::dock_window as chat_dock_window;
+pub use chat::{SHOWN as CHAT_LINES, dock_window as chat_dock_window};
 pub use streams::fullscreen_allowed;
 pub use theme::Theme;
 
@@ -313,6 +313,10 @@ pub struct UiState {
     /// The box's list of conversations is open (Tabs).
     pub chat_box_menu: bool,
     pub chat_input: TextEdit,
+    /// The search over the chat's lines.
+    pub chat_search: TextEdit,
+    /// A line to bring into the middle of the chat once it is drawn, by its id.
+    pub chat_reveal: Option<u64>,
     /// A message line's menu is open: the line's id, and where it was right-clicked.
     pub chat_line_menu: Option<(u64, rune::PointerPress)>,
     /// The history is scrolled back from its newest line, so new lines stay unread.
@@ -365,6 +369,8 @@ pub struct UiState {
     pub share_group: Option<crate::streaming::publishing::SourceGroup>,
     /// Whether the pointer is over the server log, which shows its search button.
     pub log_hover: bool,
+    /// Whether the pointer is over the docked chat, which shows its search button.
+    pub chat_hover: bool,
     /// Whether the pointer is over the window's close button, which turns its glyph white.
     #[cfg(windows)]
     pub close_hover: bool,
@@ -455,12 +461,15 @@ impl Default for UiState {
             share_advanced: false,
             share_group: None,
             log_hover: false,
+            chat_hover: false,
             #[cfg(windows)]
             close_hover: false,
             log_resizing: false,
             sidebar_resizing: false,
             log_people: false,
             log_search: TextEdit::new(""),
+            chat_search: TextEdit::new(""),
+            chat_reveal: None,
             warm_blur: true,
             window_zoom: 1.0,
             unseen: false,
@@ -534,6 +543,8 @@ impl App {
         mirror(&mut self.ui.monster_search, &self.monster.query);
         let log_query = self.server().log.query().to_owned();
         mirror(&mut self.ui.log_search, &log_query);
+        let chat_query = self.server().chat.query.clone();
+        mirror(&mut self.ui.chat_search, &chat_query);
         let editor = self.server_editor.clone().unwrap_or_default();
         mirror(&mut self.ui.server_name, &editor.name);
         mirror(&mut self.ui.server_address, &editor.address);
@@ -607,6 +618,9 @@ fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
         && s.server().chat.target != before
     {
         tx.scroll_into_view_in("chat-bar-strip", chat::tab_key(&s.server().chat.target));
+    }
+    if let Some(id) = s.ui.chat_reveal.take() {
+        tx.scroll_center(format!("chat-{id}"));
     }
     execute(s, tx, task);
     s.sync_fields();
@@ -1020,6 +1034,25 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     // Escape leaves the log's search, wherever the focus is.
     if key.key == rune::Key::Escape && s.server().log.searching && s.settings_page.is_none() {
         dispatch(s, tx, Message::LogSearch(false));
+        return true;
+    }
+    // Ctrl+F searches the chat, and Escape leaves the search.
+    if key.is_command('f')
+        && s.settings_page.is_none()
+        && s.onboarding.is_none()
+        && s.live()
+        && s.tab != Tab::Statistics
+        && s.chat_docked()
+    {
+        dispatch(s, tx, Message::Chat(crate::chat::Action::Search(true)));
+        return true;
+    }
+    if key.key == rune::Key::Escape
+        && s.server().chat.searching
+        && s.chat_docked()
+        && s.settings_page.is_none()
+    {
+        dispatch(s, tx, Message::Chat(crate::chat::Action::Search(false)));
         return true;
     }
     // Escape closes a list of the chat's held open from the keyboard.

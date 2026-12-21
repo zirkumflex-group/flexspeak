@@ -314,6 +314,7 @@ pub const SCENES: &[Scene] = &[
     ("watching-1440p", watching_1440p),
     ("streams-live", streams_live),
     ("streams-live-hidden", streams_live_hidden),
+    ("streams-live-one", streams_live_one),
     ("watching-hide-unjoined", watching_hide_unjoined),
     ("watching-hide-unjoined-hover", watching_hide_unjoined_hover),
     ("watching-two-hide-unjoined", watching_two_hide_unjoined),
@@ -394,6 +395,12 @@ pub const SCENES: &[Scene] = &[
     ("chat-tabs-private", chat_tabs_private),
     ("chat-tabs-light", chat_tabs_light),
     ("chat-new-messages", chat_new_messages),
+    ("chat-search-hover", chat_search_hover),
+    ("chat-search", chat_search),
+    ("chat-search-light", chat_search_light),
+    ("chat-search-empty", chat_search_empty),
+    ("chat-search-none", chat_search_none),
+    ("chat-earlier", chat_earlier),
     ("chat-line-menu", chat_line_menu),
     ("chat-composer-lines", chat_composer_lines),
     ("chat-composer-limit", chat_composer_limit),
@@ -888,6 +895,64 @@ fn chat_tabs_private(s: &mut App) {
 fn chat_tabs_light(s: &mut App) {
     chat_tabs(s);
     s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// The pointer over the chat, which brings up the button that searches it.
+fn chat_search_hover(s: &mut App) {
+    chat_earlier(s);
+    s.ui.chat_reveal = None;
+    s.ui.chat_hover = true;
+}
+
+/// The search just opened: its field stands in for the tabs, over the conversation.
+fn chat_search_empty(s: &mut App) {
+    chat_tabs(s);
+    s.server_mut().chat.searching = true;
+    s.ui.chat_search.focused = true;
+}
+
+/// What a search found, from every conversation, each tagged with where it was said.
+fn chat_search(s: &mut App) {
+    chat_search_empty(s);
+    s.server_mut().chat.query = "raid".into();
+    for (scope, own, from, text) in [
+        (mara(), true, "Jan", "is the raid still on for Friday?"),
+        (mara(), false, "Mara", "yes, same raid group as last week"),
+        (chat::Scope::Server, false, "Lukas", "Raid night moves up"),
+    ] {
+        say(s, scope, own, from, "Mara", text, "21:09");
+    }
+    s.sync_fields();
+}
+
+fn chat_search_light(s: &mut App) {
+    chat_search(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+fn chat_search_none(s: &mut App) {
+    chat_search_empty(s);
+    s.server_mut().chat.query = "dentist".into();
+    s.sync_fields();
+}
+
+/// A conversation longer than the column draws at once, read back to the oldest line it shows,
+/// where the ones before that can be asked for.
+fn chat_earlier(s: &mut App) {
+    chat_tabs(s);
+    for n in 1..=700 {
+        say(
+            s,
+            chat::Scope::Channel,
+            n % 5 == 0,
+            if n % 5 == 0 { "Jan" } else { "Theo" },
+            "Lobby",
+            &format!("pull {n}"),
+            "21:10",
+        );
+    }
+    let shown = s.server().chat.shown(chat::Layout::Tabs);
+    s.ui.chat_reveal = Some(shown[shown.len() - super::CHAT_LINES + 1].id);
 }
 
 /// Read back while three lines came in: they wait under a control that jumps to them.
@@ -5040,6 +5105,14 @@ fn watching_1440p(s: &mut App) {
 }
 
 /// Streams running in the channel that you haven't joined.
+/// Hide streams you haven't joined with one friend live: watching them leads, and going live
+/// yourself steps back.
+fn streams_live_one(s: &mut App) {
+    share_quick(s);
+    streams_live_hidden(s);
+    s.server_mut().streaming.catalog.truncate(1);
+}
+
 /// Hide streams you haven't joined, watching nothing: the pane names who is live instead.
 fn streams_live_hidden(s: &mut App) {
     streams_live(s);
@@ -7838,6 +7911,158 @@ mod tests {
             small.find("streams-scroll").is_none(),
             "fits the smallest window"
         );
+    }
+
+    /// Whether some text on screen says `words`.
+    fn says(rt: &Runtime<App>, words: &str) -> bool {
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.text.as_deref().is_some_and(|text| text.contains(words)))
+    }
+
+    #[test]
+    fn a_dropped_connection_is_not_called_an_old_server() {
+        let words = "does not advertise TeamSpeak 6";
+        let mut rt = runtime(server_reconnecting, (900.0, 790.0));
+        rt.state.server_mut().streaming.catalog.clear();
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(!says(&rt, words), "it was TeamSpeak 6 a moment ago");
+        // Told nothing yet, nothing is known to be missing.
+        rt.state.server_mut().state.server_version.clear();
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(!says(&rt, words));
+        let mut rt = runtime(connected, (900.0, 790.0));
+        rt.state.server_mut().streaming.catalog.clear();
+        rt.state.server_mut().state.server_version = "3.13.7".into();
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(says(&rt, words), "a TeamSpeak 3 server is one");
+    }
+
+    fn typed(rt: &mut Runtime<App>, text: &str) {
+        for c in text.chars() {
+            key(rt, rune::Key::Text(c.to_string()), false);
+        }
+    }
+
+    #[test]
+    fn searching_the_chat_finds_lines_in_every_conversation_and_shows_them_there() {
+        for layout in [chat::Layout::Tabs, chat::Layout::Feed] {
+            let mut rt = runtime(chat_tabs, (1400.0, 900.0));
+            rt.state.chat_options.layout = layout;
+            // Said long before what the column draws, in a conversation that isn't open.
+            let old = say(
+                &mut rt.state,
+                mara(),
+                false,
+                "Mara",
+                "Mara",
+                "the vault code is 4711",
+                "20:00",
+            );
+            for n in 0..700 {
+                let text = format!("pull {n}");
+                say(&mut rt.state, mara(), false, "Mara", "Mara", &text, "21:00");
+            }
+            rt.state.ui.chat_input.focused = true;
+            rt.invalidate();
+            settle(&mut rt);
+            let line = format!("chat-{}", old.id);
+            assert!(rt.find(&line).is_none(), "{layout:?}: too old to be drawn");
+
+            key(&mut rt, rune::Key::Command('f'), true);
+            assert!(rt.state.server().chat.searching);
+            typed(&mut rt, "CODE vault");
+            assert_eq!(rt.state.server().chat.query, "CODE vault");
+            assert_eq!(rt.state.server().chat.draft, "", "typed into the search");
+            assert!(rt.find(&line).is_some(), "{layout:?}: words in any order");
+            assert_eq!(rt.state.server().chat.found().len(), 1);
+
+            click(&mut rt, &format!("{line}-show"));
+            settle(&mut rt);
+            assert!(!rt.state.server().chat.searching);
+            if layout == chat::Layout::Tabs {
+                assert_eq!(rt.state.server().chat.target, mara());
+            }
+            let [_, top, _, height] = rect(&rt, "chat-scroll");
+            let ([_, y, _, h], _) = rt.presented(&line).expect("the line is drawn");
+            assert!(
+                y >= top && y + h <= top + height,
+                "{layout:?}: {y} outside {top}..{}",
+                top + height
+            );
+            assert!(rt.state.ui.chat_back, "newer lines wait below");
+        }
+    }
+
+    #[test]
+    fn pointing_at_the_chat_offers_its_search() {
+        let mut rt = runtime(chat_tabs, (1400.0, 900.0));
+        settle(&mut rt);
+        assert!(rt.find("chat-search-open").is_none(), "out of the way");
+        hover(&mut rt, "chat-scroll");
+        let ([x, _, w, _], [button, ..]) = (rect(&rt, "chat"), rect(&rt, "chat-search-open"));
+        assert!(button > x + w * 0.8, "clear of the names");
+        click(&mut rt, "chat-search-open");
+        assert!(rt.state.server().chat.searching);
+        assert!(rt.state.ui.chat_search.focused);
+        assert!(rt.find("chat-search-open").is_none());
+    }
+
+    #[test]
+    fn escape_leaves_the_chat_search_at_the_newest_line() {
+        let mut rt = runtime(chat_search, (1400.0, 900.0));
+        settle(&mut rt);
+        assert!(rt.find("chat-bar").is_none(), "the field takes its place");
+        key(&mut rt, rune::Key::Escape, false);
+        settle(&mut rt);
+        assert!(!rt.state.server().chat.searching);
+        assert_eq!(rt.state.server().chat.query, "");
+        assert!(rt.find("chat-bar").is_some());
+        assert_eq!(rt.scroll_at_bottom("chat-scroll"), Some(true));
+        assert!(!rt.state.ui.chat_back);
+    }
+
+    #[test]
+    fn earlier_messages_are_drawn_above_without_moving_what_you_read() {
+        let mut rt = runtime(chat_earlier, (1400.0, 900.0));
+        // As a handler asks for it; a scene has none.
+        let id = rt.state.ui.chat_reveal.unwrap();
+        deliver(&mut rt, crate::Message::Chat(chat::Action::Show(id)));
+        rt.state.ui.chat_reveal = None;
+        settle(&mut rt);
+        rt.update(|_, tx| tx.scroll_to_instant("chat-scroll", 0.0, 0.0));
+        settle(&mut rt);
+        let shown = rt.state.server().chat.shown(chat::Layout::Tabs);
+        let earlier = rt.state.server().chat.earlier;
+        let oldest = shown[shown.len() - super::super::CHAT_LINES - earlier].id;
+        let line = format!("chat-{oldest}");
+        let before = rt.presented(&line).unwrap().0[1];
+        click(&mut rt, "chat-earlier");
+        settle(&mut rt);
+        assert!(rt.state.server().chat.earlier >= super::super::CHAT_LINES);
+        let after = rt.presented(&line).unwrap().0[1];
+        assert!((after - before).abs() < 2.0, "{before} moved to {after}");
+    }
+
+    #[test]
+    fn watching_leads_over_sharing_when_one_friend_is_live() {
+        let filled = |rt: &Runtime<App>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("no {key}"))
+                .fill
+        };
+        let mut rt = runtime(streams_live_one, (1400.0, 900.0));
+        settle(&mut rt);
+        let watch = filled(&rt, "watch-s1");
+        assert_ne!(watch, filled(&rt, "go-live-0"));
+        let mut alone = runtime(share_quick, (1400.0, 900.0));
+        settle(&mut alone);
+        assert_eq!(watch, filled(&alone, "go-live-0"), "the pane's main button");
     }
 
     #[test]

@@ -13,7 +13,7 @@ use rune::{
     Color, El, Icon, Link, ScrollSpec, Span, TextStyle, Transition, Tx, col, el, icon, rich, row,
     text,
 };
-use rune_kit::{Kit, Menu, MenuItem, Placement, context_menu};
+use rune_kit::{Kit, Menu, MenuItem, Placement, TextInput, context_menu};
 
 use super::home::tile_colour;
 use super::theme::{Theme, motion, radius, shadow, size, ty};
@@ -36,8 +36,8 @@ pub fn dock_window(s: &App) -> f32 {
         MIN_DOCK_WINDOW
     }
 }
-/// Lines drawn at once; older ones are still in the history.
-const SHOWN: usize = 300;
+/// Lines drawn at once. Show Earlier Messages, above the oldest, draws as many again.
+pub const SHOWN: usize = 300;
 
 const BADGE: TextStyle = TextStyle::new(10.5, 650.0).features("'tnum' 1");
 const TIME: TextStyle = TextStyle::new(11.0, 400.0).features("'tnum' 1");
@@ -305,7 +305,9 @@ fn day_line(t: &Theme, day: chrono::NaiveDate, today: chrono::NaiveDate) -> El {
 }
 
 /// One line of the history. `me` is your name, to mark where a line that names you does. A
-/// file's line draws as its card where `previews` are given; samples draw it as text.
+/// file's line draws as its card where `previews` are given; samples draw it as text. A line a
+/// search `found` offers to show it where it was said.
+#[allow(clippy::too_many_arguments)]
 fn line(
     t: &Theme,
     k: &Kit,
@@ -314,9 +316,19 @@ fn line(
     here: u64,
     me: &str,
     previews: Option<&Previews>,
+    found: bool,
 ) -> El {
+    let show = found.then(|| {
+        inline_button(
+            t,
+            &format!("chat-{}-show", entry.id),
+            "Show",
+            "Show it in the conversation",
+            Message::Chat(Action::Show(entry.id)),
+        )
+    });
     if entry.kind == Kind::Poke {
-        return poke_line(t, entry);
+        return poke_line(t, entry).children(show);
     }
     // Your own lines are told apart quietly: the name in `muted`, then "you".
     let mut name = text(entry.from.clone())
@@ -344,6 +356,9 @@ fn line(
         meta = meta.child(place_tag(t, entry, here));
     }
     meta = meta.child(time(t, entry));
+    if let Some(show) = show {
+        meta = meta.child(el().grow(1.0)).child(show);
+    }
     let id = entry.id;
     let mut line = row()
         .key(format!("chat-{}", entry.id))
@@ -556,6 +571,108 @@ impl<'a> Head<'a> {
             self.channel
         }
     }
+}
+
+/// Over the history's top corner while the pointer is on the chat: the bar has no room to spare
+/// beside its tabs, and Ctrl+F opens the search without it.
+fn search_button(s: &App, t: &Theme) -> Option<El> {
+    if !s.ui.chat_hover || s.server().chat.searching {
+        return None;
+    }
+    let button = icon_button(
+        t,
+        "chat-search-open",
+        &icons::SEARCH,
+        if cfg!(target_os = "macos") {
+            "Search messages · ⌘F"
+        } else {
+            "Search messages · Ctrl+F"
+        },
+        Variant::Ghost,
+        Some(Message::Chat(Action::Search(true))),
+    );
+    // Opaque: lines scroll beneath it.
+    Some(
+        el().key("chat-search-corner")
+            .pin(None, Some(8.0), Some(12.0), None)
+            .radius(radius::CONTROL)
+            .fill(t.raised)
+            .border(1.0, t.hairline)
+            .transition(Transition::opacity())
+            .child(button),
+    )
+}
+
+/// The bar while searching: the field takes the tabs' place, since it looks through all of them.
+fn search_bar(s: &App, t: &Theme, k: &Kit) -> El {
+    let input = TextInput::new(&s.ui.chat_search)
+        .placeholder("Search messages")
+        .label("Search messages")
+        .leading_icon(&icons::SEARCH)
+        .width(None)
+        .height(size::CONTROL)
+        .on_edit(|s: &mut App| &mut s.ui.chat_search)
+        .on_change(|s: &mut App, tx: &mut Tx| {
+            let query = s.ui.chat_search.text.clone();
+            dispatch(s, tx, Message::Chat(Action::Query(query)));
+        })
+        // Otherwise the first Escape would only take the keyboard from the field.
+        .on_key(|s: &mut App, key: &rune::KeyEvent, tx: &mut Tx| {
+            let leave = key.key == rune::Key::Escape;
+            if leave {
+                dispatch(s, tx, Message::Chat(Action::Search(false)));
+            }
+            leave
+        })
+        // The X clears what's typed first; with nothing typed it closes the search.
+        .trailing(if s.server().chat.query.is_empty() {
+            icon_button(
+                t,
+                "chat-search-close",
+                &icons::X,
+                "Close search · Esc",
+                Variant::Ghost,
+                Some(Message::Chat(Action::Search(false))),
+            )
+        } else {
+            icon_button(
+                t,
+                "chat-search-close",
+                &icons::X,
+                "Clear the search",
+                Variant::Ghost,
+                Some(Message::Chat(Action::Query(String::new()))),
+            )
+        })
+        .build(k);
+    row()
+        .key("chat-search-bar")
+        .w_full()
+        .h(size::PANEL_HEADER)
+        .pl(8.0)
+        .pr(6.0)
+        .gap(4.0)
+        .center_y()
+        .child(el().grow(1.0).min_w(0.0).child(input))
+        .child(hide_button(t))
+}
+
+/// Above the oldest line drawn, while there are older ones: draws those too, and holds the
+/// lines in view where they are.
+fn earlier_button(t: &Theme, oldest: u64) -> El {
+    row().w_full().justify_center().child(
+        inline_button(
+            t,
+            "chat-earlier",
+            "Show Earlier Messages",
+            "Show older lines above these",
+            Message::Chat(Action::Earlier),
+        )
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            tx.keep_on_screen(format!("chat-{oldest}"));
+            dispatch(s, tx, Message::Chat(Action::Earlier));
+        }),
+    )
 }
 
 fn hide_button(t: &Theme) -> El {
@@ -1500,8 +1617,12 @@ fn history(t: &Theme, k: &Kit, lines: Vec<El>, key: &str, empty: &str) -> El {
     // Lines that arrive while you read back stay unread until you are at the foot again.
     if key == HISTORY {
         list = list.on_at_bottom(|s: &mut App, at| {
-            s.ui.chat_back = !at;
+            let back = std::mem::replace(&mut s.ui.chat_back, !at);
             if at {
+                // Read down to the newest again, the older lines asked for can go.
+                if back {
+                    s.server_mut().chat.earlier = 0;
+                }
                 s.chat_seen();
             }
         });
@@ -1822,6 +1943,7 @@ fn panel(s: &App, t: &Theme, k: &Kit) -> El {
     let layout = s.chat_options.layout;
     let chat = &s.server().chat;
     let head = Head::of(s, true);
+    let finding = s.chat_finding();
     let today = chrono::Local::now().date_naive();
     // Rebuilt only when a line arrives or the view changes, not with every meter reading.
     let lines = rune::memo(
@@ -1835,10 +1957,13 @@ fn panel(s: &App, t: &Theme, k: &Kit) -> El {
             today,
             t,
             s.previews.version,
+            finding.then_some(&chat.query),
+            chat.earlier,
         ),
         || {
             // Tabs' All tab draws lines as the feed does, each tagged with where it went.
-            let style = if head.feed {
+            // What a search found comes from everywhere, so it is tagged as well.
+            let style = if head.feed || finding {
                 Layout::Feed
             } else {
                 Layout::Tabs
@@ -1847,9 +1972,16 @@ fn panel(s: &App, t: &Theme, k: &Kit) -> El {
             // history starts before today.
             let mut day = today;
             // Filtered in here: the key above already says when the answer would differ.
-            let shown = chat.shown(layout);
-            let skip = shown.len().saturating_sub(SHOWN);
-            let mut lines = Vec::with_capacity(shown.len() - skip);
+            let shown = if finding {
+                chat.found()
+            } else {
+                chat.shown(layout)
+            };
+            let skip = shown.len().saturating_sub(SHOWN + chat.earlier);
+            let mut lines = Vec::with_capacity(shown.len() - skip + 1);
+            if skip > 0 {
+                lines.push(earlier_button(t, shown[skip].id));
+            }
             for entry in &shown[skip..] {
                 if entry.day != day {
                     day = entry.day;
@@ -1863,14 +1995,16 @@ fn panel(s: &App, t: &Theme, k: &Kit) -> El {
                     chat.here,
                     &chat.me,
                     Some(&s.previews),
+                    finding,
                 ));
             }
             history(
                 t,
                 k,
                 lines,
-                HISTORY,
+                if finding { FOUND } else { HISTORY },
                 match (style, &chat.target) {
+                    _ if finding => "No messages match",
                     (Layout::Tabs, Scope::Past(_)) => "Nothing was said here",
                     (Layout::Tabs, _) => "No messages here yet",
                     (Layout::Feed, _) => "No messages yet",
@@ -1882,8 +2016,10 @@ fn panel(s: &App, t: &Theme, k: &Kit) -> El {
         .key("chat")
         .role("group")
         .label("Chat")
+        .on_hover_change(|s: &mut App, hovering, _| s.ui.chat_hover = hovering)
         .h_full()
         .child(match layout {
+            _ if chat.searching => search_bar(s, t, k),
             Layout::Tabs => tabs(t, &head),
             Layout::Feed => filters(t, &head),
         })
@@ -1894,7 +2030,8 @@ fn panel(s: &App, t: &Theme, k: &Kit) -> El {
                 .min_h(0.0)
                 .w_full()
                 .child(lines)
-                .children(fresh(s, t, layout)),
+                .children(fresh(s, t, layout))
+                .children(search_button(s, t)),
         )
         .children(uploads(s, t, k))
         .children(file_card::downloads(s, t))
@@ -2238,11 +2375,13 @@ fn upload(t: &Theme, file: &Outgoing) -> El {
 
 /// The history's scroll viewport.
 const HISTORY: &str = "chat-scroll";
+/// What a search found, which scrolls on its own: the history opens at its newest line again.
+const FOUND: &str = "chat-found";
 
 /// While you read back: how many lines came in since, as a control that jumps to the newest.
 fn fresh(s: &App, t: &Theme, layout: Layout) -> Option<El> {
     let count = s.server().chat.unread_shown(layout);
-    if !s.ui.chat_back || count == 0 {
+    if !s.ui.chat_back || count == 0 || s.chat_finding() {
         return None;
     }
     let label = if count == 1 {
@@ -2834,7 +2973,7 @@ fn sample(t: &Theme, k: &Kit, layout: Layout, tab_bar: TabBar) -> El {
             // Enough to show one of each kind of tag.
             Layout::Feed => matches!(entry.id, 1 | 3 | 4),
         })
-        .map(|entry| line(t, k, entry, layout, 0, "", None))
+        .map(|entry| line(t, k, entry, layout, 0, "", None, false))
         .collect();
     let mut to = recipient(t, &head);
     if layout == Layout::Feed {

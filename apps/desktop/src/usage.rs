@@ -4,7 +4,7 @@ use std::{
 };
 
 use rune::{Color, Shape, shape::LineCap};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", windows)))]
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tsclientlib::{ConnectionStats, PacketStat, data::ConnectionClientData};
 
@@ -100,8 +100,9 @@ fn memory_detail_bytes() -> Option<u64> {
     (result == 0).then(|| unsafe { info.assume_init().ri_phys_footprint })
 }
 
+/// This process's working set, and the private part of it where Windows reports that.
 #[cfg(windows)]
-fn memory_detail_bytes() -> Option<u64> {
+fn process_memory() -> (Option<u64>, Option<u64>) {
     use windows_sys::Win32::System::{
         ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2},
         Threading::GetCurrentProcess,
@@ -120,8 +121,37 @@ fn memory_detail_bytes() -> Option<u64> {
             info.cb,
         )
     };
-    (success != 0 && info.PrivateWorkingSetSize != usize::MAX)
-        .then_some(info.PrivateWorkingSetSize as u64)
+    if success == 0 {
+        return (None, None);
+    }
+    (
+        Some(info.WorkingSetSize as u64),
+        (info.PrivateWorkingSetSize != usize::MAX).then_some(info.PrivateWorkingSetSize as u64),
+    )
+}
+
+/// The CPU time this process has used since it started, on every core together.
+#[cfg(windows)]
+fn process_cpu_time() -> Option<Duration> {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: GetCurrentProcess is a valid pseudo-handle, and all four outputs are writable.
+    let success = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    // Counted in steps of 100 ns.
+    let steps =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    (success != 0).then(|| Duration::from_nanos((steps(kernel) + steps(user)) * 100))
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -129,7 +159,40 @@ fn memory_detail_bytes() -> Option<u64> {
     None
 }
 
-#[cfg(not(target_os = "ios"))]
+/// Asks Windows about this process alone. sysinfo lists every process on the computer even to
+/// read one, which held the window's thread for 4 to 6 ms each second: as long as a whole
+/// frame on a 180 Hz display.
+#[cfg(windows)]
+pub struct ProcessMonitor {
+    /// When the CPU time was last read, and what it was.
+    last: Option<(Instant, Duration)>,
+}
+
+#[cfg(windows)]
+impl ProcessMonitor {
+    pub fn new() -> Self {
+        Self { last: None }
+    }
+
+    pub fn sample(&mut self) -> ProcessUsage {
+        let (memory_bytes, memory_detail_bytes) = process_memory();
+        let now = Instant::now();
+        let spent = process_cpu_time();
+        // The first reading has no preceding measurement interval.
+        let cpu_percent = self.last.zip(spent).and_then(|((at, before), spent)| {
+            let elapsed = now.saturating_duration_since(at).as_secs_f32();
+            (elapsed > 0.0).then(|| spent.saturating_sub(before).as_secs_f32() / elapsed * 100.0)
+        });
+        self.last = spent.map(|spent| (now, spent));
+        ProcessUsage {
+            memory_bytes,
+            memory_detail_bytes,
+            cpu_percent,
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "ios", windows)))]
 pub struct ProcessMonitor {
     /// `None` when the system's process information can't be opened; samples are then empty.
     system: Option<System>,
@@ -137,7 +200,7 @@ pub struct ProcessMonitor {
     primed: bool,
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", windows)))]
 impl ProcessMonitor {
     pub fn new() -> Self {
         Self {
@@ -827,9 +890,12 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert!(first.memory_detail_bytes.is_some_and(|bytes| bytes > 0));
         assert!(first.cpu_percent.is_none());
-        let system = monitor.system.as_ref().expect("process information opens");
-        assert_eq!(system.processes().len(), 1);
-        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + Duration::from_millis(20));
+        #[cfg(not(windows))]
+        {
+            let system = monitor.system.as_ref().expect("process information opens");
+            assert_eq!(system.processes().len(), 1);
+        }
+        std::thread::sleep(Duration::from_millis(220));
         let second = monitor.sample();
         assert!(
             second
