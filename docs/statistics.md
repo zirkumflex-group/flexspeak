@@ -1,8 +1,8 @@
 # Statistics, metrics and traces
 
-Open **Statistics** with the graph icon at the top right. Sampling and history continue while other pages are open.
+Open **Statistics** from the connection reading at the top right: point at the dot and ping, then **All Statistics**. Sampling and history continue while other pages are open.
 
-The fixed bottom bar keeps your connection-health indicator at the left, followed by small loss-in, loss-out, ping and idle charts while connected. CPU, RAM (RSS) and the platform memory detail stay at the right. The bar stays visible on every page while the content scrolls. See [connection health and thresholds](controls-and-settings.md#connection-health).
+The same card has your connection's health with loss in, loss out and ping, and the app's CPU and memory, on every page. See [connection health and thresholds](controls-and-settings.md#connection-health).
 
 ## Metrics
 

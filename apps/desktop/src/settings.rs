@@ -44,13 +44,14 @@ pub struct Settings {
     pub input_device_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_device_name: Option<String>,
-    /// The footer shows only the connection status and ping; it starts expanded.
+    /// Whether the status bar was folded, in the versions that had one. Kept as read, so older
+    /// files still load and an older version finds its own again.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub footer_hidden: bool,
     /// New releases download in the background; installing still waits for Restart.
     #[serde(skip_serializing_if = "is_true")]
     pub auto_download_updates: bool,
-    /// Saved straight away when changed, like `footer_hidden`.
+    /// Saved straight away when changed.
     #[serde(skip_serializing_if = "Appearance::is_default")]
     pub appearance: Appearance,
     /// What you've set for other people, by identity. Only changes what you hear.
@@ -78,7 +79,7 @@ pub struct Settings {
     /// The quality, access and sound screen sharing last used.
     #[serde(skip_serializing_if = "crate::streaming::publishing::ShareDefaults::is_default")]
     pub share: crate::streaming::publishing::ShareDefaults,
-    /// Settings > Streaming. Saved straight away when changed, like `footer_hidden`.
+    /// Settings > Streaming. Saved straight away when changed.
     #[serde(skip_serializing_if = "Streaming::is_default")]
     pub streaming: Streaming,
     /// Where the other streams go and whether stream details show.
@@ -96,20 +97,24 @@ pub struct Settings {
     /// Where the window was and how big when it last closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowPlace>,
-    /// The server log's height under the channel list, and whether it is folded away.
+    /// The server log's height at the sidebar's foot, and whether it is folded away.
     #[serde(skip_serializing_if = "LogPane::is_default")]
     pub log_pane: LogPane,
     /// Your share in the sidebar lists who watches under its count, as it was left; it starts
     /// with the count alone.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub share_viewers_open: bool,
-    /// The sidebar's width in points, when dragged away from the usual 260.
+    /// The sidebar's width, in the versions where it could be dragged. Kept as read, as
+    /// `footer_hidden` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidebar_width: Option<u16>,
+    /// How tall the chat stands over the stage's corner, in points, once dragged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_height: Option<u16>,
     /// The channels folded away in the tree, by server address, as they were left.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub collapsed_channels: BTreeMap<String, BTreeSet<u64>>,
-    /// Settings > Chat. Saved straight away when changed, like `footer_hidden`.
+    /// Settings > Chat. Saved straight away when changed.
     #[serde(skip_serializing_if = "Chat::is_default")]
     pub chat: Chat,
     /// The switches under the Monster page's caffeine chart. Saved straight away when changed.
@@ -138,7 +143,7 @@ pub struct Settings {
     #[serde(skip_serializing_if = "is_zero")]
     pub settings_sync_version: i64,
     /// Settings > Error Log: the log file gets debug detail too (`crate::diagnostics`). Stays
-    /// on this computer; saved straight away when changed, like `footer_hidden`.
+    /// on this computer; saved straight away when changed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub debug_logging: bool,
     /// Settings > Appearance > Interface Size, in percent of the usual size. Stays on this
@@ -258,7 +263,7 @@ impl Streaming {
     }
 }
 
-/// How watched streams are laid out. Saved straight away when changed, like `footer_hidden`.
+/// How watched streams are laid out. Saved straight away when changed.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct StreamView {
@@ -277,7 +282,7 @@ impl StreamView {
     }
 }
 
-/// How much of the sidebar the server log takes. Saved straight away, like `footer_hidden`.
+/// How much of the sidebar the server log takes. Saved straight away.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct LogPane {
@@ -726,7 +731,11 @@ impl Synced {
             settings.custom_themes = themes;
         }
         if let Some(chat) = self.chat {
-            settings.chat = chat;
+            // Whether it stands open is this window's, as its height is.
+            settings.chat = Chat {
+                hidden: settings.chat.hidden,
+                ..chat
+            };
         }
         if let Some(on) = self.sound_cues {
             settings.sound_cues = on;
@@ -800,6 +809,7 @@ impl Default for Settings {
             log_pane: LogPane::default(),
             share_viewers_open: false,
             sidebar_width: None,
+            chat_height: None,
             collapsed_channels: BTreeMap::new(),
             auto_download_updates: true,
             appearance: Appearance::default(),
@@ -1234,6 +1244,11 @@ mod tests {
                 ..Appearance::default()
             },
             footer_hidden: true,
+            chat: Chat {
+                hidden: false,
+                popups: false,
+                ..Chat::default()
+            },
             close_button: CloseButton::Quit,
             sound_cues: false,
             hide_system_clients: false,
@@ -1263,6 +1278,8 @@ mod tests {
         assert_eq!(onto.transmission, from.transmission);
         assert_eq!(onto.appearance, from.appearance);
         assert!(onto.footer_hidden);
+        assert!(!onto.chat.popups);
+        assert!(onto.chat.hidden, "each computer opens its own");
         assert_eq!(onto.close_button, CloseButton::Quit);
         assert!(!onto.sound_cues);
         assert!(!onto.hide_system_clients);
@@ -1332,6 +1349,7 @@ mod tests {
                 maximized: false,
             }),
             sidebar_width: Some(300),
+            chat_height: Some(320),
             log_pane: LogPane {
                 height: 200,
                 collapsed: true,
@@ -1378,6 +1396,7 @@ mod tests {
         assert_eq!(here.keybinds, before.keybinds);
         assert_eq!(here.window, before.window);
         assert_eq!(here.sidebar_width, before.sidebar_width);
+        assert_eq!(here.chat_height, before.chat_height);
         assert_eq!(here.log_pane, before.log_pane);
         assert!(here.share_viewers_open);
         assert_eq!(here.collapsed_channels, before.collapsed_channels);

@@ -1,5 +1,9 @@
-//! Text chat: the column beside the stage, the chat over the stage while hidden, the pop-up for a
-//! message that arrives then, and the samples setup and Settings choose a layout from.
+//! Text chat: the panel over the stage's corner, the button that opens it, what a message shows
+//! while it is folded away, and the samples setup and Settings choose a layout from.
+//!
+//! The panel lies over the stage rather than beside it, so opening it never resizes a stream. It
+//! stands at the bottom right, on the window's edge and in the frame's tone, in the window and in
+//! full screen alike.
 //!
 //! One colour per place, everywhere: the channel is the accent, the server `fair`'s amber and
 //! a private message `private`'s violet. Pokes are history, not chat: a faded line with a bell.
@@ -10,10 +14,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rune::{
-    Color, El, Icon, Link, ScrollSpec, Span, TextStyle, Transition, Tx, col, el, icon, rich, row,
-    text,
+    Color, Cx, Drag, El, Icon, Link, Phase, ScrollSpec, Span, TextStyle, Transition, Tx, col, el,
+    icon, rich, row, text,
 };
-use rune_kit::{Kit, Menu, MenuItem, Placement, TextInput, context_menu};
+use rune_kit::{Kit, MenuItem, TextInput, context_menu};
 
 use super::home::tile_colour;
 use super::theme::{Theme, motion, radius, shadow, size, ty};
@@ -24,27 +28,15 @@ use crate::chat_files::{self, Outgoing, Staged};
 use crate::chat_preview::{self, Previews, Shared};
 use crate::{App, Message};
 
-/// The window has to be this wide to dock the column; narrower, the chat opens over the stage.
-pub const MIN_DOCK_WINDOW: f32 = 1000.0;
-
-/// The window width the column docks at: `MIN_DOCK_WINDOW`, plus the server rail's width while
-/// the rail shows, so the stage keeps the same room either way.
-pub fn dock_window(s: &App) -> f32 {
-    if s.rail_sessions().count() >= 2 {
-        MIN_DOCK_WINDOW + super::home::RAIL
-    } else {
-        MIN_DOCK_WINDOW
-    }
-}
 /// Lines drawn at once. Show Earlier Messages, above the oldest, draws as many again.
 pub const SHOWN: usize = 300;
 
 const BADGE: TextStyle = TextStyle::new(10.5, 650.0).features("'tnum' 1");
 const TIME: TextStyle = TextStyle::new(11.0, 400.0).features("'tnum' 1");
 
-/// The column's width beside the stage.
-pub fn width(s: &App) -> f32 {
-    (s.window_size.0 * 0.3).clamp(280.0, 340.0)
+/// How wide the chat stands over a stage `stage` wide.
+fn width(stage: f32) -> f32 {
+    (stage * 0.4).clamp(280.0, 360.0).round()
 }
 
 fn tint(t: &Theme, scope: &Scope) -> Color {
@@ -77,16 +69,6 @@ fn avatar(name: &str, size: f32) -> El {
                 .font(TextStyle::new((size * 0.42).round(), 650.0))
                 .color(Color::WHITE),
         )
-        .a11y_hidden()
-}
-
-/// The server's own face where a person's initial would be: a globe on the server's tint.
-fn server_avatar(t: &Theme, size: f32) -> El {
-    el().size(size, size)
-        .radius(size / 2.0)
-        .center()
-        .fill(t.muted.alpha(0.16))
-        .child(icon(&icons::GLOBE, (size * 0.54).round()).color(t.muted))
         .a11y_hidden()
 }
 
@@ -152,7 +134,7 @@ fn body(t: &Theme, content: &str, color: Color, me: &str) -> El {
             .collect()
     };
     linked(t, content.to_owned(), found, named)
-        .font(ty::BODY)
+        .font(ty::CHAT)
         .color(color)
         .wrap()
         .wrap_anywhere()
@@ -269,14 +251,14 @@ fn poke_line(t: &Theme, entry: &Entry) -> El {
         .key(format!("chat-{}", entry.id))
         .role("listitem")
         .w_full()
-        .gap(9.0)
+        .gap(6.0)
         .items_start()
         .opacity(0.85)
         .child(
-            el().w(26.0)
+            el().w(14.0)
                 .h(16.0)
                 .center()
-                .child(icon(&icons::BELL_RING, 14.0).color(t.faint))
+                .child(icon(&icons::BELL_RING, 12.0).color(t.faint))
                 .a11y_hidden(),
         )
         .child(lines)
@@ -297,6 +279,7 @@ fn day_line(t: &Theme, day: chrono::NaiveDate, today: chrono::NaiveDate) -> El {
         .role("separator")
         .label(label.clone())
         .w_full()
+        .mt(LINE_GAP)
         .gap(8.0)
         .center_y()
         .child(rule())
@@ -304,9 +287,39 @@ fn day_line(t: &Theme, day: chrono::NaiveDate, today: chrono::NaiveDate) -> El {
         .child(rule())
 }
 
-/// One line of the history. `me` is your name, to mark where a line that names you does. A
-/// file's line draws as its card where `previews` are given; samples draw it as text. A line a
-/// search `found` offers to show it where it was said.
+/// Whether `entry` carries on what the line before it said: the same person, to the same place,
+/// within a few minutes. It then needs no name of its own.
+fn carries_on(before: Option<&Entry>, entry: &Entry) -> bool {
+    before.is_some_and(|before| {
+        entry.kind == Kind::Message
+            && before.kind == Kind::Message
+            && before.own == entry.own
+            && before.from == entry.from
+            && before.who == entry.who
+            && before.scope == entry.scope
+            && before.room == entry.room
+            && before.day == entry.day
+            && minutes(&entry.time)
+                .zip(minutes(&before.time))
+                .is_some_and(|(now, then)| now - then < 5)
+    })
+}
+
+/// A line's time, as the minutes since midnight.
+fn minutes(time: &str) -> Option<i32> {
+    let (hours, minutes) = time.split_once(':')?;
+    Some(hours.parse::<i32>().ok()? * 60 + minutes.parse::<i32>().ok()?)
+}
+
+/// The space over a line: between two people's, and between lines of one.
+const LINE_GAP: f32 = 10.0;
+const MORE_GAP: f32 = 2.0;
+
+/// One line of the history: who and when, and under it what they said. There are no portraits:
+/// the names are what tells people apart here, and the width goes to the words. `me`
+/// is your name, to mark where a line that names you does. A file's line draws as its card where
+/// `previews` are given; samples draw it as text. A line a search `found` offers to show it where
+/// it was said, and one that goes `on` from the line above leaves out who said it.
 #[allow(clippy::too_many_arguments)]
 fn line(
     t: &Theme,
@@ -317,6 +330,7 @@ fn line(
     me: &str,
     previews: Option<&Previews>,
     found: bool,
+    on: bool,
 ) -> El {
     let show = found.then(|| {
         inline_button(
@@ -328,11 +342,11 @@ fn line(
         )
     });
     if entry.kind == Kind::Poke {
-        return poke_line(t, entry).children(show);
+        return poke_line(t, entry).children(show).mt(LINE_GAP);
     }
     // Your own lines are told apart quietly: the name in `muted`, then "you".
     let mut name = text(entry.from.clone())
-        .font(ty::BODY_STRONG)
+        .font(ty::CHAT_STRONG)
         .color(if entry.own { t.muted } else { t.text })
         .truncate_fade()
         .min_w(0.0);
@@ -352,28 +366,27 @@ fn line(
     if entry.own {
         meta = meta.child(text("you").font(ty::CAPTION).color(t.faint));
     }
-    if layout == Layout::Feed {
+    // The channel you are in is where talk is: only what went elsewhere says so.
+    if layout == Layout::Feed && !(entry.scope == Scope::Channel && entry.room == here) {
         meta = meta.child(place_tag(t, entry, here));
     }
-    meta = meta.child(time(t, entry));
+    meta = meta.child(el().grow(1.0)).child(time(t, entry));
     if let Some(show) = show {
-        meta = meta.child(el().grow(1.0)).child(show);
+        meta = meta.child(show);
     }
     let id = entry.id;
-    let mut line = row()
+    let mut line = col()
         .key(format!("chat-{}", entry.id))
         .on_secondary_press(move |s: &mut App, point: rune::PointerPress, _: &mut Tx| {
             s.ui.chat_line_menu = Some((id, point));
         })
         .role("listitem")
+        .label(format!("{}, {}: {}", entry.from, entry.time, entry.text))
         .w_full()
-        .gap(9.0)
-        .items_start()
-        .child(match entry.kind {
-            Kind::Notice => server_avatar(t, 26.0),
-            _ => avatar(&entry.from, 26.0),
-        })
-        .child(col().grow(1.0).min_w(0.0).gap(1.0).child(meta).child(
+        .mt(if on { MORE_GAP } else { LINE_GAP })
+        .gap(1.0)
+        .children((!on).then_some(meta))
+        .child(
             match (
                 crate::monster::Unboxed::parse(&entry.text),
                 previews.zip(Shared::parse(&entry.text)),
@@ -382,7 +395,7 @@ fn line(
                 (None, Some((previews, shared))) => file_card::card(t, k, previews, &shared),
                 (None, None) => body(t, &entry.text, t.text, if entry.mention { me } else { "" }),
             },
-        ));
+        );
     // In the feed a private line sits on a tint, so it can't pass for channel talk. A line
     // that names you sits on the accent's, in either layout.
     let card = if layout == Layout::Feed && entry.scope.is_private() {
@@ -393,7 +406,7 @@ fn line(
         None
     };
     if let Some(fill) = card {
-        line = line.px(8.0).py(7.0).radius(8.0).fill(fill);
+        line = line.px(8.0).py(5.0).radius(radius::ROW).fill(fill);
     }
     line
 }
@@ -453,7 +466,7 @@ impl List {
     }
 }
 
-/// What the column's top bar and message box show, for the real chat and the samples alike.
+/// What the chat's top bar and message box show, for the real chat and the samples alike.
 struct Head<'a> {
     channel: &'a str,
     target: &'a Scope,
@@ -469,17 +482,17 @@ struct Head<'a> {
     past: Vec<(u64, &'a str, u32)>,
     unread_channel: u32,
     unread_server: u32,
+    /// Someone wrote to the whole server, beyond its own words when you connected.
+    server_talk: bool,
     /// Conversations with unsent text put aside, whose tabs say so.
     drafts: Vec<&'a Scope>,
     tab_bar: TabBar,
-    /// Whether the bar ends in the button that hides the column.
-    hide: bool,
     /// Where the side-by-side tabs lie; none in an inert sample.
     strip: Option<&'a crate::ui::ChatStrip>,
 }
 
 impl<'a> Head<'a> {
-    fn of(s: &'a App, hide: bool) -> Self {
+    fn of(s: &'a App) -> Self {
         let session = s.server();
         let chat = &session.chat;
         Self {
@@ -515,13 +528,13 @@ impl<'a> Head<'a> {
                 .collect(),
             unread_channel: chat.unread(&Scope::Channel),
             unread_server: chat.unread(&Scope::Server),
+            server_talk: chat.server_talk(),
             // One Feed has one box, so nothing waits per conversation there.
             drafts: match s.chat_options.layout {
                 Layout::Tabs => chat.parked().collect(),
                 Layout::Feed => Vec::new(),
             },
             tab_bar: s.chat_options.tab_bar,
-            hide,
             strip: Some(&s.ui.chat_strip),
         }
     }
@@ -573,36 +586,6 @@ impl<'a> Head<'a> {
     }
 }
 
-/// Over the history's top corner while the pointer is on the chat: the bar has no room to spare
-/// beside its tabs, and Ctrl+F opens the search without it.
-fn search_button(s: &App, t: &Theme) -> Option<El> {
-    if !s.ui.chat_hover || s.server().chat.searching {
-        return None;
-    }
-    let button = icon_button(
-        t,
-        "chat-search-open",
-        &icons::SEARCH,
-        if cfg!(target_os = "macos") {
-            "Search messages · ⌘F"
-        } else {
-            "Search messages · Ctrl+F"
-        },
-        Variant::Ghost,
-        Some(Message::Chat(Action::Search(true))),
-    );
-    // Opaque: lines scroll beneath it.
-    Some(
-        el().key("chat-search-corner")
-            .pin(None, Some(8.0), Some(12.0), None)
-            .radius(radius::CONTROL)
-            .fill(t.raised)
-            .border(1.0, t.hairline)
-            .transition(Transition::opacity())
-            .child(button),
-    )
-}
-
 /// The bar while searching: the field takes the tabs' place, since it looks through all of them.
 fn search_bar(s: &App, t: &Theme, k: &Kit) -> El {
     let input = TextInput::new(&s.ui.chat_search)
@@ -648,13 +631,10 @@ fn search_bar(s: &App, t: &Theme, k: &Kit) -> El {
     row()
         .key("chat-search-bar")
         .w_full()
-        .h(size::PANEL_HEADER)
-        .pl(8.0)
-        .pr(6.0)
-        .gap(4.0)
+        .h(BAR)
+        .px(size::EDGE)
         .center_y()
         .child(el().grow(1.0).min_w(0.0).child(input))
-        .child(hide_button(t))
 }
 
 /// Above the oldest line drawn, while there are older ones: draws those too, and holds the
@@ -675,44 +655,14 @@ fn earlier_button(t: &Theme, oldest: u64) -> El {
     )
 }
 
-fn hide_button(t: &Theme) -> El {
-    icon_button(
-        t,
-        "chat-hide",
-        &icons::PANEL_RIGHT_CLOSE,
-        if cfg!(target_os = "macos") {
-            "Hide chat · ⇧⌘C"
-        } else {
-            "Hide chat · Ctrl+Shift+C"
-        },
-        Variant::Ghost,
-        Some(Message::Chat(Action::Toggle)),
-    )
+/// The bar both layouts share, which scrolls sideways.
+fn bar(strip: El) -> El {
+    bar_with(scrolling(strip), None)
 }
 
-/// The hide button's twin on the chat over the stage: docks the column beside it.
-fn dock_button(t: &Theme) -> El {
-    icon_button(
-        t,
-        "chat-dock",
-        &icons::PANEL_RIGHT,
-        if cfg!(target_os = "macos") {
-            "Dock chat · ⇧⌘C"
-        } else {
-            "Dock chat · Ctrl+Shift+C"
-        },
-        Variant::Ghost,
-        Some(Message::Chat(Action::Toggle)),
-    )
-}
-
-/// The bar both layouts share: what leads scrolls sideways, the hide button stays put.
-fn bar(t: &Theme, strip: El, head: &Head) -> El {
-    bar_with(t, scrolling(strip), head, None)
-}
-
-/// A tab's height in the bar.
-const TAB_HEIGHT: f32 = 30.0;
+/// The bar's height, and a tab's in it.
+const BAR: f32 = 34.0;
+const TAB_HEIGHT: f32 = 26.0;
 
 /// The key of the bar's sideways viewport.
 const STRIP: &str = "chat-bar-strip";
@@ -728,26 +678,24 @@ fn scrolling(strip: El) -> El {
         .child(strip)
 }
 
-/// The bar around a prepared strip, with an optional mark before the hide or dock button.
-fn bar_with(t: &Theme, strip: El, head: &Head, mark: Option<El>) -> El {
+/// The bar around a prepared strip, with an optional mark at its end.
+fn bar_with(strip: El, mark: Option<El>) -> El {
     row()
         .key("chat-bar")
         .w_full()
-        .h(size::PANEL_HEADER)
-        .pl(8.0)
-        .pr(6.0)
+        .h(BAR)
+        .px(5.0)
         .gap(4.0)
         .center_y()
         .child(strip)
         .children(mark)
-        .children(head.hide.then(|| hide_button(t)))
 }
 
 /// Side by side: the plain wheel scrolls the tabs too, and a mark at the end counts what's
 /// unread in tabs out of sight; pressing it brings the first of them into view.
 fn side_by_side(t: &Theme, head: &Head, strip: El, tabs: &[(String, u32, bool)]) -> El {
     let Some(place) = head.strip else {
-        return bar(t, strip, head);
+        return bar(strip);
     };
     let strip = strip.on_layout(|s: &mut App, rect| s.ui.chat_strip.content = rect);
     let viewport = scrolling(strip)
@@ -812,7 +760,7 @@ fn side_by_side(t: &Theme, head: &Head, strip: El, tabs: &[(String, u32, bool)])
         }
         mark
     });
-    bar_with(t, viewport, head, mark)
+    bar_with(viewport, mark)
 }
 
 /// A tab that reports where it lies, so the bar knows when it is out of sight.
@@ -843,6 +791,8 @@ fn tab(t: &Theme, head: &Head, lead: El, label: &str, scope: Scope, unread: u32)
     let draft = !selected && head.drafts.contains(&&scope);
     let color = tint(t, &scope);
     let key = tab_key(&scope);
+    // The sidebar is narrow: the server's globe says enough until its tab is open.
+    let bare = scope == Scope::Server && !selected;
     let close = match &scope {
         Scope::Private(key) => Some(Action::ClosePeer(key.clone())),
         Scope::Past(id) => Some(Action::ClosePast(*id)),
@@ -869,7 +819,7 @@ fn tab(t: &Theme, head: &Head, lead: El, label: &str, scope: Scope, unread: u32)
         .radius(radius::CONTROL)
         .motion(motion::QUICK)
         .child(lead)
-        .child(
+        .children((!bare).then(|| {
             text(label.to_owned())
                 .font(if selected { ty::BODY_STRONG } else { ty::BODY })
                 .color(if selected {
@@ -880,8 +830,11 @@ fn tab(t: &Theme, head: &Head, lead: El, label: &str, scope: Scope, unread: u32)
                     rest
                 })
                 .max_w(96.0)
-                .truncate_fade(),
-        );
+                .truncate_fade()
+        }));
+    if bare {
+        tab = tab.help("Server · everyone on it");
+    }
     if draft {
         tab = tab.child(icon(&icons::PENCIL, 11.0).color(t.faint).a11y_hidden());
     }
@@ -917,7 +870,7 @@ fn tab(t: &Theme, head: &Head, lead: El, label: &str, scope: Scope, unread: u32)
 
 /// The mark under the open tab, on the bar's own hairline.
 fn underline(color: Color) -> El {
-    let drop = (size::PANEL_HEADER - TAB_HEIGHT) / 2.0;
+    let drop = (BAR - TAB_HEIGHT) / 2.0;
     el().pin(Some(8.0), None, Some(8.0), Some(-drop))
         .h(2.0)
         .radius(1.0)
@@ -956,11 +909,7 @@ fn all_tab(t: &Theme, selected: bool) -> El {
                 .color(if selected { t.text } else { t.muted })
                 .a11y_hidden(),
         )
-        .child(
-            text("All")
-                .font(if selected { ty::BODY_STRONG } else { ty::BODY })
-                .color(if selected { t.text } else { t.muted }),
-        );
+        .children(selected.then(|| text("All").font(ty::BODY_STRONG).color(t.text)));
     if selected {
         tab = tab.child(underline(t.text));
     } else {
@@ -1063,6 +1012,8 @@ fn group_tab(
     } else {
         t.muted
     };
+    // As the server's: people are their glyph until one of them is open.
+    let bare = list == List::People && !selected;
     let mut tab = row()
         .key(list.key())
         .role("tab")
@@ -1088,7 +1039,7 @@ fn group_tab(
             }
         })
         .child(lead)
-        .child(
+        .children((!bare).then(|| {
             // The bar never scrolls: names shorten, the channel's first, so the count and
             // chevron always show.
             text(label.to_owned())
@@ -1101,15 +1052,19 @@ fn group_tab(
                     0.0
                 } else {
                     36.0
-                }),
-        );
+                })
+        }));
     if unread > 0 {
         tab = tab.child(badge(t, unread, color));
     }
     if more {
         tab = tab
             .child(icon(&icons::CHEVRON_DOWN, 11.0).color(ink).a11y_hidden())
-            .help("Point here to see them all")
+            .help(if bare {
+                "People · point here to see them all"
+            } else {
+                "Point here to see them all"
+            })
             .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
                 hover_list(s, tx, list, inside)
             });
@@ -1183,7 +1138,7 @@ fn groups(t: &Theme, head: &Head) -> El {
         .h_full()
         .clip_rounded(0.0)
         .child(strip.shrink());
-    bar_with(t, strip, head, None)
+    bar_with(strip, None)
 }
 
 /// The pointer came onto or left a list's tab or the list itself.
@@ -1368,19 +1323,13 @@ fn list_rows(t: &Theme, head: &Head, list: List, narrow: bool) -> Vec<El> {
 }
 
 /// The lists that are open, each hung from its tab (or, for the message box's, above it). They
-/// go on the layer above the column, so call this after the column is placed.
+/// go on the layer above the chat, so call this after it is placed.
 fn lists(s: &App, t: &Theme, layer: &mut Vec<El>) {
     let now = Instant::now();
-    let head = Head::of(s, false);
+    let head = Head::of(s);
     let tabs = s.chat_options.layout == Layout::Tabs;
     let grouped = head.tab_bar == TabBar::Grouped;
     let (window_w, window_h) = s.window_size;
-    // Until its tab has been laid out, a list hangs from where the chat starts.
-    let column = if s.chat_docked() {
-        window_w - width(s)
-    } else {
-        window_w - OVER_EDGE - width(s)
-    };
     for list in List::ALL {
         let shown = match list {
             List::Channels => grouped && !head.past.is_empty(),
@@ -1392,10 +1341,11 @@ fn lists(s: &App, t: &Theme, layer: &mut Vec<El>) {
         }
         // In One Feed a group's rows narrow the stream; in Tabs they open the conversation.
         let rows = list_rows(t, &head, list, !tabs && list != List::SendTo);
-        let wide = 232.0_f32.min(width(s) - 16.0);
+        let wide = 232.0;
         let anchor = rune::memo::layout(list.key());
         let left = anchor
-            .map_or(column + 8.0, |rect| rect[0])
+            // Until its tab has been laid out, a list hangs near where the chat starts.
+            .map_or(window_w - width(window_w), |rect| rect[0])
             .min(window_w - wide - 8.0)
             .max(8.0);
         let card = col()
@@ -1424,20 +1374,19 @@ fn lists(s: &App, t: &Theme, layer: &mut Vec<El>) {
         layer.push(match list {
             // Above the message box, growing upwards.
             List::SendTo => {
-                let top = anchor.map_or(window_h - size::FOOTER - 84.0, |rect| rect[1]);
+                let top = anchor.map_or(window_h - 184.0, |rect| rect[1]);
                 card.pin(Some(left), None, None, Some(window_h - top + 4.0))
             }
             _ => {
-                let bottom = anchor.map_or(size::HEADER + size::PANEL_HEADER - 4.0, |rect| {
-                    rect[1] + rect[3]
-                });
+                let bottom = anchor.map_or(window_h / 2.0, |rect| rect[1] + rect[3]);
                 card.absolute(left, bottom + 6.0)
             }
         });
     }
 }
 
-/// One of One Feed's chips. `list` gives it a chevron and the list that opens under the pointer.
+/// One of One Feed's chips; one with a glyph shows its words only while chosen, since the panel
+/// is narrow. `list` gives it a chevron and the list that opens under the pointer.
 #[allow(clippy::too_many_arguments)]
 fn chip(
     t: &Theme,
@@ -1450,6 +1399,7 @@ fn chip(
     press: Action,
 ) -> El {
     let ink = if selected { t.canvas } else { t.muted };
+    let bare = glyph.is_some() && !selected;
     let mut chip = row()
         .key(key.to_owned())
         .role("radio")
@@ -1462,21 +1412,32 @@ fn chip(
         .radius(radius::PILL)
         .fill(if selected { t.text } else { t.raised })
         .motion(motion::QUICK)
-        .children(glyph.map(|glyph| icon(glyph, 11.0).color(ink).a11y_hidden()))
-        .child(
+        .children(glyph.map(|glyph| {
+            icon(glyph, if bare { 13.0 } else { 11.0 })
+                .color(ink)
+                .a11y_hidden()
+        }))
+        .children((!bare).then(|| {
             text(label.to_owned())
                 .font(ty::SMALL_STRONG)
                 .color(ink)
                 .max_w(110.0)
-                .truncate_fade(),
-        );
+                .truncate_fade()
+        }));
+    if bare {
+        chip = chip.help(format!("{label} only"));
+    }
     if unread.0 > 0 && !selected {
         chip = chip.child(badge(t, unread.0, unread.1));
     }
     if let Some(list) = list {
         chip = chip
             .child(icon(&icons::CHEVRON_DOWN, 10.0).color(ink).a11y_hidden())
-            .help("Point here to pick one")
+            .help(if bare {
+                format!("{label} · point here to pick one")
+            } else {
+                "Point here to pick one".to_owned()
+            })
             .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
                 hover_list(s, tx, list, inside)
             });
@@ -1497,6 +1458,15 @@ fn chip(
             });
     }
     chip
+}
+
+/// Whether One Feed has anything to narrow: talk outside the channel you are in. Until then
+/// its chips would each show the same lines.
+fn narrows(head: &Head) -> bool {
+    !head.peers.is_empty()
+        || !head.past.is_empty()
+        || head.server_talk
+        || *head.filter != Filter::All
 }
 
 /// One Feed: chips that narrow the stream. Side by side there is one per kind. Grouped, the
@@ -1594,7 +1564,7 @@ fn filters(t: &Theme, head: &Head) -> El {
         };
         strip = strip.child(chip);
     }
-    bar(t, strip, head)
+    bar(strip.px(size::EDGE - 5.0))
 }
 
 /// The lines, newest at the foot, following new ones while scrolled there.
@@ -1637,9 +1607,8 @@ fn history(t: &Theme, k: &Kit, lines: Vec<El>, key: &str, empty: &str) -> El {
                     .w_full()
                     .grow(1.0)
                     .justify_end()
-                    .px(14.0)
-                    .py(10.0)
-                    .gap(10.0)
+                    .px(size::EDGE)
+                    .pb(8.0)
                     .children(lines),
             ),
     )
@@ -1648,9 +1617,10 @@ fn history(t: &Theme, k: &Kit, lines: Vec<El>, key: &str, empty: &str) -> El {
 /// What the message box says while empty, and whether it can send.
 fn prompt(s: &App, head: &Head) -> (String, bool) {
     match head.target {
-        Scope::Channel | Scope::Server => ("Write a message".to_owned(), true),
+        Scope::Channel => (format!("Message #{}", head.channel_name()), true),
+        Scope::Server => ("Message the whole server".to_owned(), true),
         Scope::Private(key) if s.private_target(key).is_some() => {
-            ("Write a message".to_owned(), true)
+            (format!("Message {}", head.peer_name(key)), true)
         }
         Scope::Private(key) => (
             format!("{} isn’t on the server", head.peer_name(key)),
@@ -1668,17 +1638,17 @@ fn recipient(t: &Theme, head: &Head) -> El {
         Scope::Channel => (
             icon(&icons::HASH, 13.0).color(color).a11y_hidden(),
             head.channel_name(),
-            "everyone in the channel",
+            "everyone here",
         ),
         Scope::Server => (
             icon(&icons::GLOBE, 13.0).color(color).a11y_hidden(),
             "Server",
-            "everyone on the server",
+            "everyone on it",
         ),
         Scope::Private(key) => (
             avatar(head.peer_name(key), 16.0),
             head.peer_name(key),
-            "only the two of you",
+            "privately",
         ),
         Scope::Past(id) => (
             icon(&icons::HASH, 13.0).color(t.faint).a11y_hidden(),
@@ -1718,14 +1688,14 @@ fn recipient(t: &Theme, head: &Head) -> El {
         )
 }
 
-/// The message box's frame: who it goes to above, the files waiting to go with the message,
-/// and the field below.
-fn send_box(t: &Theme, to: El, tray: Option<El>, field: El, edge: Color) -> El {
+/// The message box's frame: who it goes to above when that needs saying, the files waiting to go
+/// with the message, and the field below.
+fn send_box(t: &Theme, to: Option<El>, tray: Option<El>, field: El, edge: Color) -> El {
     el().key("chat-composer")
         .w_full()
-        .px(12.0)
+        .px(size::EDGE - 2.0)
         .pt(4.0)
-        .pb(12.0)
+        .pb(10.0)
         .child(
             col()
                 .w_full()
@@ -1734,10 +1704,24 @@ fn send_box(t: &Theme, to: El, tray: Option<El>, field: El, edge: Color) -> El {
                 .border(1.0, edge)
                 .motion(motion::QUICK)
                 // One field: the recipient heads it, with no rule splitting it in two.
-                .child(to)
+                .children(to)
                 .children(tray)
                 .child(field),
         )
+}
+
+/// At the start of One Feed's message box while it writes to the channel: the channel's mark,
+/// which opens the list of who else can get it.
+fn channel_mark(t: &Theme) -> El {
+    row()
+        .key(List::SendTo.key())
+        .h(24.0)
+        .px(5.0)
+        .gap(2.0)
+        .center_y()
+        .radius(radius::ROW)
+        .child(icon(&icons::HASH, 14.0).color(t.accent).a11y_hidden())
+        .child(icon(&icons::CHEVRON_UP, 11.0).color(t.faint).a11y_hidden())
 }
 
 /// A small text button inside the recipient line.
@@ -1774,7 +1758,7 @@ fn composer(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
     }
     let ready = enabled && (!chat.draft.trim().is_empty() || files > 0);
     // Up to five lines: Enter sends, Shift+Enter starts a new line.
-    let mut editor = rune::text_input(&s.ui.chat_input, ty::BODY)
+    let mut editor = rune::text_input(&s.ui.chat_input, ty::CHAT)
         .key("input")
         .w_full()
         .color(t.text)
@@ -1814,9 +1798,9 @@ fn composer(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
                     dispatch(s, tx, Message::Chat(back));
                     return true;
                 }
-                // Over the stage, Escape then puts the chat's box away.
-                if key.key == rune::Key::Escape && !s.chat_docked() && s.ui.chat_box_open() {
-                    dispatch(s, tx, Message::ChatBox(false));
+                // Then Escape folds the chat away.
+                if key.key == rune::Key::Escape {
+                    dispatch(s, tx, Message::ChatOpen(false));
                     return true;
                 }
                 false
@@ -1846,48 +1830,52 @@ fn composer(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
                 )),
         );
     }
+    // Opens the list of who can get this, from the line above the field or from its start.
+    let choose = |e: El| {
+        let list = List::SendTo;
+        e.role("button")
+            .label("Choose who gets this")
+            .help("Choose who gets this")
+            .focusable(true)
+            .cursor(rune::Cursor::Pointer)
+            .hover(t.wash(0.06))
+            .focus_ring(2.0, -2.0, t.accent.alpha(0.7))
+            .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
+                hover_list(s, tx, list, inside)
+            })
+            .on_press(move |s: &mut App| s.ui.chat_lists[list as usize].press())
+    };
+    // Almost everything goes to the channel, which the empty field names, so there the choice is
+    // only a mark at the field's start. Anyone else is named above the field for as long as the
+    // message goes to them.
+    let to_channel = feed && *head.target == Scope::Channel;
+    let above = (feed && !to_channel) || matches!(head.target, Scope::Past(_));
     let field = row()
         .role("textbox")
         .w_full()
-        .pl(10.0)
+        .pl(if to_channel { 4.0 } else { 10.0 })
         .pr(3.0)
         .gap(6.0)
+        .children(to_channel.then(|| choose(channel_mark(t)).self_end().mb(5.0)))
         .layer_opacity(if enabled { 1.0 } else { 0.5 })
         .child(
             col()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .pt(4.0)
+                .pt(if above { 4.0 } else { 8.0 })
                 .pb(9.0)
                 .child(rune::auto_grow(editor, 1, 5)),
         )
-        .child(side.children(attach(s, t, enabled)).child(icon_button(
-            t,
-            "chat-send",
-            &icons::SEND,
-            send_help(files),
-            Variant::Ghost,
-            ready.then_some(Message::Chat(Action::Send)),
-        )));
+        .child(
+            side.children(attach(s, t, enabled))
+                .child(send_button(t, files, ready)),
+        );
     let mut to = recipient(t, head);
     if feed {
-        let list = List::SendTo;
-        to = to
-            .role("button")
-            .label("Choose who gets this")
-            .help("Choose who gets this")
-            .focusable(true)
-            .cursor(rune::Cursor::Pointer)
-            .hover(t.wash(0.04))
-            .focus_ring(2.0, -2.0, t.accent.alpha(0.7))
-            .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
-                hover_list(s, tx, list, inside)
-            })
-            .on_press(move |s: &mut App| s.ui.chat_lists[list as usize].press())
-            .child(icon(&icons::CHEVRON_UP, 12.0).color(t.faint).a11y_hidden());
-        if *head.target != Scope::Channel {
-            to = to.child(
+        to = choose(to)
+            .child(icon(&icons::CHEVRON_UP, 12.0).color(t.faint).a11y_hidden())
+            .child(
                 el().key("chat-to-clear")
                     .role("button")
                     .label("Back to the channel")
@@ -1900,7 +1888,6 @@ fn composer(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
                     .child(icon(&icons::X, 12.0).color(t.muted).a11y_hidden())
                     .on_press(send(Message::Chat(head.aim(Scope::Channel)))),
             );
-        }
     }
     // A channel you left can be joined again from here.
     if let Scope::Past(id) = head.target
@@ -1921,7 +1908,31 @@ fn composer(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
     } else {
         t.hairline
     };
-    send_box(t, to, tray(s, t, k), field, edge)
+    send_box(t, above.then_some(to), tray(s, t, k), field, edge)
+}
+
+/// The send arrow. It stands about where the button that opens the chat was, so the second half
+/// of a double-click there doesn't send what was left in the box.
+fn send_button(t: &Theme, files: usize, ready: bool) -> El {
+    let button = icon_button(
+        t,
+        "chat-send",
+        &icons::SEND,
+        send_help(files),
+        Variant::Ghost,
+        ready.then_some(Message::Chat(Action::Send)),
+    );
+    if !ready {
+        return button;
+    }
+    button.on_press(|s: &mut App, tx: &mut Tx| {
+        if s.ui
+            .chat_opened
+            .is_none_or(|at| at.elapsed() >= super::streams::DOUBLE_CLICK)
+        {
+            dispatch(s, tx, Message::Chat(Action::Send));
+        }
+    })
 }
 
 /// The send arrow's tooltip and name, which counts the files it sends.
@@ -1938,11 +1949,178 @@ fn send_help(files: usize) -> String {
     }
 }
 
-/// The chat: bar, history and message box, on `fill`.
-fn panel(s: &App, t: &Theme, k: &Kit) -> El {
+/// The least the open chat stands: a few lines over its message box.
+const LEAST: f32 = 220.0;
+/// The panel's own line: its conversations, search and the way to fold it.
+const TOP: f32 = 40.0;
+/// The band along the panel's top edge that resizes it.
+const EDGE: f32 = 7.0;
+
+/// What the chat has on the stage's corner: the panel while it is open, otherwise the message
+/// that just arrived. Its place is over the stage, whose contents never move for it.
+pub fn corner(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
+    let (stage_w, stage_h) = cx.layout_size("main-pane").map_or_else(
+        || {
+            let (width, height) = s.window_size;
+            if super::streams::fullscreen(s) {
+                (width, height)
+            } else {
+                (width - size::SIDEBAR, height - size::HEADER)
+            }
+        },
+        |[width, height]| (width, height),
+    );
+    let wide = width(stage_w);
+    if s.chat_options.hidden {
+        // The collection has no button of its own: one shows there while something waits.
+        return peek(s, t, stage_w).or_else(|| {
+            (s.tab == crate::Tab::Monster)
+                .then(|| corner_button(s, t, false))
+                .flatten()
+        });
+    }
+    let most = (stage_h - super::streams::chat_top(s)).max(0.0);
+    let tall = s
+        .chat_height
+        .map_or((stage_h * 0.46).clamp(300.0, 560.0), f32::from)
+        .max(LEAST)
+        .min(most)
+        .round();
+    Some(
+        panel(s, t, k, layer)
+            .pin(None, None, Some(0.0), Some(0.0))
+            .w(wide)
+            .h(tall)
+            .fill(t.canvas)
+            .corners([radius::CARD, 0.0, 0.0, 0.0])
+            .clip_rounded(0.0)
+            .border_sides([1.0, 0.0, 0.0, 1.0], t.hairline)
+            .box_shadow(shadow(0.0, 0.0, 28.0, Color::BLACK.alpha(0.34)))
+            // What is under it gets none of its presses.
+            .on_press(|_: &mut App| {})
+            .transition(
+                Transition::opacity()
+                    .combined(Transition::offset(0.0, 12.0))
+                    .springs(motion::OPEN),
+            )
+            .child(resizer(s, t, tall, most)),
+    )
+}
+
+/// What the open chat takes off the right of a stage `stage` wide, for something about `content`
+/// wide that is centred there and would run under it; nothing where there is room for both.
+pub fn clearance(s: &App, stage: f32, content: f32) -> f32 {
+    let chat = width(stage);
+    if s.chat_options.hidden || (stage + content) / 2.0 <= stage - chat {
+        0.0
+    } else {
+        chat
+    }
+}
+
+/// The panel's top edge, which drags to make it taller or shorter; a double-click gives it its
+/// usual height again.
+fn resizer(s: &App, t: &Theme, tall: f32, most: f32) -> El {
+    let resizing = s.ui.chat_before.is_some();
+    el().key("chat-edge")
+        .role("separator")
+        .label("Resize the chat")
+        .help("Drag to resize · double-click for its usual height")
+        .pin(Some(0.0), Some(0.0), Some(0.0), None)
+        .h(EDGE)
+        .cursor(rune::Cursor::ResizeRow)
+        .on_drag(
+            move |s: &mut App, d: &mut Drag, tx: &mut Tx| match d.phase {
+                Phase::Down => {
+                    d.data = tall;
+                    if d.clicks == 2 {
+                        s.chat_height = None;
+                        dispatch(s, tx, Message::SaveChatHeight);
+                    } else {
+                        s.ui.chat_before = Some(s.chat_height);
+                    }
+                }
+                // The hand's last tremble after a double-click moves nothing.
+                Phase::Move if s.ui.chat_before.is_none() => {}
+                Phase::Move => {
+                    tx.instant();
+                    let height = (d.data - d.dy).max(LEAST).min(most);
+                    s.chat_height = Some(height.round() as u16);
+                }
+                Phase::Up => {
+                    let Some(before) = s.ui.chat_before.take() else {
+                        return;
+                    };
+                    if d.cancelled() {
+                        s.chat_height = before;
+                    } else if s.chat_height != before {
+                        dispatch(s, tx, Message::SaveChatHeight);
+                    }
+                }
+            },
+        )
+        .children(resizing.then(|| el().w_full().h(2.0).fill(t.accent).a11y_hidden()))
+}
+
+/// The panel's own line: the conversations or chips where there are any to choose between, its
+/// search, and the way to fold it.
+fn top(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
+    let searching = s.server().chat.searching;
+    let names = match s.chat_options.layout {
+        _ if searching => search_bar(s, t, k),
+        Layout::Tabs => tabs(t, head),
+        Layout::Feed if narrows(head) => filters(t, head),
+        Layout::Feed => row()
+            .px(size::EDGE)
+            .child(text("Chat").font(ty::HEADING).color(t.text)),
+    };
+    row()
+        .key("chat-top")
+        .w_full()
+        .h(TOP)
+        .pr(6.0)
+        .gap(2.0)
+        .center_y()
+        .child(el().grow(1.0).min_w(0.0).child(names))
+        .children((!searching).then(|| {
+            icon_button(
+                t,
+                "chat-search-open",
+                &icons::SEARCH,
+                if cfg!(target_os = "macos") {
+                    "Search messages · ⌘F"
+                } else {
+                    "Search messages · Ctrl+F"
+                },
+                Variant::Ghost,
+                Some(Message::Chat(Action::Search(true))),
+            )
+        }))
+        .child(icon_button(
+            t,
+            "chat-fold",
+            &icons::CHEVRON_DOWN,
+            format!("Fold the chat away · {KEYS}"),
+            Variant::Ghost,
+            Some(Message::ChatOpen(false)),
+        ))
+}
+
+/// The keys that open and fold the chat.
+const KEYS: &str = if cfg!(target_os = "macos") {
+    "⇧⌘C"
+} else {
+    "Ctrl+Shift+C"
+};
+
+/// The chat itself: its own line, the history and the message box. Its size and place are the
+/// caller's.
+fn panel(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
+    lists(s, t, layer);
+    line_menu(s, k, layer);
     let layout = s.chat_options.layout;
     let chat = &s.server().chat;
-    let head = Head::of(s, true);
+    let head = Head::of(s);
     let finding = s.chat_finding();
     let today = chrono::Local::now().date_naive();
     // Rebuilt only when a line arrives or the view changes, not with every meter reading.
@@ -1982,11 +2160,15 @@ fn panel(s: &App, t: &Theme, k: &Kit) -> El {
             if skip > 0 {
                 lines.push(earlier_button(t, shown[skip].id));
             }
+            let mut before = None;
             for entry in &shown[skip..] {
                 if entry.day != day {
                     day = entry.day;
                     lines.push(day_line(t, day, today));
                 }
+                // What a search found stands on its own, each with its way back.
+                let on = !finding && carries_on(before, entry);
+                before = Some(entry);
                 lines.push(line(
                     t,
                     k,
@@ -1996,6 +2178,7 @@ fn panel(s: &App, t: &Theme, k: &Kit) -> El {
                     &chat.me,
                     Some(&s.previews),
                     finding,
+                    on,
                 ));
             }
             history(
@@ -2016,13 +2199,7 @@ fn panel(s: &App, t: &Theme, k: &Kit) -> El {
         .key("chat")
         .role("group")
         .label("Chat")
-        .on_hover_change(|s: &mut App, hovering, _| s.ui.chat_hover = hovering)
-        .h_full()
-        .child(match layout {
-            _ if chat.searching => search_bar(s, t, k),
-            Layout::Tabs => tabs(t, &head),
-            Layout::Feed => filters(t, &head),
-        })
+        .child(top(s, t, k, &head))
         .child(divider(t))
         .child(
             col()
@@ -2030,8 +2207,7 @@ fn panel(s: &App, t: &Theme, k: &Kit) -> El {
                 .min_h(0.0)
                 .w_full()
                 .child(lines)
-                .children(fresh(s, t, layout))
-                .children(search_button(s, t)),
+                .children(fresh(s, t, layout)),
         )
         .children(uploads(s, t, k))
         .children(file_card::downloads(s, t))
@@ -2104,7 +2280,7 @@ fn drop_target(t: &Theme) -> El {
     el().key("chat-drop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .padding(8.0)
-        .fill(t.surface.alpha(0.88))
+        .fill(t.canvas.alpha(0.88))
         .child(
             col()
                 .w_full()
@@ -2422,79 +2598,128 @@ fn fresh(s: &App, t: &Theme, layout: Layout) -> Option<El> {
     )
 }
 
-/// The column docked beside the stage, when there is room and it isn't hidden.
-pub fn column(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
-    s.chat_docked().then(|| {
-        lists(s, t, layer);
-        line_menu(s, k, layer);
-        panel(s, t, k).w(width(s)).fill(t.surface)
-    })
+// ---- while it is folded away ----
+
+/// How far the chat's button and an arriving message stand in from the stage's corner.
+const INSET: f32 = 12.0;
+/// The button's frame on the stage's corner, as tall as a stream's bar beside it.
+pub const BUTTON: f32 = 38.0;
+
+/// The chat's name with what waits unread in it, for its button.
+fn waiting_label(s: &App) -> String {
+    let chat = &s.server().chat;
+    match chat.unread_private() {
+        1 => format!("1 private message · {KEYS}"),
+        private @ 2.. => format!("{private} private messages · {KEYS}"),
+        0 if chat.unread_public() > 0 => format!("New messages · {KEYS}"),
+        0 => format!("Chat · {KEYS}"),
+    }
 }
 
-// ---- over the stage ----
-
-/// How far the hidden chat stands above the foot of the stage, clear of a stream's own bar.
-const OVER_BAR: f32 = 76.0;
-/// How far it stands in from the stage's right edge.
-const OVER_EDGE: f32 = 12.0;
-/// The lines the box over the stage shows; fewer in a short window.
-const OVER_LINES: usize = 5;
-
-/// The title bar's chat button, there while the column is hidden: it opens the chat over the
-/// stage's corner and wears what is unread, a count for private messages and a dot for the rest.
-pub fn title_button(s: &App, t: &Theme) -> El {
+/// The button that opens the chat, or folds it, wearing what waits unread while it is folded: a
+/// count for private messages, a dot for the rest.
+pub fn opener(s: &App, t: &Theme, plain: Variant) -> El {
     let chat = &s.server().chat;
     let private = chat.unread_private();
-    let public = chat.unread_public() > 0;
-    let open = s.ui.chat_box_open();
-    let help = match private {
-        1 => "Chat · 1 private message".to_owned(),
-        2.. => format!("Chat · {private} private messages"),
-        _ if public => "Chat · new messages".to_owned(),
-        _ => "Chat".to_owned(),
-    };
+    let open = !s.chat_options.hidden;
     let button = icon_button(
         t,
         "chat-button",
         &icons::MESSAGE,
-        help,
         if open {
-            Variant::Active
+            format!("Fold the chat away · {KEYS}")
         } else {
-            Variant::Ghost
+            waiting_label(s)
         },
-        // Coming back from a dropped connection there is nobody to write to.
-        s.live().then_some(Message::ChatBox(!open)),
+        if open { Variant::Active } else { plain },
+        s.live().then_some(Message::ChatOpen(!open)),
     );
-    if private > 0 {
-        button.child(
-            badge(t, private, t.private)
-                .key("chat-button-count")
-                .absolute(15.0, -3.0)
-                .border(2.0, t.canvas)
-                .h(20.0)
-                .min_w(20.0)
-                .radius(10.0)
-                .a11y_hidden(),
-        )
-    } else if public {
-        button.child(
-            el().key("chat-button-dot")
-                .absolute(18.0, 3.0)
-                .size(9.0, 9.0)
-                .radius(4.5)
-                .fill(t.accent)
-                .border(1.5, t.canvas)
-                .a11y_hidden(),
-        )
+    let button = if s.live() && !open {
+        button.on_press(|s: &mut App, tx: &mut Tx| {
+            s.ui.chat_opened = Some(Instant::now());
+            dispatch(s, tx, Message::ChatOpen(true));
+        })
     } else {
         button
+    };
+    if open || (private == 0 && chat.unread_public() == 0) {
+        return button;
     }
+    button.child(if private > 0 {
+        badge(t, private, t.private)
+            .key("chat-waiting")
+            .absolute(15.0, -3.0)
+            .border(1.5, t.surface)
+            .a11y_hidden()
+    } else {
+        el().key("chat-waiting")
+            .absolute(18.0, 3.0)
+            .size(9.0, 9.0)
+            .radius(4.5)
+            .fill(t.accent)
+            .border(1.5, t.surface)
+            .a11y_hidden()
+    })
+}
+
+/// The chat's button on the stage's corner, while the chat is folded. `up` is whether it shows
+/// anyway: on an empty stage, and over a picture along with the stream's bar. Otherwise only
+/// something unread keeps it there, and in full screen only what was written to you.
+pub fn corner_button(s: &App, t: &Theme, up: bool) -> Option<El> {
+    let chat = &s.server().chat;
+    let waits =
+        chat.unread_private() > 0 || (chat.unread_public() > 0 && !super::streams::fullscreen(s));
+    // A message that just arrived stands in its place.
+    let shown = s.chat_options.hidden && s.live() && !peeking(s) && (up || waits);
+    shown.then(|| {
+        super::streams::frosted(
+            t,
+            super::streams::holds_overlays(row().center().child(opener(s, t, Variant::Floating))),
+        )
+        .key("chat-corner")
+        .pin(None, None, Some(INSET), Some(INSET))
+        .size(BUTTON, BUTTON)
+        .radius(radius::CARD)
+        .transition(Transition::opacity())
+    })
+}
+
+/// Whether a message that just arrived stands on the stage's corner.
+fn peeking(s: &App) -> bool {
+    s.chat_options.hidden && s.ui.chat_toast.is_some() && in_view(s)
+}
+
+/// A message that just arrived while the chat is folded away, on the corner where the chat will
+/// open: pressed, it is answered there. It goes again by itself.
+fn peek(s: &App, t: &Theme, stage: f32) -> Option<El> {
+    if !peeking(s) {
+        return None;
+    }
+    let toast = s.ui.chat_toast.as_ref()?;
+    let wide = width(stage);
+    // Beside a lone stream's bar where there is room, otherwise above it.
+    let up = if stage / 2.0 > wide + INSET + 320.0 {
+        INSET
+    } else {
+        2.0 * INSET + BUTTON
+    };
+    let mut line = super::streams::frosted(t, arrived(t, &toast.entry))
+        .key("chat-peek")
+        .pin(None, None, Some(INSET), Some(up))
+        .w(wide)
+        .radius(radius::CARD)
+        .box_shadow(shadow(0.0, 6.0, 20.0, Color::BLACK.alpha(0.30)))
+        .transition(Transition::opacity().combined(Transition::offset(0.0, 8.0)));
+    // A private one wears a violet edge.
+    if toast.entry.scope.is_private() {
+        line = line.outline(1.0, 0.0, t.private.alpha(0.5));
+    }
+    Some(line)
 }
 
 /// A line over a picture: who in strong, then what they said, in one paragraph. A file reads
 /// as its name and size, the name its link, and an opened card as what it was: their cards are
-/// the docked column's.
+/// the open chat's.
 fn spoken(t: &Theme, entry: &Entry) -> El {
     let name = Span::new(0, entry.from.len())
         .color(if entry.scope.is_private() {
@@ -2536,49 +2761,16 @@ fn spoken(t: &Theme, entry: &Entry) -> El {
         linked(t, content, found, vec![name])
     };
     words
-        .font(ty::BODY)
+        .font(ty::CHAT)
         .color(t.text)
         .wrap()
         .wrap_anywhere()
         .w_full()
 }
 
-/// What floats over the stage's corner: frosted as a stream's bar is, so it reads over any
-/// picture.
-fn frosted(t: &Theme, e: El) -> El {
-    super::streams::frosted(t, e)
-        .radius(radius::CARD)
-        .transition(Transition::opacity().combined(Transition::offset(0.0, 6.0)))
-}
-
-/// Whether the hidden chat lives over the stage's corner just now: the stage is in view and the
-/// column isn't docked beside it.
-pub fn over_stage(s: &App) -> bool {
-    super::home::stage_showing(s) && !s.chat_docked()
-}
-
-/// The hidden chat, over the corner of the stage. A message that arrives shows there as one
-/// line and goes again by itself; answered, or opened with the title bar's button, the last
-/// lines stand there over a message box until it is closed. `foot` is what lies under the
-/// stage: the status bar, or nothing in full screen.
-pub fn over(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, foot: f32) {
-    if !over_stage(s) {
-        return;
-    }
-    let place = |e: El| {
-        e.pin(None, None, Some(OVER_EDGE), Some(foot + OVER_BAR))
-            .w(width(s))
-    };
-    if s.ui.chat_box_open() {
-        let head = Head::of(s, false);
-        layer.push(place(over_box(s, t, k, &head, foot)));
-        if s.chat_options.layout == Layout::Tabs {
-            conversations(s, &head).build_overlay(k, layer);
-        }
-        lists(s, t, layer);
-    } else if let Some(toast) = &s.ui.chat_toast {
-        layer.push(place(over_line(t, &toast.entry)));
-    }
+/// Whether a message that arrives has the stage's corner to show on.
+pub fn in_view(s: &App) -> bool {
+    super::home::stage_showing(s)
 }
 
 /// Under the pointer a message that just arrived stays; let go of, it stays a moment longer
@@ -2592,35 +2784,34 @@ fn hold_toast(s: &mut App, inside: bool, tx: &mut Tx) {
 }
 
 /// A message that just arrived, as one line: where it was sent, who, and what it says. Pressed,
-/// it is answered there. A private one wears the violet edge.
-fn over_line(t: &Theme, entry: &Entry) -> El {
+/// it is answered there.
+fn arrived(t: &Theme, entry: &Entry) -> El {
     let place = match &entry.scope {
         Scope::Channel | Scope::Past(_) => channel_label(&entry.place),
         Scope::Server => "Server".to_owned(),
         Scope::Private(_) => "to you".to_owned(),
     };
     let answer = col()
-        .key("chat-over-answer")
+        .key("chat-peek-answer")
         .role("button")
         .label(format!("Answer {}", entry.from))
         .help("Answer here")
         .grow(1.0)
         .min_w(0.0)
-        .gap(3.0)
+        .gap(2.0)
         .focusable(true)
         .cursor(rune::Cursor::Pointer)
         .focus_ring(2.0, 4.0, t.accent.alpha(0.7))
         .on_press(send(Message::Chat(Action::Reply(entry.scope.clone()))))
         .child(text(place).font(ty::CAPTION).color(tint(t, &entry.scope)))
         .child(spoken(t, entry).max_lines(3));
-    let mut line = frosted(t, row())
-        .key("chat-over-line")
+    row()
         .role("status")
         .label(format!("{}: {}", entry.from, entry.text))
         .live_region(rune::LiveRegion::Polite)
         .pl(12.0)
         .pr(4.0)
-        .py(9.0)
+        .py(8.0)
         .gap(4.0)
         .items_start()
         .on_hover_change(hold_toast)
@@ -2628,234 +2819,21 @@ fn over_line(t: &Theme, entry: &Entry) -> El {
         .child(
             icon_button(
                 t,
-                "chat-over-dismiss",
+                "chat-peek-dismiss",
                 &icons::CLOSE,
                 "Close",
                 Variant::Ghost,
                 Some(Message::Chat(Action::DismissToast)),
             )
             .mt(-5.0),
-        );
-    if entry.scope.is_private() {
-        line = line.outline(1.0, 0.0, t.private.alpha(0.5));
-    }
-    line
-}
-
-/// The chat's box: the last lines over the message box, with the way to dock the column where
-/// the window has room for it. Tabs' conversations are in its title.
-fn over_box(s: &App, t: &Theme, k: &Kit, head: &Head, foot: f32) -> El {
-    let chat = &s.server().chat;
-    let (window_w, window_h) = s.window_size;
-    let shown = chat.shown(s.chat_options.layout);
-    let said: Vec<_> = shown
-        .iter()
-        .filter(|entry| entry.kind != Kind::Poke)
-        .collect();
-    let count = if window_h < 640.0 { 3 } else { OVER_LINES };
-    let first = said.len().saturating_sub(count);
-    let lines: Vec<El> = said[first..]
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            // The newest may run on; the ones before it give way.
-            let newest = first + index + 1 == said.len();
-            spoken(t, entry)
-                .key(format!("chat-over-{}", entry.id))
-                .max_lines(if newest { 6 } else { 2 })
-        })
-        .collect();
-    let title = if s.chat_options.layout == Layout::Tabs {
-        conversations(s, head)
-            .trigger(switcher(t, head))
-            .build_trigger(k)
-    } else {
-        text("Chat").font(ty::SMALL_STRONG).color(t.muted).px(6.0)
-    };
-    let bar = row()
-        .w_full()
-        .h(34.0)
-        .pl(6.0)
-        .pr(4.0)
-        .gap(2.0)
-        .center_y()
-        .child(title)
-        .child(el().grow(1.0))
-        .children((window_w >= dock_window(s)).then(|| dock_button(t)))
-        .child(icon_button(
-            t,
-            "chat-over-close",
-            &icons::CLOSE,
-            "Close · Esc",
-            Variant::Ghost,
-            Some(Message::ChatBox(false)),
-        ));
-    let body = if lines.is_empty() {
-        col().child(
-            text("No messages yet")
-                .key("chat-empty")
-                .font(ty::SMALL)
-                .color(t.faint),
         )
-    } else {
-        col().gap(5.0).justify_end().children(lines)
-    };
-    // What the stage leaves it: the lines give way to the message box and files on their way.
-    let room = (window_h - size::HEADER - foot - foot.min(1.0) - OVER_BAR - 8.0).max(160.0);
-    let boxed = frosted(t, col())
-        .key("chat-over")
-        .role("group")
-        .label("Chat")
-        .max_h(room)
-        .clip_rounded(radius::CARD)
-        .child(bar)
-        .child(
-            body.w_full()
-                .px(12.0)
-                .pb(6.0)
-                .shrink()
-                .min_h(0.0)
-                .clip_rounded(0.0),
-        )
-        .children(uploads(s, t, k))
-        .children(file_card::downloads(s, t))
-        .child(composer(s, t, k, head));
-    drops(s, t, boxed)
-}
-
-/// The box's title in Tabs: the open conversation, which lists the others, and what waits in
-/// them.
-fn switcher(t: &Theme, head: &Head) -> El {
-    let name = if head.everything {
-        "All".to_owned()
-    } else {
-        match head.target {
-            Scope::Channel => channel_label(head.channel),
-            Scope::Server => "Server".to_owned(),
-            Scope::Private(key) => head.peer_name(key).to_owned(),
-            Scope::Past(id) => channel_label(head.past_name(*id)),
-        }
-    };
-    let private = head.unread_private();
-    let waiting = if private > 0 {
-        Some(badge(t, private, t.private))
-    } else if head.unread_channels() + head.unread_server > 0 {
-        Some(
-            el().size(7.0, 7.0)
-                .radius(3.5)
-                .fill(t.accent)
-                .label("New messages"),
-        )
-    } else {
-        None
-    };
-    row()
-        .key("chat-over-switch")
-        .role("button")
-        .label(format!("Conversation: {name}"))
-        .help("Choose a conversation")
-        .h(24.0)
-        .px(6.0)
-        .gap(5.0)
-        .center_y()
-        .min_w(0.0)
-        .radius(radius::CONTROL)
-        .focusable(true)
-        .cursor(rune::Cursor::Pointer)
-        .hover(t.wash(0.08))
-        .press(t.wash(0.12))
-        .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
-        .on_press(|s: &mut App| s.ui.chat_box_menu = !s.ui.chat_box_menu)
-        .child(
-            text(name)
-                .font(ty::SMALL_STRONG)
-                .color(t.text)
-                .truncate_fade()
-                .min_w(0.0),
-        )
-        .child(
-            icon(&icons::CHEVRON_DOWN, 12.0)
-                .color(t.muted)
-                .a11y_hidden(),
-        )
-        .children(waiting)
-}
-
-/// Tabs' conversations as a menu, each with what is unread in it: the box has no room for tabs.
-fn conversations(s: &App, head: &Head) -> Menu {
-    let pick = |key: String, label: String, scope: Option<Scope>, unread: u32, on: bool| {
-        let item = MenuItem::new(label).key(key).checked(on).on_select_tx(
-            move |s: &mut App, tx: &mut Tx| {
-                s.ui.chat_box_menu = false;
-                let action = match &scope {
-                    Some(scope) => Action::Target(scope.clone()),
-                    None => Action::Everything,
-                };
-                dispatch(s, tx, Message::Chat(action));
-            },
-        );
-        if unread > 0 {
-            item.badge(unread.min(99).to_string())
-        } else {
-            item
-        }
-    };
-    let to = |scope: &Scope| format!("chat-over-pick-{}", tab_key(scope));
-    let mut menu = Menu::new("chat-over-menu")
-        .label("Conversations")
-        .open(s.ui.chat_box_menu)
-        .placement(Placement::BottomStart)
-        .gutter(4.0)
-        .min_width(200.0)
-        .max_width(width(s) - 12.0)
-        .on_close(|s: &mut App| s.ui.chat_box_menu = false)
-        .item(pick(
-            "chat-over-pick-all".to_owned(),
-            "All".to_owned(),
-            None,
-            0,
-            head.everything,
-        ))
-        .item(pick(
-            to(&Scope::Channel),
-            channel_label(head.channel),
-            Some(Scope::Channel),
-            head.unread_channel,
-            head.on(&Scope::Channel),
-        ))
-        .item(pick(
-            to(&Scope::Server),
-            "Server".to_owned(),
-            Some(Scope::Server),
-            head.unread_server,
-            head.on(&Scope::Server),
-        ));
-    for (key, name, unread) in &head.peers {
-        let scope = Scope::Private((*key).to_owned());
-        let on = head.on(&scope);
-        menu = menu.item(
-            pick(to(&scope), (*name).to_owned(), Some(scope), *unread, on).lead(avatar(name, 16.0)),
-        );
-    }
-    for (id, name, unread) in &head.past {
-        let scope = Scope::Past(*id);
-        let on = head.on(&scope);
-        menu = menu.item(pick(
-            to(&scope),
-            channel_label(name),
-            Some(scope),
-            *unread,
-            on,
-        ));
-    }
-    menu
 }
 
 /// A message that arrived while the stage was out of view (behind Settings, or on a page of
 /// its own), on a notice card: who, where it was sent, what it says, and Reply or Open Chat. A
-/// private one wears the violet edge. Over the stage it is a line in the corner instead.
+/// private one wears the violet edge. With the stage in view it shows there instead.
 pub fn toast(s: &App, t: &Theme) -> Option<El> {
-    if super::home::stage_showing(s) {
+    if in_view(s) {
         return None;
     }
     let entry = &s.ui.chat_toast.as_ref()?.entry;
@@ -2961,9 +2939,9 @@ fn sample(t: &Theme, k: &Kit, layout: Layout, tab_bar: TabBar) -> El {
         past: Vec::new(),
         unread_channel: 0,
         unread_server: 0,
+        server_talk: false,
         drafts: Vec::new(),
         tab_bar,
-        hide: false,
         strip: None,
     };
     let lines = entries
@@ -2973,38 +2951,40 @@ fn sample(t: &Theme, k: &Kit, layout: Layout, tab_bar: TabBar) -> El {
             // Enough to show one of each kind of tag.
             Layout::Feed => matches!(entry.id, 1 | 3 | 4),
         })
-        .map(|entry| line(t, k, entry, layout, 0, "", None, false))
+        .map(|entry| line(t, k, entry, layout, 0, "", None, false, false))
         .collect();
-    let mut to = recipient(t, &head);
-    if layout == Layout::Feed {
-        to = to.child(icon(&icons::CHEVRON_UP, 12.0).color(t.faint));
-    }
+    let feed = layout == Layout::Feed;
     let field = row()
         .w_full()
         .h(34.0)
-        .px(10.0)
+        .pl(if feed { 4.0 } else { 10.0 })
+        .pr(10.0)
         .gap(6.0)
         .center_y()
+        .children(feed.then(|| channel_mark(t)))
         .child(
-            text("Write a message")
-                .font(ty::BODY)
-                .color(t.faint)
-                .truncate_fade()
-                .grow(1.0)
-                .min_w(0.0),
+            text(match &target {
+                Scope::Private(key) => format!("Message {}", head.peer_name(key)),
+                _ => format!("Message #{}", head.channel),
+            })
+            .font(ty::BODY)
+            .color(t.faint)
+            .truncate_fade()
+            .grow(1.0)
+            .min_w(0.0),
         )
         .child(icon(&icons::SEND, 15.0).color(t.faint));
     col()
         .w_full()
         .h_full()
-        .fill(t.surface)
+        .fill(t.canvas)
         .child(match layout {
             Layout::Tabs => tabs(t, &head),
             Layout::Feed => filters(t, &head),
         })
         .child(divider(t))
         .child(history(t, k, lines, &format!("chat-sample-{layout:?}"), ""))
-        .child(send_box(t, to, None, field, t.hairline))
+        .child(send_box(t, None, None, field, t.hairline))
         .inert()
         .a11y_hidden()
 }

@@ -33,7 +33,7 @@ const MERGED: usize = 200;
 /// still be the same line: the backend dates lines by its own clock, this computer by its own.
 const SAME_LINE_SECONDS: i64 = 120;
 
-/// How the chat column lays conversations out (Settings › Chat).
+/// How the chat lays conversations out (Settings › Chat).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Layout {
@@ -73,18 +73,19 @@ impl Layout {
     }
 }
 
-/// How text chat shows, and what happens while its column is hidden (Settings > Chat).
+/// How text chat shows, and what happens while it is folded away (Settings > Chat).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub layout: Layout,
-    /// The column is hidden: the chat opens over the stage's corner instead.
+    /// The chat is folded away, leaving its button on the stage's corner.
     pub hidden: bool,
-    /// A new message shows over the stage's corner while the column is hidden.
+    /// A new message shows for a moment while the chat is folded away.
     pub popups: bool,
     /// Only private messages pop up; channel and server ones just light the dot.
     pub popups_private_only: bool,
-    /// The column hides itself while a stream is being watched.
+    /// The chat hid itself while a stream was watched, in the versions where it stood beside the
+    /// stage. It never takes room from a stream now; kept so older files still load.
     pub hide_while_watching: bool,
     /// How Tabs fits many conversations into its bar.
     pub tab_bar: TabBar,
@@ -100,7 +101,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             layout: Layout::Tabs,
-            hidden: false,
+            hidden: true,
             popups: true,
             popups_private_only: false,
             hide_while_watching: false,
@@ -285,7 +286,7 @@ pub struct Room {
     pub name: String,
 }
 
-/// What the chat column asks for.
+/// What the chat asks for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Draft(String),
@@ -314,16 +315,15 @@ pub enum Action {
     Narrow(Scope),
     /// Forgets every server's saved conversations. Asked twice before it happens.
     ClearHistory,
-    /// Hides the column, or docks it again. Where the window is too narrow to dock, opens the
-    /// chat over the stage or puts it away.
+    /// Folds the chat, or opens it again.
     Toggle,
-    /// Docks the column on this conversation.
+    /// Opens the chat on this conversation.
     Open(Scope),
-    /// Opens the chat over the stage on this conversation with the message box ready, from a
-    /// message that just arrived.
+    /// Opens the chat on this conversation with the message box ready, from a message that just
+    /// arrived.
     Reply(Scope),
     DismissToast,
-    /// Opens the search over the docked column's lines, or puts it away.
+    /// Opens the search over the chat's lines, or puts it away.
     Search(bool),
     /// What is searched for.
     Query(String),
@@ -463,6 +463,13 @@ impl Chat {
     #[cfg(test)]
     fn is_empty_for_tests(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Whether anyone has written to the whole server, its own welcome aside.
+    pub fn server_talk(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.scope == Scope::Server && entry.kind != Kind::Notice)
     }
 
     /// The lines a layout shows, oldest first.
