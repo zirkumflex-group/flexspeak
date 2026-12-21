@@ -2,35 +2,31 @@
 
 ## Layout
 
-- `apps/desktop`: the desktop app (crate `flexspeak`). The root `Cargo.toml` is its workspace, with `packages/api` and the vendored protocol crates, so its commands run from the root. Checks: `cargo test --locked -p flexspeak -p flexspeak-api`, `cargo clippy --locked -p flexspeak -p flexspeak-api --all-targets -- -D warnings`, `cargo fmt --check`, and `python3 -m unittest discover -s scripts -p 'test_*.py'` for the release scripts. [`docs/development.md`](docs/development.md) has the source map.
-- `packages/backend`: the backend, a Cargo workspace of its own with its own lock file. Run and check it from that folder: `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`. Its CI is `.github/workflows/backend.yml`; a change only there releases no app.
-- `packages/api`: the contract between the app and the backend (crate `flexspeak-api`). A new or changed call, or a change to the shared Monster rules, goes here once, and needs both the app's and the backend's checks.
-- `apps/ios`: the iPhone app, work in progress. Its Rust library (`apps/ios/rust`, crate `flexspeak-ios`) compiles the desktop app's session sources behind a C interface, so a change to `client`, `hub`, `audio`, `chat`, `streaming`, `monster` or `backend_api` can break it: `cargo check --locked -p flexspeak-ios` shows that on any computer. The app itself builds only on a Mac; [`apps/ios/HANDOFF.md`](apps/ios/HANDOFF.md) says how.
-- `vendor/` holds the patched TeamSpeak protocol crates, `scripts/` the release packaging, `infra/mirror/` the update mirror (its own Cargo project, built on the server it runs on), `docs/` notes per feature.
+- `apps/desktop`: the desktop app (crate `flexspeak`). The root `Cargo.toml` is its workspace, with `packages/api` and the vendored protocol crates, so its commands run from the root. [`docs/development.md`](docs/development.md) has the source map.
+- `packages/backend`: the backend, a Cargo workspace of its own with its own lock file; its commands run from that folder. A change only there releases no app.
+- `packages/api`: the contract between the app and the backend (crate `flexspeak-api`). A new or changed call, or a change to the shared Monster rules, goes here once, and affects both.
+- `apps/ios`: the iPhone app, work in progress. Its Rust library (`apps/ios/rust`) compiles the desktop app's session sources behind a C interface, so a change to one of those can break it. Only a Mac can build it, so the iOS workflow does, whenever such a source changes; `cargo check -p flexspeak-ios` fails on Windows whatever you changed. [`apps/ios/HANDOFF.md`](apps/ios/HANDOFF.md) has the rest.
+- `vendor/` holds the patched TeamSpeak protocol crates, `scripts/` the checks, shipping and release packaging, `infra/mirror/` the update mirror (its own Cargo project, built on the server it runs on), `docs/` notes per feature.
+
+`python scripts/ship.py check` runs CI's checks for the parts you changed.
+
+## Shipping
+
+"Ship", "ship it" or "merge it to main", anywhere in a request, means: take the change all the way to a published release as [`docs/shipping.md`](docs/shipping.md) describes. It is the go-ahead to push, open the PR and merge it; no command has to be typed. Asking about shipping, or how it works, is not. Without that word, stop at a finished local change and say so.
 
 ## UI changes
 
-When a change adds, removes or alters visible UI, show the result inline in the thread before finishing: render every affected screen and state with `cargo run --release --locked --features tooling -- --snap <file>.png --scene <name>` (`--list-scenes` names them, and a new state gets a new scene; shipped builds leave the tooling out), then embed each PNG in your reply with Markdown image syntax and an absolute path. Done means each changed state is visible in the thread, including one that was removed from the UI.
+You have a free hand with the design. [`docs/design-system.md`](docs/design-system.md) records how the app looks today and which tokens and widgets exist; it is there to inform an idea, not to veto one. Propose a different direction when you see a better one, and update the doc when it lands.
 
-The PR carries the same screenshots, in a `## Screenshots` section of its description: one image per changed state, captioned with the scene name, plus a before shot (rendered from `main`) for a state that changed or was removed. Push the PNGs to the `pr-screenshots` branch in a folder named after the PR branch, never to the PR branch itself, so they stay out of `main`:
+Look at what you built: render each state you changed with `cargo run --release --locked --features tooling -- --snap <file>.png --scene <name>` (`--list-scenes` names them, and a new state gets a new scene), and embed the PNGs in your reply with Markdown image syntax and an absolute path. Starting a built exe from PowerShell needs `Start-Process -Wait`, or it returns before the PNG exists. Show a before shot where the comparison helps the user judge.
 
-```sh
-wt=$(mktemp -d) && git worktree add --detach "$wt" && cd "$wt"
-git fetch origin pr-screenshots && git switch pr-screenshots || git switch --orphan pr-screenshots
-mkdir -p "<pr-branch>" && cp /path/to/*.png "<pr-branch>/"
-git add . && git commit -m "Screenshots for <pr-branch>" && git push origin pr-screenshots
-cd - && git worktree remove "$wt"
-```
+## Working on the maintainer's PC
 
-Embed each by its raw URL: `![<scene>](https://raw.githubusercontent.com/zirkumflex-group/flexspeak/pr-screenshots/<pr-branch>/<file>.png)`. When the UI changes again during review, push the new shots under new file names, since GitHub caches images by URL, and update the section.
-
-## Changelog
-
-Settings → Updates and the GitHub release notes are built by `scripts/release.py` from the message of the commit that lands on `main`. A change people can notice needs an entry there, or the app shows only the commit subject under Changed.
-
-- In the PR description, write one line per change starting `New:`, `Fixed:` or `Changed:`, in plain language for people using the app.
-- When merging, squash and pass those lines as the commit body, so they reach `main`: `gh pr merge <number> --squash --body-file <notes>`. A merge commit drops them.
-- Don't add build entries to `apps/desktop/CHANGELOG.md` by hand; the release build adds them. Edit it only to reword an entry.
+- In a worktree under `.claude/worktrees` or `~/.t3/worktrees`, set `CARGO_TARGET_DIR` to a short path of its own, such as `C:\fs-<branch>`: libwebrtc's headers pass Windows' 260-character limit there, and webrtc-sys fails with missing absl headers.
+- A running Flexspeak locks `target/release/flexspeak.exe`; rename the file to build without closing the app.
+- The user's own client is usually running, and Flexspeak is single-instance. Ask before closing it. Restart it through the desktop's shell (ShellExecute on the desktop window's `Shell.Application`), because anything started from an agent's shell dies when the agent's session ends.
+- A test that plays sound on the real speakers stays at or below 2% of full scale and under 1 s; say beforehand that it will play.
+- The live backend and the update mirror run on the maintainer's server, pinned to a commit, and don't update themselves from this repository. Change nothing there without the user's go-ahead in the current conversation.
 
 ## Logs
 
