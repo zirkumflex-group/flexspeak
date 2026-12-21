@@ -323,6 +323,14 @@ pub enum Action {
     /// message that just arrived.
     Reply(Scope),
     DismissToast,
+    /// Opens the search over the docked column's lines, or puts it away.
+    Search(bool),
+    /// What is searched for.
+    Query(String),
+    /// Draws more of the lines from before the oldest one shown.
+    Earlier,
+    /// Leaves the search and shows a line it found where it was said, by its id.
+    Show(u64),
     Layout(Layout),
     Options(Settings),
 }
@@ -372,6 +380,12 @@ pub struct Chat {
     pub filter: Filter,
     /// Tabs is on its All tab: every conversation together, tagged as the feed tags them.
     pub everything: bool,
+    /// The search field stands in for the column's bar.
+    pub searching: bool,
+    /// What is searched for, as typed.
+    pub query: String,
+    /// Lines asked for beyond the newest ones the column draws at first.
+    pub earlier: usize,
     /// What the message box holds, for `target`.
     pub draft: String,
     /// The last paste didn't fit and was cut at `MAX_BYTES`; cleared by the next edit.
@@ -472,6 +486,43 @@ impl Chat {
                 }
             })
             .collect()
+    }
+
+    /// Whether the column shows what a search found instead of a conversation. An empty search
+    /// field leaves the conversation in view.
+    pub fn finding(&self) -> bool {
+        self.searching && !self.query.trim().is_empty()
+    }
+
+    /// The lines that hold every word searched for, in what was said or who said it, from every
+    /// conversation, oldest first.
+    pub fn found(&self) -> Vec<&Entry> {
+        let query = self.query.to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
+        self.entries
+            .iter()
+            .filter(|entry| {
+                let (text, from) = (entry.text.to_lowercase(), entry.from.to_lowercase());
+                words
+                    .iter()
+                    .all(|word| text.contains(word) || from.contains(word))
+            })
+            .collect()
+    }
+
+    /// Leaves the search, if one is open.
+    pub fn end_search(&mut self) {
+        self.searching = false;
+        self.query.clear();
+        self.earlier = 0;
+    }
+
+    /// The conversation a line belongs to now: a channel you have left since is history.
+    pub fn conversation(&self, entry: &Entry) -> Scope {
+        match &entry.scope {
+            Scope::Channel if entry.room != self.here => Scope::Past(entry.room),
+            scope => scope.clone(),
+        }
     }
 
     /// Whether lines are drawn as the feed draws them: tagged by where they went.
@@ -1699,6 +1750,38 @@ mod tests {
             from: from.to_owned(),
             text: text.to_owned(),
         }
+    }
+
+    #[test]
+    fn a_search_finds_every_word_in_what_was_said_or_who_said_it() {
+        let mut chat = Chat::default();
+        chat.receive(
+            incoming(Scope::Channel, "Theo", "Boss notes are up"),
+            "Lobby",
+        );
+        chat.receive(incoming(Scope::Server, "Lukas", "restart at 4"), "Lobby");
+        chat.receive(
+            incoming(Scope::Private("m".into()), "Mara", "notes for you"),
+            "Lobby",
+        );
+        let found = |chat: &mut Chat, query: &str| {
+            chat.query = query.into();
+            chat.found()
+                .iter()
+                .map(|entry| entry.from.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found(&mut chat, "NOTES"), ["Theo", "Mara"]);
+        assert_eq!(found(&mut chat, "mara notes"), ["Mara"]);
+        assert!(found(&mut chat, "notes restart").is_empty());
+
+        chat.searching = true;
+        chat.query = "  ".into();
+        assert!(!chat.finding(), "an empty field leaves the conversation");
+        chat.query = "notes".into();
+        assert!(chat.finding());
+        chat.end_search();
+        assert!(!chat.finding() && chat.query.is_empty());
     }
 
     #[test]

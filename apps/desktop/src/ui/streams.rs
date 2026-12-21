@@ -93,6 +93,13 @@ fn supported(s: &App) -> bool {
     connected && s.server().state.server_version.starts_with("6.")
 }
 
+/// Whether the server has said it is something older than TeamSpeak 6. Not the opposite of
+/// [`supported`]: while a connection is being made or has dropped, nothing is known to be missing.
+fn too_old(s: &App) -> bool {
+    let version = &s.server().state.server_version;
+    !version.is_empty() && !version.starts_with("6.")
+}
+
 /// How long the pointer rests on the streams before their toolbar and bar step aside.
 pub const OVERLAY_IDLE: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -484,10 +491,11 @@ fn tools(s: &App, t: &Theme, supported: bool, watching: bool) -> El {
             t,
             "hide-unjoined",
             // With words it shows what pressing it does; alone, the lit glyph shows how it is.
+            // A screen, not an eye: the eye is about which channels and people you see.
             if hide != words {
-                &icons::EYE_OFF
+                &icons::MONITOR_OFF
             } else {
-                &icons::EYE
+                &icons::MONITOR
             },
             words.then_some(if hide {
                 "Show Unjoined"
@@ -605,9 +613,15 @@ fn short(name: &str) -> String {
 }
 
 /// The ways to start sharing, in the empty pane: each quick source goes live with one click,
-/// always public, and the last button opens the dialog for everything else.
-fn go_live(s: &App, t: &Theme) -> El {
+/// always public, and the last button opens the dialog for everything else. `lead` is whether
+/// sharing is the main thing to do here; it isn't while someone's stream waits to be watched.
+fn go_live(s: &App, t: &Theme, lead: bool) -> El {
     let quick = quick_sources(s);
+    let first = if lead {
+        Variant::Primary
+    } else {
+        Variant::Secondary
+    };
     let mut actions = row()
         .key("go-live")
         .gap(size::GAP)
@@ -622,7 +636,7 @@ fn go_live(s: &App, t: &Theme) -> El {
                 short(&source.name),
                 Some(quick_icon(source)),
                 if index == 0 {
-                    Variant::Primary
+                    first
                 } else {
                     Variant::Secondary
                 },
@@ -642,11 +656,7 @@ fn go_live(s: &App, t: &Theme) -> El {
                 "More Options…"
             },
             only.then_some(&icons::MONITOR_UP),
-            if only {
-                Variant::Primary
-            } else {
-                Variant::Ghost
-            },
+            if only { first } else { Variant::Ghost },
             Some(Message::OpenShare(None)),
         )
         .help("Choose a screen, window or camera, its quality and who may watch"),
@@ -660,6 +670,10 @@ fn no_streams(s: &App, t: &Theme, supported: bool) -> El {
     let shares = &s.server().streaming.sharing.shares;
     let sharing = !shares.is_empty();
     let hidden = tucked(s);
+    let joinable = hidden
+        .iter()
+        .filter(|stream| watch_blocked(s, supported, stream).is_none())
+        .count();
     let mut state = col()
         .key("no-streams")
         .grow(1.0)
@@ -693,7 +707,8 @@ fn no_streams(s: &App, t: &Theme, supported: bool) -> El {
                 .children(
                     hidden
                         .iter()
-                        .map(|stream| live_chip(s, t, supported, stream)),
+                        // One stream to watch is what the pane is for; of several, none leads.
+                        .map(|stream| live_chip(s, t, supported, stream, joinable == 1)),
                 )
         }));
     if sharing {
@@ -745,7 +760,7 @@ fn no_streams(s: &App, t: &Theme, supported: bool) -> El {
                 })),
         );
     } else if supported && streaming::AVAILABLE {
-        state = state.child(go_live(s, t));
+        state = state.child(go_live(s, t, joinable == 0));
     }
     if !sharing {
         state = state.children(live_elsewhere(s, t));
@@ -758,7 +773,7 @@ fn no_streams(s: &App, t: &Theme, supported: bool) -> El {
         .px(size::PAGE)
         .pb(size::PAGE)
         .gap(10.0);
-    if !supported {
+    if too_old(s) {
         content = content.child(notice(t).child(muted(
             t,
             "This server does not advertise TeamSpeak 6. Server-channel streaming is unavailable.",
@@ -1369,25 +1384,40 @@ fn also_live(
         .flex_wrap()
         .child(faint(t, "Also live:"));
     for stream in streams {
-        chips = chips.child(live_chip(s, t, supported, stream));
+        chips = chips.child(live_chip(s, t, supported, stream, false));
     }
     Some(chips)
 }
 
-/// One stream as a button that joins it: who, and what they share.
-fn live_chip(s: &App, t: &Theme, supported: bool, stream: &streaming::StreamInfo) -> El {
+/// One stream as a button that joins it: who, and what they share. `lead` makes it the pane's
+/// main button.
+fn live_chip(
+    s: &App,
+    t: &Theme,
+    supported: bool,
+    stream: &streaming::StreamInfo,
+    lead: bool,
+) -> El {
     let blocked = watch_blocked(s, supported, stream);
     button(
         t,
         &format!("watch-{}", stream.id),
         format!("{} · {}", publisher_name(s, stream.publisher), stream.name),
         Some(&icons::MONITOR_PLAY),
-        Variant::Secondary,
+        if lead && blocked.is_none() {
+            Variant::Primary
+        } else {
+            Variant::Secondary
+        },
         blocked
             .is_none()
             .then(|| Message::WatchStream(stream.id.clone())),
     )
-    .help(blocked.unwrap_or("Watch beside the others"))
+    .help(blocked.unwrap_or(if s.server().streaming.watched() == 0 {
+        "Watch this stream"
+    } else {
+        "Watch beside the others"
+    }))
 }
 
 /// The margin around several streams on the stage.

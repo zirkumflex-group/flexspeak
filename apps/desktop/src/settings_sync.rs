@@ -15,7 +15,9 @@ use crate::settings::{self, Synced};
 pub const SAVE_DELAY: Duration = Duration::from_secs(2);
 /// How often the server's copy is checked while signed in.
 pub const FETCH_EVERY: Duration = Duration::from_secs(5 * 60);
-/// How soon a request that didn't reach the server is tried again.
+/// How soon a request that didn't reach the server is tried again. Each failure in a row
+/// doubles the wait, up to [`FETCH_EVERY`], so a server that is down for hours isn't asked twice
+/// a minute by everyone.
 pub const RETRY: Duration = Duration::from_secs(30);
 
 /// Something for `main` to do.
@@ -110,6 +112,8 @@ pub struct SettingsSync {
     /// The account's copy, while waiting for [`Choice`].
     pub choice: Option<SyncedSettings>,
     pub offline: bool,
+    /// Requests that failed in a row since the server last answered.
+    failures: u32,
     pub last_synced: Option<Instant>,
 }
 
@@ -150,7 +154,19 @@ impl SettingsSync {
         self.server_data = None;
         self.sending = None;
         self.choice = None;
+        self.reached();
+    }
+
+    /// The server answered: whatever fails next starts from the short wait again.
+    fn reached(&mut self) {
         self.offline = false;
+        self.failures = 0;
+    }
+
+    /// How long to wait after the latest failure in a row.
+    fn retry_in(&self) -> Duration {
+        let doubled = self.failures.saturating_sub(1).min(8);
+        (RETRY * 2u32.pow(doubled)).min(FETCH_EVERY)
     }
 
     /// Runs every second or so: notices changes, and sends or checks when one is due.
@@ -238,11 +254,11 @@ impl SettingsSync {
         match answer {
             Answer::Fetched(_, Ok(copy)) => {
                 self.fetched = true;
-                self.offline = false;
+                self.reached();
                 self.compare(now, copy, local)
             }
             Answer::Saved(_, Ok(saved)) => {
-                self.offline = false;
+                self.reached();
                 self.server_data = self.sending.take();
                 self.seen = saved.version;
                 self.last_synced = Some(now);
@@ -264,12 +280,12 @@ impl SettingsSync {
             Answer::Saved(_, Err(problem)) => {
                 self.trouble(&problem);
                 self.sending = None;
-                self.save_due = Some(now + RETRY);
+                self.save_due = Some(now + self.retry_in());
                 Vec::new()
             }
             Answer::Fetched(_, Err(problem)) => {
                 self.trouble(&problem);
-                self.next_fetch = Some(now + RETRY);
+                self.next_fetch = Some(now + self.retry_in());
                 Vec::new()
             }
         }
@@ -282,6 +298,7 @@ impl SettingsSync {
             tracing::warn!("Settings sync: {}", problem.message);
         }
         self.offline = true;
+        self.failures = self.failures.saturating_add(1);
     }
 
     fn compare(
@@ -686,6 +703,36 @@ mod tests {
             .is_empty()
         );
         assert_eq!(sync.status(true), Status::Offline);
+        assert_eq!(sync.tick(now + RETRY, ctx(&local)), [Effect::Fetch]);
+    }
+
+    #[test]
+    fn a_server_that_stays_away_is_asked_less_and_less_often() {
+        let local = renamed("Sam");
+        let mut now = Instant::now();
+        let mut sync = started(3, now, &local);
+        let fail = |sync: &mut SettingsSync, now| {
+            let generation = sync.generation();
+            sync.answer(
+                now,
+                Answer::Fetched(generation, Err(problem(problem::SERVER))),
+                ctx(&local),
+            );
+        };
+        for wait in [30, 60, 120, 240, 300, 300] {
+            fail(&mut sync, now);
+            let wait = Duration::from_secs(wait);
+            let early = now + wait - Duration::from_secs(1);
+            assert_eq!(sync.tick(early, ctx(&local)), []);
+            now += wait;
+            assert_eq!(sync.tick(now, ctx(&local)), [Effect::Fetch], "{wait:?}");
+        }
+        // Once it answers, the next failure is tried again soon.
+        fetched(&mut sync, now, Some(copy(3, &local)), &local);
+        assert_eq!(sync.status(true), Status::UpToDate(Some(now)));
+        now += FETCH_EVERY;
+        assert_eq!(sync.tick(now, ctx(&local)), [Effect::Fetch]);
+        fail(&mut sync, now);
         assert_eq!(sync.tick(now + RETRY, ctx(&local)), [Effect::Fetch]);
     }
 

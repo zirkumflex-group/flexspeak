@@ -8403,10 +8403,16 @@ impl App {
             && (self.chat_docked() || self.ui.chat_box_open())
     }
 
+    /// Whether the docked column shows what a search found, not a conversation.
+    fn chat_finding(&self) -> bool {
+        self.chat_docked() && self.server().chat.finding()
+    }
+
     /// Clears the unread counts of what the chat has on screen, and its pop-up.
     fn chat_seen(&mut self) {
-        // Read back, the lines below wait under the "new messages" control.
-        if self.chat_showing() && !self.ui.chat_back {
+        // Read back, the lines below wait under the "new messages" control. Behind a search's
+        // finds they wait too.
+        if self.chat_showing() && !self.ui.chat_back && !self.chat_finding() {
             let layout = self.chat_options.layout;
             self.server_mut().chat.mark_seen(layout);
             self.ui.chat_toast = None;
@@ -8422,7 +8428,7 @@ impl App {
         let (layout, options) = (self.chat_options.layout, self.chat_options);
         let active = self.active == Some(id);
         let showing = active && self.chat_showing();
-        let back = self.ui.chat_back;
+        let back = self.ui.chat_back || self.chat_finding();
         // A private message is for you alone, and so is a line that names you: in the
         // background they sound and flash the taskbar. Other channel and server messages only
         // wait as unread.
@@ -8599,9 +8605,80 @@ impl App {
         self.chat_seen();
     }
 
+    /// Shows a line a search found in its conversation, with what was said around it.
+    fn chat_show(&mut self, id: u64) {
+        let layout = self.chat_options.layout;
+        let chat = &mut self.server_mut().chat;
+        chat.end_search();
+        let Some(scope) = chat
+            .entries()
+            .find(|entry| entry.id == id)
+            .map(|entry| chat.conversation(entry))
+        else {
+            return;
+        };
+        match layout {
+            // The box keeps pointing where it did: only the view moves.
+            chat::Layout::Feed => {
+                if !chat.shown(layout).iter().any(|entry| entry.id == id) {
+                    chat.filter = chat::Filter::All;
+                }
+            }
+            chat::Layout::Tabs if chat.everything => {}
+            chat::Layout::Tabs => self.chat_open(scope),
+        }
+        // As far back as the line, with some lines before it.
+        let chat = &mut self.server_mut().chat;
+        let shown = chat.shown(layout);
+        if let Some(at) = shown.iter().position(|entry| entry.id == id) {
+            let back = shown.len() - at + 20;
+            chat.earlier = back.saturating_sub(ui::CHAT_LINES);
+            self.ui.chat_reveal = Some(id);
+        }
+        self.ui.chat_back = false;
+    }
+
     fn chat_action(&mut self, action: chat::Action) -> Task {
         use chat::Action;
+        // Whatever shows a conversation shows it from its newest lines, and not behind a search.
+        if matches!(
+            action,
+            Action::Send
+                | Action::Target(_)
+                | Action::Filter(_)
+                | Action::Narrow(_)
+                | Action::Everything
+                | Action::Message(_)
+                | Action::MessageFrom(_)
+                | Action::People
+                | Action::Toggle
+                | Action::Open(_)
+                | Action::Reply(_)
+        ) {
+            self.server_mut().chat.end_search();
+        }
         match action {
+            // Asked for again, the search keeps what was typed and takes the keyboard back.
+            Action::Search(true) => {
+                self.server_mut().chat.searching = true;
+                self.ui.chat_search.focused = true;
+            }
+            Action::Search(false) => {
+                self.server_mut().chat.end_search();
+                self.ui.chat_search.focused = false;
+                // The conversation comes back at its newest line.
+                self.ui.chat_back = false;
+                self.chat_seen();
+            }
+            Action::Query(query) => {
+                let chat = &mut self.server_mut().chat;
+                chat.query = query;
+                chat.earlier = 0;
+            }
+            Action::Earlier => {
+                self.server_mut().chat.earlier += ui::CHAT_LINES;
+            }
+            Action::Show(id) => self.chat_show(id),
             Action::Draft(text) => {
                 let mut end = text.len().min(chat::MAX_BYTES);
                 while !text.is_char_boundary(end) {
