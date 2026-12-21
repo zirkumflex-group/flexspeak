@@ -8334,9 +8334,10 @@ mod tests {
         for _ in 0..2 {
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
-            // Long enough for another stream to slide under the pointer.
-            for _ in 0..10 {
-                rt.frame(1.0 / 60.0);
+            // Long enough for another stream to slide under the pointer, in a few long frames:
+            // the clicks count as a double-click by the real clock.
+            for _ in 0..3 {
+                rt.frame(1.0 / 18.0);
             }
         }
         settle(rt);

@@ -6,22 +6,26 @@ The root `Cargo.toml` is the workspace for `apps/desktop`, `packages/api` and th
 
 The toolchain is pinned in `rust-toolchain.toml`. Use `--locked`. The first build downloads the pinned protocol repository and its declarations submodule.
 
-libopus links statically. The binding finds an installed libopus through pkg-config where available, or builds its bundled copy with CMake. To choose an installed build, set `OPUS_LIB_DIR` to the directory that contains its `lib/` directory. The bundled fallback is older than current libopus. With CMake 4 and the bundled sources, set `CMAKE_POLICY_VERSION_MINIMUM=3.5`. Release builds use the Opus version and checksum in `scripts/opus.json` instead (see [releases](releases.md#automation)).
+libopus links statically. The binding finds an installed libopus through pkg-config where available, or builds its bundled copy with CMake. To choose an installed build, set `OPUS_LIB_DIR` to the directory that contains its `lib/` directory. The bundled fallback is older than current libopus. `.cargo/config.toml` sets what CMake 4 needs to build it. Release builds use the Opus version and checksum in `scripts/opus.json` instead (see [releases](releases.md#automation)).
 
 On macOS, `sh scripts/macos-app.sh` builds `dist/Flexspeak.app`, ad-hoc signed with the microphone usage description, so permission prompts belong to the app rather than the terminal. Pass `debug` for a faster development build. CPAL needs macOS 14.2 or later.
 
-On Windows the app is a GUI-subsystem executable, so a release launch opens no console; use `cargo run --locked -- --list-devices` for console output. The prebuilt libwebrtc uses the static C runtime, so builds set `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static`, as CI and `scripts/release.py` do. The executable then imports only Windows system DLLs.
+On Windows the app is a GUI-subsystem executable, so a release launch opens no console; use `cargo run --locked -- --list-devices` for console output. The prebuilt libwebrtc uses the static C runtime, and `.cargo/config.toml` builds the app the same way. Don't set `RUSTFLAGS`: it replaces that setting, and the link fails. The executable then imports only Windows system DLLs.
 
 ## Checks
 
 ```sh
-cargo test --locked -p flexspeak -p flexspeak-api
-cargo clippy --locked -p flexspeak -p flexspeak-api --all-targets -- -D warnings
-cargo fmt --check
-python3 -m unittest discover -s scripts -p 'test_*.py'
+python scripts/ship.py check
 ```
 
-These are what CI runs on every platform that is on (`.github/workflows/ci.yml`). The live-server and native-media tests are opt-in and skipped by default.
+runs what CI runs, for the parts the branch changes (uncommitted files included): formatting, Clippy and tests for the app, the backend and the update mirror, and the release scripts' own tests. The output goes to `target/ship/`. Files that already passed aren't checked twice. While working, the single commands are quicker:
+
+```sh
+cargo test --locked -p flexspeak -p flexspeak-api <name>
+cargo clippy --locked -p flexspeak -p flexspeak-api --all-targets -- -D warnings
+```
+
+Dependencies are built optimized in debug builds too, because the UI tests spend their time there: the first build in a new `target/` takes several minutes longer, and every test run after it a fraction. The live-server and native-media tests are opt-in and skipped by default. The vendored jitter buffer has tests CI doesn't run: after editing `vendor/tsclientlib`, run `cargo test --release --features audio --lib audio::` in that folder.
 
 ## Command-line tools
 
@@ -41,6 +45,8 @@ cargo run --release --locked --features tooling -- --snap out.png --scene connec
 ```
 
 renders a screen headlessly with demo data. `--list-scenes` lists every scene; they are defined in `apps/desktop/src/ui/scenes.rs`, and a new UI state gets a new scene there. Common starting points are `setup`, `home`, `servers`, `connected`, `settings`, `statistics`, `sharing`, `watching` and `alert`. `--size 760x560` and `--at 1.5` set the window size and scale. Shipped builds leave the tooling out.
+
+A scene shows the switches and output device of the settings it loads. For a before and after that compare fairly, point `NATIVE_VOICE_SETTINGS` at one scratch copy of `settings.json` (without `backend_session`) for both, and `NATIVE_VOICE_LOGS` at a scratch folder.
 
 ## Source map
 

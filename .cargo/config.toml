@@ -3,3 +3,10 @@
 [env]
 # The backend the app talks to (packages/backend). People can't change it in the app.
 FLEXSPEAK_BACKEND_URL = "https://collection.zirkumflex.io"
+# audiopus_sys builds its bundled Opus with a CMakeLists that CMake 4 rejects otherwise.
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"
+
+# The prebuilt libwebrtc uses the static C runtime. A RUSTFLAGS variable in the environment
+# would replace this, and the link would fail.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

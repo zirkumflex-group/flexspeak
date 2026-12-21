@@ -43,6 +43,8 @@ PLATFORMS = {
               "packages": ["Flexspeak-macos-arm64.dmg"]},
 }
 SWITCHES = ROOT / ".github/platforms.json"
+# What a pull request says when people using the app see nothing of it.
+NO_CHANGE = "No app change."
 
 
 def run(*args, **kwargs):
@@ -71,24 +73,45 @@ def sha256(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def note_lines(body):
+    """The changelog lines of a pull request description or a commit body, as (section, text).
+    They come first: a heading or an HTML tag ends them, so a description that quotes a
+    `Fixed:` further down, as Dependabot's do, adds nothing to the app's changelog."""
+    found = []
+    for line in body.splitlines():
+        if line.lstrip().startswith(("#", "<")):
+            break
+        match = re.fullmatch(r"\s*(?:[-*]\s*)?(New|Fixed|Changed):\s+(.+?)\s*", line, re.I)
+        if match:
+            found.append((match[1].capitalize(), match[2]))
+    return found
+
+
+def says_no_change(body):
+    """Whether a description says on a line of its own that people using the app see nothing."""
+    return any(line.strip() == NO_CHANGE for line in body.splitlines())
+
+
 def release_notes(message, earlier=()):
     """Release notes from a commit message: its `New:`, `Fixed:` and `Changed:` lines, or the
     subject under Changed when it has none. The app reads these sections. `earlier` holds
     the messages of older commits the same build carries; only their lines are added."""
-    lines = message.splitlines()
+    subject, _, body = message.partition("\n")
     sections = {"New": [], "Fixed": [], "Changed": []}
 
-    def collect(body):
-        for line in body:
-            match = re.fullmatch(r"\s*(?:[-*]\s*)?(New|Fixed|Changed):\s+(.+?)\s*", line, re.I)
-            if match and match[2] not in sections[match[1].capitalize()]:
-                sections[match[1].capitalize()].append(match[2])
+    def collect(text):
+        for section, line in note_lines(text):
+            if line not in sections[section]:
+                sections[section].append(line)
 
-    collect(lines[1:])
-    if not any(sections.values()):
-        sections["Changed"].append(re.sub(r"\s*\(#\d+\)$", "", lines[0]).strip())
+    collect(body)
+    if not any(sections.values()) and not says_no_change(body):
+        sections["Changed"].append(re.sub(r"\s*\(#\d+\)$", "", subject).strip())
     for other in earlier:
-        collect(other.splitlines()[1:])
+        collect(other.partition("\n")[2])
+    if not any(sections.values()):
+        # Every release says something, or the app has nothing to show for it.
+        sections["Changed"].append("Upkeep behind the scenes. Nothing looks or works differently.")
     return (
         "\n\n".join(
             f"## {name}\n\n" + "\n".join(f"- {item}" for item in items)
@@ -290,8 +313,7 @@ def build():
     if "GITHUB_RUN_NUMBER" in env:
         changelog(version, number)
     env.update(MACOSX_DEPLOYMENT_TARGET="14.2", NATIVE_VOICE_APP_VERSION=version,
-               NATIVE_VOICE_BUILD_NUMBER=str(number),
-               CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static")
+               NATIVE_VOICE_BUILD_NUMBER=str(number))
     opus_source = build_opus(env)
     cargo_target = ROOT / env.get("CARGO_TARGET_DIR", "target")
     OUTPUT.mkdir(parents=True, exist_ok=True)

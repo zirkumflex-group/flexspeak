@@ -147,6 +147,17 @@ class NotesTests(unittest.TestCase):
     def test_a_commit_without_lines_falls_back_to_its_subject(self):
         self.assertEqual(self.render("Tidy the footer (#12)\n\nProse.\n"), "## Changed\n\n- Tidy the footer\n")
 
+    def test_lines_below_a_heading_or_a_tag_are_prose(self):
+        self.assertEqual(
+            self.render("Subject (#9)\n\nNew: Themes\n\n## What changed\n\nFixed: quoted\n"), "## New\n\n- Themes\n")
+        self.assertEqual(
+            self.render("Bump actions (#9)\n\nBumps two.\n<details>\n- Fixed: theirs\n"), "## Changed\n\n- Bump actions\n")
+
+    def test_a_commit_without_an_app_change_never_shows_its_subject(self):
+        notes = self.render("CI: quicker (#9)\n\nNo app change.\n")
+        self.assertNotIn("CI", notes)
+        self.assertRegex(notes, r"^## Changed\n\n- .+\n$")
+
     def test_with_the_build_number_commits_without_a_release_add_their_lines(self):
         # Build 121 was cancelled, so build 122 carries its commit; build 123 is newer.
         def git(*args):
@@ -360,7 +371,7 @@ class InAppUpdaterContractTests(unittest.TestCase):
         for line in env.splitlines():
             if not line.lstrip().startswith("#"):
                 self.assertIn(line + "\n", test)
-        for setup in ("drive-size: 20GB", 'target-feature=+crt-static" >> "$GITHUB_ENV"',
+        for setup in ("drive-size: 20GB",
                       "workspaces: ${{ env.DEV_DRIVE_WORKSPACE || '.' }}"):
             self.assertIn(setup, check)
             self.assertIn(setup, test)

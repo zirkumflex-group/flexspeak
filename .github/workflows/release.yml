@@ -26,6 +26,15 @@ on:
       # The update mirror runs on the Beelink and is built there, not shipped in the app.
       - '!infra/**'
       - '!.github/workflows/mirror.yml'
+      # What only checks, describes or ships a change is not in the app.
+      - '!.github/workflows/ci.yml'
+      - '!.github/workflows/ios.yml'
+      - '!.github/workflows/pull-request.yml'
+      - '!.github/actionlint.yaml'
+      - '!.github/dependabot.yml'
+      - '!.gitattributes'
+      - '!scripts/ship.py'
+      - '!scripts/test_*.py'
   workflow_dispatch:
 
 permissions:
@@ -85,7 +94,6 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
-      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,10 +108,6 @@ jobs:
           env-mapping: |
             CARGO_HOME,{{ DEV_DRIVE }}/.cargo
             RUSTUP_HOME,{{ DEV_DRIVE }}/.rustup
-      - name: Windows static C runtime
-        if: runner.os == 'Windows'
-        shell: bash
-        run: echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: runner.environment == 'github-hosted'

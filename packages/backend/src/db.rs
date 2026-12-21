@@ -331,6 +331,9 @@ mod uid6_tests {
 mod rename_tests {
     use super::*;
 
+    /// Not on Windows, which doesn't let a file move while the crashed server's stand-in here
+    /// still has it open. The backend runs on Linux.
+    #[cfg(not(windows))]
     #[test]
     fn a_database_under_the_old_name_moves_with_its_log() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,0 +1,96 @@
+import re
+import unittest
+from unittest.mock import patch
+
+import release
+import ship
+
+
+class PublishTests(unittest.TestCase):
+    def test_the_last_matching_pattern_decides(self):
+        patterns = ["**", "!docs/**", "!**.md", "docs/releases.md", "!scripts/test_*.py"]
+        for path, wanted in {"apps/desktop/src/main.rs": True, "docs/a.png": False, "AGENTS.md": False,
+                             "apps/ios/HANDOFF.md": False, "docs/releases.md": True,
+                             "scripts/test_ship.py": False, "scripts/test/x.py": True}.items():
+            self.assertEqual(ship.matches(path, patterns), wanted, path)
+
+    def test_only_what_the_app_carries_releases_it(self):
+        def releases(*files):
+            return ship.triggers("release.yml", files)
+
+        for path in ("apps/desktop/src/main.rs", "packages/api/src/lib.rs", "Cargo.lock", ".cargo/config.toml",
+                     "README.md", "scripts/release.py", ".github/platforms.json", ".github/workflows/release.yml"):
+            self.assertTrue(releases(path), path)
+        for path in ("AGENTS.md", "docs/shipping.md", "packages/backend/src/db.rs", "infra/mirror/src/main.rs",
+                     "apps/ios/project.yml", "scripts/ship.py", "scripts/test_release.py", ".gitattributes"):
+            self.assertFalse(releases(path), path)
+        # A new workflow that only checks belongs on release.yml's list too.
+        for workflow in ship.WORKFLOWS.glob("*.yml"):
+            path = f".github/workflows/{workflow.name}"
+            self.assertEqual(releases(path), workflow.name == "release.yml", path)
+
+    def test_every_change_says_what_it_publishes(self):
+        self.assertIn("Nothing", ship.consequences(["docs/shipping.md"])[0])
+        contract = " ".join(ship.consequences(["packages/api/src/lib.rs"]))
+        for part in ("App release", "Backend image", "iPhone app"):
+            self.assertIn(part, contract)
+
+    def test_the_iphone_build_runs_for_every_source_it_shares(self):
+        library = (release.ROOT / "apps/ios/rust/src/lib.rs").read_text(encoding="utf-8")
+        shared = re.findall(r'#\[path = "../../../desktop/(src/[^"]+)"\]', library)
+        self.assertGreater(len(shared), 10)
+        for source in shared:
+            self.assertTrue(ship.triggers("ios.yml", [f"apps/desktop/{source}"]), source)
+        workflow = (ship.WORKFLOWS / "ios.yml").read_text(encoding="utf-8")
+        lists = re.findall(r"    paths:\n((?:      .+\n)+)", workflow)
+        self.assertEqual(len(lists), 2)
+        self.assertEqual(lists[0], lists[1])
+
+
+class DescriptionTests(unittest.TestCase):
+    def test_a_description_needs_changelog_lines_or_says_there_are_none(self):
+        self.assertEqual(ship.problems("New: Themes\n\n## Checks\n\nAll."), [])
+        self.assertEqual(ship.problems("Quicker CI.\r\n\r\nNo app change.\r\n"), [])
+        for body in ("", "Some prose.", "New:\nFixed: \n", "## What\n\nNew: Themes"):
+            self.assertEqual(len(ship.problems(body)), 1, body)
+        self.assertEqual(len(ship.problems("New: Themes\nNo app change.")), 1)
+
+    def test_a_line_the_app_would_cut_off_is_refused(self):
+        self.assertEqual(ship.problems("New: " + "x" * ship.NOTE_LIMIT), [])
+        self.assertEqual(len(ship.problems("New: " + "x" * (ship.NOTE_LIMIT + 1))), 1)
+        updater = (release.APP / "src/updater.rs").read_text(encoding="utf-8")
+        self.assertIn(f"const MAX_NOTE_CHARS: usize = {ship.NOTE_LIMIT};", updater)
+
+    def test_main_gets_the_lines_and_not_the_rest(self):
+        self.assertEqual(ship.commit_body("- new: Themes\nFixed: A crash\n\n## Screenshots\n"),
+                         "New: Themes\nFixed: A crash")
+        self.assertEqual(ship.commit_body("Quicker CI.\n\nNo app change.\n"), "No app change.")
+
+
+class CheckTests(unittest.TestCase):
+    def names(self, *files):
+        quick, heavy = ship.checks(files)
+        return {name for name, _, _ in (*quick, *heavy)}
+
+    def test_each_part_gets_its_own_checks(self):
+        self.assertEqual(self.names("docs/shipping.md"), {"scripts"})
+        self.assertEqual(self.names("apps/desktop/src/main.rs"), {"scripts", "format", "app"})
+        with patch.object(ship.os, "name", "posix"):
+            self.assertEqual(self.names("infra/mirror/src/main.rs"), {"scripts", "mirror-format", "mirror"})
+        with patch.object(ship.os, "name", "nt"):
+            self.assertEqual(self.names("infra/mirror/src/main.rs"), {"scripts"})
+        self.assertEqual(self.names("packages/api/src/lib.rs"),
+                         {"scripts", "format", "app", "backend-format", "backend"})
+
+    def test_the_commands_are_the_ones_ci_runs(self):
+        with patch.object(ship.os, "name", "posix"):
+            _, heavy = ship.checks(["packages/api/src/lib.rs", "infra/mirror/src/main.rs"])
+        workflows = {"app": "ci.yml", "backend": "backend.yml", "mirror": "mirror.yml"}
+        for name, _, commands in heavy:
+            workflow = (ship.WORKFLOWS / workflows[name]).read_text(encoding="utf-8")
+            for command in commands:
+                self.assertIn(f"run: {' '.join(command)}\n", workflow)
+
+
+if __name__ == "__main__":
+    unittest.main()

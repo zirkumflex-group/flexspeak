@@ -1,0 +1,4 @@
+# LF in every working copy, Windows included. The vendored crates' rustfmt settings ask for it,
+# so with CRLF copies `cargo fmt` failed on files nobody had touched, and every edit had to
+# mind which ending a file used.
+* text=auto eol=lf

@@ -46,5 +46,6 @@ Every sign-in code is then `123456` and no email is sent. See [`packages/backend
 - [Streaming](docs/streaming.md)
 - [Statistics, metrics and traces](docs/statistics.md)
 - [Errors and server command pacing](docs/error-handling.md)
+- [From a change to a release](docs/shipping.md)
 - [Releases and updates](docs/releases.md)
 - [Design system](docs/design-system.md)

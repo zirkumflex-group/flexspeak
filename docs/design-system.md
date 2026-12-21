@@ -2,6 +2,8 @@
 
 The interface is built with [Rune](https://github.com/anomalyco/rune) and rune-kit. Tokens live in [`src/ui/theme.rs`](../apps/desktop/src/ui/theme.rs) and the shared building blocks in [`src/ui/widgets.rs`](../apps/desktop/src/ui/widgets.rs). Use those constructors rather than styling individual elements.
 
+This describes the app as it looks today, so that a change can be consistent with it or depart from it knowingly. It is not a limit on where the design may go: a better idea wins over a rule here, and the rule is rewritten in the same change.
+
 ## Principles
 
 Flexspeak should read as a desktop app, not a web page: compact controls, flat grouped surfaces, labels beside their controls, and effects only where they carry state. The page title lives in the header, never repeated as a heading in the page.
