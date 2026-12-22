@@ -33,6 +33,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.platforms.outputs.matrix }}
+      tree: ${{ steps.tree.outputs.tree }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,6 +55,9 @@ jobs:
             && contains(fromJSON('["yungtristxn","Jan-GJ"]'), github.triggering_actor)
             && vars.WINDOWS_RUNNER || '' }}
         run: python3 scripts/release.py platforms $ALL | tee -a "$GITHUB_OUTPUT"
+      # The checked-out files as one hash, for the mark `passed` leaves.
+      - id: tree
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
   # Formatting is the same everywhere, so it is checked once, whichever platforms are on. It
   # needs no system packages and no dependencies.
@@ -115,13 +119,11 @@ jobs:
           shared-key: ${{ matrix.cache }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The self-hosted runner keeps Cargo's output between jobs instead of restoring a cache
-      # (the Dev Drive and rust-cache steps are GitHub's runner only). One per runner: two
-      # runners sharing one could link a crate the other just built from another commit.
+      # (the Dev Drive and rust-cache steps are GitHub's runner only).
       - name: Self-hosted build directory
         if: runner.environment == 'self-hosted'
         shell: pwsh
-        run: |
-          "CARGO_TARGET_DIR=$env:FLEXSPEAK_CI_DIR/target/checks-$env:RUNNER_NAME" >> $env:GITHUB_ENV
+        run: ./.github/runner/build-directory.ps1 checks
       - name: Linux native dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends cmake pkg-config libasound2-dev libopus-dev libxkbcommon-dev libwayland-dev
@@ -160,3 +162,18 @@ jobs:
         run: |
           echo "Platforms: $PLATFORMS, format: $FORMAT, lint and test: $RESULT (expected $EXPECTED)"
           [ "$PLATFORMS" = success ] && [ "$FORMAT" = success ] && [ "$RESULT" = "$EXPECTED" ]
+      # Says that exactly these files passed. A pull request's checkout is what its merge will
+      # be, so when nothing else reached main in between, the release finds this mark and
+      # doesn't run the same tests on the same files again (`ship.py tested`, release.yml).
+      - name: Mark these files as passed
+        if: github.event_name == 'pull_request'
+        run: echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > passed.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'pull_request'
+        # Without the mark the release only tests again.
+        continue-on-error: true
+        with:
+          name: passed-ci.yml-${{ needs.platforms.outputs.tree }}
+          path: passed.txt
+          retention-days: 14
+          overwrite: true

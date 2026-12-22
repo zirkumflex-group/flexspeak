@@ -19,14 +19,21 @@ class ChangelogTests(unittest.TestCase):
 
     def changelog(self, number, tags=(), unreleased=""):
         commits = {"HEAD": "Latest thing\n\nFixed: Head fix\n", "v0.1.0-build.25": "A subject (#30)\n"}
+        commits["v0.1.0-build.26"] = commits["HEAD"]  # HEAD's own tag, on the same commit
+        hashes = {"HEAD": "aaa", "v0.1.0-build.26": "aaa", "v0.1.0-build.25": "bbb"}
 
-        def git(*args):
+        def git(*args, input=""):
             if args[0] == "tag":
                 return "\n".join(tags) + "\n"
             if args[-1].endswith("..HEAD"):
                 self.assertEqual(args[-1], f"{max(tags, key=lambda tag: int(tag.rsplit('.', 1)[1]))}..HEAD")
                 return unreleased
-            return "2026-11-09\n" if "--format=%cs" in args else commits[args[-1]]
+            if args[0] == "cat-file":
+                return "".join(f"{hashes[ref.removesuffix('^{commit}')]}\n" for ref in input.split())
+            self.assertEqual(args, ("log", "--no-walk=unsorted", "--stdin", "--format=%H%n%cs%n%B%x00"))
+            messages = {hashes[ref]: message for ref, message in commits.items()}
+            # As git does: each commit once, whatever was asked, and a newline after each.
+            return "".join(f"{commit}\n2026-11-09\n{messages[commit]}\0\n" for commit in input.split())
 
         with patch.object(release, "git_output", git):
             release.changelog("0.1.0", number, self.path)
@@ -50,6 +57,12 @@ class ChangelogTests(unittest.TestCase):
             "<!-- note -->\n\n# v0.1.0-build.26 · 2026-11-09\n\n"
             "## New\n\n- Themes\n\n## Fixed\n\n- Head fix\n\n# v0.1.0-build.24 · 2026-11-08\n"
         ), text)
+
+    def test_two_tags_on_one_commit_both_get_their_entry(self):
+        # A manual run releases the same commit again.
+        text = self.changelog(27, ["v0.1.0-build.24", "v0.1.0-build.26"])
+        self.assertEqual(text.count("- Head fix\n"), 2)
+        self.assertLess(text.index("build.27 · 2026-11-09"), text.index("build.26 · 2026-11-09"))
 
     def test_a_build_already_in_the_file_is_left_alone(self):
         before = self.path.read_text(encoding="utf-8")
@@ -246,9 +259,9 @@ class PlatformSwitchTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def outputs(self, switches, everything=False, hosted=False):
+    def outputs(self, switches, **options):
         self.switches.write_text(json.dumps(switches), encoding="utf-8")
-        return release.platform_outputs(everything, hosted)
+        return release.platform_outputs(**options)
 
     def test_the_committed_switch_file_is_valid(self):
         with patch.object(release, "SWITCHES", release.ROOT / ".github/platforms.json"):
@@ -272,11 +285,18 @@ class PlatformSwitchTests(unittest.TestCase):
         switches = {"windows": True, "macos": True, "linux": False}
         with patch.dict(os.environ, {"FLEXSPEAK_WINDOWS_RUNNER": "flexspeak-win"}):
             outputs = self.outputs(switches)
+            builds = self.outputs(switches, builds=True)
         matrix = json.loads(outputs["matrix"])["include"]
-        self.assertEqual([entry["os"] for entry in matrix], ["flexspeak-win", "macos-26"])
+        self.assertEqual([entry["os"] for entry in matrix], ["flexspeak-win-checks", "macos-26"])
         # The cache key stays: GitHub's runner still finds its cache when it takes over again.
         self.assertEqual(matrix[0]["cache"], "windows-checks")
-        self.assertEqual(outputs["test-os"], "flexspeak-win")
+        self.assertEqual(outputs["test-os"], "flexspeak-win-checks")
+        # A release builds on the other machine, and tests where the checks already compiled.
+        self.assertEqual([entry["os"] for entry in json.loads(builds["matrix"])["include"]],
+                         ["flexspeak-win-release", "macos-26"])
+        self.assertEqual(builds["test-os"], "flexspeak-win-checks")
+        workflow = (release.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn("scripts/release.py platforms --builds | tee", workflow)
         # An untrusted run gets an empty name, and stays on GitHub's runner.
         with patch.dict(os.environ, {"FLEXSPEAK_WINDOWS_RUNNER": ""}):
             matrix = json.loads(self.outputs(switches)["matrix"])["include"]
@@ -347,7 +367,15 @@ class InAppUpdaterContractTests(unittest.TestCase):
         self.assertIn("      group: release-build-${{ matrix.platform }}\n      cancel-in-progress: true\n", before)
         self.assertIn("    concurrency:\n      group: release-publish\n      queue: max\n", publish)
         self.assertIn("    needs: [platforms, test, build]\n", publish)
-        self.assertIn("    if: github.ref == 'refs/heads/main'\n    environment: release\n", publish)
+        # The test may be skipped, but only for files a pull request already passed on. Nothing
+        # else may be missing.
+        condition = " ".join(re.search(r"\n    if: >-\n((?:      .+\n)+)    environment: release\n", publish)[1].split())
+        self.assertEqual(condition, (
+            "!cancelled() && github.ref == 'refs/heads/main' "
+            "&& needs.platforms.result == 'success' && needs.build.result == 'success' "
+            "&& (needs.test.result == 'success' "
+            "|| (needs.test.result == 'skipped' && needs.platforms.outputs.tested == 'true'))"))
+        self.assertIn("    if: github.ref == 'refs/heads/main' && needs.platforms.outputs.tested != 'true'\n", before)
         # A quick build can publish before an older, slower one.
         self.assertIn("(( BASH_REMATCH[1] > GITHUB_RUN_NUMBER ))", publish)
         self.assertIn("(( GITHUB_RUN_NUMBER < $(cat homebrew-tap/.release-run) ))", publish)
@@ -361,7 +389,7 @@ class InAppUpdaterContractTests(unittest.TestCase):
         self.assertIn("save-if: false\n", test)
         # The checks' command, so the self-hosted runner reuses the checks' build directory.
         self.assertIn("run: cargo test --locked -p flexspeak -p flexspeak-api\n", test)
-        directory = 'target/checks-$env:RUNNER_NAME" >> $env:GITHUB_ENV\n'
+        directory = "run: ./.github/runner/build-directory.ps1 checks\n"
         self.assertIn(directory, test)
         # rust-cache keys on Cargo's environment and the workspace: the cache is only found
         # with the checks' own setup, on whichever platform the test lands.
@@ -381,6 +409,7 @@ class InAppUpdaterContractTests(unittest.TestCase):
         # Both workflows build their matrix from the switch file.
         self.assertIn("matrix: ${{ fromJSON(needs.platforms.outputs.matrix) }}\n", check)
         build = workflow.split("\n  build:\n")[1].split("\n  publish:\n")[0]
+        self.assertIn("run: ./.github/runner/build-directory.ps1 release\n", build)
         self.assertIn("matrix: ${{ fromJSON(needs.platforms.outputs.matrix) }}\n", build)
 
     def test_documentation_alone_releases_nothing_but_shipped_files_do(self):

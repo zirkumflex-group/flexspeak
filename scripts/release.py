@@ -133,8 +133,8 @@ def notes(commit, output, number=None):
     output.write_text(release_notes(commit.read_text(encoding="utf-8"), earlier), encoding="utf-8")
 
 
-def git_output(*args):
-    return run("git", *args, capture_output=True, text=True, encoding="utf-8").stdout
+def git_output(*args, **kwargs):
+    return run("git", *args, capture_output=True, text=True, encoding="utf-8", **kwargs).stdout
 
 
 def released_before(number):
@@ -171,11 +171,24 @@ def changelog(version, number, path=None):
     missing += [(tag, tag, built) for built, tag in released.items() if built > newest]
     if not missing:
         return
+    missing.sort(key=lambda entry: entry[2], reverse=True)
+    # All of them in one call: Windows took 8 seconds of every release to start git for each.
+    # Two tags can sit on one commit, which git then lists once, so this goes by commit. The
+    # list goes in through stdin, because Windows limits how long a command can be.
+    refs = [ref for ref, _, _ in missing]
+    commits = dict(zip(refs, git_output("cat-file", "--batch-check=%(objectname)",
+                                        input="".join(f"{ref}^{{commit}}\n" for ref in refs)).split()))
+    log = git_output("log", "--no-walk=unsorted", "--stdin", "--format=%H%n%cs%n%B%x00",
+                     input="".join(f"{commit}\n" for commit in dict.fromkeys(commits.values())))
+    described = {}
+    for record in filter(None, (record.lstrip("\n") for record in log.split("\0"))):
+        commit, date, message = record.split("\n", 2)
+        described[commit] = date, message
     entries = []
-    for ref, tag, _ in sorted(missing, key=lambda entry: entry[2], reverse=True):
-        date = git_output("log", "-1", "--format=%cs", ref).strip()
+    for ref, tag, _ in missing:
+        date, message = described[commits[ref]]
         earlier = unreleased(released[max(released)]) if ref == "HEAD" and released else ()
-        entries.append(f"# {tag} · {date}\n\n{release_notes(git_output('log', '-1', '--format=%B', ref), earlier)}\n")
+        entries.append(f"# {tag} · {date}\n\n{release_notes(message, earlier)}\n")
     match = re.search(r"^# v\S+-build\.", text, re.M)
     at = match.start() if match else len(text)
     path.write_bytes((text[:at] + "".join(entries) + text[at:]).encode("utf-8"))
@@ -423,26 +436,28 @@ def enabled_platforms(everything=False):
     return names
 
 
-def platform_outputs(everything=False, hosted=False):
+def platform_outputs(everything=False, hosted=False, builds=False):
     """GitHub Actions job outputs: the matrix the checks and builds run, where the release's
     test runs, and whether Homebrew gets a cask. `FLEXSPEAK_WINDOWS_RUNNER` names the
     self-hosted runner Windows moves to; the workflows set it only for trusted runs
-    (.github/runner/README.md), and without it Windows stays on GitHub's runner. `hosted`
-    leaves the self-hosted runner's platform out of the matrix, which can then be empty:
-    the checks on main only save GitHub's caches, and that runner has none to save."""
+    (.github/runner/README.md), and without it Windows stays on GitHub's runner. One of the
+    machines behind that name takes the checks and the release's test, the other the release's
+    `builds`, so each finds what its last run of the same kind compiled. `hosted` leaves the
+    self-hosted runner's platform out of the matrix, which can then be empty: the checks on
+    main only save GitHub's caches, and that runner has none to save."""
     names = enabled_platforms(everything)
-    include = [{key: PLATFORMS[name][key] for key in ("os", "platform", "cache")} for name in names]
     runner = os.environ.get("FLEXSPEAK_WINDOWS_RUNNER", "").strip()
-    for entry in include:
-        if entry["platform"] == "windows-x64" and runner:
-            entry["os"] = runner
-    test = include[0]
-    if hosted and runner:
-        include = [entry for entry in include if entry["os"] != runner]
+
+    def machine(name, work):
+        return f"{runner}-{work}" if runner and name == "windows" else PLATFORMS[name]["os"]
+
+    include = [{"os": machine(name, "release" if builds else "checks"),
+                "platform": PLATFORMS[name]["platform"], "cache": PLATFORMS[name]["cache"]}
+               for name in names if not (hosted and runner and name == "windows")]
     return {
         "matrix": json.dumps({"include": include}, separators=(",", ":")),
-        "test-os": test["os"],
-        "test-cache": test["cache"],
+        "test-os": machine(names[0], "checks"),
+        "test-cache": PLATFORMS[names[0]]["cache"],
         "macos": json.dumps("macos" in names),
     }
 
@@ -466,14 +481,15 @@ if __name__ == "__main__":
         fetch()
     elif sys.argv[1:] == ["checksums"]:
         checksums()
-    elif sys.argv[1:2] == ["platforms"] and sys.argv[2:] in ([], ["--all"], ["--hosted"]):
+    elif sys.argv[1:2] == ["platforms"] and sys.argv[2:] in ([], ["--all"], ["--hosted"], ["--builds"]):
         for key, value in platform_outputs(everything=sys.argv[2:] == ["--all"],
-                                           hosted=sys.argv[2:] == ["--hosted"]).items():
+                                           hosted=sys.argv[2:] == ["--hosted"],
+                                           builds=sys.argv[2:] == ["--builds"]).items():
             print(f"{key}={value}")
     elif len(sys.argv) in (4, 5) and sys.argv[1] == "notes":
         notes(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]) if len(sys.argv) == 5 else None)
     elif len(sys.argv) == 4 and sys.argv[1] == "cask":
         cask(json.loads(Path(sys.argv[2]).read_text(encoding="utf-8")), Path(sys.argv[3]))
     else:
-        sys.exit("Usage: release.py build | fetch | checksums | platforms [--all | --hosted]"
+        sys.exit("Usage: release.py build | fetch | checksums | platforms [--all | --hosted | --builds]"
                  " | notes COMMIT OUTPUT [BUILD] | cask RELEASE_JSON OUTPUT_RB")

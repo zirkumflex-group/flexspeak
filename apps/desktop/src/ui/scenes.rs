@@ -6090,11 +6090,15 @@ mod tests {
             .iter()
             .flat_map(|scene| [(scene, crate::MIN_SIZE), (scene, (1400.0, 900.0))])
             .collect();
+        // One at a time: neighbours in the list are alike, so fixed shares left one thread with
+        // all the slow ones.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let take = || cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         std::thread::scope(|scope| {
-            for chunk in cases.chunks(cases.len().div_ceil(threads)) {
-                scope.spawn(move || {
-                    for &((name, scene), size) in chunk {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    while let Some(&((name, scene), size)) = take() {
                         let mut rt = runtime(*scene, size);
                         for _ in 0..30 {
                             rt.frame(1.0 / 30.0);

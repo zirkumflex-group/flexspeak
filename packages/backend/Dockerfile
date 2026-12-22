@@ -5,21 +5,22 @@
 FROM rust:1.100.1-trixie AS build
 WORKDIR /src
 
-# Dependencies first, against a stand-in for the server's code, so changing only the server
-# reuses this layer.
-COPY packages/api packages/api
+# Dependencies first, against stand-ins for the server's code and the shared crate's, so a
+# change to either reuses this layer.
+COPY packages/api/Cargo.toml packages/api/
 COPY packages/backend/Cargo.toml packages/backend/Cargo.lock packages/backend/
-RUN mkdir packages/backend/src \
+RUN mkdir packages/api/src packages/backend/src \
     && echo 'fn main() {}' > packages/backend/src/main.rs \
-    && touch packages/backend/src/lib.rs \
+    && touch packages/api/src/lib.rs packages/backend/src/lib.rs \
     && cd packages/backend \
     && cargo build --release --locked \
-    && rm -rf src
+    && rm -rf src ../api/src
 
+COPY packages/api/src packages/api/src
 COPY packages/backend/src packages/backend/src
-# COPY keeps the files' own times, which can be older than the stand-in's build.
+# COPY keeps the files' own times, which can be older than the stand-ins' build.
 RUN cd packages/backend \
-    && touch src/main.rs src/lib.rs \
+    && touch src/main.rs src/lib.rs ../api/src/lib.rs \
     && cargo build --release --locked
 
 FROM debian:trixie-slim

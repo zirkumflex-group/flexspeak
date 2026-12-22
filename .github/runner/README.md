@@ -7,7 +7,8 @@ output between jobs, so a run compiles only what changed instead of restoring a 
 ## Switching
 
 The repo variable `WINDOWS_RUNNER` (Settings → Secrets and variables → Actions →
-Variables) names the runner label, `flexspeak-win`. The next run uses it:
+Variables) names the runner label, `flexspeak-win`, to which the workflows add the kind of
+work: `flexspeak-win-checks` or `flexspeak-win-release`. The next run uses it:
 
 ```sh
 gh variable set WINDOWS_RUNNER --body flexspeak-win   # Beelink
@@ -42,11 +43,23 @@ Beelink itself. Its ports are bound to the Beelink's localhost.
 | `vm` | runs a command in the VM over SSH: `/srv/flexspeak-ci/vm hostname` |
 | `storage/` | the VM's disk |
 
-Two runners, `beelink-1` and `beelink-2`, run as services under the VM's user `ci`.
+Two runners run as services under the VM's user `ci`: `beelink-1` takes the checks and the
+release's test, `beelink-2` the release builds. That way each always has what the last run of
+its kind compiled. When either could take any job, the one that hadn't seen the latest
+dependencies compiled them all over again. If one is out of order, give the other its label
+too (Settings → Actions → Runners).
 Build output lives in `C:\ci\target\checks-<runner>` (the checks and the release's test)
 and `C:\ci\target\release-<runner>`, one of each per runner so neither links what the other
 built from another commit, and Opus in `C:\ci\opus`; deleting them makes the next run start
-from scratch. Defender leaves those, the checkouts and the toolchain alone (`setup.ps1`).
+from scratch. `build-directory.ps1` points each job at its folder, turns on incremental builds
+for the checks, and starts a folder over once the disk has less than 20 GB free, because Cargo
+never removes what older dependencies left there. Defender leaves those, the checkouts and the
+toolchain alone (`setup.ps1`).
+
+After a change of dependencies, of the Rust version or of a build profile, the next checks and
+the next release build each compile everything once, which takes six minutes or more. sccache
+doesn't help here: two servers can't share its local cache, and the crates that matter most
+have their build folder's path in them.
 
 The web console is at `ssh -L 8006:127.0.0.1:8006 bee`, then http://127.0.0.1:8006.
 

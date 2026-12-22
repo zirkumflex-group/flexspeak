@@ -204,6 +204,31 @@ def describe(_options):
     sys.exit(bool(found))
 
 
+def tested(options):
+    """For the runs on main: whether a pull request already passed `workflow` on exactly the
+    files checked out here. A pull request's run leaves a mark named after them (its last
+    steps). Prints a job output, and says no whenever it can't tell."""
+    print(f"tested={json.dumps(passed_already(options.workflow))}")
+
+
+def passed_already(workflow):
+    try:
+        tree = output("git", "rev-parse", "HEAD^{tree}").strip()
+        marks = json.loads(gh("api", f"repos/{REPOSITORY}/actions/artifacts?name=passed-{workflow}-{tree}"))
+        for mark in marks["artifacts"]:
+            run = json.loads(gh("api", f"repos/{REPOSITORY}/actions/runs/{mark['workflow_run']['id']}"))
+            # A fork's pull request can rewrite the workflow and leave any mark it likes.
+            if (not mark["expired"] and run["event"] == "pull_request"
+                    and run["path"].split("@")[0] == f".github/workflows/{workflow}"
+                    and (run["head_repository"] or {}).get("full_name") == REPOSITORY):
+                print(f"These files already passed: {run['html_url']}", file=sys.stderr)
+                return True
+        print("No pull request passed on exactly these files.", file=sys.stderr)
+    except (SystemExit, KeyError, TypeError, ValueError) as error:
+        print(f"Could not look for an earlier pass: {error}", file=sys.stderr)
+    return False
+
+
 def shots(options):
     """Puts PNGs on the screenshots branch and prints the section for the description. No
     checkout: the commit is built from the files directly."""
@@ -338,6 +363,8 @@ def main():
     command("merge", merge, "Squash a pull request once its required checks pass.").add_argument("number", nargs="?")
     command("follow", follow, "Wait for the merge and the release, and report both.").add_argument("number")
     command("describe", describe, "Check the description in the BODY variable (CI).")
+    command("tested", tested, "Say whether a pull request already passed on these files (CI).").add_argument(
+        "workflow", help="ci.yml or ios.yml")
     options = parser.parse_args()
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")

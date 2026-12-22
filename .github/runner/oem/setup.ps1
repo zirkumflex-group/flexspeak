@@ -92,6 +92,9 @@ Copy-Item -Force C:\OEM\allow-job.ps1 C:\ci\allow-job.ps1
 
 if (-not $Token) { Write-Host 'Tools installed; no -Token, so the runners were left alone.'; exit 0 }
 $runnerZip = Download 'https://github.com/actions/runner/releases/download/v2.339.0/actions-runner-win-x64-2.339.0.zip'
+# One runner takes the checks and the next the release builds, so there is one copy of what
+# each compiles, and it is always the latest (scripts/release.py picks the label).
+$work = 'release', 'checks'
 foreach ($n in 1..$Runners) {
     $dir = "C:\actions-runner\$n"
     if (Test-Path "$dir\.runner") { Write-Host "Runner $n is already configured"; continue }
@@ -104,7 +107,7 @@ foreach ($n in 1..$Runners) {
         'FLEXSPEAK_CI_DIR=C:\ci')
     Push-Location $dir
     & .\config.cmd --unattended --url https://github.com/zirkumflex-group/flexspeak --token $Token `
-        --name "beelink-$n" --labels flexspeak-win --work "C:\w$n" --replace `
+        --name "beelink-$n" --labels "flexspeak-win,flexspeak-win-$($work[$n % 2])" --work "C:\w$n" --replace `
         --runasservice --windowslogonaccount '.\ci' --windowslogonpassword $Password
     if ($LASTEXITCODE) { throw "Runner $n failed to configure" }
     Pop-Location
