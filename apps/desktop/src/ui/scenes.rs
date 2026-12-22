@@ -4846,7 +4846,8 @@ fn watch(s: &mut App, streams: &[(&str, u16, &str, crate::streaming::Phase)]) {
     s.server_mut().streaming.sync_frame();
 }
 
-/// A stand-in for decoded video: each stream its own colour, and the fourth a 4:3 source.
+/// A stand-in for decoded video: each stream its own colour, and the fourth a 4:3 source. A light
+/// line runs round its very edge, so a render shows whether any of the picture is cut off.
 fn demo_picture(slot: usize) -> crate::streaming::Image {
     const COLOURS: [[u8; 3]; 5] = [
         [46, 96, 168],
@@ -4863,7 +4864,12 @@ fn demo_picture(slot: usize) -> crate::streaming::Image {
             let stripe = ((x + y) / 24) % 2 == 0;
             let shade = 150 + 105 * y / height;
             let tint = if stripe { shade } else { shade * 4 / 5 };
-            pixels.extend([r, g, b].map(|c| (u32::from(c) * tint / 255) as u8));
+            let edge = x == 0 || y == 0 || x == width - 1 || y == height - 1;
+            pixels.extend(if edge {
+                [235; 3]
+            } else {
+                [r, g, b].map(|c| (u32::from(c) * tint / 255) as u8)
+            });
             pixels.push(255);
         }
     }
@@ -4935,7 +4941,7 @@ fn watching_toolbar(s: &mut App) {
     s.ui.streams_hover = true;
 }
 
-/// The only stream in the channel: edge to edge, its bar hidden until the pointer is over it.
+/// The only stream in the channel: as large as fits, its bar hidden until the pointer is over it.
 fn watching_solo(s: &mut App) {
     use crate::streaming::Phase;
     watch(s, &[("s1", 2, "Mara’s screen", Phase::Receiving)]);
@@ -6390,9 +6396,9 @@ mod tests {
     }
 
     /// The sidebar is as wide whatever is in it, and still leaves a maximised 1440p window a
-    /// stage that a 16:9 picture fills edge to edge.
+    /// stage that a whole 16:9 picture spans, with only thin bars above and below.
     #[test]
-    fn the_sidebar_keeps_one_width_and_a_lone_picture_fills_the_stage() {
+    fn the_sidebar_keeps_one_width_and_a_lone_picture_spans_the_stage() {
         for scene in [
             evening_watching as fn(&mut App),
             evening_quiet,
@@ -6407,11 +6413,8 @@ mod tests {
             let [_, _, wide, tall] = rect(&rt, "streams");
             assert_eq!(2560.0 - wide, theme::size::SIDEBAR + 1.0);
             assert_eq!(tall, 1392.0 - theme::size::HEADER);
-            let cropped = tall * 16.0 / 9.0 / wide;
-            assert!(
-                (1.0..=1.0 + super::super::streams::SOLO_CROP).contains(&cropped),
-                "{cropped}"
-            );
+            let bar = (tall - wide * 9.0 / 16.0) / 2.0;
+            assert!((0.0..16.0).contains(&bar), "{bar}");
         }
     }
 
