@@ -483,6 +483,11 @@ impl View {
             }
         }
     }
+    /// Whether a stream is muted with a volume to come back to, rather than turned down to
+    /// nothing.
+    pub fn muted(&self, stream: &str) -> bool {
+        self.volume(stream) == 0 && self.unmuted.contains_key(stream)
+    }
     /// Starts a stream muted, as its publisher's streams were left, with `volume` to come back
     /// to.
     pub fn start_muted(&mut self, stream: &str, volume: u16) {

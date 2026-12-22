@@ -407,10 +407,17 @@ pub struct UiState {
     pub wheel_rest: f32,
     /// The pointer has rested over the streams long enough to hide their overlays.
     pub streams_idle: bool,
-    /// The pointer is over a stream's bar or the toolbar, which keeps the overlays up.
-    pub streams_bar_hover: bool,
-    /// The ⋯ menu that is open on the stage: a stream's, by its id, or the stage's own.
+    /// Where the pointer last was over the streams. Resting, it takes a real movement from here
+    /// to bring the overlays back.
+    pub streams_at: (f32, f32),
+    /// The bar or toolbar over the streams that has the pointer, which keeps the overlays up.
+    pub streams_bar_hover: Option<&'static str>,
+    /// The menu that is open on the stage: a stream's, by its id, or the stage's own.
     pub stream_menu: Option<StreamMenu>,
+    /// Where a right-click opened it, in window points. `None` when its ⋯ button did.
+    pub stream_menu_at: Option<rune::PointerPress>,
+    /// A bar that stays for a moment wherever the pointer is.
+    pub bar_hold: Option<BarHold>,
     /// The stream tile under the pointer, which shows its bar over its picture.
     pub stream_hover: Option<String>,
     /// The last click on a stream, which the next one may make a double-click.
@@ -516,8 +523,11 @@ impl Default for UiState {
             streams_moved: Instant::now(),
             wheel_rest: 0.0,
             streams_idle: false,
-            streams_bar_hover: false,
+            streams_at: (0.0, 0.0),
+            streams_bar_hover: None,
             stream_menu: None,
+            stream_menu_at: None,
+            bar_hold: None,
             stream_hover: None,
             tile_click: None,
             fullscreen: None,
@@ -544,13 +554,25 @@ impl Default for UiState {
     }
 }
 
-/// What a ⋯ menu on the stage belongs to.
+/// What a menu on the stage belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamMenu {
     /// The whole stage: the button in the header over several streams.
     Stage,
-    /// One stream, by its id: the button on its bar.
+    /// One stream you watch, by its id: the button on its bar, or a right-click on it.
     Stream(String),
+    /// One you could watch, by its id: a right-click on its box.
+    Offer(String),
+}
+
+/// A stream's bar held up for a moment: as its menu closes, until the pointer is known to be
+/// over the picture again, and while the wheel or a key turns its sound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BarHold {
+    pub of: StreamMenu,
+    pub until: Instant,
+    /// Its sound is being turned, so even a small tile's bar has the figure.
+    pub volume: bool,
 }
 
 /// The side-by-side chat bar as last laid out: `[x, y, w, h]` in window points.
@@ -723,8 +745,12 @@ fn sync_fullscreen(s: &mut App, tx: &mut Tx) {
     }
     let want = s.ui.fullscreen.is_some();
     if want != s.ui.window_fullscreen {
+        // Full screen, the window has no place of its own to measure; what it had is kept.
+        if want && let Some(place) = crate::window_place::current() {
+            s.window_place = Some(place);
+        }
         s.ui.window_fullscreen = want;
-        tx.toggle_full_screen();
+        tx.set_full_screen(want);
     }
 }
 
@@ -1037,21 +1063,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed |= list.expired(now);
     }
     changed |= s.ui.connection_card.expired(now);
-    // A stream that ended takes its open menu along, and the last but one the stage's.
-    if let Some(menu) = &s.ui.stream_menu
-        && !streams::has_menu(s, menu)
-    {
-        s.ui.stream_menu = None;
-        changed = true;
-    }
-    // The streams' overlays step aside once the pointer rests on the picture.
-    let overlays_until = (s.ui.streams_hover && !s.ui.streams_idle && s.ui.stream_menu.is_none())
-        .then(|| s.ui.streams_moved + streams::OVERLAY_IDLE);
-    if overlays_until.is_some_and(|until| now >= until) {
-        s.ui.streams_idle = true;
-        changed = true;
-    }
+    let (stepped_aside, overlays_until) = streams::tick(s, now);
+    changed |= stepped_aside;
     sync_fullscreen(s, tx);
+    let taskbar_look = crate::window_place::keep_taskbar_away(s.ui.window_fullscreen);
     let toast_expiry =
         s.ui.chat_toast
             .as_ref()
@@ -1061,7 +1076,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         s.updater.next_check,
         s.alerts.next_expiry(),
         toast_expiry,
-        overlays_until.filter(|until| now < *until),
+        overlays_until,
+        taskbar_look,
     ]
     .into_iter()
     .flatten()
@@ -1172,12 +1188,21 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         && s.settings_page.is_none()
         && streams::fullscreen_allowed(s)
     {
+        // Held down, it is still one press.
+        if tx.key_repeat() {
+            return true;
+        }
         let message = if s.ui.fullscreen.is_none() {
             Message::StreamsFullscreen
         } else {
             Message::LeaveFullscreen
         };
         dispatch(s, tx, message);
+        return true;
+    }
+    // Up, Down and M turn and mute the stream under the pointer, or the large one in full
+    // screen, as video players do too.
+    if s.onboarding.is_none() && s.settings_page.is_none() && streams::sound_key(s, key, tx) {
         return true;
     }
     // ⇧⌘C opens the chat or folds it away.
