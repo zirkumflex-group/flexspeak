@@ -304,57 +304,83 @@ fn add_can_prompt(
     (index, flavour): (usize, &Flavour),
 ) {
     // Where this can would put sleep-ready, beside where it is now, as the chart reckons it.
-    let now = chrono::Utc::now().timestamp();
+    let now = super::monster::this_minute();
     let sleep = crate::monster::CAFFEINE_SLEEP_MG as f32;
     let own = s.own_caffeine(now);
     let before = own.falls_below(sleep, now);
     let after = own.and_opened(now).falls_below(sleep, now);
-    let pushed = after.map(|at| {
-        let to = super::monster::clock(at, now);
-        let line = match before {
-            Some(was_at) => {
-                // "from 00:36 to 05:28 tomorrow": the day is said once when both share it.
-                let was = super::monster::clock(was_at, now);
-                let from = match (was.split_once(' '), to.split_once(' ')) {
-                    (Some((hour, day)), Some((_, to_day))) if day == to_day => hour.to_owned(),
-                    _ => was,
-                };
-                // "in 4 h 52 min", counted from the old time, reads as how much later.
-                let later = super::monster::from_now(at, was_at);
-                let later = later.strip_prefix("in ").unwrap_or(&later);
-                format!("Sleep-ready moves from {from} to {to}, {later} later.")
-            }
-            None => format!(
-                "You're sleep-ready now. With this can, around {to} ({}).",
-                super::monster::from_now(at, now)
-            ),
-        };
+    let line = |glyph: &'static rune::Icon, line: String| {
         row()
-            .key("add-can-sleep")
             .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(icon(&icons::MOON, 14.0).color(t.muted))
-            .child(muted(t, line).grow(1.0).min_w(0.0).wrap())
-    });
-    let body = col()
-        .w_full()
-        .px(16.0)
-        .pb(16.0)
-        .gap(14.0)
-        .child(
-            text("It's saved with today's date and time, and its card opens right away. A can can't be removed once it's added.")
-                .font(ty::BODY)
-                .color(t.text)
-                .w_full()
-                .wrap(),
+            .gap(10.0)
+            .items_start()
+            .child(
+                el().h(18.0)
+                    .center()
+                    .child(icon(glyph, 14.0).color(t.muted).a11y_hidden()),
+            )
+            .child(
+                text(line)
+                    .font(ty::BODY)
+                    .color(t.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+    };
+    let pushed = after.map(|at| {
+        let clock = |at| super::monster::clock(at, now);
+        line(
+            &icons::MOON,
+            match before {
+                Some(was) if at - was >= 60 => {
+                    format!("Sleep-ready at {} instead of {}.", clock(at), clock(was))
+                }
+                Some(_) => format!("Sleep-ready at {}, as without it.", clock(at)),
+                None => format!("Sleep-ready at {} instead of now.", clock(at)),
+            },
         )
+        .key("add-can-sleep")
+    });
+    let had = s
+        .monster
+        .cans
+        .iter()
+        .filter(|can| can.flavour_index() == index)
+        .count();
+    // Which one it is can't be said before the others are known.
+    let which = (!s.monster.unread()).then(|| {
+        if had == 0 {
+            format!("Your first {}.", flavour.name)
+        } else {
+            format!(
+                "Your {} {}.",
+                super::monster::ordinal(had + 1),
+                flavour.name
+            )
+        }
+    });
+    let reduced = s.ui.reduced_motion;
+    let can = super::monster::cards::cabinet()
+        .size(128.0, 168.0)
+        .center()
+        .child(super::monster::cards::flavour_can(index, 138.0, !reduced));
+    let words = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .children(which.map(|which| line(&icons::CAN, which).key("add-can-which")))
         .children(pushed)
+        .child(line(
+            &icons::INFO,
+            "It's saved with the time it is now, and can't be removed again.".to_owned(),
+        ))
+        .child(el().grow(1.0))
         .child(
             row()
                 .w_full()
                 .gap(size::GAP)
-                .child(el().grow(1.0))
+                .justify_end()
                 .child(button(
                     t,
                     "add-can-cancel",
@@ -367,7 +393,7 @@ fn add_can_prompt(
                     button(
                         t,
                         "add-can-confirm",
-                        "Add Can",
+                        "Add and Open",
                         None,
                         Variant::Primary,
                         Some(Message::MonsterAdd(index)),
@@ -375,10 +401,17 @@ fn add_can_prompt(
                     .default_button(),
                 ),
         );
+    let body = row()
+        .w_full()
+        .px(16.0)
+        .pb(16.0)
+        .gap(18.0)
+        .child(can)
+        .child(words);
     Dialog::new("add-can-prompt", format!("Add a can of {}?", flavour.name))
         .open(true)
         .fit()
-        .width(420.0)
+        .width(480.0)
         .on_close(|s: &mut App| s.monster.confirming = None)
         .child(body)
         .build(k, layer);
@@ -747,6 +780,10 @@ pub fn build(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .and_then(|index| FLAVOURS.get(index).map(|f| (index, f)))
     {
         add_can_prompt(s, t, k, layer, flavour);
+        return;
+    }
+    if s.tab == crate::Tab::Monster && s.ui.monster.viewing.is_some() {
+        super::monster::collection::viewer(s, t, k, layer);
         return;
     }
     if let Some(target) = &s.ui.user_volume {

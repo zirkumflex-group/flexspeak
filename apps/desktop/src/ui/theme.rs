@@ -242,6 +242,17 @@ pub mod ty {
     pub const CAPTION: TextStyle = TextStyle::new(11.0, 400.0);
     pub const OVERLINE: TextStyle = TextStyle::new(11.0, 600.0);
     pub const BIG_VALUE: TextStyle = TextStyle::new(20.0, 600.0).features("'tnum' 1");
+    /// Figures that stand on a page as its headline: the one it is about, those beside it, and
+    /// a place in a ranking.
+    pub const FIGURE_LARGE: TextStyle = TextStyle::new(76.0, 700.0)
+        .tracking(-3.0)
+        .features("'tnum' 1");
+    pub const FIGURE: TextStyle = TextStyle::new(42.0, 680.0)
+        .tracking(-1.4)
+        .features("'tnum' 1");
+    pub const FIGURE_SMALL: TextStyle = TextStyle::new(26.0, 680.0)
+        .tracking(-0.6)
+        .features("'tnum' 1");
     pub const NUMERIC: TextStyle = TextStyle::new(11.5, 500.0).features("'tnum' 1");
 }
 

@@ -11,7 +11,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 
 use crate::audio::{DeviceChoice, RATE, Voice, soft_note};
-use crate::monster::Rarity;
+use crate::monster::{Beat, Rarity, TURN_MS};
 
 /// The loudest the mix may get, well under a voice call's level.
 const PEAK: f32 = 0.28;
@@ -101,6 +101,26 @@ impl Mix {
         self.lay(at_ms, &samples);
     }
 
+    /// The card turning over: a breath of air that swells and is gone.
+    fn swish(&mut self, at_ms: usize, length_ms: usize, gain: f32) {
+        let length = length_ms * RATE / 1000;
+        let mut random = 31_415_u32;
+        let mut low = 0.0_f32;
+        let samples: Vec<f32> = (0..length)
+            .map(|i| {
+                let progress = i as f32 / length as f32;
+                let swell = (std::f32::consts::PI * progress).sin();
+                let cutoff = 500.0 + 1900.0 * swell;
+                let coefficient = 1.0 - (-std::f32::consts::TAU * cutoff / RATE as f32).exp();
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = (random >> 8) as f32 / 8_388_608.0 - 1.0;
+                low += (white - low) * coefficient;
+                low * gain * swell * swell
+            })
+            .collect();
+        self.lay(at_ms, &samples);
+    }
+
     /// The reel's tick as a can passes the marker: a short knock with a little click on top.
     fn tick(&mut self, at_ms: usize, gain: f32) {
         let length = 30 * RATE / 1000;
@@ -130,58 +150,62 @@ impl Mix {
     }
 }
 
-/// The whole reveal's sound. The timings follow `monster::ladder`, and each rarity repeats the
-/// one below it up to the point it's promoted.
-pub fn render(rarity: Rarity) -> Vec<f32> {
-    let mut mix = Mix::default();
-    mix.note(0, Voice::Wood, 72, 0.0, 0.12);
-    // The tab snaps 120 ms after the card turns, as the can on it levers open.
-    mix.crack(
-        match rarity {
-            Rarity::Common => 280,
-            Rarity::Uncommon => 640,
-            Rarity::Rare => 1220,
-            Rarity::Mythic => 2070,
-            Rarity::Legendary => 3070,
-        },
-        0.09,
-    );
+/// How long before the mouth gives the tab clicks on its way up.
+const TAB_CLICK_MS: usize = 130;
+
+/// What a card of each rarity pays out with, from the moment its can is cracked open. A rarer
+/// card plays the figure of the one below it on brighter voices, and longer.
+fn payoff(mix: &mut Mix, at: usize, rarity: Rarity, gain: f32) {
     match rarity {
-        Rarity::Common => mix.run(280, Voice::Felt, &[72, 76], 90, 0.09),
-        Rarity::Uncommon => {
-            mix.note(160, Voice::Glass, 79, 0.0, 0.07);
-            mix.run(640, Voice::Felt, &[72, 76, 79], 80, 0.10);
-        }
+        Rarity::Common => mix.run(at, Voice::Felt, &[72, 76], 90, 0.09 * gain),
+        Rarity::Uncommon => mix.run(at, Voice::Felt, &[72, 76, 79], 80, 0.10 * gain),
         Rarity::Rare => {
-            mix.note(160, Voice::Glass, 79, 0.0, 0.07);
-            mix.note(520, Voice::Glass, 84, 0.0, 0.08);
-            mix.riser(520, 1220, 0.03);
-            mix.run(1220, Voice::Bell, &[72, 79, 84], 75, 0.12);
-            mix.note(1445, Voice::Glass, 88, 0.0, 0.10);
+            mix.run(at, Voice::Bell, &[72, 79, 84], 75, 0.12 * gain);
+            mix.note(at + 225, Voice::Glass, 88, 0.0, 0.10 * gain);
         }
         Rarity::Mythic => {
-            mix.note(160, Voice::Glass, 79, 0.0, 0.07);
-            mix.note(520, Voice::Glass, 84, 0.0, 0.08);
-            mix.riser(520, 1800, 0.05);
-            mix.note(1100, Voice::Bell, 88, 0.0, 0.10);
-            mix.note(1100, Voice::Hum, 48, 0.0, 0.10);
-            mix.run(2070, Voice::Bell, &[72, 76, 79, 84, 88], 70, 0.13);
-            mix.note(2070, Voice::Hum, 48, 0.0, 0.12);
+            mix.run(at, Voice::Bell, &[72, 76, 79, 84, 88], 70, 0.13 * gain);
+            mix.note(at, Voice::Hum, 48, 0.0, 0.12 * gain);
         }
         Rarity::Legendary => {
-            mix.note(160, Voice::Glass, 79, 0.0, 0.07);
-            mix.note(520, Voice::Glass, 84, 0.0, 0.08);
-            mix.riser(520, 2700, 0.07);
-            mix.note(1100, Voice::Bell, 88, 0.0, 0.10);
-            mix.note(1100, Voice::Hum, 48, 0.0, 0.10);
-            mix.note(1800, Voice::Bell, 91, 0.0, 0.10);
-            mix.note(1800, Voice::Hum, 36, 12.0, 0.12);
-            mix.thud(3100, 0.22);
-            mix.riser(3100, 3220, 0.08);
-            mix.run(3100, Voice::Bell, &[72, 79, 84, 88, 91, 96], 65, 0.14);
-            mix.run(3900, Voice::Hum, &[60, 67], 200, 0.08);
+            mix.thud(at, 0.22 * gain);
+            mix.run(at, Voice::Bell, &[72, 79, 84, 88, 91, 96], 65, 0.14 * gain);
+            mix.run(at + 800, Voice::Hum, &[60, 67], 200, 0.08 * gain);
         }
     }
+}
+
+/// The card's own sound, from the reel's stop on. It follows the beats: the stop, a rise that
+/// swells for the rarer cards, the turn, and the can cracked open.
+pub fn render(rarity: Rarity) -> Vec<f32> {
+    let begins = |beat: Beat| beat.after(Beat::Land, rarity) as usize;
+    let (rise, turn, crack) = (begins(Beat::Rise), begins(Beat::Turn), begins(Beat::Crack));
+    let mut mix = Mix::default();
+    // The reel comes to rest, and the card it stopped on lights up in its colour.
+    mix.thud(0, 0.12);
+    mix.note(0, Voice::Wood, 60, 0.0, 0.14);
+    match rarity {
+        Rarity::Common => {}
+        Rarity::Uncommon => mix.note(60, Voice::Glass, 79, 0.0, 0.07),
+        Rarity::Rare => {
+            mix.run(60, Voice::Glass, &[79, 84], 110, 0.08);
+            mix.riser(rise, turn, 0.03);
+        }
+        Rarity::Mythic => {
+            mix.run(60, Voice::Glass, &[79, 84, 88], 110, 0.08);
+            mix.note(rise, Voice::Hum, 48, 0.0, 0.10);
+            mix.riser(rise, turn, 0.05);
+        }
+        Rarity::Legendary => {
+            mix.run(60, Voice::Bell, &[79, 84, 88, 91], 110, 0.09);
+            mix.note(rise, Voice::Hum, 36, 12.0, 0.12);
+            mix.riser(rise, turn, 0.07);
+        }
+    }
+    mix.swish(turn, TURN_MS as usize, 0.10);
+    mix.tick(crack - TAB_CLICK_MS, 0.05);
+    mix.crack(crack, 0.09);
+    payoff(&mut mix, crack, rarity, 1.0);
     mix.finish()
 }
 
@@ -194,28 +218,12 @@ pub fn reel(ticks: &[u32]) -> Vec<f32> {
     mix.finish()
 }
 
-/// The short sound of someone else opening a card: the can cracking, then the rarity's payoff
-/// from the reveal, quieter than your own.
+/// The short sound of a card nobody watches being opened: someone else's, or your own with
+/// animations off. The can cracks, then the card pays out as in the reveal, but quieter.
 pub fn chime(rarity: Rarity) -> Vec<f32> {
     let mut mix = Mix::default();
     mix.crack(0, 0.07);
-    match rarity {
-        Rarity::Common => mix.run(60, Voice::Felt, &[72, 76], 90, 0.08),
-        Rarity::Uncommon => mix.run(60, Voice::Felt, &[72, 76, 79], 80, 0.09),
-        Rarity::Rare => {
-            mix.run(60, Voice::Bell, &[72, 79, 84], 75, 0.10);
-            mix.note(285, Voice::Glass, 88, 0.0, 0.08);
-        }
-        Rarity::Mythic => {
-            mix.run(60, Voice::Bell, &[72, 76, 79, 84, 88], 70, 0.11);
-            mix.note(60, Voice::Hum, 48, 0.0, 0.10);
-        }
-        Rarity::Legendary => {
-            mix.thud(0, 0.18);
-            mix.run(60, Voice::Bell, &[72, 79, 84, 88, 91, 96], 65, 0.12);
-            mix.run(860, Voice::Hum, &[60, 67], 200, 0.07);
-        }
-    }
+    payoff(&mut mix, 60, rarity, 0.85);
     let mut samples = mix.finish();
     for sample in &mut samples {
         *sample *= 0.7;
@@ -234,10 +242,33 @@ impl Drop for Playing {
     }
 }
 
-/// Starts a reveal's sound on the chosen output, on its own thread so the window never waits for
-/// the audio device.
-pub fn play(rarity: Rarity, output: Option<DeviceChoice>, volume_percent: u8) -> Playing {
-    play_score(render(rarity), output, volume_percent)
+/// Starts a card's sound at one of its beats, on the chosen output. It plays on its own thread,
+/// so the window never waits for the audio device.
+pub fn play(
+    rarity: Rarity,
+    from: Beat,
+    output: Option<DeviceChoice>,
+    volume_percent: u8,
+) -> Playing {
+    play_score(
+        from_beat(render(rarity), rarity, from),
+        output,
+        volume_percent,
+    )
+}
+
+/// The rest of a card's sound from this beat on, for an opening that skipped to it. What was
+/// already ringing there comes in over a few milliseconds instead of with a click.
+fn from_beat(mut score: Vec<f32>, rarity: Rarity, from: Beat) -> Vec<f32> {
+    let gone = from.after(Beat::Land, rarity) as usize * RATE / 1000;
+    score.drain(..gone.min(score.len()));
+    let fade = RATE / 200;
+    if gone > 0 {
+        for (n, sample) in score.iter_mut().take(fade).enumerate() {
+            *sample *= n as f32 / fade as f32;
+        }
+    }
+    score
 }
 
 /// Starts the [`reel`]'s ticks.
@@ -245,15 +276,15 @@ pub fn play_reel(ticks: &[u32], output: Option<DeviceChoice>, volume_percent: u8
     play_score(reel(ticks), output, volume_percent)
 }
 
-/// Starts someone else's card [`chime`].
+/// Starts a card's [`chime`].
 pub fn play_chime(rarity: Rarity, output: Option<DeviceChoice>, volume_percent: u8) -> Playing {
     play_score(chime(rarity), output, volume_percent)
 }
 
 fn play_score(score: Vec<f32>, output: Option<DeviceChoice>, volume_percent: u8) -> Playing {
     let stop = Arc::new(AtomicBool::new(false));
-    // A test run shouldn't make noise.
-    if !cfg!(test) {
+    // A test run shouldn't make noise, nor one that only draws an opening into files.
+    if !cfg!(test) && !crate::ui::headless() {
         let flag = stop.clone();
         let spawned = std::thread::Builder::new()
             .name("card reveal sound".into())
@@ -389,7 +420,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::monster::ladder;
 
     #[test]
     fn every_reveal_sound_stays_quiet_enough_and_has_something_in_it() {
@@ -411,11 +441,24 @@ mod tests {
         }
         for rarity in Rarity::ALL {
             let seconds = render(rarity).len() as f32 / RATE as f32;
-            let settled: u32 = ladder(rarity).iter().map(|(_, ms)| ms).sum();
+            let cracked = Beat::Crack.after(Beat::Land, rarity) as f32 / 1000.0;
             assert!(
-                seconds < settled as f32 / 1000.0 + 2.5,
+                seconds > cracked + 0.3 && seconds < cracked + 4.0,
                 "{rarity:?} rings for {seconds} s"
             );
+        }
+    }
+
+    #[test]
+    fn a_skip_plays_the_rest_of_the_sound_from_the_turn() {
+        for rarity in Rarity::ALL {
+            let whole = render(rarity);
+            let rest = from_beat(whole.clone(), rarity, Beat::Turn);
+            let skipped = Beat::Turn.after(Beat::Land, rarity) as usize * RATE / 1000;
+            assert_eq!(rest.len(), whole.len() - skipped);
+            assert_eq!(rest[0], 0.0, "it starts without a click");
+            assert_eq!(rest.last(), whole.last());
+            assert_eq!(from_beat(whole.clone(), rarity, Beat::Land), whole);
         }
     }
 

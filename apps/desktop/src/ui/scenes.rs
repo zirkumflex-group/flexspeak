@@ -74,7 +74,24 @@ pub const SCENES: &[Scene] = &[
         "monster-add-confirm-caffeine-light",
         monster_add_confirm_caffeine_light,
     ),
-    ("monster-add-all", monster_add_all),
+    ("monster-usual", monster_usual),
+    ("monster-usual-light", monster_usual_light),
+    ("monster-add-line", monster_add_line),
+    ("monster-caffeine-plan", monster_caffeine_plan),
+    ("monster-caffeine-offered", monster_caffeine_offered),
+    ("monster-year-flavours", monster_year_flavours),
+    ("monster-year-cards", monster_year_cards),
+    ("monster-year-lit", monster_year_lit),
+    ("monster-collection-every", monster_collection_every),
+    ("monster-collection-rarity", monster_collection_rarity),
+    ("monster-viewer", monster_viewer),
+    ("monster-viewer-light", monster_viewer_light),
+    ("monster-album", monster_album),
+    ("monster-album-light", monster_album_light),
+    ("monster-album-missing", monster_album_missing),
+    ("monster-album-search", monster_album_search),
+    ("monster-flavour-usual", monster_flavour_usual),
+    ("monster-flavour-usual-light", monster_flavour_usual_light),
     ("monster-caffeine", monster_caffeine),
     ("monster-caffeine-light", monster_caffeine_light),
     ("monster-caffeine-reading", monster_caffeine_reading),
@@ -111,6 +128,7 @@ pub const SCENES: &[Scene] = &[
     ("monster-mythic", monster_mythic),
     ("monster-legendary", monster_legendary),
     ("monster-leaderboard", monster_leaderboard),
+    ("monster-leaderboard-light", monster_leaderboard_light),
     (
         "monster-leaderboard-legendary",
         monster_leaderboard_legendary,
@@ -121,6 +139,7 @@ pub const SCENES: &[Scene] = &[
     ("monster-person", monster_person),
     ("monster-signed-in", monster_signed_in),
     ("monster-loading", monster_loading),
+    ("monster-unreachable", monster_unreachable),
     ("monster-adding", monster_adding),
     ("monster-sign-in-email", monster_sign_in_email),
     ("monster-sign-in-code", monster_sign_in_code),
@@ -146,14 +165,13 @@ pub const SCENES: &[Scene] = &[
     ),
     ("monster-reel", monster_reel),
     ("monster-reel-landed", monster_reel_landed),
-    ("monster-reveal-back", monster_reveal_back),
-    ("monster-reveal-uncommon", monster_reveal_uncommon),
-    ("monster-reveal-rare", monster_reveal_rare),
-    ("monster-reveal-mythic", monster_reveal_mythic),
-    ("monster-reveal-legendary", monster_reveal_legendary),
-    ("monster-reveal-hush", monster_reveal_hush),
-    ("monster-reveal-turn", monster_reveal_turn),
-    ("monster-reveal-hit", monster_reveal_hit),
+    ("monster-opening-rise", monster_opening_rise),
+    ("monster-opening-turn", monster_opening_turn),
+    ("monster-opening-common", monster_opening_common),
+    ("monster-opening-uncommon", monster_opening_uncommon),
+    ("monster-opening-rare", monster_opening_rare),
+    ("monster-opening-mythic", monster_opening_mythic),
+    ("monster-opening-legendary", monster_opening_legendary),
     ("monster-can-hover", monster_can_hover),
     ("monster-can-lid", monster_can_lid),
     ("monster-can-base", monster_can_base),
@@ -2711,10 +2729,186 @@ fn monster_add_confirm_caffeine_light(s: &mut App) {
     s.appearance.light_theme = settings::ThemeName::Ocean;
 }
 
-/// Show More pressed: every flavour is listed under the favourites.
-fn monster_add_all(s: &mut App) {
+/// A line of flavours picked in the Add panel, instead of the likely ones.
+fn monster_add_line(s: &mut App) {
+    monster_usual(s);
+    s.ui.monster.line = Some("Ultra");
+}
+
+/// What a collection comes to in its first weeks: a can or two most days, nearly all of one
+/// flavour, the first in the morning and the second after lunch. The last was an hour ago.
+fn usual_cans() -> Vec<crate::monster::Can> {
+    use crate::monster::{Can, draw};
+    use chrono::{Duration, Local, TimeZone};
+    const OTHERS: [&str; 7] = [
+        "viking-berry",
+        "ultra-strawberry",
+        "viking-berry",
+        "mango-loco",
+        "ultra-strawberry",
+        "khaotic",
+        "ultra-peachy-keen",
+    ];
+    let now = Local::now();
+    let mut cans: Vec<Can> = Vec::new();
+    let mut state = 9u32;
+    let mut add = |at: i64, flavour: &str| {
+        let id = cans.len() as i64 + 1;
+        let (rarity, seed) = draw(&[3; 32], flavour, at / 86_400, id);
+        cans.push(Can {
+            id,
+            flavour: flavour.into(),
+            at,
+            rarity,
+            seed,
+        });
+    };
+    for ago in (0..44i64).rev() {
+        let day = now.date_naive() - Duration::days(ago);
+        state = state.wrapping_mul(2_654_435_769).rotate_left(9) ^ ago as u32;
+        let drunk = match state % 10 {
+            // A few days off, never in the last eleven.
+            0 | 1 if ago > 10 => 0,
+            0..=5 => 1,
+            6..=8 => 2,
+            _ => 3,
+        };
+        for n in 0..drunk {
+            let minutes = [500, 805, 1_080][n] + (state >> (4 + n)) as i64 % 95;
+            let at = day.and_hms_opt(0, 0, 0).unwrap() + Duration::minutes(minutes);
+            let at = Local
+                .from_local_datetime(&at)
+                .earliest()
+                .unwrap()
+                .timestamp();
+            let other = (state >> 11) as usize + n;
+            let flavour = if other.is_multiple_of(4) {
+                OTHERS[other / 4 % OTHERS.len()]
+            } else {
+                "ultra-white"
+            };
+            if at < now.timestamp() - 3 * 3600 {
+                add(at, flavour);
+            }
+        }
+    }
+    add(now.timestamp() - 3_600, "ultra-white");
+    cans
+}
+
+/// The page as someone who drinks a can or two a day sees it.
+fn monster_usual(s: &mut App) {
+    monster_empty(s);
+    s.monster.cans = usual_cans();
+}
+
+fn monster_usual_light(s: &mut App) {
+    monster_usual(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// A can tried out on the caffeine chart, four hours from now.
+fn monster_caffeine_plan(s: &mut App) {
+    monster_usual(s);
+    s.ui.monster.plan = Some(chrono::Utc::now().timestamp() / 60 * 60 + 4 * 3600);
+}
+
+/// The pointer on a flavour in the Add panel: the chart shows what a can of it now would do.
+fn monster_caffeine_offered(s: &mut App) {
+    monster_usual(s);
+    let (white, _) = crate::monster::flavour_by_id("ultra-white").unwrap();
+    s.ui.monster.offered = Some(white);
+    s.ui.can_hover = Some("monster-flavour-ultra-white".into());
+}
+
+/// The year in the colours of what was drunk each day.
+fn monster_year_flavours(s: &mut App) {
+    monster_usual(s);
+    s.ui.monster.shading = super::monster::year::Shading::Flavours;
+}
+
+/// The year by the best card of each day.
+fn monster_year_cards(s: &mut App) {
+    monster_usual(s);
+    s.ui.monster.shading = super::monster::year::Shading::Cards;
+}
+
+/// The pointer on a flavour beside the year: only its days are lit.
+fn monster_year_lit(s: &mut App) {
+    monster_usual(s);
+    s.ui.monster.lit = Some("viking-berry");
+}
+
+/// Every can a card of its own, the rarest first.
+fn monster_collection_every(s: &mut App) {
+    monster_usual(s);
+    s.ui.monster.every = true;
+    s.ui.monster.order = super::monster::collection::Order::Rarest;
+}
+
+/// Only the cards of one rarity.
+fn monster_collection_rarity(s: &mut App) {
+    monster_usual(s);
+    s.ui.monster.rarity = Some(crate::monster::Rarity::Rare);
+}
+
+/// A card of the collection open in the viewer.
+fn monster_viewer(s: &mut App) {
     stocked(s);
-    s.ui.monster_all_flavours = true;
+    let among = s
+        .monster
+        .cans
+        .iter()
+        .rev()
+        .map(crate::monster::Can::identity)
+        .take(40)
+        .collect();
+    s.ui.monster.viewing = Some(super::monster::collection::Viewing {
+        whose: None,
+        at: 2,
+        among,
+    });
+}
+
+/// A search in the album.
+fn monster_album_search(s: &mut App) {
+    monster_album(s);
+    s.ui.monster.album_query = "berry".into();
+    s.sync_fields();
+}
+
+fn monster_viewer_light(s: &mut App) {
+    monster_viewer(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// The album of someone who has found a few flavours.
+fn monster_album(s: &mut App) {
+    monster_usual(s);
+    s.monster.section = crate::monster::Section::Flavours;
+}
+
+fn monster_album_light(s: &mut App) {
+    monster_album(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// Only the flavours still to find.
+fn monster_album_missing(s: &mut App) {
+    monster_album(s);
+    s.ui.monster.album = super::monster::flavours::Album::Missing;
+}
+
+/// The page of the flavour they drink most.
+fn monster_flavour_usual(s: &mut App) {
+    monster_usual(s);
+    let (white, _) = crate::monster::flavour_by_id("ultra-white").unwrap();
+    s.monster.section = crate::monster::Section::Flavour(white);
+}
+
+fn monster_flavour_usual_light(s: &mut App) {
+    monster_flavour_usual(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// Three cans today, five hours, two hours and ten minutes ago: the caffeine chart is still
@@ -2938,9 +3132,10 @@ fn monster_search(s: &mut App) {
     s.sync_fields();
 }
 
+/// A search for a drink there is no can of.
 fn monster_search_none(s: &mut App) {
     stocked(s);
-    s.monster.query = "lemonade".into();
+    s.monster.query = "red bull".into();
     s.sync_fields();
 }
 
@@ -3030,6 +3225,15 @@ fn monster_loading(s: &mut App) {
     s.monster.loading = true;
 }
 
+/// The same, but the collection couldn't be fetched.
+fn monster_unreachable(s: &mut App) {
+    monster_loading(s);
+    s.monster.loading = false;
+    s.monster.notice = Some(crate::monster::Notice::Failed(
+        "Can't reach the collection server. Check your connection.".into(),
+    ));
+}
+
 /// A can on its way to the server, before its card comes back.
 fn monster_adding(s: &mut App) {
     signed_in(s);
@@ -3071,6 +3275,11 @@ fn with_people(s: &mut App) {
 fn monster_leaderboard(s: &mut App) {
     with_people(s);
     s.monster.section = crate::monster::Section::Leaderboard;
+}
+
+fn monster_leaderboard_light(s: &mut App) {
+    monster_leaderboard(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 fn monster_leaderboard_legendary(s: &mut App) {
@@ -3237,77 +3446,87 @@ fn monster_legendary(s: &mut App) {
     monster_featuring(s, crate::monster::Rarity::Legendary);
 }
 
-/// A Legendary being opened, stopped at one beat.
-fn revealing_at(s: &mut App, beat: crate::monster::Beat) {
-    use crate::monster::{Notice, Rarity, ladder};
+/// A card of this rarity being opened, at one beat. The window's clock carries it on from
+/// there, so a film strip shows the rest.
+fn opening_at(s: &mut App, rarity: crate::monster::Rarity, beat: crate::monster::Beat) {
+    use crate::monster::Notice;
     stocked(s);
-    let Some(mut reveal) = s.monster.start_reveal(can_rolling(Rarity::Legendary)) else {
+    if s.monster.start_reveal(can_rolling(rarity), false).is_none() {
         return;
-    };
-    reveal.step = ladder(Rarity::Legendary)
-        .iter()
-        .position(|(at, _)| *at == beat)
-        .unwrap_or(0);
-    reveal.reel = None;
-    s.monster.reveal = Some(reveal);
-    s.monster.notice = Some(Notice::Added(Rarity::Legendary));
+    }
+    while s.monster.reveal.as_ref().is_some_and(|r| r.beat < beat) {
+        s.monster.advance_reveal();
+    }
+    s.monster.notice = Some(Notice::Added(rarity));
 }
 
 /// A Rare spinning on the reel; `--at` picks the moment (it stops at 5.2 s).
 fn monster_reel(s: &mut App) {
-    use crate::monster::Rarity;
-    stocked(s);
-    s.monster.start_reveal(can_rolling(Rarity::Rare));
+    opening_at(s, crate::monster::Rarity::Rare, crate::monster::Beat::Spin);
 }
 
-/// The reel stopped on a Rare, resting there before the card turns.
+/// The reel stopped on a Legendary: only its card is still lit.
 fn monster_reel_landed(s: &mut App) {
-    monster_reel(s);
-    if let Some(reel) = s
-        .monster
-        .reveal
-        .as_mut()
-        .and_then(|reveal| reveal.reel.as_mut())
-    {
-        reel.landed = true;
-    }
+    opening_at(
+        s,
+        crate::monster::Rarity::Legendary,
+        crate::monster::Beat::Land,
+    );
 }
 
-fn monster_reveal_back(s: &mut App) {
-    revealing_at(s, crate::monster::Beat::Ack);
+/// The card has come forward, face down.
+fn monster_opening_rise(s: &mut App) {
+    opening_at(
+        s,
+        crate::monster::Rarity::Legendary,
+        crate::monster::Beat::Rise,
+    );
 }
 
-fn monster_reveal_uncommon(s: &mut App) {
-    use crate::monster::{Beat, Rarity};
-    revealing_at(s, Beat::Rung(Rarity::Uncommon));
+/// The card turning over.
+fn monster_opening_turn(s: &mut App) {
+    opening_at(
+        s,
+        crate::monster::Rarity::Legendary,
+        crate::monster::Beat::Turn,
+    );
 }
 
-fn monster_reveal_rare(s: &mut App) {
-    use crate::monster::{Beat, Rarity};
-    revealing_at(s, Beat::Rung(Rarity::Rare));
+/// The can on it cracked open, for each rarity.
+fn monster_opening_common(s: &mut App) {
+    opening_at(
+        s,
+        crate::monster::Rarity::Common,
+        crate::monster::Beat::Crack,
+    );
 }
 
-fn monster_reveal_mythic(s: &mut App) {
-    use crate::monster::{Beat, Rarity};
-    revealing_at(s, Beat::Rung(Rarity::Mythic));
+fn monster_opening_uncommon(s: &mut App) {
+    opening_at(
+        s,
+        crate::monster::Rarity::Uncommon,
+        crate::monster::Beat::Crack,
+    );
 }
 
-fn monster_reveal_legendary(s: &mut App) {
-    use crate::monster::{Beat, Rarity};
-    revealing_at(s, Beat::Rung(Rarity::Legendary));
+fn monster_opening_rare(s: &mut App) {
+    opening_at(s, crate::monster::Rarity::Rare, crate::monster::Beat::Crack);
 }
 
-fn monster_reveal_hush(s: &mut App) {
-    use crate::monster::{Beat, Rarity};
-    revealing_at(s, Beat::Hush(Rarity::Legendary));
+fn monster_opening_mythic(s: &mut App) {
+    opening_at(
+        s,
+        crate::monster::Rarity::Mythic,
+        crate::monster::Beat::Crack,
+    );
 }
 
-fn monster_reveal_turn(s: &mut App) {
-    revealing_at(s, crate::monster::Beat::Turn);
-}
-
-fn monster_reveal_hit(s: &mut App) {
-    revealing_at(s, crate::monster::Beat::Hit);
+fn monster_opening_legendary(s: &mut App) {
+    opening_at(
+        s,
+        crate::monster::Rarity::Legendary,
+        crate::monster::Beat::Crack,
+    );
 }
 
 /// The pointer resting on the newest card in the grid.
@@ -6836,11 +7055,19 @@ mod tests {
         settle(&mut rt);
         assert!(rt.find("monster-person-loading").is_none());
         assert!(rt.find("monster-person").is_some());
-        // Someone else's cards can't be featured or removed.
+        // Someone else's cards open large too, but can't be put in your cabinet.
         let selected = rt.state.monster.selected.clone();
         let card = format!("card-{}", cans.last().unwrap().identity());
+        scroll_into_view(&mut rt, "monster-scroll-person-3", &card);
         click(&mut rt, &card);
+        assert!(viewer_open(&rt));
+        assert!(rt.find("viewer-on").is_some(), "on to the next one");
+        assert!(rt.find("viewer-feature").is_none());
+        assert!(rt.find("viewer-replay").is_none());
+        key(&mut rt, rune::Key::Escape, false);
         settle(&mut rt);
+        assert!(rt.state.ui.monster.viewing.is_none());
+        assert_eq!(rt.state.monster.section, Section::Person(3));
         assert_eq!(rt.state.monster.selected, selected);
         let back = rt.state.back();
         rt.state.update(back);
@@ -6858,7 +7085,7 @@ mod tests {
         use crate::monster::{Effect, Ranking};
         let mut rt = runtime(monster_leaderboard, (1100.0, 1200.0));
         settle(&mut rt);
-        click(&mut rt, "monster-rank-legendary");
+        click(&mut rt, "monster-rank-1");
         settle(&mut rt);
         assert_eq!(rt.state.monster.ranking, Ranking::Legendary);
         assert_eq!(
@@ -7009,11 +7236,10 @@ mod tests {
         let mut rt = runtime(monster_signed_in, (1100.0, 1500.0));
         settle(&mut rt);
         let before = rt.state.monster.cans.len();
+        click(&mut rt, "monster-line-juice");
         click(&mut rt, "monster-flavour-khaotic");
-        settle(&mut rt);
         assert!(rt.state.monster.sent.is_empty(), "it asks first");
         click(&mut rt, "add-can-confirm");
-        settle(&mut rt);
         let [Effect::Add(add)] = &rt.state.monster.sent[..] else {
             panic!("{:?}", rt.state.monster.sent)
         };
@@ -7025,7 +7251,7 @@ mod tests {
         );
         // While it's out, another tap waits.
         click(&mut rt, "monster-flavour-khaotic");
-        settle(&mut rt);
+        assert!(rt.find("add-can-confirm").is_none());
         assert_eq!(rt.state.monster.sent.len(), 1);
         deliver(
             &mut rt,
@@ -7041,14 +7267,18 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.monster.cans.len(), before + 1);
         assert!(rt.state.monster.reveal.is_some(), "it opens");
+        assert!(
+            rt.state.ui.monster.line.is_none(),
+            "back to what is likely next"
+        );
 
-        // A refusal shows the server's words and adds nothing.
+        // A refusal shows the server's words, adds nothing and leaves the flavour in reach.
         let mut rt = runtime(monster_signed_in, (1100.0, 1500.0));
         settle(&mut rt);
+        deliver(&mut rt, crate::Message::MonsterSearch("khaotic".into()));
+        settle(&mut rt);
         click(&mut rt, "monster-flavour-khaotic");
-        settle(&mut rt);
         click(&mut rt, "add-can-confirm");
-        settle(&mut rt);
         deliver(
             &mut rt,
             crate::Message::MonsterAnswer(Answer::Added(Err(api::Problem {
@@ -7061,6 +7291,8 @@ mod tests {
         assert_eq!(rt.state.monster.cans.len(), before);
         assert!(rt.find("monster-notice").is_some());
         assert!(rt.state.monster.reveal.is_none());
+        assert_eq!(rt.state.monster.query, "khaotic");
+        assert!(rt.find("monster-flavour-khaotic").is_some());
     }
 
     #[test]
@@ -7838,22 +8070,24 @@ mod tests {
         let mut rt = runtime(monster_board, (1100.0, 1500.0));
         settle(&mut rt);
         let before = rt.state.monster.cans.len();
+        click(&mut rt, "monster-line-juice");
         click(&mut rt, "monster-flavour-khaotic");
-        settle(&mut rt);
         click(&mut rt, "add-can-cancel");
-        settle(&mut rt);
         assert!(rt.find("add-can-confirm").is_none());
         assert_eq!(rt.state.monster.cans.len(), before);
         assert!(rt.state.monster.reveal.is_none());
+        // The line is still there, to pick the one beside it.
+        assert!(rt.find("monster-flavour-khaotic").is_some());
     }
 
     #[test]
     fn tapping_a_flavour_adds_a_can_of_it_and_opens_its_card() {
+        use crate::monster::Beat;
         let mut rt = runtime(monster_board, (1100.0, 1500.0));
         settle(&mut rt);
         let before = rt.state.monster.cans.len();
+        click(&mut rt, "monster-line-juice");
         click(&mut rt, "monster-flavour-khaotic");
-        settle(&mut rt);
         assert_eq!(rt.state.monster.cans.len(), before, "it asks first");
         assert!(rt.find("add-can-confirm").is_some());
         assert!(
@@ -7861,88 +8095,124 @@ mod tests {
             "it says where sleep-ready goes"
         );
         click(&mut rt, "add-can-confirm");
-        settle(&mut rt);
         assert!(rt.find("add-can-confirm").is_none());
         assert_eq!(rt.state.monster.cans.len(), before + 1);
         let added = rt.state.monster.cans.last().unwrap().clone();
         assert_eq!(added.flavour, "khaotic");
         assert!(added.at > 0, "saved with when it was drunk");
-        assert!(rt.state.monster.reveal.is_some(), "it opens");
-        // It spins on the reel, which stands where the flavours were: nothing more to tap.
+        // It spins on the reel, which covers the flavours: nothing more to tap.
         assert!(rt.find("monster-reel").is_some());
-        assert!(rt.find("monster-flavour-khaotic").is_none());
-        assert_eq!(rt.state.monster.cans.len(), before + 1);
-        // Skipped here, since a test has no timers to carry it through its beats.
-        click(&mut rt, "monster-reel");
-        settle(&mut rt);
+        assert_eq!(beat(&rt), Some(Beat::Spin));
+        let covered = |rt: &Runtime<App>| {
+            let elements = rt.elements();
+            let beside = |e: &&rune::ElementInfo| e.key.as_deref() == Some("monster-beside");
+            elements.iter().find(beside).is_some_and(|e| e.inert)
+        };
+        assert!(covered(&rt));
+        // A press goes straight to the card turning over, the next one to the end.
+        click(&mut rt, "monster-stage");
+        assert_eq!(beat(&rt), Some(Beat::Turn));
         assert!(rt.find("monster-reel").is_none());
-        assert!(rt.state.monster.reveal.is_none());
-        assert!(rt.find(&format!("card-{}", added.identity())).is_some());
+        click(&mut rt, "monster-stage");
+        assert_eq!(beat(&rt), None);
+        assert!(!covered(&rt), "the flavours are back");
+        assert!(rt.state.ui.monster.line.is_none(), "the likely ones");
+        let identity = added.identity();
+        assert!(rt.find(&format!("showcase-{identity}")).is_some());
+        assert!(rt.find(&format!("card-{identity}")).is_some());
+        assert_eq!(rt.state.monster.cans.len(), before + 1, "added once");
+    }
 
-        let other = rt.state.monster.cans[before - 1].identity();
-        scroll_into_view(&mut rt, "monster-scroll-overview", &format!("card-{other}"));
-        click(&mut rt, &format!("card-{other}"));
-        settle(&mut rt);
-        assert!(rt.find(&format!("showcase-{other}")).is_some());
+    /// The beat of the can being opened, if one is.
+    fn beat(rt: &Runtime<App>) -> Option<crate::monster::Beat> {
+        rt.state.monster.reveal.as_ref().map(|reveal| reveal.beat)
+    }
+
+    /// The flavours the Add panel offers, by their ids as they read.
+    fn offered(rt: &Runtime<App>) -> Vec<String> {
+        let mut tiles: Vec<([f32; 4], String)> = rt
+            .elements()
+            .iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| {
+                let id = e.key.as_deref()?.strip_prefix("monster-flavour-")?;
+                Some((e.rect, id.to_owned()))
+            })
+            .collect();
+        tiles.sort_by(|(a, _), (b, _)| a[1].total_cmp(&b[1]).then(a[0].total_cmp(&b[0])));
+        tiles.into_iter().map(|(_, id)| id).collect()
     }
 
     #[test]
-    fn the_most_drunk_flavours_lead_as_favourites() {
-        let mut rt = runtime(monster_board, (1100.0, 1500.0));
-        settle(&mut rt);
-        let top = crate::monster::favourites(&rt.state.monster.cans, "")[0].0;
-        let id = crate::monster::FLAVOURS[top].id;
-        let (_, favourite_y) = rt.find(&format!("monster-flavour-{id}")).unwrap();
-        let (_, never_y) = rt.find("monster-flavour-other").unwrap();
-        assert!(favourite_y < never_y);
-
+    fn a_few_likely_flavours_are_offered_and_your_usual_one_comes_first() {
+        for width in [760.0, 1100.0, 2560.0] {
+            let mut rt = runtime(monster_usual, (width, 1500.0));
+            settle(&mut rt);
+            let offered = offered(&rt);
+            assert_eq!(offered[0], "ultra-white", "{width}");
+            assert!((3..=5).contains(&offered.len()), "{width}: {offered:?}");
+        }
+        // Someone new is offered what is on most shelves.
         let mut rt = runtime(monster_empty, (1100.0, 1500.0));
         settle(&mut rt);
-        assert!(
-            rt.find("monster-flavour-original").is_some(),
-            "all flavours, nothing drunk yet"
-        );
+        assert!((3..=5).contains(&offered(&rt).len()));
     }
 
     #[test]
-    fn rare_flavours_stay_folded_until_asked_for_or_searched() {
-        let mut rt = runtime(monster_board, (1100.0, 1500.0));
+    fn every_flavour_is_in_its_line_and_a_search_looks_through_all_of_them() {
+        let mut rt = runtime(monster_usual, (1400.0, 1500.0));
         settle(&mut rt);
-        let favourites: Vec<usize> = crate::monster::favourites(&rt.state.monster.cans, "")
-            .iter()
-            .take(6)
-            .map(|(index, _)| *index)
-            .collect();
-        // A flavour that is neither a favourite here nor a common one.
-        let (rare, flavour) = crate::monster::FLAVOURS
-            .iter()
-            .enumerate()
-            .find(|(index, _)| !crate::monster::common(*index) && !favourites.contains(index))
-            .unwrap();
-        let chip = format!("monster-flavour-{}", flavour.id);
-        assert!(rt.find(&chip).is_none(), "folded away");
-        for index in favourites {
-            let id = crate::monster::FLAVOURS[index].id;
-            assert!(rt.find(&format!("monster-flavour-{id}")).is_some());
+        let mut listed = std::collections::BTreeSet::new();
+        for (line, count) in crate::monster::facts::lines() {
+            click(&mut rt, &format!("monster-line-{}", line.to_lowercase()));
+            let offered = offered(&rt);
+            assert_eq!(offered.len(), count, "{line}");
+            listed.extend(offered);
         }
-        assert!(rt.find("monster-flavour-mango-loco").is_some(), "common");
+        assert_eq!(listed.len(), crate::monster::FLAVOURS.len());
+        click(&mut rt, "monster-line-yours");
+        assert_eq!(offered(&rt)[0], "ultra-white");
 
-        click(&mut rt, "monster-all-flavours");
+        // A search leaves the line it was typed in, and picking a line ends it.
+        click(&mut rt, "monster-line-java");
+        deliver(&mut rt, crate::Message::MonsterSearch("lh44".into()));
         settle(&mut rt);
-        assert!(rt.find(&chip).is_some(), "Show More lists it");
-        click(&mut rt, "monster-all-flavours");
-        settle(&mut rt);
-        assert!(rt.find(&chip).is_none(), "Show Fewer folds it again");
+        assert_eq!(offered(&rt), ["lh44"]);
+        click(&mut rt, "monster-line-juice");
+        assert!(rt.state.monster.query.is_empty());
+        assert!(rt.find("monster-flavour-khaotic").is_some());
+    }
 
-        assert!(!crate::monster::common(rare));
-
-        // A search looks through every flavour, folded or not, and needs no Show More.
-        let (lh44, _) = crate::monster::flavour_by_id("lh44").unwrap();
-        assert!(!crate::monster::common(lh44));
-        let mut rt = runtime(monster_search_alias, (1100.0, 1500.0));
+    #[test]
+    fn escape_empties_a_search_before_it_leaves_the_page() {
+        let mut rt = runtime(monster_usual, (1400.0, 1500.0));
         settle(&mut rt);
-        assert!(rt.find("monster-flavour-lh44").is_some());
-        assert!(rt.find("monster-all-flavours").is_none());
+        click(&mut rt, "monster-search");
+        typed(&mut rt, "berry");
+        assert_eq!(rt.state.monster.query, "berry");
+        assert!(rt.find("monster-flavour-viking-berry").is_some());
+        assert!(rt.find("monster-flavour-ultra-white").is_none());
+        // The keyboard stays in the field, for another word.
+        key(&mut rt, rune::Key::Escape, false);
+        assert!(rt.state.monster.query.is_empty());
+        typed(&mut rt, "gold");
+        assert_eq!(rt.state.monster.query, "gold");
+        // With the keyboard elsewhere it is still the search that goes first.
+        let (x, y) = rt.find("monster-figures").unwrap();
+        click_at(&mut rt, x, y);
+        key(&mut rt, rune::Key::Escape, false);
+        assert!(rt.state.monster.query.is_empty());
+        assert_eq!(rt.state.tab, Tab::Monster);
+        key(&mut rt, rune::Key::Escape, false);
+        assert_eq!(rt.state.tab, Tab::Home);
+    }
+
+    fn click_at(rt: &mut Runtime<App>, x: f32, y: f32) {
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(rt);
     }
 
     #[test]
@@ -7989,6 +8259,90 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.ui.caffeine_hover, None);
         assert!(rt.find("monster-caffeine-reading").is_none());
+    }
+
+    #[test]
+    fn a_can_tried_on_the_caffeine_chart_can_be_moved_and_taken_away_again() {
+        let mut rt = runtime(monster_caffeine, (1400.0, 1500.0));
+        settle(&mut rt);
+        let hint = "Click the chart to try a can at that time";
+        assert!(says(&rt, hint));
+        let cans = rt.state.monster.cans.len();
+        let (x, y) = rt.find("monster-caffeine-chart").unwrap();
+        let ([left, _, width, _], _) = rt.presented("monster-caffeine-chart").unwrap();
+        let hours = |rt: &Runtime<App>| {
+            let plan = rt.state.ui.monster.plan.expect("a can on the chart");
+            (plan - chrono::Utc::now().timestamp()) as f32 / 3600.0
+        };
+
+        // The chart goes from six hours ago to eighteen ahead, so its middle is six from now.
+        click_at(&mut rt, x, y);
+        assert!((hours(&rt) - 6.0).abs() < 0.2, "{}", hours(&rt));
+        assert!(rt.find("monster-caffeine-plan").is_some());
+        assert!(says(&rt, "A can at "), "what it would do");
+        assert!(!says(&rt, hint));
+        // Another press moves it, and so does dragging it along.
+        click_at(&mut rt, x + width / 8.0, y);
+        assert!((hours(&rt) - 9.0).abs() < 0.2, "{}", hours(&rt));
+        rt.pointer_down(x + width / 8.0, y);
+        rt.pointer_move(x + width / 6.0, y);
+        rt.pointer_move(x + width / 4.0, y);
+        rt.pointer_up(x + width / 4.0, y);
+        settle(&mut rt);
+        assert!((hours(&rt) - 12.0).abs() < 0.2, "{}", hours(&rt));
+        // A press on it takes it away.
+        click_at(&mut rt, x + width / 4.0, y);
+        assert_eq!(rt.state.ui.monster.plan, None);
+
+        // What is behind you is only read: there is no trying a can in the past.
+        click_at(&mut rt, left + width / 8.0, y);
+        assert_eq!(rt.state.ui.monster.plan, None);
+
+        // Clear takes it away too, and so does Escape, before it leaves the page.
+        click_at(&mut rt, x, y);
+        click(&mut rt, "monster-caffeine-plan-clear");
+        assert_eq!(rt.state.ui.monster.plan, None);
+        click_at(&mut rt, x, y);
+        let (off_x, off_y) = rt.find("monster-figures").unwrap();
+        rt.pointer_move(off_x, off_y);
+        settle(&mut rt);
+        for _ in 0..2 {
+            if rt.state.ui.monster.plan.is_some() {
+                key(&mut rt, rune::Key::Escape, false);
+            }
+        }
+        assert_eq!(rt.state.ui.monster.plan, None);
+        assert_eq!(rt.state.tab, Tab::Monster);
+
+        // The keyboard does the same: along the chart, down with Enter, and away again.
+        click_at(&mut rt, x, y);
+        click_at(&mut rt, x, y);
+        assert_eq!(rt.state.ui.monster.plan, None);
+        key(&mut rt, rune::Key::Home, false);
+        key(&mut rt, rune::Key::Right, false);
+        key(&mut rt, rune::Key::Enter, false);
+        assert!((hours(&rt) - 0.25).abs() < 0.05, "{}", hours(&rt));
+        key(&mut rt, rune::Key::Enter, false);
+        assert_eq!(rt.state.ui.monster.plan, None);
+
+        // It is only ever a try, and it doesn't outlive the page.
+        click_at(&mut rt, x, y);
+        click(&mut rt, "monster-tab-flavours");
+        assert_eq!(rt.state.ui.monster.plan, None);
+        assert_eq!(rt.state.monster.cans.len(), cans);
+    }
+
+    #[test]
+    fn pointing_at_a_flavour_shows_what_a_can_of_it_now_would_do() {
+        let mut rt = runtime(monster_caffeine, (1400.0, 1500.0));
+        settle(&mut rt);
+        assert!(!says(&rt, "A can now"));
+        let first = format!("monster-flavour-{}", offered(&rt)[0]);
+        hover(&mut rt, &first);
+        assert!(says(&rt, "A can now"));
+        hover(&mut rt, "monster-figures");
+        assert!(!says(&rt, "A can now"));
+        assert_eq!(rt.state.ui.monster.offered, None);
     }
 
     #[test]
@@ -8065,6 +8419,7 @@ mod tests {
         click(&mut rt, "add-can-confirm");
         settle(&mut rt);
         assert_eq!(rt.state.monster.cans.len(), before + 1);
+        assert!(rt.state.ui.monster_search.text.is_empty(), "done with it");
         assert_eq!(
             rt.state.monster.cans.last().unwrap().flavour,
             crate::monster::FLAVOURS[first].id
@@ -8072,37 +8427,199 @@ mod tests {
 
         let mut rt = runtime(monster_search_none, (1100.0, 1500.0));
         settle(&mut rt);
-        assert!(rt.find("monster-flavour-original").is_none());
+        assert!(offered(&rt).is_empty());
+        assert!(rt.find("monster-no-match").is_some());
     }
 
     #[test]
     fn nothing_on_the_page_gives_a_face_down_card_away() {
-        use crate::monster::Rarity;
-        let mut rt = runtime(monster_reveal_rare, (1100.0, 1500.0));
-        settle(&mut rt);
-        let id = can_rolling(Rarity::Legendary);
-        assert!(rt.find("reveal-back").is_some());
-        assert!(rt.find("reveal-face").is_none());
-        assert!(
-            rt.find("monster-notice").is_none(),
-            "no 'Legendary card added'"
-        );
-        assert!(rt.find(&format!("card-{id}")).is_none(), "not in the grid");
+        use crate::monster::{Beat, Rarity};
+        let identity = can_rolling(Rarity::Legendary);
+        let named = |rt: &Runtime<App>| {
+            let can = rt.state.monster.cans.last().unwrap();
+            let name = format!("Legendary {}, can {}", can.flavour().name, can.number());
+            let is_it = |e: &&rune::ElementInfo| e.label.as_deref() == Some(name.as_str());
+            rt.elements()
+                .iter()
+                .filter(|e| !e.exiting)
+                .filter(is_it)
+                .count()
+        };
+        let counts = |rt: &Runtime<App>, cans: usize| {
+            let label = format!("{cans} cans");
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.label.as_deref() == Some(label.as_str()))
+        };
+        for beat in [Beat::Spin, Beat::Land, Beat::Rise] {
+            let mut rt = runtime(monster_opening_rise, (1100.0, 1500.0));
+            rt.state.monster.reveal.as_mut().unwrap().beat = beat;
+            rt.invalidate();
+            settle(&mut rt);
+            let total = rt.state.monster.cans.len();
+            assert!(
+                rt.find("monster-notice").is_none(),
+                "'Legendary card added'"
+            );
+            assert!(
+                rt.find(&format!("card-{identity}")).is_none(),
+                "in the grid"
+            );
+            assert!(rt.find(&format!("stage-caption-{identity}")).is_none());
+            assert_eq!(named(&rt), 0, "to a screen reader");
+            assert!(counts(&rt, total - 1), "not counted yet");
+        }
 
-        let mut rt = runtime(monster_reveal_hit, (1100.0, 1500.0));
+        let mut rt = runtime(monster_opening_legendary, (1100.0, 1500.0));
         settle(&mut rt);
-        assert!(rt.find("reveal-face").is_some());
+        let total = rt.state.monster.cans.len();
         assert!(rt.find("monster-notice").is_some());
+        assert!(rt.find(&format!("card-{identity}")).is_some());
+        assert!(rt.find(&format!("stage-caption-{identity}")).is_some());
+        assert!(named(&rt) > 0);
+        assert!(counts(&rt, total));
     }
 
     #[test]
-    fn escape_finishes_a_reveal_before_leaving_the_page() {
-        let mut rt = runtime(monster_reveal_mythic, (1100.0, 1500.0));
+    fn escape_finishes_an_opening_before_it_leaves_the_page() {
+        use crate::monster::Beat;
+        let mut rt = runtime(monster_reel, (1100.0, 1500.0));
         settle(&mut rt);
         key(&mut rt, rune::Key::Escape, false);
-        settle(&mut rt);
-        assert!(rt.state.monster.reveal.is_none());
+        assert_eq!(beat(&rt), Some(Beat::Turn), "the card, at once");
+        key(&mut rt, rune::Key::Escape, false);
+        assert_eq!(beat(&rt), None);
         assert_eq!(rt.state.tab, Tab::Monster);
+        key(&mut rt, rune::Key::Escape, false);
+        assert_eq!(rt.state.tab, Tab::Home);
+    }
+
+    /// Adds a can and lets the clock run to the end of its opening, calling `each` every frame.
+    fn open_a_can(rt: &mut Runtime<App>, mut each: impl FnMut(&Runtime<App>)) -> f32 {
+        rt.poll = Some(super::super::poll);
+        settle(rt);
+        let (khaotic, _) = crate::monster::flavour_by_id("khaotic").unwrap();
+        deliver(rt, crate::Message::MonsterAdd(khaotic));
+        let mut took = 0.0;
+        while rt.state.monster.reveal.is_some() {
+            assert!(took < 20.0, "still at {:?}", beat(rt));
+            rt.frame(1.0 / 60.0);
+            took += 1.0 / 60.0;
+            each(rt);
+        }
+        took
+    }
+
+    #[test]
+    fn an_opening_runs_by_itself_and_ends_with_its_card_in_the_cabinet() {
+        use crate::monster::Beat;
+        let mut rt = runtime(monster_usual, (1400.0, 1500.0));
+        let mut beats = Vec::new();
+        let took = open_a_can(&mut rt, |rt| {
+            beats.extend(beat(rt).filter(|beat| beats.last() != Some(beat)));
+        });
+        assert_eq!(beats, Beat::ALL);
+        let can = rt.state.monster.cans.last().unwrap().clone();
+        let whole: u32 = Beat::ALL.map(|beat| beat.millis(can.rarity())).iter().sum();
+        assert!(
+            (took - whole as f32 / 1000.0).abs() < 0.3,
+            "{took} of {whole} ms"
+        );
+        settle(&mut rt);
+        assert!(rt.find(&format!("showcase-{}", can.identity())).is_some());
+        assert!(rt.find("monster-reel").is_none());
+        assert!(rt.find("monster-replay").is_some());
+        // And it stays at rest: nothing starts over.
+        for _ in 0..240 {
+            rt.frame(1.0 / 60.0);
+            assert_eq!(beat(&rt), None);
+        }
+    }
+
+    #[test]
+    fn an_opening_is_one_card_from_the_reel_to_the_cabinet() {
+        let mut rt = runtime(monster_usual, (1400.0, 1500.0));
+        let mut turned = false;
+        open_a_can(&mut rt, |rt| {
+            let identity = rt.state.monster.cans.last().unwrap().identity();
+            let own = format!("showcase-{identity}");
+            // Never a second copy fading in over the first, as when an element is replaced.
+            let elements = rt.elements();
+            let cards = |e: &&rune::ElementInfo| e.key.as_deref() == Some(own.as_str());
+            assert_eq!(elements.iter().filter(cards).count(), 1);
+            turned |= rt
+                .state
+                .monster
+                .reveal
+                .as_ref()
+                .is_some_and(|r| r.beat.face_up());
+            if turned {
+                assert!(rt.find("face").is_some());
+            }
+        });
+        assert!(turned);
+    }
+
+    #[test]
+    fn any_way_off_the_page_ends_an_opening_and_coming_back_finds_it_done() {
+        type Leave = fn(&mut Runtime<App>);
+        let ways: [(&str, Leave); 4] = [
+            ("the back button", |rt| click(rt, "back")),
+            ("another tab", |rt| click(rt, "monster-tab-flavours")),
+            ("Settings", |rt| {
+                deliver(rt, crate::Message::OpenSettings(crate::SettingsPage::Audio));
+            }),
+            ("the window put away", |rt| {
+                rt.state.ui.unseen = true;
+                deliver(rt, crate::Message::UsageTick);
+                rt.state.ui.unseen = false;
+            }),
+        ];
+        for (way, leave) in ways {
+            for scene in [
+                monster_reel as fn(&mut App),
+                monster_opening_rise,
+                monster_opening_legendary,
+            ] {
+                let mut rt = runtime(scene, (1100.0, 900.0));
+                rt.poll = Some(super::super::poll);
+                settle(&mut rt);
+                assert!(beat(&rt).is_some(), "{way}");
+                let identity = rt.state.monster.selected.clone().unwrap();
+                let cans = rt.state.monster.cans.len();
+                leave(&mut rt);
+                settle(&mut rt);
+                assert_eq!(beat(&rt), None, "{way}");
+                deliver(&mut rt, crate::Message::CloseSettings);
+                deliver(&mut rt, crate::Message::ShowTab(Tab::Monster));
+                deliver(
+                    &mut rt,
+                    crate::Message::MonsterShow(crate::monster::Section::Overview),
+                );
+                settle(&mut rt);
+                assert_eq!(beat(&rt), None, "{way}: nothing left to run");
+                assert!(rt.find(&format!("showcase-{identity}")).is_some(), "{way}");
+                assert!(rt.find("monster-reel").is_none(), "{way}");
+                assert_eq!(rt.state.monster.cans.len(), cans, "{way}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_opened_again_hides_nothing_and_adds_nothing() {
+        let mut rt = runtime(monster_usual, (1400.0, 1500.0));
+        settle(&mut rt);
+        let cans = rt.state.monster.cans.len();
+        let shown = rt.state.monster.featured().unwrap().identity();
+        click(&mut rt, "monster-replay");
+        assert_eq!(beat(&rt), Some(crate::monster::Beat::Spin));
+        assert_eq!(rt.state.monster.counted().len(), cans, "you have seen it");
+        assert!(rt.find(&format!("card-{shown}")).is_some());
+        click(&mut rt, "monster-stage");
+        click(&mut rt, "monster-stage");
+        assert_eq!(beat(&rt), None);
+        assert!(rt.find(&format!("showcase-{shown}")).is_some());
+        assert_eq!(rt.state.monster.cans.len(), cans);
     }
 
     #[test]
@@ -8186,19 +8703,46 @@ mod tests {
     }
 
     #[test]
-    fn a_legend_entry_opens_that_flavours_page() {
+    fn a_most_drunk_flavour_lights_its_days_and_opens_its_page() {
         use crate::monster::{Section, flavour_by_id};
-        let mut rt = runtime(monster_board, (1100.0, 1500.0));
+        let mut rt = runtime(monster_usual, (1400.0, 1500.0));
         settle(&mut rt);
-        let top = rt.state.monster.cans.clone();
-        let today = chrono::Local::now().date_naive();
-        let board = crate::monster::Board::new(&top, today, |_| today);
-        let id = board.by_flavour[0].0.id;
-        scroll_into_view(&mut rt, "monster-scroll-overview", &format!("legend-{id}"));
-        click(&mut rt, &format!("legend-{id}"));
-        settle(&mut rt);
-        let (index, _) = flavour_by_id(id).unwrap();
+        hover(&mut rt, "legend-viking-berry");
+        assert_eq!(rt.state.ui.monster.lit, Some("viking-berry"));
+        hover(&mut rt, "monster-figures");
+        assert_eq!(rt.state.ui.monster.lit, None);
+        click(&mut rt, "legend-viking-berry");
+        let (index, _) = flavour_by_id("viking-berry").unwrap();
         assert_eq!(rt.state.monster.section, Section::Flavour(index));
+        assert_eq!(rt.state.ui.monster.lit, None);
+    }
+
+    #[test]
+    fn someone_elses_flavours_light_their_days_but_lead_nowhere() {
+        use crate::monster::Section;
+        let mut rt = runtime(monster_person, (1400.0, 1500.0));
+        settle(&mut rt);
+        let visit = rt.state.monster.visit.as_ref().unwrap();
+        let (favourite, _) = crate::monster::favourites(visit.cans.as_ref().unwrap(), "")[0];
+        let id = crate::monster::FLAVOURS[favourite].id;
+        let row = format!("legend-{id}");
+        hover(&mut rt, &row);
+        assert_eq!(rt.state.ui.monster.lit, Some(id));
+        // A flavour's page is about your own cans.
+        click(&mut rt, &row);
+        assert_eq!(rt.state.monster.section, Section::Person(3));
+        assert!(rt.find("legend-others").is_none());
+        // Nothing here speaks to you as if the cans were yours.
+        let said: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        assert!(said.iter().any(|line| line == "Most Drunk Flavours"));
+        for line in &said {
+            let yours = ["You're on it", "Your first", "Add one"];
+            assert!(!yours.iter().any(|with| line.contains(with)), "{line}");
+        }
     }
 
     #[test]
@@ -8219,27 +8763,258 @@ mod tests {
     }
 
     #[test]
-    fn pressing_a_card_on_a_flavour_page_brings_it_up_there() {
+    fn pressing_a_card_on_a_flavour_page_opens_it_and_can_put_it_in_the_cabinet() {
         // Tall enough that the oldest card, last in the grid, is on screen to press.
         let mut rt = runtime(monster_flavour, (1100.0, 3200.0));
         settle(&mut rt);
         let (gold, _) = crate::monster::flavour_by_id("ultra-gold").unwrap();
-        let cans = rt.state.monster.cans_of(gold);
-        let oldest = cans[0].identity();
+        let of_it = |can: &&crate::monster::Can| can.flavour_index() == gold;
+        let oldest = rt.state.monster.cans.iter().find(of_it).unwrap().identity();
+        assert!(rt.find(&format!("showcase-{oldest}")).is_none());
         click(&mut rt, &format!("card-{oldest}"));
-        settle(&mut rt);
+        assert!(viewer_open(&rt));
+        assert!(rt.find("viewer-flavour").is_none(), "its page is this one");
+        click(&mut rt, "viewer-feature");
+        assert!(!viewer_open(&rt));
         assert!(rt.find(&format!("showcase-{oldest}")).is_some());
     }
 
     #[test]
-    fn the_collection_shows_a_page_of_cards_at_a_time() {
-        let mut rt = runtime(monster_board, (900.0, 790.0));
+    fn the_viewer_steps_through_the_cards_and_escape_only_closes_it() {
+        use crate::monster::{Section, flavour_by_id};
+        let mut rt = runtime(monster_usual, (1400.0, 1500.0));
         settle(&mut rt);
-        let total = rt.state.monster.cans.len();
-        assert!(total > crate::monster::PAGE);
-        let oldest = rt.state.monster.cans[0].identity();
-        assert!(rt.find(&format!("card-{oldest}")).is_none());
-        assert!(rt.find("monster-more").is_some());
+        let newest = rt.state.monster.cans.last().unwrap().clone();
+        let first = format!("card-{}", newest.identity());
+        let open = |rt: &mut Runtime<App>| {
+            scroll_into_view(rt, "monster-scroll-overview", &first);
+            click(rt, &first);
+            assert!(viewer_open(rt));
+        };
+        let at = |rt: &Runtime<App>| rt.state.ui.monster.viewing.as_ref().unwrap().at;
+        open(&mut rt);
+        let last = rt.state.ui.monster.viewing.as_ref().unwrap().among.len() - 1;
+        assert_eq!(at(&rt), 0);
+        key(&mut rt, rune::Key::Right, false);
+        assert_eq!(at(&rt), 1);
+        click(&mut rt, "viewer-back");
+        key(&mut rt, rune::Key::Left, false);
+        assert_eq!(at(&rt), last, "round to the other end");
+        click(&mut rt, "viewer-on");
+        assert_eq!(at(&rt), 0);
+        key(&mut rt, rune::Key::Escape, false);
+        settle(&mut rt);
+        assert!(rt.state.ui.monster.viewing.is_none());
+        assert_eq!(rt.state.tab, Tab::Monster);
+        // The arrow keys are the page's again.
+        key(&mut rt, rune::Key::Right, false);
+        assert!(rt.state.ui.monster.viewing.is_none());
+
+        // Watching it open again happens in the cabinet, which comes into view for it.
+        open(&mut rt);
+        click(&mut rt, "viewer-replay");
+        assert!(!viewer_open(&rt));
+        assert_eq!(beat(&rt), Some(crate::monster::Beat::Spin));
+        let ([_, y, _, h], _) = rt.presented("monster-stage").unwrap();
+        assert!(y >= 0.0 && y + h <= 1500.0, "{y} to {}", y + h);
+        click(&mut rt, "monster-stage");
+        click(&mut rt, "monster-stage");
+
+        open(&mut rt);
+        click(&mut rt, "viewer-flavour");
+        let (index, _) = flavour_by_id(&newest.flavour).unwrap();
+        assert_eq!(rt.state.monster.section, Section::Flavour(index));
+        assert!(!viewer_open(&rt));
+    }
+
+    /// Whether a card is open in the viewer.
+    fn viewer_open(rt: &Runtime<App>) -> bool {
+        let shown = |key: &str| key.starts_with("viewer-can-");
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.key.as_deref().is_some_and(shown))
+    }
+
+    /// How many cards the page lays out in its grid.
+    fn cards(rt: &Runtime<App>) -> usize {
+        rt.elements()
+            .iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("card-can"))
+            })
+            .count()
+    }
+
+    #[test]
+    fn the_collection_shows_a_page_of_cards_at_a_time() {
+        use crate::monster::PAGE;
+        let mut rt = runtime(monster_board, (900.0, 2600.0));
+        settle(&mut rt);
+        assert!(rt.state.monster.cans.len() > PAGE);
+        assert_eq!(cards(&rt), PAGE);
+        scroll_into_view(&mut rt, "monster-scroll-overview", "monster-more");
+        click(&mut rt, "monster-more");
+        assert_eq!(cards(&rt), PAGE * 2);
+        // Coming back to the page starts over: every card on it costs something to draw.
+        deliver(
+            &mut rt,
+            crate::Message::MonsterShow(crate::monster::Section::Flavours),
+        );
+        deliver(
+            &mut rt,
+            crate::Message::MonsterShow(crate::monster::Section::Overview),
+        );
+        settle(&mut rt);
+        assert_eq!(cards(&rt), PAGE);
+    }
+
+    #[test]
+    fn the_collection_stacks_filters_and_sorts_its_cards() {
+        use crate::monster::Rarity;
+        let mut rt = runtime(monster_usual, (1400.0, 2600.0));
+        settle(&mut rt);
+        let cans = rt.state.monster.cans.clone();
+        let kinds: std::collections::BTreeSet<_> = cans
+            .iter()
+            .map(|can| (can.flavour_index(), can.rarity()))
+            .collect();
+        assert_eq!(cards(&rt), kinds.len(), "those alike in one stack");
+        click(&mut rt, "monster-every-1");
+        assert_eq!(cards(&rt), cans.len().min(crate::monster::PAGE));
+        let rare = cans
+            .iter()
+            .filter(|can| can.rarity() == Rarity::Rare)
+            .count();
+        click(&mut rt, "monster-rarity-rare");
+        assert_eq!(cards(&rt), rare);
+        click(&mut rt, "monster-rarity-all");
+        click(&mut rt, "monster-order-1");
+        // The rarest leads.
+        let first = rt
+            .elements()
+            .iter()
+            .filter(|e| !e.exiting)
+            .find_map(|e| Some(e.key.as_deref()?.strip_prefix("card-can-")?.to_owned()))
+            .unwrap();
+        let best = crate::monster::best(&cans).unwrap().rarity();
+        let lead = cans.iter().find(|can| can.id.to_string() == first).unwrap();
+        assert_eq!(lead.rarity(), best);
+    }
+
+    #[test]
+    fn the_album_filters_and_searches_its_shelves() {
+        let mut rt = runtime(monster_album, (1400.0, 2600.0));
+        settle(&mut rt);
+        let places = |rt: &Runtime<App>| {
+            rt.elements()
+                .iter()
+                .filter(|e| !e.exiting && e.role == "button")
+                .filter(|e| {
+                    e.key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("flavour-"))
+                })
+                .count()
+        };
+        let all = crate::monster::FLAVOURS.len();
+        let found = crate::monster::standing(&rt.state.monster.cans).flavours;
+        assert_eq!(places(&rt), all);
+        click(&mut rt, "monster-album-1");
+        assert_eq!(places(&rt), found);
+        click(&mut rt, "monster-album-2");
+        assert_eq!(places(&rt), all - found);
+        click(&mut rt, "monster-album-0");
+
+        click(&mut rt, "monster-album-search");
+        typed(&mut rt, "berry");
+        assert!(rt.find("flavour-viking-berry").is_some());
+        assert!(rt.find("flavour-ultra-white").is_none());
+        typed(&mut rt, "zzz");
+        assert_eq!(places(&rt), 0);
+        assert!(rt.find("monster-album-none").is_some());
+        key(&mut rt, rune::Key::Escape, false);
+        assert_eq!(places(&rt), all, "Escape empties it first");
+        assert_eq!(rt.state.monster.section, crate::monster::Section::Flavours);
+    }
+
+    #[test]
+    fn a_collection_still_on_its_way_is_not_called_empty() {
+        for (scene, says_why) in [
+            (monster_loading as fn(&mut App), "Loading your collection…"),
+            (monster_unreachable, "Can't reach the collection server"),
+        ] {
+            let mut rt = runtime(scene, (1400.0, 1500.0));
+            settle(&mut rt);
+            assert!(says(&rt, says_why));
+            for wrong in [
+                "it starts counting",
+                "Your first",
+                "kept here",
+                "No streak",
+                "Not tried",
+            ] {
+                assert!(!says(&rt, wrong), "{wrong}");
+            }
+            let figure = |rt: &Runtime<App>, block: &str| {
+                let elements = rt.elements();
+                let at = elements
+                    .iter()
+                    .position(|e| e.key.as_deref() == Some(block))
+                    .unwrap();
+                elements[at..].iter().find_map(|e| e.label.clone())
+            };
+            assert_eq!(figure(&rt, "figure-total").as_deref(), Some("– cans"));
+            let row_from = |rt: &Runtime<App>| {
+                let elements = rt.elements();
+                let is_it = |e: &&rune::ElementInfo| e.key.as_deref() == Some("monster-top");
+                elements.iter().find(is_it).unwrap().rect[1].round()
+            };
+            let before = row_from(&rt);
+            // Its answer fills the figures in without moving what is under them.
+            let cans: Vec<_> = scene_cans(2)
+                .into_iter()
+                .map(|can| crate::monster::api::Can {
+                    id: can.id,
+                    rarity: can.rarity(),
+                    flavour: can.flavour,
+                    at: can.at,
+                    seed: can.seed,
+                    legacy: false,
+                })
+                .collect();
+            let count = cans.len();
+            let answer = crate::monster::Answer::Cans(Ok(crate::monster::api::Cans { cans }));
+            deliver(&mut rt, crate::Message::MonsterAnswer(answer));
+            settle(&mut rt);
+            assert_eq!(figure(&rt, "figure-total"), Some(format!("{count} cans")));
+            assert_eq!(row_from(&rt), before);
+            assert!(rt.find("monster-heatmap").is_some());
+        }
+    }
+
+    #[test]
+    fn pressing_a_comparison_shows_the_next_one_until_it_comes_round() {
+        let mut rt = runtime(monster_usual, (1400.0, 1500.0));
+        settle(&mut rt);
+        let said = |rt: &Runtime<App>| {
+            let elements = rt.elements();
+            let is_it = |e: &&rune::ElementInfo| e.key.as_deref() == Some("figure-comparison");
+            elements.iter().find(is_it).and_then(|e| e.label.clone())
+        };
+        let first = said(&rt);
+        assert!(first.is_some());
+        let total = rt.state.monster.cans.len() as u32;
+        let count = crate::monster::facts::adds_up_to(total).len();
+        let mut heard = std::collections::BTreeSet::new();
+        for _ in 0..count {
+            heard.insert(said(&rt));
+            click(&mut rt, "figure-comparison");
+        }
+        assert_eq!(heard.len(), count, "each of them once");
+        assert_eq!(said(&rt), first);
     }
 
     #[test]

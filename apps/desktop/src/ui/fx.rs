@@ -3,7 +3,9 @@
 //! view marks an element with [`card_fx`]; the compositor finds the marked instances each frame
 //! and draws the matching layer there.
 
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, channel, sync_channel,
+};
 use std::thread::JoinHandle;
 
 use rune::El;
@@ -43,7 +45,7 @@ pub enum CardFx {
     RevealSparkles,
     RevealElectric,
     RevealFire,
-    /// The shower of stars as a rare card lands.
+    /// The shower of stars as its can is cracked open, and the ring that spreads from it.
     Burst,
     Ripple,
 }
@@ -191,8 +193,10 @@ fn reveal_layer(part: CardFx, rarity: Rarity, level: f32, shape: Shape, k: f32) 
             color,
             count: match rarity {
                 Rarity::Legendary => 64,
-                Rarity::Mythic => 32,
-                _ => 24,
+                Rarity::Mythic => 36,
+                Rarity::Rare => 24,
+                Rarity::Uncommon => 14,
+                Rarity::Common => 8,
             },
             life: 1.0,
             size: 12.0 * k,
@@ -234,7 +238,7 @@ fn card_layer(
         shape,
         k,
     ) {
-        // A burst and a ripple run once, on the clock of the card landing.
+        // A burst and a ripple run once, from the moment the can is cracked open.
         let at = if matches!(part, CardFx::Burst | CardFx::Ripple) {
             since_hit
         } else {
@@ -412,20 +416,38 @@ fn new_renderer(device: &wgpu::Device, format: wgpu::TextureFormat) -> FxRendere
     FxRenderer::new(device, format, FxOptions { dither: true })
 }
 
-/// What a card takes to draw, as `warm` builds it.
-type Warmed = (FxRenderer, super::can3d::Warm);
+/// A part of what cards take to draw.
+enum Built {
+    Cans(Box<super::can3d::Warm>),
+    Cards(Box<FxRenderer>),
+}
 
-/// Builds every card shader and the cans' pipelines for targets of `format`. Done on another
-/// thread from the window's first frame, because built when the first card showed they held
-/// that frame for 300 to 400 ms on a MacBook. Isolated layers draw into `layer` (Rune's
-/// `layer_format`: 8-bit on an SDR window, `Rgba16Float` on HDR), and `set_srgb_blend` moves the
-/// target to the other sRGB variant of `format`, as `prepare` does.
-fn warm(
+/// The thread that builds them ahead of time.
+struct Warming {
+    /// Tells it to start at once. Hung up on while it waits, it builds nothing.
+    start: SyncSender<()>,
+    built: Receiver<Built>,
+    thread: JoinHandle<()>,
+}
+
+/// Builds the cans' pipelines, then every card shader, for targets of `format`, and hands over
+/// each as soon as it's done. The cans come first: they take an eighth of the time, and most of
+/// the Monster page is cans. All of it is done on another thread from the window's first frame,
+/// because it takes 3 s on a Windows PC and 300 to 400 ms on a MacBook. Isolated layers draw
+/// into `layer` (Rune's `layer_format`: 8-bit on an SDR window, `Rgba16Float` on HDR), and
+/// `set_srgb_blend` moves the target to the other sRGB variant of `format`, as `prepare` does.
+fn build_ahead(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     layer: wgpu::TextureFormat,
     srgb: bool,
-) -> Warmed {
+    built: &Sender<Built>,
+) {
+    let cans = super::can3d::warm(device, &[format, layer]);
+    if built.send(Built::Cans(Box::new(cans))).is_err() {
+        // The device is being let go.
+        return;
+    }
     let mut fx = new_renderer(device, format);
     let blended = if srgb {
         format.remove_srgb_suffix()
@@ -435,12 +457,11 @@ fn warm(
     fx.add_format(device, blended);
     fx.add_format(device, layer);
     fx.build_every_pipeline();
-    let cans = super::can3d::warm(device, &[format, layer]);
-    (fx, cans)
+    let _ = built.send(Built::Cards(Box::new(fx)));
 }
 
 /// How long after the window's first frame the card shaders start building, so they don't
-/// compete with launch. A card shown sooner starts them at once and waits for them.
+/// compete with launch. A card shown sooner starts them at once.
 const WARM_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Whether this frame shows a card layer or a can.
@@ -452,67 +473,102 @@ fn cards_shown(f: &Frame<'_, App>) -> bool {
     })
 }
 
+/// What this frame can draw of the cards.
+struct Ready {
+    cans: bool,
+    cards: bool,
+    /// Whether it shows some that aren't built yet, so another frame has to follow.
+    waiting: bool,
+}
+
 #[derive(Default)]
 pub struct Effects {
     videos: super::video::Videos,
     cans: super::can3d::Cans,
-    renderer: Option<(DeviceKey, FxRenderer)>,
-    /// The card shaders being built ahead on another thread, for the device of that key, and
-    /// the way to tell it to start at once.
-    warming: Option<(DeviceKey, Sender<()>, JoinHandle<Option<Warmed>>)>,
+    renderer: Option<(DeviceKey, Box<FxRenderer>)>,
+    /// The card shaders being built ahead on another thread, for the device in `warmed_for`.
+    warming: Option<Warming>,
     /// The device they were last built for, so each GPU the window lands on builds them once.
     warmed_for: Option<DeviceKey>,
     /// Whether a layer drawn last frame moves on its own, so the window keeps drawing.
     moving: bool,
-    /// The reveal that last landed, and when, for effects that run once from that moment.
-    landed: Option<(u64, f32)>,
+    /// The card whose can was last cracked open, and when, for effects that run once from
+    /// that moment.
+    cracked: Option<(u64, f32)>,
 }
 
 impl Effects {
-    /// Starts building the card shaders for this frame's device, and takes them once they're
-    /// built, or as soon as a card is on screen, waiting for the rest then if it must.
-    fn warm(&mut self, f: &Frame<'_, App>) {
+    /// Starts building the card shaders for this frame's device, and takes each part once it's
+    /// built. A window never waits for them: opened in its first seconds, the Monster page shows
+    /// at once and its cards fill in, where waiting held the whole window still.
+    fn warm(&mut self, f: &Frame<'_, App>) -> Ready {
         let key = f.device_key();
         if self.warmed_for != Some(key) {
             self.warmed_for = Some(key);
+            self.warming = None;
             let (device, format, srgb) = (f.device.clone(), f.format, f.srgb_blend());
             let layer = f.ui.layer_format();
-            let (start, started) = channel();
+            let (start, started) = sync_channel(1);
+            let (parts, built) = channel();
             match std::thread::Builder::new()
                 .name("card shaders".to_owned())
                 .spawn(move || {
                     // Compiled alongside launch's own first frame, they doubled it. A hang-up
                     // means the device is being let go, and nothing is built on it.
-                    if started.recv_timeout(WARM_AFTER) == Err(RecvTimeoutError::Disconnected) {
-                        return None;
+                    if started.recv_timeout(WARM_AFTER) != Err(RecvTimeoutError::Disconnected) {
+                        build_ahead(&device, format, layer, srgb, &parts);
                     }
-                    Some(warm(&device, format, layer, srgb))
                 }) {
-                Ok(thread) => self.warming = Some((key, start, thread)),
+                Ok(thread) => {
+                    self.warming = Some(Warming {
+                        start,
+                        built,
+                        thread,
+                    });
+                }
                 Err(error) => tracing::warn!("Card shaders aren't built ahead: {error}"),
             }
         }
-        let Some((_, start, thread)) = &self.warming else {
-            return;
+        let Some(warming) = &self.warming else {
+            return Ready {
+                cans: true,
+                cards: true,
+                waiting: false,
+            };
         };
-        if !thread.is_finished() {
-            if !cards_shown(f) {
-                return;
-            }
-            let _ = start.send(());
+        let shown = cards_shown(f);
+        if shown {
+            // Full when it was already told.
+            let _ = warming.start.try_send(());
         }
-        let (built_for, _, thread) = self.warming.take().expect("checked above");
-        match thread.join() {
-            // The window moved to another GPU meanwhile: what it builds there is used.
-            Ok(Some(_)) if built_for != key => {}
-            Ok(None) => {}
-            Ok(Some((fx, cans))) => {
-                if self.renderer.as_ref().is_none_or(|(k, _)| *k != key) {
-                    self.renderer = Some((key, fx));
-                }
-                self.cans.adopt(key, cans);
+        // A still has no later frame for a card to fill in.
+        let wait = shown && super::headless();
+        let finished = loop {
+            let part = if wait {
+                warming.built.recv().map_err(|_| TryRecvError::Disconnected)
+            } else {
+                warming.built.try_recv()
+            };
+            match part {
+                Ok(Built::Cans(cans)) => self.cans.adopt(key, *cans),
+                Ok(Built::Cards(fx)) => self.renderer = Some((key, fx)),
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
             }
-            Err(_) => tracing::warn!("Building the card shaders ahead failed"),
+        };
+        if finished
+            && let Some(warming) = self.warming.take()
+            && warming.thread.join().is_err()
+        {
+            tracing::warn!("Building the card shaders ahead failed");
+        }
+        // Whatever failed to build ahead is built by the frame that draws it.
+        let cans = finished || self.cans.built_for(key);
+        let cards = finished || self.renderer.as_ref().is_some_and(|(k, _)| *k == key);
+        Ready {
+            cans,
+            cards,
+            waiting: shown && !(cans && cards),
         }
     }
 }
@@ -530,10 +586,15 @@ impl Compositor<App> for Effects {
         self.videos.release_gpu();
         self.cans.release_gpu();
         self.renderer = None;
-        // The thread building shaders ahead holds the device too. Hung up on while it still
-        // waits, it builds nothing; one already building is waited for.
-        if let Some((_, start, thread)) = self.warming.take() {
-            drop(start);
+        // The thread building shaders ahead holds the device too, and so does what it handed
+        // over. Hung up on, it builds no further part; the one it's at is waited for.
+        if let Some(Warming {
+            start,
+            built,
+            thread,
+        }) = self.warming.take()
+        {
+            drop((start, built));
             let _ = thread.join();
         }
         self.warmed_for = None;
@@ -542,24 +603,31 @@ impl Compositor<App> for Effects {
     fn render(&mut self, f: &mut Frame<'_, App>) {
         // The first frame built the frosted backdrop's pipelines; the next can drop the speck.
         f.rt.state.ui.warm_blur = false;
-        self.warm(f);
+        let ready = self.warm(f);
         let video_visible = self.videos.prepare(f);
-        let cans = self.cans.prepare(f);
+        let cans = if ready.cans {
+            self.cans.prepare(f)
+        } else {
+            super::can3d::Seen {
+                visible: false,
+                moving: false,
+            }
+        };
         let key = f.device_key();
         let (device, queue, size) = (f.device, f.queue, f.size);
         let time = f.rt.t as f32;
         let hit = f.rt.state.monster.reveal.as_ref();
-        if let Some(reveal) = hit.filter(|reveal| reveal.beat() == Beat::Hit)
-            && self.landed.is_none_or(|(id, _)| id != reveal.id)
+        if let Some(reveal) = hit.filter(|reveal| reveal.beat == Beat::Crack)
+            && self.cracked.is_none_or(|(id, _)| id != reveal.id)
         {
-            self.landed = Some((reveal.id, time));
+            self.cracked = Some((reveal.id, time));
         }
-        let since_hit = self.landed.map_or(0.0, |(_, landed)| time - landed);
+        let since_hit = self.cracked.map_or(0.0, |(_, cracked)| time - cracked);
         let mut at = Vec::new();
         let mut layers = Vec::new();
         let mut slots = Vec::new();
         for (n, instance) in f.rt.instances.iter().enumerate() {
-            if instance.params[1] != KIND_EFFECT {
+            if !ready.cards || instance.params[1] != KIND_EFFECT {
                 continue;
             }
             let kind = f.rt.marks.get(n).copied().unwrap_or(0) & 0xff;
@@ -584,7 +652,7 @@ impl Compositor<App> for Effects {
                     .blend(layer_blend(kind)),
             );
         }
-        self.moving = layers.iter().any(FxLayer::is_animating) || cans.moving;
+        self.moving = ready.waiting || cans.moving || layers.iter().any(FxLayer::is_animating);
         if layers.is_empty() && !video_visible && !cans.visible {
             f.draw_ui();
             return;
@@ -592,7 +660,7 @@ impl Compositor<App> for Effects {
         // Normally `warm` built it already. Resources belong to one device, so a renderer
         // that couldn't be built ahead, or was built for another GPU, is made here.
         if !layers.is_empty() && self.renderer.as_ref().is_none_or(|(k, _)| *k != key) {
-            self.renderer = Some((key, new_renderer(device, f.format)));
+            self.renderer = Some((key, Box::new(new_renderer(device, f.format))));
         }
         let mut fx = self
             .renderer
@@ -620,7 +688,9 @@ impl Compositor<App> for Effects {
             &mut |mut phase, site: &EffectSite<'_>| {
                 if let EffectPhase::Draw(pass) = &mut phase {
                     self.videos.draw(device, pass, site);
-                    self.cans.draw(key, device, pass, site);
+                    if ready.cans {
+                        self.cans.draw(key, device, pass, site);
+                    }
                 }
                 let Some(k) = at.iter().position(|n| *n == site.index) else {
                     return;
