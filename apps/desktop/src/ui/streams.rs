@@ -1603,10 +1603,6 @@ fn live_chip(
 /// The margin around several streams on the stage.
 const STAGE_PAD: f32 = 12.0;
 
-/// How much of a lone stream may be cropped to fill the pane: about a hundredth at each edge. It
-/// lets a 16:9 picture fill the stage beside the sidebar in a maximised 2560 × 1440 window.
-pub const SOLO_CROP: f32 = 0.0225;
-
 /// Whether the stream on the stage is all the pane shows: it is the only one, or the others
 /// are tucked away.
 fn solo(s: &App) -> bool {
@@ -2070,7 +2066,7 @@ fn drag_ghost(s: &App, t: &Theme, layer: &mut Vec<El>) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// The only thing in the pane: the picture edge to edge, its bar over it on hover.
+    /// The only thing in the pane: the whole picture as large as fits, its bar over it on hover.
     Solo,
     /// The focused stream, filling the stage above or beside the others.
     Stage,
@@ -2094,15 +2090,9 @@ fn tile(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f32) -
         .center();
     video = match &watch.frame {
         Some(frame) => video.child(
-            // A lone stream fills the pane, cropping a sliver rather than leaving hairline bars
-            // when the pane is a hair off the stream's shape.
-            super::video::filling(
-                watch.slot,
-                frame.rotation,
-                if mode == Mode::Solo { SOLO_CROP } else { 0.0 },
-            )
-            .w_full()
-            .h_full(),
+            super::video::picture(watch.slot, frame.rotation)
+                .w_full()
+                .h_full(),
         ),
         // Lit from above as an unjoined stream's box is, so a stream still connecting reads as
         // a screen waiting rather than a hole in the pane.
