@@ -1,3 +1,6 @@
+import contextlib
+import io
+import json
 import re
 import unittest
 from unittest.mock import patch
@@ -90,6 +93,52 @@ class CheckTests(unittest.TestCase):
             workflow = (ship.WORKFLOWS / workflows[name]).read_text(encoding="utf-8")
             for command in commands:
                 self.assertIn(f"run: {' '.join(command)}\n", workflow)
+
+
+class PassedAlreadyTests(unittest.TestCase):
+    """The runs on main skip their tests only for files a pull request here passed on."""
+
+    def passed(self, run=None, expired=False, marks=1):
+        run = {"event": "pull_request", "path": ".github/workflows/ci.yml", "html_url": "https://github.com/run",
+               "head_repository": {"full_name": ship.REPOSITORY}, **(run or {})}
+
+        def gh(_, path):
+            if "/actions/runs/7" in path:
+                return json.dumps(run)
+            self.assertTrue(path.endswith("/actions/artifacts?name=passed-ci.yml-abc123"), path)
+            return json.dumps({"artifacts": [{"expired": expired, "workflow_run": {"id": 7}}] * marks})
+
+        with (patch.object(ship, "gh", gh), patch.object(ship, "output", lambda *_: "abc123\n"),
+              contextlib.redirect_stderr(io.StringIO())):
+            return ship.passed_already("ci.yml")
+
+    def test_a_pull_request_that_passed_on_these_files_counts(self):
+        self.assertTrue(self.passed())
+        self.assertFalse(self.passed(marks=0))
+        self.assertFalse(self.passed(expired=True))
+
+    def test_a_fork_or_another_workflow_cannot_leave_the_mark(self):
+        for run in ({"head_repository": {"full_name": "someone/flexspeak"}}, {"head_repository": None},
+                    {"path": ".github/workflows/ios.yml"}, {"event": "workflow_dispatch"}):
+            self.assertFalse(self.passed(run), run)
+
+    def test_not_knowing_means_testing_again(self):
+        def fails(*_):
+            raise SystemExit("gh api failed: HTTP 502")
+
+        with patch.object(ship, "gh", fails), contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(ship.passed_already("ci.yml"))
+
+    def test_the_workflows_leave_the_mark_they_look_for(self):
+        texts = {name: (ship.WORKFLOWS / name).read_text(encoding="utf-8")
+                 for name in ("ci.yml", "ios.yml", "release.yml")}
+        for name, reader in (("ci.yml", "release.yml"), ("ios.yml", "ios.yml")):
+            self.assertIn(f"          name: passed-{name}-${{{{ ", texts[name])
+            self.assertIn(f"python3 scripts/ship.py tested {name} | tee", texts[reader])
+        # Left last, once everything before it passed.
+        passed = texts["ci.yml"].split("\n  passed:\n")[1]
+        self.assertLess(passed.index('[ "$RESULT" = "$EXPECTED" ]'), passed.index("name: passed-ci.yml-"))
+        self.assertLess(texts["ios.yml"].index("xcodebuild -project"), texts["ios.yml"].index("name: passed-ios.yml-"))
 
 
 if __name__ == "__main__":

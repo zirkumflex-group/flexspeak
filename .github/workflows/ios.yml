@@ -66,13 +66,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A merge that brings main exactly the files its pull request passed on builds nothing again:
+  # Mac runners are scarce, and the next pull request would wait for this one. Unless it changed
+  # what the cache depends on, because only a run on main saves the cache.
+  tested:
+    name: Already built
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # to look for the pull request's mark
+    outputs:
+      tested: ${{ steps.tested.outputs.tested }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: tested
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- '*Cargo.toml' Cargo.lock rust-toolchain.toml .cargo .github/workflows/ios.yml; then
+            python3 scripts/ship.py tested ios.yml | tee -a "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Lint and build for the simulator
+    needs: [tested]
+    if: ${{ !cancelled() && needs.tested.outputs.tested != 'true' }}
     # macOS 26 for its Xcode: the app uses Liquid Glass, which older SDKs don't have.
     runs-on: macos-26
     timeout-minutes: 60
     env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
       IPHONEOS_DEPLOYMENT_TARGET: '17.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,9 +109,23 @@ jobs:
         with:
           components: clippy
           targets: aarch64-apple-ios-sim
+      # In Cargo's own configuration, because build-rust.sh gives Cargo an empty environment: with
+      # variables, the lint and Xcode's build each compiled every dependency their own way, and
+      # the cache held both. This run only shows that the app builds, so nothing is optimized.
+      - name: Cargo profile
+        run: |
+          mkdir -p "$HOME/.cargo"
+          cat >> "$HOME/.cargo/config.toml" <<'TOML'
+          [profile.dev]
+          debug = 0
+          incremental = false
+          [profile.dev.package."*"]
+          opt-level = 0
+          TOML
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: ios-simulator
+          # A new name when the profile above changes: rust-cache doesn't look at that file.
+          shared-key: ios-simulator-plain
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Git dependencies through the git CLI, as in ci.yml: Cargo's built-in git hung on macOS.
       - name: Fetch Rust dependencies
@@ -109,3 +150,18 @@ jobs:
           xcodebuild -project Flexspeak.xcodeproj -scheme Flexspeak \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath build \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
+      # For the run on main (the job above).
+      - name: Mark these files as passed
+        id: mark
+        if: github.event_name == 'pull_request'
+        run: |
+          echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > "$RUNNER_TEMP/passed.txt"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        with:
+          name: passed-ios.yml-${{ steps.mark.outputs.tree }}
+          path: ${{ runner.temp }}/passed.txt
+          retention-days: 14
+          overwrite: true
