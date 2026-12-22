@@ -57,31 +57,68 @@ pub struct HoverList {
     card: bool,
     /// Opened from the keyboard, so no pointer will close it.
     pinned: bool,
-    /// Opens with the pointer rather than once it has rested.
-    at_once: bool,
+    pace: Pace,
     was_open: bool,
     changed: Option<Instant>,
     /// What the view last drew, so `poll` redraws when a delay runs out.
     drawn: bool,
 }
 
-impl HoverList {
-    /// Long enough that crossing it on the way somewhere else doesn't open it.
-    const OPEN_AFTER: Duration = Duration::from_millis(160);
-    /// Forgives the pointer briefly slipping off the list.
-    const CLOSE_AFTER: Duration = Duration::from_millis(280);
-    /// One that opens at once is often only crossed, so it goes sooner too: long enough to reach
-    /// it over the gap.
-    const CLOSE_AT_ONCE: Duration = Duration::from_millis(150);
-    /// A wake just past either delay redraws the list in its new state.
-    const WAKE: [Duration; 2] = [Duration::from_millis(170), Duration::from_millis(290)];
+/// How long the pointer rests on what opens a [`HoverList`] before it opens, and how long the
+/// list outlasts the pointer leaving, which forgives a slip and the gap between the two.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    open: Duration,
+    close: Duration,
+}
 
-    /// One that opens the moment it is pointed at: a reading you look up, off every path the
-    /// pointer usually takes.
-    pub fn at_once() -> Self {
+impl Default for Pace {
+    /// For what lies on the pointer's way to something else: crossing it opens nothing.
+    fn default() -> Self {
         Self {
-            at_once: true,
+            open: Duration::from_millis(160),
+            close: Duration::from_millis(280),
+        }
+    }
+}
+
+impl HoverList {
+    /// One that opens the moment it is pointed at: a reading you look up, off every path the
+    /// pointer usually takes. It is often only crossed, so it goes sooner too.
+    pub fn at_once() -> Self {
+        Self::paced(0, 150)
+    }
+
+    /// One you pick from all the time: open as soon as the pointer stops on it, though not while
+    /// it only flies across.
+    pub fn quick() -> Self {
+        Self::paced(50, 200)
+    }
+
+    fn paced(open: u64, close: u64) -> Self {
+        Self {
+            pace: Pace {
+                open: Duration::from_millis(open),
+                close: Duration::from_millis(close),
+            },
             ..Self::default()
+        }
+    }
+
+    /// Closes it, wherever the pointer is.
+    pub fn close(&mut self) {
+        *self = Self {
+            pace: self.pace,
+            ..Self::default()
+        };
+    }
+
+    /// The pointer came or went: notes it, and wakes the window just past either delay so the
+    /// list is redrawn in its new state.
+    fn pointed(&mut self, tx: &mut Tx, change: impl FnOnce(&mut Self)) {
+        self.hover(Instant::now(), change);
+        for delay in [self.pace.open, self.pace.close] {
+            tx.wake_after(delay + Duration::from_millis(10));
         }
     }
 
@@ -95,15 +132,9 @@ impl HoverList {
             .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
         self.pinned
             || if self.inside() {
-                self.at_once || self.was_open || waited >= Self::OPEN_AFTER
+                self.was_open || waited >= self.pace.open
             } else {
-                self.was_open
-                    && waited
-                        < if self.at_once {
-                            Self::CLOSE_AT_ONCE
-                        } else {
-                            Self::CLOSE_AFTER
-                        }
+                self.was_open && waited < self.pace.close
             }
     }
 
@@ -363,8 +394,9 @@ pub struct UiState {
     pub groups_menu: Option<GroupsMenu>,
     pub drag: Option<MemberDrag>,
     pub tile_drag: Option<TileDrag>,
-    /// The pointer is over the update notice, which then lists what's new.
-    pub update_hover: bool,
+    /// The update notice lists what's new. A press opens it, so nothing moves on the way to its
+    /// buttons.
+    pub update_notes: bool,
     /// Whether the pointer is over the streams, which shows their toolbar.
     pub streams_hover: bool,
     /// When the pointer last moved over the streams; their overlays hide once it rests.
@@ -414,6 +446,13 @@ pub struct UiState {
     pub window_zoom: f32,
 }
 
+impl UiState {
+    /// Closes the chat's lists, wherever the pointer is.
+    pub fn close_chat_lists(&mut self) {
+        self.chat_lists.iter_mut().for_each(HoverList::close);
+    }
+}
+
 impl Default for UiState {
     fn default() -> Self {
         Self {
@@ -457,7 +496,8 @@ impl Default for UiState {
             chat_toast: None,
             chat_toast_hover: false,
             connection_card: HoverList::at_once(),
-            chat_lists: Default::default(),
+            // The message box's list opens over what is being read, on the way into the field.
+            chat_lists: [HoverList::quick(), HoverList::quick(), HoverList::default()],
             chat_clear_armed: false,
             chat_drop: false,
             quick_sources: Vec::new(),
@@ -466,7 +506,7 @@ impl Default for UiState {
             groups_menu: None,
             drag: None,
             tile_drag: None,
-            update_hover: false,
+            update_notes: false,
             streams_hover: false,
             streams_moved: Instant::now(),
             wheel_rest: 0.0,
@@ -1275,9 +1315,14 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     } else {
         content
     };
-    settings::window(s, cx, &t, k, &mut layer);
     // Over Settings, so a problem there shows; under any dialog, whose scrim covers it too.
-    layer.extend(notices::stack(s, &t));
+    let notices = notices::stack(s, &t, k);
+    if s.settings_page.is_some() {
+        settings::window(s, cx, &t, k, notices, &mut layer);
+        layer.push(notices::over_settings());
+    } else {
+        layer.extend(notices);
+    }
     modals::build(s, &t, k, &mut layer);
     // Over everything: a picture from chat, full size.
     layer.extend(file_card::viewer(s, &t, k, reduced));

@@ -204,6 +204,10 @@ pub mod motion {
     pub const PROMPT: SpringPair = SpringPair::new(Spring::new(0.08, 0.0), Spring::new(0.08, 0.0));
     /// What a press opens over the stage and folds away again.
     pub const OPEN: SpringPair = SpringPair::new(QUICK, Spring::new(0.16, 0.0));
+    /// A bar over a picture, which comes with the pointer and goes when it rests.
+    pub const BAR: SpringPair = SpringPair::new(Spring::new(0.14, 0.0), Spring::new(0.18, 0.0));
+    /// The knob of a switch that was just pressed.
+    pub const PRESS: Spring = Spring::new(0.16, 0.0);
     /// Hover, press and small state changes.
     pub const QUICK: Spring = Spring::new(0.22, 0.0);
     /// Panels and layout moving into place.

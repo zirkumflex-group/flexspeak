@@ -117,11 +117,7 @@ pub fn reading(s: &App, t: &Theme) -> El {
         .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
         .cursor(rune::Cursor::Pointer)
         .on_hover_change(|s: &mut App, inside, tx: &mut Tx| {
-            s.ui.connection_card
-                .hover(Instant::now(), |card| card.strip = inside);
-            HoverList::WAKE
-                .into_iter()
-                .for_each(|wake| tx.wake_after(wake));
+            s.ui.connection_card.pointed(tx, |card| card.strip = inside);
         })
         .on_press(|s: &mut App| s.ui.connection_card.press())
         .child(
@@ -183,11 +179,7 @@ pub fn card(s: &App, t: &Theme, layer: &mut Vec<El>) {
         .box_shadow(shadow(0.0, 10.0, 28.0, rune::Color::BLACK.alpha(0.42)))
         .transition(Transition::opacity().springs(motion::PROMPT))
         .on_hover_change(|s: &mut App, inside, tx: &mut Tx| {
-            s.ui.connection_card
-                .hover(Instant::now(), |card| card.card = inside);
-            HoverList::WAKE
-                .into_iter()
-                .for_each(|wake| tx.wake_after(wake));
+            s.ui.connection_card.pointed(tx, |card| card.card = inside);
         })
         .child(
             col()

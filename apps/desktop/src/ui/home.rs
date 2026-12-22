@@ -1332,8 +1332,9 @@ fn with_key(mut help: String, key: &str) -> String {
 }
 
 /// Going live, always over the voice buttons: your main screen with one click, whether its sound
-/// goes along, and the dialog for everything else. A game you are playing gets a line of its
-/// own. Once you share, your share's card stands here instead. Plain until then; the live
+/// goes along, and the dialog that chooses everything about a share. The three are one control,
+/// since the two small ones say how the large one goes live. A game you are playing gets a line
+/// of its own. Once you share, your share's card stands here instead. Plain until then; the live
 /// colour belongs to streams that are running.
 fn share_row(s: &App, t: &Theme) -> Option<El> {
     if !streams::can_share(s) || s.server().streaming.sharing.active() {
@@ -1369,20 +1370,24 @@ fn share_row(s: &App, t: &Theme) -> Option<El> {
         None => share_button(
             t,
             "share-screen",
-            &icons::MONITOR_UP,
+            &icons::SCREEN_SHARE,
             "Share",
             "Choose what to share".to_owned(),
             Message::OpenShare(None),
         ),
     };
     let sound = s.share_defaults.audio;
+    let rule = || vertical_divider(t, 16.0);
     Some(
         lines.child(
             row()
+                .key("share-bar")
                 .w_full()
-                .gap(4.0)
                 .center_y()
-                .child(main.grow(1.0).min_w(0.0))
+                .radius(radius::CONTROL)
+                .fill(t.wash(0.07))
+                .child(main.fill(rune::Color::TRANSPARENT).grow(1.0).min_w(0.0))
+                .child(rule())
                 .child(share_side(icon_button(
                     t,
                     "share-sound",
@@ -1396,14 +1401,19 @@ fn share_row(s: &App, t: &Theme) -> Option<El> {
                     } else {
                         "Only the picture goes out when you share · send your PC's sound along"
                     },
-                    Variant::Ghost,
+                    if sound {
+                        Variant::Active
+                    } else {
+                        Variant::Ghost
+                    },
                     Some(Message::ShareSound(!sound)),
                 )))
+                .child(rule())
                 .child(share_side(icon_button(
                     t,
                     "share-options",
-                    &icons::ELLIPSIS,
-                    "Share a window or camera, or choose the quality and who may watch",
+                    &icons::SLIDERS,
+                    "Share options: a window or camera, the quality, and who may watch",
                     Variant::Ghost,
                     Some(Message::OpenShare(None)),
                 ))),
@@ -1453,7 +1463,7 @@ fn share_button(
 
 /// What belongs to the share button beside it.
 fn share_side(button: El) -> El {
-    button.w(30.0).h(VOICE_BUTTON)
+    button.w(32.0).h(VOICE_BUTTON)
 }
 
 /// The voice buttons share the sidebar's width evenly.

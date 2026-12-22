@@ -277,8 +277,10 @@ pub const SCENES: &[Scene] = &[
     ),
     ("sharing-preview", sharing_preview),
     ("sharing-preview-hover", sharing_preview_hover),
+    ("sharing-screen-hover", sharing_screen_hover),
     ("sharing-two", sharing_two),
     ("sharing-two-watching", sharing_two_watching),
+    ("sharing-two-watching-hover", sharing_two_watching_hover),
     ("share-another", share_another),
     ("watching", watching),
     ("watching-light", watching_light),
@@ -429,6 +431,7 @@ pub const SCENES: &[Scene] = &[
     ("evening-more", evening_more),
     ("evening-live", evening_live),
     ("evening-quiet", evening_quiet),
+    ("evening-quiet-sound", evening_quiet_sound),
     ("evening-server-switch", evening_server_switch),
     ("chat-pokes-tabs", chat_pokes_tabs),
     ("chat-pokes-feed", chat_pokes_feed),
@@ -4542,6 +4545,20 @@ fn sharing_preview_hover(s: &mut App) {
     s.ui.streams_hover = true;
 }
 
+/// Your screen alone on the stage, its sound along and nobody watching yet, with the pointer over
+/// it.
+fn sharing_screen_hover(s: &mut App) {
+    connected(s);
+    share_sources(s);
+    s.server_mut().streaming.catalog.clear();
+    let status = crate::streaming::publishing::Status {
+        viewers: Vec::new(),
+        ..screen_share(1)
+    };
+    show_own(s, status, 0);
+    s.ui.streams_hover = true;
+}
+
 /// Your screen and camera at once, each with its card; the camera's picture is on the stage.
 fn sharing_two(s: &mut App) {
     connected(s);
@@ -4558,6 +4575,13 @@ fn sharing_two_watching(s: &mut App) {
     share_sources(s);
     add_share(s, screen_share(1));
     show_own(s, camera_share(2), 0);
+}
+
+/// The same with the pointer over your own camera: its bar beside theirs in the grid.
+fn sharing_two_watching_hover(s: &mut App) {
+    sharing_two_watching(s);
+    s.ui.streams_hover = true;
+    s.ui.stream_hover = Some("own-2".into());
 }
 
 /// Starting another share while your screen runs: the camera is picked, the screen marked.
@@ -4929,6 +4953,12 @@ fn evening_live(s: &mut App) {
 fn evening_quiet(s: &mut App) {
     evening_chat_hidden(s);
     s.server_mut().streaming.reset();
+}
+
+/// The same with your PC's sound switched on for the next share.
+fn evening_quiet_sound(s: &mut App) {
+    evening_quiet(s);
+    s.share_defaults.audio = true;
 }
 
 /// The server's name pressed: the saved servers, each a press from connected.
@@ -5711,7 +5741,7 @@ fn with_update(s: &mut App, phase: Phase) {
             mirror: None,
         },
         checksums_url: String::new(),
-        notes: Box::default(),
+        notes: Box::new(demo_notes()),
     });
     u.phase = phase;
     s.updater = u;
@@ -5725,12 +5755,10 @@ fn downloading() -> Phase {
     })
 }
 
+/// The notice with its list of what's new open under the buttons.
 fn update_whats_new(s: &mut App) {
     update_available(s);
-    if let Some(release) = &mut s.updater.release {
-        *release.notes = demo_notes();
-    }
-    s.ui.update_hover = true;
+    s.ui.update_notes = true;
 }
 
 fn demo_notes() -> updater::Notes {
@@ -5791,9 +5819,6 @@ fn update_install_failed(s: &mut App) {
 fn update_settings(s: &mut App) {
     settings_at(s, SettingsPage::Updates);
     with_update(s, Phase::Ready);
-    if let Some(release) = &mut s.updater.release {
-        *release.notes = demo_notes();
-    }
     s.updater.dismissed = true;
 }
 
@@ -5889,6 +5914,35 @@ mod tests {
         }
     }
 
+    // Sharing only exists on Mac and Windows.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn switching_the_shares_sound_moves_nothing() {
+        let mut rt = runtime(share_quick, (900.0, 790.0));
+        let root = temp_settings(&mut rt, "share-sound");
+        settle(&mut rt);
+        let places = |rt: &Runtime<App>| {
+            [
+                "go-live-0",
+                "go-live-1",
+                "go-live-options",
+                "go-live-sound",
+                "share-screen",
+                "share-sound",
+                "share-options",
+            ]
+            .map(|key| rect(rt, key))
+        };
+        let (before, sound) = (places(&rt), rt.state.share_defaults.audio);
+        // The same switch in both places.
+        for (button, on) in [("go-live-sound", !sound), ("share-sound", sound)] {
+            click(&mut rt, button);
+            assert_eq!(rt.state.share_defaults.audio, on, "{button}");
+            assert_eq!(places(&rt), before, "{button}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn a_hover_list_opens_after_a_pause_and_forgives_a_slip() {
         let base = Instant::now();
@@ -5922,6 +5976,15 @@ mod tests {
             !peek_at(&peek, base, 3400),
             "leaving before the pause cancels it"
         );
+
+        // The chat's lists are picked from all the time, so they answer sooner.
+        let mut quick = super::super::HoverList::quick();
+        quick.hover(at(0), |peek| peek.strip = true);
+        assert!(!peek_at(&quick, base, 30), "flying across still opens none");
+        assert!(peek_at(&quick, base, 60));
+        quick.hover(at(100), |peek| peek.strip = false);
+        assert!(peek_at(&quick, base, 250), "a slip is forgiven here too");
+        assert!(!peek_at(&quick, base, 320));
     }
 
     #[test]
@@ -6379,23 +6442,85 @@ mod tests {
     }
 
     #[test]
-    fn hovering_the_update_notice_shows_what_changed() {
+    fn the_update_notices_buttons_stay_put_while_whats_new_opens_and_folds() {
+        // In Settings the notice stands on the window's foot instead of hanging from its top.
+        fn in_settings(s: &mut App) {
+            update_settings(s);
+            s.updater.dismissed = false;
+        }
+        for (scene, button) in [
+            (update_available as fn(&mut App), "download-update"),
+            (update_ready, "restart-update"),
+            (in_settings, "restart-update"),
+        ] {
+            let mut rt = runtime(scene, (900.0, 790.0));
+            settle(&mut rt);
+            let places =
+                |rt: &Runtime<App>| [button, "later", "update-whats-new"].map(|key| rect(rt, key));
+            let before = places(&rt);
+            let card = rect(&rt, "update-notice");
+            hover(&mut rt, "update-notice");
+            assert_eq!(rect(&rt, "update-notice"), card, "pointing changes nothing");
+            assert!(rt.find("update-notes-pane").is_none());
+
+            click(&mut rt, "update-whats-new");
+            assert!(rt.find("update-notes-pane").is_some());
+            assert_eq!(places(&rt), before, "the buttons stay where they were");
+            rt.pointer_move(20.0, 400.0);
+            settle(&mut rt);
+            assert!(
+                rt.find("update-notes-pane").is_some(),
+                "leaving keeps it open"
+            );
+            assert_eq!(places(&rt), before);
+
+            click(&mut rt, "update-whats-new");
+            assert!(rt.find("update-notes-pane").is_none());
+            assert_eq!(rect(&rt, "update-notice"), card);
+        }
+    }
+
+    #[test]
+    fn notices_over_settings_take_presses_and_leave_settings_open() {
         fn scene(s: &mut App) {
-            update_available(s);
+            update_settings(s);
+            s.updater.dismissed = false;
+        }
+        for (key, size) in [
+            ("later", (900.0, 790.0)),
+            ("dismiss-update", (1600.0, 1000.0)),
+        ] {
+            let mut rt = runtime(scene, size);
+            settle(&mut rt);
+            assert!(
+                rt.portal_warnings().is_empty(),
+                "{:?}",
+                rt.portal_warnings()
+            );
+            click(&mut rt, key);
+            assert!(rt.state.updater.dismissed, "{key}");
+            assert!(rt.state.settings_page.is_some(), "{key}");
+            assert!(rt.find("update-notice").is_none());
+            // With no card left, its layer covers nothing.
+            click(&mut rt, "close-settings");
+            assert!(rt.state.settings_page.is_none());
+        }
+    }
+
+    #[test]
+    fn a_long_list_of_whats_new_scrolls_inside_the_smallest_window() {
+        fn scene(s: &mut App) {
+            update_whats_new(s);
             if let Some(release) = &mut s.updater.release {
-                *release.notes = demo_notes();
+                release.notes.new = (0..40).map(|n| format!("Improvement {n}")).collect();
             }
         }
-        let mut rt = runtime(scene, (900.0, 790.0));
+        let mut rt = runtime(scene, crate::MIN_SIZE);
         settle(&mut rt);
-        assert!(rt.find("update-notes").is_none(), "hidden until hovered");
-        let (x, y) = rt.find("update-notice").expect("the notice");
-        rt.pointer_move(x, y);
-        settle(&mut rt);
-        assert!(rt.find("update-notes").is_some());
-        rt.pointer_move(20.0, 700.0);
-        settle(&mut rt);
-        assert!(rt.find("update-notes").is_none());
+        let card = rect(&rt, "update-notice");
+        assert!(card[1] + card[3] <= crate::MIN_SIZE.1, "{card:?}");
+        let list = rect(&rt, "update-notes-scroll");
+        assert!(rect(&rt, "update-notes")[3] > list[3], "it scrolls");
     }
 
     #[test]
@@ -7412,8 +7537,82 @@ mod tests {
         assert_eq!(rt.state.server().chat.filter, chat::Filter::Only(mara()));
         assert_eq!(rt.state.server().chat.target, mara());
         assert_eq!(shown(&rt), 2);
+        assert!(rt.state.ui.chat_input.focused, "ready to write to them");
+        // Its first row is everyone again.
+        click(&mut rt, "chat-group-people");
+        click(&mut rt, "chat-group-people-whole");
+        assert_eq!(rt.state.server().chat.filter, chat::Filter::Private);
+        assert!(rt.find("chat-group-people-list").is_none());
         click(&mut rt, "chat-filter-All");
         assert_eq!(shown(&rt), 10);
+    }
+
+    #[test]
+    fn the_chats_chips_keep_their_places_whatever_is_chosen() {
+        for size in [(1180.0, 790.0), crate::MIN_SIZE] {
+            let mut rt = runtime(chat_feed_grouped, size);
+            settle(&mut rt);
+            let places = |rt: &Runtime<App>| {
+                [
+                    "chat-filter-All",
+                    "chat-group-channels",
+                    "chat-filter-Server",
+                    "chat-group-people",
+                ]
+                .map(|key| rect(rt, key))
+            };
+            let before = places(&rt);
+            for (chip, row) in [
+                ("chat-group-people", Some("chat-group-people-row0")),
+                ("chat-group-channels", Some("chat-group-channels-row1")),
+                ("chat-filter-Server", None),
+                ("chat-filter-All", None),
+            ] {
+                click(&mut rt, chip);
+                if let Some(row) = row {
+                    click(&mut rt, row);
+                }
+                assert_eq!(places(&rt), before, "{chip} at {size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_message_box_follows_the_chips_while_nothing_is_written_in_it() {
+        let mut rt = runtime(chat_feed_grouped, (1180.0, 790.0));
+        settle(&mut rt);
+        click(&mut rt, "chat-group-people");
+        click(&mut rt, "chat-group-people-row0");
+        assert_eq!(rt.state.server().chat.target, mara());
+        click(&mut rt, "chat-filter-All");
+        assert_eq!(rt.state.server().chat.target, chat::Scope::Channel);
+        // Words meant for one person never end up in the channel.
+        click(&mut rt, "chat-group-people");
+        click(&mut rt, "chat-group-people-row0");
+        rt.state.server_mut().chat.draft = "between us".into();
+        click(&mut rt, "chat-filter-All");
+        assert_eq!(rt.state.server().chat.target, mara());
+        // Looking at the server's lines points the box at nobody new.
+        rt.state.server_mut().chat.draft.clear();
+        click(&mut rt, "chat-group-channels");
+        assert_eq!(rt.state.server().chat.target, chat::Scope::Channel);
+        click(&mut rt, "chat-filter-Server");
+        assert_eq!(rt.state.server().chat.target, chat::Scope::Channel);
+    }
+
+    #[test]
+    fn pointing_at_one_of_the_chats_lists_closes_the_other() {
+        let mut rt = runtime(chat_feed_grouped, (1180.0, 790.0));
+        settle(&mut rt);
+        rt.poll = Some(super::super::poll);
+        click(&mut rt, "chat-group-channels");
+        assert!(rt.find("chat-group-channels-list").is_some());
+        hover(&mut rt, "chat-group-people");
+        // The lists keep real time, and open once the pointer has rested a moment.
+        std::thread::sleep(Duration::from_millis(80));
+        settle(&mut rt);
+        assert!(rt.find("chat-group-people-list").is_some());
+        assert!(rt.find("chat-group-channels-list").is_none());
     }
 
     #[test]
@@ -8622,6 +8821,31 @@ mod tests {
             bar[0] >= pane[0] && bar[0] + bar[2] <= pane[0] + pane[2],
             "{bar:?} in {pane:?}"
         );
+    }
+
+    #[test]
+    fn a_small_windows_bar_gives_up_words_before_the_volume() {
+        let mut rt = runtime(watching_solo_hover, crate::MIN_SIZE);
+        settle(&mut rt);
+        assert!(rt.find("stream-volume").is_some());
+        let (bar, pane) = (rect(&rt, "solo-bar"), rect(&rt, "tiles"));
+        assert!(
+            bar[0] >= pane[0] && bar[0] + bar[2] <= pane[0] + pane[2],
+            "{bar:?} in {pane:?}"
+        );
+    }
+
+    #[test]
+    fn your_own_streams_bar_has_what_goes_for_it_and_no_empty_menu() {
+        let mut rt = runtime(sharing_screen_hover, (1180.0, 790.0));
+        settle(&mut rt);
+        for key in ["own-viewers", "own-options", "fullscreen"] {
+            assert!(rt.find(key).is_some(), "{key}");
+        }
+        assert!(rt.find("more").is_none(), "nothing would be in it");
+        assert!(rt.find("stream-volume").is_none(), "you don't hear it");
+        click(&mut rt, "own-options");
+        assert_eq!(rt.state.server().streaming.sharing.editing, Some(1));
     }
 
     #[test]

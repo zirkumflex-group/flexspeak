@@ -24,6 +24,9 @@ pub enum Variant {
     /// Ending the call: a [`Variant::Quiet`] that turns red under the pointer, so at rest the
     /// only red beside the voice buttons is a share that is live.
     Hangup,
+    /// The way out on a bar that floats over a picture: a [`Variant::Floating`] that turns red
+    /// under the pointer, as the call's does.
+    Leave,
 }
 
 struct Skin {
@@ -87,6 +90,14 @@ fn skin(t: &Theme, v: Variant) -> Skin {
         },
         Variant::Hangup => Skin {
             fill: t.wash(0.07),
+            top: Color::TRANSPARENT,
+            bottom: Color::TRANSPARENT,
+            ink: t.text,
+            hover: t.poor.alpha(0.32),
+            press: t.poor.alpha(0.44),
+        },
+        Variant::Leave => Skin {
+            fill: Color::TRANSPARENT,
             top: Color::TRANSPARENT,
             bottom: Color::TRANSPARENT,
             ink: t.text,
@@ -739,6 +750,66 @@ pub fn choice_with_help(
         group = group.child(option);
     }
     group
+}
+
+/// A setting that is on or off, on one line: its glyph, its words and the switch. Only the
+/// switch and the glyph change with it, never the words or their width, so nothing beside it
+/// moves. `glyphs` are the two states' own, on first.
+pub fn switch_line(
+    t: &Theme,
+    key: &str,
+    glyphs: [&'static Icon; 2],
+    label: &str,
+    help: impl Into<String>,
+    on: bool,
+    message: Message,
+) -> El {
+    const TRACK: [f32; 2] = [30.0, 18.0];
+    const KNOB: f32 = 14.0;
+    const INSET: f32 = (TRACK[1] - KNOB) / 2.0;
+    let track = el()
+        .size(TRACK[0], TRACK[1])
+        .radius(TRACK[1] / 2.0)
+        .fill(if on { t.accent } else { t.wash(0.16) })
+        .motion(motion::PRESS)
+        .a11y_hidden()
+        .child(
+            el().key("knob")
+                .size(KNOB, KNOB)
+                .radius(KNOB / 2.0)
+                .absolute(if on { TRACK[0] - KNOB - INSET } else { INSET }, INSET)
+                .fill(t.knob)
+                .motion(motion::PRESS),
+        );
+    row()
+        .key(key.to_owned())
+        .role("switch")
+        .label(label.to_owned())
+        .help(help)
+        .checked(on)
+        .h(size::CONTROL + 4.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(radius::CONTROL)
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.wash(0.06))
+        .press(t.wash(0.10))
+        .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
+        .on_press(send(message))
+        .child(
+            icon(glyphs[usize::from(!on)], 16.0)
+                .color(if on { t.accent } else { t.muted })
+                .a11y_hidden(),
+        )
+        .child(
+            text(label.to_owned())
+                .font(ty::LABEL)
+                .color(if on { t.text } else { t.muted })
+                .a11y_hidden(),
+        )
+        .child(track.ml(4.0))
 }
 
 /// A device or source picker. Options are shown by name; choosing one sends its index.

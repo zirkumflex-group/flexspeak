@@ -2,11 +2,11 @@
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-use rune::{Color, El, LineCap, Shape, canvas, col, el, icon, row, text};
+use rune::{Color, El, LineCap, Shape, Transition, canvas, col, el, icon, row, text};
 use rune_kit::{Kit, Switch};
 
-use super::theme::{Theme, motion, size, ty};
-use super::widgets::{Variant, button, faint, form_row, group, pulse};
+use super::theme::{Theme, motion, radius, size, ty};
+use super::widgets::{Variant, button, divider, faint, form_row, group, pulse};
 use super::{dispatch, icons};
 use crate::changelog::{self, Entry};
 use crate::updater::{Event, Notes, Phase, Progress, Retry};
@@ -92,11 +92,11 @@ fn shorten(detail: &str) -> String {
     }
 }
 
-/// How many entries each section shows before summing up the rest.
-const NOTES_SHOWN: usize = 5;
+/// How tall the notice's list of what's new gets before it scrolls.
+const NOTES_HEIGHT: f32 = 260.0;
 
-/// What a release brings, under New, Fixed and Changed, with at most `shown` entries in each.
-fn whats_new(t: &Theme, notes: &Notes, shown: usize) -> El {
+/// What a release brings, under New, Fixed and Changed.
+fn whats_new(t: &Theme, notes: &Notes) -> El {
     let sections = [
         ("New", t.accent, &notes.new),
         ("Fixed", t.good, &notes.fixed),
@@ -112,7 +112,7 @@ fn whats_new(t: &Theme, notes: &Notes, shown: usize) -> El {
             .w_full()
             .gap(3.0)
             .child(text(name).font(ty::SMALL).color(tint));
-        for item in items.iter().take(shown) {
+        for item in items {
             section = section.child(
                 text(format!("• {item}"))
                     .font(ty::SMALL)
@@ -121,16 +121,50 @@ fn whats_new(t: &Theme, notes: &Notes, shown: usize) -> El {
                     .w_full(),
             );
         }
-        if items.len() > shown {
-            section = section.child(faint(t, format!("and {} more", items.len() - shown)));
-        }
         list = list.child(section);
     }
     list
 }
 
-/// The floating notice, while there's an update to act on and it hasn't been dismissed.
-pub fn notice(s: &App, t: &Theme) -> Option<El> {
+/// Opens and folds what's new in the notice.
+fn notes_toggle(t: &Theme, open: bool) -> El {
+    row()
+        .key("update-whats-new")
+        .role("button")
+        .label("What's new")
+        .expanded(open)
+        .h(size::CONTROL)
+        // Its words start under the badge's edge, as the card's other lines keep to theirs.
+        .ml(-8.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(radius::CONTROL)
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.wash(0.06))
+        .press(t.wash(0.10))
+        .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
+        .on_press(|s: &mut App| s.ui.update_notes = !s.ui.update_notes)
+        .child(
+            text("What's New")
+                .font(ty::LABEL)
+                .color(t.muted)
+                .a11y_hidden(),
+        )
+        .child(
+            icon(&icons::CHEVRON_DOWN, 11.0)
+                .color(t.faint)
+                .rotate(if open { std::f32::consts::PI } else { 0.0 })
+                .motion(motion::QUICK)
+                .a11y_hidden(),
+        )
+}
+
+/// The floating notice, while there's an update to act on and it hasn't been dismissed. It keeps
+/// its size under the pointer: what's new opens with a press, on the far side of the buttons
+/// from the card's fixed edge, so the buttons stay where they are.
+pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
     let u = &s.updater;
     if s.onboarding.is_some() || !u.notice_visible() {
         return None;
@@ -174,7 +208,6 @@ pub fn notice(s: &App, t: &Theme) -> Option<El> {
         tint,
         title,
         detail,
-        (has_notes && !s.ui.update_hover).then(|| faint(t, "Hover to see what's new")),
         "dismiss-update",
         send(Event::Dismiss),
     );
@@ -188,14 +221,23 @@ pub fn notice(s: &App, t: &Theme) -> Option<El> {
             send(Event::Dismiss),
         )
     };
+    let open = has_notes && s.ui.update_notes;
+    let whats_new_toggle = || has_notes.then(|| notes_toggle(t, open));
+    let in_settings = s.settings_page.is_some();
     let actions = |primary: El| {
         row()
             .key("update-actions")
             .w_full()
             .gap(size::GAP)
-            .justify_end()
+            .children(whats_new_toggle())
+            .child(el().grow(1.0))
             .child(later())
-            .child(primary.default_button())
+            // Return in one of Settings' fields must not restart the app.
+            .child(if in_settings {
+                primary
+            } else {
+                primary.default_button()
+            })
     };
     let footer = match &u.phase {
         Phase::Idle => return None,
@@ -225,7 +267,8 @@ pub fn notice(s: &App, t: &Theme) -> Option<El> {
                             .truncate(),
                     )
                     .child(text(speed(progress)).font(ty::NUMERIC).color(t.faint)),
-            ),
+            )
+            .children(whats_new_toggle().map(|toggle| toggle.mr(-8.0))),
         Phase::Ready => actions(button(
             t,
             "restart-update",
@@ -253,15 +296,34 @@ pub fn notice(s: &App, t: &Theme) -> Option<El> {
             }),
         )),
     };
-    Some(
-        super::notices::card(t, "update-notice", title)
-            .on_hover_change(|s: &mut App, hovering, _| s.ui.update_hover = hovering)
-            .child(top)
-            .children(
-                (has_notes && s.ui.update_hover).then(|| whats_new(t, &release.notes, NOTES_SHOWN)),
+    let notes = open.then(|| {
+        col()
+            .key("update-notes-pane")
+            .w_full()
+            .transition(Transition::opacity().springs(motion::PROMPT))
+            .child(
+                k.scroll_bar(
+                    col()
+                        .key("update-notes-scroll")
+                        .w_full()
+                        .max_h(NOTES_HEIGHT)
+                        .scroll(rune::ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .scroll_edge_fade(12.0)
+                        .child(whats_new(t, &release.notes)),
+                ),
             )
-            .child(footer),
-    )
+    });
+    let card = super::notices::card(t, "update-notice", title).child(top);
+    // Under the title bar the card hangs from its top edge, over Settings it stands on its foot.
+    Some(if in_settings {
+        card.children(notes).child(footer)
+    } else {
+        card.child(footer)
+            .children(open.then(|| divider(t)))
+            .children(notes)
+    })
 }
 
 /// The Updates group on the Settings page.
@@ -391,7 +453,7 @@ fn release(t: &Theme, entry: &Entry) -> El {
                 )
                 .child(faint(t, entry.date)),
         )
-        .child(whats_new(t, &entry.notes, usize::MAX))
+        .child(whats_new(t, &entry.notes))
 }
 
 /// The row that shows or hides every release before the latest.

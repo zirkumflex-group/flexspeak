@@ -617,8 +617,16 @@ fn logged_row(t: &Theme, index: usize, entry: &crate::alerts::Logged) -> El {
         )
 }
 
-/// The floating Settings window, when it is open. Its menus go above it in `layer`.
-pub fn window(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+/// The floating Settings window, when it is open. Its menus go above it in `layer`. It takes
+/// every press while it is open, so the `notices` over it belong to it.
+pub fn window(
+    s: &App,
+    cx: &mut Cx<App>,
+    t: &Theme,
+    k: &Kit,
+    notices: Option<El>,
+    layer: &mut Vec<El>,
+) {
     let Some(page) = s.settings_page else {
         return;
     };
@@ -713,6 +721,10 @@ pub fn window(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>
             let _ = s.update(Message::CloseSettings);
             s.sync_fields();
         });
+    let panel = match notices {
+        Some(notices) => panel.portal(super::notices::OVER_SETTINGS, notices),
+        None => panel,
+    };
     layer.push(
         // The app stays in view behind Settings, frosted rather than only dimmed.
         el().key("settings-scrim")
