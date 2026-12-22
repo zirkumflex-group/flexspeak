@@ -140,6 +140,12 @@ impl Tracker {
         self.server.is_some()
     }
 
+    /// Whether what is in the collection is still to be heard from the server: it is on its way,
+    /// or couldn't be fetched. Its figures aren't zero then, they are unknown.
+    pub fn unread(&self) -> bool {
+        self.online() && self.session.is_some() && !self.cans_known && self.cans.is_empty()
+    }
+
     /// Switches to another server, or back to this computer only. Everything from the old one
     /// is dropped, the session with it; the page reads its collection again when it opens.
     pub fn set_server(&mut self, server: Option<String>) {
@@ -178,6 +184,7 @@ impl Tracker {
         self.reveal = None;
         if self.online() {
             self.cans.clear();
+            self.cans_known = false;
         }
         if matches!(self.section, Section::Leaderboard | Section::Person(_)) {
             self.section = Section::Overview;
@@ -208,6 +215,7 @@ impl Tracker {
             return Vec::new();
         }
         self.loading = self.cans.is_empty();
+        self.added_since = None;
         vec![Effect::Me, Effect::Cans]
     }
 
@@ -219,6 +227,7 @@ impl Tracker {
             return Vec::new();
         }
         self.warming = true;
+        self.added_since = None;
         vec![Effect::Me, Effect::Cans]
     }
 
@@ -386,6 +395,7 @@ impl Tracker {
         self.identity_untouched = true;
         self.refresh_identities();
         self.cans.clear();
+        self.cans_known = false;
         self.loading = true;
         let mut effects = vec![Effect::Keep(Some(session))];
         if self.own_identity.is_none() {
@@ -650,7 +660,16 @@ impl Tracker {
                     // Nobody asked yet: the page says so if it fails again once opened.
                     Err(problem) if warming && !signed_out(&problem) => Vec::new(),
                     Ok(cans) => {
+                        self.cans_known = true;
+                        let known = std::mem::take(&mut self.cans);
                         self.cans = cans.cans.into_iter().map(Can::from).collect();
+                        // One added since this was asked isn't in it. Numbers only go up, so it
+                        // is newer than everything that is.
+                        let newest = self.cans.iter().map(|can| can.id).max();
+                        let added = self.added_since.take();
+                        self.cans.extend(known.into_iter().filter(|can| {
+                            added.is_some_and(|first| can.id >= first) && Some(can.id) > newest
+                        }));
                         let picked = self.selected.as_deref();
                         if !self
                             .cans
@@ -678,12 +697,19 @@ impl Tracker {
                         let can = Can::from(can);
                         let rarity = can.rarity;
                         self.selected = Some(can.identity());
+                        // The collection may have been asked for before this can was in it.
+                        self.added_since.get_or_insert(can.id);
                         // Sent again after a lost answer, the server returns the same can.
                         if !self.cans.iter().any(|old| old.id == can.id) {
                             self.cans.push(can);
                         }
                         self.notice = Some(Notice::Added(rarity));
-                        Vec::new()
+                        // The server is there again after it wasn't: the rest of the cans too.
+                        if self.cans_known {
+                            Vec::new()
+                        } else {
+                            vec![Effect::Cans]
+                        }
                     }
                     Err(problem) if signed_out(&problem) => self.ended(),
                     Err(problem) => {
@@ -869,6 +895,41 @@ mod tests {
         let mut t = online();
         assert!(t.connect(None).is_empty());
         assert_eq!(t.gate, Some(Gate::Email));
+    }
+
+    #[test]
+    fn a_collection_that_was_not_heard_of_yet_is_unknown_and_not_empty() {
+        let none = || Answer::Cans(Ok(api::Cans { cans: Vec::new() }));
+        let mut t = online();
+        assert!(!t.unread(), "signing in shows no collection");
+        t.connect(Some("s1".into()));
+        assert!(t.unread());
+        t.answer(none());
+        assert!(!t.unread(), "nobody has added a can yet");
+
+        // It can't be fetched, and stays unknown until a can goes through: then the server is
+        // there, and has the others too.
+        let mut t = online();
+        t.connect(Some("s1".into()));
+        t.answer(Answer::Cans(Err(problem(crate::backend_api::OFFLINE))));
+        assert!(t.unread() && !t.loading);
+        t.add_online(0);
+        let next = t.answer(Answer::Added(Ok(can(3, "khaotic", Rarity::Rare))));
+        assert_eq!(next, [Effect::Cans]);
+        assert!(!t.unread(), "one of them is known");
+        t.answer(Answer::Cans(Ok(api::Cans {
+            cans: vec![can(1, "original", Rarity::Common)],
+        })));
+        assert_eq!(t.cans.iter().map(|can| can.id).collect::<Vec<_>>(), [1, 3]);
+        t.add_online(0);
+        let next = t.answer(Answer::Added(Ok(can(4, "khaotic", Rarity::Rare))));
+        assert!(next.is_empty(), "nothing more to ask");
+
+        // Another account's cans are unknown again, and without a server none ever are.
+        t.answer(Answer::Me(Err(problem(problem::SIGNED_OUT))));
+        t.session = Some("s2".into());
+        assert!(t.unread());
+        assert!(!Tracker::default().unread());
     }
 
     #[test]
@@ -1261,14 +1322,45 @@ mod tests {
         assert!(!t.adding);
         assert_eq!(t.notice, Some(Notice::Failed("slow_down happened".into())));
         // No taps while a card opens.
-        t.reveal = Some(crate::monster::Reveal {
-            id: 1,
-            identity: "can-1".into(),
-            rarity: Rarity::Common,
-            step: 0,
-            reel: None,
-        });
+        t.answer(Answer::Added(Ok(can(1, "original", Rarity::Common))));
+        assert!(t.start_reveal("can-1".into(), false).is_some());
         assert!(t.add_online(0).is_empty());
+    }
+
+    #[test]
+    fn a_can_added_while_the_collection_was_on_its_way_stays_in_it() {
+        let ids = |t: &Tracker| t.cans.iter().map(|can| can.id).collect::<Vec<_>>();
+        let sent = |cans: &[i64]| {
+            Answer::Cans(Ok(api::Cans {
+                cans: cans
+                    .iter()
+                    .map(|id| can(*id, "original", Rarity::Common))
+                    .collect(),
+            }))
+        };
+        let mut t = online();
+        t.connect(Some("s1".into()));
+        t.answer(sent(&[1, 2]));
+        // Asked for again as the page opens, and a can added before that answer is here: the
+        // server read the collection first, so its answer doesn't have the can.
+        t.connect(Some("s1".into()));
+        t.add_online(0);
+        t.answer(Answer::Added(Ok(can(3, "khaotic", Rarity::Rare))));
+        t.start_reveal("can-3".into(), false);
+        t.answer(sent(&[1, 2]));
+        assert_eq!(ids(&t), [1, 2, 3]);
+        assert_eq!(t.selected.as_deref(), Some("can-3"));
+        assert!(t.opens_here("can-3"), "its opening goes on");
+        // The next answer that knows of it has it once.
+        t.reveal = None;
+        t.connect(Some("s1".into()));
+        t.answer(sent(&[1, 2, 3]));
+        assert_eq!(ids(&t), [1, 2, 3]);
+        // And one the server no longer has goes, whoever took it out.
+        t.connect(Some("s1".into()));
+        t.answer(sent(&[1, 2]));
+        assert_eq!(ids(&t), [1, 2]);
+        assert_eq!(t.selected, None);
     }
 
     #[test]

@@ -129,6 +129,11 @@ pub static CHEVRON_RIGHT: Icon = Icon {
     view: 24.0,
     body: r#"<path d="m9 18 6-6-6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+pub static CHEVRON_LEFT: Icon = Icon {
+    name: "lucide-chevron-left",
+    view: 24.0,
+    body: r#"<path d="m15 18-6-6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
 pub static CHEVRON_DOWN: Icon = Icon {
     name: "lucide-chevron-down",
     view: 24.0,

@@ -15,7 +15,7 @@ pub mod icons;
 mod log;
 mod members;
 mod modals;
-mod monster;
+pub mod monster;
 pub mod notices;
 mod onboarding;
 mod scenes;
@@ -331,8 +331,10 @@ pub struct UiState {
     pub can_spin: can3d::Spin,
     /// The card the pointer is over there, by its key, whose can leans toward it.
     pub can_hover: Option<String>,
-    /// The Add panel lists every flavour, not only the common ones.
-    pub monster_all_flavours: bool,
+    /// The search over the album on its Flavours tab.
+    pub monster_album_search: TextEdit,
+    /// What is picked and pointed at there.
+    pub monster: monster::Page,
     /// The minute the caffeine figures were last drawn for; they follow the clock.
     pub monster_minute: i64,
     /// The moment being read off the caffeine chart, by the pointer or the arrow keys, in
@@ -444,6 +446,8 @@ pub struct UiState {
     /// The interface size `App::window_size` was last laid out at, so the window's own size in
     /// its points is `window_size` times this.
     pub window_zoom: f32,
+    /// Animations are off, by the setting here or the system's own, as the view last found it.
+    pub reduced_motion: bool,
 }
 
 impl UiState {
@@ -471,7 +475,8 @@ impl Default for UiState {
             monster_login_code: TextEdit::new(""),
             can_spin: can3d::Spin::default(),
             can_hover: None,
-            monster_all_flavours: false,
+            monster_album_search: TextEdit::new(""),
+            monster: monster::Page::default(),
             monster_minute: 0,
             caffeine_hover: None,
             caffeine_options: false,
@@ -528,6 +533,7 @@ impl Default for UiState {
             chat_reveal: None,
             warm_blur: true,
             window_zoom: 1.0,
+            reduced_motion: false,
             unseen: false,
             changelog_open: false,
             sound_groups: std::collections::BTreeSet::new(),
@@ -599,6 +605,10 @@ impl App {
         mirror(&mut self.ui.key_capture, "");
         mirror(&mut self.ui.settings_search, &self.settings_query);
         mirror(&mut self.ui.monster_search, &self.monster.query);
+        mirror(
+            &mut self.ui.monster_album_search,
+            &self.ui.monster.album_query,
+        );
         let log_query = self.server().log.query().to_owned();
         mirror(&mut self.ui.log_search, &log_query);
         let chat_query = self.server().chat.query.clone();
@@ -680,7 +690,16 @@ fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
     if let Some(id) = s.ui.chat_reveal.take() {
         tx.scroll_center(format!("chat-{id}"));
     }
+    // A card put in the Monster page's cabinet, or opened there, is brought into view.
+    if std::mem::take(&mut s.ui.monster.show_stage) {
+        tx.scroll_into_view("stage-band");
+    }
     execute(s, tx, task);
+    // A can being opened runs on the window's clock, which its motion runs on too, so its beats
+    // and what they move can't drift apart. `poll` moves it on.
+    if let Some(due) = s.monster.reveal_due(tx.clock()) {
+        tx.wake_at(due);
+    }
     s.sync_fields();
     sync_tray(s);
     sync_fullscreen(s, tx);
@@ -965,6 +984,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         dispatch(s, tx, Message::Resume);
         changed = true;
     }
+    // The next beat of a can being opened. Nobody pressed anything for it, so its motion has to
+    // be asked for: without that Rune would put every change in place at once.
+    if s.monster.reveal_due(clock).is_some_and(|due| clock >= due) {
+        dispatch(s, tx, Message::MonsterRevealTick);
+        tx.animated();
+        changed = true;
+    }
     // A preview keeps the cans its scene gave it.
     if !std::mem::replace(&mut s.monster_warmed, true) && !snapping() {
         dispatch(s, tx, Message::MonsterWarm);
@@ -1041,6 +1067,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     .flatten()
     .fold(s.next_usage_tick, Instant::min);
     tx.wake_after(wake.saturating_duration_since(now));
+    if let Some(due) = s.monster.reveal_due(clock) {
+        tx.wake_at(due);
+    }
     let synced = s.server_mut().streaming.sync_frame();
     // Under Statistics streams keep running unseen; their frames don't redraw the window.
     if synced.reshaped && s.tab == Tab::Home {
@@ -1171,9 +1200,30 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         dispatch(s, tx, Message::ClearSelection);
         return true;
     }
+    // The arrow keys turn to the card before or after the one open in the viewer.
+    if s.tab == Tab::Monster && s.ui.monster.viewing.is_some() {
+        let by = match key.key {
+            rune::Key::Left => -1,
+            rune::Key::Right => 1,
+            _ => 0,
+        };
+        if by != 0 {
+            dispatch(s, tx, Message::MonsterLook(monster::Look::Step(by)));
+            return true;
+        }
+    }
     // Escape finishes a card being opened before it means anything else.
     if key.key == rune::Key::Escape && s.tab == Tab::Monster && s.monster.reveal.is_some() {
         dispatch(s, tx, Message::MonsterRevealSkip);
+        return true;
+    }
+    // Then it puts away what was typed or tried on the Monster page, before it leaves it.
+    if key.key == rune::Key::Escape
+        && s.tab == Tab::Monster
+        && s.onboarding.is_none()
+        && s.settings_page.is_none()
+        && monster::put_away(s, tx)
+    {
         return true;
     }
     // Escape returns from a utility page to the server, as the back button does.
@@ -1336,6 +1386,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .on_layout_tx(move |s: &mut App, r: [f32; 4], tx: &mut Tx| {
             s.window_size = (r[2], r[3]);
             s.ui.window_zoom = zoom;
+            s.ui.reduced_motion = reduced;
             // Views that follow the window's size read its layout themselves; only growing or
             // shrinking past what the interface size fits in changes the rest.
             if interface_zoom(s) == zoom {
@@ -1466,6 +1517,18 @@ pub fn tooling() -> bool {
     *TOOLING.get_or_init(|| std::env::args().skip(1).any(|arg| is_tool_flag(&arg)))
 }
 
+/// This run draws into files (`--snap`, `--strip`, …), and no window shows. It makes no sound,
+/// and waits for what a window would fill in a moment later.
+pub fn headless() -> bool {
+    static HEADLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HEADLESS.get_or_init(|| std::env::args().skip(1).any(|arg| opens_no_window(&arg)))
+}
+
+/// `--scene` opens its scene in a window, which `--size` and the like only describe.
+fn opens_no_window(arg: &str) -> bool {
+    is_tool_flag(arg) && !matches!(arg, "--scene" | "--size" | "--scale" | "--at")
+}
+
 /// The window size a headless run asks for with `--size WxH`, so a single frame lays out
 /// against it before any layout has reported the real size.
 pub fn requested_size() -> Option<(f32, f32)> {
@@ -1478,6 +1541,17 @@ fn parse_size(value: &str) -> Option<(f32, f32)> {
     let (w, h) = value.split_once(['x', 'X'])?;
     let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
     (size.0 > 0.0 && size.1 > 0.0).then_some(size)
+}
+
+#[cfg(test)]
+#[test]
+fn a_scene_by_itself_opens_a_window() {
+    for arg in ["--scene", "--size", "--scale", "monster-usual"] {
+        assert!(!opens_no_window(arg), "{arg}");
+    }
+    for arg in ["--snap", "--strip", "--script", "--tree", "--list-scenes"] {
+        assert!(opens_no_window(arg), "{arg}");
+    }
 }
 
 #[cfg(test)]

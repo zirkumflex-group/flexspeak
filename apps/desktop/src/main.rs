@@ -798,7 +798,7 @@ fn trace_message(message: &Message) {
         message,
         Message::Backend(..)
             | Message::UsageTick
-            | Message::MonsterRevealTick(_)
+            | Message::MonsterRevealTick
             | Message::UnboxTick
             | Message::CaffeineAsk(_)
             | Message::CaffeineLevels(_)
@@ -816,6 +816,7 @@ fn trace_message(message: &Message) {
             | Message::ModerationReason(_)
             | Message::LogQuery(_)
             | Message::MonsterSearch(_)
+            | Message::MonsterAlbumSearch(_)
             | Message::SettingsSearch(_)
             | Message::SharePreview(..)
             | Message::Chat(_)
@@ -1372,6 +1373,13 @@ fn own_identity(nickname: &str) -> Option<monster::FoundIdentity> {
     }
 }
 
+/// Where your cans are kept: beside the settings. A tooling run (`--scene`, …) has no such
+/// place. Its collection is made up and lasts as long as its window, so it neither reads yours
+/// nor adds to it.
+fn collection_home(settings: Option<&Path>) -> Option<&Path> {
+    settings.filter(|_| !ui::tooling())
+}
+
 fn apply_stream_view(streaming: &mut streaming::View, view: settings::StreamView) {
     streaming.strip = if view.beside {
         streaming::Strip::Beside
@@ -1583,17 +1591,23 @@ enum Message {
     UsageTick,
     ShowTab(Tab),
     OpenSettings(SettingsPage),
-    /// Records a can of this flavour, by its place in `FLAVOURS`, drunk just now.
     /// Asks before adding a can of this flavour; `None` closes the question.
     MonsterConfirm(Option<usize>),
+    /// Records a can of this flavour, by its place in `FLAVOURS`, drunk just now.
     MonsterAdd(usize),
     MonsterSearch(String),
-    /// Shows every flavour in the Add panel, or only the common ones again.
-    MonsterAllFlavours(bool),
-    MonsterRevealTick(u64),
+    /// Looks through the flavours on the Flavours tab.
+    MonsterAlbumSearch(String),
+    /// Another way of looking at what the page shows.
+    MonsterLook(ui::monster::Look),
+    /// The card being opened moves on to its next beat.
+    MonsterRevealTick,
     /// Moves lit rows on through their pulse and puts out the ones that are over.
     UnboxTick,
+    /// Cuts an opening short: straight to the card turning over, or its end once it has.
     MonsterRevealSkip,
+    /// Shows a card's opening once more, by its can's identity.
+    MonsterReplay(String),
     MonsterSelect(String),
     MonsterMore,
     MonsterShow(monster::Section),
@@ -2515,7 +2529,7 @@ impl App {
         let Some(output) = self.output.clone().or_else(|| self.devices.output.clone()) else {
             return;
         };
-        if gain == 0.0 || cfg!(test) {
+        if gain == 0.0 || cfg!(test) || ui::headless() {
             return;
         }
         let mut samples = sounds::samples(self.sounds.pack, sound, &self.sound_bank);
@@ -3208,7 +3222,8 @@ impl App {
     /// Picks up the backend session kept from before, or starts signing in: for the Monster
     /// page and for setup's account step.
     fn connect_backend(&mut self) -> Task {
-        self.monster.read(self.settings_path.as_deref());
+        self.monster
+            .read(collection_home(self.settings_path.as_deref()));
         let saved = (self.monster.online() && !self.monster.session_read)
             .then(|| self.read_backend_session())
             .flatten();
@@ -3470,26 +3485,43 @@ impl App {
         }
     }
 
-    /// A newly added can gets opened.
+    /// A newly added can gets opened, if you are there to see it.
     fn after_submit(&mut self) -> Task {
         if !matches!(self.monster.notice, Some(monster::Notice::Added(_))) {
             return Task::none();
         }
+        // The Add panel goes back to what is likely next. After a can that couldn't be added it
+        // stays as it was, ready for another try.
+        self.ui.monster.added();
+        self.monster.query.clear();
         let Some(identity) = self.monster.selected.clone() else {
             return Task::none();
         };
+        // One still waiting to be told, from an opening that never got to its end, goes first.
+        let earlier = self.announce_card();
         self.announce = self
             .monster
             .cans
             .iter()
             .find(|can| can.identity() == identity)
             .map(monster::Can::unboxed);
-        let task = self.begin_reveal(identity);
-        // No reveal to wait for: tell the channel now.
-        if self.monster.reveal.is_none() {
-            return Task::batch([task, self.announce_card()]);
+        let watched = self.opening_shows(&identity);
+        let began = watched && self.begin_reveal(identity, false);
+        if began {
+            return earlier;
         }
-        task
+        // Nothing to wait for: tell the channel now.
+        Task::batch([earlier, self.announce_card()])
+    }
+
+    /// Whether an opening of this card would be on screen: the page is open, on a part that
+    /// shows it, with nothing over it, in a window that can be seen.
+    fn opening_shows(&self, identity: &str) -> bool {
+        self.tab == Tab::Monster
+            && self.onboarding.is_none()
+            && self.settings_page.is_none()
+            && !self.ui.unseen
+            && self.monster.opens_here(identity)
     }
 
     /// Tells your channel about the card just opened, once, whatever its rarity. Only when the
@@ -3546,45 +3578,54 @@ impl App {
         }))
     }
 
-    fn begin_reveal(&mut self, identity: String) -> Task {
-        let Some(reveal) = self.monster.start_reveal(identity) else {
-            return Task::none();
+    /// Starts opening a card on the reel, with its ticks. With animations off there is nothing
+    /// to watch: the card is just there, with a short sound, and this returns false.
+    fn begin_reveal(&mut self, identity: String, again: bool) -> bool {
+        let still = self.appearance.disable_animations || self.ui.reduced_motion;
+        let Some(reveal) = self.monster.start_reveal(identity, again) else {
+            return false;
         };
-        if let Some(reel) = reveal.reel.as_ref() {
-            // With animations off the reel would only stand still; go straight to the card.
-            if self.appearance.disable_animations {
-                if let Some(reveal) = self.monster.reveal.as_mut() {
-                    reveal.reel = None;
-                }
-            } else {
-                let spin = monster::REEL_SPIN.as_millis() as f32;
-                let ticks: Vec<u32> = reel.ticks().iter().map(|at| (at * spin) as u32).collect();
-                self.reveal_sound = Some(reveal_sound::play_reel(
-                    &ticks,
-                    self.output.clone(),
-                    self.playback_volume.percent(),
-                ));
-                return Self::reveal_after(reveal.id, monster::REEL_SPIN);
-            }
+        self.ui.monster.show_stage = true;
+        let (rarity, ticks) = (reveal.rarity, reveal.reel.ticks());
+        let (output, volume) = (self.output.clone(), self.playback_volume.percent());
+        self.reveal_sound = Some(if still {
+            self.monster.reveal = None;
+            reveal_sound::play_chime(rarity, output, volume)
+        } else {
+            let spin = monster::REEL_SPIN.as_millis() as f32;
+            let ticks: Vec<u32> = ticks.iter().map(|at| (at * spin) as u32).collect();
+            reveal_sound::play_reel(&ticks, output, volume)
+        });
+        !still
+    }
+
+    /// The card's own sound, from the beat it is at now: the reel's ticks are over.
+    fn sound_reveal(&mut self, beat: monster::Beat) {
+        if let Some(reveal) = &self.monster.reveal {
+            self.reveal_sound = Some(reveal_sound::play(
+                reveal.rarity,
+                beat,
+                self.output.clone(),
+                self.playback_volume.percent(),
+            ));
         }
-        self.reveal_sound = Some(reveal_sound::play(
-            reveal.rarity,
-            self.output.clone(),
-            self.playback_volume.percent(),
-        ));
-        Self::reveal_after(reveal.id, reveal.delay())
     }
 
-    fn reveal_after(id: u64, delay: std::time::Duration) -> Task {
-        Task::Perform(Box::new(move || {
-            std::thread::sleep(delay);
-            Message::MonsterRevealTick(id)
-        }))
-    }
-
-    fn end_reveal(&mut self) {
+    /// Ends an opening wherever it is, because you left it: the sound fades, the card is in the
+    /// collection, and your channel hears about it.
+    fn finish_reveal(&mut self) -> Task {
         self.monster.reveal = None;
         self.reveal_sound = None;
+        self.announce_card()
+    }
+
+    /// Whether a card is being opened where nobody can see it any more: the page was left for
+    /// another one or for another part of it, Settings covers it, the window went to the tray,
+    /// or its can is gone. It would play on unseen, and stand half open when you come back, so
+    /// `update` finishes it, whichever message it was that hid it.
+    fn reveal_unseen(&self) -> bool {
+        let reveal = self.monster.reveal.as_ref();
+        reveal.is_some_and(|reveal| !self.opening_shows(&reveal.identity))
     }
 
     fn sync_page_visibility(&self) {
@@ -4722,7 +4763,10 @@ impl App {
         let session = self.monster.session.clone();
         let cans = self.monster.cans.len();
         trace_message(&message);
-        let task = self.update_inner(message);
+        let mut task = self.update_inner(message);
+        if self.reveal_unseen() {
+            task = Task::batch([task, self.finish_reveal()]);
+        }
         // A can added, or the collection arriving, moves when the level falls low.
         if self.monster.cans.len() != cans {
             self.watch_caffeine();
@@ -4982,10 +5026,9 @@ impl App {
                 let mut task = Task::none();
                 self.save_caffeine();
                 if tab == Tab::Monster {
-                    self.monster.open(self.settings_path.as_deref());
+                    self.monster
+                        .open(collection_home(self.settings_path.as_deref()));
                     task = self.connect_backend();
-                } else {
-                    self.end_reveal();
                 }
                 self.tab = tab;
                 self.chat_seen();
@@ -5000,7 +5043,8 @@ impl App {
             }
             Message::CloseSettings => self.close_settings(),
             Message::MonsterSearch(query) => self.monster.query = query,
-            Message::MonsterAllFlavours(all) => self.ui.monster_all_flavours = all,
+            Message::MonsterAlbumSearch(query) => self.ui.monster.album_query = query,
+            Message::MonsterLook(look) => self.ui.monster.look(look),
             Message::MonsterConfirm(flavour) => {
                 // Nothing is asked while a can is being added or opened.
                 let busy = self.monster.reveal.is_some() || self.monster.adding;
@@ -5008,6 +5052,7 @@ impl App {
             }
             Message::MonsterAdd(flavour) => {
                 self.monster.confirming = None;
+                self.ui.monster.offered = None;
                 // A can tapped while another is being opened waits for it to finish.
                 if self.monster.reveal.is_some() {
                     return Task::none();
@@ -5019,34 +5064,32 @@ impl App {
                 self.monster.add(flavour, chrono::Utc::now().timestamp());
                 return self.after_submit();
             }
-            Message::MonsterRevealTick(id) => {
-                let ongoing = self
-                    .monster
-                    .reveal
-                    .as_ref()
-                    .is_some_and(|reveal| reveal.id == id);
-                // The reel has rested on the card: its own reveal, and its sound, start now.
-                let opening = self.monster.reveal.as_ref().is_some_and(|reveal| {
-                    reveal.id == id && reveal.reel.as_ref().is_some_and(|reel| reel.landed)
-                });
-                return match self.monster.advance_reveal(id) {
-                    Some(delay) => {
-                        if opening && let Some(reveal) = self.monster.reveal.as_ref() {
-                            self.reveal_sound = Some(reveal_sound::play(
-                                reveal.rarity,
-                                self.output.clone(),
-                                self.playback_volume.percent(),
-                            ));
-                        }
-                        Self::reveal_after(id, delay)
-                    }
-                    None if ongoing => self.announce_card(),
-                    None => Task::none(),
-                };
+            Message::MonsterRevealTick => {
+                if self.monster.reveal.is_none() {
+                    return Task::none();
+                }
+                match self.monster.advance_reveal() {
+                    Some(beat @ monster::Beat::Land) => self.sound_reveal(beat),
+                    Some(_) => {}
+                    // The last of the sound rings on over the page as it comes back.
+                    None => return self.announce_card(),
+                }
             }
             Message::MonsterRevealSkip => {
-                self.end_reveal();
-                return self.announce_card();
+                if self.monster.reveal.is_none() {
+                    return Task::none();
+                }
+                match self.monster.skip_reveal() {
+                    Some(beat) => self.sound_reveal(beat),
+                    None => return self.finish_reveal(),
+                }
+            }
+            Message::MonsterReplay(identity) => {
+                let free = self.monster.reveal.is_none() && !self.monster.adding;
+                if free && self.opening_shows(&identity) {
+                    self.ui.monster.viewing = None;
+                    self.begin_reveal(identity, true);
+                }
             }
             Message::UnboxTick => {
                 let now = Instant::now();
@@ -5066,13 +5109,20 @@ impl App {
                     return Self::unbox_tick();
                 }
             }
-            Message::MonsterSelect(code) => self.monster.selected = Some(code),
+            Message::MonsterSelect(code) => {
+                self.monster.selected = Some(code);
+                self.ui.monster.viewing = None;
+                self.ui.monster.show_stage = true;
+            }
             Message::MonsterMore => self.monster.shown += monster::PAGE,
             Message::MonsterShow(section) => {
+                self.ui.monster.leave();
+                self.monster.shown = monster::PAGE;
                 let effects = self.monster.show(section);
                 return self.monster_effects(effects);
             }
             Message::Monster(action) => {
+                self.ui.monster.leave();
                 let entering = matches!(action, monster::Action::SendCode(_));
                 let effects = self.monster.act(action);
                 if entering && !effects.is_empty() {
@@ -5105,7 +5155,7 @@ impl App {
                     self.monster.warm()
                 } else {
                     // Only a collection already kept: launch never makes the file.
-                    if let Some(path) = self.settings_path.as_deref()
+                    if let Some(path) = collection_home(self.settings_path.as_deref())
                         && monster::path(path).exists()
                     {
                         self.monster.read(Some(path));
@@ -12939,34 +12989,217 @@ mod tests {
         (app, commands)
     }
 
+    /// The lines sent to a channel since the last look.
+    fn told(commands: &mut mpsc::Receiver<client::Command>) -> Vec<String> {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                // Never server chat, whatever the rarity: most people may not write there.
+                // And nothing waits on it, since the chat didn't send it.
+                client::Command::Chat(client::ChatTarget::Channel, text, None) => Some(text),
+                client::Command::Chat(..) => panic!("told in the wrong place"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Runs what is being opened to its end, beat by beat, as the clock does.
+    fn see_it_open(app: &mut App) {
+        for _ in 0..10 {
+            let _ = app.update(Message::MonsterRevealTick);
+        }
+        assert!(app.monster.reveal.is_none());
+    }
+
     #[test]
-    fn an_opened_card_is_told_in_your_channel_after_its_reveal() {
+    fn an_opened_card_is_told_in_your_channel_once_it_is_open() {
         let (mut app, mut commands) = collecting(true);
+        app.tab = Tab::Monster;
         let _ = app.update(Message::MonsterAdd(0));
-        assert!(app.monster.reveal.is_some());
-        assert!(
-            commands.try_recv().is_err(),
-            "Nothing is told while the card is face down"
-        );
         let card = app.monster.cans.last().unwrap().unboxed();
-        let _ = app.update(Message::MonsterRevealSkip);
-        // Nothing waits on it: the chat didn't send it.
-        let Ok(client::Command::Chat(target, text, None)) = commands.try_recv() else {
-            panic!("The card should have been told");
-        };
-        assert_eq!(monster::Unboxed::parse(&text), Some(card.clone()));
-        // Never server chat, whatever the rarity: most people may not write there.
-        assert!(matches!(target, client::ChatTarget::Channel));
+        // Nothing before the end: it would give the card away to everyone but you.
+        while app.monster.reveal.is_some() {
+            assert_eq!(told(&mut commands), [""; 0]);
+            assert!(app.server().unboxed.is_empty());
+            let _ = app.update(Message::MonsterRevealTick);
+        }
+        let lines = told(&mut commands);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(monster::Unboxed::parse(&lines[0]), Some(card));
         // Your own row lights up at once, and only once is it told.
         assert!(app.server().unboxed.contains_key(&1));
+        see_it_open(&mut app);
+        assert_eq!(told(&mut commands), [""; 0]);
+    }
+
+    #[test]
+    fn skipping_goes_to_the_card_and_then_to_the_end_and_tells_it_once() {
+        let (mut app, mut commands) = collecting(true);
+        app.tab = Tab::Monster;
+        let _ = app.update(Message::MonsterAdd(0));
+        let _ = app.update(Message::MonsterRevealSkip);
+        let beat = app.monster.reveal.as_ref().map(|reveal| reveal.beat);
+        assert_eq!(beat, Some(monster::Beat::Turn));
+        assert_eq!(told(&mut commands), [""; 0]);
+        let _ = app.update(Message::MonsterRevealSkip);
+        assert!(app.monster.reveal.is_none());
+        assert_eq!(told(&mut commands).len(), 1);
+        // One press too many does nothing.
+        let _ = app.update(Message::MonsterRevealSkip);
+        assert_eq!(told(&mut commands), [""; 0]);
+    }
+
+    #[test]
+    fn leaving_a_card_half_open_finishes_it_and_tells_it_once() {
+        type Leave = fn(&mut App);
+        let ways: [(&str, Leave); 6] = [
+            ("another page", |app| {
+                let _ = app.update(Message::ShowTab(Tab::Home));
+            }),
+            ("another part of the page", |app| {
+                let _ = app.update(Message::MonsterShow(monster::Section::Leaderboard));
+            }),
+            ("another flavour's page", |app| {
+                let _ = app.update(Message::MonsterShow(monster::Section::Flavour(5)));
+            }),
+            ("Settings", |app| {
+                let _ = app.update(Message::OpenSettings(SettingsPage::Audio));
+            }),
+            ("the window put away", |app| {
+                app.ui.unseen = true;
+                let _ = app.update(Message::UsageTick);
+            }),
+            ("the can gone from the collection", |app| {
+                app.monster.cans.clear();
+                let _ = app.update(Message::UsageTick);
+            }),
+        ];
+        for (way, leave) in ways {
+            // After the reel, the stop, the climb and the turn, and with the card open.
+            for beats in 0..monster::Beat::ALL.len() {
+                let (mut app, mut commands) = collecting(true);
+                app.tab = Tab::Monster;
+                let _ = app.update(Message::MonsterAdd(0));
+                for _ in 0..beats {
+                    let _ = app.update(Message::MonsterRevealTick);
+                }
+                assert!(app.monster.reveal.is_some(), "{way} after {beats}");
+                assert_eq!(told(&mut commands), [""; 0], "{way} after {beats}");
+                leave(&mut app);
+                assert!(app.monster.reveal.is_none(), "{way} after {beats}");
+                assert!(app.reveal_sound.is_none(), "{way} after {beats}");
+                assert_eq!(told(&mut commands).len(), 1, "{way} after {beats}");
+                // Coming back starts nothing and tells nothing.
+                app.ui.unseen = false;
+                app.close_settings();
+                let _ = app.update(Message::ShowTab(Tab::Monster));
+                let _ = app.update(Message::MonsterShow(monster::Section::Overview));
+                see_it_open(&mut app);
+                assert_eq!(told(&mut commands), [""; 0], "{way} after {beats}");
+            }
+        }
+    }
+
+    /// Signed in to a collection server, which answers when the test says so.
+    fn collecting_online() -> (App, mpsc::Receiver<client::Command>) {
+        let (mut app, commands) = collecting(true);
+        app.monster.server = Some("https://collection.example.com".into());
+        app.monster.session = Some("s1".into());
+        app.monster.session_read = true;
+        (app, commands)
+    }
+
+    /// The server's answer to a can added, as number `id`.
+    fn added(id: i64) -> Message {
+        Message::MonsterAnswer(monster::Answer::Added(Ok(monster::api::Can {
+            id,
+            flavour: "khaotic".into(),
+            at: id,
+            rarity: monster::Rarity::Rare,
+            seed: 5,
+            legacy: false,
+        })))
+    }
+
+    #[test]
+    fn a_card_that_comes_while_you_are_elsewhere_is_told_at_once() {
+        let (mut app, mut commands) = collecting_online();
+        app.tab = Tab::Monster;
+        let _ = app.update(Message::MonsterAdd(0));
+        assert_eq!(app.monster.sent.len(), 1, "on its way");
+        let _ = app.update(Message::ShowTab(Tab::Home));
+        assert_eq!(told(&mut commands), [""; 0]);
+        let _ = app.update(added(9));
+        assert!(app.monster.reveal.is_none(), "it would play to nobody");
+        assert_eq!(told(&mut commands).len(), 1);
+        // Back on the page, the card is there and nothing starts.
+        let _ = app.update(Message::ShowTab(Tab::Monster));
+        see_it_open(&mut app);
+        assert_eq!(app.monster.featured().map(|can| can.id), Some(9));
+        assert_eq!(told(&mut commands), [""; 0]);
+    }
+
+    #[test]
+    fn a_can_that_comes_before_the_last_one_was_open_loses_neither() {
+        let (mut app, mut commands) = collecting_online();
+        app.tab = Tab::Monster;
+        let _ = app.update(added(9));
+        assert!(app.monster.reveal.is_some());
+        let _ = app.update(added(10));
+        let opening = app.monster.reveal.as_ref().map(|r| r.identity.clone());
+        assert_eq!(opening.as_deref(), Some("can-10"));
+        let first = told(&mut commands);
+        assert_eq!(first.len(), 1, "the first is told as the second begins");
+        assert_eq!(monster::Unboxed::parse(&first[0]).unwrap().number, 9);
+        see_it_open(&mut app);
+        let second = told(&mut commands);
+        assert_eq!(second.len(), 1);
+        assert_eq!(monster::Unboxed::parse(&second[0]).unwrap().number, 10);
+    }
+
+    #[test]
+    fn without_animations_a_card_is_open_at_once() {
+        let (mut app, mut commands) = collecting(true);
+        app.tab = Tab::Monster;
+        app.appearance.disable_animations = true;
+        let _ = app.update(Message::MonsterAdd(0));
+        assert!(app.monster.reveal.is_none());
+        assert!(app.reveal_sound.is_some(), "heard all the same");
+        assert_eq!(told(&mut commands).len(), 1);
+    }
+
+    #[test]
+    fn watching_a_card_open_again_tells_nobody() {
+        let (mut app, mut commands) = collecting(true);
+        app.tab = Tab::Monster;
+        let _ = app.update(Message::MonsterAdd(0));
+        see_it_open(&mut app);
+        assert_eq!(told(&mut commands).len(), 1);
+        let identity = app.monster.cans[0].identity();
+        app.ui.monster.viewing = Some(ui::monster::collection::Viewing {
+            whose: None,
+            at: 0,
+            among: [identity.clone()].into(),
+        });
+        let _ = app.update(Message::MonsterReplay(identity.clone()));
+        assert!(app.monster.reveal.is_some());
+        assert!(app.ui.monster.viewing.is_none(), "the viewer makes way");
+        assert_eq!(app.monster.hidden_can(), None, "you know it already");
+        assert_eq!(app.monster.counted().len(), 1);
+        see_it_open(&mut app);
+        assert_eq!(told(&mut commands), [""; 0]);
+        // Where the page shows another flavour there is no cabinet to open it in.
+        let _ = app.update(Message::MonsterShow(monster::Section::Flavour(5)));
+        let _ = app.update(Message::MonsterReplay(identity));
+        assert!(app.monster.reveal.is_none());
     }
 
     #[test]
     fn a_card_stays_quiet_without_a_linked_identity() {
         let (mut app, mut commands) = collecting(false);
+        app.tab = Tab::Monster;
         let _ = app.update(Message::MonsterAdd(0));
-        let _ = app.update(Message::MonsterRevealSkip);
-        assert!(commands.try_recv().is_err(), "Not linked: nothing told");
+        see_it_open(&mut app);
+        assert_eq!(told(&mut commands), [""; 0], "Not linked: nothing told");
     }
 
     #[test]

@@ -16,9 +16,12 @@ use rune_fx::rgb;
 use wgpu::util::DeviceExt;
 
 use crate::App;
-use crate::monster::{FLAVOURS, Rarity};
+use crate::monster::{self, FLAVOURS, Rarity};
 
 pub const CAN: u32 = 3;
+
+/// The narrowest box a can fits in whichever way it turns, as a share of its height.
+pub const WIDTH_RATIO: f32 = 0.52;
 
 /// What a can's fourth data slot can say about it, added together.
 pub const REDUCED: u32 = 1;
@@ -30,7 +33,7 @@ pub const HOVERED: u32 = 8;
 
 /// A can. `art` is the flavour's place in `FLAVOURS`, and `seed` keeps cans out of step.
 pub fn can(art: usize, rarity: Rarity, seed: u16, look: u32) -> rune::El {
-    rune::effect(CAN).effect_data([
+    slot([
         art as f32,
         rarity.index() as f32,
         f32::from(seed),
@@ -38,11 +41,19 @@ pub fn can(art: usize, rarity: Rarity, seed: u16, look: u32) -> rune::El {
     ])
 }
 
+/// The shader fades a can by its own opacity. Left to Rune, every faded can would be drawn into
+/// a layer of its own first, and a cooler has dozens of them in the dark.
+fn slot(data: [f32; 4]) -> rune::El {
+    rune::effect(CAN)
+        .effect_data(data)
+        .effect_applies_opacity(true)
+}
+
 /// The unprinted can on a card's back, before it's known what it is. It trembles harder with
 /// each rarity the reveal has climbed past, and `level` stills it for the hush.
 pub fn mystery(rung: Option<Rarity>, level: f32, reduced: bool) -> rune::El {
     let pressure = rung.map_or(0.0, |rung| rung.index() as f32);
-    rune::effect(CAN).effect_data([
+    slot([
         0.0,
         pressure,
         level * 100.0,
@@ -149,11 +160,13 @@ fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
 }
 
 /// How long a can takes to open and stand back up, in seconds.
-const OPENING_SECONDS: f32 = 1.6;
+const OPENING_SECONDS: f32 = 1.85;
+/// How long into that its mouth gives, which is the moment `Beat::Crack` stands for.
+const MOUTH_GIVES: f32 = 0.28;
 
-/// A can being opened, `since` seconds after its card turned over: it tips toward you with
-/// its mouth forward, the tab levers up and pushes the mouth in, the tab is pressed back down,
-/// and the can stands up again, sealed as it's kept.
+/// A can being opened, `since` seconds after it started to tip: it leans toward you with its
+/// mouth forward, the tab levers up and pushes the mouth in, the tab is pressed back down, and
+/// the can stands up again, sealed as it's kept.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Opening {
     /// How far the can has turned to face you and tipped, 0 to 1.
@@ -165,9 +178,9 @@ struct Opening {
 }
 
 fn opening(since: f32) -> Opening {
-    let sealing = 1.0 - smoothstep(1.3, 1.55, since);
+    let sealing = 1.0 - smoothstep(1.55, 1.8, since);
     Opening {
-        face: smoothstep(0.0, 0.22, since) * (1.0 - smoothstep(0.85, 1.3, since)),
+        face: smoothstep(0.0, 0.22, since) * (1.0 - smoothstep(1.05, 1.55, since)),
         lift: 1.05
             * smoothstep(0.12, 0.34, since)
             * (1.0 - 0.88 * smoothstep(0.42, 0.6, since))
@@ -192,8 +205,9 @@ fn pose(rarity: Rarity, seed: f32, time: f32) -> (f32, f32) {
 struct Now {
     time: f32,
     spin: Spin,
-    /// Seconds since the card being revealed turned face up.
-    since_turn: Option<f32>,
+    /// Seconds since the can on the card being opened started to tip; below nothing while its
+    /// card is still turning.
+    since_tip: Option<f32>,
 }
 
 /// How the pointer has stirred one can.
@@ -258,7 +272,7 @@ fn placed(data: [f32; 4], hover: Hover, now: &Now) -> Placed {
     let (spin, roll) = pose(rarity, data[2], now.spin.clock);
     at.spin = spin + now.spin.yaw;
     at.roll = roll;
-    if let Some(since) = now.since_turn.filter(|since| *since < OPENING_SECONDS) {
+    if let Some(since) = now.since_tip.filter(|since| *since < OPENING_SECONDS) {
         let open = opening(since);
         // The nearest turn that puts the mouth at the front.
         let front = (at.spin / std::f32::consts::TAU).round() * std::f32::consts::TAU;
@@ -471,6 +485,9 @@ pub struct Cans {
     bytes: Vec<u8>,
     /// The frame target's size, which the slots' viewports were written for.
     viewport: [u32; 2],
+    /// The same slots for each isolated layer this frame drew a can in, by where the layer is
+    /// and how large.
+    layers: Vec<([f32; 2], [u32; 2], wgpu::BindGroup)>,
 }
 
 /// What the frame's cans need from it.
@@ -484,6 +501,7 @@ impl Cans {
     /// Drops the meshes, textures and pipelines; they are built again on the next device.
     pub fn release_gpu(&mut self) {
         self.gpu = None;
+        self.layers.clear();
     }
 
     /// Takes what `warm` built for the device `key`, unless that's already made.
@@ -491,6 +509,11 @@ impl Cans {
         if self.gpu.as_ref().is_none_or(|(k, _)| *k != key) {
             self.gpu = Some((key, warm.0));
         }
+    }
+
+    /// Whether its pipelines are built for the device `key`.
+    pub fn built_for(&self, key: DeviceKey) -> bool {
+        self.gpu.as_ref().is_some_and(|(k, _)| *k == key)
     }
 
     /// Finds this frame's cans and moves their poses on by the time since the last one.
@@ -501,7 +524,7 @@ impl Cans {
             .map_or(0.0, |last| (time - last).clamp(0.0, 0.1));
         self.last_time = Some(time);
         let face_up = f.rt.state.monster.reveal.as_ref();
-        if let Some(reveal) = face_up.filter(|reveal| reveal.beat().face_up())
+        if let Some(reveal) = face_up.filter(|reveal| reveal.beat.face_up())
             && self.turned.is_none_or(|(id, _)| id != reveal.id)
         {
             self.turned = Some((reveal.id, time));
@@ -542,7 +565,11 @@ impl Cans {
         self.now = Now {
             time,
             spin: *spin,
-            since_turn: self.turned.map(|(_, turned)| time - turned),
+            // So the mouth gives just as `Beat::Crack` comes, with its light and its sound.
+            since_tip: self.turned.map(|(_, turned)| {
+                let cracks = (monster::TURN_MS + monster::TAB_MS) as f32 / 1000.0;
+                time - turned - cracks + MOUTH_GIVES
+            }),
         };
         if seen.visible {
             self.trace(f);
@@ -557,6 +584,7 @@ impl Cans {
     fn trace(&mut self, f: &mut Frame<'_, App>) {
         self.slots.clear();
         self.bytes.clear();
+        self.layers.clear();
         let device = f.device;
         let stride = self.gpu(f.device_key(), device).stride;
         let limit = device.limits().max_texture_dimension_2d;
@@ -622,8 +650,8 @@ impl Cans {
             for v in instance.fade {
                 self.bytes.extend(v.to_ne_bytes());
             }
-            // Drawn into the frame target, whose top-left is the window's; `draw` writes its own
-            // for a can inside an isolated layer.
+            // Drawn into the frame target, whose top-left is the window's; `in_layer` writes
+            // another for the cans inside an isolated layer.
             for v in [self.viewport[0] as f32, self.viewport[1] as f32, 0.0, 0.0] {
                 self.bytes.extend(v.to_ne_bytes());
             }
@@ -770,46 +798,58 @@ impl Cans {
             return;
         };
         let offset = self.slots[k].offset;
-        // Inside an isolated layer the can is placed in that layer's target, so it gets its own
-        // copy of its uniforms.
-        let layered = (site.origin != [0.0; 2] || site.size != self.viewport).then(|| {
-            let start = offset as usize;
-            let mut bytes = self.bytes[start..start + UNIFORM_SIZE as usize].to_vec();
-            let viewport = [
-                site.size[0] as f32,
-                site.size[1] as f32,
-                site.origin[0],
-                site.origin[1],
-            ];
-            for (n, v) in viewport.into_iter().enumerate() {
-                let at = VIEWPORT_AT + n * 4;
-                bytes[at..at + 4].copy_from_slice(&v.to_ne_bytes());
-            }
-            bytes
-        });
-        let gpu = self.gpu(key, device);
-        gpu.add_format(device, site.format);
+        self.gpu(key, device).add_format(device, site.format);
+        let Some((_, gpu)) = &self.gpu else {
+            return;
+        };
         let (Some((_, uniforms, _)), Some((_, cells, _))) = (&gpu.uniforms, &gpu.cells) else {
             return;
         };
         let Some((_, pipeline)) = gpu.pipelines.iter().find(|(f, _)| *f == site.format) else {
             return;
         };
-        pass.set_pipeline(pipeline);
-        if let Some(bytes) = layered {
-            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("can placement"),
-                contents: &bytes,
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let group = uniform_group(device, &gpu.layout, &uniform);
-            pass.set_bind_group(0, &group, &[0]);
+        let (origin, size) = (site.origin, site.size);
+        let placement = if origin == [0.0; 2] && size == self.viewport {
+            uniforms
         } else {
-            pass.set_bind_group(0, uniforms, &[offset]);
-        }
+            // A whole cabinet of cans is in one layer when it reaches the page's faded edge, so
+            // the slots are written once for the layer: a buffer for each can takes longer than
+            // all the rest of the frame.
+            let known = self
+                .layers
+                .iter()
+                .position(|(o, s, _)| (*o, *s) == (origin, size));
+            let at = known.unwrap_or_else(|| {
+                let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("can placement in a layer"),
+                    contents: &in_layer(&self.bytes, gpu.stride as usize, origin, size),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let group = uniform_group(device, &gpu.layout, &buffer);
+                self.layers.push((origin, size, group));
+                self.layers.len() - 1
+            });
+            &self.layers[at].2
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, placement, &[offset]);
         pass.set_bind_group(1, cells, &[]);
         pass.draw(0..4, 0..1);
     }
+}
+
+/// A frame's uniform slots, `stride` bytes apart, as the cans in a layer need them: placed in
+/// that layer's target, which starts at `origin` in the window, instead of in the frame's.
+fn in_layer(slots: &[u8], stride: usize, origin: [f32; 2], size: [u32; 2]) -> Vec<u8> {
+    let mut slots = slots.to_vec();
+    let viewport = [size[0] as f32, size[1] as f32, origin[0], origin[1]];
+    for slot in slots.chunks_exact_mut(stride) {
+        for (n, v) in viewport.into_iter().enumerate() {
+            let at = VIEWPORT_AT + n * 4;
+            slot[at..at + 4].copy_from_slice(&v.to_ne_bytes());
+        }
+    }
+    slots
 }
 
 /// Binds one can's slot of `buffer`, which the draw picks with its dynamic offset.
@@ -841,6 +881,21 @@ mod tests {
     }
 
     #[test]
+    fn a_layer_places_every_can_in_its_own_target_and_changes_nothing_else() {
+        let stride = 256;
+        let frame: Vec<u8> = (0..stride * 3).map(|n| (n % 251) as u8).collect();
+        let layer = in_layer(&frame, stride, [579.0, 234.0], [1402, 1206]);
+        assert_eq!(layer.len(), frame.len());
+        for (was, is) in frame.chunks(stride).zip(layer.chunks(stride)) {
+            let read = |at: usize| f32::from_ne_bytes(is[at..at + 4].try_into().unwrap());
+            let viewport = [0, 4, 8, 12].map(|n| read(VIEWPORT_AT + n));
+            assert_eq!(viewport, [1402.0, 1206.0, 579.0, 234.0]);
+            assert_eq!(was[..VIEWPORT_AT], is[..VIEWPORT_AT]);
+            assert_eq!(was[VIEWPORT_AT + 16..], is[VIEWPORT_AT + 16..]);
+        }
+    }
+
+    #[test]
     fn plain_cans_sway_and_rare_ones_turn_all_the_way() {
         for step in 0..400 {
             let (spin, _) = pose(Rarity::Uncommon, 0.0, step as f32 * 0.1);
@@ -856,7 +911,7 @@ mod tests {
         let at = |time| {
             let now = Now {
                 time,
-                since_turn: Some(0.4),
+                since_tip: Some(0.4),
                 ..Now::default()
             };
             placed(
@@ -879,6 +934,8 @@ mod tests {
         assert!(levered.lift > 0.9, "the tab is up");
         assert!(opening(0.2).depth == 0.0, "before the mouth gives");
 
+        assert!(opening(MOUTH_GIVES).depth < 1.0, "it is just giving");
+        assert!(opening(MOUTH_GIVES + 0.1).depth > 8.0);
         let open = opening(0.8);
         assert!(open.depth > 12.9, "the mouth is pushed in");
         assert!(open.lift < 0.2, "and the tab is pressed back down");
@@ -891,7 +948,7 @@ mod tests {
     fn only_the_large_can_opens_when_a_card_turns() {
         let now = Now {
             time: 5.0,
-            since_turn: Some(0.5),
+            since_tip: Some(0.5),
             ..Now::default()
         };
         let large = placed(data(Rarity::Rare, SHOWCASE), Hover::default(), &now);
@@ -911,7 +968,7 @@ mod tests {
                 clock: 3.0,
                 ..Spin::default()
             },
-            since_turn: Some(0.5),
+            since_tip: Some(0.5),
         };
         let at = placed(data(Rarity::Rare, SHOWCASE), Hover::default(), &now);
         let turns = at.spin / std::f32::consts::TAU;
