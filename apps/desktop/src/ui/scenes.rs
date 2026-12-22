@@ -329,6 +329,7 @@ pub const SCENES: &[Scene] = &[
     ("streams-live", streams_live),
     ("streams-live-hidden", streams_live_hidden),
     ("streams-live-one", streams_live_one),
+    ("stream-playing", stream_playing),
     ("watching-hide-unjoined", watching_hide_unjoined),
     ("watching-hide-unjoined-hover", watching_hide_unjoined_hover),
     ("watching-two-hide-unjoined", watching_two_hide_unjoined),
@@ -5073,6 +5074,36 @@ fn evening_watching(s: &mut App) {
     }];
 }
 
+/// The evening with the stream on the stage playing: a made-up 1080p picture that moves 30 times
+/// a second, the way a decoder hands its own over. For measuring what a running stream costs the
+/// window (see docs/streaming.md); a still shows its first picture.
+fn stream_playing(s: &mut App) {
+    evening_watching(s);
+    let streaming = &s.server().streaming;
+    let Some(watched) = streaming.watches().next() else {
+        return;
+    };
+    let surface = streaming.surfaces.get(watched.slot).clone();
+    let generation = watched.generation;
+    let pictures = std::array::from_fn::<_, 4, _>(crate::streaming::moving_picture);
+    let mut show = {
+        let mut next = pictures.into_iter().cycle();
+        move || surface.publish_planes(generation, (1920, 1080), next.next().unwrap(), 0.0)
+    };
+    show();
+    if !super::headless() {
+        std::thread::spawn(move || {
+            let mut due = std::time::Instant::now();
+            loop {
+                due += std::time::Duration::from_nanos(1_000_000_000 / 30);
+                std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+                show();
+            }
+        });
+    }
+    s.server_mut().streaming.sync_frame();
+}
+
 /// The same while you talk, with your microphone's level showing.
 fn evening_talking(s: &mut App) {
     evening_watching(s);
@@ -9169,6 +9200,38 @@ mod tests {
             );
             assert!(rt.state.ui.chat_back, "newer lines wait below");
         }
+    }
+
+    #[test]
+    fn lines_that_come_in_while_you_read_back_wait_under_a_control_that_jumps_to_them() {
+        let mut rt = runtime(chat_earlier, (1400.0, 900.0));
+        rt.state.ui.chat_reveal = None;
+        settle(&mut rt);
+        assert_eq!(rt.scroll_at_bottom("chat-scroll"), Some(true));
+        rt.update(|_, tx| tx.scroll_to_instant("chat-scroll", 0.0, 400.0));
+        settle(&mut rt);
+        assert!(rt.state.ui.chat_back);
+        assert!(rt.find("chat-fresh").is_none(), "nothing new yet");
+
+        let id = rt.state.active.unwrap();
+        for text in ["pull now", "that was close"] {
+            let event = crate::tests::chat_event(chat::Scope::Channel, "Theo", text, false);
+            deliver(&mut rt, crate::Message::Backend(id, event));
+            settle(&mut rt);
+        }
+        assert_eq!(
+            rt.scroll_at_bottom("chat-scroll"),
+            Some(false),
+            "left alone"
+        );
+        assert!(rt.find("chat-fresh").is_some());
+
+        click(&mut rt, "chat-fresh");
+        settle(&mut rt);
+        settle(&mut rt);
+        assert_eq!(rt.scroll_at_bottom("chat-scroll"), Some(true));
+        assert!(rt.find("chat-fresh").is_none());
+        assert!(!rt.state.ui.chat_back);
     }
 
     #[test]

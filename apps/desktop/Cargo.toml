@@ -23,21 +23,14 @@ global-hotkey = "0.11"
 # Update checks and downloads. TLS through rustls on ring: no extra C toolchain on any platform.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
 # native-file-dialog: the system's own picker, for the files sent in chat.
-rune = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92", features = ["native-file-dialog"] }
-rune-fx = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "5a46d97f3f24d902425a96113798dfad66c4494f", features = ["native-file-dialog"] }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "5a46d97f3f24d902425a96113798dfad66c4494f" }
 # Markdown, and rune-kit's code highlighter (80 lexers): files sent in chat show rendered
 # Markdown and coloured code (src/chat_preview.rs).
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92", default-features = false, features = ["markdown", "syntax"] }
-# Pictures sent in chat, decoded to thumbnails off the window's thread. The version and formats
-# rune-image already builds.
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "5a46d97f3f24d902425a96113798dfad66c4494f", default-features = false, features = ["markdown", "menu", "syntax"] }
+# Pictures sent in chat, decoded to thumbnails off the window's thread.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
-# The video compositor and rune-fx need wgpu's types; the same version and features Rune already builds.
-# Cargo.lock holds wgpu, wgpu-core, wgpu-types and wgpu-naga-bridge at 30.0.1, the release Rune's
-# own lock file and its patched wgpu-hal and naga are on; after `cargo update`, put them back with
-# `cargo update -p <crate> --precise 30.0.1`, and the wgpu-core-deps-* crates on the versions
-# Rune's lock file has (30.0.1; wgpu-core-deps-emscripten 30.0.2).
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
-rubato = { version = "5.0.1", default-features = false }
+rubato = { version = "5.1", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -45,7 +38,7 @@ sha2 = "0.11"
 # The Monster page's card rolls; the version the tree already builds.
 getrandom = "0.4"
 flexspeak-api = { path = "../../packages/api" }
-sysinfo = { version = "0.40.3", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -65,10 +58,6 @@ base64 = "0.23"
 nnnoiseless = { version = "0.5.2", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
-# The tray icon's SVG renderer. Keep it on the version Rune builds (its root Cargo.toml),
-# so the tree carries one resvg/usvg/tiny-skia, not two (on Linux, Rune's sctk-adwaita still
-# brings an older tiny-skia of its own).
-resvg = { version = "0.50", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
@@ -80,23 +69,23 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSError", "NSString"] }
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 # The menu bar icon (src/tray.rs). Windows uses Rune's own tray.
-tray-icon = { version = "0.26.1", default-features = false }
+tray-icon = { version = "0.28", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-libwebrtc = "=0.5.0"
+libwebrtc = "=0.5.2"
 # Named only to switch off libaom's software AV1 encoder: AV1 is then offered only
 # when a hardware encoder (NVENC) provides it, and sharing otherwise stays on VP8.
-webrtc-sys = { version = "=0.4.0", features = ["no-software-av1-encoder"] }
+webrtc-sys = { version = "=0.4.2", features = ["no-software-av1-encoder"] }
 
 [target.'cfg(windows)'.dependencies]
 # Experimental fast capture (src/streaming/wgc.rs): Windows Graphics Capture and the D3D11
 # video processor. Also shared system audio without the app's own sound
 # (src/streaming/process_audio.rs), and telling the taskbar about full screen
-# (src/window_place.rs). The same version Rune, wgpu and cpal already build.
-windows = { version = "0.62", features = ["Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture", "Win32_UI_Shell"] }
+# (src/window_place.rs).
+windows = { version = "0.101", features = ["Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture", "Win32_UI_Shell"] }
 # Named for `#[implement]`, which expands to paths in it (process_audio's completion handler).
-windows-core = "0.62"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Com", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-core = "0.101"
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Com", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 cc = "1"

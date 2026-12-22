@@ -17,9 +17,9 @@ description = "Copies the latest Flexspeak release from GitHub to the update mir
 # already, and the bytes checked are exactly the bytes sent.
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 # SHA-256 of every file, from the same library that does ureq's TLS, so it adds no code.
-aws-lc-rs = "1.19.0"
+aws-lc-rs = "1.20.0"
 # GitHub's release JSON, read as untyped values: only a few fields are used, each checked.
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 
 [profile.release]
 strip = "debuginfo"

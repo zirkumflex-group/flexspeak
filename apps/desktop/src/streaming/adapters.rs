@@ -9,6 +9,11 @@
 //!
 //! Only an adapter with no gateway counts: a Hyper-V switch bridged to the network card
 //! carries the computer's own connection, and its candidates stay.
+// Linux neither watches nor shares.
+#![cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", target_os = "ios")),
+    allow(dead_code)
+)]
 
 use std::{
     net::IpAddr,

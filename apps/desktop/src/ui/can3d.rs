@@ -10,10 +10,10 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use rune::compose::{DeviceKey, Frame};
+use rune::gpu::{self, util::DeviceExt};
 use rune::render::{EffectSite, KIND_EFFECT};
 use rune::{Drag, Phase};
 use rune_fx::rgb;
-use wgpu::util::DeviceExt;
 
 use crate::App;
 use crate::monster::{self, FLAVOURS, Rarity};
@@ -303,54 +303,54 @@ const CELLS: f32 = 72.0;
 /// How wide a shelf of traced cans is in `cells` before the next starts below it.
 const SHELF: u32 = 2048;
 /// Traced cells: a colour, and whether the cell is drawn, kept exactly.
-const CELLS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+const CELLS_FORMAT: gpu::TextureFormat = gpu::TextureFormat::Rgba32Float;
 
 struct Gpu {
-    layout: wgpu::BindGroupLayout,
-    cells_layout: wgpu::BindGroupLayout,
-    shader: wgpu::ShaderModule,
-    pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    layout: gpu::BindGroupLayout,
+    cells_layout: gpu::BindGroupLayout,
+    shader: gpu::ShaderModule,
+    pipelines: Vec<(gpu::TextureFormat, gpu::RenderPipeline)>,
     /// Traces every cell of a can into `cells`.
-    trace: wgpu::RenderPipeline,
+    trace: gpu::RenderPipeline,
     /// Bytes from one can's uniform slot to the next, as the device aligns dynamic offsets.
     stride: u64,
     /// Every can's uniforms this frame, a slot each, and how many slots it holds.
-    uniforms: Option<(wgpu::Buffer, wgpu::BindGroup, u64)>,
+    uniforms: Option<(gpu::Buffer, gpu::BindGroup, u64)>,
     /// Every can's traced cells this frame, and its size.
-    cells: Option<(wgpu::TextureView, wgpu::BindGroup, [u32; 2])>,
+    cells: Option<(gpu::TextureView, gpu::BindGroup, [u32; 2])>,
 }
 
 impl Gpu {
-    fn new(device: &wgpu::Device) -> Gpu {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    fn new(device: &gpu::Device) -> Gpu {
+        let layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
             label: Some("can"),
-            entries: &[wgpu::BindGroupLayoutEntry {
+            entries: &[gpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
+                visibility: gpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: gpu::BindingType::Buffer {
+                    ty: gpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(UNIFORM_SIZE),
+                    min_binding_size: gpu::BufferSize::new(UNIFORM_SIZE),
                 },
                 count: None,
             }],
         });
-        let cells_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let cells_layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
             label: Some("can cells"),
-            entries: &[wgpu::BindGroupLayoutEntry {
+            entries: &[gpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
+                visibility: gpu::ShaderStages::FRAGMENT,
+                ty: gpu::BindingType::Texture {
+                    sample_type: gpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: gpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
                 count: None,
             }],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = device.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("can"),
-            source: wgpu::ShaderSource::Wgsl(
+            source: gpu::ShaderSource::Wgsl(
                 format!(
                     "{}\n{}",
                     rune::render::CLIP_WGSL,
@@ -359,34 +359,34 @@ impl Gpu {
                 .into(),
             ),
         });
-        let trace_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let trace_layout = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
             label: Some("can cells"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let trace = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let trace = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
             label: Some("can cells"),
             layout: Some(&trace_layout),
-            vertex: wgpu::VertexState {
+            vertex: gpu::VertexState {
                 module: &shader,
                 entry_point: Some("cover"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
+            primitive: gpu::PrimitiveState {
+                topology: gpu::PrimitiveTopology::TriangleStrip,
                 ..Default::default()
             },
             depth_stencil: None,
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(gpu::FragmentState {
                 module: &shader,
                 entry_point: Some("trace"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
+                targets: &[Some(gpu::ColorTargetState {
                     format: CELLS_FORMAT,
                     blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: gpu::ColorWrites::ALL,
                 })],
             }),
             multiview_mask: None,
@@ -399,45 +399,45 @@ impl Gpu {
             shader,
             pipelines: Vec::new(),
             trace,
-            stride: wgpu::util::align_to(UNIFORM_SIZE, align),
+            stride: UNIFORM_SIZE.next_multiple_of(align),
             uniforms: None,
             cells: None,
         }
     }
 
     /// Builds the pipeline that draws cans into targets of `format`, unless it's built.
-    fn add_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    fn add_format(&mut self, device: &gpu::Device, format: gpu::TextureFormat) {
         if self.pipelines.iter().any(|(f, _)| *f == format) {
             return;
         }
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
             label: Some("can"),
             bind_group_layouts: &[Some(&self.layout), Some(&self.cells_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
             label: Some("can"),
             layout: Some(&layout),
-            vertex: wgpu::VertexState {
+            vertex: gpu::VertexState {
                 module: &self.shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
+            primitive: gpu::PrimitiveState {
+                topology: gpu::PrimitiveTopology::TriangleStrip,
                 ..Default::default()
             },
             depth_stencil: None,
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(gpu::FragmentState {
                 module: &self.shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
+                targets: &[Some(gpu::ColorTargetState {
                     format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    blend: Some(gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: gpu::ColorWrites::ALL,
                 })],
             }),
             multiview_mask: None,
@@ -452,7 +452,7 @@ impl Gpu {
 pub struct Warm(Gpu);
 
 /// Builds what drawing cans takes on `device`, with a pipeline for each of `formats`.
-pub fn warm(device: &wgpu::Device, formats: &[wgpu::TextureFormat]) -> Warm {
+pub fn warm(device: &gpu::Device, formats: &[gpu::TextureFormat]) -> Warm {
     let mut gpu = Gpu::new(device);
     for &format in formats {
         gpu.add_format(device, format);
@@ -487,7 +487,7 @@ pub struct Cans {
     viewport: [u32; 2],
     /// The same slots for each isolated layer this frame drew a can in, by where the layer is
     /// and how large.
-    layers: Vec<([f32; 2], [u32; 2], wgpu::BindGroup)>,
+    layers: Vec<([f32; 2], [u32; 2], gpu::BindGroup)>,
 }
 
 /// What the frame's cans need from it.
@@ -700,10 +700,10 @@ impl Cans {
             .is_none_or(|(_, _, slots)| *slots < count)
         {
             let slots = count.next_power_of_two();
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            let buffer = device.create_buffer(&gpu::BufferDescriptor {
                 label: Some("can placement"),
                 size: slots * stride,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                usage: gpu::BufferUsages::UNIFORM | gpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let group = uniform_group(device, &gpu.layout, &buffer);
@@ -718,28 +718,27 @@ impl Cans {
             let had = gpu.cells.as_ref().map_or([0; 2], |(_, _, had)| *had);
             let grown = |had: u32, need: u32| had.max(need.next_multiple_of(256)).min(limit);
             let size = [grown(had[0], size[0]), grown(had[1], size[1])];
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
+            let texture = device.create_texture(&gpu::TextureDescriptor {
                 label: Some("can cells"),
-                size: wgpu::Extent3d {
+                size: gpu::Extent3d {
                     width: size[0],
                     height: size[1],
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: gpu::TextureDimension::D2,
                 format: CELLS_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             let view = texture.create_view(&Default::default());
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let group = device.create_bind_group(&gpu::BindGroupDescriptor {
                 label: Some("can cells"),
                 layout: &gpu.cells_layout,
-                entries: &[wgpu::BindGroupEntry {
+                entries: &[gpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
+                    resource: gpu::BindingResource::TextureView(&view),
                 }],
             });
             gpu.cells = Some((view, group, size));
@@ -748,15 +747,15 @@ impl Cans {
             return;
         };
         f.queue.write_buffer(buffer, 0, &self.bytes);
-        let mut pass = f.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = f.encoder.begin_render_pass(&gpu::RenderPassDescriptor {
             label: Some("can cells"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(gpu::RenderPassColorAttachment {
                 view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
+                ops: gpu::Operations {
+                    load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT),
+                    store: gpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: None,
@@ -773,7 +772,7 @@ impl Cans {
         }
     }
 
-    fn gpu(&mut self, key: DeviceKey, device: &wgpu::Device) -> &mut Gpu {
+    fn gpu(&mut self, key: DeviceKey, device: &gpu::Device) -> &mut Gpu {
         if self.gpu.as_ref().is_none_or(|(k, _)| *k != key) {
             self.gpu = Some((key, Gpu::new(device)));
         }
@@ -783,8 +782,8 @@ impl Cans {
     pub fn draw(
         &mut self,
         key: DeviceKey,
-        device: &wgpu::Device,
-        pass: &mut wgpu::RenderPass<'_>,
+        device: &gpu::Device,
+        pass: &mut gpu::RenderPass<'_>,
         site: &EffectSite<'_>,
     ) {
         if site.mark & 0xff != CAN {
@@ -820,10 +819,10 @@ impl Cans {
                 .iter()
                 .position(|(o, s, _)| (*o, *s) == (origin, size));
             let at = known.unwrap_or_else(|| {
-                let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                let buffer = device.create_buffer_init(&gpu::util::BufferInitDescriptor {
                     label: Some("can placement in a layer"),
                     contents: &in_layer(&self.bytes, gpu.stride as usize, origin, size),
-                    usage: wgpu::BufferUsages::UNIFORM,
+                    usage: gpu::BufferUsages::UNIFORM,
                 });
                 let group = uniform_group(device, &gpu.layout, &buffer);
                 self.layers.push((origin, size, group));
@@ -854,19 +853,19 @@ fn in_layer(slots: &[u8], stride: usize, origin: [f32; 2], size: [u32; 2]) -> Ve
 
 /// Binds one can's slot of `buffer`, which the draw picks with its dynamic offset.
 fn uniform_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    buffer: &wgpu::Buffer,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
+    device: &gpu::Device,
+    layout: &gpu::BindGroupLayout,
+    buffer: &gpu::Buffer,
+) -> gpu::BindGroup {
+    device.create_bind_group(&gpu::BindGroupDescriptor {
         label: Some("can"),
         layout,
-        entries: &[wgpu::BindGroupEntry {
+        entries: &[gpu::BindGroupEntry {
             binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            resource: gpu::BindingResource::Buffer(gpu::BufferBinding {
                 buffer,
                 offset: 0,
-                size: wgpu::BufferSize::new(UNIFORM_SIZE),
+                size: gpu::BufferSize::new(UNIFORM_SIZE),
             }),
         }],
     })

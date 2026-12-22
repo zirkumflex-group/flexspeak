@@ -12,8 +12,8 @@
 //!   has already finished. When none is finished yet the tick sends nothing new, and the
 //!   video source repeats the last picture. Nothing ever waits.
 //!
-//! Frames reach WebRTC as I420, exactly as from the standard capture, so both encoders
-//! (NVENC AV1 and VP8) are unaffected.
+//! Frames reach WebRTC as NV12 when NVENC takes them, and as I420, exactly as from the
+//! standard capture, for VP8.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use libwebrtc::{
@@ -244,7 +244,7 @@ impl Capture {
             // Half a tick: a whole one, rounded up to the screen's refresh, would make
             // Windows skip a tick's frame now and then.
             let _ = session.SetMinUpdateInterval(TimeSpan {
-                Duration: (frame_interval.as_nanos() / 200) as i64,
+                duration: (frame_interval.as_nanos() / 200) as i64,
             });
             session.StartCapture()?;
             Ok(Self {
@@ -281,7 +281,7 @@ impl Capture {
         }
         // As at the start: half a tick.
         let _ = self.session.SetMinUpdateInterval(TimeSpan {
-            Duration: (frame_interval.as_nanos() / 200) as i64,
+            duration: (frame_interval.as_nanos() / 200) as i64,
         });
         Ok(())
     }

@@ -2461,12 +2461,7 @@ fn tile(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f32) -
             .children(overlay);
         return right_click(frame, StreamMenu::Stream(id));
     }
-    let edge = if receiving {
-        t.hairline
-    } else {
-        t.fair.alpha(0.4)
-    };
-    let mut frame = tile_frame(t, &id, edge, video);
+    let mut frame = tile_frame(t, &id, video);
     if drag.is_some_and(|drag| drag.id == id) {
         frame = frame.opacity(0.45);
     }
@@ -2550,8 +2545,9 @@ fn tile(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f32) -
 }
 
 /// The box around a stream's picture. A preview and its watched tile share the key, so pressing
-/// Watch keeps the box and swaps what is in it.
-fn tile_frame(t: &Theme, id: &str, edge: Color, video: El) -> El {
+/// Watch keeps the box and swaps what is in it. No border: it would lie over the picture's
+/// outermost pixels, where a shared screen has its window buttons and clock.
+fn tile_frame(t: &Theme, id: &str, video: El) -> El {
     col()
         .key(format!("tile-{id}"))
         .grow(1.0)
@@ -2559,7 +2555,6 @@ fn tile_frame(t: &Theme, id: &str, edge: Color, video: El) -> El {
         .min_h(0.0)
         .radius(radius::CARD)
         .fill(t.surface)
-        .border(1.0, edge)
         .clip_rounded(radius::CARD)
         .transition(Transition::opacity().combined(Transition::scale(0.98)))
         .motion(motion::SETTLE)
@@ -2656,10 +2651,7 @@ fn preview(s: &App, t: &Theme, stream: &streaming::StreamInfo, supported: bool, 
                     .min_w(0.0),
             );
         let offer = col().gap(8.0).center().min_w(0.0).child(name).child(watch);
-        return right_click(
-            tile_frame(t, &stream.id, t.hairline, video.child(offer)),
-            menu,
-        );
+        return right_click(tile_frame(t, &stream.id, video.child(offer)), menu);
     }
     let viewers = match stream.viewers {
         1 => "1 viewer".to_owned(),
@@ -2722,10 +2714,7 @@ fn preview(s: &App, t: &Theme, stream: &streaming::StreamInfo, supported: bool, 
                 ),
         )
         .child(watch);
-    right_click(
-        tile_frame(t, &stream.id, t.hairline, video.child(offer)),
-        menu,
-    )
+    right_click(tile_frame(t, &stream.id, video.child(offer)), menu)
 }
 
 /// A stream's volume slider: up to 300%. Each stream has its own, and each streamer's streams

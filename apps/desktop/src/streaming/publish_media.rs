@@ -198,6 +198,7 @@ mod native {
     };
     use super::*;
     use crate::audio::{self, RateConverter};
+    use crate::streaming::PlaneData;
     use anyhow::{Context, anyhow, bail, ensure};
     use cpal::{
         FromSample, Sample, SampleFormat, SizedSample,
@@ -228,7 +229,7 @@ mod native {
         rtp_parameters::{DegradationPreference, RtpCodecCapability},
         rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit},
         session_description::{SdpType, SessionDescription},
-        video_frame::{BoxVideoFrame, I420Buffer, VideoFrame, VideoRotation},
+        video_frame::{BoxVideoBuffer, I420Buffer, VideoBuffer, VideoFrame, VideoRotation},
         video_source::{VideoResolution, native::NativeVideoSource},
         video_track::RtcVideoTrack,
     };
@@ -964,15 +965,35 @@ mod native {
     /// picture you only glance at, and leaves the encoder its time.
     const PREVIEW_FRAME: Duration = Duration::from_millis(33);
 
-    /// A picture sent to viewers, shared with your own preview: an I420 picture is the same
-    /// buffer, not a copy.
-    struct Mirror(I420Buffer);
+    /// A picture sent to viewers, shared with your own preview rather than copied.
+    #[derive(Clone)]
+    struct Shared(Arc<BoxVideoBuffer>);
 
-    impl crate::streaming::Planes for Mirror {
-        fn planes(&self) -> [(&[u8], usize); 3] {
-            let (y, u, v) = self.0.data();
-            let (sy, su, sv) = self.0.strides();
-            [(y, sy as usize), (u, su as usize), (v, sv as usize)]
+    impl Shared {
+        /// Both captures make I420 or NV12, which is what the preview can draw.
+        fn new(buffer: BoxVideoBuffer) -> Self {
+            debug_assert!(buffer.as_i420().is_some() || buffer.as_nv12().is_some());
+            Self(Arc::new(buffer))
+        }
+    }
+
+    impl AsRef<dyn VideoBuffer> for Shared {
+        fn as_ref(&self) -> &(dyn VideoBuffer + 'static) {
+            &**self.0
+        }
+    }
+
+    impl crate::streaming::Planes for Shared {
+        fn planes(&self) -> PlaneData<'_> {
+            if let Some(buffer) = self.0.as_nv12() {
+                let (y, uv) = buffer.data();
+                let (sy, suv) = buffer.strides();
+                return PlaneData::Nv12([(y, sy as usize), (uv, suv as usize)]);
+            }
+            let buffer = self.0.as_i420().expect("Shared holds I420 or NV12");
+            let (y, u, v) = buffer.data();
+            let (sy, su, sv) = buffer.strides();
+            PlaneData::I420([(y, sy as usize), (u, su as usize), (v, sv as usize)])
         }
     }
 
@@ -981,12 +1002,26 @@ mod native {
         surface: Arc<crate::streaming::Surface>,
         generation: u64,
         last: Option<Instant>,
+        /// Whether there may be a picture it hasn't had. A screen that doesn't change is sent
+        /// again and again, and the window isn't drawn again for that.
+        behind: bool,
     }
 
     impl Preview {
+        fn new(surface: Arc<crate::streaming::Surface>, generation: u64) -> Self {
+            Self {
+                surface,
+                generation,
+                last: None,
+                behind: true,
+            }
+        }
         /// Whether the next picture should be shown: often while it is drawn, once a second
         /// while it is tucked away, so its shape still reaches the window.
         fn due(&mut self) -> bool {
+            if !self.behind {
+                return false;
+            }
             let gap = if self.surface.shown() {
                 PREVIEW_FRAME
             } else {
@@ -996,13 +1031,13 @@ mod native {
                 return false;
             }
             self.last = Some(Instant::now());
+            self.behind = false;
             true
         }
-        fn show(&self, picture: I420Buffer) {
-            use libwebrtc::video_frame::VideoBuffer;
-            let size = (picture.width(), picture.height());
+        fn show(&self, picture: &Shared) {
+            let size = (picture.0.width(), picture.0.height());
             self.surface
-                .publish_planes(self.generation, size, Arc::new(Mirror(picture)), 0.0);
+                .publish_planes(self.generation, size, Arc::new(picture.clone()), 0.0);
         }
     }
     /// A finished signaling step of one viewer.
@@ -1406,7 +1441,7 @@ mod native {
         // but encoders expect one every tick (a viewer who joins needs one to start from),
         // so it is sent again until a newer one arrives, as the standard capture does.
         #[cfg(target_os = "windows")]
-        let mut fast_frame: Option<BoxVideoFrame> = None;
+        let mut fast_frame: Option<VideoFrame<Shared>> = None;
         #[cfg(target_os = "macos")]
         let fast_started = false;
         #[cfg(not(target_os = "ios"))]
@@ -1534,7 +1569,7 @@ mod native {
                                 }
                             },
                             Input::Preview(next) => {
-                                preview = next.map(|(surface, generation)| Preview { surface, generation, last: None });
+                                preview = next.map(|(surface, generation)| Preview::new(surface, generation));
                             },
                             Input::Signal(id,input) => {
                                 if let Some(Err(error)) = peers.get_mut(&id).map(|peer| signal(peer,id,input,&mut negotiating)) {
@@ -1594,7 +1629,10 @@ mod native {
                         #[cfg(target_os = "windows")]
                         if let Some(running) = &mut fast {
                             match running.poll() {
-                                Ok(Some(buffer)) => fast_frame = Some(VideoFrame::new(VideoRotation::VideoRotation0,buffer)),
+                                Ok(Some(buffer)) => {
+                                    fast_frame = Some(VideoFrame::new(VideoRotation::VideoRotation0,Shared::new(buffer)));
+                                    if let Some(preview) = &mut preview { preview.behind = true; }
+                                },
                                 Ok(None) => {},
                                 // The screen or window itself is gone: nothing else can capture it.
                                 Err(error) if running.closed() => return Err(error),
@@ -1607,13 +1645,16 @@ mod native {
                             if let Some(frame) = &mut fast_frame {
                                 frame.timestamp_us = start.elapsed().as_micros() as i64;
                                 video.capture_frame(frame); last_video = Instant::now(); frames += 1;
-                                // NV12 for the hardware encoder is converted for the preview alone.
-                                if let Some(preview) = preview.as_mut() && preview.due() { preview.show(frame.buffer.to_i420()); }
+                                if let Some(preview) = preview.as_mut() && preview.due() { preview.show(&frame.buffer); }
                                 if frames == 1 { emit(events,Output::Ready { fast_capture: true, hardware_av1 })?; }
                             }
                         }
                         if let Some(buffer) = latest.lock().unwrap().take() {
-                            if let Some(preview) = preview.as_mut() && preview.due() { preview.show(libwebrtc::video_frame::native::VideoFrameBufferExt::to_i420(&buffer)); }
+                            let buffer = Shared::new(Box::new(buffer));
+                            if let Some(preview) = preview.as_mut() {
+                                preview.behind = true;
+                                if preview.due() { preview.show(&buffer); }
+                            }
                             let mut frame = VideoFrame::new(rotation(),buffer);
                             frame.timestamp_us = start.elapsed().as_micros() as i64;
                             video.capture_frame(&frame); last_video = Instant::now(); frames += 1;
@@ -1673,7 +1714,35 @@ mod native {
     mod tests {
         use super::*;
         use crate::streaming::{Surface, rtc};
-        use libwebrtc::video_frame::VideoBuffer;
+        use libwebrtc::video_frame::{NV12Buffer, VideoBuffer};
+
+        /// Sharing a still screen sends the same picture again and again, which must not draw
+        /// the window again; a picture that came too soon after the last still has to show.
+        #[test]
+        fn preview_shows_every_change_and_nothing_twice() {
+            let surface = Arc::new(Surface::default());
+            let mut preview = Preview::new(surface.clone(), surface.begin());
+            surface.set_shown(true);
+            assert!(preview.due(), "a new preview needs a picture");
+            assert!(!preview.due(), "the screen hasn't changed");
+            preview.last = None;
+            assert!(!preview.due(), "the screen still hasn't changed");
+            preview.behind = true;
+            assert!(preview.due());
+            preview.behind = true;
+            assert!(!preview.due(), "the last picture has only just been shown");
+            preview.last = Instant::now().checked_sub(PREVIEW_FRAME);
+            assert!(preview.due(), "the change shows once it is due");
+
+            let picture = Shared::new(Box::new(NV12Buffer::new(6, 4)));
+            preview.show(&picture);
+            let (frame, shown) = surface.picture().expect("a picture");
+            assert_eq!((frame.width, frame.height), (6, 4));
+            let PlaneData::Nv12([(y, sy), (uv, suv)]) = shown.planes() else {
+                panic!("the encoder's picture is shown as it is");
+            };
+            assert!(y.len() >= sy * 3 + 6 && uv.len() >= suv + 6);
+        }
 
         /// The quick check runs every 15 seconds for as long as the app is open, so it must
         /// leave nothing behind. Ignored: it reads this computer's real screens and windows.

@@ -43,11 +43,8 @@ use tracing_subscriber::{
 const FORMAT: u32 = 1;
 /// What the file gets normally.
 const NORMAL: &str = "warn,flexspeak=info,ts_bookkeeping=error";
-/// What the file gets with debug logging on. The GPU and font crates stay at warnings: their
-/// information is per frame or per glyph and says nothing about a session.
+/// What the file gets with debug logging on.
 const DEBUG: &str = "info,flexspeak=debug,tsclientlib=info,tsproto=info,\
-                     wgpu=warn,wgpu_core=warn,wgpu_hal=warn,naga=warn,\
-                     cosmic_text=warn,parley=warn,fontique=warn,rune=info,\
                      ts_bookkeeping=error";
 /// What a terminal gets, where there is one.
 const TERMINAL: &str = "flexspeak=info,tsclientlib=warn,tsproto=warn";

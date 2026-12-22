@@ -32,10 +32,10 @@ getrandom = "0.4"
 libc = "0.2"
 nnnoiseless = { version = "0.5.2", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
-rubato = { version = "5.0.1", default-features = false }
+rubato = { version = "5.1", default-features = false }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "749cd89d748ebbf8c4bf5a256b8e93970e387d92" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "5a46d97f3f24d902425a96113798dfad66c4494f" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -47,11 +47,11 @@ tsproto-packets = { git = "https://github.com/ReSpeak/tsclientlib", rev = "ee3bc
 tsproto-types = { git = "https://github.com/ReSpeak/tsclientlib", rev = "ee3bc6f45a7137db7793ba5593a321df400d53e5" }
 
 [target.'cfg(target_os = "ios")'.dependencies]
-libwebrtc = "=0.5.0"
+libwebrtc = "=0.5.2"
 # Named only to switch off libaom's software AV1 encoder, as on desktop.
-webrtc-sys = { version = "=0.4.0", features = ["no-software-av1-encoder"] }
+webrtc-sys = { version = "=0.4.2", features = ["no-software-av1-encoder"] }
 
 # `cargo check -p flexspeak-ios` on a desktop computer compiles the parts of the session that an
 # iPhone leaves out.
 [target.'cfg(not(target_os = "ios"))'.dependencies]
-sysinfo = { version = "0.40.3", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }

@@ -10,6 +10,7 @@ use std::thread::JoinHandle;
 
 use rune::El;
 use rune::compose::{Compositor, DeviceKey, Frame};
+use rune::gpu;
 use rune::render::{EffectPhase, EffectSite, KIND_EFFECT};
 use rune_fx::{
     AuroraParams, ElectricParams, FireParams, FireStyle, Fx, FxBlend, FxFrame, FxLayer, FxOptions,
@@ -412,7 +413,7 @@ fn layer_blend(mark: u32) -> FxBlend {
     }
 }
 
-fn new_renderer(device: &wgpu::Device, format: wgpu::TextureFormat) -> FxRenderer {
+fn new_renderer(device: &gpu::Device, format: gpu::TextureFormat) -> FxRenderer {
     FxRenderer::new(device, format, FxOptions { dither: true })
 }
 
@@ -437,9 +438,9 @@ struct Warming {
 /// into `layer` (Rune's `layer_format`: 8-bit on an SDR window, `Rgba16Float` on HDR), and
 /// `set_srgb_blend` moves the target to the other sRGB variant of `format`, as `prepare` does.
 fn build_ahead(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
-    layer: wgpu::TextureFormat,
+    device: &gpu::Device,
+    format: gpu::TextureFormat,
+    layer: gpu::TextureFormat,
     srgb: bool,
     built: &Sender<Built>,
 ) {
@@ -500,10 +501,15 @@ pub struct Effects {
 impl Effects {
     /// Starts building the card shaders for this frame's device, and takes each part once it's
     /// built. A window never waits for them: opened in its first seconds, the Monster page shows
-    /// at once and its cards fill in, where waiting held the whole window still.
+    /// at once and its cards fill in, where waiting held the whole window still. Someone who
+    /// never used the page gets them when it opens, on its sign-in step: they take half a second
+    /// of processor time and 7 MB.
     fn warm(&mut self, f: &Frame<'_, App>) -> Ready {
         let key = f.device_key();
-        if self.warmed_for != Some(key) {
+        let opened = f.rt.state.tab == crate::Tab::Monster;
+        let shown = cards_shown(f);
+        let wanted = shown || opened || f.rt.state.monster.used_before;
+        if wanted && self.warmed_for != Some(key) {
             self.warmed_for = Some(key);
             self.warming = None;
             let (device, format, srgb) = (f.device.clone(), f.format, f.srgb_blend());
@@ -536,8 +542,7 @@ impl Effects {
                 waiting: false,
             };
         };
-        let shown = cards_shown(f);
-        if shown {
+        if shown || opened {
             // Full when it was already told.
             let _ = warming.start.try_send(());
         }

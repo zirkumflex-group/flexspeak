@@ -635,7 +635,10 @@ pub(super) fn saved_tile(title: &str) -> El {
         .a11y_hidden()
 }
 
-const ENTRANCE: &[rune::Beat] = &[rune::Beat::new(0.0).opacity(0.0), rune::Beat::new(0.25)];
+/// The saved servers' fade-in. It starts just above nothing: a press lands where the last painted
+/// frame had something to press, and a sequence that starts at zero paints nothing there until
+/// the pointer moves, so a tap right after the start would be lost.
+const ENTRANCE: &[rune::Beat] = &[rune::Beat::new(0.0).opacity(0.01), rune::Beat::new(0.25)];
 
 const RAIL_TILE: f32 = 44.0;
 /// The rail's width: the tile with `INSET` either side, as wide as the gap between the cards.
