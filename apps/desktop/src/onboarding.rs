@@ -25,15 +25,28 @@ impl Step {
     pub fn index(self) -> usize {
         Self::ALL.iter().position(|step| *step == self).unwrap()
     }
+    /// The step's name in the row of steps.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Username => "Nickname",
+            Self::Server => "Server",
+            Self::Permissions => "Permissions",
+            Self::Devices => "Audio",
+            Self::Chat => "Chat",
+            Self::Hotkeys => "Shortcuts",
+            Self::Account => "Account",
+        }
+    }
+    /// What the step asks, over its fields.
     pub fn title(self) -> &'static str {
         match self {
-            Self::Username => "Your nickname",
-            Self::Server => "Your server",
-            Self::Permissions => "Permissions",
-            Self::Devices => "Your audio devices",
-            Self::Chat => "Your chat",
-            Self::Hotkeys => "Your shortcuts",
-            Self::Account => "Your account",
+            Self::Username => "What should people call you?",
+            Self::Server => "Which server do you use?",
+            Self::Permissions => "What may Flexspeak use?",
+            Self::Devices => "What do you talk and listen with?",
+            Self::Chat => "How should chat look?",
+            Self::Hotkeys => "Which keys mute and deafen you?",
+            Self::Account => "Do you want an account?",
         }
     }
     pub fn next(self) -> Option<Self> {

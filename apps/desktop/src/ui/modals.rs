@@ -3,12 +3,15 @@
 //! presses the default button. Problems never open one; they go to the notice strip.
 
 use rune::{El, col, el, icon, row, text};
-use rune_kit::{Checkbox, Dialog, Kit, SegmentedControl};
+use rune_kit::{Checkbox, Dialog, Kit};
 
 use super::UserVolumeTarget;
 use super::icons;
 use super::theme::{Theme, size, ty};
-use super::widgets::{Range, Variant, button, error_text, faint, field, muted, slider_with_home};
+use super::widgets::{
+    Range, Variant, button, choice_of_words, error_text, faint, field, flush_start, muted,
+    slider_with_home, with_figure,
+};
 use crate::client::Moderation;
 use crate::monster::{FLAVOURS, Flavour};
 use crate::{App, Message, ModerationDraft, Poke, ServerPasswordPrompt};
@@ -22,9 +25,8 @@ fn install(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, offer: &crate::inst
         .gap(12.0)
         .child(
             text(
-                "This copy of Flexspeak runs from outside the apps folder. Install it to keep it and \
-                 its updates in one place, or choose Don’t Ask Again to keep using a copy you put \
-                 here on purpose. Your settings stay as they are.",
+                "This copy runs from outside the apps folder. Installing keeps it and its updates in \
+                 one place. Your settings stay as they are.",
             )
             .font(ty::BODY)
             .color(t.text)
@@ -38,14 +40,14 @@ fn install(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, offer: &crate::inst
                 .w_full()
                 .gap(size::GAP)
                 .center_y()
-                .child(button(
+                .child(flush_start(button(
                     t,
                     "never-install",
                     "Don’t Ask Again",
                     None,
                     Variant::Ghost,
                     (!s.installing).then_some(Message::DeclineInstall(true)),
-                ))
+                )))
                 .child(el().grow(1.0))
                 .child(button(
                     t,
@@ -160,7 +162,6 @@ fn server_password(
             ),
     );
     Dialog::new("server-password", format!("Connect to {}", prompt.title))
-        .description("This server needs a password.")
         .open(true)
         .fit()
         .width(400.0)
@@ -205,19 +206,6 @@ fn close_prompt(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             Some(Message::CloseChoice(None)),
         ));
     let tray = s.tray_available();
-    if tray {
-        actions = actions.child(
-            button(
-                t,
-                "close-hide",
-                "Hide to Tray",
-                None,
-                Variant::Primary,
-                Some(Message::CloseChoice(Some(CloseButton::HideToTray))),
-            )
-            .default_button(),
-        );
-    }
     let quit = button(
         t,
         "close-quit",
@@ -230,7 +218,22 @@ fn close_prompt(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         },
         Some(Message::CloseChoice(Some(CloseButton::Quit))),
     );
-    actions = actions.child(if tray { quit } else { quit.default_button() });
+    // What Return does stands at the end, as in every dialog.
+    actions = if tray {
+        actions.child(quit).child(
+            button(
+                t,
+                "close-hide",
+                "Hide to Tray",
+                None,
+                Variant::Primary,
+                Some(Message::CloseChoice(Some(CloseButton::HideToTray))),
+            )
+            .default_button(),
+        )
+    } else {
+        actions.child(quit.default_button())
+    };
     let body = col()
         .w_full()
         .px(16.0)
@@ -462,28 +465,25 @@ fn user_volume(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, target: &UserVo
         .px(16.0)
         .pb(16.0)
         .gap(12.0)
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .child(el().grow(1.0).min_w(0.0).child(slider_with_home(
-                    t,
-                    "user-volume",
-                    "Volume",
-                    i32::from(percent),
-                    format!("{percent}%"),
-                    USER_VOLUME,
-                    Some(100),
-                    |s: &App| {
-                        s.ui.user_volume.as_ref().map_or(100, |target| {
-                            i32::from(s.user_audio(&target.uid).volume_percent)
-                        })
-                    },
-                    |value| Message::UserVolume(value.clamp(0, USER_VOLUME.max) as u16),
-                )))
-                .child(text(format!("{percent}%")).font(ty::NUMERIC).color(t.text)),
-        )
+        .child(with_figure(
+            t,
+            slider_with_home(
+                t,
+                "user-volume",
+                "Volume",
+                i32::from(percent),
+                format!("{percent}%"),
+                USER_VOLUME,
+                Some(100),
+                |s: &App| {
+                    s.ui.user_volume.as_ref().map_or(100, |target| {
+                        i32::from(s.user_audio(&target.uid).volume_percent)
+                    })
+                },
+                |value| Message::UserVolume(value.clamp(0, USER_VOLUME.max) as u16),
+            ),
+            format!("{percent}%"),
+        ))
         .children(even_out)
         .child(
             row()
@@ -511,7 +511,6 @@ fn user_volume(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, target: &UserVo
                 ),
         );
     Dialog::new("user-volume-dialog", format!("Volume for {}", target.name))
-        .description("Only changes what you hear.")
         .open(true)
         .fit()
         .width(380.0)
@@ -569,7 +568,6 @@ fn poke(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, name: &str) {
                 ),
         );
     Dialog::new("poke", format!("Poke {name}"))
-        .description("They get your message and a sound.")
         .open(true)
         .fit()
         .width(420.0)
@@ -631,18 +629,21 @@ fn moderation(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, draft: &Moderati
         None,
     ));
     if let Moderation::Ban(seconds) = draft.action {
-        let labels = BAN_LENGTHS.map(|(label, _)| label);
         let selected = BAN_LENGTHS
             .iter()
             .position(|(_, length)| *length == seconds);
         body = body.child(
-            SegmentedControl::new(&labels, selected)
-                .label("Ban length")
-                .fit()
-                .on_pick(|s: &mut App, index, tx| {
-                    super::dispatch(s, tx, Message::ModerationBan(BAN_LENGTHS[index].1));
-                })
-                .build(k),
+            choice_of_words(
+                t,
+                "ban-length",
+                "Ban length",
+                BAN_LENGTHS
+                    .iter()
+                    .map(|(label, length)| ((*label).to_owned(), Message::ModerationBan(*length)))
+                    .collect(),
+                selected,
+            )
+            .w_full(),
         );
     }
     body = body.child(
@@ -697,7 +698,7 @@ fn poked(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, poke: &Poke) {
                     .child(rune::icon(&icons::HAND, 18.0).color(t.accent)),
             )
             .child(if poke.message.is_empty() {
-                text("(no message)")
+                text("No message")
                     .font(ty::BODY_STRONG)
                     .color(t.muted)
                     .grow(1.0)
@@ -838,7 +839,7 @@ pub fn build(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                         t,
                         "join",
                         "Join",
-                        Some(&icons::CHANNEL),
+                        None,
                         Variant::Primary,
                         Some(Message::SubmitChannelPassword),
                     )
@@ -846,7 +847,6 @@ pub fn build(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 ),
         );
         Dialog::new("channel-password", format!("Join {}", channel.name))
-            .description("This channel is password protected.")
             .open(true)
             .fit()
             .width(400.0)

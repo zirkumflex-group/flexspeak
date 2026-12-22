@@ -3,6 +3,7 @@
 use rune::{Color, Cx, El, Transition, col, el, icon, row, text};
 use rune_kit::Kit;
 
+use super::members::thousands;
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{
     Variant, button, divider, faint, heading, health_dot, muted, scroll_page, title, well,
@@ -24,24 +25,14 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
         .gap(12.0)
         .child(usage_view(s, cx, t));
     if s.server().connected && !s.loopback {
-        content = content
-            .child(muted(
-                t,
-                format!(
-                    "Voice packets · sent {} · received {}",
-                    s.server().sent,
-                    s.server().received
-                ),
-            ))
-            .child(faint(t, s.server().detail.clone()))
-            .child(client_connections(s, cx, t));
+        content = content.child(client_connections(s, cx, t));
     }
     content = content
         .child(divider(t).my(8.0))
-        .child(title(t, "Traces & CPU breakdown"))
+        .child(title(t, "CPU Trace"))
         .child(muted(
             t,
-            "Record up to 30 seconds of timings and resource counters. Audio, messages and passwords are excluded.",
+            "Times what the app does for 30 seconds. No audio, messages or passwords are in it.",
         ));
     content = content.child(if let Some(recording) = &s.recording {
         row()
@@ -52,7 +43,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
                 t,
                 "stop-trace",
                 format!(
-                    "Stop & save trace · {} s",
+                    "Stop and Save · {} s",
                     recording.started.elapsed().as_secs()
                 ),
                 Some(&icons::STOP),
@@ -95,18 +86,10 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
                         Some(Message::CopyTracePath),
                     )),
             )
-            .child(faint(
-                t,
-                "The JSON trace opens in Perfetto or a Chrome trace viewer.",
-            ));
+            .child(faint(t, "It opens in Perfetto or Chrome's trace viewer."));
     }
     if let Some(summary) = &s.trace_summary {
         content = content.child(trace(t, summary));
-    } else if s.recording.is_none() {
-        content = content.child(muted(
-            t,
-            "Record a trace to measure CPU time in UI, networking, audio processing and audio callbacks.",
-        ));
     }
     content = content.child(divider(t).my(8.0)).child(memory(
         t,
@@ -124,13 +107,20 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
 
 /// Readings as a plain table under a heading: the label leads, the figure trails, and hairlines
 /// part the rows, as a desktop app's inspector does.
-fn readings(t: &Theme, key: &str, title: &'static str, rows: Vec<(&'static str, String)>) -> El {
+/// `about` is what the figures count, for whoever points at the heading.
+fn readings(
+    t: &Theme,
+    key: &str,
+    title: &'static str,
+    about: &'static str,
+    rows: Vec<(&'static str, String)>,
+) -> El {
     let mut table = col()
         .key(key.to_owned())
         .grow(1.0)
         .w(0.0)
         .min_w(260.0)
-        .child(heading(t, title).mb(6.0));
+        .child(row().child(heading(t, title).help(about)).mb(6.0));
     for (label, value) in rows {
         table = table.child(divider(t)).child(
             row()
@@ -155,7 +145,7 @@ fn usage_view(s: &App, cx: &mut Cx<App>, t: &Theme) -> El {
     let quality = s.server().connection_usage;
     let network = s.server().network_usage;
     let percent =
-        |value: Option<f32>| value.map_or_else(|| "—".into(), |value| format!("{value:.1} %"));
+        |value: Option<f32>| value.map_or_else(|| "—".into(), |value| format!("{value:.1}%"));
     let rate = |value: f64| format!("{}/s", usage::format_bytes(value));
     let file_rate =
         |value: Option<u64>| value.map_or_else(|| "—".into(), |value| rate(value as f64));
@@ -185,7 +175,7 @@ fn usage_view(s: &App, cx: &mut Cx<App>, t: &Theme) -> El {
                     cx,
                     t,
                     "ram",
-                    "RAM (RSS)",
+                    "RAM",
                     usage::format_mib(s.process_usage.memory_bytes),
                     &s.ram_history,
                     false,
@@ -204,6 +194,7 @@ fn usage_view(s: &App, cx: &mut Cx<App>, t: &Theme) -> El {
                     t,
                     "connection-readings",
                     "Connection",
+                    "As TeamSpeak estimates it. A dash means the server doesn't say.",
                     vec![
                         ("Upload", rate(network.upload_per_second)),
                         ("Download", rate(network.download_per_second)),
@@ -225,6 +216,7 @@ fn usage_view(s: &App, cx: &mut Cx<App>, t: &Theme) -> El {
                     t,
                     "transfer-readings",
                     "Transfers",
+                    "Everything sent and received since you connected",
                     vec![
                         (
                             "File transfer in",
@@ -234,35 +226,31 @@ fn usage_view(s: &App, cx: &mut Cx<App>, t: &Theme) -> El {
                             "File transfer out",
                             file_rate(quality.file_upload_per_second),
                         ),
-                        (
-                            "Session sent",
-                            usage::format_bytes(network.uploaded as f64),
-                        ),
+                        ("Session sent", usage::format_bytes(network.uploaded as f64)),
                         (
                             "Session received",
                             usage::format_bytes(network.downloaded as f64),
                         ),
+                        ("Voice packets sent", thousands(s.server().sent)),
+                        ("Voice packets received", thousands(s.server().received)),
                     ],
                 ))
                 .child(readings(
                     t,
                     "voice-readings",
-                    "Voice playback",
+                    "Voice Playback",
+                    "Packets since Flexspeak started, from every server",
                     vec![
-                        ("Played", voice.played.to_string()),
-                        ("Filled in · lost or late", voice.concealed.to_string()),
-                        ("Rebuilt from the next packet", voice.recovered.to_string()),
-                        ("Dropped · too late", voice.dropped.to_string()),
-                        ("Talkers timed out", voice.timed_out.to_string()),
+                        ("Played", thousands(voice.played)),
+                        ("Filled in · lost or late", thousands(voice.concealed)),
+                        ("Rebuilt from the next packet", thousands(voice.recovered)),
+                        ("Dropped · too late", thousands(voice.dropped)),
+                        ("Talkers timed out", thousands(voice.timed_out)),
                         ("Buffered", format!("{} packets", voice.queued)),
                         ("Playback gaps", crate::audio::playback_gaps().to_string()),
                     ],
                 )),
         )
-        .child(faint(
-            t,
-            "CPU: 100% = one core · Memory counters overlap; do not add them · Traffic: TeamSpeak estimate · Local: 1 s / server: 5 s · Voice playback: packets since launch, all servers · — unavailable",
-        ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -304,19 +292,19 @@ fn history_card(
                 .color(color)
                 .a11y_hidden(),
         )
-        .child(text(label).font(ty::LABEL).color(t.muted))
+        .child(text(label).font(ty::LABEL).color(t.muted).help(if cpu {
+            "100% is one whole core"
+        } else {
+            "Everything held in memory, shared pages too (RSS)"
+        }))
         .child(text(current).font(ty::BIG_VALUE).color(t.text));
     if let Some((detail_label, value)) = memory_detail {
-        // Kept off the card's edge, and wrapped under the reading when the card is narrow.
-        heading_row = heading_row
-            .flex_wrap()
-            .pr(12.0)
-            .child(el().grow(1.0))
-            .child(
-                text(format!("{detail_label}  {value}"))
-                    .font(ty::NUMERIC)
-                    .color(t.muted),
-            );
+        // Wrapped under the reading when the card is narrow.
+        heading_row = heading_row.flex_wrap().child(el().grow(1.0)).child(
+            text(format!("{detail_label}  {value}"))
+                .font(ty::NUMERIC)
+                .color(t.muted),
+        );
     }
     col()
         .grow(1.0)
@@ -324,7 +312,6 @@ fn history_card(
         .w(0.0)
         .gap(6.0)
         .child(heading_row)
-        .child(faint(t, format!("Scale 0–{}", format(history.upper_bound))))
         .child(charts::history(
             cx,
             t,
@@ -333,22 +320,28 @@ fn history_card(
             color,
             86.0,
         ))
-        .child(text(values).font(ty::NUMERIC).color(t.muted))
-        .child(faint(
-            t,
-            format!(
-                "{}Last 5 min · {} samples",
-                if cpu { "" } else { "RSS history · " },
-                history.len()
-            ),
-        ))
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    text(values)
+                        .font(ty::NUMERIC)
+                        .color(t.muted)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(faint(t, "Last 5 min")),
+        )
 }
 
 fn client_connections(s: &App, cx: &mut Cx<App>, t: &Theme) -> El {
     let mut clients = col()
         .w_full()
         .gap(8.0)
-        .child(heading(t, "Channel connections"));
+        .pt(12.0)
+        .child(heading(t, "People in Your Channel"));
     let mut count = 0;
     if let Some(channel) = &s.server().state.current {
         for member in channel.members.iter().filter(|member| !member.is_self) {
@@ -414,10 +407,8 @@ fn client_connections(s: &App, cx: &mut Cx<App>, t: &Theme) -> El {
                             t,
                             match s.server().client_usage.get(&member.id) {
                                 Some(Err(error)) => *error,
-                                Some(Ok(_)) => {
-                                    "Server snapshot · refreshes are staggered across your channel"
-                                }
-                                None => "Waiting for a connection-health sample…",
+                                Some(Ok(_)) => "As the server reports it, every few seconds",
+                                None => "Asking the server…",
                             },
                         )),
                 );
@@ -425,7 +416,7 @@ fn client_connections(s: &App, cx: &mut Cx<App>, t: &Theme) -> El {
         }
     }
     if count == 0 {
-        clients = clients.child(muted(t, "No other clients in your channel."));
+        clients = clients.child(muted(t, "Nobody else is in your channel."));
     }
     clients
 }
@@ -477,13 +468,7 @@ fn stat_card(t: &Theme, title: &'static str, value: String, note: String) -> El 
         .child(faint(t, note))
 }
 
-fn bars(
-    t: &Theme,
-    title: &'static str,
-    description: &'static str,
-    entries: Vec<Bar>,
-    unit: Unit,
-) -> El {
+fn bars(t: &Theme, title: &'static str, about: &'static str, entries: Vec<Bar>, unit: Unit) -> El {
     let scale = entries
         .iter()
         .map(|entry| entry.value)
@@ -492,9 +477,7 @@ fn bars(
         .w_full()
         .gap(12.0)
         .pt(8.0)
-        .child(heading(t, title))
-        .child(muted(t, description))
-        .child(faint(t, format!("Shared scale: 0–{}", unit.format(scale))));
+        .child(row().child(heading(t, title).help(about)));
     for (index, entry) in entries.into_iter().enumerate() {
         let fraction = if scale > 0.0 {
             (entry.value / scale).clamp(0.0, 1.0) as f32
@@ -556,7 +539,7 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
                 t,
                 "Recording",
                 format!("{:.1} s", summary.duration.as_secs_f64()),
-                format!("{} captured events", summary.event_count),
+                format!("{} events", summary.event_count),
             ))
             .child(stat_card(
                 t,
@@ -565,18 +548,18 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
                     || "Not available".into(),
                     |cpu| duration_text(cpu.as_secs_f64()),
                 ),
-                "CPU time across all threads".into(),
+                "Across all threads".into(),
             ))
             .child(stat_card(
                 t,
-                "Instrumented CPU",
+                "Accounted For",
                 duration_text(summary.captured_cpu().as_secs_f64()),
                 format!("{} events dropped", summary.dropped),
             )),
     );
     if summary.dropped > 0 {
         content = content.child(
-            text("The trace buffer filled. Rankings cover captured operations; missing work remains unattributed.")
+            text("The recording ran full, so some work is missing from the lists below.")
                 .font(ty::SMALL)
                 .color(t.fair)
                 .wrap(),
@@ -608,7 +591,7 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
     } else {
         content = content.child(muted(
             t,
-            "No completed operations were captured. Record again while using the app.",
+            "Nothing was recorded. Try again while using the app.",
         ));
     }
     let mut subsystem_bars: Vec<_> = Category::ALL
@@ -620,7 +603,7 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
                 value: timing.cpu.as_secs_f64(),
                 color: t.cpu,
                 detail: format!(
-                    "{} captured calls · {} of one core averaged over the recording",
+                    "{} calls · {} of one core on average",
                     timing.calls,
                     usage::format_cpu_percent(
                         timing.cpu.as_secs_f64() / summary.duration.as_secs_f64().max(0.001)
@@ -632,17 +615,17 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
         .collect();
     if let Some(other) = summary.other_cpu() {
         subsystem_bars.push(Bar {
-            label: "Other process work".into(),
+            label: "Everything else".into(),
             value: other.as_secs_f64(),
             color: MUTED_BAR(t),
-            detail: "Runtime, renderer, tracing overhead and work outside captured spans. This is not a named bottleneck.".into(),
+            detail: "The renderer, the runtime and whatever else isn't timed.".into(),
         });
     }
     subsystem_bars.sort_by(|a, b| b.value.total_cmp(&a.value));
     content = content.child(bars(
         t,
-        "1. Where CPU time went",
-        "Ranked by total CPU time. The gray bar shows what this trace cannot attribute to a subsystem.",
+        "CPU Time by Area",
+        "The gray bar is what the trace can't put down to an area.",
         subsystem_bars,
         Unit::Time,
     ));
@@ -655,7 +638,7 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
                 value: operation.timing.cpu.as_secs_f64(),
                 color: t.cpu,
                 detail: format!(
-                    "{} · {} calls · {} CPU per call on average",
+                    "{} · {} calls · {} of CPU each",
                     operation.name,
                     operation.timing.calls,
                     duration_text(
@@ -666,8 +649,8 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
             .collect();
         content = content.child(bars(
             t,
-            "2. Operations with the most CPU cost",
-            "Summed CPU across all calls. Frequent small operations can cost more overall than one long call.",
+            "CPU Time by Operation",
+            "Over all calls, so many small ones can cost more than one long one.",
             cpu_bars,
             Unit::Time,
         ));
@@ -679,7 +662,7 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
                 value: operation.timing.longest.as_secs_f64(),
                 color: t.fair,
                 detail: format!(
-                    "{} · {} calls · {} elapsed per call on average",
+                    "{} · {} calls · {} each on average",
                     operation.name,
                     operation.timing.calls,
                     duration_text(
@@ -690,8 +673,8 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
             .collect();
         content = content.child(bars(
             t,
-            "3. Longest single calls",
-            "The slowest captured occurrence of each operation. Elapsed time includes waiting and scheduling; it is different from CPU cost.",
+            "Longest Single Calls",
+            "From start to end, waiting included.",
             elapsed_bars,
             Unit::Time,
         ));
@@ -710,66 +693,60 @@ fn memory(
     let mut process = Vec::new();
     if let Some(resident) = resident {
         process.push(Bar {
-            label: "Resident RAM · whole process".into(),
+            label: "Whole app".into(),
             value: resident as f64,
             color: t.ram,
-            detail: "Physical memory mapped into the process, including native code, graphics, stacks and allocator-retained pages.".into(),
+            detail: "Everything in memory, graphics and libraries too.".into(),
         });
     }
     process.push(Bar {
-        label: "Live Rust heap · now".into(),
+        label: "Rust heap now".into(),
         value: heap.live as f64,
         color: t.cpu,
-        detail: "Currently outstanding Rust allocation sizes. Excludes direct native-library allocations and allocator overhead.".into(),
+        detail: "What Flexspeak's own code holds.".into(),
     });
     process.push(Bar {
-        label: "Peak Rust heap · since launch".into(),
+        label: "Rust heap at its highest".into(),
         value: heap.peak as f64,
         color: t.fair,
-        detail: "Historical high-water mark. These allocations are not necessarily still live."
-            .into(),
+        detail: "Since Flexspeak started.".into(),
     });
     let mut buffers = vec![
         Bar {
             label: "Audio samples".into(),
             value: audio_bytes as f64,
             color: t.cpu,
-            detail: "Reserved sample queues and work buffers reported by the audio worker.".into(),
+            detail: "Sound waiting to be played or sent.".into(),
         },
         Bar {
             label: "Usage history".into(),
             value: history_bytes as f64,
             color: t.ram,
-            detail: "Reserved CPU/RAM sample storage; excludes renderer caches.".into(),
+            detail: "The readings the charts draw.".into(),
         },
         Bar {
             label: "Trace events".into(),
             value: trace_bytes as f64,
             color: t.fair,
-            detail: "Reserved trace-event payload, retained for reuse; excludes queue bookkeeping."
-                .into(),
+            detail: "Kept for the next recording.".into(),
         },
     ];
     buffers.sort_by(|a, b| b.value.total_cmp(&a.value));
     col()
         .w_full()
         .gap(14.0)
-        .child(title(t, "Memory · what is actually measured"))
-        .child(muted(
-            t,
-            "Resident RAM can remain high while the live Rust heap is small. Native graphics/framework allocations, stacks and cached allocator pages are not fully attributed here. These bars overlap and must not be added together.",
-        ))
+        .child(title(t, "Memory"))
         .child(bars(
             t,
-            "Process footprint and heap",
-            "Current resident memory compared with live and historical Rust allocations. Each is a separate measurement.",
+            "App and Heap",
+            "The heap is part of the whole app, so the bars don't add up.",
             process,
             Unit::Bytes,
         ))
         .child(bars(
             t,
-            "Known buffer capacity",
-            "Smaller parts of the Rust heap, shown on their own scale. This is not a complete memory allocation breakdown.",
+            "Buffers",
+            "Parts of the Rust heap, on a scale of their own.",
             buffers,
             Unit::Bytes,
         ))

@@ -277,7 +277,7 @@ fn action(s: &App, incident: &Incident) -> Option<(&'static str, &'static Icon, 
         Source::Audio | Source::AudioFallback => settings("Audio Settings", SettingsPage::Audio),
         Source::Shortcuts => settings("Change Shortcut", SettingsPage::Shortcuts),
         Source::SettingsLoad | Source::SettingsSave => {
-            settings("Open Settings File", SettingsPage::File)
+            settings("Open Settings", SettingsPage::General)
         }
         _ => None,
     }

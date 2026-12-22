@@ -67,8 +67,8 @@ impl Layout {
 
     pub fn detail(self) -> &'static str {
         match self {
-            Self::Tabs => "One tab each for your channel, the server and every person you message.",
-            Self::Feed => "Everything in one stream, tagged by where it was sent.",
+            Self::Tabs => "A tab for each conversation.",
+            Self::Feed => "Everything together, tagged by where it was sent.",
         }
     }
 }

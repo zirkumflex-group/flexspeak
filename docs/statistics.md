@@ -22,13 +22,13 @@ Process and local connection metrics refresh once per second. Only this process'
 
 ## Traces and breakdowns
 
-In **Statistics → Traces & CPU breakdown**, choose **Record 30 s Trace**. Recording stops and saves after about 30 seconds, or use **Stop & save trace** earlier. Closing the app discards an unfinished recording. The result includes CPU time and call counts for UI handlers, network polling and sending, audio processing and audio callbacks, plus the longest elapsed duration of each captured operation. Uninstrumented CPU work, including framework, renderer and monitoring overhead, stays in **Other process work**.
+In **Statistics → CPU Trace**, choose **Record 30 s Trace**. Recording stops and saves after about 30 seconds, or use **Stop and Save** earlier. Closing the app discards an unfinished recording. The result includes CPU time and call counts for UI handlers, network polling and sending, audio processing and audio callbacks, plus the longest elapsed duration of each captured operation. Uninstrumented CPU work, including framework, renderer and monitoring overhead, stays in **Everything else**.
 
 Trace results start with summary cards and three ranked bar panels:
 
-1. **Where CPU time went:** total CPU by subsystem, including a gray unattributed-work bar.
-2. **Operations with the most CPU cost:** summed CPU across all calls, with call counts and average CPU per call.
-3. **Longest single calls:** the maximum elapsed duration for each operation, ranked independently of CPU cost.
+1. **CPU Time by Area:** total CPU by subsystem, including a gray unattributed-work bar.
+2. **CPU Time by Operation:** summed CPU across all calls, with call counts and average CPU per call.
+3. **Longest Single Calls:** the maximum elapsed duration for each operation, ranked independently of CPU cost.
 
 CPU and elapsed-time bars are separate because an operation can wait a long time while using little CPU. Friendly labels keep the raw operation name for matching against the exported trace.
 

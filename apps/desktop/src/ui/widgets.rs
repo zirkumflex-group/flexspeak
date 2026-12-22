@@ -293,13 +293,18 @@ pub fn group_note(t: &Theme, label: impl Into<String>) -> El {
 
 /// One row of a group: the label (and an optional explanation) leads, the control trails.
 pub fn form_row(t: &Theme, label: impl Into<String>, detail: Option<&str>, control: El) -> El {
+    form_row_with(t, label, detail.map(|detail| faint(t, detail)), control)
+}
+
+/// [`form_row`] with an explanation in a look of its own, such as a warning's colour.
+pub fn form_row_with(t: &Theme, label: impl Into<String>, detail: Option<El>, control: El) -> El {
     let mut lead = col()
         .grow(1.0)
         .min_w(size::FORM_LABEL)
         .gap(2.0)
         .child(text(label.into()).font(ty::BODY).color(t.text).wrap());
     if let Some(detail) = detail {
-        lead = lead.child(faint(t, detail.to_owned()));
+        lead = lead.child(detail);
     }
     row()
         .w_full()
@@ -344,10 +349,6 @@ pub fn muted(t: &Theme, label: impl Into<String>) -> El {
 
 pub fn faint(t: &Theme, label: impl Into<String>) -> El {
     text(label.into()).font(ty::CAPTION).color(t.faint).wrap()
-}
-
-pub fn overline(t: &Theme, label: &str) -> El {
-    text(label.to_owned()).font(ty::OVERLINE).color(t.faint)
 }
 
 pub fn error_text(t: &Theme, label: impl Into<String>) -> El {
@@ -469,6 +470,35 @@ pub fn percent_slider(
         move |s| i32::from(current(s)),
         move |value| on_change(value.clamp(0, 100) as u8),
     )
+}
+
+/// A slider with its value at its end, as a stream's volume has it. The figure has a width of
+/// its own, so the slider keeps its length whatever it says.
+pub fn with_figure(t: &Theme, slider: El, figure: impl Into<String>) -> El {
+    row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(el().grow(1.0).min_w(0.0).child(slider))
+        .child(
+            row().w(48.0).justify_end().child(
+                text(figure.into())
+                    .font(ty::NUMERIC)
+                    .color(t.text)
+                    .a11y_hidden(),
+            ),
+        )
+}
+
+/// Puts a [`Variant::Ghost`] button's words, rather than its unseen edge, on the line where
+/// its row ends.
+pub fn flush_end(button: El) -> El {
+    button.mr(-12.0)
+}
+
+/// [`flush_end`] for one that starts its row.
+pub fn flush_start(button: El) -> El {
+    button.ml(-12.0)
 }
 
 /// A stepped slider whose value travels with the pointer and the arrow keys. `current` reads
@@ -684,9 +714,24 @@ pub fn choice(
 ) -> El {
     let options = options
         .into_iter()
-        .map(|(glyph, name, message)| (glyph, name, "", message))
+        .map(|(glyph, name, message)| (Some(glyph), name.to_owned(), "", message))
         .collect();
-    choice_with_help(t, key, label, options, selected)
+    choice_of(t, key, label, options, selected)
+}
+
+/// [`choice`] between words alone, such as sizes.
+pub fn choice_of_words(
+    t: &Theme,
+    key: &str,
+    label: &str,
+    options: Vec<(String, Message)>,
+    selected: Option<usize>,
+) -> El {
+    let options = options
+        .into_iter()
+        .map(|(name, message)| (None, name, "", message))
+        .collect();
+    choice_of(t, key, label, options, selected)
 }
 
 /// [`choice`] with a one-line tooltip on each option; an empty one shows none.
@@ -697,12 +742,26 @@ pub fn choice_with_help(
     options: Vec<(&'static Icon, &'static str, &'static str, Message)>,
     selected: Option<usize>,
 ) -> El {
+    let options = options
+        .into_iter()
+        .map(|(glyph, name, help, message)| (Some(glyph), name.to_owned(), help, message))
+        .collect();
+    choice_of(t, key, label, options, selected)
+}
+
+fn choice_of(
+    t: &Theme,
+    key: &str,
+    label: &str,
+    options: Vec<(Option<&'static Icon>, String, &'static str, Message)>,
+    selected: Option<usize>,
+) -> El {
     let mut group = row()
         .key(key.to_owned())
         .role("radiogroup")
         .label(label.to_owned())
         .equal_columns(options.len())
-        .h(size::CONTROL + 4.0)
+        .h(size::CONTROL)
         .padding(2.0)
         .gap(2.0)
         .radius(radius::CONTROL)
@@ -713,18 +772,18 @@ pub fn choice_with_help(
         let mut option = row()
             .key(format!("{key}-{index}"))
             .role("radio")
-            .label(name)
+            .label(name.clone())
             .h_full()
             .px(12.0)
             .gap(6.0)
             .center()
             .radius(radius::CONTROL - 2.0)
             .motion(motion::QUICK)
-            .child(
+            .children(glyph.map(|glyph| {
                 icon(glyph, 14.0)
                     .color(if on { t.accent } else { t.muted })
-                    .a11y_hidden(),
-            )
+                    .a11y_hidden()
+            }))
             .child(
                 text(name)
                     .font(ty::LABEL)
@@ -764,8 +823,8 @@ pub fn switch_line(
     on: bool,
     message: Message,
 ) -> El {
-    const TRACK: [f32; 2] = [30.0, 18.0];
-    const KNOB: f32 = 14.0;
+    const TRACK: [f32; 2] = size::SWITCH;
+    const KNOB: f32 = size::SWITCH_KNOB;
     const INSET: f32 = (TRACK[1] - KNOB) / 2.0;
     let track = el()
         .size(TRACK[0], TRACK[1])

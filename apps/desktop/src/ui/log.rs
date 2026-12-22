@@ -23,8 +23,6 @@ const LEAST: f32 = 72.0;
 const CHANNELS: f32 = 104.0;
 /// Your voice's controls, until they have been laid out.
 const VOICE: f32 = 122.0;
-/// What an entry keeps clear inside `size::EDGE` at its end, so its time keeps off the scroll bar.
-const ROW_PAD: f32 = 8.0;
 /// The splitter's grab band over the log's line.
 const SPLITTER: f32 = 7.0;
 
@@ -196,7 +194,7 @@ fn log(s: &App, t: &Theme, k: &Kit, tall: f32) -> El {
             .grow(1.0)
             .min_h(0.0)
             .center()
-            .child(faint(t, "Who comes and goes shows here"))
+            .child(faint(t, "Nothing yet"))
     } else if log.sections().is_empty() {
         col()
             .key("log-none")
@@ -254,12 +252,14 @@ fn log(s: &App, t: &Theme, k: &Kit, tall: f32) -> El {
 /// While searching the log: the search field and the person filter.
 fn log_search(s: &App, t: &Theme, k: &Kit) -> El {
     let log = &s.server().log;
-    let placeholder = match log.person() {
-        Some(person) => format!("Search {person}"),
-        None => "Search the log".to_owned(),
+    // The person's name stands beside the field, which their button leaves little room.
+    let placeholder = if log.person().is_some() {
+        "Search"
+    } else {
+        "Search the log"
     };
     let input = TextInput::new(&s.ui.log_search)
-        .placeholder(&placeholder)
+        .placeholder(placeholder)
         .label("Search the server log")
         .leading_icon(&icons::SEARCH)
         .width(None)
@@ -269,8 +269,11 @@ fn log_search(s: &App, t: &Theme, k: &Kit) -> El {
             let value = s.ui.log_search.text.clone();
             dispatch(s, tx, Message::LogQuery(value));
         })
-        // The X clears what's typed first; with nothing typed it closes the search.
-        .trailing(if log.query().is_empty() {
+        // The X clears what's typed first; with nothing typed it closes the search. Beside a
+        // person's name there is no room for it until something is typed.
+        .trailing(if log.query().is_empty() && log.person().is_some() {
+            el()
+        } else if log.query().is_empty() {
             icon_button(
                 t,
                 "log-search-close",
@@ -435,12 +438,13 @@ fn log_section_content(s: &App, t: &Theme, index: usize) -> El {
         return el();
     };
     let count = section.entries.len();
-    let noun = match (log.filtering(), count) {
-        (true, 1) => "match",
-        (true, _) => "matches",
-        (false, 1) => "event",
-        (false, _) => "events",
-    };
+    // Counted only while searching, where it says how much was found.
+    let found = log.filtering().then(|| {
+        faint(
+            t,
+            format!("{count} {}", if count == 1 { "match" } else { "matches" }),
+        )
+    });
     let mut hour = col().w_full();
     if let Some(day) = &section.day {
         hour = hour.child(
@@ -456,7 +460,7 @@ fn log_section_content(s: &App, t: &Theme, index: usize) -> El {
             .w_full()
             .h(20.0)
             .pl(WORDS)
-            .pr(size::EDGE + ROW_PAD)
+            .pr(size::EDGE)
             .center_y()
             .fill(t.canvas)
             .sticky_top(0.0)
@@ -466,7 +470,7 @@ fn log_section_content(s: &App, t: &Theme, index: usize) -> El {
                     .color(t.faint)
                     .grow(1.0),
             )
-            .child(faint(t, format!("{count} {noun}"))),
+            .children(found),
     );
     for entry in &section.entries {
         hour = hour.child(log_row(s, t, *entry));
@@ -522,7 +526,7 @@ fn log_row(s: &App, t: &Theme, index: usize) -> El {
         .gap(8.0)
         .items_start()
         .pl(WORDS)
-        .pr(size::EDGE + ROW_PAD)
+        .pr(size::EDGE)
         .py(4.0)
         .help(help.clone())
         .label(help)

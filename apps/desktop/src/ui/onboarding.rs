@@ -5,10 +5,9 @@ use rune_kit::Kit;
 
 use super::icons;
 use super::settings;
-use super::theme::{Theme, motion, ty};
+use super::theme::{Theme, motion, size, ty};
 use super::widgets::{
-    Variant, big_button, button, card, error_text, faint, field, muted, overline, scroll_page,
-    title,
+    Variant, big_button, button, card, error_text, faint, field, muted, scroll_page, title,
 };
 use crate::{App, Message, onboarding::Step};
 
@@ -18,12 +17,12 @@ fn ts6_offer(s: &App, t: &Theme) -> Option<El> {
     let (headline, detail) = if s.ts6.is_some() {
         (
             "TeamSpeak 6 settings carried over",
-            "The next steps show what came across. Change anything you like.",
+            "The next steps show what came across.",
         )
     } else {
         (
             "TeamSpeak 6 found on this computer",
-            "Bring over your name, servers, audio devices and talk mode. Passwords and identities stay behind.",
+            "Brings over your name, servers, audio devices and talk mode, but no passwords.",
         )
     };
     let mut line = row().w_full().gap(12.0).center_y().child(
@@ -52,6 +51,8 @@ fn carried(t: &Theme, key: &str, value: String, in_use: bool, apply: Option<Mess
     let mut line = row()
         .key(format!("ts6-{key}"))
         .w_full()
+        // As tall in use as with its button.
+        .h(size::CONTROL)
         .gap(8.0)
         .center_y()
         .child(icon(&icons::DOWNLOAD, 13.0).color(t.faint))
@@ -219,30 +220,26 @@ fn account(s: &App, t: &Theme, k: &Kit) -> El {
             .as_ref()
             .map_or_else(String::new, |me| me.email.clone());
         return step.child(
-            card(t)
-                .key("setup-signed-in")
-                .max_w(460.0)
-                .self_center()
-                .child(
-                    row()
-                        .w_full()
-                        .gap(12.0)
-                        .center_y()
-                        .child(icon(&icons::CHECK, 18.0).color(t.good).a11y_hidden())
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(2.0)
-                                .child(text("You're signed in").font(ty::BODY_STRONG).color(t.text))
-                                .child(faint(t, email).truncate_fade()),
-                        ),
-                ),
+            card(t).key("setup-signed-in").max_w(460.0).child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .center_y()
+                    .child(icon(&icons::CHECK, 18.0).color(t.good).a11y_hidden())
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(text("You're signed in").font(ty::BODY_STRONG).color(t.text))
+                            .child(faint(t, email).truncate_fade()),
+                    ),
+            ),
         );
     }
     step = step.child(super::widgets::body(
         t,
-        "Sign in to keep your caffeine tracking with your account, on every computer you use.",
+        "It keeps your caffeine tracking on every computer you use.",
     ));
     if let Some(gate) = &s.monster.gate {
         step = step.child(super::monster::sign_in(s, t, k, gate, true));
@@ -253,15 +250,16 @@ fn account(s: &App, t: &Theme, k: &Kit) -> El {
             "skip-account",
             &icons::CHEVRON_RIGHT,
             "Skip, Continue Without an Account",
-            "For now an account is only used for caffeine tracking. Everything else in \
-             Flexspeak works without one, and you can sign in later from the can at the top.",
+            "Only caffeine tracking needs one, and you can add it later.",
             Variant::Secondary,
             Some(Message::SetupNext),
         )
-        .max_w(460.0)
-        .self_center(),
+        .max_w(460.0),
     )
 }
+
+/// Room beside the column for the scroll bar, so what scrolls is as wide as what doesn't.
+const GUTTER: f32 = 12.0;
 
 fn stepper(t: &Theme, step: Step) -> El {
     let mut steps = row().w_full().gap(6.0);
@@ -278,7 +276,7 @@ fn stepper(t: &Theme, step: Step) -> El {
                     "Step {} of {}: {}",
                     item.index() + 1,
                     Step::ALL.len(),
-                    item.title()
+                    item.label()
                 ))
                 .child(
                     el().w_full()
@@ -293,7 +291,7 @@ fn stepper(t: &Theme, step: Step) -> El {
                         .a11y_hidden(),
                 )
                 .child(
-                    text(format!("{}. {}", item.index() + 1, item.title()))
+                    text(format!("{}. {}", item.index() + 1, item.label()))
                         .font(ty::CAPTION)
                         .color(color)
                         .truncate_fade()
@@ -319,7 +317,6 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>, 
             .w_full()
             .gap(14.0)
             .children(ts6_offer(s, t))
-            .child(super::widgets::body(t, "What should other people call you?"))
             .child(field(
                 k,
                 &s.ui.nickname,
@@ -333,10 +330,6 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>, 
         Step::Server => col()
             .w_full()
             .gap(14.0)
-            .child(super::widgets::body(
-                t,
-                "Save the server you want to connect to. You can edit it later in Settings.",
-            ))
             .child(field(
                 k,
                 &s.ui.address,
@@ -346,38 +339,25 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>, 
                 Some(Message::SetupNext),
             ))
             .children(field_error())
-            .child(faint(
-                t,
-                "Server password (optional · kept only for this session)",
-            ))
-            .child(field(
-                k,
-                &s.ui.password,
-                |s| &mut s.ui.password,
-                "Server password",
-                Some(Message::Password),
-                Some(Message::SetupNext),
-            ))
+            .child(
+                field(
+                    k,
+                    &s.ui.password,
+                    |s| &mut s.ui.password,
+                    "Server password, if it has one",
+                    Some(Message::Password),
+                    Some(Message::SetupNext),
+                )
+                .help("Kept only until you quit"),
+            )
             .children(ts6_servers(s, t)),
         Step::Permissions => settings::permissions(s, t),
         Step::Devices => col()
             .w_full()
             .gap(16.0)
-            .child(super::widgets::body(
-                t,
-                "Choose your microphone and playback device, then test them locally. No server connection is made.",
-            ))
             .children(ts6_audio(s, t))
-            .child(settings::audio(s, cx, t, k, layer))
-            .children(s.loopback.then(|| muted(t, s.server().status.as_str()))),
-        Step::Chat => col()
-            .w_full()
-            .gap(14.0)
-            .child(super::widgets::body(
-                t,
-                "Pick how messages from your channel, the server and single people show up. You can switch any time in Settings › Chat.",
-            ))
-            .child(super::chat::layout_choice(s, t, k)),
+            .child(settings::audio(s, cx, t, k, layer)),
+        Step::Chat => super::chat::layout_choice(s, t, k),
         Step::Hotkeys => settings::shortcut_settings(s, t, k),
         Step::Account => account(s, t, k),
     };
@@ -385,13 +365,19 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>, 
         .w_full()
         .h_full()
         .gap(16.0)
-        .child(overline(t, "Welcome to Flexspeak"))
-        .child(super::widgets::display(t, "Let’s get you talking"))
-        .child(stepper(t, step))
         .child(
-            title(t, step.title())
-                .key(format!("step-title-{}", step.index()))
-                .transition(Transition::opacity().combined(Transition::offset(12.0, 0.0))),
+            col()
+                .w_full()
+                .px(GUTTER)
+                .gap(16.0)
+                .child(super::widgets::display(t, "Welcome to Flexspeak"))
+                .child(stepper(t, step))
+                .child(
+                    title(t, step.title())
+                        .key(format!("step-title-{}", step.index()))
+                        .pt(8.0)
+                        .transition(Transition::opacity().combined(Transition::offset(12.0, 0.0))),
+                ),
         )
         .child(scroll_page(
             k,
@@ -399,7 +385,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>, 
             col()
                 .key(format!("step-{}", step.index()))
                 .w_full()
-                .pr(12.0)
+                .px(GUTTER)
                 .transition(Transition::opacity().combined(Transition::offset(16.0, 0.0)))
                 .child(fields),
         ));
@@ -407,6 +393,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>, 
         content = content.child(
             error_text(t, error.clone())
                 .key("setup-error")
+                .px(GUTTER)
                 .transition(Transition::opacity()),
         );
     }
@@ -416,6 +403,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>, 
     content = content.child(
         row()
             .w_full()
+            .px(GUTTER)
             .gap(12.0)
             .center_y()
             .child(button(
@@ -468,7 +456,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>, 
             col()
                 .key("setup")
                 .w_full()
-                .max_w(720.0)
+                .max_w(720.0 + 2.0 * GUTTER)
                 .h_full()
                 .max_h(680.0)
                 .child(content),

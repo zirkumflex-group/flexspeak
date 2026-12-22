@@ -298,6 +298,7 @@ impl MetricHistory {
         self.upper_bound = sorted.last().copied().unwrap_or(0.0).max(1.0) * 1.1;
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.samples.len()
     }

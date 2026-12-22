@@ -10,12 +10,12 @@
 //! card in the sidebar, and see each one's own picture on the stage beside the streams you watch.
 
 use rune::{Color, Cx, Drag, El, Phase, SurfaceFit, Transition, Tx, col, el, icon, row, text};
-use rune_kit::{Checkbox, Dialog, Kit, Menu, MenuItem, Placement, SegmentedControl};
+use rune_kit::{Dialog, Kit, Menu, MenuItem, Placement, Switch};
 
 use super::theme::{Theme, motion, radius, shadow, size, ty};
 use super::widgets::{
-    Range, Variant, button, choice, choice_with_help, divider, faint, icon_button,
-    icon_button_with, lead, lit_dot, meter, muted, picker, pulse, scroll_page, slider,
+    Range, Variant, button, choice, choice_of_words, choice_with_help, divider, faint, flush_end,
+    icon_button, icon_button_with, lead, lit_dot, meter, muted, picker, pulse, scroll_page, slider,
     slider_with_home, struck, switch_line, vertical_divider,
 };
 use super::{StreamMenu, TileClick, TileDrag, chat, dispatch, icons, theme};
@@ -230,13 +230,15 @@ pub fn quick_share_help(s: &App, source: &ShareSource) -> String {
         source.name
     );
     if s.share_defaults.audio {
-        help.push_str(" Shares system audio: ");
+        help.push_str(" With sound: ");
         help.push_str(SYSTEM_AUDIO_NOTE);
     }
     help
 }
 
-/// What "Share system audio" sends.
+/// The switch for your PC's sound, on the stage and in the share dialog.
+const INCLUDE_SOUND: &str = "Include your PC's sound";
+/// What it sends.
 const SYSTEM_AUDIO_NOTE: &str = "Everything your PC plays, except Flexspeak.";
 
 /// A quick source's icon: a game is a window, the main screen a screen.
@@ -678,6 +680,17 @@ fn tucked(s: &App) -> Vec<&streaming::StreamInfo> {
     }
 }
 
+/// A stream's name where it says more than whose screen it is: not "Screen share", and not
+/// "Mara's screen" beside Mara's name.
+fn own_name<'a>(stream: &'a streaming::StreamInfo, who: &str) -> Option<&'a str> {
+    let name = stream.name.trim();
+    let rest = name
+        .strip_prefix(who)
+        .and_then(|rest| rest.strip_prefix("'s ").or(rest.strip_prefix("\u{2019}s ")))
+        .unwrap_or(name);
+    (!publishing::generic_name(rest)).then_some(name)
+}
+
 fn publisher_name(s: &App, id: u16) -> String {
     s.server()
         .state
@@ -733,7 +746,7 @@ fn go_live(s: &App, t: &Theme, lead: bool) -> El {
                     format!("Share {}", short(&source.name))
                 },
                 Some(quick_icon(source)),
-                if index == 0 {
+                if index == 0 || !lead {
                     first
                 } else {
                     Variant::Secondary
@@ -776,7 +789,7 @@ fn go_live(s: &App, t: &Theme, lead: bool) -> El {
             t,
             "go-live-sound",
             [&icons::VOLUME_2, &icons::VOLUME_OFF],
-            "Include your PC's sound",
+            INCLUDE_SOUND,
             if sound {
                 format!("Your PC's sound goes along when you share. {SYSTEM_AUDIO_NOTE}")
             } else {
@@ -787,21 +800,24 @@ fn go_live(s: &App, t: &Theme, lead: bool) -> El {
         ))
 }
 
-/// What the empty stage says: one line in a larger hand, and one under it.
-fn empty_words(s: &App, hidden: &[&streaming::StreamInfo]) -> (String, String) {
+/// What the empty stage says: one line in a larger hand, and one under it where there is more
+/// to say.
+fn empty_words(s: &App, hidden: &[&streaming::StreamInfo]) -> (String, Option<String>) {
     let shares = &s.server().streaming.sharing.shares;
     if too_old(s) {
         return (
             "No streams on this server".to_owned(),
-            "Sharing screens needs a TeamSpeak 6 server. Voice and chat work as usual.".to_owned(),
+            Some("Sharing screens needs a TeamSpeak 6 server.".to_owned()),
         );
     }
     if !hidden.is_empty() {
         return (
             hidden_words(s, hidden),
             match hidden {
-                [stream] => stream.name.clone(),
-                _ => "Pick one to watch.".to_owned(),
+                [stream] => {
+                    own_name(stream, &publisher_name(s, stream.publisher)).map(str::to_owned)
+                }
+                _ => None,
             },
         );
     }
@@ -813,12 +829,12 @@ fn empty_words(s: &App, hidden: &[&streaming::StreamInfo]) -> (String, String) {
                 "Going live"
             }
             .to_owned(),
-            share_summary_text(share),
+            Some(share_summary_text(share)),
         );
     }
     if !shares.is_empty() {
         let lines: Vec<String> = shares.iter().map(share_summary_text).collect();
-        return ("You're live".to_owned(), lines.join("\n"));
+        return ("You're live".to_owned(), Some(lines.join("\n")));
     }
     // Whoever you always watch is worth waiting for by name.
     let waiting: Vec<&str> = s
@@ -830,13 +846,15 @@ fn empty_words(s: &App, hidden: &[&streaming::StreamInfo]) -> (String, String) {
         .map(|member| member.name.as_str())
         .collect();
     let next = match waiting.as_slice() {
-        [] => "When someone shares their screen, it fills this space.".to_owned(),
-        [one] => format!("{one}'s stream opens here as soon as it starts."),
-        [one, two] => format!("Streams from {one} and {two} open here as soon as they start."),
-        more => format!(
-            "Streams from {} people you always watch open here as soon as they start.",
+        [] => None,
+        [one] => Some(format!("{one}'s stream opens here as soon as it starts.")),
+        [one, two] => Some(format!(
+            "Streams from {one} and {two} open here as soon as they start."
+        )),
+        more => Some(format!(
+            "Streams from {} people open here as soon as they start.",
             more.len()
-        ),
+        )),
     };
     ("Nobody is sharing".to_owned(), next)
 }
@@ -874,13 +892,13 @@ fn no_streams(s: &App, t: &Theme, supported: bool, width: f32) -> El {
                 }))
                 .child(text(title).font(ty::TITLE).color(t.text)),
         )
-        .child(
+        .children(line.map(|line| {
             text(line)
                 .font(ty::BODY)
                 .color(t.muted)
                 .align(rune::Align::Center)
-                .wrap(),
-        );
+                .wrap()
+        }));
     if !details.is_empty() {
         words = words.help(details.join("\n"));
     }
@@ -979,7 +997,7 @@ fn live_elsewhere(s: &App, t: &Theme) -> Option<El> {
         .mt(28.0)
         .gap(2.0)
         .child(
-            text("Live elsewhere on this server")
+            text("Live elsewhere")
                 .font(ty::OVERLINE)
                 .color(t.faint)
                 .px(8.0)
@@ -1101,6 +1119,7 @@ pub fn share_card(t: &Theme, status: &Status, open: bool, only: bool) -> El {
         .child(viewer_count(t, status, open))
         // A camera without sound keeps the toggle's place, so two shares line up.
         .child(sound_toggle(t, status).unwrap_or_else(|| el().w(size::ICON_BUTTON)))
+        .child(el().w(4.0))
         .child(icon_button(
             t,
             "stop-sharing",
@@ -1581,7 +1600,11 @@ fn live_chip(
         if only {
             "Watch".to_owned()
         } else {
-            format!("{} · {}", publisher_name(s, stream.publisher), stream.name)
+            let who = publisher_name(s, stream.publisher);
+            match own_name(stream, &who) {
+                Some(name) => format!("{who} · {name}"),
+                None => who,
+            }
         },
         Some(&icons::MONITOR_PLAY),
         if lead && blocked.is_none() {
@@ -3157,25 +3180,26 @@ fn source_frame(s: &App, t: &Theme, source: Option<&ShareSource>, on: bool) -> E
             _ => pulse(t.accent),
         },
     };
-    let picture = el()
-        .w_full()
-        .h_full()
+    // The outline lies over the picture's edge, so every tile starts on the dialog's edge,
+    // chosen or not.
+    el().w(SHARE_TILE_WIDTH)
+        .h(SHARE_TILE_HEIGHT)
         .radius(radius::ROW)
         .clip_rounded(radius::ROW)
         .fill(Color::BLACK)
-        .border(1.0, t.hairline)
         .center()
-        .child(content);
-    let ring = el()
-        .w(SHARE_TILE_WIDTH)
-        .h(SHARE_TILE_HEIGHT)
-        .padding(3.0)
-        .radius(radius::ROW + 3.0);
-    if on {
-        ring.border(2.0, t.accent).child(picture)
-    } else {
-        ring.child(picture)
-    }
+        .child(content)
+        .child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .radius(radius::ROW)
+                .border(
+                    if on { 2.0 } else { 1.0 },
+                    if on { t.accent } else { t.hairline },
+                )
+                .a11y_hidden(),
+        )
 }
 
 /// Windows or cameras as rows, the game being played first, beside a picture of the chosen one.
@@ -3352,7 +3376,7 @@ pub fn share_dialog(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut V
         }
         body = body.child(divider(t));
         // Quality and sound change while live; what is shared and who may watch stay.
-        body = audio_field(s, k, quality_fields(s, t, k, body, false, &mut menus));
+        body = quality_fields(s, t, k, body, false, &mut menus).child(audio_field(s, t, k));
         actions = row()
             .w_full()
             .gap(size::GAP)
@@ -3375,11 +3399,11 @@ pub fn share_dialog(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut V
             ));
     } else {
         body = body.child(source_picker(s, t, k));
-        body = audio_field(s, k, quality_fields(s, t, k, body, true, &mut menus));
+        body = quality_fields(s, t, k, body, true, &mut menus).child(audio_field(s, t, k));
         if sharing.audio && sharing.shares.iter().any(|share| share.system_audio) {
             body = body.child(faint(
                 t,
-                "Your other share sends system audio already; viewers of both would hear it twice.",
+                "Your other share sends your PC's sound already; whoever watches both hears it twice.",
             ));
         }
         if !sharing.ended.is_empty() {
@@ -3521,10 +3545,13 @@ fn quality_fields(s: &App, t: &Theme, k: &Kit, body: El, privacy: bool, menus: &
             )
     });
     let mut line = format!(
-        "{} · {} fps · up to {:.1} Mbit/s per viewer, {:.0} Mbit/s with {} watching",
+        "{} · {} fps · up to {:.1} Mbit/s per viewer",
         quality.resolution.label(),
         quality.frame_rate,
         quality.upload_mbps(),
+    );
+    let total = format!(
+        "{:.0} Mbit/s of your upload with {} watching",
         quality.upload_mbps() * streaming::publishing::MAX_VIEWERS as f64,
         streaming::publishing::MAX_VIEWERS
     );
@@ -3537,8 +3564,12 @@ fn quality_fields(s: &App, t: &Theme, k: &Kit, body: El, privacy: bool, menus: &
             .gap(8.0)
             .center_y()
             .mt(-6.0)
-            .child(faint(t, line).grow(1.0).min_w(0.0).truncate_fade())
-            .child(button(
+            .child(
+                el().grow(1.0)
+                    .min_w(0.0)
+                    .child(faint(t, line).truncate_fade().help(total)),
+            )
+            .child(flush_end(button(
                 t,
                 "share-advanced",
                 "Advanced",
@@ -3549,14 +3580,15 @@ fn quality_fields(s: &App, t: &Theme, k: &Kit, body: El, privacy: bool, menus: &
                 }),
                 Variant::Ghost,
                 Some(Message::ShareAdvanced(!advanced)),
-            )),
+            ))),
     );
-    let body = body.children(privacy);
-    if advanced {
+    // Right under the toggle that opens them.
+    let body = if advanced {
         advanced_fields(s, t, k, body, menus)
     } else {
         body
-    }
+    };
+    body.children(privacy)
 }
 
 /// Resolution, frame rate, bitrates, what gives way, and the audio output, one by one.
@@ -3609,15 +3641,16 @@ fn advanced_fields(s: &App, t: &Theme, k: &Kit, body: El, menus: &mut Vec<El>) -
         ))
         .child(field_label(t, "When the connection struggles"))
         .child(
-            SegmentedControl::new(
-                &Struggle::ALL.map(Struggle::label),
+            row().child(choice_of_words(
+                t,
+                "share-struggle",
+                "When the connection struggles",
+                Struggle::ALL
+                    .iter()
+                    .map(|way| (way.label().to_owned(), Message::ShareStruggle(*way)))
+                    .collect(),
                 Struggle::ALL.iter().position(|s| *s == quality.struggle),
-            )
-            .label("When the connection struggles")
-            .on_pick(|s: &mut App, index, tx| {
-                dispatch(s, tx, Message::ShareStruggle(Struggle::ALL[index]));
-            })
-            .build(k),
+            )),
         );
     if sharing.audio {
         let outputs: Vec<String> = s.devices.outputs.iter().map(|d| d.name.clone()).collect();
@@ -3627,16 +3660,16 @@ fn advanced_fields(s: &App, t: &Theme, k: &Kit, body: El, menus: &mut Vec<El>) -
             .or(s.devices.output.as_ref())
             .map(|device| device.name.clone());
         body = body
-            .child(field_label(t, "System audio from"))
+            .child(field_label(t, "Take the sound from"))
             .child(picker(
                 k,
                 s,
                 "share-output",
                 outputs,
                 current.as_deref(),
-                "System audio output",
+                "Sound output to share",
                 true,
-                SHARE_PICKER,
+                SHARE_WIDTH,
                 {
                     let outputs = s.devices.outputs.clone();
                     move |index| Message::ShareAudioOutput(outputs[index].clone())
@@ -3662,19 +3695,33 @@ fn advanced_fields(s: &App, t: &Theme, k: &Kit, body: El, menus: &mut Vec<El>) -
     body
 }
 
-/// Whether system audio is shared; Flexspeak's own voices and sounds are left out of it.
-fn audio_field(s: &App, k: &Kit, body: El) -> El {
-    let sharing = &s.server().streaming.sharing;
-    body.child(
-        Checkbox::new(sharing.audio)
-            .label("Share system audio")
-            .description(SYSTEM_AUDIO_NOTE)
-            .on_toggle_tx(move |s: &mut App, tx| {
-                let next = !s.server().streaming.sharing.audio;
-                dispatch(s, tx, Message::ShareAudio(next));
-            })
-            .build(k),
-    )
+/// Whether your PC's sound goes along, in the words the stage's switch has; Flexspeak's own
+/// voices and sounds are left out of it.
+fn audio_field(s: &App, t: &Theme, k: &Kit) -> El {
+    row()
+        .key("share-audio-field")
+        .w_full()
+        .gap(16.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(INCLUDE_SOUND).font(ty::BODY).color(t.text))
+                .child(faint(t, SYSTEM_AUDIO_NOTE)),
+        )
+        .child(
+            Switch::new(s.server().streaming.sharing.audio)
+                .label(INCLUDE_SOUND)
+                .hide_label()
+                .on_toggle_tx(move |s: &mut App, tx| {
+                    let next = !s.server().streaming.sharing.audio;
+                    dispatch(s, tx, Message::ShareAudio(next));
+                })
+                .build(k)
+                .key("share-audio"),
+        )
 }
 
 fn resolution_picker(s: &App, k: &Kit, menus: &mut Vec<El>) -> El {
@@ -3689,17 +3736,17 @@ fn resolution_picker(s: &App, k: &Kit, menus: &mut Vec<El>) -> El {
         Some(s.server().streaming.sharing.quality.resolution.label()),
         "Resolution",
         true,
-        224.0,
+        (SHARE_WIDTH - 16.0) / 2.0,
         |index| Message::ShareResolution(Resolution::ALL[index]),
         menus,
     )
 }
 
-/// The share dialog's pickers span its width.
-const SHARE_PICKER: f32 = 480.0;
+/// The width inside the share dialog's edges, which its pickers span.
+const SHARE_WIDTH: f32 = 528.0;
 /// Three source pictures fill the dialog's width, 16:9 like most screens.
 const SHARE_TILE_GAP: f32 = 12.0;
-const SHARE_TILE_WIDTH: f32 = (528.0 - 2.0 * SHARE_TILE_GAP) / 3.0;
+const SHARE_TILE_WIDTH: f32 = (SHARE_WIDTH - 2.0 * SHARE_TILE_GAP) / 3.0;
 const SHARE_TILE_HEIGHT: f32 = SHARE_TILE_WIDTH * 9.0 / 16.0;
 const SHARE_ROW: f32 = 28.0;
 

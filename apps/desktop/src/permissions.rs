@@ -24,13 +24,9 @@ impl Kind {
     }
     pub fn detail(self) -> &'static str {
         match self {
-            Self::Microphone => "For voice chat and your local microphone test.",
-            Self::Screen => {
-                "For the screen or window you choose to share. No camera access is needed."
-            }
-            Self::SystemAudio => {
-                "For sharing sound from your playback device. Separate from microphone mute."
-            }
+            Self::Microphone => "For voice chat.",
+            Self::Screen => "For the screen or window you share.",
+            Self::SystemAudio => "For your PC's sound in a share.",
         }
     }
 }
