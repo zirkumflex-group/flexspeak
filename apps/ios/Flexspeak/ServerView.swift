@@ -15,6 +15,7 @@ struct ServerView: View {
     @State private var channelPassword = ""
     @State private var poking: Member?
     @State private var pokeMessage = ""
+    @State private var explaining: Place?
 
     var body: some View {
         @Bindable var voice = voice
@@ -42,6 +43,9 @@ struct ServerView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
+                // The last known tree, while there is no server to ask anything of.
+                .opacity(voice.outage == nil ? 1 : 0.42)
+                .allowsHitTesting(voice.outage == nil)
             }
             .background(Palette.surface.ignoresSafeArea())
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -62,6 +66,11 @@ struct ServerView: View {
                     .accessibilityLabel(voice.unreadTotal > 0 ? "Chat, \(voice.unreadTotal) unread" : "Chat")
                     // Four buttons don't fit beside the server's name, so the two used least share one.
                     Menu {
+                        if let here = voice.channels.first(where: { $0.id == voice.currentChannel }) {
+                            Button("Add \(here.name) to Shortcuts", systemImage: "plus.app") {
+                                explaining = voice.save(here)
+                            }
+                        }
                         Button("Statistics", systemImage: "chart.xyaxis.line") { showingStatistics = true }
                         Button("Settings", systemImage: "gearshape") { showingSettings = true }
                     } label: {
@@ -79,6 +88,7 @@ struct ServerView: View {
         .sheet(isPresented: $showingStatistics) { StatisticsView() }
         .sheet(isPresented: $showingSettings) { SettingsView() }
         .sheet(isPresented: $showingShare) { ShareView() }
+        .sheet(item: $explaining) { ShortcutView(place: $0) }
         .fullScreenCover(isPresented: watchingBinding) { WatchView() }
         .alert(item: $voice.poke) { poke in
             Alert(title: Text("\(poke.from) poked you"), message: Text(poke.message))
@@ -182,7 +192,7 @@ struct ServerView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Palette.text)
                     .lineLimit(1)
-                Text("\(onlineCount) online")
+                Text(voice.outage == nil ? "\(onlineCount) online" : "Connection lost")
                     .font(.caption2)
                     .foregroundStyle(Palette.faint)
             }
@@ -255,6 +265,9 @@ struct ServerView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button("Add to Shortcuts", systemImage: "plus.app") { explaining = voice.save(channel) }
+        }
         .disabled(!channel.canJoin)
         .padding(.leading, CGFloat(channel.depth) * Self.indent)
         .padding(.top, 2)
@@ -356,6 +369,8 @@ struct ServerView: View {
 struct VoiceBar: View {
     @Environment(Voice.self) private var voice
     @Binding var showingShare: Bool
+    /// How long the server says nothing before it is worth a word, as on desktop.
+    private static let unstableAfter = 5
 
     var body: some View {
         VStack(spacing: 8) {
@@ -380,6 +395,7 @@ struct VoiceBar: View {
                 .padding(.vertical, 8)
                 .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             }
+            if voice.outage != nil || voice.silentSeconds >= Self.unstableAfter { ConnectionStrip() }
             if let warning = voice.warning {
                 Button { voice.warning = nil } label: {
                     HStack(spacing: 8) {
@@ -415,7 +431,7 @@ struct VoiceBar: View {
                     } glyph: {
                         icon("rectangle.on.rectangle", ink: voice.sharing.active ? Palette.live : Palette.text)
                     }
-                    .disabled(voice.sharing.active)
+                    .disabled(voice.sharing.active || voice.outage != nil)
                     control("Disconnect") {
                         voice.disconnect()
                     } glyph: {
@@ -483,5 +499,46 @@ struct VoiceBar: View {
             Text(label).foregroundStyle(Palette.muted)
             Text(value ?? "—").foregroundStyle(value == nil ? Palette.faint : Palette.text)
         }
+    }
+}
+
+/// Over the voice bar while the connection is away or has gone quiet: why, when it is tried
+/// next, and a way not to wait.
+private struct ConnectionStrip: View {
+    @Environment(Voice.self) private var voice
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "wifi.exclamationmark").foregroundStyle(Palette.fair)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(voice.outage == nil ? "Connection unstable" : "Connection lost")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Palette.text)
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text(detail(at: context.date))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+            Button(voice.outage == nil ? "Reconnect" : "Try Now") { voice.tryNow() }
+                .buttonStyle(Toned(tone: .primary))
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 8)
+        .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("connectionStrip")
+    }
+
+    private func detail(at now: Date) -> String {
+        guard let outage = voice.outage else {
+            return "Nothing heard from the server for \(voice.silentSeconds) s"
+        }
+        let wait = Int(outage.nextTry.timeIntervalSince(now).rounded(.up))
+        let next = wait > 0 ? "trying again in \(wait) s" : "reconnecting…"
+        return outage.cause.isEmpty ? next.prefix(1).uppercased() + next.dropFirst() : "\(outage.cause)\n\(next.prefix(1).uppercased() + next.dropFirst())"
     }
 }

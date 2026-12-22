@@ -43,6 +43,8 @@ impl Sink {
 
 pub struct Session {
     commands: mpsc::Sender<Command>,
+    #[cfg(target_os = "ios")]
+    hub: Arc<AudioHub>,
     surfaces: Arc<streaming::Surfaces>,
     /// The picture last copied out of each slot, as its stream and number.
     copied: Mutex<HashMap<usize, (u64, u64)>>,
@@ -61,6 +63,7 @@ pub(crate) unsafe fn text(pointer: *const c_char) -> String {
 }
 
 /// Starts a session, or reports why it could not through `callback` and returns null.
+/// `channel` is the channel to arrive in, with its password; zero leaves that to the server.
 ///
 /// # Safety
 /// The strings must be valid and NUL-terminated, or null. `context` must stay valid for as long
@@ -70,12 +73,15 @@ pub unsafe extern "C" fn flexspeak_connect(
     address: *const c_char,
     nickname: *const c_char,
     password: *const c_char,
+    channel: u64,
+    channel_password: *const c_char,
     callback: Callback,
     context: *mut c_void,
 ) -> *mut Session {
     let sink = Sink { callback, context };
     let (address, nickname, password) = unsafe { (text(address), text(nickname), text(password)) };
-    match start(address, nickname, password) {
+    let channel = (channel != 0).then(|| (channel, unsafe { text(channel_password) }));
+    match start(address, nickname, password, channel) {
         Ok((session, mut events)) => {
             let share = session.share.clone();
             std::thread::spawn(move || {
@@ -99,6 +105,7 @@ fn start(
     address: String,
     nickname: String,
     password: String,
+    channel: Option<(u64, String)>,
 ) -> Result<(Session, mpsc::Receiver<Event>)> {
     let devices = audio::devices().context("Cannot list audio devices")?;
     let id = SessionId(1);
@@ -109,7 +116,7 @@ fn start(
         Config {
             listening: Default::default(),
             id,
-            hub,
+            hub: hub.clone(),
             channel_health_visible: Arc::new(AtomicBool::new(false)),
             subscribe_all: Arc::new(AtomicBool::new(true)),
             hide_system_clients: Arc::new(AtomicBool::new(true)),
@@ -122,7 +129,7 @@ fn start(
             address,
             nickname,
             password,
-            channel: None,
+            channel,
             input: devices.input.context("This device has no microphone")?,
             output: devices.output.context("This device has no audio output")?,
         },
@@ -131,6 +138,8 @@ fn start(
     Ok((
         Session {
             commands,
+            #[cfg(target_os = "ios")]
+            hub,
             surfaces,
             copied: Mutex::default(),
             share: Arc::default(),
@@ -163,6 +172,12 @@ pub unsafe extern "C" fn flexspeak_command(session: *mut Session, command: *cons
         }
         return;
     }
+    // The devices belong to the hub, connected or not.
+    #[cfg(target_os = "ios")]
+    if value["type"] == "restartAudio" {
+        session.hub.restart();
+        return;
+    }
     let Some(command) = decode(value, share) else {
         return;
     };
@@ -180,6 +195,19 @@ pub unsafe extern "C" fn flexspeak_disconnect(session: *mut Session) {
     }
     let session = unsafe { Box::from_raw(session) };
     let _ = session.commands.try_send(Command::Stop);
+}
+
+/// Leaves every server before the app is closed, waiting up to a second for it. Without a goodbye
+/// a server keeps the connection for half a minute, and may turn the next one away meanwhile.
+#[unsafe(no_mangle)]
+pub extern "C" fn flexspeak_leave_all() {
+    client::stop_all(std::time::Duration::from_secs(1));
+}
+
+/// Whether the server refused a connection because an earlier one of ours is still there: the
+/// phone lost its network or the app was closed, and the server hasn't noticed yet.
+fn lingering(detail: &str) -> bool {
+    detail.contains("ClientTooManyClonesConnected")
 }
 
 /// Whether a watched stream has a picture newer than the last one copied, and its size and how
@@ -373,6 +401,7 @@ fn decode(value: Value, share: u64) -> Option<Command> {
             None,
         ),
         "move" => Command::Move(vec![u16::try_from(id("client")?).ok()?], id("channel")?),
+        "reconnect" => Command::Reconnect,
         "refreshStreams" => Command::RefreshStreams,
         "watch" => Command::WatchStream(text("stream")?),
         "stopWatching" => Command::StopWatching(text("stream")),
@@ -563,6 +592,7 @@ fn encode(event: Event) -> Value {
             "lossIn": connection.packet_loss_in,
             "lossOut": connection.packet_loss_out,
             "health": connection.health().label(),
+            "silent": connection.server_silent_seconds,
         }),
         Event::Warning { source, detail } => json!({
             "type": "warning",
@@ -646,6 +676,7 @@ fn encode(event: Event) -> Value {
         Event::ClientUsage { .. } | Event::MemberStats { .. } => json!({ "type": "ignored" }),
         Event::Stopped(error) => json!({
             "type": "stopped",
+            "lingering": error.as_ref().is_some_and(|(_, detail)| lingering(detail)),
             "error": error.map(|(_, detail)| detail),
         }),
     }

@@ -4,9 +4,11 @@ typedef struct Session FlexspeakSession;
 typedef void (*FlexspeakCallback)(const char *json, void *context);
 
 FlexspeakSession *flexspeak_connect(const char *address, const char *nickname, const char *password,
+                                    unsigned long long channel, const char *channel_password,
                                     FlexspeakCallback callback, void *context);
 void flexspeak_command(FlexspeakSession *session, const char *json);
 void flexspeak_disconnect(FlexspeakSession *session);
+void flexspeak_leave_all(void);
 _Bool flexspeak_frame_peek(FlexspeakSession *session, unsigned long slot, unsigned int *width,
                            unsigned int *height, float *rotation);
 _Bool flexspeak_frame_nv12(FlexspeakSession *session, unsigned long slot, unsigned int width,

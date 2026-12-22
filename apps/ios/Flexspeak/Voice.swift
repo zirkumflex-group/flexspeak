@@ -121,6 +121,9 @@ enum Route: Equatable {
 /// One event from the Rust session. Each type fills in only its own fields.
 private struct Wire: Decodable {
     let type: String
+    var waitMs: Double?
+    var silent: Int?
+    var lingering: Bool?
     var text: String?
     var error: String?
     var server: String?
@@ -174,11 +177,30 @@ private struct Wire: Decodable {
     var peer: String?
 }
 
+/// One session's way back to the app. A session takes a moment to end, and what it still says
+/// by then must not be taken for the next one's: its last word would end that one too.
+private final class Line: @unchecked Sendable {
+    let voice: Voice
+    let number: Int
+
+    init(voice: Voice, number: Int) {
+        self.voice = voice
+        self.number = number
+    }
+}
+
 private let deliver: FlexspeakCallback = { json, context in
     guard let json, let context else { return }
     let data = Data(bytes: json, count: strlen(json))
-    let voice = Unmanaged<Voice>.fromOpaque(context).takeUnretainedValue()
-    DispatchQueue.main.async { voice.receive(data) }
+    let line = Unmanaged<Line>.fromOpaque(context).takeUnretainedValue()
+    DispatchQueue.main.async { line.voice.receive(data, from: line) }
+}
+
+/// A connection that dropped while the session gets it back by itself, as on desktop: the tree
+/// stays, dimmed, under a word on why and when it is tried next.
+struct Outage: Equatable {
+    var cause: String
+    var nextTry: Date
 }
 
 /// The connection and everything the screens show about it.
@@ -191,6 +213,12 @@ final class Voice {
     var status = ""
     var failure: String?
     var warning: String?
+    /// What the warning is about, so only that getting better takes it away.
+    private var warningSource: String?
+    /// The connection dropped and is coming back; nil while it is up.
+    var outage: Outage?
+    /// How long the server has answered nothing, in seconds. It counts as lost after 30.
+    var silentSeconds = 0
     var server = ""
     var serverVersion = ""
     var channels: [Channel] = []
@@ -240,19 +268,40 @@ final class Voice {
     var openChat: ChatScope?
     /// Where a tapped notification leads, until the screen has gone there.
     var route: Route?
-    /// The connection dropped and is being made again.
+    /// The connection ended and is being made afresh, which the session could not do itself.
     var reconnecting = false
     /// The sheet a preview scene opens on (see Scenes.swift).
     var openingSheet: String?
     /// Why the server turned the connection away, in plain words, until it has stopped.
     private var refusal: String?
     /// What the running connection was made with, to make it again when it drops.
-    private var lastConnection: (address: String, nickname: String, password: String)?
-    /// The channel to go back to after reconnecting.
-    private var rejoin: Int?
+    private(set) var lastConnection: Destination?
+    /// The channel still to be reached: a shortcut's, or the one to go back to after a drop.
+    private var bound: (channel: Int, name: String, password: String)?
+    private var boundWait: Task<Void, Never>?
+    /// Where to go once the running session has ended.
+    private var next: Destination?
     private var lastChannel: Int?
+    /// The channel passwords that were given, by channel, to come back with.
+    private var channelPasswords: [Int: String] = [:]
     private var retry: Task<Void, Never>?
     private var attempts = 0
+    /// Tries made while the server still held an earlier connection of ours.
+    private var lingers = 0
+    /// Which session is the running one; an earlier one's last events are not for the screen.
+    private var number = 0
+    private let network = NetworkPath()
+    private var networkCheck: Task<Void, Never>?
+    /// When the app last came to the front or the network changed. A drop found right after is
+    /// from before that, and trying again at once is worth it.
+    private var refreshed = Date.distantPast
+    /// Whose stream was on screen when the connection dropped, to watch it again.
+    private var rewatch: (uid: String, until: Date)?
+    /// Whose stream ended last by itself, and when: a drop ends it just before it says so.
+    private var lost: (uid: String, at: Date)?
+
+    /// For what runs outside the screens: a shortcut that connects.
+    private(set) static weak var current: Voice?
 
     var unreadTotal: Int { unread.values.reduce(0, +) }
     var ownName: String { channels.lazy.flatMap(\.members).first { $0.isSelf }?.name ?? "" }
@@ -261,9 +310,16 @@ final class Voice {
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
     init() {
+        Voice.current = self
+        routes.restart = { [weak self] in self?.send(["type": "restartAudio"]) }
+        network.changed = { [weak self] in self?.networkChanged() }
         // The Live Activity's two buttons (see Activity/ChannelActivity.swift).
         let center = NotificationCenter.default
         observers = [
+            // Swiped away while connected in the background.
+            center.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+                flexspeak_leave_all()
+            },
             center.addObserver(forName: .flexspeakToggleMute, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, self.phase == .connected else { return }
@@ -291,36 +347,160 @@ final class Voice {
     /// The stream's byte count at the last reading, for its bitrate.
     @ObservationIgnored private var streamBytes: (count: Int, at: Date)?
 
-    func connect(address: String, nickname: String, password: String) async {
+    func connect(to destination: Destination) async {
         guard phase == .idle else { return }
         attempts = 0
-        rejoin = nil
+        lingers = 0
         lastChannel = nil
-        lastConnection = (address, nickname, password)
+        rewatch = nil
+        channelPasswords = [:]
+        lastConnection = destination
+        if let channel = destination.channel {
+            if !destination.channelPassword.isEmpty { channelPasswords[channel] = destination.channelPassword }
+            head(for: channel, name: destination.channelName)
+        } else {
+            head(for: nil)
+        }
         await open()
     }
 
-    /// Stops trying to get a dropped connection back.
+    /// Goes to a saved channel from wherever the app is: joins it on the server you are on,
+    /// or leaves that server for the other one.
+    func go(to destination: Destination) {
+        failure = nil
+        if phase == .connected, session != nil {
+            if outage == nil, let here = lastConnection, Places.same(here.address, destination.address),
+               let channel = destination.channel {
+                if !destination.channelPassword.isEmpty { channelPasswords[channel] = destination.channelPassword }
+                head(for: channel, name: destination.channelName)
+                arrive()
+                return
+            }
+            // It connects once this session has said its last.
+            next = destination
+            disconnect()
+            return
+        }
+        if phase != .idle { cancelReconnect() }
+        phase = .idle
+        Task { await connect(to: destination) }
+    }
+
+    /// Notes the channel to end up in. One that never shows up in the tree is given up on.
+    private func head(for channel: Int?, name: String = "") {
+        boundWait?.cancel()
+        bound = channel.map { ($0, name, channelPasswords[$0] ?? "") }
+    }
+
+    /// Joins the channel being headed for, once the tree shows it and you are not in it yet.
+    /// The server puts you there on connecting when it can, so this is for when it could not.
+    private func arrive() {
+        guard let wanted = bound, let currentChannel else { return }
+        guard let channel = channels.first(where: { $0.id == wanted.channel }) else {
+            // The tree arrives in pieces.
+            guard boundWait == nil || boundWait?.isCancelled == true else { return }
+            boundWait = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(6))
+                guard !Task.isCancelled, let self, self.bound?.channel == wanted.channel else { return }
+                self.boundWait = nil
+                self.bound = nil
+                let name = wanted.name.isEmpty ? "The channel" : "“\(wanted.name)”"
+                self.warn("\(name) is no longer on this server.", source: "Join")
+            }
+            return
+        }
+        head(for: nil)
+        boundWait = nil
+        guard channel.id != currentChannel else { return }
+        if channel.hasPassword, wanted.password.isEmpty {
+            channelNeedingPassword = channel.id
+        } else {
+            join(channel, password: wanted.password)
+        }
+    }
+
+    /// Asks for a new connection now, rather than waiting for the next try or for the old one
+    /// to be given up on.
+    func tryNow() {
+        guard phase == .connected, session != nil else { return }
+        outage?.nextTry = .now
+        send(["type": "reconnect"])
+    }
+
+    /// The app came to the front: whatever went wrong behind it is put right now.
+    func cameForward() {
+        refreshed = .now
+        guard session != nil else { return }
+        routes.recover()
+        if outage != nil { tryNow() } else { checkNetwork() }
+    }
+
+    /// Another network took over, or there is one again.
+    private func networkChanged() {
+        refreshed = .now
+        if reconnecting, session == nil {
+            retry?.cancel()
+            retry = Task { [weak self] in await self?.open() }
+        } else if outage != nil {
+            tryNow()
+        } else {
+            checkNetwork()
+        }
+    }
+
+    /// Gives the connection a few seconds to show it still works, and makes a new one if it
+    /// doesn't. The old way may well live on, as Wi-Fi does while cellular comes and goes.
+    private func checkNetwork() {
+        guard phase == .connected else { return }
+        networkCheck?.cancel()
+        networkCheck = Task { [weak self] in
+            for _ in 0..<6 {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self, self.phase == .connected, self.outage == nil else { return }
+                if self.silentSeconds >= 3, self.network.online {
+                    self.tryNow()
+                    return
+                }
+            }
+        }
+    }
+
+    private func warn(_ text: String?, source: String) {
+        warning = text
+        warningSource = source
+    }
+
+    /// Stops connecting, or trying to get a dropped connection back.
     func cancelReconnect() {
         retry?.cancel()
         retry = nil
         reconnecting = false
         lastConnection = nil
+        next = nil
+        // What this session still has to say is about a connection nobody waits for.
+        number += 1
         if let session {
             player.stop()
             self.session = nil
             flexspeak_disconnect(session)
         }
+        clear()
         phase = .idle
         status = ""
     }
 
     private func open() async {
-        guard let (address, nickname, password) = lastConnection else { return }
+        guard let destination = lastConnection else { return }
+        number += 1
+        let mine = number
         phase = .connecting
         failure = nil
-        if !reconnecting { status = "Waiting for microphone access…" }
-        guard await AVAudioApplication.requestRecordPermission() else {
+        let quiet = reconnecting || lingers > 0
+        if !quiet { status = "Waiting for microphone access…" }
+        let allowed = await AVAudioApplication.requestRecordPermission()
+        // Cancelled, or sent elsewhere, while the phone was asking.
+        guard mine == number else { return }
+        guard allowed else {
             phase = .idle
             reconnecting = false
             failure = "Flexspeak needs the microphone. Allow it in Settings, then connect again."
@@ -334,21 +514,22 @@ final class Voice {
             failure = "Cannot start audio: \(error.localizedDescription)"
             return
         }
-        if !reconnecting { status = "Connecting…" }
-        let context = Unmanaged.passUnretained(self).toOpaque()
+        if !quiet { status = "Connecting…" }
+        // Straight into the channel: nobody hears you pass through the server's default one.
+        let channel = UInt64(clamping: bound?.channel ?? 0)
+        let channelPassword = bound?.password ?? ""
+        // Let go of when the session has said its last (`stopped`).
+        let line = UInt(bitPattern: Unmanaged.passRetained(Line(voice: self, number: mine)).toOpaque())
         let opened: UInt? = await Task.detached {
-            let pointer = address.withCString { address in
-                nickname.withCString { nickname in
-                    password.withCString { password in
-                        flexspeak_connect(address, nickname, password, deliver, context)
-                    }
-                }
-            }
+            let pointer = flexspeak_connect(
+                destination.address, destination.nickname, destination.password,
+                channel, channelPassword, deliver, UnsafeMutableRawPointer(bitPattern: line)
+            )
             return pointer.map { UInt(bitPattern: $0) }
         }.value
-        let made = opened.flatMap { OpaquePointer(bitPattern: $0) }
-        // Cancelled while it was being made.
-        if lastConnection == nil, let made {
+        guard let made = opened.flatMap({ OpaquePointer(bitPattern: $0) }) else { return }
+        // Cancelled while it was being made, or over already.
+        guard mine == number, phase != .idle, lastConnection != nil else {
             flexspeak_disconnect(made)
             return
         }
@@ -357,6 +538,7 @@ final class Voice {
 
     func disconnect() {
         lastConnection = nil
+        head(for: nil)
         guard let session else {
             // A preview scene has no connection behind it.
             if phase == .connected { phase = .idle }
@@ -379,6 +561,7 @@ final class Voice {
     }
 
     func join(_ channel: Channel, password: String = "") {
+        if !password.isEmpty { channelPasswords[channel.id] = password }
         send(["type": "join", "channel": channel.id, "password": password])
     }
 
@@ -407,11 +590,23 @@ final class Voice {
         return .direct(key)
     }
 
-    /// Sends a text message. False when it can't go: the person has left the server.
+    /// Saves the way to a channel on this server, for Shortcuts and the Connect screen.
+    func save(_ channel: Channel) -> Place? {
+        guard var destination = lastConnection else { return nil }
+        destination.channel = channel.id
+        destination.channelName = channel.name
+        destination.channelPassword = channelPasswords[channel.id] ?? ""
+        let place = Places.shared.save(destination, server: server)
+        if place == nil { warn("The phone's Keychain didn't keep this channel. Try again.", source: "Places") }
+        return place
+    }
+
+    /// Sends a text message. False when it can't go: the person has left the server, or the
+    /// connection is away.
     @discardableResult
     func say(_ text: String, to scope: ChatScope) -> Bool {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return false }
+        guard !text.isEmpty, outage == nil else { return false }
         switch scope {
         case .channel:
             send(["type": "chat", "to": "channel", "message": text])
@@ -440,6 +635,11 @@ final class Voice {
         if chat.count > 2000 { chat.removeFirst(chat.count - 2000) }
         let seen = openChat == line.scope && UIApplication.shared.applicationState == .active
         if !line.own, !seen { unread[line.scope, default: 0] += 1 }
+    }
+
+    /// Someone's identity, which outlives a reconnect; their number doesn't.
+    private func uid(of client: Int) -> String? {
+        channels.lazy.flatMap(\.members).first { $0.id == client }?.uid.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     private func broadcastStarted() {
@@ -491,11 +691,18 @@ final class Voice {
         flexspeak_command(session, json)
     }
 
-    fileprivate func receive(_ data: Data) {
+    fileprivate func receive(_ data: Data, from line: Line) {
         guard let event = try? JSONDecoder().decode(Wire.self, from: data) else { return }
+        // Nothing comes after it.
+        if event.type == "stopped" { Unmanaged.passUnretained(line).release() }
+        guard line.number == number else {
+            // The phone's audio is given back once nobody uses it.
+            if event.type == "stopped", phase == .idle { routes.deactivate() }
+            return
+        }
         switch event.type {
         case "status":
-            status = event.text ?? ""
+            if !reconnecting, lingers == 0 { status = event.text ?? "" }
         case "connected":
             audioDescription = event.text ?? ""
             // A new session starts muted. A connection the session brought back by itself keeps
@@ -505,29 +712,54 @@ final class Voice {
                 deafened = false
             }
             phase = .connected
-            if reconnecting {
+            silentSeconds = 0
+            // The session goes back to its channel by itself, but knows only the password it
+            // first connected with.
+            if outage != nil, let lastChannel {
+                head(for: lastChannel, name: channels.first { $0.id == lastChannel }?.name ?? "")
+            }
+            if reconnecting || outage != nil {
                 reconnecting = false
+                outage = nil
                 warning = nil
                 Notifier.shared.post(.connection, title: "Reconnected", body: "You're back on the server.")
             }
             attempts = 0
+            lingers = 0
             if !inbox.open() {
-                warning = "Screen sharing is unavailable: the local link to the broadcast extension can't be opened."
+                warn("Screen sharing is unavailable: the local link to the broadcast extension can't be opened.", source: "Broadcast")
             }
+        case "reconnecting":
+            // Before a first connection there is nothing to come back to.
+            guard phase == .connected else { break }
+            let first = outage == nil
+            outage = Outage(cause: event.text ?? "", nextTry: .now.addingTimeInterval((event.waitMs ?? 0) / 1000))
+            guard first else { break }
+            networkCheck?.cancel()
+            if let lost, Date.now.timeIntervalSince(lost.at) < 2 {
+                // The stream itself may have to be started again by whoever shares it.
+                rewatch = (lost.uid, .now.addingTimeInterval(120))
+                streamNotice = nil
+            }
+            talking = []
+            streamers = []
+            transmitting = false
+            level = 0
+            silentSeconds = 0
+            ping = nil
+            lossIn = nil
+            lossOut = nil
+            health = .unknown
+            Notifier.shared.post(.connection, title: "Connection lost", body: "Flexspeak is reconnecting.")
+            if network.online, Date.now.timeIntervalSince(refreshed) < 8 { tryNow() }
         case "state":
             server = event.server ?? ""
             serverVersion = event.serverVersion ?? ""
             channels = event.channels ?? []
             currentChannel = event.current
             if let current = event.current { lastChannel = current }
+            arrive()
             canTalk = event.canTalk ?? false
-            // Back where you were before the connection dropped.
-            // The tree arrives in pieces, so this waits until that channel is in it.
-            if let wanted = rejoin, let current = currentChannel,
-               let channel = channels.first(where: { $0.id == wanted }) {
-                rejoin = nil
-                if wanted != current, !channel.hasPassword { join(channel) }
-            }
         case "talking":
             talking = Set(event.ids ?? [])
         case "transmitting":
@@ -548,14 +780,15 @@ final class Voice {
             lossIn = event.lossIn
             lossOut = event.lossOut
             health = event.health.flatMap(Health.init) ?? .unknown
+            silentSeconds = event.silent ?? 0
         case "streamers":
             streamers = Set(event.ids ?? [])
         case "refused":
             refusal = event.text
         case "warning":
-            warning = event.text
+            warn(event.text, source: event.source ?? "")
         case "recovered":
-            warning = nil
+            if warningSource == event.source { warning = nil }
         case "password":
             channelNeedingPassword = event.channel
         case "poked":
@@ -595,6 +828,15 @@ final class Voice {
                 let name = channels.lazy.flatMap(\.members).first { $0.id == stream.publisher }?.name ?? "Someone"
                 Notifier.shared.post(.stream, title: "\(name) is live", body: stream.name, route: .stream(stream.id))
             }
+            // Back on the stream that was on screen when the connection dropped.
+            if let wanted = rewatch {
+                if Date.now > wanted.until {
+                    rewatch = nil
+                } else if watching == nil, let stream = streams.first(where: { uid(of: $0.publisher) == wanted.uid }) {
+                    rewatch = nil
+                    watch(stream)
+                }
+            }
         case "notice":
             streamNotice = event.text
         case "sharing":
@@ -624,6 +866,7 @@ final class Voice {
                     send(["type": "streamVolume", "slot": slot, "percent": streamVolume])
                 }
             } else if watching?.stream.id == stream.id {
+                lost = uid(of: stream.publisher).map { ($0, .now) }
                 player.stop()
                 watching = nil
                 streamNotice = event.detail
@@ -651,11 +894,8 @@ final class Voice {
             watching?.summary = details.prefix(4).joined(separator: " · ")
             watching?.details = details
         case "stopped":
-            inbox.close()
-            sharing = Sharing()
-            player.stop()
-            watching = nil
             if let session {
+                player.stop()
                 self.session = nil
                 flexspeak_disconnect(session)
             }
@@ -666,12 +906,13 @@ final class Voice {
             if dropped {
                 if !reconnecting {
                     // The tree is already empty by now, so this is the last channel it showed.
-                    rejoin = lastChannel
+                    if let lastChannel { head(for: lastChannel) }
                     Notifier.shared.post(.connection, title: "Connection lost", body: "Flexspeak is reconnecting.")
                 }
                 reconnecting = true
                 phase = .connecting
                 attempts += 1
+                rewatch = nil
                 let wait = min(30, [2, 4, 8, 15][min(attempts - 1, 3)] * (attempts > 4 ? 2 : 1))
                 status = "Connection lost. Reconnecting…"
                 retry?.cancel()
@@ -680,30 +921,65 @@ final class Voice {
                     guard !Task.isCancelled else { return }
                     await self?.open()
                 }
+            } else if event.lingering == true, lastConnection != nil, next == nil, lingers < 12 {
+                // An earlier connection of ours the server hasn't given up on, which takes it
+                // half a minute.
+                lingers += 1
+                phase = .connecting
+                status = "The server still has your last connection. Trying again…"
+                retry?.cancel()
+                retry = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(5))
+                    guard !Task.isCancelled else { return }
+                    await self?.open()
+                }
             } else {
-                failure = refusal ?? event.error
+                // "Check its spelling" is no help to a phone without a network.
+                failure = event.error != nil && !network.online
+                    ? "The phone has no internet connection. Try again once it does."
+                    : refusal ?? event.error
                 reconnecting = false
                 lastConnection = nil
                 phase = .idle
                 status = ""
             }
             refusal = nil
-            chat = []
-            peers = []
-            unread = [:]
-            openChat = nil
-            channels = []
-            currentChannel = nil
-            talking = []
-            streams = []
-            streamers = []
-            activity = []
-            ping = nil
-            health = .unknown
+            clear()
             routes.deactivate()
+            if let next {
+                self.next = nil
+                failure = nil
+                Task { await connect(to: next) }
+            }
         default:
             break
         }
+        ChannelActivity.shared.sync(with: self)
+    }
+
+    /// Forgets what the ended session showed.
+    private func clear() {
+        inbox.close()
+        sharing = Sharing()
+        watching = nil
+        outage = nil
+        networkCheck?.cancel()
+        silentSeconds = 0
+        warning = nil
+        streamNotice = nil
+        channelNeedingPassword = nil
+        chat = []
+        peers = []
+        unread = [:]
+        openChat = nil
+        channels = []
+        currentChannel = nil
+        talking = []
+        streams = []
+        streamers = []
+        activity = []
+        ping = nil
+        health = .unknown
         ChannelActivity.shared.sync(with: self)
     }
 }

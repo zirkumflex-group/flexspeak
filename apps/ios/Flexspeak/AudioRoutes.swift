@@ -20,20 +20,107 @@ final class AudioRoutes {
     var problem: String?
     var usesSpeaker = UserDefaults.standard.object(forKey: "usesSpeaker") as? Bool ?? true
 
-    @ObservationIgnored private var observer: NSObjectProtocol?
+    /// Has the session open its audio again, on whatever the phone plays through now.
+    @ObservationIgnored var restart: (() -> Void)?
+    @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    /// Connected, so the phone's audio is ours to keep running.
+    @ObservationIgnored private var active = false
+    /// A call or another app took the audio and hasn't given it back.
+    @ObservationIgnored private var interrupted = false
+    /// The microphone chosen in Settings, to go back to when it comes back.
+    @ObservationIgnored private var wanted: String?
+    /// The devices and sample rate the session's audio was last opened on.
+    @ObservationIgnored private var opened: [String] = []
+    @ObservationIgnored private var settling: Task<Void, Never>?
 
     init() {
         try? configure()
         refresh()
-        observer = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
+        let center = NotificationCenter.default
+        observers = [
+            center.addObserver(
+                forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+            ) { [weak self] note in
+                let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
+                    .flatMap(AVAudioSession.RouteChangeReason.init)
+                MainActor.assumeIsolated { self?.routeChanged(reason) }
+            },
+            center.addObserver(
+                forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+            ) { [weak self] note in
+                let kind = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
+                    .flatMap(AVAudioSession.InterruptionType.init)
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if kind == .began {
+                        self.interrupted = true
+                    } else {
+                        // Whether or not iOS suggests resuming: a voice chat always should.
+                        self.recover()
+                    }
+                }
+            },
+            center.addObserver(
+                forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    // The phone's audio started over and forgot how it was set up.
+                    self?.interrupted = true
+                    self?.recover()
+                }
+            },
+        ]
+    }
+
+    private func routeChanged(_ reason: AVAudioSession.RouteChangeReason?) {
+        refresh()
+        guard active, reason == .newDeviceAvailable || reason == .oldDeviceUnavailable
+            || reason == .routeConfigurationChange else { return }
+        // AirPods with a poor connection come and go several times in a second, and take a
+        // moment to settle on a sample rate. One restart at the end is enough.
+        settling?.cancel()
+        settling = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled, let self, self.active, !self.interrupted else { return }
+            self.preferWanted()
+            guard self.route != self.opened else { return }
+            self.opened = self.route
+            self.restart?()
         }
     }
 
+    /// Takes the phone's audio back after a call, another app or a reset. While the call still
+    /// runs this fails, and the end of the call or opening the app tries again.
+    func recover() {
+        guard active, interrupted else { return }
+        do {
+            try configure()
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            return
+        }
+        interrupted = false
+        preferWanted()
+        refresh()
+        opened = route
+        restart?()
+    }
+
+    /// iOS forgets a chosen microphone once it disconnects.
+    private func preferWanted() {
+        let session = AVAudioSession.sharedInstance()
+        guard let wanted, session.currentRoute.inputs.first?.uid != wanted,
+              let port = session.availableInputs?.first(where: { $0.uid == wanted }) else { return }
+        try? session.setPreferredInput(port)
+    }
+
+    private var route: [String] {
+        let session = AVAudioSession.sharedInstance()
+        return (session.currentRoute.inputs + session.currentRoute.outputs).map(\.uid) + ["\(session.sampleRate)"]
+    }
+
     private func configure() throws {
-        var options: AVAudioSession.CategoryOptions = [.allowBluetooth]
+        var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP]
         if usesSpeaker { options.insert(.defaultToSpeaker) }
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
@@ -44,10 +131,16 @@ final class AudioRoutes {
     func activate() throws {
         try configure()
         try AVAudioSession.sharedInstance().setActive(true)
+        active = true
+        interrupted = false
+        preferWanted()
         refresh()
+        opened = route
     }
 
     func deactivate() {
+        active = false
+        settling?.cancel()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         refresh()
     }
@@ -69,6 +162,7 @@ final class AudioRoutes {
         guard let port = session.availableInputs?.first(where: { $0.uid == microphone.id }) else { return }
         do {
             try session.setPreferredInput(port)
+            wanted = microphone.id
             problem = nil
         } catch {
             problem = "Cannot use \(microphone.name): \(error.localizedDescription)"

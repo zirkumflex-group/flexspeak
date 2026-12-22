@@ -444,6 +444,9 @@ pub struct AudioEngine {
     /// second while they keep coming.
     gaps: Gaps,
     gaps_logged: Option<Instant>,
+    /// Catches a phone stopping the streams without saying so.
+    #[cfg(target_os = "ios")]
+    watchdog: Watchdog,
     /// When the worker last ran `tick`, for how long it had been away when it finds a gap.
     ticked: Option<Instant>,
     reference: Option<Reference>,
@@ -646,6 +649,8 @@ impl AudioEngine {
             sending: false,
             gaps: Gaps::default(),
             gaps_logged: None,
+            #[cfg(target_os = "ios")]
+            watchdog: Watchdog::new(callbacks(), Instant::now()),
             ticked: None,
             reference,
             input_clock: ResampleClock::default(),
@@ -819,6 +824,10 @@ impl AudioEngine {
             bail!("Audio device failed: {error}");
         }
         let now = Instant::now();
+        #[cfg(target_os = "ios")]
+        if self.watchdog.stalled(callbacks(), now) {
+            bail!("The phone stopped Flexspeak's audio");
+        }
         let away = self
             .ticked
             .replace(now)
@@ -1253,6 +1262,56 @@ fn is_route_change(kind: cpal::ErrorKind, text: &str) -> bool {
     ) && text.contains("Audio route changed")
 }
 
+/// How long a stream may go without a callback before it counts as stopped. Callbacks come at
+/// least every 100 ms, also while muted or silent.
+#[cfg(any(target_os = "ios", test))]
+const STALLED_AFTER: Duration = Duration::from_secs(2);
+
+/// Notices streams that stopped without an error: a phone call that never says it is over, or
+/// AirPods that drop out halfway through connecting, leave them open and silent for good.
+#[cfg(any(target_os = "ios", test))]
+struct Watchdog {
+    /// The callback counts last seen, the microphone's and the playback's, and when each grew.
+    seen: [(u64, Instant); 2],
+    /// The microphone has run since the devices opened. One that never starts is left alone,
+    /// since opening the devices over and over for it would break up what is heard.
+    captured: bool,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl Watchdog {
+    fn new(counts: [u64; 2], now: Instant) -> Self {
+        Self {
+            seen: counts.map(|count| (count, now)),
+            captured: false,
+        }
+    }
+
+    fn stalled(&mut self, counts: [u64; 2], now: Instant) -> bool {
+        self.captured |= self.seen[0].0 != counts[0];
+        for (seen, count) in self.seen.iter_mut().zip(counts) {
+            if seen.0 != count {
+                *seen = (count, now);
+            }
+        }
+        let still =
+            |index: usize| now.saturating_duration_since(self.seen[index].1) >= STALLED_AFTER;
+        still(1) || (self.captured && still(0))
+    }
+}
+
+/// How often the microphone's and the playback's callbacks have run.
+#[cfg(target_os = "ios")]
+static CALLBACKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+#[cfg(target_os = "ios")]
+fn callbacks() -> [u64; 2] {
+    [
+        CALLBACKS[0].load(Ordering::Relaxed),
+        CALLBACKS[1].load(Ordering::Relaxed),
+    ]
+}
+
 pub(crate) fn report_stream_error(error: cpal::Error, errors: &ArrayQueue<String>) {
     #[cfg(target_os = "ios")]
     if is_route_change(error.kind(), &error.to_string()) {
@@ -1282,6 +1341,8 @@ where
         config.config(),
         move |data: &[T], info| {
             let _trace = profiler::scope(Category::AudioCallbacks, "audio.capture_callback");
+            #[cfg(target_os = "ios")]
+            CALLBACKS[0].fetch_add(1, Ordering::Relaxed);
             let generation = capture.generation.load(Ordering::Acquire);
             if generation & 1 == 0 {
                 return;
@@ -1555,7 +1616,10 @@ where
             let observed = reference.as_ref().map(|_| Instant::now());
             let gaps = flow.gaps;
             #[cfg(target_os = "ios")]
-            PLAYBACK_CALLBACK_FRAMES.store((data.len() / channels) as u64, Ordering::Relaxed);
+            {
+                PLAYBACK_CALLBACK_FRAMES.store((data.len() / channels) as u64, Ordering::Relaxed);
+                CALLBACKS[1].fetch_add(1, Ordering::Relaxed);
+            }
             write_playback(
                 data,
                 channels,
@@ -1725,6 +1789,25 @@ mod tests {
         assert!(starved_callbacks(playback_target(48_000, false), 1024) > 0);
         assert_eq!(starved_callbacks(playback_target(48_000, true), 1024), 0);
         assert_eq!(starved_callbacks(playback_target(48_000, true), 2048), 0);
+    }
+
+    #[test]
+    fn streams_that_stop_without_an_error_are_noticed() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // Counts carry on from the streams before these.
+        let mut dog = Watchdog::new([40, 90], start);
+        assert!(!dog.stalled([41, 91], at(1900)));
+        assert!(!dog.stalled([41, 92], at(3800)));
+        assert!(dog.stalled([41, 93], at(3900)), "the microphone stopped");
+        assert!(!dog.stalled([42, 94], at(4000)));
+        assert!(dog.stalled([60, 94], at(6000)), "playback stopped");
+
+        // A microphone that never ran isn't a reason to keep opening the devices.
+        let mut dog = Watchdog::new([0, 0], start);
+        assert!(!dog.stalled([0, 1], at(1000)));
+        assert!(!dog.stalled([0, 2], at(2900)));
+        assert!(dog.stalled([0, 2], at(4900)));
     }
 
     #[test]

@@ -4,7 +4,7 @@ import Foundation
 // people, with no connection behind it, so every state can be looked at and photographed in
 // the simulator without joining a real server. Debug builds only.
 //
-//   --scene server | talking | sharing | watch | chat | statistics | settings | share
+//   --scene server | talking | sharing | watch | chat | statistics | settings | share | lost | unstable
 //   --scene monster     the Monster page, on the server `--backend http://…` names
 //   --theme flexspeak | grove | ocean | ember | iris     --appearance system | light | dark
 
@@ -87,6 +87,19 @@ extension Voice {
         receivedPackets = 18_932
         callbackFrames = 512
         activity = ["Mara connected", "Theo joined your channel", "Ines joined Raid night"]
+        if scene == "lost" {
+            outage = Outage(cause: "The server shut down", nextTry: .now.addingTimeInterval(14))
+            talking = []
+            streams = []
+            streamers = []
+            ping = nil
+            lossIn = nil
+            health = .unknown
+        }
+        if scene == "unstable" {
+            silentSeconds = 9
+            health = .fair
+        }
         if scene == "sharing" {
             sharing = Sharing(
                 active: true, live: true, detail: "",

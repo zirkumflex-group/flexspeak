@@ -183,6 +183,10 @@ struct ChatView: View {
         return false
     }
 
+    private var cannotSend: Bool {
+        gone || voice.outage != nil || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// The message box floats over the lines on glass, edged in the place's colour while typing.
     private var composer: some View {
         HStack(alignment: .bottom, spacing: 8) {
@@ -208,8 +212,8 @@ struct ChatView: View {
                     .background(Palette.accent, in: Circle())
             }
             .buttonStyle(.plain)
-            .disabled(gone || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .opacity(gone || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.42 : 1)
+            .disabled(cannotSend)
+            .opacity(cannotSend ? 0.42 : 1)
             .accessibilityLabel("Send")
         }
         .padding(.horizontal, 12)

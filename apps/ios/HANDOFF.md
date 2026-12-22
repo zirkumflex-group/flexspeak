@@ -31,7 +31,8 @@ A native iPhone app built on the Flexspeak Rust core, with a SwiftUI front end.
     `Palette.swift` holds the desktop's five themes, light and dark; `Controls.swift` the shared
     pieces and the Liquid Glass helpers; `Scenes.swift` the preview scenes; `ChatView.swift` text
     chat; `Notifier.swift` system notifications; `LiveActivity.swift` the app's half of the Live
-    Activity.
+    Activity; `Places.swift` saved channels and the Shortcuts action; `Network.swift` which
+    network the phone is on. The app's icon is the desktop's (`apps/desktop/assets/icon`).
   - `FlexspeakActivity/`: the widget extension that draws the Live Activity, and `Activity/`
     what it shares with the app (the activity's contents and its two buttons).
   - `FlexspeakBroadcast/`: the ReplayKit Broadcast Upload Extension for screen sharing.
@@ -52,6 +53,29 @@ xcodebuild -project Flexspeak.xcodeproj -scheme Flexspeak -configuration Release
 xcrun devicectl device install app --device <udid> build/Build/Products/Release-iphoneos/Flexspeak.app
 xcrun devicectl device process launch --terminate-existing --device <udid> io.zirkumflex.flexspeak
 ```
+
+## TestFlight
+
+Nothing builds this by itself; a merge to `main` reaches no phone. On a Mac signed in to the RIDR
+GmbH team, `apps/ios/scripts/archive.sh --upload` archives and uploads (without `--upload` it only
+exports). The build number is the UTC date and time. The version is `MARKETING_VERSION` in
+`project.yml`, once per target. Then, with `asc`:
+
+1. Wait until the build is VALID, and see that it says IN_BETA_TESTING.
+2. Only then expire the build before it (`asc builds expire --build-id … --confirm`, which can't
+   be undone), so testers have one build.
+
+The privacy manifest is `Flexspeak/PrivacyInfo.xcprivacy`: keep it true when the app starts to
+collect something or uses another of Apple's listed APIs. The app brings its own encryption
+(the TeamSpeak protocol, TLS and WebRTC), so it can't claim to use only what iOS has.
+Each new build stays at Missing Compliance until that is answered on App Store Connect's website
+(TestFlight, Manage next to the build): standard algorithms in addition to Apple's, not available
+in France. The API can't: it refuses a declaration for that combination. Apple then records
+`usesNonExemptEncryption = false`, meaning no documents are needed. An App Store release would
+have to leave France out.
+
+The first build in testing is 0.1.0 (20261222.1435), app id 6850714723. An upload is also refused
+without a text for the camera, which WebRTC refers to though the app doesn't use it.
 
 ## Design
 
@@ -75,7 +99,7 @@ server:
 xcrun simctl launch <sim> io.zirkumflex.flexspeak --scene sharing --appearance light --theme ember
 ```
 
-Scenes: `server`, `talking`, `sharing`, `watch`, `chat`, `statistics`, `settings`, `share`,
+Scenes: `server`, `talking`, `sharing`, `watch`, `chat`, `statistics`, `settings`, `share`, `lost`, `unstable`,
 `monster` (which shows what the collection server holds, not made-up cans); without
 `--scene` the app starts on Connect. A new state gets a new scene in `Scenes.swift`.
 
@@ -85,10 +109,7 @@ Scenes: `server`, `talking`, `sharing`, `watch`, `chat`, `statistics`, `settings
   kept as history lines, unread counts on the toolbar's bubble. Nothing is kept past the
   connection. A private conversation is filed under the person's identity, as the session files
   it (`chat_key`), and can only be written to while they are on the server.
-- **Reconnecting** (`Voice.swift`): a connection that was up and dropped is made again, after
-  2, 4, 8, 15 and then 30 seconds, and goes back to the channel it was in. One the server turned
-  away (wrong password, kicked, banned) or that never came up is not retried. In the background
-  the app only lives while audio runs, so a drop there may not be retried until it is opened.
+- **Reconnecting** (`Voice.swift`): see "Poor connections" below.
 - **Notifications** (`Notifier.swift`): local ones, made by the app while it stays connected in
   the background; there is no push server, so nothing arrives once iOS has suspended the app.
   One switch per kind in Settings; permission is asked from an offer above the voice bar or from
@@ -103,6 +124,46 @@ Scenes: `server`, `talking`, `sharing`, `watch`, `chat`, `statistics`, `settings
   gathered to one a second. The other choice is the caffeine estimate (below): the level, cans
   today, and a countdown to sleep-ready that the system runs by itself. Its figure is only as
   fresh as the app's last run and is marked "≈" after a quarter of an hour.
+
+## Saved channels and Shortcuts
+
+`Places.swift`. Hold a channel in the tree (or use the ⋯ menu for the one you are in) and choose
+Add to Shortcuts: the server, nickname and channel are saved, their passwords in the Keychain.
+A saved channel is listed on the Connect screen, and in the Shortcuts app by itself, one entry
+each under Flexspeak (`FlexspeakShortcuts`, an `AppShortcutsProvider`; `updateAppShortcutParameters`
+tells Shortcuts of a change). Holding the entry there offers Add to Home Screen, which is the only
+way to such an icon: iOS lets no app put one there itself. The action, Connect to Channel
+(`ConnectIntent`), also works in automations and with Siri. It opens the app and calls
+`Voice.go(to:)`, which joins the channel on the server you are on, or leaves that server for the
+other one. The channel goes to the server with the connection, so you arrive in it; when the
+server can't put you there, the app joins it, asks for its password, or says it is gone.
+
+Saving a channel again updates it and keeps its identity, so an icon made for it still works.
+Two addresses for one server count as two servers.
+
+## Poor connections
+
+- **A dropped connection** is brought back by the session itself, as on desktop
+  (`docs/error-handling.md`); its `reconnecting` event says why and when. The tree stays, dimmed,
+  under a strip with Try Now. Only a session that ended with an error is made afresh by Swift
+  (after 2, 4, 8, 15, then 30 s). Either way you go back to your channel, with its password, and
+  to the stream you were watching. One the server turned away is not retried.
+- **Another network** (`Network.swift`): when the path changes, or the app comes to the front, a
+  waiting reconnect is tried at once, and a connection the server has said nothing on for 3 s
+  within the next 6 is replaced, instead of after the 30 s it takes to time out.
+- **A connection the server still holds**: after the app was killed or lost its network, a server
+  may refuse the next one as a clone until the old one times out. The app says so and retries for
+  a minute. Swiped away, it says goodbye first (`flexspeak_leave_all`).
+- **AirPods and calls** (`AudioRoutes.swift`): the session opens its audio again once a route
+  change has settled for 0.7 s on other devices or another sample rate, after a call whether or
+  not iOS suggests resuming, and after the phone's audio services were reset. The microphone
+  chosen in Settings is taken again when it comes back. Under it all, `Watchdog` in the desktop's
+  `audio.rs` reopens streams that ran no callback for 2 s, which iOS doesn't report as an error.
+
+Checked in the simulator on 2026-12-22 against the throwaway server: a server restart, silence of
+9 and 33 s, coming to the front during silence, a killed app, and the notifications of a call and
+of an audio reset posted with the debugger while counting audio callbacks. Not checked, for want
+of a phone: real AirPods, a real call, and Wi-Fi handing over to cellular.
 
 ## Watching a stream
 
@@ -271,7 +332,7 @@ Waiting on feedback: whether playback is still choppy on the phone (Statistics s
 
 ## Still missing compared with desktop
 
-Sound with screen sharing, camera sharing, multiple servers, push-to-talk, voice activation, the
+Sound with screen sharing, camera sharing, several servers at once, push-to-talk, voice activation, the
 bundled extra themes (More Themes), settings sync, and chat history across connections.
 
 ## Rules to keep

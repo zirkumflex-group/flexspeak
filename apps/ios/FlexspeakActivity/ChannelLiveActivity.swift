@@ -78,7 +78,9 @@ private struct Heard: View {
     let state: ChannelActivityAttributes.ContentState
 
     var body: some View {
-        if state.talking.isEmpty {
+        if state.lost {
+            Text("Connection lost. Reconnecting…").foregroundStyle(Ink.muted)
+        } else if state.talking.isEmpty {
             Text(state.people == 1 ? "Only you here" : "\(state.people) people")
                 .foregroundStyle(Ink.muted)
         } else {
