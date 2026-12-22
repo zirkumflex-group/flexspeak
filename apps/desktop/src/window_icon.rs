@@ -94,6 +94,7 @@ unsafe fn round_corners(hwnd: windows_sys::Win32::Foundation::HWND) {
 }
 
 /// A full client area has no native resize border; return native edge hits at its perimeter.
+/// Maximized or full screen it has none to resize: its edges are the picture's.
 #[cfg(windows)]
 unsafe fn install_resize_handler(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -114,7 +115,10 @@ unsafe fn install_resize_handler(hwnd: windows_sys::Win32::Foundation::HWND) {
         // SAFETY: comctl32 supplies this live HWND on its owning thread. The subclass
         // stores no borrowed state and removes itself when the native window is destroyed.
         unsafe {
-            if message == WM_NCHITTEST && IsZoomed(hwnd) == 0 {
+            if message == WM_NCHITTEST
+                && IsZoomed(hwnd) == 0
+                && !crate::window_place::is_full_screen(hwnd)
+            {
                 let mut rect = RECT::default();
                 if GetWindowRect(hwnd, &mut rect) != 0 {
                     let x = (lparam as u16 as i16) as i32;

@@ -2803,7 +2803,10 @@ pub fn corner_button(s: &App, t: &Theme, up: bool) -> Option<El> {
     shown.then(|| {
         super::streams::frosted(
             t,
-            super::streams::holds_overlays(row().center().child(opener(s, t, Variant::Floating))),
+            super::streams::holds_overlays(
+                "chat",
+                row().center().child(opener(s, t, Variant::Floating)),
+            ),
         )
         .key("chat-corner")
         .pin(None, None, Some(INSET), Some(INSET))

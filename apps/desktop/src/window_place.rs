@@ -1,5 +1,6 @@
-//! The main window's place on screen, kept between launches, and the taskbar flash that asks
-//! for attention while it is in the background. Windows only; elsewhere these do nothing.
+//! The main window's place on screen, kept between launches, what full screen needs beyond
+//! covering the monitor, and the taskbar flash that asks for attention while the window is in
+//! the background. Windows only; elsewhere these do nothing.
 //! Like `window_icon`, the window is found by its title on the calling UI thread.
 
 use crate::settings::WindowPlace;
@@ -9,7 +10,8 @@ use crate::settings::WindowPlace;
 const GRAB: i32 = 48;
 
 /// Where the window is now, in physical pixels: its restored rectangle while it is maximized
-/// or minimized. `None` before the window exists, as in headless previews.
+/// or minimized. `None` before the window exists, as in headless previews, and in full screen,
+/// where it covers a monitor rather than being anywhere of its own.
 #[cfg(windows)]
 pub fn current() -> Option<WindowPlace> {
     use windows_sys::Win32::Foundation::RECT;
@@ -17,6 +19,9 @@ pub fn current() -> Option<WindowPlace> {
         GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, WINDOWPLACEMENT,
     };
     let hwnd = window()?;
+    if is_full_screen(hwnd) {
+        return None;
+    }
     // SAFETY: `hwnd` is a live window owned by this UI thread; both structs are plain data.
     unsafe {
         let maximized = IsZoomed(hwnd) != 0;
@@ -165,17 +170,26 @@ fn refresh_frame(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
+/// Whether the window is full screen, which has no caption: winit drops the frame styles then,
+/// and only then.
+#[cfg(windows)]
+pub fn is_full_screen(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, WS_CAPTION};
+    // SAFETY: only reads a style of the window it is given.
+    unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CAPTION == 0 }
+}
+
 /// Full screen, the whole window is the picture. Rune's frame treats a window that was
 /// maximized before going full screen as still maximized and keeps the sizing border's band at
 /// the top, plus a pixel at each edge with an auto-hiding taskbar, so the stream sat inside
-/// empty edges. Full screen has no caption (winit drops the frame styles), and then this hands
-/// the client area the whole window rect, after the procedures below have run.
+/// empty edges. This hands the client area the whole window rect, after the procedures below
+/// have run. It also hears first that another window comes to the front, see [`Taskbar`].
 #[cfg(windows)]
 fn fix_full_screen_frame(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetWindowLongPtrW, NCCALCSIZE_PARAMS, WM_NCCALCSIZE, WS_CAPTION,
+        NCCALCSIZE_PARAMS, WA_INACTIVE, WM_ACTIVATE, WM_NCCALCSIZE,
     };
     unsafe extern "system" fn procedure(
         hwnd: HWND,
@@ -188,8 +202,15 @@ fn fix_full_screen_frame(hwnd: windows_sys::Win32::Foundation::HWND) {
         // SAFETY: forwards to the next procedure; for `WM_NCCALCSIZE` with a nonzero
         // `wparam`, `lparam` points to the `NCCALCSIZE_PARAMS` Windows documents.
         unsafe {
-            let full_screen = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CAPTION == 0;
-            if message != WM_NCCALCSIZE || wparam == 0 || !full_screen {
+            if message == WM_ACTIVATE {
+                if wparam as u16 as u32 == WA_INACTIVE {
+                    stop_floating(hwnd);
+                } else {
+                    // Looked at closely again, as if it had just gone full screen.
+                    TASKBAR.set(Taskbar::default());
+                }
+            }
+            if message != WM_NCCALCSIZE || wparam == 0 || !is_full_screen(hwnd) {
                 return DefSubclassProc(hwnd, message, wparam, lparam);
             }
             let params = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
@@ -202,6 +223,236 @@ fn fix_full_screen_frame(hwnd: windows_sys::Win32::Foundation::HWND) {
     // SAFETY: `hwnd` is a live window owned by this UI thread, which runs its procedures.
     unsafe {
         SetWindowSubclass(hwnd, Some(procedure), 0x464C_5853, 0);
+    }
+}
+
+/// Keeps the taskbar off a full-screen picture.
+///
+/// Windows moves the taskbar aside when a window tells it that it is full screen. Rune hides
+/// the window from the desktop for the moment the change takes, winit tells the taskbar within
+/// that moment, and the taskbar, which finds no such window on screen, stays: over the foot of
+/// the picture, exactly where a stream's bar is. The pointer on its way there left the window
+/// and the bar went away. So the taskbar is told again once the window shows, and for a while
+/// after this looks whether it went.
+#[cfg(windows)]
+#[derive(Clone, Copy, Default)]
+struct Taskbar {
+    /// When the window came on screen in full screen. `None` until then, and in the window.
+    shown: Option<std::time::Instant>,
+    /// When to look again; at once without one.
+    next: Option<std::time::Instant>,
+    /// How often it was told since it last was out of the way.
+    told: u32,
+}
+
+#[cfg(windows)]
+thread_local! {
+    // A cell rather than a borrow: the calls below can bring the window's own messages in.
+    static TASKBAR: std::cell::Cell<Taskbar> = const {
+        std::cell::Cell::new(Taskbar { shown: None, next: None, told: 0 })
+    };
+    /// The window is over everything while it is in front: the taskbar wouldn't go.
+    static FLOATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How often the taskbar is told before the window goes over it.
+#[cfg(windows)]
+const TELL_TASKBAR: u32 = 3;
+
+/// Called with every poll: full screen, sees to it that the taskbar isn't over the picture, and
+/// says when to look again.
+#[cfg(windows)]
+pub fn keep_taskbar_away(full_screen: bool) -> Option<std::time::Instant> {
+    use std::time::Duration;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, HWND_TOPMOST};
+    let mut taskbar = TASKBAR.get();
+    if !full_screen {
+        if taskbar.shown.is_some() || FLOATING.get() {
+            TASKBAR.set(Taskbar::default());
+            if let Some(hwnd) = window() {
+                stop_floating(hwnd);
+            }
+        }
+        return None;
+    }
+    let now = std::time::Instant::now();
+    if let Some(next) = taskbar.next.filter(|next| now < *next) {
+        return Some(next);
+    }
+    let hwnd = window()?;
+    if !is_full_screen(hwnd) || is_cloaked(hwnd) {
+        taskbar.next = Some(now + Duration::from_millis(60));
+        TASKBAR.set(taskbar);
+        return taskbar.next;
+    }
+    let first = taskbar.shown.is_none();
+    let shown = *taskbar.shown.get_or_insert(now);
+    // Closely while it settles, then with the second's tick.
+    let wait = if now.duration_since(shown) < Duration::from_secs(3) {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(1)
+    };
+    taskbar.next = Some(now + wait);
+    // Behind another app the taskbar belongs there, and coming back moves it aside.
+    // SAFETY: takes nothing and returns a handle that is only compared.
+    let in_front = unsafe { GetForegroundWindow() } == hwnd;
+    let over = in_front && !FLOATING.get() && taskbar_over(hwnd);
+    let tell = first || (over && taskbar.told < TELL_TASKBAR);
+    let float = over && !tell;
+    taskbar.told = if tell { taskbar.told + 1 } else { 0 };
+    TASKBAR.set(taskbar);
+    if tell {
+        if over {
+            tracing::debug!(target: "flexspeak::ui", told = taskbar.told, "the taskbar is over full screen");
+        }
+        tell_taskbar(hwnd);
+    }
+    if float {
+        tracing::info!(target: "flexspeak::ui", "the taskbar stayed over full screen; the window goes over it");
+        FLOATING.set(true);
+        restack(hwnd, HWND_TOPMOST);
+    }
+    taskbar.next
+}
+
+#[cfg(not(windows))]
+pub fn keep_taskbar_away(_: bool) -> Option<std::time::Instant> {
+    None
+}
+
+/// Back among the other windows, and under the one that is in front now.
+#[cfg(windows)]
+fn stop_floating(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, HWND_NOTOPMOST, WS_EX_TOPMOST,
+    };
+    if !FLOATING.replace(false) {
+        return;
+    }
+    restack(hwnd, HWND_NOTOPMOST);
+    // SAFETY: the window in front is only read, and only stands for a place in the order.
+    unsafe {
+        let front = GetForegroundWindow();
+        if !front.is_null()
+            && front != hwnd
+            && GetWindowLongPtrW(front, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0
+        {
+            restack(hwnd, front);
+        }
+    }
+}
+
+/// Moves the window in the order of windows, without moving, sizing or activating it.
+#[cfg(windows)]
+fn restack(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    after: windows_sys::Win32::Foundation::HWND,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos,
+    };
+    // SAFETY: `hwnd` is a live window owned by this UI thread; `after` only names a place.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+}
+
+/// Whether Windows keeps a window off the screen though it counts as visible.
+#[cfg(windows)]
+fn is_cloaked(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    let mut cloaked = 0_u32;
+    // SAFETY: the attribute writes a 4-byte value into `cloaked` during the call.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+    cloaked != 0
+}
+
+/// Whether a taskbar is drawn over the window. One that hides itself leaves a strip of two
+/// pixels at the edge, which counts as out of the way.
+#[cfg(windows)]
+fn taskbar_over(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GW_HWNDPREV, GetClassNameW, GetWindow, GetWindowRect, IsWindowVisible,
+    };
+    // SAFETY: walks up the order of windows, reading each; a handle that has died by then
+    // fails the calls, which ends the walk or skips it.
+    unsafe {
+        let mut own = RECT::default();
+        if GetWindowRect(hwnd, &mut own) == 0 {
+            return false;
+        }
+        let mut above = GetWindow(hwnd, GW_HWNDPREV);
+        // Windows may be reordered under the walk; it never has to go this far.
+        for _ in 0..4096 {
+            if above.is_null() {
+                break;
+            }
+            let mut class = [0_u16; 32];
+            let length = GetClassNameW(above, class.as_mut_ptr(), class.len() as i32);
+            let class = String::from_utf16_lossy(&class[..length.max(0) as usize]);
+            let mut bar = RECT::default();
+            if matches!(class.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+                && IsWindowVisible(above) != 0
+                && !is_cloaked(above)
+                && GetWindowRect(above, &mut bar) != 0
+                && covers(
+                    [own.left, own.top, own.right, own.bottom],
+                    [bar.left, bar.top, bar.right, bar.bottom],
+                )
+            {
+                return true;
+            }
+            above = GetWindow(above, GW_HWNDPREV);
+        }
+    }
+    false
+}
+
+/// Whether a bar takes more than a hidden taskbar's strip of a window. Both are
+/// `[left, top, right, bottom]`.
+#[cfg(any(windows, test))]
+fn covers(window: [i32; 4], bar: [i32; 4]) -> bool {
+    let across = window[2].min(bar[2]) - window[0].max(bar[0]);
+    let down = window[3].min(bar[3]) - window[1].max(bar[1]);
+    across.min(down) > 6
+}
+
+/// Tells the taskbar that the window is full screen. It acts on a change, so it hears first
+/// that the window isn't.
+#[cfg(windows)]
+fn tell_taskbar(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{ITaskbarList2, TaskbarList};
+    let hwnd = windows::Win32::Foundation::HWND(hwnd);
+    // SAFETY: the UI thread runs COM for winit and the tray; the object lives for this call.
+    let told: windows::core::Result<()> = unsafe {
+        CoCreateInstance::<_, ITaskbarList2>(&TaskbarList, None, CLSCTX_INPROC_SERVER).and_then(
+            |list| {
+                list.HrInit()?;
+                list.MarkFullscreenWindow(hwnd, false)?;
+                list.MarkFullscreenWindow(hwnd, true)
+            },
+        )
+    };
+    if let Err(error) = told {
+        tracing::debug!(%error, "the taskbar wasn't told about full screen");
     }
 }
 
@@ -281,5 +532,17 @@ mod tests {
         assert!(usable(&place(1180, 790)));
         assert!(!usable(&place(0, 790)));
         assert!(!usable(&place(1180, 40)));
+    }
+
+    #[test]
+    fn a_taskbar_covers_a_window_unless_it_hides_itself() {
+        let window = [-2560, 0, 0, 1440];
+        assert!(covers(window, [-2560, 1392, 0, 1440]));
+        // On a side.
+        assert!(covers(window, [-2560, 0, -2498, 1440]));
+        // Hiding itself, it leaves two pixels at the edge.
+        assert!(!covers(window, [-2560, 1438, 0, 1486]));
+        // The other monitor's.
+        assert!(!covers(window, [0, 1392, 2560, 1440]));
     }
 }

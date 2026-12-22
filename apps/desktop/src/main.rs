@@ -5535,7 +5535,10 @@ impl App {
             Message::ToggleStreamEvenOut(stream) => {
                 self.server_mut().streaming.toggle_even_out(&stream);
             }
-            Message::StreamMore(menu) => self.ui.stream_menu = menu,
+            Message::StreamMore(menu) => {
+                self.ui.stream_menu = menu;
+                self.ui.stream_menu_at = None;
+            }
             Message::ToggleStreamStats => {
                 self.server_mut().streaming.show_stats = !self.server().streaming.show_stats;
                 self.save_stream_view();

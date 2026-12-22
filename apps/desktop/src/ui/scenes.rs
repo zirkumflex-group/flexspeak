@@ -351,6 +351,9 @@ pub const SCENES: &[Scene] = &[
     ("multiview-fullscreen-hover", multiview_fullscreen_hover),
     ("multiview-fullscreen-light", multiview_fullscreen_light),
     ("multiview-strip-hover", multiview_strip_hover),
+    ("multiview-strip-turned", multiview_strip_turned),
+    ("multiview-strip-menu", multiview_strip_menu),
+    ("watching-offer-menu", watching_offer_menu),
     ("multiview-strip-hover-light", multiview_strip_hover_light),
     ("streams-crowded", streams_crowded),
     ("watching-grid-hover-light", watching_grid_hover_light),
@@ -5543,6 +5546,44 @@ fn multiview_strip_hover(s: &mut App) {
     s.ui.stream_hover = Some("s1".into());
 }
 
+/// The wheel turning a small tile's sound: its bar says how loud it is meanwhile.
+fn multiview_strip_turned(s: &mut App) {
+    multiview_strip_hover(s);
+    s.server_mut().streaming.set_volume("s1", 85);
+    s.ui.bar_hold = Some(super::BarHold {
+        of: super::StreamMenu::Stream("s1".into()),
+        until: std::time::Instant::now() + std::time::Duration::from_secs(600),
+        volume: true,
+    });
+}
+
+/// A right-click on a small tile: everything its little bar has no room for.
+fn multiview_strip_menu(s: &mut App) {
+    multiview_strip_hover(s);
+    s.server_mut().streaming.strip = crate::streaming::Strip::Beside;
+    s.ui.stream_menu = Some(super::StreamMenu::Stream("s1".into()));
+    s.ui.stream_menu_at = Some(rune::PointerPress {
+        x: 1010.0,
+        y: 350.0,
+    });
+}
+
+/// A right-click on a stream you haven't joined.
+fn watching_offer_menu(s: &mut App) {
+    watching(s);
+    if let Some(stream) = s.server_mut().streaming.catalog.last_mut() {
+        stream.publisher = 3;
+        stream.name = "Theo’s game".into();
+    }
+    s.stream_view.hide_unjoined = false;
+    s.server_mut().streaming.strip = crate::streaming::Strip::Beside;
+    s.ui.stream_menu = Some(super::StreamMenu::Offer("s2".into()));
+    s.ui.stream_menu_at = Some(rune::PointerPress {
+        x: 1010.0,
+        y: 440.0,
+    });
+}
+
 /// The same in a light palette.
 fn multiview_strip_hover_light(s: &mut App) {
     multiview_strip_hover(s);
@@ -9582,6 +9623,273 @@ mod tests {
             (left..left + width).contains(&x) && (top..top + height).contains(&y)
         });
         assert_eq!(rt.state.ui.stream_hover.as_deref(), under);
+    }
+
+    fn frames(rt: &mut Runtime<App>, count: usize) {
+        for _ in 0..count {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    /// One notch of the wheel where an element is.
+    fn notch(rt: &mut Runtime<App>, key: &str, up: bool) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
+        rt.pointer_move(x, y);
+        frames(rt, 3);
+        rt.wheel_event(rune::WheelEvent::new(0.0, if up { 120.0 } else { -120.0 }).at(x, y));
+        frames(rt, 3);
+    }
+
+    fn right_click(rt: &mut Runtime<App>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        settle(rt);
+    }
+
+    /// Runs what the poll does to the stage's overlays, `after` from now.
+    fn pass(rt: &mut Runtime<App>, after: std::time::Duration) {
+        crate::ui::streams::tick(&mut rt.state, std::time::Instant::now() + after);
+        rt.invalidate();
+        frames(rt, 3);
+    }
+
+    fn volume(rt: &Runtime<App>, id: &str) -> u16 {
+        rt.state.server().streaming.volume(id)
+    }
+
+    #[test]
+    fn every_button_on_a_full_screen_bar_can_be_reached() {
+        let mut rt = runtime(evening_fullscreen, (2560.0, 1440.0));
+        settle(&mut rt);
+        for to in [
+            "mute",
+            "stream-volume",
+            "more",
+            "fullscreen",
+            "stop-watching",
+        ] {
+            rt.pointer_move(1280.0, 500.0);
+            frames(&mut rt, 3);
+            let (x, y) = rt.find(to).unwrap_or_else(|| panic!("no {to}"));
+            for step in 1..=20 {
+                let part = step as f32 / 20.0;
+                rt.pointer_move(1280.0 + (x - 1280.0) * part, 500.0 + (y - 500.0) * part);
+                rt.frame(1.0 / 60.0);
+                assert!(rt.find("solo-bar").is_some(), "gone on the way to {to}");
+            }
+            // Resting on the bar keeps it, however long.
+            pass(&mut rt, std::time::Duration::from_secs(20));
+            assert!(
+                rt.find(to).is_some(),
+                "gone while the pointer rests on {to}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resting_pointer_hides_with_the_bar_and_a_nudge_does_not_bring_them_back() {
+        let mut rt = runtime(evening_fullscreen, (2560.0, 1440.0));
+        settle(&mut rt);
+        rt.pointer_move(1280.0, 500.0);
+        frames(&mut rt, 3);
+        assert_eq!(rt.cursor(), rune::Cursor::Default);
+        pass(&mut rt, std::time::Duration::from_secs(2));
+        assert!(rt.find("solo-bar").is_some());
+        pass(&mut rt, std::time::Duration::from_secs(4));
+        assert!(rt.state.ui.streams_bar_hover.is_none());
+        settle(&mut rt);
+        assert!(rt.find("solo-bar").is_none());
+        assert_eq!(rt.cursor(), rune::Cursor::Hidden);
+        rt.pointer_move(1281.0, 501.0);
+        settle(&mut rt);
+        assert!(rt.find("solo-bar").is_none(), "a nudge");
+        assert_eq!(rt.cursor(), rune::Cursor::Hidden);
+        // Slow movement adds up.
+        for step in 2..8 {
+            rt.pointer_move(1280.0 + step as f32, 501.0);
+            frames(&mut rt, 2);
+        }
+        assert!(rt.find("solo-bar").is_some());
+        assert_eq!(rt.cursor(), rune::Cursor::Default);
+    }
+
+    #[test]
+    fn the_wheel_turns_a_stream_over_its_bar_and_in_the_grid_too() {
+        let mut rt = runtime(evening_fullscreen, (2560.0, 1440.0));
+        settle(&mut rt);
+        rt.pointer_move(1280.0, 700.0);
+        frames(&mut rt, 5);
+        for key in ["solo-bar", "stream-volume", "stream-mute", "more"] {
+            let before = volume(&rt, "s1");
+            notch(&mut rt, key, false);
+            assert_eq!(volume(&rt, "s1"), before - 5, "over {key}");
+        }
+
+        let mut rt = runtime(watching_five, (1400.0, 900.0));
+        settle(&mut rt);
+        assert_eq!(volume(&rt, "s1"), 100);
+        notch(&mut rt, "tile-s1", false);
+        assert_eq!(volume(&rt, "s1"), 95);
+
+        // A small stream has no slider, so its bar says how loud it is while it is turned.
+        let mut rt = runtime(watching_five_below, (1400.0, 900.0));
+        settle(&mut rt);
+        hover(&mut rt, "tile-s3");
+        assert!(rt.find("turned").is_none());
+        notch(&mut rt, "tile-s3", true);
+        assert_eq!(volume(&rt, "s3"), 105);
+        assert!(rt.find("turned").is_some());
+        pass(&mut rt, std::time::Duration::from_secs(2));
+        settle(&mut rt);
+        assert!(rt.find("turned").is_none());
+    }
+
+    #[test]
+    fn turning_a_muted_stream_up_brings_it_back_as_loud_as_it_was() {
+        let mut rt = runtime(watching_solo_wide, (1400.0, 900.0));
+        settle(&mut rt);
+        hover(&mut rt, "stage");
+        click(&mut rt, "stream-mute");
+        assert_eq!(volume(&rt, "s1"), 0);
+        notch(&mut rt, "video", true);
+        assert_eq!(volume(&rt, "s1"), 175);
+        // Turned down to nothing by hand, it starts from there.
+        let _ = rt
+            .state
+            .update(crate::Message::StreamVolume("s1".to_owned(), 0));
+        notch(&mut rt, "video", true);
+        assert_eq!(volume(&rt, "s1"), 5);
+    }
+
+    #[test]
+    fn up_down_and_m_turn_the_stream_under_the_pointer() {
+        let press = |rt: &mut Runtime<App>, which: rune::Key| key(rt, which, false);
+        let mut rt = runtime(watching_five_below, (1400.0, 900.0));
+        settle(&mut rt);
+        rt.pointer_leave();
+        settle(&mut rt);
+        press(&mut rt, rune::Key::Up);
+        assert_eq!(volume(&rt, "s1"), 100, "not from outside the streams");
+        hover(&mut rt, "tile-s2");
+        press(&mut rt, rune::Key::Up);
+        assert_eq!((volume(&rt, "s1"), volume(&rt, "s2")), (100, 105));
+        press(&mut rt, rune::Key::Text("m".into()));
+        assert_eq!(volume(&rt, "s2"), 0);
+        press(&mut rt, rune::Key::Text("m".into()));
+        assert_eq!(volume(&rt, "s2"), 105);
+
+        // Full screen, wherever the pointer is, and the bar shows what it did.
+        let mut rt = runtime(evening_fullscreen, (2560.0, 1440.0));
+        rt.pointer_leave();
+        rt.state.ui.streams_hover = false;
+        settle(&mut rt);
+        let before = volume(&rt, "s1");
+        press(&mut rt, rune::Key::Down);
+        assert_eq!(volume(&rt, "s1"), before - 5);
+        assert!(rt.find("solo-bar").is_some());
+        pass(&mut rt, std::time::Duration::from_secs(2));
+        settle(&mut rt);
+        assert!(rt.find("solo-bar").is_none());
+    }
+
+    #[test]
+    fn a_streams_bar_stays_while_its_menu_closes() {
+        let mut rt = runtime(evening_fullscreen, (2560.0, 1440.0));
+        settle(&mut rt);
+        rt.pointer_move(1280.0, 500.0);
+        frames(&mut rt, 3);
+        for pick in [None, Some("stream-stats")] {
+            click(&mut rt, "more");
+            assert!(rt.find("refresh-streams").is_some());
+            if let Some(pick) = pick {
+                let (x, y) = rt.find(pick).unwrap();
+                rt.pointer_move(x, y);
+                rt.frame(1.0 / 60.0);
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+            } else {
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Escape,
+                    mods: rune::Mods::default(),
+                });
+            }
+            for frame in 0..30 {
+                rt.frame(1.0 / 60.0);
+                assert!(rt.find("solo-bar").is_some(), "gone in frame {frame}");
+            }
+            assert!(rt.state.ui.stream_menu.is_none());
+            assert!(rt.state.ui.fullscreen.is_some(), "only the menu closed");
+        }
+    }
+
+    #[test]
+    fn a_right_click_on_a_stream_has_what_its_bar_has() {
+        let mut rt = runtime(watching_five_below, (1400.0, 900.0));
+        settle(&mut rt);
+        assert_eq!(rt.state.server().streaming.focused.as_deref(), Some("s2"));
+        right_click(&mut rt, "tile-s3");
+        assert_eq!(
+            rt.state.ui.stream_menu,
+            Some(super::super::StreamMenu::Stream("s3".into()))
+        );
+        click(&mut rt, "stream-silence");
+        assert_eq!(volume(&rt, "s3"), 0);
+        assert_eq!(rt.state.ui.stream_menu, None);
+        right_click(&mut rt, "tile-s3");
+        click(&mut rt, "stream-fullscreen");
+        assert!(rt.state.ui.fullscreen.is_some());
+        assert_eq!(
+            rt.state.server().streaming.focused.as_deref(),
+            Some("s3"),
+            "that one fills the screen"
+        );
+        right_click(&mut rt, "video");
+        click(&mut rt, "stream-fullscreen");
+        assert_eq!(rt.state.ui.fullscreen, None);
+        assert_eq!(rt.state.server().streaming.focused.as_deref(), Some("s2"));
+        // On its bar as well.
+        hover(&mut rt, "tile-s2");
+        right_click(&mut rt, "stream-name");
+        assert!(rt.find("stream-leave").is_some());
+    }
+
+    #[test]
+    fn a_press_anywhere_on_an_offered_streams_box_watches_it() {
+        let mut rt = runtime(watching, (1400.0, 900.0));
+        settle(&mut rt);
+        let (sender, mut commands) = tokio::sync::mpsc::channel(8);
+        rt.state.server_mut().session = Some(sender);
+        let [x, y, width, height] = rect(&rt, "tile-s2");
+        let mut asked = |rt: &mut Runtime<App>, x: f32, y: f32| {
+            rt.pointer_move(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.cursor(), rune::Cursor::Pointer);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            let mut watches = 0;
+            while let Ok(command) = commands.try_recv() {
+                watches += usize::from(
+                    matches!(command, crate::client::Command::WatchStream(id) if id == "s2"),
+                );
+            }
+            watches
+        };
+        assert_eq!(asked(&mut rt, x + 12.0, y + 12.0), 1, "in its corner");
+        assert_eq!(asked(&mut rt, x + width - 12.0, y + height - 12.0), 1);
+        let (button_x, button_y) = rt.find("watch-s2").unwrap();
+        assert_eq!(asked(&mut rt, button_x, button_y), 1, "once on the button");
+        assert!(rt.state.ui.stream_menu.is_none());
+
+        let mut rt = runtime(watching_offer_menu, (1400.0, 900.0));
+        rt.state.ui.stream_menu = None;
+        settle(&mut rt);
+        right_click(&mut rt, "tile-s2");
+        assert!(rt.find("stream-watch").is_some());
+        assert!(rt.find("stream-always").is_some());
     }
 
     #[test]
