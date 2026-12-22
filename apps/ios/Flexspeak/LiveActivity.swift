@@ -54,7 +54,7 @@ final class ChannelActivity {
         let heard = channel.members.filter { voice.talking.contains($0.id) }.map(\.name)
         let state = ChannelActivityAttributes.ContentState(
             channel: channel.name, people: channel.members.count, talking: Array(heard.prefix(3)),
-            muted: voice.muted, deafened: voice.deafened
+            muted: voice.muted, deafened: voice.deafened, lost: voice.outage != nil
         )
         guard let activity else {
             guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }

@@ -215,6 +215,9 @@ pub struct AudioHub {
     hushed: AtomicBool,
     /// Settings chosen while the devices are open, for the hub's thread to reopen them with.
     retune: Mutex<Option<Retune>>,
+    /// The phone's audio moved elsewhere: open the devices again.
+    #[cfg(target_os = "ios")]
+    restart: AtomicBool,
 }
 
 impl AudioHub {
@@ -244,6 +247,13 @@ impl AudioHub {
     /// them: the hub's thread picks the change up on its next tick.
     pub fn retune(&self, retune: Retune) {
         *self.retune.lock().unwrap() = Some(retune);
+    }
+
+    /// Opens the devices again, without waiting for them. For a phone, where AirPods coming or
+    /// going, or a call ending, changes what they run at without another device to choose.
+    #[cfg(target_os = "ios")]
+    pub fn restart(&self) {
+        self.restart.store(true, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -585,6 +595,10 @@ impl Core {
             if let Some(retune) = retune {
                 self.retune(retune, now);
             }
+            #[cfg(target_os = "ios")]
+            if self.hub.restart.swap(false, Ordering::AcqRel) {
+                self.restart(now);
+            }
             if now >= self.next_attempt {
                 self.maintain(now);
             }
@@ -740,6 +754,15 @@ impl Core {
         }
         self.close();
 
+        self.backoff = RETRY;
+        self.reopen(now);
+    }
+
+    /// Opens the devices again at once, however long the last failures had it wait.
+    #[cfg(target_os = "ios")]
+    fn restart(&mut self, now: Instant) {
+        tracing::info!("audio route changed; reopening the devices");
+        self.close();
         self.backoff = RETRY;
         self.reopen(now);
     }

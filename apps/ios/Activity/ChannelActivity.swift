@@ -14,6 +14,8 @@ struct ChannelActivityAttributes: ActivityAttributes {
         var talking: [String]
         var muted: Bool
         var deafened: Bool
+        /// The connection is away and being made again.
+        var lost = false
     }
 
     var server: String

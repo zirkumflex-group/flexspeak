@@ -38,6 +38,7 @@ struct FlexspeakApp: App {
 private struct Root: View {
     @Environment(Voice.self) private var voice
     @Environment(Monster.self) private var monster
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         @Bindable var monster = monster
@@ -51,6 +52,9 @@ private struct Root: View {
         .sheet(isPresented: $monster.showing) { MonsterView() }
         // The caffeine beside names is asked for the people the tree shows.
         .onChange(of: voice.channels) { _, channels in monster.see(channels) }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { voice.cameForward() }
+        }
         .preferredColorScheme(Look.shared.appearance.scheme)
         .tint(Palette.accent)
     }

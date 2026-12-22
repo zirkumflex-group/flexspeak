@@ -160,7 +160,10 @@ pub fn is_transient(error: &io::Error) -> bool {
 	}
 	#[cfg(windows)]
 	const NO_BUFFERS: i32 = 10055;
-	#[cfg(not(windows))]
+	// ENOBUFS. A phone on weak Wi-Fi runs into it often.
+	#[cfg(target_vendor = "apple")]
+	const NO_BUFFERS: i32 = 55;
+	#[cfg(not(any(windows, target_vendor = "apple")))]
 	const NO_BUFFERS: i32 = 105;
 	error.raw_os_error() == Some(NO_BUFFERS)
 }
@@ -616,7 +619,9 @@ mod tests {
 	fn no_buffers() -> io::Error {
 		#[cfg(windows)]
 		return io::Error::from_raw_os_error(10055);
-		#[cfg(not(windows))]
+		#[cfg(target_vendor = "apple")]
+		return io::Error::from_raw_os_error(55);
+		#[cfg(not(any(windows, target_vendor = "apple")))]
 		return io::Error::from_raw_os_error(105);
 	}
 

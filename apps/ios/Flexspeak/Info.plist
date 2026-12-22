@@ -22,8 +22,12 @@
 	<string>1</string>
 	<key>FlexspeakKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)io.zirkumflex.flexspeak.shared</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Flexspeak doesn't use the camera. A video library it includes can, so Apple asks for this text.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Flexspeak sends your voice to the TeamSpeak server when you unmute.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -35,7 +39,5 @@
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
-	<key>UIUserInterfaceStyle</key>
-	<string>Dark</string>
 </dict>
 </plist>

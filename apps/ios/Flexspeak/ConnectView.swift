@@ -7,6 +7,8 @@ struct ConnectView: View {
     @AppStorage("nickname") private var nickname = ""
     @State private var password = ""
     @State private var showingSettings = false
+    @State private var explaining: Place?
+    private let places = Places.shared
 
     private var ready: Bool {
         voice.phase == .idle
@@ -58,11 +60,11 @@ struct ConnectView: View {
 
                 Button {
                     Task {
-                        await voice.connect(
+                        await voice.connect(to: Destination(
                             address: address.trimmingCharacters(in: .whitespaces),
                             nickname: nickname.trimmingCharacters(in: .whitespaces),
                             password: password
-                        )
+                        ))
                     }
                 } label: {
                     Group {
@@ -85,10 +87,8 @@ struct ConnectView: View {
                             .font(.footnote)
                             .foregroundStyle(Palette.muted)
                         Spacer()
-                        if voice.reconnecting {
-                            Button("Cancel") { voice.cancelReconnect() }
-                                .buttonStyle(Toned())
-                        }
+                        Button("Cancel") { voice.cancelReconnect() }
+                            .buttonStyle(Toned())
                     }
                 }
                 if let failure = voice.failure {
@@ -96,6 +96,7 @@ struct ConnectView: View {
                         .font(.footnote)
                         .foregroundStyle(Palette.poor)
                 }
+                if !places.all.isEmpty { saved }
             }
             .padding(20)
             .frame(maxWidth: 520)
@@ -104,6 +105,52 @@ struct ConnectView: View {
         .scrollDismissesKeyboard(.interactively)
         .background(Palette.canvas.ignoresSafeArea())
         .sheet(isPresented: $showingSettings) { SettingsView() }
+        .sheet(item: $explaining) { ShortcutView(place: $0) }
+    }
+
+    /// The saved channels, each one tap away.
+    private var saved: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Overline("Channels")
+            VStack(spacing: 0) {
+                ForEach(places.all) { place in
+                    if place != places.all.first {
+                        Palette.hairline.frame(height: 1).padding(.leading, 56)
+                    }
+                    HStack(spacing: 0) {
+                        Button { voice.go(to: places.destination(place)) } label: {
+                            HStack(spacing: 12) {
+                                ServerTile(name: place.server)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(place.channelName)
+                                        .font(.callout.weight(.medium))
+                                        .foregroundStyle(Palette.text)
+                                    Text(place.server).font(.caption).foregroundStyle(Palette.muted)
+                                }
+                                .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.leading, 14)
+                            .frame(minHeight: 56)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Connect to \(place.channelName) on \(place.server)")
+                        Menu {
+                            Button("Add to Home Screen…", systemImage: "plus.app") { explaining = place }
+                            Button("Remove", systemImage: "trash", role: .destructive) { places.remove(place) }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .foregroundStyle(Palette.muted)
+                                .frame(width: 48, height: 56)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Options for \(place.channelName)")
+                    }
+                }
+            }
+            .card(padding: 0)
+        }
     }
 
     private func field(_ label: String, text: Binding<String>, keyboard: UIKeyboardType = .default) -> some View {
