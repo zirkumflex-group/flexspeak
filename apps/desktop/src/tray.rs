@@ -155,28 +155,13 @@ pub fn svg(state: State, dark: bool) -> String {
 
 /// The icon as straight RGBA, `size` pixels square.
 pub fn pixels(state: State, dark: bool, size: u32) -> Vec<u8> {
-    use resvg::{tiny_skia, usvg};
-
     let size = size.max(1);
-    let Some(mut pixmap) = tiny_skia::Pixmap::new(size, size) else {
-        return vec![0; size as usize * size as usize * 4];
-    };
-    if let Ok(tree) = usvg::Tree::from_str(&svg(state, dark), &usvg::Options::default()) {
-        let scale = size as f32 / tree.size().width().max(tree.size().height());
-        resvg::render(
-            &tree,
-            tiny_skia::Transform::from_scale(scale, scale),
-            &mut pixmap.as_mut(),
-        );
+    let bytes = size as usize * size as usize * 4;
+    let options = rune::SvgRasterOptions::new(size);
+    match rune::svg_rgba_with_options(svg(state, dark).as_bytes(), &options) {
+        Ok((width, height, rgba)) if (width, height) == (size, size) => rgba,
+        _ => vec![0; bytes],
     }
-    pixmap
-        .pixels()
-        .iter()
-        .flat_map(|pixel| {
-            let color = pixel.demultiply();
-            [color.red(), color.green(), color.blue(), color.alpha()]
-        })
-        .collect()
 }
 
 /// Shows `status` in the tray, adding the icon if needed, or removes it for `None`. Call on
@@ -600,72 +585,45 @@ mod tests {
     #[test]
     #[ignore]
     fn tray_sheet() {
-        use resvg::tiny_skia::{Color, IntSize, Pixmap, PixmapPaint, Transform};
+        use image::{Rgba, RgbaImage, imageops};
         let path = std::env::var("FLEXSPEAK_TRAY_SHEET").expect("FLEXSPEAK_TRAY_SHEET");
         let sizes = [16_u32, 24, 32];
         let zoom = 4_u32;
         let cell = 32 * zoom + 24;
         let columns = State::ALL.len() as u32;
         let band = cell + 48;
-        let mut sheet = Pixmap::new(columns * cell + 24, 2 * band).unwrap();
+        let mut sheet = RgbaImage::new(columns * cell + 24, 2 * band);
+        let icon =
+            |state, dark, size| RgbaImage::from_raw(size, size, pixels(state, dark, size)).unwrap();
         for (row, dark) in [false, true].into_iter().enumerate() {
             let bar = if dark {
-                Color::from_rgba8(0x1c, 0x1c, 0x1c, 255)
+                Rgba([0x1c, 0x1c, 0x1c, 255])
             } else {
-                Color::from_rgba8(0xee, 0xee, 0xee, 255)
+                Rgba([0xee, 0xee, 0xee, 255])
             };
             let top = row as u32 * band;
-            let mut fill = Pixmap::new(sheet.width(), band).unwrap();
-            fill.fill(bar);
-            sheet.draw_pixmap(
-                0,
-                top as i32,
-                fill.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                None,
-            );
+            let fill = RgbaImage::from_pixel(sheet.width(), band, bar);
+            imageops::replace(&mut sheet, &fill, 0, top.into());
             for (column, state) in State::ALL.into_iter().enumerate() {
                 let left = 24 + column as u32 * cell;
                 let mut x = left;
                 for size in sizes {
-                    let icon = Pixmap::from_vec(
-                        premultiply(pixels(state, dark, size)),
-                        IntSize::from_wh(size, size).unwrap(),
-                    )
-                    .unwrap();
-                    sheet.draw_pixmap(
-                        x as i32,
-                        (top + 12) as i32,
-                        icon.as_ref(),
-                        &PixmapPaint::default(),
-                        Transform::identity(),
-                        None,
-                    );
+                    let icon = icon(state, dark, size);
+                    imageops::overlay(&mut sheet, &icon, x.into(), (top + 12).into());
                     x += size + 10;
                 }
                 // The 16 px icon magnified, pixel for pixel, as it lands at 100% scale.
-                let small = Pixmap::from_vec(
-                    premultiply(pixels(state, dark, 16)),
-                    IntSize::from_wh(16, 16).unwrap(),
-                )
-                .unwrap();
-                let paint = PixmapPaint {
-                    quality: resvg::tiny_skia::FilterQuality::Nearest,
-                    ..PixmapPaint::default()
-                };
-                let scale = (zoom * 2) as f32;
-                sheet.draw_pixmap(
-                    0,
-                    0,
-                    small.as_ref(),
-                    &paint,
-                    Transform::from_row(scale, 0.0, 0.0, scale, left as f32, (top + 52) as f32),
-                    None,
+                let side = 16 * zoom * 2;
+                let large = imageops::resize(
+                    &icon(state, dark, 16),
+                    side,
+                    side,
+                    imageops::FilterType::Nearest,
                 );
+                imageops::overlay(&mut sheet, &large, left.into(), (top + 52).into());
             }
         }
-        sheet.save_png(path).unwrap();
+        sheet.save(path).unwrap();
     }
 
     #[cfg(windows)]
@@ -739,15 +697,5 @@ mod tests {
             ]
         );
         assert_eq!(native::action(&TrayEvent::Menu("other".into())), None);
-    }
-
-    fn premultiply(mut rgba: Vec<u8>) -> Vec<u8> {
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            let alpha = u16::from(pixel[3]);
-            for channel in &mut pixel[..3] {
-                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
-            }
-        }
-        rgba
     }
 }

@@ -91,6 +91,9 @@ pub struct Stats {
     /// Whether stream audio arrives, so its volume control shows even when the share was
     /// announced without audio and turned it on later.
     pub audio: bool,
+    /// Nobody has seen the picture for a while, so its frames aren't decoded. They count as
+    /// dropped below, and as one freeze once it is seen again.
+    pub resting: bool,
     /// How the video arrives, as running totals since the watch began, for the log.
     pub receive: Receive,
 }
@@ -729,6 +732,12 @@ impl Surfaces {
             surface.set_audio_enabled(enabled);
         }
     }
+    /// The window is in the tray or minimized: no stream shows until a painter draws it again.
+    pub fn set_unseen(&self) {
+        for surface in &self.slots {
+            surface.set_shown(false);
+        }
+    }
     /// Whether streams start evened out. Each view puts the streams it shows on it
     /// ([`View::follow_even_out`]).
     pub fn set_even_out(&self, on: bool) {
@@ -773,11 +782,21 @@ pub struct Frame {
     pub height: u32,
 }
 
-/// A picture's three I420 planes, each with its row stride in bytes. Rows may run past the
-/// visible width (decoders pad them); only `width` bytes of each row are pixels. Each slice
-/// holds at least `stride * (rows - 1) + width` bytes.
+/// A picture's planes, each with its row stride in bytes. Rows may run past the visible width
+/// (decoders pad them), and the last one may end with its pixels.
+#[derive(Clone, Copy)]
+pub(crate) enum PlaneData<'a> {
+    I420([(&'a [u8], usize); 3]),
+    /// Brightness, then both colours side by side.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows", target_os = "ios")),
+        allow(dead_code)
+    )]
+    Nv12([(&'a [u8], usize); 2]),
+}
+
 pub(crate) trait Planes: Send + Sync {
-    fn planes(&self) -> [(&[u8], usize); 3];
+    fn planes(&self) -> PlaneData<'_>;
 }
 
 /// Tightly packed planes, built from a synthetic scene picture.
@@ -787,9 +806,28 @@ struct Packed {
 }
 
 impl Planes for Packed {
-    fn planes(&self) -> [(&[u8], usize); 3] {
-        std::array::from_fn(|n| (self.planes[n].as_slice(), self.strides[n]))
+    fn planes(&self) -> PlaneData<'_> {
+        PlaneData::I420(std::array::from_fn(|n| {
+            (self.planes[n].as_slice(), self.strides[n])
+        }))
     }
+}
+
+/// The `n`th picture of a moving 1080p pattern, for the `stream-playing` scene.
+pub(crate) fn moving_picture(n: usize) -> Arc<dyn Planes> {
+    let plane = |w: usize, h: usize, base: usize| {
+        (0..w * h)
+            .map(|i| (base + ((i % w + i / w + n * 24) / 16 % 8) * 12) as u8)
+            .collect()
+    };
+    Arc::new(Packed {
+        planes: [
+            plane(1920, 1080, 60),
+            plane(960, 540, 90),
+            plane(960, 540, 110),
+        ],
+        strides: [1920, 960, 960],
+    })
 }
 
 #[derive(Default)]
@@ -849,6 +887,8 @@ pub struct Surface {
     /// Set while no painter draws this stream: a new frame of the same shape then doesn't
     /// wake the window, which would redraw everything for a picture nobody sees.
     hidden: std::sync::atomic::AtomicBool,
+    /// Told when a painter draws this stream again.
+    seen: tokio::sync::Notify,
     /// Frames this session uploaded to the GPU for drawing.
     presented: std::sync::atomic::AtomicU64,
 }
@@ -924,7 +964,14 @@ impl Surface {
     }
     /// Whether any painter draws this stream; see `hidden`.
     pub(crate) fn set_shown(&self, shown: bool) {
-        self.hidden.store(!shown, Ordering::Relaxed);
+        if self.hidden.swap(!shown, Ordering::Relaxed) && shown {
+            self.seen.notify_one();
+        }
+    }
+    /// Returns once a painter draws this stream again after a time out of sight.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios"))]
+    pub(crate) async fn seen(&self) {
+        self.seen.notified().await;
     }
     /// Whether a painter drew this stream last time.
     pub(crate) fn shown(&self) -> bool {
@@ -953,15 +1000,21 @@ impl Surface {
         let (width, height) = size;
         #[cfg(test)]
         {
-            let [(y, sy), (u, su), (v, sv)] = picture.planes();
+            // Where a chroma sample lies in its row, by plane format.
+            let ([(y, sy), (u, su), (v, sv)], step) = match picture.planes() {
+                PlaneData::I420(planes) => (planes, 1),
+                PlaneData::Nv12([luma, (uv, stride)]) => {
+                    ([luma, (uv, stride), (&uv[1..], stride)], 2)
+                }
+            };
             let mut pixels = Vec::with_capacity((width * height * 4) as usize);
             for row in 0..height as usize {
                 for x in 0..width as usize {
                     let chroma = row / 2;
                     pixels.extend(i601_pixel(
                         y[row * sy + x],
-                        u[chroma * su + x / 2],
-                        v[chroma * sv + x / 2],
+                        u[chroma * su + x / 2 * step],
+                        v[chroma * sv + x / 2 * step],
                     ));
                 }
             }

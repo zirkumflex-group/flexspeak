@@ -98,7 +98,7 @@ pub(super) fn start_with_servers(
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios"))]
 mod native {
     use super::*;
-    use crate::streaming::{MAX_CANDIDATES, protocol};
+    use crate::streaming::{MAX_CANDIDATES, PlaneData, protocol};
     use anyhow::{anyhow, bail, ensure};
     use futures::StreamExt;
     use libwebrtc::{
@@ -126,6 +126,9 @@ mod native {
     const INTERRUPTED: &str = "The video connection was interrupted. Watch again to reconnect.";
     /// How long the connection may stay `Disconnected` before the watch ends.
     const RECONNECT_GRACE: Duration = Duration::from_secs(10);
+    /// How long nobody sees a picture before its frames stop being decoded: long enough that a
+    /// look at another page or window comes back to a picture that never stopped.
+    const REST_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
     enum Callback {
         Candidate(Value),
@@ -266,6 +269,10 @@ mod native {
             let mut stats_request = None;
             let mut health = crate::streaming::health::Tracker::default();
             let mut last_audio_packets = 0;
+            // Since when nobody sees the picture, and whether decoding rests for that. The
+            // sound plays on, and the connection stays as it is.
+            let mut unseen: Option<Instant> = None;
+            let mut resting = false;
             let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
             stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -317,7 +324,24 @@ mod native {
                         ensure!(frame.sample_rate == 48000 && frame.num_channels == 2,"Unexpected stream audio format");
                         surface.publish_audio(generation,&frame.data);
                     },
+                    _ = surface.seen() => {
+                        unseen = None;
+                        if resting {
+                            resting = false;
+                            tracing::debug!(target: "flexspeak::stream", generation, "seen again, decoding goes on");
+                            // Asks the publisher for a keyframe; the last picture stays until then.
+                            factory.set_video_decoding(true);
+                            health = Default::default();
+                        }
+                    },
                     _ = stats_tick.tick() => {
+                        if surface.shown() {
+                            unseen = None;
+                        } else if unseen.get_or_insert_with(Instant::now).elapsed() >= REST_AFTER && first_frame && !resting {
+                            resting = true;
+                            tracing::debug!(target: "flexspeak::stream", generation, "nobody sees it, decoding rests");
+                            factory.set_video_decoding(false);
+                        }
                         ensure!(first_frame || started.elapsed() < Duration::from_secs(30), "No decoded video arrived within 30 seconds");
                         ensure!(disconnected.is_none_or(|at| at.elapsed() < RECONNECT_GRACE), INTERRUPTED);
                         if stats_request.is_none() {
@@ -327,7 +351,13 @@ mod native {
                     result = async { match &mut stats_request { Some(request) => request.await, None => std::future::pending().await } } => {
                         stats_request = None;
                         if let Ok(Ok(stats)) = result {
-                            let (mut summary, counters, audio_packets) = summarize_stats(&stats);
+                            let (mut summary, mut counters, audio_packets) = summarize_stats(&stats);
+                            summary.resting = resting;
+                            if resting {
+                                // What isn't decoded on purpose is no trouble; what goes missing is.
+                                counters.frames_decoded = counters.frames_received;
+                                counters.frames_dropped = 0;
+                            }
                             // Judged only once the picture plays: before that the phase says it.
                             if first_frame {
                                 summary.media = health.update(Instant::now(), counters, disconnected.is_some());
@@ -390,11 +420,11 @@ mod native {
     }
 
     impl crate::streaming::Planes for Decoded {
-        fn planes(&self) -> [(&[u8], usize); 3] {
+        fn planes(&self) -> PlaneData<'_> {
             let buffer = self.0.as_i420().expect("Decoded holds an I420 buffer");
             let (y, u, v) = buffer.data();
             let (sy, su, sv) = buffer.strides();
-            [(y, sy as usize), (u, su as usize), (v, sv as usize)]
+            PlaneData::I420([(y, sy as usize), (u, su as usize), (v, sv as usize)])
         }
     }
 
@@ -662,6 +692,52 @@ mod native {
                 final_stats.ice_path
             );
             println!("Receive: {:?}", final_stats.receive);
+            // Out of sight, decoding rests after a moment; seen again, the picture goes on.
+            let shown = |value: u8| {
+                let mut buffer = I420Buffer::new(320, 180);
+                let (y, u, v) = buffer.data_mut();
+                y.fill(value);
+                u.fill(90);
+                v.fill(240);
+                let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
+                frame.timestamp_us = start.elapsed().as_micros() as i64;
+                source.capture_frame(&frame);
+            };
+            surface.set_shown(false);
+            let (mut rested, mut again) = (None::<Instant>, None::<Instant>);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                for n in 0u64.. {
+                    tick.tick().await;
+                    shown(60 + (n % 100) as u8);
+                    while let Ok(event) = receiver.output.try_recv() {
+                        if let Output::Stats(stats) = event
+                            && stats.resting
+                        {
+                            ensure!(stats.media == crate::streaming::health::Media::Good);
+                            rested.get_or_insert_with(Instant::now);
+                        }
+                    }
+                    let picture = surface.take().is_some();
+                    match (rested, again) {
+                        // The frame on its way when it began may still come.
+                        (Some(at), None) if at.elapsed() > Duration::from_secs(2) => {
+                            surface.set_shown(true);
+                            again = Some(Instant::now());
+                        }
+                        (Some(at), None) if at.elapsed() > Duration::from_millis(500) => {
+                            ensure!(!picture, "Decoded while nobody sees it");
+                        }
+                        (_, Some(at)) if picture => {
+                            println!("Picture again after {:?}", at.elapsed());
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| anyhow!("The picture didn't come back"))??;
             // A clean local link: nothing lost, and the first keyframe was decoded.
             assert_eq!(final_stats.receive.lost, 0);
             assert!(final_stats.receive.keyframes >= 1);

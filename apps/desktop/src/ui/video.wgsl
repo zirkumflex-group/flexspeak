@@ -1,6 +1,8 @@
 struct Placement {
     rect: vec4<f32>, clip: vec4<f32>, fade: vec4<u32>,
-    viewport: vec4<f32>, image: vec4<f32>, opacity: vec4<f32>,
+    viewport: vec4<f32>, image: vec4<f32>,
+    // x: how opaque. y: 1 when u_plane and v_plane are the same one, with both colours in it.
+    opacity: vec4<f32>,
 };
 @group(0) @binding(0) var y_plane: texture_2d<f32>;
 @group(0) @binding(1) var u_plane: texture_2d<f32>;
@@ -21,7 +23,8 @@ fn rgb_at(pixel:vec2<i32>)->vec3<f32> {
     let p=clamp(pixel,vec2<i32>(0),vec2<i32>(u.image.xy)-vec2<i32>(1));
     let y=i32(round(textureLoad(y_plane,p,0).r*255.0));
     let cb=i32(round(textureLoad(u_plane,p/2,0).r*255.0))-128;
-    let cr=i32(round(textureLoad(v_plane,p/2,0).r*255.0))-128;
+    let last=textureLoad(v_plane,p/2,0);
+    let cr=i32(round(select(last.r,last.g,u.opacity.y>0.5)*255.0))-128;
     let l=((y*257*18997)>>16)-1160;
     let rgb=vec3<f32>(clamp(vec3<i32>((l+102*cr)>>6,(l-25*cb-52*cr)>>6,(l+128*cb)>>6),vec3<i32>(0),vec3<i32>(255)))/255.0;
     if u.image.w<0.5 { return select(pow((rgb+0.055)/1.055,vec3<f32>(2.4)),rgb/12.92,rgb<=vec3<f32>(0.04045)); }

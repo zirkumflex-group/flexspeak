@@ -299,7 +299,7 @@ pub unsafe extern "C" fn flexspeak_frame_nv12(
     true
 }
 
-/// Writes a picture's three planes as NV12. False when a buffer is too small for it.
+/// Writes a picture's planes as NV12. False when a buffer is too small for it.
 #[cfg(target_os = "ios")]
 fn nv12(
     picture: &dyn Planes,
@@ -310,16 +310,34 @@ fn nv12(
 ) -> bool {
     let h = height as usize;
     let chroma = h.div_ceil(2);
-    let [(y, sy), (u, su), (v, sv)] = picture.planes();
-    // libyuv checks for whole rows, which every decoder's buffer has.
-    if y.len() < sy * h
-        || u.len() < su * chroma
-        || v.len() < sv * chroma
-        || to_y_stride < width
+    if to_y_stride < width
         || to_uv_stride < width.div_ceil(2) * 2
         || to_y.len() < to_y_stride as usize * h
         || to_uv.len() < to_uv_stride as usize * chroma
     {
+        return false;
+    }
+    let [(y, sy), (u, su), (v, sv)] = match picture.planes() {
+        streaming::PlaneData::I420(planes) => planes,
+        // Your own share, as the encoder has it.
+        streaming::PlaneData::Nv12([(y, sy), (uv, suv)]) => {
+            let (row, uv_row) = (width as usize, width.div_ceil(2) as usize * 2);
+            if sy < row || suv < uv_row || y.len() < sy * h || uv.len() < suv * chroma {
+                return false;
+            }
+            for (to, from) in (to_y.chunks_mut(to_y_stride as usize)).zip(y.chunks(sy).take(h)) {
+                to[..row].copy_from_slice(&from[..row]);
+            }
+            for (to, from) in
+                (to_uv.chunks_mut(to_uv_stride as usize)).zip(uv.chunks(suv).take(chroma))
+            {
+                to[..uv_row].copy_from_slice(&from[..uv_row]);
+            }
+            return true;
+        }
+    };
+    // libyuv checks for whole rows, which every decoder's buffer has.
+    if y.len() < sy * h || u.len() < su * chroma || v.len() < sv * chroma {
         return false;
     }
     libwebrtc::native::yuv_helper::i420_to_nv12(

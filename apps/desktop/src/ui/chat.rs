@@ -1713,8 +1713,9 @@ fn history(t: &Theme, k: &Kit, lines: Vec<El>, key: &str, empty: &str) -> El {
         .grow(1.0)
         .min_h(0.0)
         .w_full();
-    // Lines that arrive while you read back stay unread until you are at the foot again.
-    if key == HISTORY {
+    // Lines that arrive while you read back stay unread until you are at the foot again. A
+    // still keeps what its scene says instead: nothing scrolled it back.
+    if key == HISTORY && !super::snapping() {
         list = list.on_at_bottom(|s: &mut App, at| {
             let back = std::mem::replace(&mut s.ui.chat_back, !at);
             if at {

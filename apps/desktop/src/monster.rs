@@ -1046,6 +1046,9 @@ pub struct Tracker {
     pub session: Option<String>,
     /// Whether the session kept from the last launch was read yet.
     pub session_read: bool,
+    /// Whether this computer kept a collection or a session from earlier: the page is then
+    /// likely to open, and its card shaders are built before it does.
+    pub used_before: bool,
     /// The account signed in, as the server last described it.
     pub me: Option<api::Me>,
     /// The sign-in step in the page's place; `None` once signed in, and without a server.

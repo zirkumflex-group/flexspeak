@@ -963,6 +963,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         // The quick-share buttons are checked again at once; they weren't while it was away.
         s.ui.next_quick_check = now;
     }
+    if unseen {
+        s.server().streaming.surfaces.set_unseen();
+    }
     if now >= s.next_usage_tick {
         let connection = s.connection_status();
         let old_style = style(s);

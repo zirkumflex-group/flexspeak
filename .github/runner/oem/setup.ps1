@@ -66,7 +66,7 @@ if (-not (Test-Path 'C:\Program Files\PowerShell\7\pwsh.exe')) {
 }
 Add-MachinePath 'C:\Program Files\PowerShell\7'
 if (-not (Test-Path 'C:\Program Files\CMake\bin\cmake.exe')) {
-    $msi = Download 'https://github.com/Kitware/CMake/releases/download/v4.5.1/cmake-4.5.1-windows-x86_64.msi'
+    $msi = Download 'https://github.com/Kitware/CMake/releases/download/v4.5.2/cmake-4.5.2-windows-x86_64.msi'
     Install 'msiexec.exe' @('/i', $msi, '/qn', 'ADD_CMAKE_TO_PATH=System')
 }
 [Environment]::SetEnvironmentVariable('RUSTUP_HOME', 'C:\rust\rustup', 'Machine')
@@ -91,7 +91,7 @@ Add-MpPreference -ExclusionProcess 'cargo.exe', 'rustc.exe', 'link.exe', 'cl.exe
 Copy-Item -Force C:\OEM\allow-job.ps1 C:\ci\allow-job.ps1
 
 if (-not $Token) { Write-Host 'Tools installed; no -Token, so the runners were left alone.'; exit 0 }
-$runnerZip = Download 'https://github.com/actions/runner/releases/download/v2.339.0/actions-runner-win-x64-2.339.0.zip'
+$runnerZip = Download 'https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-win-x64-2.339.1.zip'
 # One runner takes the checks and the next the release builds, so there is one copy of what
 # each compiles, and it is always the latest (scripts/release.py picks the label).
 $work = 'release', 'checks'

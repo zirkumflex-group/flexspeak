@@ -1,8 +1,15 @@
-//! I420 video stays planar until the compositor draws it in painter order.
-use crate::{App, streaming::SLOTS};
+//! Video stays in its planes, I420 or NV12, until the compositor draws it in painter order.
+use crate::{
+    App,
+    streaming::{PlaneData, SLOTS},
+};
 use rune::compose::{DeviceKey, Frame};
+use rune::gpu::{self, util::DeviceExt};
 use rune::render::EffectSite;
-use wgpu::util::DeviceExt;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub const VIDEO: u32 = 2;
 /// A stream's picture, fitted inside its box and never cropped: a shared screen has things at
@@ -13,10 +20,140 @@ pub fn picture(slot: usize, rotation: f32) -> rune::El {
 struct Picture {
     /// Unique per set of textures, so a placement knows when its bind group is stale.
     id: u64,
-    size: (u32, u32),
+    layout: Layout,
     stamp: (u64, u64),
-    textures: [wgpu::Texture; 3],
-    views: [wgpu::TextureView; 3],
+    /// One per plane.
+    textures: Vec<gpu::Texture>,
+    /// Brightness and both colours. NV12's colours lie in one plane, which is there twice.
+    views: [gpu::TextureView; 3],
+    staging: Vec<Staging>,
+}
+/// How a picture's planes are laid out in textures.
+#[derive(Clone, Copy, PartialEq)]
+struct Layout {
+    size: (u32, u32),
+    nv12: bool,
+}
+impl Layout {
+    fn planes(self) -> usize {
+        if self.nv12 { 2 } else { 3 }
+    }
+    fn extent(self, n: usize) -> gpu::Extent3d {
+        let (w, h) = self.size;
+        gpu::Extent3d {
+            width: if n == 0 { w } else { w.div_ceil(2) },
+            height: if n == 0 { h } else { h.div_ceil(2) },
+            depth_or_array_layers: 1,
+        }
+    }
+    /// The bytes of one row of pixels.
+    fn row(self, n: usize) -> u32 {
+        self.extent(n).width * if self.nv12 && n == 1 { 2 } else { 1 }
+    }
+    fn format(self, n: usize) -> gpu::TextureFormat {
+        if self.nv12 && n == 1 {
+            gpu::TextureFormat::Rg8Unorm
+        } else {
+            gpu::TextureFormat::R8Unorm
+        }
+    }
+    /// How far apart the rows lie in a staging buffer.
+    fn pitch(self, n: usize) -> u32 {
+        self.row(n)
+            .next_multiple_of(gpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+    }
+    /// The bytes a plane takes in a staging buffer, up to where the next one may start.
+    fn bytes(self, n: usize) -> u64 {
+        (u64::from(self.pitch(n)) * u64::from(self.extent(n).height)).next_multiple_of(PLANE_START)
+    }
+}
+/// What a plane's start in a staging buffer must be a multiple of: Direct3D 12 copies textures
+/// from no other place.
+const PLANE_START: u64 = 512;
+/// A CPU-visible buffer a picture's planes are copied into for the GPU to fetch, used again
+/// once it has. The queue's own `write_texture` makes a new buffer for every plane this large
+/// and drops it after the frame, which cost more than copying the picture.
+struct Staging {
+    buffer: gpu::Buffer,
+    /// Whether the GPU is done with it and it is mapped for the next picture.
+    free: Arc<AtomicBool>,
+}
+/// The most buffers one picture has: one being filled while the GPU still fetches from two.
+const STAGING: usize = 3;
+impl Picture {
+    /// Copies the planes, each with its row stride, into the textures through a staging
+    /// buffer. `false` when none is free, or its memory can't be reached.
+    fn stage(
+        &mut self,
+        device: &gpu::Device,
+        encoder: &mut gpu::CommandEncoder,
+        planes: &[(&[u8], usize)],
+    ) -> bool {
+        let layout = self.layout;
+        let free = |staging: &Staging| staging.free.load(Ordering::Acquire);
+        let staging = match self.staging.iter().position(free) {
+            Some(n) => &self.staging[n],
+            None if self.staging.len() < STAGING => {
+                self.staging.push(Staging {
+                    buffer: device.create_buffer(&gpu::BufferDescriptor {
+                        label: Some("Video staging"),
+                        size: (0..layout.planes()).map(|n| layout.bytes(n)).sum(),
+                        usage: gpu::BufferUsages::MAP_WRITE | gpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: true,
+                    }),
+                    free: Arc::new(AtomicBool::new(true)),
+                });
+                self.staging.last().unwrap()
+            }
+            None => return false,
+        };
+        let Ok(mut mapped) = staging.buffer.get_mapped_range_mut(..) else {
+            return false;
+        };
+        let mut at = 0;
+        for (n, &(data, stride)) in planes.iter().enumerate() {
+            let (row, pitch) = (layout.row(n) as usize, layout.pitch(n) as usize);
+            let rows = layout.extent(n).height as usize;
+            for (line, source) in data.chunks(stride).take(rows).enumerate() {
+                let start = at + line * pitch;
+                mapped
+                    .slice(start..start + row)
+                    .copy_from_slice(&source[..row]);
+            }
+            at += layout.bytes(n) as usize;
+        }
+        drop(mapped);
+        staging.buffer.unmap();
+        staging.free.store(false, Ordering::Release);
+        let mut offset = 0;
+        for (n, texture) in self.textures.iter().enumerate() {
+            let extent = layout.extent(n);
+            encoder.copy_buffer_to_texture(
+                gpu::TexelCopyBufferInfo {
+                    buffer: &staging.buffer,
+                    layout: gpu::TexelCopyBufferLayout {
+                        offset,
+                        bytes_per_row: Some(layout.pitch(n)),
+                        rows_per_image: Some(extent.height),
+                    },
+                },
+                gpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: gpu::Origin3d::ZERO,
+                    aspect: gpu::TextureAspect::All,
+                },
+                extent,
+            );
+            offset += layout.bytes(n);
+        }
+        let free = staging.free.clone();
+        encoder.map_buffer_on_submit(&staging.buffer, gpu::MapMode::Write, .., move |mapped| {
+            // Left busy after a failure, which only a lost device brings.
+            free.store(mapped.is_ok(), Ordering::Release);
+        });
+        true
+    }
 }
 /// The uniform bytes `video.wgsl` reads as `Placement`.
 const PLACEMENT_BYTES: usize = 96;
@@ -27,16 +164,16 @@ struct Placement {
     slot: usize,
     picture: u64,
     bytes: [u8; PLACEMENT_BYTES],
-    uniform: wgpu::Buffer,
-    group: wgpu::BindGroup,
+    uniform: gpu::Buffer,
+    group: gpu::BindGroup,
 }
 struct Gpu {
-    layout: wgpu::BindGroupLayout,
-    shader: wgpu::ShaderModule,
-    pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    layout: gpu::BindGroupLayout,
+    shader: gpu::ShaderModule,
+    pipelines: Vec<(gpu::TextureFormat, gpu::RenderPipeline)>,
     pictures: [Option<Picture>; SLOTS],
     /// `draw` has no queue of its own; uniform updates go through this one.
-    queue: wgpu::Queue,
+    queue: gpu::Queue,
     next_picture: u64,
     placements: Vec<Option<Placement>>,
     /// Occurrences drawn so far this frame: the index of the next one's placement.
@@ -62,7 +199,7 @@ impl Videos {
         self.gpu = None;
     }
 
-    pub fn prepare(&mut self, f: &Frame<'_, App>) -> bool {
+    pub fn prepare(&mut self, f: &mut Frame<'_, App>) -> bool {
         if let Some((_, gpu)) = &mut self.gpu {
             gpu.drawn = 0;
         }
@@ -88,6 +225,13 @@ impl Videos {
             {
                 gpu.forget(slot);
             }
+            // Out of sight, a picture needs no buffers for new frames.
+            if !drawn
+                && let Some((_, gpu)) = &mut self.gpu
+                && let Some(picture) = &mut gpu.pictures[slot]
+            {
+                picture.staging = Vec::new();
+            }
         }
         if !drawn.contains(&true) {
             return false;
@@ -96,19 +240,19 @@ impl Videos {
         if self.gpu.as_ref().is_none_or(|(k, _)| *k != key) {
             tracing::info!(gpu = rune::describe_gpu(f.device), "video drawn on");
             let entries: Vec<_> = (0..4)
-                .map(|binding| wgpu::BindGroupLayoutEntry {
+                .map(|binding| gpu::BindGroupLayoutEntry {
                     binding,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    visibility: gpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: if binding == 3 {
-                        wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
+                        gpu::BindingType::Buffer {
+                            ty: gpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
                             min_binding_size: None,
                         }
                     } else {
-                        wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                        gpu::BindingType::Texture {
+                            sample_type: gpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: gpu::TextureViewDimension::D2,
                             multisampled: false,
                         }
                     },
@@ -117,13 +261,13 @@ impl Videos {
                 .collect();
             let layout = f
                 .device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                .create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
                     label: Some("I420"),
                     entries: &entries,
                 });
-            let shader = f.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let shader = f.device.create_shader_module(gpu::ShaderModuleDescriptor {
                 label: Some("I420 BT.601 limited"),
-                source: wgpu::ShaderSource::Wgsl(
+                source: gpu::ShaderSource::Wgsl(
                     format!(
                         "{}\n{}",
                         rune::render::CLIP_WGSL,
@@ -153,28 +297,42 @@ impl Videos {
             let Some((frame, picture)) = surface.picture() else {
                 continue;
             };
-            let size = (frame.width, frame.height);
-            if gpu.pictures[slot].as_ref().is_none_or(|p| p.size != size) {
-                let textures = std::array::from_fn(|n| {
-                    f.device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("I420 plane"),
-                        size: extent(size, n),
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::R8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                        view_formats: &[],
+            let data = picture.planes();
+            let (planes, nv12): (&[_], _) = match &data {
+                PlaneData::I420(planes) => (&planes[..], false),
+                PlaneData::Nv12(planes) => (&planes[..], true),
+            };
+            let layout = Layout {
+                size: (frame.width, frame.height),
+                nv12,
+            };
+            if (gpu.pictures[slot].as_ref()).is_none_or(|p| p.layout != layout) {
+                let textures: Vec<_> = (0..layout.planes())
+                    .map(|n| {
+                        f.device.create_texture(&gpu::TextureDescriptor {
+                            label: Some("Video plane"),
+                            size: layout.extent(n),
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: gpu::TextureDimension::D2,
+                            format: layout.format(n),
+                            usage: gpu::TextureUsages::TEXTURE_BINDING
+                                | gpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        })
                     })
+                    .collect();
+                let views = std::array::from_fn(|n| {
+                    textures[n.min(textures.len() - 1)].create_view(&Default::default())
                 });
-                let views = std::array::from_fn(|n| textures[n].create_view(&Default::default()));
                 gpu.next_picture += 1;
                 gpu.pictures[slot] = Some(Picture {
                     id: gpu.next_picture,
-                    size,
+                    layout,
                     stamp: (0, 0),
                     textures,
                     views,
+                    staging: Vec::new(),
                 });
                 gpu.forget(slot);
             }
@@ -183,38 +341,31 @@ impl Videos {
             if p.stamp == stamp {
                 continue;
             }
-            // Each plane straight from the decoder's buffer, its row padding skipped by the
-            // copy: `stride` bytes apart, `width` bytes each, the last row ending the data.
-            let planes = picture.planes();
-            let mut rows: [(&[u8], u32); 3] = [(&[], 0); 3];
-            let mut complete = true;
-            for (n, (data, stride)) in planes.into_iter().enumerate() {
-                let e = extent(size, n);
-                let needed = stride * (e.height as usize).saturating_sub(1) + e.width as usize;
-                match data.get(..needed) {
-                    Some(data) if stride >= e.width as usize => rows[n] = (data, stride as u32),
-                    _ => complete = false,
-                }
-            }
+            // Each plane straight from its owner's buffer, its row padding skipped by the copy.
+            let complete = planes.iter().enumerate().all(|(n, &(data, stride))| {
+                let (row, rows) = (layout.row(n) as usize, layout.extent(n).height as usize);
+                stride >= row && data.len() >= stride * rows.saturating_sub(1) + row
+            });
             if !complete {
                 continue;
             }
-            for (n, (data, stride)) in rows.into_iter().enumerate() {
-                let e = extent(size, n);
+            let staged = p.stage(f.device, f.encoder, planes);
+            for (n, &(data, stride)) in planes.iter().enumerate().filter(|_| !staged) {
+                let extent = layout.extent(n);
                 f.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
+                    gpu::TexelCopyTextureInfo {
                         texture: &p.textures[n],
                         mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
+                        origin: gpu::Origin3d::ZERO,
+                        aspect: gpu::TextureAspect::All,
                     },
                     data,
-                    wgpu::TexelCopyBufferLayout {
+                    gpu::TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(stride),
-                        rows_per_image: Some(e.height),
+                        bytes_per_row: Some(stride as u32),
+                        rows_per_image: Some(extent.height),
                     },
-                    e,
+                    extent,
                 );
             }
             p.stamp = stamp;
@@ -224,8 +375,8 @@ impl Videos {
     }
     pub fn draw(
         &mut self,
-        device: &wgpu::Device,
-        pass: &mut wgpu::RenderPass<'_>,
+        device: &gpu::Device,
+        pass: &mut gpu::RenderPass<'_>,
         site: &EffectSite<'_>,
     ) {
         if site.mark & 0xff != VIDEO {
@@ -239,34 +390,34 @@ impl Videos {
             return;
         }
         if !gpu.pipelines.iter().any(|(fmt, _)| *fmt == site.format) {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            let layout = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
                 label: Some("I420"),
                 bind_group_layouts: &[Some(&gpu.layout)],
                 immediate_size: 0,
             });
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let pipeline = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
                 label: Some("I420"),
                 layout: Some(&layout),
-                vertex: wgpu::VertexState {
+                vertex: gpu::VertexState {
                     module: &gpu.shader,
                     entry_point: Some("vs"),
                     compilation_options: Default::default(),
                     buffers: &[],
                 },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                primitive: gpu::PrimitiveState {
+                    topology: gpu::PrimitiveTopology::TriangleStrip,
                     ..Default::default()
                 },
                 depth_stencil: None,
                 multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
+                fragment: Some(gpu::FragmentState {
                     module: &gpu.shader,
                     entry_point: Some("fs"),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
+                    targets: &[Some(gpu::ColorTargetState {
                         format: site.format,
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        blend: Some(gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: gpu::ColorWrites::ALL,
                     })],
                 }),
                 multiview_mask: None,
@@ -285,12 +436,12 @@ impl Videos {
                     site.size[1] as f32,
                     site.origin[0],
                     site.origin[1],
-                    p.size.0 as f32,
-                    p.size.1 as f32,
+                    p.layout.size.0 as f32,
+                    p.layout.size.1 as f32,
                     site.data[1],
                     f32::from(site.srgb_blend),
                     site.instance.fill[3],
-                    0.0,
+                    f32::from(p.layout.nv12),
                     0.0,
                     0.0,
                 ]
@@ -316,28 +467,28 @@ impl Videos {
                 }
             }
             _ => {
-                let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                let uniform = device.create_buffer_init(&gpu::util::BufferInitDescriptor {
                     label: Some("I420 placement"),
                     contents: &bytes,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    usage: gpu::BufferUsages::UNIFORM | gpu::BufferUsages::COPY_DST,
                 });
-                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                let group = device.create_bind_group(&gpu::BindGroupDescriptor {
                     label: Some("I420"),
                     layout: &gpu.layout,
                     entries: &[
-                        wgpu::BindGroupEntry {
+                        gpu::BindGroupEntry {
                             binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&p.views[0]),
+                            resource: gpu::BindingResource::TextureView(&p.views[0]),
                         },
-                        wgpu::BindGroupEntry {
+                        gpu::BindGroupEntry {
                             binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&p.views[1]),
+                            resource: gpu::BindingResource::TextureView(&p.views[1]),
                         },
-                        wgpu::BindGroupEntry {
+                        gpu::BindGroupEntry {
                             binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&p.views[2]),
+                            resource: gpu::BindingResource::TextureView(&p.views[2]),
                         },
-                        wgpu::BindGroupEntry {
+                        gpu::BindGroupEntry {
                             binding: 3,
                             resource: uniform.as_entire_binding(),
                         },
@@ -364,10 +515,38 @@ impl Videos {
         pass.draw(0..4, 0..1);
     }
 }
-fn extent((w, h): (u32, u32), n: usize) -> wgpu::Extent3d {
-    wgpu::Extent3d {
-        width: if n == 0 { w } else { w.div_ceil(2) },
-        height: if n == 0 { h } else { h.div_ceil(2) },
-        depth_or_array_layers: 1,
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every plane has to start where Direct3D 12 can copy a texture from, whatever the size,
+    /// and its rows must not reach into the next one.
+    #[test]
+    fn staging_planes_start_where_a_copy_can() {
+        for size in [
+            (1, 1),
+            (2, 2),
+            (161, 91),
+            (640, 361),
+            (1366, 768),
+            (2560, 1440),
+        ] {
+            for nv12 in [false, true] {
+                let layout = Layout { size, nv12 };
+                let mut at = 0;
+                for n in 0..layout.planes() {
+                    let extent = layout.extent(n);
+                    let texel = layout.format(n).block_copy_size(None).unwrap();
+                    assert_eq!(layout.row(n), extent.width * texel, "{size:?} {n}");
+                    assert_eq!(layout.pitch(n) % gpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
+                    assert!(layout.pitch(n) >= layout.row(n));
+                    assert_eq!(at % PLANE_START, 0, "{size:?} {n}");
+                    let used = u64::from(layout.pitch(n)) * u64::from(extent.height);
+                    assert!(layout.bytes(n) >= used);
+                    at += layout.bytes(n);
+                }
+            }
+        }
     }
 }

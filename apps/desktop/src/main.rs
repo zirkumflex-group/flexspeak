@@ -978,6 +978,7 @@ fn trace_stream(session: u64, event: &streaming::Event) {
             decoded_frames = stats.decoded_frames,
             shown_frames = stats.shown_frames,
             media = ?stats.media,
+            resting = stats.resting,
             audio = stats.audio,
             lost = stats.receive.lost,
             nacks = stats.receive.nacks,
@@ -1891,6 +1892,8 @@ impl App {
             app.monster.session = app.read_backend_session();
             app.monster.session_read = true;
         }
+        app.monster.used_before = app.monster.session.is_some()
+            || (app.settings_path.as_deref()).is_some_and(|path| monster::path(path).exists());
         app.sync_page_visibility();
         app.permissions.refresh();
         app.shortcuts = Some(shortcuts);

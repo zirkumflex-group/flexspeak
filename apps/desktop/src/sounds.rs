@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -776,53 +776,62 @@ fn install_folders() -> Vec<PathBuf> {
 /// TeamSpeak's sounds from this computer's install, decoded at the app's sample rate.
 #[derive(Debug, Default)]
 pub struct Bank {
-    sounds: HashMap<Sound, Arc<[f32]>>,
+    /// Where the install keeps them; `None` when TeamSpeak isn't installed.
+    folder: Option<PathBuf>,
+    /// The sounds played so far. Each is read when it first plays: all of them take 10 MB, and
+    /// the other packs use none.
+    read: Mutex<HashMap<Source, Arc<[f32]>>>,
+}
+
+/// A file, and whether it is raised for viewers. Some events share one, which is kept once.
+type Source = (&'static str, bool);
+
+fn source(sound: Sound) -> Option<Source> {
+    Some(match sound.stream_source() {
+        Some((stream, _)) => (stream.file_name()?, true),
+        None => (sound.file_name()?, false),
+    })
 }
 
 impl Bank {
     /// Empty when TeamSpeak isn't installed.
     pub fn installed() -> Self {
         install_folders()
-            .iter()
-            .map(|folder| Self::from_folder(folder))
-            .find(|bank| !bank.sounds.is_empty())
+            .into_iter()
+            .map(Self::from_folder)
+            .find(|bank| !bank.is_empty())
             .unwrap_or_default()
     }
 
-    /// Whatever can be read; a missing or unreadable file only loses that one sound. Every sound
-    /// comes out equally loud, and the viewer sounds are made from the stream sounds.
-    fn from_folder(folder: &Path) -> Self {
-        // Some events share a file, which is read and kept once.
-        let mut read: HashMap<&str, Option<Vec<f32>>> = HashMap::new();
-        let mut file = |name: &'static str| {
-            read.entry(name)
-                .or_insert_with(|| decode(&std::fs::read(folder.join(name)).ok()?))
-                .clone()
-        };
-        let mut levelled: HashMap<&str, Arc<[f32]>> = HashMap::new();
-        let mut sounds = HashMap::new();
-        for sound in Sound::ALL {
-            let samples = if let Some(name) = sound.file_name() {
-                let Some(raw) = file(name) else { continue };
-                levelled
-                    .entry(name)
-                    .or_insert_with(|| leveled(raw).into())
-                    .clone()
-            } else if let Some((stream, higher)) = sound.stream_source() {
-                let Some(raw) = stream.file_name().and_then(&mut file) else {
-                    continue;
-                };
-                settled(leveled(resampled(&raw, higher))).into()
-            } else {
-                continue;
-            };
-            sounds.insert(sound, samples);
+    /// The sounds in `folder`, if there is one that can be read.
+    fn from_folder(folder: PathBuf) -> Self {
+        let readable = Sound::ALL
+            .iter()
+            .filter_map(|sound| sound.file_name())
+            .any(|name| read_wav(&folder, name).is_some());
+        Self {
+            folder: readable.then_some(folder),
+            read: Mutex::default(),
         }
-        Self { sounds }
     }
 
-    pub fn get(&self, sound: Sound) -> Option<&[f32]> {
-        self.sounds.get(&sound).map(|samples| &**samples)
+    /// The sound, if its file can be read; a missing or unreadable one only loses that sound.
+    /// Every sound comes out equally loud, and the viewer sounds are made from the stream
+    /// sounds.
+    pub fn get(&self, sound: Sound) -> Option<Arc<[f32]>> {
+        let source = source(sound)?;
+        let mut read = self.read.lock().unwrap();
+        if let Some(samples) = read.get(&source) {
+            return Some(samples.clone());
+        }
+        let raw = read_wav(self.folder.as_ref()?, source.0)?;
+        let samples: Arc<[f32]> = match sound.stream_source() {
+            Some((_, higher)) => settled(leveled(resampled(&raw, higher))),
+            None => leveled(raw),
+        }
+        .into();
+        read.insert(source, samples.clone());
+        Some(samples)
     }
 
     /// The pack to show as chosen: a saved TeamSpeak choice reads as Flexspeak while
@@ -837,15 +846,20 @@ impl Bank {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.sounds.is_empty()
+        self.folder.is_none()
     }
 
     #[cfg(test)]
     pub fn with(sound: Sound, samples: Vec<f32>) -> Self {
         Self {
-            sounds: HashMap::from([(sound, samples.into())]),
+            folder: Some(PathBuf::new()),
+            read: Mutex::new(HashMap::from([(source(sound).unwrap(), samples.into())])),
         }
     }
+}
+
+fn read_wav(folder: &Path, name: &str) -> Option<Vec<f32>> {
+    decode(&std::fs::read(folder.join(name)).ok()?)
 }
 
 /// How loud a sound is to the ear, in dB: the level of its loudest fifth of a second, weighted
@@ -914,27 +928,33 @@ fn leveled(mut samples: Vec<f32>) -> Vec<f32> {
 fn resampled(samples: &[f32], ratio: f32) -> Vec<f32> {
     const WIDTH: isize = 24;
     let cutoff = 0.5 / ratio.max(1.0);
+    // Both waves turn by the same angle from each sample to the next, so they are worked out
+    // once per sound sample and turned from there: a tenth of the time.
+    let turned = |(sin, cos): (f32, f32), (by_sin, by_cos): (f32, f32)| {
+        (sin * by_cos - cos * by_sin, cos * by_cos + sin * by_sin)
+    };
+    let sinc_step = (std::f32::consts::TAU * cutoff).sin_cos();
+    let window_step = (std::f32::consts::PI / WIDTH as f32).sin_cos();
     let length = (samples.len().saturating_sub(1) as f32 / ratio).ceil() as usize;
     (0..length)
         .map(|index| {
             let position = index as f32 * ratio;
             let centre = position as isize;
             let (mut sum, mut weights) = (0.0_f32, 0.0_f32);
-            for at in (centre - WIDTH + 1)..=(centre + WIDTH) {
+            let first = centre - WIDTH + 1;
+            let farthest = position - first as f32;
+            let mut sinc_wave = (std::f32::consts::TAU * cutoff * farthest).sin_cos();
+            let mut window_wave = (std::f32::consts::PI * farthest / WIDTH as f32).sin_cos();
+            for at in first..=(centre + WIDTH) {
+                let distance = position - at as f32;
+                let x = std::f32::consts::TAU * cutoff * distance;
+                let sinc = if x.abs() < 1e-3 { 1.0 } else { sinc_wave.0 / x };
+                let window = 0.5 + 0.5 * window_wave.1;
+                sinc_wave = turned(sinc_wave, sinc_step);
+                window_wave = turned(window_wave, window_step);
                 let Some(&sample) = usize::try_from(at).ok().and_then(|at| samples.get(at)) else {
                     continue;
                 };
-                let distance = position - at as f32;
-                if distance.abs() >= WIDTH as f32 {
-                    continue;
-                }
-                let x = 2.0 * cutoff * distance;
-                let sinc = if x.abs() < 1e-6 {
-                    1.0
-                } else {
-                    (std::f32::consts::PI * x).sin() / (std::f32::consts::PI * x)
-                };
-                let window = 0.5 + 0.5 * (std::f32::consts::PI * distance / WIDTH as f32).cos();
                 sum += sample * sinc * window;
                 weights += sinc * window;
             }
@@ -1099,14 +1119,15 @@ mod tests {
         )
         .unwrap();
         std::fs::write(folder.join(Sound::MicOn.file_name().unwrap()), b"not a wav").unwrap();
-        let bank = Bank::from_folder(&folder);
-        std::fs::remove_dir_all(&folder).unwrap();
+        let bank = Bank::from_folder(folder.clone());
 
-        assert_eq!(bank.get(Sound::Poke).map(<[f32]>::len), Some(1));
+        assert_eq!(bank.get(Sound::Poke).map(|samples| samples.len()), Some(1));
         assert!(bank.get(Sound::MicOn).is_none(), "unreadable");
         assert!(bank.get(Sound::MicOff).is_none(), "missing");
         assert_eq!(bank.shown(Pack::TeamSpeak), Pack::TeamSpeak);
-        let none = Bank::from_folder(Path::new("/no/such/folder"));
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(bank.get(Sound::Poke).is_some(), "kept once it has played");
+        let none = Bank::from_folder("/no/such/folder".into());
         assert!(none.is_empty());
         assert_eq!(none.shown(Pack::TeamSpeak), Pack::Flexspeak);
         assert_eq!(none.shown(Pack::Soft), Pack::Soft);
@@ -1187,8 +1208,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         wav_file(&folder, Sound::StreamStarted, 622.0);
         wav_file(&folder, Sound::StreamStopped, 659.0);
-        let bank = Bank::from_folder(&folder);
-        std::fs::remove_dir_all(&folder).unwrap();
+        let bank = Bank::from_folder(folder.clone());
 
         // TeamSpeak plays the same file whoever starts the stream.
         assert_eq!(
@@ -1197,29 +1217,30 @@ mod tests {
         );
         // It has no sound for viewers, so they get its stream sounds raised.
         assert!(Sound::ViewerJoined.file_name().is_none());
-        let joined = bank.get(Sound::ViewerJoined).expect("from stream started");
-        let left = bank.get(Sound::ViewerLeft).expect("from stream stopped");
+        let joined = &bank.get(Sound::ViewerJoined).expect("from stream started");
+        let left = &bank.get(Sound::ViewerLeft).expect("from stream stopped");
         let tone_up = 622.0 * 2_f32.powf(2.0 / 12.0);
         let semitone_up = 659.0 * 2_f32.powf(1.0 / 12.0);
         assert!((pitch(joined) - tone_up).abs() < 8.0, "{}", pitch(joined));
         assert!((pitch(left) - semitone_up).abs() < 8.0, "{}", pitch(left));
         // Shorter by as much as it is higher, and as loud as the rest before the volume.
-        let stream = bank.get(Sound::StreamStarted).unwrap();
+        let stream = &bank.get(Sound::StreamStarted).unwrap();
         assert!(joined.len() < stream.len() * 9 / 10);
         assert!((loudness(joined).unwrap() - LEVEL_DB).abs() < 0.3);
         for viewer in [joined, left] {
             assert!(viewer[0].abs() < 0.01 && viewer[viewer.len() - 1].abs() < 0.01);
         }
+        std::fs::remove_dir_all(&folder).unwrap();
 
         // Without the stream sound there is nothing to make it from.
         let folder = std::env::temp_dir().join(format!("flexspeak-viewer-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         wav_file(&folder, Sound::StreamStarted, 622.0);
-        let bank = Bank::from_folder(&folder);
-        std::fs::remove_dir_all(&folder).unwrap();
+        let bank = Bank::from_folder(folder.clone());
         assert!(bank.get(Sound::ViewerJoined).is_some());
         assert!(bank.get(Sound::ViewerLeft).is_none());
-        assert!(Bank::from_folder(Path::new("/no/such/folder")).is_empty());
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(Bank::from_folder("/no/such/folder".into()).is_empty());
     }
 
     #[test]
