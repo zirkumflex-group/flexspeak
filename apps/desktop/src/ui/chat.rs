@@ -22,7 +22,7 @@ use rune_kit::{Kit, MenuItem, TextInput, context_menu};
 use super::home::tile_colour;
 use super::theme::{Theme, motion, radius, shadow, size, ty};
 use super::widgets::{Variant, button, divider, icon_button, meter};
-use super::{ChatToast, HoverList, dispatch, file_card, icons, notices, send};
+use super::{ChatToast, dispatch, file_card, icons, notices, send};
 use crate::chat::{self, Action, Entry, Filter, Kind, Layout, Scope, TabBar};
 use crate::chat_files::{self, Outgoing, Staged};
 use crate::chat_preview::{self, Previews, Shared};
@@ -37,6 +37,23 @@ const TIME: TextStyle = TextStyle::new(11.0, 400.0).features("'tnum' 1");
 /// How wide the chat stands over a stage `stage` wide.
 fn width(stage: f32) -> f32 {
     (stage * 0.4).clamp(280.0, 360.0).round()
+}
+
+/// The least width at which a chip names its kind beside the glyph.
+const ROOMY: f32 = 340.0;
+
+/// How wide the stage is, as last laid out.
+fn stage_width(s: &App) -> f32 {
+    rune::memo::layout_size("main-pane").map_or_else(
+        || {
+            if super::streams::fullscreen(s) {
+                s.window_size.0
+            } else {
+                s.window_size.0 - size::SIDEBAR
+            }
+        },
+        |[width, _]| width,
+    )
 }
 
 fn tint(t: &Theme, scope: &Scope) -> Color {
@@ -487,6 +504,10 @@ struct Head<'a> {
     /// Conversations with unsent text put aside, whose tabs say so.
     drafts: Vec<&'a Scope>,
     tab_bar: TabBar,
+    /// The panel is wide enough for a kind's name beside its glyph.
+    roomy: bool,
+    /// Who of `peers` isn't on the server now, by key.
+    away: Vec<&'a str>,
     /// Where the side-by-side tabs lie; none in an inert sample.
     strip: Option<&'a crate::ui::ChatStrip>,
 }
@@ -535,6 +556,13 @@ impl<'a> Head<'a> {
                 Layout::Feed => Vec::new(),
             },
             tab_bar: s.chat_options.tab_bar,
+            roomy: width(stage_width(s)) >= ROOMY,
+            away: chat
+                .peers
+                .iter()
+                .map(|peer| peer.key.as_str())
+                .filter(|key| s.private_target(key).is_none())
+                .collect(),
             strip: Some(&s.ui.chat_strip),
         }
     }
@@ -791,8 +819,9 @@ fn tab(t: &Theme, head: &Head, lead: El, label: &str, scope: Scope, unread: u32)
     let draft = !selected && head.drafts.contains(&&scope);
     let color = tint(t, &scope);
     let key = tab_key(&scope);
-    // The sidebar is narrow: the server's globe says enough until its tab is open.
-    let bare = scope == Scope::Server && !selected;
+    // The panel is narrow, and the server's globe says enough. Open or not it stays the glyph
+    // alone, so opening a tab moves none of the others.
+    let bare = scope == Scope::Server;
     let close = match &scope {
         Scope::Private(key) => Some(Action::ClosePeer(key.clone())),
         Scope::Past(id) => Some(Action::ClosePast(*id)),
@@ -857,7 +886,7 @@ fn tab(t: &Theme, head: &Head, lead: El, label: &str, scope: Scope, unread: u32)
                     .on_press(send(Message::Chat(close))),
             );
         }
-        tab.child(underline(color))
+        tab.child(underline(open_ink(t, &scope)))
     } else {
         tab.focusable(true)
             .cursor(rune::Cursor::Pointer)
@@ -878,6 +907,15 @@ fn underline(color: Color) -> El {
         .a11y_hidden()
 }
 
+/// The colour of an open conversation's mark. The server's own is neutral, so its open tab takes
+/// the ink of what is read rather than look like the tabs at rest.
+fn open_ink(t: &Theme, scope: &Scope) -> Color {
+    match scope {
+        Scope::Server => t.text,
+        _ => tint(t, scope),
+    }
+}
+
 /// A tab's leading glyph, in its place's colour while open.
 fn glyph(t: &Theme, glyph: &'static Icon, scope: &Scope, open: bool) -> El {
     let rest = if matches!(scope, Scope::Past(_)) {
@@ -886,7 +924,7 @@ fn glyph(t: &Theme, glyph: &'static Icon, scope: &Scope, open: bool) -> El {
         t.muted
     };
     icon(glyph, 14.0)
-        .color(if open { tint(t, scope) } else { rest })
+        .color(if open { open_ink(t, scope) } else { rest })
         .a11y_hidden()
 }
 
@@ -908,8 +946,7 @@ fn all_tab(t: &Theme, selected: bool) -> El {
             icon(&icons::LAYOUT_GRID, 14.0)
                 .color(if selected { t.text } else { t.muted })
                 .a11y_hidden(),
-        )
-        .children(selected.then(|| text("All").font(ty::BODY_STRONG).color(t.text)));
+        );
     if selected {
         tab = tab.child(underline(t.text));
     } else {
@@ -1003,6 +1040,7 @@ fn group_tab(
     selected: bool,
     unread: u32,
     more: bool,
+    roomy: bool,
     press: Action,
 ) -> El {
     let ink = if selected {
@@ -1012,8 +1050,9 @@ fn group_tab(
     } else {
         t.muted
     };
-    // As the server's: people are their glyph until one of them is open.
-    let bare = list == List::People && !selected;
+    // Where names don't fit, the kind that isn't open is its glyph.
+    let bare = !roomy && !selected;
+    // The kinds share what the glyphs leave evenly, so no tab moves when another opens.
     let mut tab = row()
         .key(list.key())
         .role("tab")
@@ -1023,7 +1062,9 @@ fn group_tab(
         .px(7.0)
         .gap(5.0)
         .center_y()
-        .shrink()
+        .w(0.0)
+        .min_w(0.0)
+        .grow(1.0)
         .radius(radius::CONTROL)
         .motion(motion::QUICK)
         .focusable(true)
@@ -1040,19 +1081,13 @@ fn group_tab(
         })
         .child(lead)
         .children((!bare).then(|| {
-            // The bar never scrolls: names shorten, the channel's first, so the count and
-            // chevron always show.
+            // The bar never scrolls: names shorten, so the count and chevron always show.
             text(label.to_owned())
                 .font(if selected { ty::BODY_STRONG } else { ty::BODY })
                 .color(ink)
-                .max_w(96.0)
                 .truncate_fade()
                 .shrink()
-                .min_w(if matches!(list, List::Channels) {
-                    0.0
-                } else {
-                    36.0
-                })
+                .min_w(0.0)
         }));
     if unread > 0 {
         tab = tab.child(badge(t, unread, color));
@@ -1060,11 +1095,6 @@ fn group_tab(
     if more {
         tab = tab
             .child(icon(&icons::CHEVRON_DOWN, 11.0).color(ink).a11y_hidden())
-            .help(if bare {
-                "People · point here to see them all"
-            } else {
-                "Point here to see them all"
-            })
             .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
                 hover_list(s, tx, list, inside)
             });
@@ -1099,6 +1129,7 @@ fn groups(t: &Theme, head: &Head) -> El {
             channel_open,
             head.unread_channels(),
             !head.past.is_empty(),
+            head.roomy,
             Action::Target(Scope::Channel),
         ))
         .child(tab(
@@ -1128,6 +1159,7 @@ fn groups(t: &Theme, head: &Head) -> El {
             open.is_some(),
             head.unread_private(),
             head.peers.len() > 1 || open.is_none(),
+            head.roomy,
             Action::People,
         ));
     }
@@ -1137,16 +1169,19 @@ fn groups(t: &Theme, head: &Head) -> El {
         .min_w(0.0)
         .h_full()
         .clip_rounded(0.0)
-        .child(strip.shrink());
+        .child(strip.grow(1.0).min_w(0.0));
     bar_with(strip, None)
 }
 
-/// The pointer came onto or left a list's tab or the list itself.
+/// The pointer came onto or left what opens a list.
 fn hover_list(s: &mut App, tx: &mut Tx, list: List, inside: bool) {
-    s.ui.chat_lists[list as usize].hover(Instant::now(), |peek| peek.strip = inside);
-    HoverList::WAKE
-        .into_iter()
-        .for_each(|wake| tx.wake_after(wake));
+    if inside {
+        // One held open from the keyboard gives way to the one pointed at.
+        for other in List::ALL.into_iter().filter(|other| *other != list) {
+            s.ui.chat_lists[other as usize].unpin();
+        }
+    }
+    s.ui.chat_lists[list as usize].pointed(tx, |peek| peek.strip = inside);
 }
 
 /// One row of a list: what it leads with, a name, a note, unsent text, and what's unread.
@@ -1187,7 +1222,7 @@ fn list_row(
         .press(t.wash(0.11))
         .focus_ring(2.0, -2.0, t.accent.alpha(0.7))
         .on_press(move |s: &mut App, tx: &mut Tx| {
-            s.ui.chat_lists[list as usize] = HoverList::default();
+            s.ui.chat_lists[list as usize].close();
             dispatch(s, tx, Message::Chat(press.clone()));
         })
         .child(el().w(16.0).center().child(lead))
@@ -1254,6 +1289,26 @@ fn list_rows(t: &Theme, head: &Head, list: List, narrow: bool) -> Vec<El> {
             press(&Scope::Channel),
         )
     };
+    // Back to the whole kind, which the chip's own press shows too.
+    let whole = |glyph: &'static Icon, name: &str, note: &str, scope: Scope, filter: Filter| {
+        let chosen = *head.filter == filter;
+        list_row(
+            t,
+            head,
+            list,
+            0,
+            icon(glyph, 14.0)
+                .color(if chosen { tint(t, &scope) } else { t.muted })
+                .a11y_hidden(),
+            name,
+            note,
+            scope,
+            chosen,
+            0,
+            Action::Filter(filter),
+        )
+        .key(format!("{}-whole", list.key()))
+    };
     let people = |start: usize| {
         head.peers
             .iter()
@@ -1268,7 +1323,7 @@ fn list_rows(t: &Theme, head: &Head, list: List, narrow: bool) -> Vec<El> {
                     start + index,
                     avatar(name, 16.0),
                     name,
-                    "",
+                    if head.away.contains(key) { "away" } else { "" },
                     scope,
                     chosen,
                     *unread,
@@ -1277,7 +1332,18 @@ fn list_rows(t: &Theme, head: &Head, list: List, narrow: bool) -> Vec<El> {
             })
     };
     match list {
-        List::Channels => std::iter::once(channel(0))
+        List::Channels => narrow
+            .then(|| {
+                whole(
+                    &icons::LAYOUT_GRID,
+                    "Every channel",
+                    "",
+                    Scope::Channel,
+                    Filter::Channel,
+                )
+            })
+            .into_iter()
+            .chain(std::iter::once(channel(0)))
             .chain(
                 head.past
                     .iter()
@@ -1301,7 +1367,19 @@ fn list_rows(t: &Theme, head: &Head, list: List, narrow: bool) -> Vec<El> {
                     }),
             )
             .collect(),
-        List::People => people(0).collect(),
+        List::People => (narrow && head.peers.len() > 1)
+            .then(|| {
+                whole(
+                    &icons::USER,
+                    "Everyone",
+                    "all private messages",
+                    Scope::Private(String::new()),
+                    Filter::Private,
+                )
+            })
+            .into_iter()
+            .chain(people(0))
+            .collect(),
         // Where a message can go: never a channel you have left.
         List::SendTo => std::iter::once(channel(0))
             .chain(std::iter::once(list_row(
@@ -1330,15 +1408,18 @@ fn lists(s: &App, t: &Theme, layer: &mut Vec<El>) {
     let tabs = s.chat_options.layout == Layout::Tabs;
     let grouped = head.tab_bar == TabBar::Grouped;
     let (window_w, window_h) = s.window_size;
-    for list in List::ALL {
-        let shown = match list {
+    // One at a time: pointing at the next takes the last one's place rather than cover it.
+    let front = List::ALL
+        .into_iter()
+        .filter(|list| match list {
             List::Channels => grouped && !head.past.is_empty(),
             List::People => grouped && !head.peers.is_empty(),
             List::SendTo => head.feed,
-        };
-        if !shown || !s.ui.chat_lists[list as usize].open(now) {
-            continue;
-        }
+        })
+        .map(|list| (list, s.ui.chat_lists[list as usize]))
+        .filter(|(_, hung)| hung.open(now))
+        .max_by_key(|(_, hung)| (hung.inside(), hung.changed));
+    if let Some((list, _)) = front {
         // In One Feed a group's rows narrow the stream; in Tabs they open the conversation.
         let rows = list_rows(t, &head, list, !tabs && list != List::SendTo);
         let wide = 232.0;
@@ -1363,12 +1444,9 @@ fn lists(s: &App, t: &Theme, layer: &mut Vec<El>) {
             .fill(t.raised)
             .border(1.0, t.hairline)
             .box_shadow(shadow(0.0, 8.0, 24.0, Color::BLACK.alpha(0.4)))
-            .transition(Transition::opacity().combined(Transition::offset(0.0, -4.0)))
+            .transition(Transition::opacity().springs(motion::PROMPT))
             .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
-                s.ui.chat_lists[list as usize].hover(Instant::now(), |peek| peek.card = inside);
-                HoverList::WAKE
-                    .into_iter()
-                    .for_each(|wake| tx.wake_after(wake));
+                s.ui.chat_lists[list as usize].pointed(tx, |peek| peek.card = inside);
             })
             .children(rows);
         layer.push(match list {
@@ -1379,76 +1457,112 @@ fn lists(s: &App, t: &Theme, layer: &mut Vec<El>) {
             }
             _ => {
                 let bottom = anchor.map_or(window_h / 2.0, |rect| rect[1] + rect[3]);
-                card.absolute(left, bottom + 6.0)
+                card.absolute(left, bottom + 4.0)
             }
         });
     }
 }
 
-/// One of One Feed's chips; one with a glyph shows its words only while chosen, since the panel
-/// is narrow. `list` gives it a chevron and the list that opens under the pointer.
-#[allow(clippy::too_many_arguments)]
-fn chip(
-    t: &Theme,
-    key: &str,
-    label: &str,
-    glyph: Option<&'static Icon>,
+/// One of One Feed's chips: what it leads with, its words, and the colour of its place.
+struct Chip<'a> {
+    key: &'a str,
+    label: &'a str,
+    lead: Option<El>,
+    /// Shares the room the small chips leave, and says its words where they fit.
+    wide: bool,
+    color: Color,
     selected: bool,
-    unread: (u32, Color),
+    unread: u32,
+    /// What opens under the pointer.
     list: Option<List>,
     press: Action,
-) -> El {
-    let ink = if selected { t.canvas } else { t.muted };
-    let bare = glyph.is_some() && !selected;
+}
+
+/// The height of a chip.
+const CHIP: f32 = 26.0;
+
+/// Every chip keeps its place and width whatever is chosen, so the next one is where it was a
+/// moment ago; what is chosen shows in its colour.
+fn chip(t: &Theme, head: &Head, chip: Chip) -> El {
+    let Chip {
+        key,
+        label,
+        lead,
+        wide,
+        color,
+        selected,
+        unread,
+        list,
+        press,
+    } = chip;
+    let ink = if selected {
+        color
+    } else if unread > 0 {
+        t.text
+    } else {
+        t.muted
+    };
+    let words = lead.is_none() || (wide && head.roomy);
     let mut chip = row()
         .key(key.to_owned())
         .role("radio")
         .label(label.to_owned())
         .checked(selected)
-        .h(22.0)
-        .px(9.0)
-        .gap(4.0)
+        .h(CHIP)
+        .gap(5.0)
         .center()
-        .radius(radius::PILL)
-        .fill(if selected { t.text } else { t.raised })
-        .motion(motion::QUICK)
-        .children(glyph.map(|glyph| {
-            icon(glyph, if bare { 13.0 } else { 11.0 })
-                .color(ink)
-                .a11y_hidden()
-        }))
-        .children((!bare).then(|| {
-            text(label.to_owned())
-                .font(ty::SMALL_STRONG)
-                .color(ink)
-                .max_w(110.0)
-                .truncate_fade()
-        }));
-    if bare {
-        chip = chip.help(format!("{label} only"));
+        .radius(radius::CONTROL)
+        .fill(if selected {
+            color.alpha(0.16)
+        } else {
+            t.wash(0.06)
+        })
+        .motion(motion::QUICK);
+    chip = if wide {
+        chip.w(0.0).min_w(0.0).grow(1.0).px(7.0)
+    } else if words {
+        chip.px(9.0)
+    } else {
+        chip.w(30.0)
+    };
+    chip = chip.children(lead).children(words.then(|| {
+        text(label.to_owned())
+            .font(ty::SMALL_STRONG)
+            .color(ink)
+            .truncate_fade()
+            .shrink()
+            .min_w(0.0)
+            .a11y_hidden()
+    }));
+    if !words {
+        chip = chip.help(match list {
+            Some(_) => label.to_owned(),
+            None => format!("{label} only"),
+        });
     }
-    if unread.0 > 0 && !selected {
-        chip = chip.child(badge(t, unread.0, unread.1));
+    // What waits stands where the chevron does, so the count takes nothing from the words.
+    if unread > 0 && !selected {
+        let count = badge(t, unread, color);
+        chip = if wide {
+            chip.child(count)
+        } else {
+            chip.child(count.absolute(17.0, -4.0))
+        };
+    } else if list.is_some() {
+        chip = chip.child(icon(&icons::CHEVRON_DOWN, 10.0).color(ink).a11y_hidden());
     }
     if let Some(list) = list {
-        chip = chip
-            .child(icon(&icons::CHEVRON_DOWN, 10.0).color(ink).a11y_hidden())
-            .help(if bare {
-                format!("{label} · point here to pick one")
-            } else {
-                "Point here to pick one".to_owned()
-            })
-            .on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
-                hover_list(s, tx, list, inside)
-            });
+        chip = chip.on_hover_change(move |s: &mut App, inside, tx: &mut Tx| {
+            hover_list(s, tx, list, inside)
+        });
     }
     // A chip with a list stays pressable while chosen: pressing it widens back to its kind.
     if !selected || list.is_some() {
         chip = chip
             .focusable(true)
             .cursor(rune::Cursor::Pointer)
-            .hover(t.wash(0.06))
-            .press(t.wash(0.10))
+            .hover(t.wash(0.07))
+            .press(t.wash(0.12))
             .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
             .on_press(move |s: &mut App, tx: &mut Tx| {
                 dispatch(s, tx, Message::Chat(press.clone()));
@@ -1469,102 +1583,117 @@ fn narrows(head: &Head) -> bool {
         || *head.filter != Filter::All
 }
 
-/// One Feed: chips that narrow the stream. Side by side there is one per kind. Grouped, the
-/// channel and people chips also list each channel and person, to narrow to just one.
+/// One Feed: chips that narrow the stream, one per kind. Grouped, the channel and people chips
+/// also list each channel and person, to narrow to just one.
 fn filters(t: &Theme, head: &Head) -> El {
-    let channel = channel_label(head.channel);
     let grouped = head.tab_bar == TabBar::Grouped;
+    let mark = |mark: &'static Icon, ink: Color| icon(mark, 13.0).color(ink).a11y_hidden();
     let mut strip = row()
         .role("radiogroup")
         .label("Show")
+        .grow(1.0)
+        .min_w(0.0)
         .h_full()
-        .gap(6.0)
+        .pl(size::EDGE - 5.0)
+        .gap(5.0)
         .center_y();
     for filter in Filter::ALL {
-        let selected = *head.filter == filter;
         let key = format!("chat-filter-{filter:?}");
+        let whole = *head.filter == filter;
+        let ink = |color: Color, selected: bool| if selected { color } else { t.muted };
+        let press = Action::Filter(filter.clone());
         let chip = match filter {
             Filter::All => chip(
                 t,
-                &key,
-                "All",
-                None,
-                selected,
-                (0, t.accent),
-                None,
-                Action::Filter(filter),
+                head,
+                Chip {
+                    key: &key,
+                    label: "All",
+                    lead: None,
+                    wide: false,
+                    color: t.text,
+                    selected: whole,
+                    unread: 0,
+                    list: None,
+                    press,
+                },
             ),
-            Filter::Channel if grouped => {
+            Filter::Channel => {
                 // Narrowed to one channel, the chip carries its name.
-                let (label, one) = match head.filter {
-                    Filter::Only(Scope::Channel) => (channel.clone(), true),
-                    Filter::Only(Scope::Past(id)) => (channel_label(head.past_name(*id)), true),
-                    _ => ("Channels".to_owned(), false),
+                let one = match head.filter {
+                    Filter::Only(Scope::Channel) => Some(head.channel_name()),
+                    Filter::Only(Scope::Past(id)) => Some(head.past_name(*id)),
+                    _ => None,
                 };
+                let selected = whole || one.is_some();
                 chip(
                     t,
-                    List::Channels.key(),
-                    &label,
-                    None,
-                    selected || one,
-                    (head.unread_channels(), t.accent),
-                    (!head.past.is_empty()).then_some(List::Channels),
-                    Action::Filter(filter),
+                    head,
+                    Chip {
+                        key: if grouped { List::Channels.key() } else { &key },
+                        label: one.unwrap_or(if grouped {
+                            "Channels"
+                        } else {
+                            head.channel_name()
+                        }),
+                        lead: Some(mark(&icons::HASH, ink(t.accent, selected))),
+                        wide: true,
+                        color: t.accent,
+                        selected,
+                        // The chip shows every channel's lines, the ones you left included.
+                        unread: head.unread_channels(),
+                        list: (grouped && !head.past.is_empty()).then_some(List::Channels),
+                        press,
+                    },
                 )
             }
-            Filter::Channel => chip(
-                t,
-                &key,
-                &channel,
-                None,
-                selected,
-                // The chip shows every channel's lines, the ones you left included.
-                (head.unread_channels(), t.accent),
-                None,
-                Action::Filter(filter),
-            ),
             Filter::Server => chip(
                 t,
-                &key,
-                "Server",
-                Some(&icons::GLOBE),
-                selected,
-                (head.unread_server, t.muted),
-                None,
-                Action::Filter(filter),
+                head,
+                Chip {
+                    key: &key,
+                    label: "Server",
+                    lead: Some(mark(&icons::GLOBE, ink(t.text, whole))),
+                    wide: false,
+                    color: t.text,
+                    selected: whole,
+                    unread: head.unread_server,
+                    list: None,
+                    press,
+                },
             ),
-            Filter::Private if grouped => {
-                let (label, one) = match head.filter {
-                    Filter::Only(Scope::Private(key)) => (head.peer_name(key), true),
-                    _ => ("People", false),
+            Filter::Private => {
+                let one = match head.filter {
+                    Filter::Only(Scope::Private(key)) => Some(head.peer_name(key)),
+                    _ => None,
                 };
+                let selected = whole || one.is_some();
                 chip(
                     t,
-                    List::People.key(),
-                    label,
-                    Some(&icons::USER),
-                    selected || one,
-                    (head.unread_private(), t.private),
-                    (head.peers.len() > 1 || (one && !head.peers.is_empty()))
+                    head,
+                    Chip {
+                        key: if grouped { List::People.key() } else { &key },
+                        label: one.unwrap_or(if grouped { "People" } else { "Private" }),
+                        lead: Some(match one {
+                            Some(name) => avatar(name, 14.0),
+                            None => mark(&icons::USER, ink(t.private, selected)),
+                        }),
+                        wide: true,
+                        color: t.private,
+                        selected,
+                        unread: head.unread_private(),
+                        list: (grouped
+                            && (head.peers.len() > 1 || (one.is_some() && !head.peers.is_empty())))
                         .then_some(List::People),
-                    Action::Filter(filter),
+                        press,
+                    },
                 )
             }
-            Filter::Private => chip(
-                t,
-                &key,
-                "Private",
-                Some(&icons::USER),
-                selected,
-                (head.unread_private(), t.private),
-                None,
-                Action::Filter(filter),
-            ),
             Filter::Only(_) => continue,
         };
         strip = strip.child(chip);
     }
-    bar(strip.px(size::EDGE - 5.0))
+    bar_with(strip, None)
 }
 
 /// The lines, newest at the foot, following new ones while scrolled there.
@@ -2649,7 +2778,7 @@ pub fn opener(s: &App, t: &Theme, plain: Variant) -> El {
         badge(t, private, t.private)
             .key("chat-waiting")
             .absolute(15.0, -3.0)
-            .border(1.5, t.surface)
+            .border(1.5, t.canvas)
             .a11y_hidden()
     } else {
         el().key("chat-waiting")
@@ -2657,7 +2786,7 @@ pub fn opener(s: &App, t: &Theme, plain: Variant) -> El {
             .size(9.0, 9.0)
             .radius(4.5)
             .fill(t.accent)
-            .border(1.5, t.surface)
+            .border(1.5, t.canvas)
             .a11y_hidden()
     })
 }
@@ -2942,6 +3071,8 @@ fn sample(t: &Theme, k: &Kit, layout: Layout, tab_bar: TabBar) -> El {
         server_talk: false,
         drafts: Vec::new(),
         tab_bar,
+        roomy: false,
+        away: Vec::new(),
         strip: None,
     };
     let lines = entries

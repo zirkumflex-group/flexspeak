@@ -2271,7 +2271,7 @@ impl App {
         new.unseen_pokes = 0;
         new.activate_on_connect = false;
         self.ui.chat_toast = None;
-        self.ui.chat_lists = Default::default();
+        self.ui.close_chat_lists();
         self.chat_seen();
         self.sync_page_visibility();
     }
@@ -3882,7 +3882,7 @@ impl App {
         self.chat_options.hidden = !open;
         if !open {
             self.ui.chat_input.focused = false;
-            self.ui.chat_lists = Default::default();
+            self.ui.close_chat_lists();
             self.server_mut().chat.end_search();
         }
         self.save_preference(
@@ -6296,7 +6296,7 @@ impl App {
             }
             Message::Updater(event) => {
                 if matches!(event, updater::Event::Dismiss) {
-                    self.ui.update_hover = false;
+                    self.ui.update_notes = false;
                 }
                 return self.update_software(event);
             }
@@ -8779,12 +8779,17 @@ impl App {
                 self.ui.chat_input.focused = self.chat_showing();
             }
             Action::Filter(filter) => {
-                self.server_mut().chat.filter = filter;
+                self.server_mut().chat.show_kind(filter);
                 self.chat_seen();
             }
             Action::Narrow(scope) => {
+                let writes = !matches!(scope, chat::Scope::Past(_));
                 self.server_mut().chat.narrow(scope);
                 self.chat_seen();
+                // Picked to talk there: the next key goes into the message.
+                if writes {
+                    self.ui.chat_input.focused = self.chat_showing();
+                }
             }
             Action::Everything => {
                 self.server_mut().chat.everything = true;

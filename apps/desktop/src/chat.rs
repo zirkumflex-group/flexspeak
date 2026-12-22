@@ -1294,6 +1294,21 @@ impl Chat {
         self.target = scope;
     }
 
+    /// One Feed shows this kind of conversation. The message box follows while nothing waits in
+    /// it: back among the channels it writes to yours again, and a lone private conversation is
+    /// ready to answer. Words already in it stay with whoever they were meant for, and looking
+    /// at the server's lines never points it at everyone.
+    pub fn show_kind(&mut self, filter: Filter) {
+        if self.draft.trim().is_empty() && self.attached.is_empty() {
+            match (&filter, self.peers.as_slice()) {
+                (Filter::All | Filter::Channel, _) => self.target = Scope::Channel,
+                (Filter::Private, [peer]) => self.target = Scope::Private(peer.key.clone()),
+                _ => {}
+            }
+        }
+        self.filter = filter;
+    }
+
     /// One Feed shows this conversation alone, and writes to it where it can be written to.
     pub fn narrow(&mut self, scope: Scope) {
         if matches!(scope, Scope::Channel | Scope::Private(_)) {

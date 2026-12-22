@@ -5,6 +5,7 @@
 //! one-off failure fades after a few seconds, and any card can be closed.
 
 use rune::{Color, El, Icon, col, el, icon, row, text};
+use rune_kit::Kit;
 
 use super::icons;
 use super::theme::{Theme, radius, shadow, size, ty};
@@ -18,10 +19,23 @@ const SHOWN: usize = 3;
 /// Longer details are cut here; the rest is in the log or the settings it points to.
 const LIMIT: usize = 200;
 
+/// Where the notices go while Settings is open. Settings hands them over ([`El::portal`]), so
+/// they lie on top of it and still take presses.
+pub const OVER_SETTINGS: &str = "notices-over-settings";
+
+/// The layer over Settings that holds them.
+pub fn over_settings() -> El {
+    el().key(OVER_SETTINGS)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .overlay_target(OVER_SETTINGS)
+}
+
 /// Every notice, newest problems last, pinned under the title bar. While Settings is open it
 /// sits in the bottom corner instead, clear of Settings' own header.
-pub fn stack(s: &App, t: &Theme) -> Option<El> {
-    let update = super::updates::notice(s, t);
+pub fn stack(s: &App, t: &Theme, k: &Kit) -> Option<El> {
+    let update = super::updates::notice(s, t, k);
     let message = super::chat::toast(s, t);
     let caffeine = caffeine_low(s, t);
     let visible = s.alerts.visible();
@@ -79,14 +93,12 @@ pub fn card(t: &Theme, key: impl Into<String>, label: impl Into<String>) -> El {
 }
 
 /// A card's top: badge, title and detail, and its close button.
-#[allow(clippy::too_many_arguments)]
 pub fn top(
     t: &Theme,
     glyph: &'static Icon,
     tint: Color,
     title: impl Into<String>,
     detail: impl Into<String>,
-    extra: Option<El>,
     close_key: &str,
     close: Option<Message>,
 ) -> El {
@@ -123,8 +135,7 @@ pub fn top(
                         .wrap()
                         .w_full()
                         .selectable(true),
-                )
-                .children(extra),
+                ),
         )
         .child(
             icon_button(t, close_key, &icons::CLOSE, "Close", Variant::Ghost, close)
@@ -154,7 +165,6 @@ fn caffeine_low(s: &App, t: &Theme) -> Option<El> {
                 t.accent,
                 title,
                 detail,
-                None,
                 "notice-caffeine-close",
                 Some(Message::CaffeineLowClose(false)),
             ))
@@ -217,7 +227,6 @@ fn alert(s: &App, t: &Theme, incident: &Incident) -> El {
         tint(t, incident.source.severity()),
         title,
         incident.detail.as_str(),
-        None,
         &format!("notice-close-{}", incident.id),
         Some(Message::DismissAlert(incident.id)),
     ));
