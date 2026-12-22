@@ -14,7 +14,8 @@ use rune_kit::Kit;
 
 use super::theme::{Theme, motion, radius, rgb, size, ty};
 use super::widgets::{
-    Variant, button, error_text, faint, field, group_note, muted, scroll_page, title, well,
+    Variant, button, error_text, faint, field, flush_end, flush_start, group_note, muted,
+    scroll_page, title, well,
 };
 use super::{dispatch, icons};
 use crate::monster::{self, Action, Board, FLAVOURS, Gate, PasskeyStep, Rarity, Section};
@@ -429,11 +430,7 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                         "Sign In to Your Collection"
                     },
                 ),
-                muted(
-                    t,
-                    "Enter your email address and we'll send you a six-digit code. There is no \
-                     password.",
-                ),
+                muted(t, "We'll email you a six-digit code. There's no password."),
                 field(
                     k,
                     &s.ui.monster_email,
@@ -476,9 +473,7 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 title(t, "Check Your Email"),
                 muted(
                     t,
-                    format!(
-                        "We sent a code to {email}. Type it here. The code works for ten minutes."
-                    ),
+                    format!("We sent a code to {email}. It works for ten minutes."),
                 ),
                 field(
                     k,
@@ -689,7 +684,7 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                         act(Action::LinkAll).filter(|_| !busy),
                     ));
                 }
-                buttons.push(button(
+                let enter = button(
                     t,
                     "monster-enter",
                     if none_linked {
@@ -700,7 +695,12 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                     None,
                     Variant::Ghost,
                     open,
-                ));
+                );
+                buttons.push(if buttons.is_empty() {
+                    flush_start(enter)
+                } else {
+                    enter
+                });
                 buttons
             };
             vec![
@@ -708,16 +708,10 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 title(t, "Link Your TeamSpeak Identity"),
                 muted(
                     t,
-                    "Optional. Linking saves the identity's public key to your account, so \
-                     people you share a server with can find your collection later. The \
+                    "Optional. It lets people you share a server with find your collection. The \
                      private key never leaves this computer.",
                 ),
-                muted(t, "Found on This Computer").mt(4.0),
                 list,
-                group_note(
-                    t,
-                    "Identities on another computer are offered when you sign in there.",
-                ),
                 gate_buttons(buttons),
             ]
         }
@@ -730,13 +724,14 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
             error_text(t, problem.clone()).key("monster-gate-problem"),
         );
     }
-    col()
-        .key("monster-sign-in")
-        .w_full()
-        .max_w(460.0)
-        .self_center()
-        .mt(if in_setup { 0.0 } else { 24.0 })
-        .gap(20.0)
+    let card = col().key("monster-sign-in").w_full().max_w(460.0);
+    // Setup's steps all start on its left edge; on the page the card stands alone.
+    let card = if in_setup {
+        card
+    } else {
+        card.self_center().mt(24.0)
+    };
+    card.gap(20.0)
         .child(gate_steps(t, gate.step()))
         .child(
             col()
@@ -821,14 +816,14 @@ fn tabs(s: &App, t: &Theme, section: Section) -> El {
                 .children(sync_status(s).map(|line| faint(t, line).key("monster-sync-status")))
                 .child(icon(&icons::USER, 14.0).color(t.faint).a11y_hidden())
                 .child(faint(t, me.email.clone()).truncate())
-                .child(button(
+                .child(flush_end(button(
                     t,
                     "monster-sign-out",
                     "Sign Out",
                     None,
                     Variant::Ghost,
                     Some(Message::Monster(Action::SignOut)),
-                )),
+                ))),
         );
     }
     bar

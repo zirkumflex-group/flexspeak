@@ -273,7 +273,7 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             .item(
                 MenuItem::new("Volume…")
                     .lead(neutral(&icons::VOLUME_2, true))
-                    .description(format!("{}%", audio.volume_percent))
+                    .shortcut(format!("{}%", audio.volume_percent))
                     .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                         close(s);
                         dispatch(s, tx, Message::OpenUserVolume(id));
@@ -292,7 +292,7 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                     }),
             )
             .item(
-                MenuItem::new("Auto-join streams")
+                MenuItem::new("Always Watch")
                     .lead(neutral(&icons::MONITOR_PLAY, true))
                     .checked(s.auto_watch.contains(&member.uid))
                     .on_select_tx(move |s: &mut App, tx: &mut Tx| {
@@ -344,9 +344,9 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .collect();
     let movable = s.can_move(&ids) && !channels.is_empty();
     let mut move_to = MenuItem::new(if member.is_self && ids.len() == 1 {
-        "Join channel"
+        "Join Channel"
     } else {
-        "Move to channel"
+        "Move to Channel"
     })
     .lead(neutral(&icons::MOVE, movable))
     .disabled(!movable)
@@ -363,12 +363,12 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     menu = menu.separator();
     for (label, which, rows) in [
         (
-            "Server groups",
+            "Server Groups",
             GroupsMenu::Server,
             server_group_rows(s, &ids),
         ),
         (
-            "Channel group",
+            "Channel Group",
             GroupsMenu::Channel,
             channel_group_rows(s, &ids),
         ),
@@ -394,13 +394,13 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     };
     let actions: [(&str, &'static rune::Icon, client::Moderation, bool); 3] = [
         (
-            "Kick from channel…",
+            "Kick From Channel…",
             &icons::USER_X,
             client::Moderation::KickChannel,
             allowed(|member| member.can_kick_channel),
         ),
         (
-            "Kick from server…",
+            "Kick From Server…",
             &icons::DISCONNECT,
             client::Moderation::KickServer,
             allowed(|member| member.can_kick_server),
@@ -428,7 +428,7 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         menu = menu
             .separator()
             .item(
-                MenuItem::new("Clear selection").on_select_tx(|s: &mut App, tx: &mut Tx| {
+                MenuItem::new("Clear Selection").on_select_tx(|s: &mut App, tx: &mut Tx| {
                     close(s);
                     dispatch(s, tx, Message::ClearSelection);
                 }),
@@ -597,8 +597,8 @@ fn moment(unix: i64, now: chrono::DateTime<chrono::Local>) -> String {
 }
 
 /// A count with thin separators every three digits: "1 284".
-fn thousands(count: u32) -> String {
-    let digits = count.to_string();
+pub(super) fn thousands(count: impl Into<u64>) -> String {
+    let digits = count.into().to_string();
     let mut out = String::new();
     for (i, digit) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
@@ -672,9 +672,9 @@ mod tests {
             "3 d 4 h"
         );
         assert_eq!(span(Duration::from_secs(86400 + 30 * 60)), "1 d");
-        assert_eq!(thousands(7), "7");
-        assert_eq!(thousands(1284), "1\u{202f}284");
-        assert_eq!(thousands(1_000_000), "1\u{202f}000\u{202f}000");
+        assert_eq!(thousands(7u32), "7");
+        assert_eq!(thousands(1284u32), "1\u{202f}284");
+        assert_eq!(thousands(1_000_000u32), "1\u{202f}000\u{202f}000");
         let now = chrono::Local::now();
         let at = now.timestamp();
         assert!(moment(at, now).starts_with("Today "));

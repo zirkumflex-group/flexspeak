@@ -3901,7 +3901,7 @@ fn settings_permissions(s: &mut App) {
 }
 
 fn settings_file(s: &mut App) {
-    settings_at(s, SettingsPage::File);
+    settings_at(s, SettingsPage::General);
     s.settings_message = Some("Settings reloaded".into());
 }
 
@@ -10024,7 +10024,7 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.settings_page, Some(SettingsPage::Sounds));
         let key_of = target(&rt).unwrap();
-        assert_eq!(key_of, "row-sounds-someone-is-whispering-to-you");
+        assert_eq!(key_of, "row-sound-events-someone-is-whispering-to-you");
         assert!(shown(&rt, "settings-body-Sounds", &key_of));
     }
 

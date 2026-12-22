@@ -3,11 +3,11 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use rune::{Color, El, LineCap, Shape, Transition, canvas, col, el, icon, row, text};
-use rune_kit::{Kit, Switch};
+use rune_kit::Kit;
 
+use super::icons;
 use super::theme::{Theme, motion, radius, size, ty};
-use super::widgets::{Variant, button, divider, faint, form_row, group, pulse};
-use super::{dispatch, icons};
+use super::widgets::{Variant, button, divider, faint, form_row, pulse};
 use crate::changelog::{self, Entry};
 use crate::updater::{Event, Notes, Phase, Progress, Retry};
 use crate::usage::format_bytes;
@@ -178,14 +178,9 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
     let (glyph, tint, title, detail) = match &u.phase {
         Phase::Idle => return None,
         Phase::Available | Phase::Downloading(_) => {
-            (&icons::DOWNLOAD, t.accent, "New update available", version)
+            (&icons::DOWNLOAD, t.accent, "Update available", version)
         }
-        Phase::Ready => (
-            &icons::ROTATE_CW,
-            t.good,
-            "Update Ready",
-            format!("{version} is verified. Restart to install it and rejoin your servers."),
-        ),
+        Phase::Ready => (&icons::ROTATE_CW, t.good, "Update ready", version),
         Phase::Installing => (
             &icons::ROTATE_CW,
             t.accent,
@@ -269,14 +264,17 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
                     .child(text(speed(progress)).font(ty::NUMERIC).color(t.faint)),
             )
             .children(whats_new_toggle().map(|toggle| toggle.mr(-8.0))),
-        Phase::Ready => actions(button(
-            t,
-            "restart-update",
-            "Restart",
-            Some(&icons::ROTATE_CW),
-            Variant::Primary,
-            send(Event::Restart),
-        )),
+        Phase::Ready => actions(
+            button(
+                t,
+                "restart-update",
+                "Restart",
+                Some(&icons::ROTATE_CW),
+                Variant::Primary,
+                send(Event::Restart),
+            )
+            .help("Reopens Flexspeak and rejoins your servers"),
+        ),
         Phase::Installing => row()
             .w_full()
             .gap(10.0)
@@ -326,17 +324,14 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
     })
 }
 
-/// The Updates group on the Settings page.
-pub fn settings(s: &App, t: &Theme, k: &Kit) -> El {
+/// This build, what is known of the next one, and what can be done about it, for Settings.
+pub fn status_row(s: &App, t: &Theme) -> El {
     let u = &s.updater;
     let version = match &u.running {
         Some(build) => format!("Flexspeak {}", build.label()),
         None => format!("Flexspeak {} · development", env!("CARGO_PKG_VERSION")),
     };
-    let next = u
-        .release
-        .as_ref()
-        .map(|release| format!("Flexspeak {}", release.build.label()));
+    let next = u.release.as_ref().map(|release| release.build.label());
     let next = next.as_deref().unwrap_or("A newer build");
     let status = if let Some(reason) = u.unsupported() {
         reason.to_owned()
@@ -351,15 +346,15 @@ pub fn settings(s: &App, t: &Theme, k: &Kit) -> El {
                 )
             }
             Phase::Ready => {
-                format!("{next} is ready. Restart to install it and rejoin your servers.")
+                format!("{next} is ready.")
             }
             Phase::Installing => format!("Installing {next}…"),
             Phase::Failed { detail, .. } => shorten(detail),
             Phase::Idle if u.checking => "Checking for updates…".into(),
             Phase::Idle => match &u.check_error {
                 Some(error) => format!("Couldn't check for updates. {}", shorten(error)),
-                None if u.up_to_date => "Up to date. Flexspeak checks every 6 hours.".into(),
-                None => "Flexspeak checks for updates every 6 hours.".into(),
+                None if u.up_to_date => "Up to date.".into(),
+                None => "Checks for updates every 6 hours.".into(),
             },
         }
     };
@@ -395,9 +390,6 @@ pub fn settings(s: &App, t: &Theme, k: &Kit) -> El {
         )),
         Phase::Idle | Phase::Installing => None,
     };
-    if let Some(action) = action {
-        controls = controls.child(action);
-    }
     if u.checking {
         controls = controls.child(pulse(t.accent));
     }
@@ -410,27 +402,10 @@ pub fn settings(s: &App, t: &Theme, k: &Kit) -> El {
         Variant::Secondary,
         can_check.then_some(Message::Updater(Event::Check)),
     ));
-    let auto = u.auto_download;
-    let switch = Switch::new(auto)
-        .label("Download updates automatically")
-        .hide_label()
-        .on_toggle_tx(move |s: &mut App, tx| {
-            dispatch(s, tx, Message::Updater(Event::AutoDownload(!auto)))
-        })
-        .build(k);
-    group(
-        t,
-        [
-            form_row(t, version, Some(status.as_str()), controls).key("update-status"),
-            form_row(
-                t,
-                "Download updates automatically",
-                Some("New builds download in the background. Installing waits until you choose Restart, and Flexspeak returns to your server and channel."),
-                switch,
-            )
-            .key("auto-download"),
-        ],
-    )
+    if let Some(action) = action {
+        controls = controls.child(action);
+    }
+    form_row(t, version, Some(status.as_str()), controls).key("update-status")
 }
 
 /// One release in the changelog: its build, its date and everything it changed.
@@ -523,13 +498,4 @@ pub fn changelog(s: &App, t: &Theme) -> Vec<El> {
         rows.extend(earlier.iter().map(|entry| release(t, entry)));
     }
     rows
-}
-
-/// A footnote for the group.
-pub fn note(t: &Theme) -> El {
-    faint(
-        t,
-        "Builds come from GitHub Releases and are checked against the release's SHA-256 sums before they're installed. This choice saves immediately.",
-    )
-    .px(2.0)
 }

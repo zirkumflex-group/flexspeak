@@ -5,7 +5,7 @@ use rune::{Color, El, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use super::super::theme::{Theme, radius, rgb, size, ty};
-use super::super::widgets::{Variant, button, choice, error_text, muted, well};
+use super::super::widgets::{Variant, button, choice, error_text, flush_end, muted, well};
 use super::super::{icons, send};
 use super::cards::hovering;
 use super::collection;
@@ -107,14 +107,13 @@ fn rank(placed: &[(usize, &Person)], at: usize, ranking: Ranking) -> Option<Stri
 /// What the ranking counts. The server leaves out cards it didn't roll itself, so your own
 /// figure can be lower than your collection's.
 fn counted(ranking: Ranking) -> String {
-    let what = match ranking {
+    match ranking {
         Ranking::Collection => {
-            format!("Different cards, of {CARDS}: each flavour counts once at each rarity.")
+            format!("Different cards out of {CARDS}, each flavour once at each rarity.")
         }
-        Ranking::Legendary => "Legendary cards pulled. One in a hundred cans is one.".to_owned(),
-        Ranking::Flavours => format!("Different flavours found, of {}.", FLAVOURS.len()),
-    };
-    format!("{what} Cards moved from a computer don't count.")
+        Ranking::Legendary => "Legendary cards. One in a hundred cans has one.".to_owned(),
+        Ranking::Flavours => format!("Different flavours out of {}.", FLAVOURS.len()),
+    }
 }
 
 /// Everyone who shows on the leaderboard, ranked by their collection. A row opens that
@@ -123,7 +122,6 @@ pub fn leaderboard(s: &App, t: &Theme) -> Vec<El> {
     let tracker = &s.monster;
     if !tracker.online() {
         return vec![
-            text("Leaderboard").font(ty::DISPLAY).color(t.text),
             muted(
                 t,
                 "This build has no collection server, so there is no leaderboard.",
@@ -137,25 +135,22 @@ pub fn leaderboard(s: &App, t: &Theme) -> Vec<El> {
         .zip(Ranking::ALL)
         .map(|(glyph, option)| (glyph, option.name(), Message::MonsterRanking(option)))
         .collect();
-    let head = row()
-        .w_full()
-        .gap(16.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            col()
-                .grow(1.0)
-                .gap(3.0)
-                .child(text("Leaderboard").font(ty::DISPLAY).color(t.text))
-                .child(muted(t, counted(ranking))),
-        )
-        .child(choice(
-            t,
-            "monster-rank",
-            "Rank by",
-            options,
-            Ranking::ALL.iter().position(|one| *one == ranking),
-        ));
+    let head =
+        row()
+            .w_full()
+            .gap(16.0)
+            .center_y()
+            .flex_wrap()
+            .child(row().grow(1.0).child(
+                muted(t, counted(ranking)).help("Cards moved over from a computer don't count"),
+            ))
+            .child(choice(
+                t,
+                "monster-rank",
+                "Rank by",
+                options,
+                Ranking::ALL.iter().position(|one| *one == ranking),
+            ));
 
     let rows = monster::ranked(&tracker.people, ranking, !tracker.hidden);
     let placed = placed(&rows, ranking);
@@ -325,27 +320,27 @@ fn privacy(t: &Theme, hidden: bool) -> El {
         )
     } else {
         (
-            "Anyone on the leaderboard can open your board (your figures, your year and your \
-             cards) and see your caffeine beside your name.",
+            "Anyone here can open your board and see your caffeine beside your name.",
             "monster-hide-me",
             "Hide Me",
             Variant::Ghost,
         )
     };
+    let change = button(
+        t,
+        key,
+        label,
+        None,
+        variant,
+        Some(Message::MonsterHidden(!hidden)),
+    );
     row()
         .w_full()
         .gap(size::GAP * 2.0)
         .center_y()
         .flex_wrap()
         .child(muted(t, line).grow(1.0))
-        .child(button(
-            t,
-            key,
-            label,
-            None,
-            variant,
-            Some(Message::MonsterHidden(!hidden)),
-        ))
+        .child(if hidden { change } else { flush_end(change) })
 }
 
 /// Someone else's board and cards, as they'd see their own, without anything to change.

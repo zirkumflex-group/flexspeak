@@ -1086,8 +1086,8 @@ impl Struggle {
     pub const ALL: [Self; 2] = [Self::Sharpness, Self::Smoothness];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Sharpness => "Keep it sharp",
-            Self::Smoothness => "Keep it smooth",
+            Self::Sharpness => "Keep It Sharp",
+            Self::Smoothness => "Keep It Smooth",
         }
     }
 }

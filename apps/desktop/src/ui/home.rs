@@ -7,8 +7,8 @@ use rune_kit::{Kit, Menu, MenuItem, Placement, context_menu};
 
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{
-    Variant, body, button, card, divider, faint, heading, icon_button, icon_button_with, lead,
-    lit_dot, meter, muted, pulse, scroll_page, struck, vertical_divider,
+    Variant, button, card, divider, faint, heading, icon_button, icon_button_with, lead, lit_dot,
+    meter, muted, pulse, scroll_page, struck, vertical_divider,
 };
 use super::{
     ServersMenu, chat, connection, dispatch, icons, log, members, monster, send, statistics,
@@ -428,7 +428,7 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
                 .px(8.0)
                 .gap(8.0)
                 .center_y()
-                .child(heading(t, "Saved servers").grow(1.0))
+                .child(heading(t, "Saved Servers").grow(1.0))
                 // Who you connect as: a plain caption, not a control.
                 .child(
                     text(format!("Connect as {}", saved.nickname))
@@ -469,8 +469,9 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
                     .child(list),
             ),
         );
+        // Only while something is under way: idle, the buttons say all there is.
         let mut status = row().w_full().px(8.0).gap(8.0).center_y();
-        if !s.idle() && !s.server().stopping {
+        if !s.server().stopping {
             status = status.child(pulse(if s.loopback { t.live } else { t.accent }));
         }
         status = status.child(muted(t, s.server().status.clone()).grow(1.0));
@@ -488,17 +489,16 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
                 (!s.server().stopping).then_some(Message::Stop),
             ));
         }
-        content = content.child(
+        content = content.children((!s.idle()).then(|| {
             status
                 .key("status")
                 .pt(4.0)
-                .transition(Transition::opacity()),
-        );
+                .transition(Transition::opacity())
+        }));
     } else {
         content = content
             .px(8.0)
             .child(super::widgets::title(t, "No saved server yet"))
-            .child(body(t, "Add a server and choose your nickname to connect."))
             .child(
                 button(
                     t,
@@ -616,20 +616,23 @@ fn server_row(
             t.accent.alpha(0.0)
         })
         .motion(motion::QUICK)
-        .child(
-            el().size(32.0, 32.0)
-                .radius(radius::CONTROL)
-                .center()
-                .fill(tile_colour(server.title()))
-                .child(
-                    text(initials(server.title()))
-                        .font(ty::SMALL_STRONG)
-                        .color(rune::Color::WHITE),
-                )
-                .a11y_hidden(),
-        )
+        .child(saved_tile(server.title()))
         .child(names)
         .child(connect)
+}
+
+/// The tile that leads a saved server's row, here and in Settings.
+pub(super) fn saved_tile(title: &str) -> El {
+    el().size(32.0, 32.0)
+        .radius(radius::CONTROL)
+        .center()
+        .fill(tile_colour(title))
+        .child(
+            text(initials(title))
+                .font(ty::SMALL_STRONG)
+                .color(rune::Color::WHITE),
+        )
+        .a11y_hidden()
 }
 
 const ENTRANCE: &[rune::Beat] = &[rune::Beat::new(0.0).opacity(0.0), rune::Beat::new(0.25)];
@@ -949,6 +952,7 @@ fn servers_menu(s: &App, key: &str, joined: bool) -> Menu {
         let all = s.subscribe_all.load(std::sync::atomic::Ordering::Relaxed);
         menu = menu.separator().item(pick(
             MenuItem::new("Show Every Channel's People")
+                .icon(&icons::USER)
                 .key("servers-everyone")
                 .checked(all),
             Message::ToggleSubscribeAll,
@@ -1850,6 +1854,7 @@ fn channel_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
     }
     let menu = menu.separator().item(
         MenuItem::new("Join on Connect")
+            .icon(&icons::HISTORY)
             .checked(default)
             .disabled(!s.server_saved())
             .on_select_tx(move |s: &mut App, tx: &mut Tx| {

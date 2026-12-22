@@ -750,11 +750,10 @@ enum SettingsPage {
     General,
     Updates,
     Errors,
-    File,
 }
 
 impl SettingsPage {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 11] = [
         Self::Server,
         Self::Appearance,
         Self::Chat,
@@ -766,7 +765,6 @@ impl SettingsPage {
         Self::General,
         Self::Updates,
         Self::Errors,
-        Self::File,
     ];
 
     fn title(self) -> &'static str {
@@ -782,7 +780,6 @@ impl SettingsPage {
             Self::General => "General",
             Self::Updates => "Updates",
             Self::Errors => "Diagnostics",
-            Self::File => "Settings File",
         }
     }
 }
@@ -3116,7 +3113,7 @@ impl App {
             }
             Ok(None) => self.begin_setup(),
             Err(error) => {
-                self.open_settings(SettingsPage::File);
+                self.open_settings(SettingsPage::General);
                 self.alerts.raise(Source::SettingsLoad,format!("{error:#}. The file was not changed. Repair it and Reload, or Save to replace it with the values shown."));
             }
         }
@@ -10008,7 +10005,7 @@ mod tests {
         app.onboarding = None;
         app.load_settings(path.clone());
         assert!(app.onboarding.is_none());
-        assert_eq!(app.settings_page, Some(SettingsPage::File));
+        assert_eq!(app.settings_page, Some(SettingsPage::General));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
         app.apply_settings(settings::Settings {
             input_device_id: Some("unplugged-microphone".into()),

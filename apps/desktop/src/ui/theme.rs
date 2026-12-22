@@ -1,7 +1,10 @@
 //! Flexspeak's tokens. See docs/design-system.md for how each is used.
 
 use rune::{Color, Shadow, TextStyle};
-use rune_kit::{Kit, PaletteFocus, PaletteSeed};
+use rune_kit::{
+    BySize, CheckboxColors, DialogMetrics, Kit, PaletteFocus, PaletteSeed, SwitchLook,
+    SwitchMetrics,
+};
 
 use crate::settings::ThemeName;
 use crate::usage::Health;
@@ -169,7 +172,7 @@ pub mod size {
     pub const PAGE: f32 = 24.0;
     pub const CARD_PAD: f32 = 14.0;
     /// A label column beside controls in a settings group.
-    pub const FORM_LABEL: f32 = 180.0;
+    pub const FORM_LABEL: f32 = 120.0;
     /// Fields and pickers on the trailing side of a settings row.
     pub const FORM_CONTROL: f32 = 300.0;
     pub const HEADER: f32 = 40.0;
@@ -186,6 +189,9 @@ pub mod size {
     pub const LEAD: f32 = 18.0;
     pub const LEAD_GAP: f32 = 10.0;
     pub const CHART_MIN_WIDTH: f32 = 110.0;
+    /// A switch's track, and the knob in it.
+    pub const SWITCH: [f32; 2] = [30.0, 18.0];
+    pub const SWITCH_KNOB: f32 = 14.0;
     /// A channel or a person in the channel tree: taller than a list row, for the larger names.
     pub const TREE_ROW: f32 = 28.0;
 }
@@ -398,15 +404,67 @@ impl Theme {
         k.c.text_faint = self.faint;
         k.c.bg_accent = self.accent;
         k.c.scrim = Color::BLACK.alpha(if self.dark { 0.6 } else { 0.32 });
-        // macOS switches keep a white knob in both appearances.
-        k.c.knob = Color::WHITE;
-        k.c.knob_on = Color::WHITE;
-        // An off switch's track, which rune-kit's light layers leave nearly invisible on chrome.
-        if !self.dark {
-            k.c.layer_04 = self.text.alpha(0.2);
-        }
+        k.c.knob = self.knob;
+        k.c.knob_on = self.knob;
+        // An off switch's track, and nothing else.
+        k.c.layer_04 = self.wash(0.16);
         k.ty.ui_compact = TextStyle::new(13.0, 400.0);
+        // A field or a picker is a well with a hairline edge, on a card as on the window. On its
+        // own the kit fills it like the card it sits on, which left only its text to find it by.
+        k.elevation = k.elevation.clone().with_input([
+            inside(1.0, self.hairline),
+            Shadow {
+                // The kit paints every unblurred layer in its ring's colour.
+                blur: 0.1,
+                ..inside(WHOLE, self.recess)
+            },
+        ]);
+        // The kit's switch at the size and in the look of `widgets::switch_line`'s.
+        k.metrics.switch = Some(BySize {
+            mini: SwitchMetrics {
+                track_width: size::SWITCH[0],
+                track_height: size::SWITCH[1],
+                knob_width: size::SWITCH_KNOB,
+                knob_height: size::SWITCH_KNOB,
+                inset: (size::SWITCH[1] - size::SWITCH_KNOB) / 2.0,
+            },
+            ..SwitchMetrics::NS_SWITCH
+        });
+        k.metrics.switch_look = Some(SwitchLook::flat(&k));
+        k.elevation.switch_on = Vec::new();
+        k.elevation.switch_off = Vec::new();
+        k.elevation.elements = Vec::new();
+        k.metrics.checkbox = Some(CheckboxColors {
+            fill: self.accent,
+            border: self.accent,
+            mark: self.on_accent,
+            unchecked_fill: Some(self.recess),
+            unchecked_border: Some(self.wash(0.22)),
+            ..CheckboxColors::kit(&k)
+        });
+        k.metrics.dialog = Some(DialogMetrics {
+            radius: radius::CARD,
+            title: Some(ty::SUBTITLE),
+            border_width: 1.0,
+            border_color: Some(self.hairline),
+            ..DialogMetrics::kit(&k)
+        });
         k
+    }
+}
+
+/// Wider than any field is tall, so an [`inside`] of it covers the field.
+const WHOLE: f32 = 64.0;
+
+/// `width` points of `color` inside a box's edge.
+fn inside(width: f32, color: Color) -> Shadow {
+    Shadow {
+        x: 0.0,
+        y: 0.0,
+        blur: 0.0,
+        spread: width,
+        color,
+        inset: true,
     }
 }
 

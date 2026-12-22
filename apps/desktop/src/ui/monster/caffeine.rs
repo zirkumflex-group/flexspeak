@@ -239,10 +239,22 @@ fn facts(
     let before = own.falls_below(sleep, now);
     let after = with.and_then(|with| with.falls_below(sleep, now));
     let (line, detail) = match after.or(before) {
-        Some(at) => (
-            format!("Sleep-ready at {}", clock(at, now)),
-            from_now(at, now),
-        ),
+        Some(at) => {
+            // The day goes with the wait under it: beside the hour it runs into the chart.
+            let when = clock(at, now);
+            let (hour, day) = when.split_once(' ').unwrap_or((when.as_str(), ""));
+            let wait = from_now(at, now);
+            (
+                format!("Sleep-ready at {hour}"),
+                if day.is_empty() {
+                    wait
+                } else {
+                    let mut day = day.to_owned();
+                    day[..1].make_ascii_uppercase();
+                    format!("{day}, {wait}")
+                },
+            )
+        }
         None => (
             "Sleep-ready now".to_owned(),
             format!("Under {} mg", monster::CAFFEINE_SLEEP_MG),
@@ -646,12 +658,15 @@ fn chart(
     let mut scale = el().size(SCALE, h).a11y_hidden();
     let mut mg = 0.0;
     while mg <= top {
-        scale = scale.child(
-            text(format!("{mg:.0}"))
-                .font(small)
-                .color(t.faint)
-                .absolute(0.0, (y(mg) - 7.0).clamp(-2.0, h - 11.0)),
-        );
+        // On a tall scale the sleep line comes close to the 0, and its moon has the place.
+        if (y(mg) - y(sleep_line)).abs() >= 12.0 {
+            scale = scale.child(
+                text(format!("{mg:.0}"))
+                    .font(small)
+                    .color(t.faint)
+                    .absolute(0.0, (y(mg) - 7.0).clamp(-2.0, h - 11.0)),
+            );
+        }
         mg += step;
     }
     let scale = scale.child(

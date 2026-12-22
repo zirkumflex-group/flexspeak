@@ -48,7 +48,7 @@ Omarchy uses Wayland. Native Wayland global mute/deafen shortcuts remain unsuppo
 
 ## Installing from a download
 
-A release that runs from somewhere temporary offers to install itself at launch, so in-app updates replace a copy that stays put. **Install & Reopen** copies the running build, registers it and reopens it from there (returning to the same session, as an update does); **Not Now** asks again next launch, **Don't Ask Again** stops asking. **Settings → Updates → Installation** shows where Flexspeak runs from and installs it later. Settings and the TeamSpeak identity live in the per-user data directory either way.
+A release that runs from somewhere temporary offers to install itself at launch, so in-app updates replace a copy that stays put. **Install & Reopen** copies the running build, registers it and reopens it from there (returning to the same session, as an update does); **Not Now** asks again next launch, **Don't Ask Again** stops asking. **Settings → Updates → Install Flexspeak**, there only while it isn't installed, shows where it runs from and installs it later. Settings and the TeamSpeak identity live in the per-user data directory either way.
 
 | Platform | Installed copy | Also |
 | --- | --- | --- |
