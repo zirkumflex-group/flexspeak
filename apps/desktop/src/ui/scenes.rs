@@ -21,7 +21,6 @@ pub const SCENES: &[Scene] = &[
     ("server-switch", server_switch),
     ("server-switch-two", server_switch_two),
     ("server-switch-light", server_switch_light),
-    ("server-switch-narrow", server_switch_narrow),
     ("servers-poked", servers_poked),
     ("servers-switched", servers_switched),
     ("servers-connecting", servers_connecting),
@@ -56,8 +55,7 @@ pub const SCENES: &[Scene] = &[
     ("live-elsewhere", live_elsewhere),
     ("own-channel-only", own_channel_only),
     ("limited", limited),
-    ("footer-hidden", footer_hidden),
-    ("footer-expanded", footer_expanded),
+    ("connection-card", connection_card),
     ("statistics", statistics),
     ("settings", settings_page),
     ("settings-nickname-empty", settings_nickname_empty),
@@ -167,7 +165,6 @@ pub const SCENES: &[Scene] = &[
     ("settings-sounds", settings_sounds),
     ("settings-sounds-pack", settings_sounds_pack),
     ("server-log", server_log),
-    ("server-log-hover", server_log_hover),
     ("server-log-tall", server_log_tall),
     ("server-log-folded", server_log_folded),
     ("server-log-search", server_log_search),
@@ -298,14 +295,11 @@ pub const SCENES: &[Scene] = &[
     ("evening-talking", evening_talking),
     ("evening-game", evening_game),
     ("evening-share-open", evening_share_open),
-    ("evening-share-open-narrow", evening_share_open_narrow),
     ("sharing-open", sharing_open),
     ("sharing-two-open", sharing_two_open),
     ("evening-log", evening_log),
     ("evening-no-log", evening_no_log),
     ("evening-servers", evening_servers),
-    ("evening-narrow", evening_narrow),
-    ("evening-broad", evening_broad),
     ("channel-tree-folded", channel_tree_folded),
     ("watching-fullscreen", watching_fullscreen),
     ("watching-others-hidden", watching_others_hidden),
@@ -395,7 +389,6 @@ pub const SCENES: &[Scene] = &[
     ("chat-tabs-private", chat_tabs_private),
     ("chat-tabs-light", chat_tabs_light),
     ("chat-new-messages", chat_new_messages),
-    ("chat-search-hover", chat_search_hover),
     ("chat-search", chat_search),
     ("chat-search-light", chat_search_light),
     ("chat-search-empty", chat_search_empty),
@@ -418,18 +411,24 @@ pub const SCENES: &[Scene] = &[
     ("chat-hidden-settings", chat_hidden_settings),
     ("chat-hidden-fullscreen", chat_hidden_fullscreen),
     ("chat-hidden-collection", chat_hidden_collection),
-    ("chat-over", chat_over),
-    ("chat-over-light", chat_over_light),
-    ("chat-over-feed", chat_over_feed),
-    ("chat-over-switch", chat_over_switch),
-    ("chat-over-to", chat_over_to),
-    ("chat-over-files", chat_over_files),
-    ("chat-over-streams", chat_over_streams),
-    ("chat-over-fullscreen", chat_over_fullscreen),
-    ("chat-over-collection", chat_over_collection),
+    ("chat-fullscreen", chat_fullscreen),
+    ("chat-fullscreen-light", chat_fullscreen_light),
+    ("chat-fullscreen-files", chat_fullscreen_files),
+    ("chat-streams", chat_streams),
+    ("chat-fullscreen-streams", chat_fullscreen_streams),
+    ("chat-stage-empty", chat_stage_empty),
+    ("chat-collection", chat_collection),
+    ("chat-collection-waiting", chat_collection_waiting),
     ("evening-chat-hidden", evening_chat_hidden),
     ("evening-chat-private", evening_chat_private),
+    ("evening-chat-waiting", evening_chat_waiting),
     ("evening-chat-open", evening_chat_open),
+    ("evening-chat-open-light", evening_chat_open_light),
+    ("evening-chat-log", evening_chat_log),
+    ("evening-fullscreen", evening_fullscreen),
+    ("evening-more", evening_more),
+    ("evening-live", evening_live),
+    ("evening-quiet", evening_quiet),
     ("evening-server-switch", evening_server_switch),
     ("chat-pokes-tabs", chat_pokes_tabs),
     ("chat-pokes-feed", chat_pokes_feed),
@@ -633,12 +632,6 @@ fn server_switch_light(s: &mut App) {
     s.appearance.scheme = settings::ColorScheme::Light;
 }
 
-/// The narrowest sidebar: the list is as wide as its rows.
-fn server_switch_narrow(s: &mut App) {
-    server_switch(s);
-    s.sidebar_width = super::sidebar_width(Some(0));
-}
-
 fn servers_rail(s: &mut App) {
     servers(s);
 }
@@ -798,6 +791,7 @@ fn mara() -> chat::Scope {
 
 /// An evening in the Lobby: channel talk, a server note, and Mara writing privately, unread.
 fn chat_talk(s: &mut App) {
+    s.chat_options.hidden = false;
     use chat::Scope;
     say(
         s,
@@ -895,13 +889,6 @@ fn chat_tabs_private(s: &mut App) {
 fn chat_tabs_light(s: &mut App) {
     chat_tabs(s);
     s.appearance.scheme = settings::ColorScheme::Light;
-}
-
-/// The pointer over the chat, which brings up the button that searches it.
-fn chat_search_hover(s: &mut App) {
-    chat_earlier(s);
-    s.ui.chat_reveal = None;
-    s.ui.chat_hover = true;
 }
 
 /// The search just opened: its field stands in for the tabs, over the conversation.
@@ -1075,11 +1062,13 @@ fn chat_feed_target(s: &mut App) {
 
 fn chat_empty(s: &mut App) {
     connected(s);
+    s.chat_options.hidden = false;
 }
 
 /// A private conversation with someone who has left: the message box says so and is locked.
 fn chat_offline(s: &mut App) {
     connected(s);
+    s.chat_options.hidden = false;
     let nora = chat::Scope::Private("uid-9".into());
     say(
         s,
@@ -1104,7 +1093,7 @@ fn chat_feed_stream(s: &mut App) {
     s.server_mut().chat.mark_seen(chat::Layout::Feed);
 }
 
-/// The column hidden: nothing over the picture, and the chat's button in the title bar.
+/// The chat folded away, nothing waiting.
 fn chat_hidden(s: &mut App) {
     chat_tabs_stream(s);
     s.chat_options.hidden = true;
@@ -1119,7 +1108,7 @@ fn chat_toast(s: &mut App, entry: chat::Entry) {
     });
 }
 
-/// A channel message while hidden: one line over the stream's corner, and a dot on the button.
+/// A channel message while folded: it shows on the stage's corner, where the chat opens.
 fn chat_hidden_message(s: &mut App) {
     chat_hidden(s);
     let entry = say(
@@ -1134,7 +1123,7 @@ fn chat_hidden_message(s: &mut App) {
     chat_toast(s, entry);
 }
 
-/// A private one: violet edge on the line, its count on the button, and Mara marked in the tree.
+/// A private one, in its violet edge, with Mara marked in the tree.
 fn chat_hidden_private(s: &mut App) {
     chat_hidden(s);
     let entry = say(
@@ -1155,73 +1144,39 @@ fn chat_hidden_settings(s: &mut App) {
     s.settings_page = Some(SettingsPage::Sounds);
 }
 
-/// Full screen, a message still shows over the picture's corner.
+/// The same over a full-screen picture.
 fn chat_hidden_fullscreen(s: &mut App) {
     chat_hidden_private(s);
     s.ui.fullscreen = Some(s.server().streaming.arrangement());
     s.ui.window_fullscreen = true;
 }
 
-/// The collection takes the stream's place and the chat keeps its own: a message is still one
-/// line over the pane's corner.
+/// The collection takes the stream's place, and a message shows over its corner.
 fn chat_hidden_collection(s: &mut App) {
     chat_hidden_private(s);
     stocked(s);
-    // Stocking starts from the saved defaults, which dock the chat.
+    // Stocking starts from the saved defaults.
     s.chat_options.hidden = true;
 }
 
-/// The chat's box open over the stream's corner: the last lines and the message box.
-fn chat_over(s: &mut App) {
-    chat_hidden(s);
-    s.ui.chat_box = true;
+/// Full screen with the chat open over the picture's corner.
+fn chat_fullscreen(s: &mut App) {
+    chat_tabs_stream(s);
+    s.ui.fullscreen = Some(s.server().streaming.arrangement());
+    s.ui.window_fullscreen = true;
     s.ui.chat_input.focused = true;
 }
 
-/// The same box over the collection.
-fn chat_over_collection(s: &mut App) {
-    chat_over(s);
-    stocked(s);
-    s.chat_options.hidden = true;
-}
-
-fn chat_over_light(s: &mut App) {
-    chat_over(s);
+fn chat_fullscreen_light(s: &mut App) {
+    chat_fullscreen(s);
     s.appearance.scheme = settings::ColorScheme::Light;
 }
 
-fn chat_over_feed(s: &mut App) {
-    chat_over(s);
+/// A file, an opened card and the server's own words in the talk, and a file waiting in the
+/// message box.
+fn chat_fullscreen_files(s: &mut App) {
+    chat_fullscreen(s);
     s.chat_options.layout = chat::Layout::Feed;
-}
-
-/// Tabs' conversations listed from the box's title, Mara's with a message waiting.
-fn chat_over_switch(s: &mut App) {
-    chat_over(s);
-    say(
-        s,
-        mara(),
-        false,
-        "Mara",
-        "Mara",
-        "you coming? we're about to pull",
-        "21:12",
-    );
-    s.server_mut().chat.mark_unread(&mara());
-    s.ui.chat_box_menu = true;
-}
-
-/// One Feed's box pointed at Mara, with the list of places open over it.
-fn chat_over_to(s: &mut App) {
-    chat_over_feed(s);
-    s.server_mut().chat.open(mara(), MARA.1, true);
-    s.ui.chat_lists[2].pinned = true;
-}
-
-/// A file, an opened card and the server's own words read as plain lines there, and a file
-/// waits in the message box.
-fn chat_over_files(s: &mut App) {
-    chat_over_feed(s);
     s.server_mut().chat.add(
         chat::Scope::Server,
         chat::Kind::Notice,
@@ -1251,25 +1206,42 @@ fn chat_over_files(s: &mut App) {
     attach(s, "boss-timers.zip", 18_200_000);
 }
 
-/// Four streams: the box keeps to the corner of the stage.
-fn chat_over_streams(s: &mut App) {
+/// Several streams, which keep the chat's button among the stage's tools.
+fn chat_streams(s: &mut App) {
     multiview_four(s);
     chat_talk(s);
-    s.chat_options.hidden = true;
     s.server_mut().chat.mark_seen(chat::Layout::Feed);
-    s.ui.chat_box = true;
+}
+
+fn chat_fullscreen_streams(s: &mut App) {
+    chat_streams(s);
+    s.ui.fullscreen = Some(s.server().streaming.arrangement());
+    s.ui.window_fullscreen = true;
     s.ui.chat_input.focused = true;
 }
 
-/// Full screen with the box open: answered without leaving the picture.
-fn chat_over_fullscreen(s: &mut App) {
-    chat_over(s);
-    s.ui.fullscreen = Some(s.server().streaming.arrangement());
-    s.ui.window_fullscreen = true;
+/// The chat open with nobody streaming: the words stay clear of it.
+fn chat_stage_empty(s: &mut App) {
+    evening_quiet(s);
+    s.chat_options.hidden = false;
+}
+
+/// The chat open over the collection.
+fn chat_collection(s: &mut App) {
+    chat_tabs_stream(s);
+    stocked(s);
+    s.chat_options.hidden = false;
+}
+
+/// Folded there, its button shows once something waits.
+fn chat_collection_waiting(s: &mut App) {
+    chat_hidden_collection(s);
+    s.ui.chat_toast = None;
 }
 
 fn chat_pokes(s: &mut App) {
     connected(s);
+    s.chat_options.hidden = false;
     poke_line(s, false, MARA, "you there? raid soon", "20:41");
     say(
         s,
@@ -1326,6 +1298,7 @@ fn chat_pokes_feed(s: &mut App) {
 
 /// Private messages waiting on a server that isn't on screen mark its tile on the rail.
 fn chat_servers(s: &mut App) {
+    s.chat_options.hidden = false;
     servers(s);
     if let Some(other) = s
         .sessions
@@ -1341,6 +1314,7 @@ fn chat_servers(s: &mut App) {
 
 /// Earlier in the evening you were in Raid night and AFK; what was said there stays to read.
 fn chat_past(s: &mut App) {
+    s.chat_options.hidden = false;
     let chat = &mut s.server_mut().chat;
     chat.enter(2, "Raid night");
     let said = |chat: &mut chat::Chat, from: &str, place: &str, text: &str, time: &str| {
@@ -1501,6 +1475,7 @@ fn chat_feed_grouped_person(s: &mut App) {
 fn chat_restored(s: &mut App) {
     use crate::chat_store::{Loaded, Stored};
     connected(s);
+    s.chat_options.hidden = false;
     // Yesterday evening by this computer's clock, whatever today is.
     let midnight = chrono::Local::now()
         .date_naive()
@@ -1588,6 +1563,7 @@ fn last_midnight() -> i64 {
 fn chat_restored_tabs(s: &mut App) {
     use crate::chat_store::{Loaded, Stored};
     connected(s);
+    s.chat_options.hidden = false;
     let midnight = last_midnight();
     let line = |room: u64, place: &str, from: &str, text: &str, before: i64| Stored {
         scope: chat::Scope::Channel,
@@ -1690,6 +1666,7 @@ fn chat_pokes_bbcode(s: &mut App) {
 /// A server query bot the tree doesn't show wrote to you: its tab can be written back to.
 fn chat_private_hidden(s: &mut App) {
     connected(s);
+    s.chat_options.hidden = false;
     let bot = chat::Scope::Private("uid-41".into());
     say(
         s,
@@ -1728,6 +1705,7 @@ fn chat_line_menu_left(s: &mut App) {
 /// last night, read back after you came in, above what you saw said since.
 fn chat_shared_history(s: &mut App) {
     connected(s);
+    s.chat_options.hidden = false;
     let midnight = chrono::Local::now()
         .date_naive()
         .and_hms_opt(0, 0, 0)
@@ -2511,20 +2489,14 @@ fn connected_deafened(s: &mut App) {
     s.process_usage.cpu_percent = Some(23.415);
 }
 
-/// The compact footer, the usual one, under load: health and ping only.
-fn footer_hidden(s: &mut App) {
+/// The reading in the title bar opened: packet loss and ping with their sparklines, then CPU
+/// (one decimal, red under load) and memory (amber).
+fn connection_card(s: &mut App) {
     connected(s);
-    s.footer_hidden = true;
     s.process_usage.cpu_percent = Some(64.0);
     s.process_usage.memory_bytes = Some(812 * 1024 * 1024);
     s.process_usage.memory_detail_bytes = Some(590 * 1024 * 1024);
-}
-
-/// The footer expanded: packet loss and ping with their sparklines, then CPU (one decimal,
-/// red under load) and RAM (amber).
-fn footer_expanded(s: &mut App) {
-    footer_hidden(s);
-    s.footer_hidden = false;
+    s.ui.connection_card.pinned = true;
 }
 
 fn statistics(s: &mut App) {
@@ -3439,6 +3411,7 @@ fn settings_general(s: &mut App) {
 /// Ten hours of a busy server, running past midnight.
 fn server_log(s: &mut App) {
     connected(s);
+    s.chat_options.hidden = true;
     server_log_lines(s);
 }
 
@@ -3479,11 +3452,6 @@ fn server_log_tall(s: &mut App) {
 fn server_log_folded(s: &mut App) {
     server_log(s);
     s.log_pane.collapsed = true;
-}
-
-fn server_log_hover(s: &mut App) {
-    server_log(s);
-    s.ui.log_hover = true;
 }
 
 fn server_log_search(s: &mut App) {
@@ -4760,6 +4728,8 @@ fn watching_solo_wide_light(s: &mut App) {
 /// folded away. Render at `--size 2560x1440 --scale 1` as well as at the usual size.
 fn evening(s: &mut App) {
     watching_solo_wide(s);
+    s.chat_options.layout = chat::Layout::Feed;
+    s.chat_options.tab_bar = chat::TabBar::Grouped;
     server_log_lines(s);
     s.log_pane.collapsed = true;
     let now = chrono::Utc::now().timestamp();
@@ -4860,8 +4830,7 @@ fn evening_talking(s: &mut App) {
     s.server_mut().talking = [1].into();
 }
 
-/// The evening with the chat hidden, a few lines said in the channel: nothing over the
-/// picture, and the chat's button in the title bar.
+/// The evening with a few lines said in the channel and the chat folded away.
 fn evening_chat_hidden(s: &mut App) {
     use chat::Scope;
     evening_watching(s);
@@ -4887,7 +4856,7 @@ fn evening_chat_hidden(s: &mut App) {
     s.server_mut().chat.mark_seen(chat::Layout::Feed);
 }
 
-/// A private message arrives: one line over the stream's corner, its count on the button.
+/// A private message arrives: it shows on the stage's corner.
 fn evening_chat_private(s: &mut App) {
     evening_chat_hidden(s);
     let entry = say(
@@ -4902,11 +4871,64 @@ fn evening_chat_private(s: &mut App) {
     chat_toast(s, entry);
 }
 
-/// The button pressed: the last lines over the message box, in the same corner.
+/// The message has gone again unanswered: the chat's button stays on the corner and counts it.
+fn evening_chat_waiting(s: &mut App) {
+    evening_chat_private(s);
+    s.ui.chat_toast = None;
+    s.ui.streams_hover = false;
+}
+
+/// The chat opened over the stage's corner. The picture stands where it stood.
 fn evening_chat_open(s: &mut App) {
     evening_chat_hidden(s);
-    s.ui.chat_box = true;
+    s.chat_options.hidden = false;
     s.ui.chat_input.focused = true;
+}
+
+fn evening_chat_open_light(s: &mut App) {
+    evening_chat_open(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// The log and the chat open at once, each in its own place.
+fn evening_chat_log(s: &mut App) {
+    evening_chat_open(s);
+    s.log_pane.collapsed = false;
+}
+
+/// The same evening in full screen, with the pointer over the picture: the voice buttons head
+/// the stream's bar.
+fn evening_fullscreen(s: &mut App) {
+    evening_chat_hidden(s);
+    s.ui.fullscreen = Some(s.server().streaming.arrangement());
+    s.ui.window_fullscreen = true;
+}
+
+/// The menu behind the stream bar's three dots.
+fn evening_more(s: &mut App) {
+    evening_chat_hidden(s);
+    s.ui.stream_menu = Some(super::StreamMenu::Stream("s1".into()));
+}
+
+/// Your friend streams and nobody watches yet: the stage offers it, and your own screen.
+fn evening_live(s: &mut App) {
+    evening_chat_hidden(s);
+    s.server_mut().streaming.reset();
+    s.server_mut().streaming.catalog = vec![crate::streaming::StreamInfo {
+        id: "s1".into(),
+        publisher: 2,
+        name: "Screen share".into(),
+        viewers: 0,
+        has_audio: true,
+        server_relayed: false,
+    }];
+    s.server_mut().streaming.streamers.insert(2);
+}
+
+/// Nobody streams at all.
+fn evening_quiet(s: &mut App) {
+    evening_chat_hidden(s);
+    s.server_mut().streaming.reset();
 }
 
 /// The server's name pressed: the saved servers, each a press from connected.
@@ -4924,12 +4946,6 @@ fn evening_watching_light(s: &mut App) {
 fn evening_share_open(s: &mut App) {
     evening(s);
     s.share_viewers_open = true;
-}
-
-/// The same in the narrowest sidebar, where the preview joins the list.
-fn evening_share_open_narrow(s: &mut App) {
-    evening_share_open(s);
-    s.sidebar_width = super::sidebar_width(Some(0));
 }
 
 /// Two shares with who watches listed, each under its own line.
@@ -4964,19 +4980,6 @@ fn evening_log(s: &mut App) {
 fn evening_no_log(s: &mut App) {
     evening_watching(s);
     s.server_mut().log = Default::default();
-}
-
-/// The sidebar dragged as narrow as it goes, and as wide.
-fn evening_narrow(s: &mut App) {
-    evening(s);
-    s.log_pane.collapsed = false;
-    s.sidebar_width = super::sidebar_width(Some(0));
-}
-
-fn evening_broad(s: &mut App) {
-    evening(s);
-    s.log_pane.collapsed = false;
-    s.sidebar_width = super::sidebar_width(Some(u16::MAX));
 }
 
 /// Channels folded away, yours among them: each says how many people it holds.
@@ -5817,7 +5820,7 @@ fn update_check_failed(s: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::super::home::{initials, tile_colour};
-    use super::super::{footer, theme};
+    use super::super::theme;
     use super::*;
     use rune::{Env, Runtime};
 
@@ -5869,19 +5872,19 @@ mod tests {
         assert!(rt.find("go-live-0").is_some(), "the main screen");
         assert!(rt.find("go-live-1").is_some(), "the game");
         assert!(rt.find("go-live-options").is_some(), "the dialog");
-        assert!(rt.find("quick-share").is_none(), "offered once");
+        assert!(rt.find("share-screen").is_some(), "always in one place");
 
-        // Streams fill the pane, so the chips take over.
+        // Streams fill the pane, and the row over the voice buttons still offers both.
         let mut rt = runtime(share_quick_streams, (900.0, 790.0));
         settle(&mut rt);
         assert!(rt.find("go-live").is_none());
-        assert!(rt.find("quick-share-0").is_some(), "the main screen");
-        assert!(rt.find("quick-share-1").is_some(), "the game");
+        assert!(rt.find("share-screen").is_some(), "the main screen");
+        assert!(rt.find("share-1").is_some(), "the game");
 
         for scene in [sharing as fn(&mut App), sharing_alone] {
             let mut rt = runtime(scene, (900.0, 790.0));
             settle(&mut rt);
-            assert!(rt.find("quick-share").is_none());
+            assert!(rt.find("share-screen").is_none());
             assert!(rt.find("go-live").is_none());
         }
     }
@@ -6071,54 +6074,90 @@ mod tests {
             rt.pointer_up(x, y);
             settle(rt);
         };
-        let chevron = x + theme::size::LEAD / 2.0;
-        press(&mut rt, chevron);
+        press(&mut rt, x + super::super::home::FOLD / 2.0);
         assert!(rt.state.server().collapsed_channels.contains(&1));
         assert_eq!(rt.state.server().expected_channel, None);
-        press(&mut rt, chevron);
+        // The sidebar's margin before it counts too.
+        press(&mut rt, x - super::super::home::ROW_EDGE + 1.0);
         assert!(!rt.state.server().collapsed_channels.contains(&1));
         assert_eq!(rt.state.server().expected_channel, None);
         press(&mut rt, x + 100.0);
         assert_eq!(rt.state.server().expected_channel, Some(1));
     }
 
+    /// The log opens and folds from its name and its chevron, and nothing on the stage moves.
     #[test]
-    fn the_logs_heading_folds_and_unfolds_it() {
-        let mut rt = runtime(evening, (1280.0, 800.0));
+    fn the_log_opens_at_the_sidebars_foot_without_moving_the_stage() {
+        let mut rt = runtime(evening_watching, (2560.0, 1392.0));
         settle(&mut rt);
-        let folded = rt.state.log_pane.collapsed;
-        click(&mut rt, "log-fold");
-        assert_eq!(rt.state.log_pane.collapsed, !folded);
-        click(&mut rt, "log-fold");
-        assert_eq!(rt.state.log_pane.collapsed, folded);
+        let sidebar = rect(&rt, "sidebar");
+        assert_eq!(sidebar[2], theme::size::SIDEBAR);
+        let stage = rect(&rt, "main-pane");
+        for (press, open) in [
+            ("log-name", true),
+            ("log-name", false),
+            ("log-fold", true),
+            ("log-fold", false),
+        ] {
+            click(&mut rt, press);
+            settle(&mut rt);
+            assert_eq!(!rt.state.log_pane.collapsed, open);
+            assert_eq!(rect(&rt, "main-pane"), stage);
+            assert_eq!(rect(&rt, "sidebar"), sidebar);
+        }
     }
 
-    /// A window too narrow for the sparklines drops them, and gets them back as it widens.
+    /// The sidebar is as wide whatever is in it, and still leaves a maximised 1440p window a
+    /// stage that a 16:9 picture fills edge to edge.
     #[test]
-    fn the_status_bar_follows_the_windows_width() {
-        let mut rt = runtime(evening, (1280.0, 800.0));
+    fn the_sidebar_keeps_one_width_and_a_lone_picture_fills_the_stage() {
+        for scene in [
+            evening_watching as fn(&mut App),
+            evening_quiet,
+            evening_log,
+            evening_chat_open,
+            evening_chat_log,
+            evening_share_open,
+        ] {
+            let mut rt = runtime(scene, (2560.0, 1392.0));
+            settle(&mut rt);
+            assert_eq!(rect(&rt, "sidebar")[2], theme::size::SIDEBAR);
+            let [_, _, wide, tall] = rect(&rt, "streams");
+            assert_eq!(2560.0 - wide, theme::size::SIDEBAR + 1.0);
+            assert_eq!(tall, 1392.0 - theme::size::HEADER);
+            let cropped = tall * 16.0 / 9.0 / wide;
+            assert!(
+                (1.0..=1.0 + super::super::streams::SOLO_CROP).contains(&cropped),
+                "{cropped}"
+            );
+        }
+    }
+
+    /// The card opens with the pointer, not once it has rested.
+    #[test]
+    fn the_connection_card_opens_at_once() {
+        let mut rt = runtime(evening_watching, (1280.0, 800.0));
         settle(&mut rt);
-        assert!(footer::sparklines_fit(rt.state.window_size.0));
-        let wide = rt.presented("footer-Ping").unwrap().0[0];
-        rt.set_viewport((760.0, 560.0), 2.0);
-        settle(&mut rt);
-        let narrow = rt.presented("footer-Ping").unwrap().0[0];
-        assert!(narrow < wide - 60.0, "{narrow} against {wide}");
-        rt.set_viewport((1280.0, 800.0), 2.0);
-        settle(&mut rt);
-        // The readings' spring may still be a fraction of a point from its end.
-        let again = rt.presented("footer-Ping").unwrap().0[0];
-        assert!((again - wide).abs() < 0.5, "{again} against {wide}");
+        assert!(rt.find("connection-card").is_none());
+        let (x, y) = rt.find("connection").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("connection-card").is_some(), "in the next frame");
+        // Within a tenth of a second it as good as stands there.
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, opacity) = rt.presented("connection-card").unwrap();
+        assert!(opacity > 0.85, "{opacity}");
     }
 
     #[test]
-    fn the_server_heads_the_tree_with_one_server_or_several() {
-        let mut rt = runtime(connected, (900.0, 790.0));
-        settle(&mut rt);
-        assert!(rt.find("server-root").is_some());
-        let mut rt = runtime(servers_rail, (900.0, 790.0));
-        settle(&mut rt);
-        assert!(rt.find("server-root").is_some());
+    fn the_servers_name_is_in_the_title_bar_with_one_server_or_several() {
+        for scene in [connected as fn(&mut App), servers_rail] {
+            let mut rt = runtime(scene, (900.0, 790.0));
+            settle(&mut rt);
+            assert!(rect(&rt, "server-switch")[1] < theme::size::HEADER);
+        }
     }
 
     #[test]
@@ -7000,11 +7039,11 @@ mod tests {
     }
 
     #[test]
-    fn the_chat_column_switches_tabs_takes_typing_hides_and_comes_back() {
+    fn the_chat_switches_tabs_takes_typing_folds_and_comes_back() {
         let mut rt = runtime(chat_tabs, (1180.0, 790.0));
         let root = temp_settings(&mut rt, "chat-column");
         settle(&mut rt);
-        assert!(rt.find("chat").is_some() && rt.find("chat-button").is_none());
+        assert!(rt.find("chat").is_some());
         assert_eq!(rt.state.server().chat.unread(&mara()), 2);
 
         click(&mut rt, "chat-tab-uid-2");
@@ -7025,13 +7064,11 @@ mod tests {
         assert_eq!(rt.state.server().chat.target, chat::Scope::Channel);
         assert!(rt.find("chat-tab-uid-2").is_none());
 
-        click(&mut rt, "chat-hide");
+        click(&mut rt, "chat-fold");
+        settle(&mut rt);
         assert!(rt.state.chat_options.hidden);
-        assert!(rt.find("chat").is_none(), "the stage has the room");
-        assert!(
-            rt.find("chat-button").is_some() && rt.find("chat-over").is_none(),
-            "its button stays, in the title bar"
-        );
+        assert!(rt.find("chat").is_none(), "the stage has its corner back");
+        assert!(rt.find("chat-button").is_some(), "its button stays");
         assert!(
             crate::settings::load(&root.join("settings.json"))
                 .unwrap()
@@ -7040,16 +7077,8 @@ mod tests {
                 .hidden,
             "saved right away"
         );
-        // The button opens the chat over the stage, which docks from there.
         click(&mut rt, "chat-button");
-        assert!(rt.state.chat_options.hidden && rt.find("chat-over").is_some());
-        assert!(rt.state.ui.chat_input.focused, "ready to type");
-        click(&mut rt, "chat-button");
-        assert!(rt.find("chat-over").is_none(), "pressed again, it goes");
-        click(&mut rt, "chat-button");
-        click(&mut rt, "chat-dock");
         assert!(!rt.state.chat_options.hidden && rt.find("chat").is_some());
-        assert!(rt.find("chat-over").is_none() && rt.find("chat-button").is_none());
 
         // ⇧⌘C does the same from the keyboard.
         rt.key(rune::KeyEvent {
@@ -7066,20 +7095,172 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_window_folds_the_chat_column_to_its_button() {
-        let mut rt = runtime(chat_tabs, crate::MIN_SIZE);
+    fn the_chats_top_edge_drags_its_height_which_is_kept() {
+        let mut rt = runtime(chat_tabs, (1180.0, 900.0));
+        let root = temp_settings(&mut rt, "chat-height");
         settle(&mut rt);
-        assert!(rt.find("chat").is_none() && rt.find("chat-button").is_some());
-        assert!(!rt.state.chat_options.hidden, "the choice itself stays");
-        click(&mut rt, "chat-button");
-        assert!(rt.find("chat-over").is_some());
-        assert!(rt.find("chat-dock").is_none(), "no room to dock it");
-        let ([_, y, _, tall], _) = rt.presented("chat-over").unwrap();
+        let pull = |rt: &mut Runtime<App>, by: f32| {
+            let (x, y) = rt.find("chat-edge").unwrap();
+            rt.pointer_move(x, y);
+            rt.frame(1.0 / 60.0);
+            rt.pointer_down(x, y);
+            for step in 1..=10 {
+                rt.pointer_move(x, y + by * step as f32 / 10.0);
+                rt.frame(1.0 / 60.0);
+            }
+            rt.pointer_up(x, y + by);
+            settle(rt);
+        };
+        let saved = || {
+            crate::settings::load(&root.join("settings.json"))
+                .unwrap()
+                .unwrap()
+                .chat_height
+        };
+        let stage = rect(&rt, "main-pane");
+        let usual = rect(&rt, "chat")[3];
+        pull(&mut rt, -60.0);
+        let taller = rect(&rt, "chat")[3];
+        assert!((taller - usual - 60.0).abs() < 4.0, "{usual} to {taller}");
+        assert_eq!(saved(), Some(taller as u16));
+        // It never leaves the stage, nor gets too short to read in.
+        pull(&mut rt, -2000.0);
+        let under = stage[1] + theme::size::PANEL_HEADER;
+        assert_eq!(rect(&rt, "chat")[1], under, "clear of the stage's own line");
+        pull(&mut rt, 2000.0);
+        assert!(rect(&rt, "chat")[3] >= 200.0 && !rt.state.chat_options.hidden);
+        // A double-click gives it its usual height back.
+        let (x, y) = rt.find("chat-edge").unwrap();
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        }
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "chat")[3], usual);
+        assert_eq!(saved(), None);
+        assert_eq!(rect(&rt, "main-pane"), stage);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The chat lies over the stage: opening and folding it moves neither the picture nor the
+    /// sidebar, and it stands in the stage's bottom right corner.
+    #[test]
+    fn the_chat_opens_over_the_stages_corner_without_moving_the_picture() {
+        for full in [false, true] {
+            let mut rt = runtime(
+                if full {
+                    evening_fullscreen
+                } else {
+                    evening_chat_hidden
+                },
+                (2560.0, 1392.0),
+            );
+            let root = temp_settings(&mut rt, if full { "corner-full" } else { "corner" });
+            settle(&mut rt);
+            let before = (rect(&rt, "main-pane"), rect(&rt, "video"));
+            click(&mut rt, "chat-button");
+            settle(&mut rt);
+            let [x, y, wide, tall] = rect(&rt, "chat");
+            assert_eq!((rect(&rt, "main-pane"), rect(&rt, "video")), before);
+            assert_eq!((x + wide, y + tall), (2560.0, 1392.0));
+            assert!(rt.state.ui.chat_input.focused, "ready to write");
+            assert!(rt.find("chat-corner").is_none());
+            // A press on the chat's own empty room stays there.
+            let (x, y) = rt.find("chat").unwrap();
+            for _ in 0..2 {
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+            }
+            settle(&mut rt);
+            assert_eq!(rt.state.ui.fullscreen.is_some(), full);
+            click(&mut rt, "input");
+            key(&mut rt, rune::Key::Escape, false);
+            settle(&mut rt);
+            assert!(rt.find("chat").is_none(), "Escape folds it");
+            assert_eq!(rt.state.ui.fullscreen.is_some(), full);
+            assert_eq!((rect(&rt, "main-pane"), rect(&rt, "video")), before);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    /// The send arrow opens under the button that opened the chat.
+    #[test]
+    fn a_double_click_on_the_chats_button_sends_nothing() {
+        fn folded_with_a_file(s: &mut App) {
+            evening_chat_hidden(s);
+            s.server_mut().files_ready = true;
+            attach(s, "Pasted image 2026-12-08 21.14.07.png", 1_340_000);
+        }
+        let mut rt = runtime(folded_with_a_file, (2560.0, 1392.0));
+        let root = temp_settings(&mut rt, "chat-double");
+        settle(&mut rt);
+        let (x, y) = rt.find("chat-button").unwrap();
+        rt.pointer_move(x, y);
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+        }
+        settle(&mut rt);
+        assert!(!rt.state.chat_options.hidden);
+        let [left, top, wide, tall] = rect(&rt, "chat-send");
         assert!(
-            y >= theme::size::HEADER && y + tall <= crate::MIN_SIZE.1 - theme::size::FOOTER,
-            "the box keeps to the stage: {y} + {tall}"
+            (left..left + wide).contains(&x) && (top..top + tall).contains(&y),
+            "the arrow lies where the button was"
         );
-        // ⇧⌘C can't dock here, so it opens the box and puts it away.
+        assert_eq!(rt.state.server().chat.attached.len(), 1);
+        // Once that moment is over the arrow sends as ever.
+        rt.state.ui.chat_opened = None;
+        click(&mut rt, "chat-send");
+        assert!(rt.state.server().chat.attached.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Over a picture the chat's button comes and goes with the stream's bar, unless something
+    /// waits; full screen, only what was written to you keeps it there.
+    #[test]
+    fn the_chats_button_leaves_the_picture_alone_until_something_waits() {
+        let button = |scene: fn(&mut App), rest: bool| {
+            let mut rt = runtime(scene, (1280.0, 800.0));
+            rt.state.ui.streams_hover = !rest;
+            rt.invalidate();
+            settle(&mut rt);
+            rt.find("chat-corner").is_some()
+        };
+        fn channel_waits(s: &mut App) {
+            evening_chat_hidden(s);
+            s.server_mut().chat.mark_unread(&chat::Scope::Channel);
+        }
+        fn channel_waits_full(s: &mut App) {
+            channel_waits(s);
+            s.ui.fullscreen = Some(s.server().streaming.arrangement());
+        }
+        fn private_waits_full(s: &mut App) {
+            channel_waits_full(s);
+            s.server_mut().chat.mark_unread(&mara());
+        }
+        assert!(button(evening_chat_hidden, false));
+        assert!(!button(evening_chat_hidden, true));
+        assert!(button(channel_waits, true));
+        assert!(!button(channel_waits_full, true));
+        assert!(button(private_waits_full, true));
+        assert!(button(evening_quiet, true), "the empty stage always has it");
+        // Several streams keep it in the line over them.
+        let mut rt = runtime(multiview_four, (1280.0, 800.0));
+        settle(&mut rt);
+        assert!(rt.find("chat-corner").is_none() && rt.find("chat-button").is_some());
+    }
+
+    #[test]
+    fn the_chat_keeps_its_place_in_the_smallest_window() {
+        let mut rt = runtime(chat_tabs, crate::MIN_SIZE);
+        let root = temp_settings(&mut rt, "chat-small");
+        settle(&mut rt);
+        let ([_, y, wide, tall], _) = rt.presented("chat").unwrap();
+        assert!(tall >= 200.0 && wide >= 200.0, "{wide} x {tall}");
+        assert!(y >= theme::size::HEADER && y + tall <= crate::MIN_SIZE.1);
+        // ⇧⌘C folds it and opens it again.
         let toggle = |rt: &mut Runtime<App>| {
             rt.key(rune::KeyEvent {
                 key: rune::Key::Command('c'),
@@ -7092,12 +7273,10 @@ mod tests {
             settle(rt);
         };
         toggle(&mut rt);
-        assert!(rt.find("chat-over").is_none());
+        assert!(rt.find("chat").is_none() && rt.find("chat-button").is_some());
         toggle(&mut rt);
-        assert!(rt.find("chat-over").is_some());
-        let mut rt = runtime(chat_tabs, (1180.0, 790.0));
-        settle(&mut rt);
         assert!(rt.find("chat").is_some());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -7135,7 +7314,10 @@ mod tests {
 
     #[test]
     fn a_left_channel_keeps_a_tab_to_read_and_offers_to_join_again() {
-        let mut rt = runtime(chat_history_tabs, (1180.0, 790.0));
+        let mut rt = runtime(chat_history_tabs, crate::MIN_SIZE);
+        settle(&mut rt);
+        // The narrow panel holds a few tabs; the mark at the bar's end brings the others in.
+        click(&mut rt, "chat-bar-more");
         settle(&mut rt);
         click(&mut rt, "chat-tab-past-2");
         assert_eq!(rt.state.server().chat.target, chat::Scope::Past(2));
@@ -7262,20 +7444,17 @@ mod tests {
     }
 
     #[test]
-    fn a_message_over_the_stage_is_answered_there() {
+    fn a_message_while_the_chat_is_folded_is_answered_on_the_stages_corner() {
         let mut rt = runtime(chat_hidden_private, (1180.0, 790.0));
-        let root = temp_settings(&mut rt, "chat-over");
+        let root = temp_settings(&mut rt, "chat-peek");
         settle(&mut rt);
-        // One line over the stage's corner, and its count on the title bar's button.
-        assert!(rt.find("chat-over-line").is_some() && rt.find("chat-button-count").is_some());
-        assert!(rt.find("chat-toast").is_none() && rt.find("chat-over").is_none());
-        click(&mut rt, "chat-over-answer");
-        assert!(rt.find("chat-over-line").is_none());
-        assert!(
-            rt.find("chat-over").is_some(),
-            "the chat opens where it was"
-        );
-        assert!(rt.state.chat_options.hidden, "and stays hidden otherwise");
+        assert!(rt.find("chat-peek").is_some() && rt.find("chat-toast").is_none());
+        assert!(rt.find("chat-corner").is_none(), "in the button's place");
+        let [x, y, wide, tall] = rect(&rt, "chat-peek");
+        assert!(x + wide > 1160.0 && y + tall > 700.0, "at the bottom right");
+        click(&mut rt, "chat-peek-answer");
+        settle(&mut rt);
+        assert!(rt.find("chat-peek").is_none() && rt.find("chat").is_some());
         assert_eq!(rt.state.server().chat.target, mara());
         assert_eq!(rt.state.server().chat.unread_private(), 0);
         assert!(rt.state.ui.chat_input.focused, "ready to answer");
@@ -7283,59 +7462,29 @@ mod tests {
         key(&mut rt, rune::Key::Text("f".into()), false);
         assert_eq!(rt.state.server().chat.draft, "f");
         assert!(rt.state.ui.fullscreen.is_none());
-        // A press on the stream leaves the box be: only closing it puts it away.
-        click(&mut rt, "main-pane");
-        assert!(rt.find("chat-over").is_some());
-        click(&mut rt, "chat-over-close");
-        assert!(rt.find("chat-over").is_none());
-        click(&mut rt, "chat-button");
-        assert!(rt.find("chat-over").is_some());
-        key(&mut rt, rune::Key::Escape, false);
-        assert!(rt.find("chat-over").is_none(), "Escape closes it");
 
-        // A channel message leaves a dot, and its line can be put away unread.
+        // Put away unread, it leaves the chat's button with what waits.
         let mut rt = runtime(chat_hidden_message, (1180.0, 790.0));
         settle(&mut rt);
-        assert!(rt.find("chat-over-line").is_some() && rt.find("chat-button-dot").is_some());
-        click(&mut rt, "chat-over-dismiss");
-        assert!(rt.find("chat-over-line").is_none() && rt.state.ui.chat_toast.is_none());
-        assert!(rt.find("chat-button-dot").is_some(), "still unread");
+        assert!(rt.find("chat-peek").is_some());
+        click(&mut rt, "chat-peek-dismiss");
+        settle(&mut rt);
+        assert!(rt.find("chat-peek").is_none() && rt.state.ui.chat_toast.is_none());
+        assert!(rt.find("chat-waiting").is_some(), "still unread");
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn the_box_over_the_stage_switches_conversations() {
-        let mut rt = runtime(chat_over, (1180.0, 790.0));
-        settle(&mut rt);
-        assert_eq!(rt.state.server().chat.target, chat::Scope::Channel);
-        click(&mut rt, "chat-over-switch");
-        assert!(rt.state.ui.chat_box_menu);
-        click(
-            &mut rt,
-            &format!("chat-over-pick-{}", super::super::chat::tab_key(&mara())),
-        );
-        assert!(!rt.state.ui.chat_box_menu);
-        assert_eq!(rt.state.server().chat.target, mara());
-        assert!(rt.find("chat-over").is_some(), "the box stays");
-        assert!(rt.state.ui.chat_input.focused, "ready to write there");
-        // One Feed has every conversation in one, so its box is just called Chat.
-        let mut rt = runtime(chat_over_feed, (1180.0, 790.0));
-        settle(&mut rt);
-        assert!(rt.find("chat-over").is_some() && rt.find("chat-over-switch").is_none());
     }
 
     #[test]
     fn full_screen_keeps_the_chat_over_the_picture() {
         let mut rt = runtime(chat_hidden_fullscreen, (1180.0, 790.0));
         settle(&mut rt);
-        assert!(rt.find("header").is_none() && rt.find("chat-over-line").is_some());
-        click(&mut rt, "chat-over-answer");
-        assert!(rt.find("chat-over").is_some());
+        assert!(rt.find("header").is_none() && rt.find("chat-peek").is_some());
+        click(&mut rt, "chat-peek-answer");
+        settle(&mut rt);
+        assert!(rt.find("chat").is_some());
         key(&mut rt, rune::Key::Escape, false);
-        assert!(
-            rt.find("chat-over").is_none(),
-            "Escape closes the box first"
-        );
+        settle(&mut rt);
+        assert!(rt.find("chat").is_none(), "Escape folds the chat first");
         assert!(
             rt.state.ui.fullscreen.is_some(),
             "and leaves the picture full"
@@ -7349,28 +7498,36 @@ mod tests {
         // Settings covers the stage: a notice card, not a line nobody would see.
         let mut rt = runtime(chat_hidden_settings, (1180.0, 790.0));
         settle(&mut rt);
-        assert!(rt.find("chat-toast").is_some() && rt.find("chat-over-line").is_none());
+        assert!(rt.find("chat-toast").is_some() && rt.find("chat-peek").is_none());
 
-        // Statistics has no stage either. Open Chat goes back to it and docks the column.
+        // Statistics has no channels and no chat either. Open Chat goes back to them.
         let mut rt = runtime(chat_hidden_message, (1180.0, 790.0));
         let root = temp_settings(&mut rt, "chat-toast-open");
         settle(&mut rt);
-        click(&mut rt, "Statistics");
-        assert!(rt.find("chat-toast").is_some() && rt.find("chat-over-line").is_none());
+        let _ = rt
+            .state
+            .update(crate::Message::ShowTab(crate::Tab::Statistics));
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("chat-toast").is_some() && rt.find("chat-peek").is_none());
         click(&mut rt, "chat-toast-open");
         assert_eq!(rt.state.tab, crate::Tab::Home);
         assert!(!rt.state.chat_options.hidden && rt.find("chat").is_some());
         assert!(rt.find("chat-toast").is_none());
 
-        // Reply answers over the stage.
+        // Reply answers in the chat.
         let mut rt = runtime(chat_hidden_private, (1180.0, 790.0));
         let other = temp_settings(&mut rt, "chat-toast-reply");
         settle(&mut rt);
-        click(&mut rt, "Statistics");
-        assert!(rt.find("chat-toast").is_some() && rt.find("chat-over-line").is_none());
+        let _ = rt
+            .state
+            .update(crate::Message::ShowTab(crate::Tab::Statistics));
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("chat-toast").is_some() && rt.find("chat-peek").is_none());
         click(&mut rt, "chat-toast-reply");
         assert_eq!(rt.state.tab, crate::Tab::Home);
-        assert!(rt.state.chat_options.hidden && rt.find("chat-over").is_some());
+        assert!(!rt.state.chat_options.hidden && rt.find("chat").is_some());
         assert_eq!(rt.state.server().chat.target, mara());
         for root in [root, other] {
             let _ = std::fs::remove_dir_all(root);
@@ -7889,11 +8046,6 @@ mod tests {
     #[test]
     fn five_streams_arrange_themselves_to_the_window() {
         let row_of = |rt: &Runtime<App>, id: &str| rt.find(&format!("tile-{id}")).unwrap().1;
-        // The stage to itself: the chat column docked beside it leaves fewer across.
-        fn watching_five(s: &mut App) {
-            super::watching_five(s);
-            s.chat_options.hidden = true;
-        }
         let mut wide = runtime(watching_five, (1700.0, 900.0));
         settle(&mut wide);
         assert_eq!(row_of(&wide, "s1"), row_of(&wide, "s2"), "two lead");
@@ -7922,7 +8074,7 @@ mod tests {
 
     #[test]
     fn a_dropped_connection_is_not_called_an_old_server() {
-        let words = "does not advertise TeamSpeak 6";
+        let words = "needs a TeamSpeak 6 server";
         let mut rt = runtime(server_reconnecting, (900.0, 790.0));
         rt.state.server_mut().streaming.catalog.clear();
         rt.invalidate();
@@ -7998,17 +8150,15 @@ mod tests {
     }
 
     #[test]
-    fn pointing_at_the_chat_offers_its_search() {
+    fn the_chats_line_offers_its_search() {
         let mut rt = runtime(chat_tabs, (1400.0, 900.0));
         settle(&mut rt);
-        assert!(rt.find("chat-search-open").is_none(), "out of the way");
-        hover(&mut rt, "chat-scroll");
-        let ([x, _, w, _], [button, ..]) = (rect(&rt, "chat"), rect(&rt, "chat-search-open"));
-        assert!(button > x + w * 0.8, "clear of the names");
         click(&mut rt, "chat-search-open");
         assert!(rt.state.server().chat.searching);
         assert!(rt.state.ui.chat_search.focused);
-        assert!(rt.find("chat-search-open").is_none());
+        settle(&mut rt);
+        click(&mut rt, "chat-search-close");
+        assert!(!rt.state.server().chat.searching);
     }
 
     #[test]
@@ -8066,14 +8216,8 @@ mod tests {
     }
 
     #[test]
-    fn hovering_the_server_log_offers_search_and_escape_closes_it() {
+    fn the_open_log_offers_search_and_escape_closes_it() {
         let mut rt = runtime(server_log, (900.0, 790.0));
-        settle(&mut rt);
-        assert!(
-            rt.find("log-search-open").is_some(),
-            "faint at rest, but there"
-        );
-        click(&mut rt, "server-log");
         settle(&mut rt);
         click(&mut rt, "log-search-open");
         settle(&mut rt);
@@ -8092,13 +8236,13 @@ mod tests {
     }
 
     #[test]
-    fn the_server_log_stays_out_of_small_windows() {
-        let mut rt = runtime(server_log, (900.0, 790.0));
-        settle(&mut rt);
-        assert!(rt.find("server-log").is_some());
-        let mut small = runtime(server_log, crate::MIN_SIZE);
-        settle(&mut small);
-        assert!(small.find("server-log").is_none());
+    fn the_server_log_leaves_a_small_windows_channels_their_rows() {
+        for size in [(900.0, 790.0), crate::MIN_SIZE] {
+            let mut rt = runtime(server_log_tall, size);
+            settle(&mut rt);
+            assert!(rt.find("server-log").is_some());
+            assert!(rect(&rt, "channel-scroll")[3] > 60.0, "at {size:?}");
+        }
     }
 
     /// A keyed element's box: x, y, width, height.
@@ -8155,6 +8299,7 @@ mod tests {
             "a press on the name makes the stream large, as one on the picture does"
         );
         hover(&mut rt, "tile-s2");
+        click(&mut rt, "more");
         click(&mut rt, "hide-others");
         assert!(
             rt.state.server().streaming.others_hidden,
@@ -8380,6 +8525,8 @@ mod tests {
         let (x, y) = rt.find("stage").unwrap();
         rt.pointer_move(x + 5.0, y);
         settle(&mut rt);
+        // The tab at the picture's foot brings the others back, and the layouts with them.
+        click(&mut rt, "show-others");
         click(&mut rt, "layout-grid");
         key(&mut rt, rune::Key::Escape, false);
         settle(&mut rt);
@@ -8408,6 +8555,7 @@ mod tests {
         let mut rt = runtime(multiview_three_below, (1400.0, 900.0));
         settle(&mut rt);
         hover(&mut rt, "tile-s2");
+        click(&mut rt, "more");
         click(&mut rt, "hide-others");
         assert!(rt.find("tile-s1").is_none());
         key(&mut rt, rune::Key::Escape, false);
@@ -8456,22 +8604,16 @@ mod tests {
     }
 
     #[test]
-    fn a_large_streams_bar_hugs_what_it_holds_and_names_its_buttons() {
+    fn a_large_streams_bar_hugs_what_it_holds() {
         let mut wide = runtime(watching_solo_wide, (2560.0, 1440.0));
         settle(&mut wide);
         let (bar, pane) = (rect(&wide, "solo-bar"), rect(&wide, "tiles"));
-        assert!(bar[2] < 800.0, "not stretched across the pane: {bar:?}");
+        assert!(bar[2] < 520.0, "not stretched across the pane: {bar:?}");
         let middle = |r: [f32; 4]| r[0] + r[2] / 2.0;
         assert!((middle(bar) - middle(pane)).abs() < 1.0, "centred");
-        for key in ["stream-even-out", "fullscreen", "stop-watching"] {
-            assert!(rect(&wide, key)[2] > 60.0, "{key} has its words");
+        for key in ["stream-volume", "more", "fullscreen", "stop-watching"] {
+            assert!(wide.find(key).is_some(), "{key}");
         }
-        // Words give way before the slider, and the way out's go last.
-        let mut narrow = runtime(watching_solo_wide, (900.0, 640.0));
-        settle(&mut narrow);
-        assert!(narrow.find("stream-volume").is_some());
-        assert_eq!(rect(&narrow, "fullscreen")[2], 28.0, "its glyph alone");
-        assert!(rect(&narrow, "stop-watching")[2] > 60.0);
         let mut small = runtime(watching_solo_wide, crate::MIN_SIZE);
         settle(&mut small);
         assert!(small.find("stream-volume").is_some());
@@ -8486,6 +8628,7 @@ mod tests {
     fn hiding_unjoined_streams_is_offered_only_while_there_are_some() {
         let mut alone = runtime(watching_solo_wide, (1400.0, 900.0));
         settle(&mut alone);
+        click(&mut alone, "more");
         assert!(alone.find("refresh-streams").is_some());
         assert!(alone.find("hide-unjoined").is_none(), "nothing to show");
         let mut others = runtime(watching_hide_unjoined_hover, (1400.0, 900.0));
@@ -8493,8 +8636,10 @@ mod tests {
         let (x, y) = others.find("stage").unwrap();
         others.pointer_move(x, y);
         settle(&mut others);
+        click(&mut others, "more");
         click(&mut others, "hide-unjoined");
         assert!(!others.state.stream_view.hide_unjoined);
+        assert!(others.find("stage-more").is_none(), "closes on choosing");
     }
 
     #[test]
@@ -8502,26 +8647,84 @@ mod tests {
         let mut rt = runtime(watching, (900.0, 790.0));
         settle(&mut rt);
         assert!(rt.find("stage-header").is_some());
-        assert!(rt.find("refresh-streams").is_some(), "there at rest");
+        assert!(rt.find("more-streams").is_some(), "there at rest");
         assert!(rt.find("stage-tools").is_none(), "nothing floats");
     }
 
     #[test]
-    fn a_lone_streams_toolbar_appears_while_the_pointer_is_over_it() {
+    fn a_lone_streams_bar_appears_while_the_pointer_is_over_it() {
         let mut rt = runtime(watching_solo, (900.0, 790.0));
         settle(&mut rt);
         assert!(
             rt.find("stage-header").is_none(),
             "the picture has the pane"
         );
-        assert!(rt.find("refresh-streams").is_none(), "hidden at rest");
+        assert!(rt.find("solo-bar").is_none(), "hidden at rest");
         let (x, y) = rt.find("stage").unwrap();
         rt.pointer_move(x, y);
         settle(&mut rt);
-        assert!(rt.find("refresh-streams").is_some());
+        assert!(rt.find("solo-bar").is_some());
+        assert!(rt.find("stage-tools").is_none(), "nothing else floats");
         rt.pointer_move(1.0, 1.0);
         settle(&mut rt);
-        assert!(rt.find("refresh-streams").is_none(), "hidden again");
+        assert!(rt.find("solo-bar").is_none(), "hidden again");
+    }
+
+    #[test]
+    fn the_wheel_over_the_picture_turns_the_stream_up_and_down() {
+        let mut rt = runtime(watching_solo_wide, (1400.0, 900.0));
+        settle(&mut rt);
+        let volume = |rt: &Runtime<App>| rt.state.server().streaming.volume("s1");
+        assert_eq!(volume(&rt), 175);
+        let (x, y) = rt.find("stage").unwrap();
+        rt.pointer_move(x, y);
+        settle(&mut rt);
+        rt.wheel_event(rune::WheelEvent::new(0.0, -120.0).at(x, y));
+        settle(&mut rt);
+        assert!(volume(&rt) < 175, "{}", volume(&rt));
+        let quieter = volume(&rt);
+        rt.wheel_event(rune::WheelEvent::new(0.0, 120.0).at(x, y));
+        settle(&mut rt);
+        assert!(volume(&rt) > quieter);
+        // Turned down on a muted stream, it still comes back as loud as it was.
+        let loud = volume(&rt);
+        let mute = |rt: &mut Runtime<App>| {
+            let _ = rt
+                .state
+                .update(crate::Message::ToggleStreamMute("s1".to_owned()));
+        };
+        mute(&mut rt);
+        assert_eq!(volume(&rt), 0);
+        rt.wheel_event(rune::WheelEvent::new(0.0, -120.0).at(x, y));
+        settle(&mut rt);
+        mute(&mut rt);
+        assert_eq!(volume(&rt), loud);
+        // A touchpad's small steps add up.
+        for _ in 0..8 {
+            let mut small = rune::WheelEvent::new(0.0, -1.0).at(x, y);
+            small.precise = true;
+            rt.wheel_event(small);
+            settle(&mut rt);
+        }
+        assert_eq!(volume(&rt), loud - 2);
+    }
+
+    #[test]
+    fn opening_the_chat_goes_to_a_private_message_that_waits() {
+        let mut rt = runtime(chat_tabs, (1180.0, 790.0));
+        let root = temp_settings(&mut rt, "chat-waits");
+        settle(&mut rt);
+        click(&mut rt, "chat-fold");
+        settle(&mut rt);
+        assert!(rt.find("chat").is_none());
+        let chat = &mut rt.state.server_mut().chat;
+        chat.open(chat::Scope::Channel, "", true);
+        chat.mark_seen(chat::Layout::Tabs);
+        chat.mark_unread(&mara());
+        settle(&mut rt);
+        click(&mut rt, "chat-button");
+        assert_eq!(rt.state.server().chat.target, mara());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -8573,6 +8776,7 @@ mod tests {
         assert!(!rt.state.server().streaming.others_hidden);
         // A stream's bar floats over it only while the pointer is over that stream.
         hover(&mut rt, "tile-s4");
+        click(&mut rt, "more");
         click(&mut rt, "unfocus");
         assert_eq!(rt.state.server().streaming.focused, None);
 
@@ -8586,22 +8790,18 @@ mod tests {
         assert_eq!(rt.state.server().streaming.focused, None);
 
         hover(&mut rt, "tile-s1");
+        click(&mut rt, "more");
         click(&mut rt, "focus");
-        assert!(
-            rt.state.server().streaming.focused.is_some(),
-            "the maximize button"
-        );
+        assert!(rt.state.server().streaming.focused.is_some());
     }
 
     #[test]
     fn header_buttons_switch_pages_and_escape_returns_home() {
-        let mut rt = runtime(home, (900.0, 790.0));
-        let (x, y) = rt.find("Statistics").expect("statistics button");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        for _ in 0..20 {
-            rt.frame(1.0 / 60.0);
-        }
+        let mut rt = runtime(connected, (900.0, 790.0));
+        settle(&mut rt);
+        // A press opens the connection's card at once, and its foot leads to the rest.
+        click(&mut rt, "connection");
+        click(&mut rt, "Statistics");
         assert_eq!(rt.state.tab, Tab::Statistics);
         rt.key(rune::KeyEvent {
             key: rune::Key::Escape,

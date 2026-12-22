@@ -207,15 +207,15 @@ struct App {
     /// Settings > Server > Hide system clients, as the connections read it. Saved straight
     /// away when changed.
     hide_system_clients: Arc<AtomicBool>,
-    /// Saved straight to settings when toggled, not held until the Settings page saves.
-    footer_hidden: bool,
-    /// The server log's size; saved when a resize ends or it folds, like `footer_hidden`.
+    /// How tall the sidebar's log stands and whether it is folded; saved when a resize ends or
+    /// it opens or folds, not held until the Settings page saves.
     log_pane: settings::LogPane,
-    /// Whether your share's card lists who watches; saved when toggled, like `footer_hidden`.
+    /// Whether your share's card lists who watches; saved when toggled.
     share_viewers_open: bool,
-    /// The connected sidebar's width in points; saved when a resize ends.
-    sidebar_width: u16,
-    /// Saved straight to settings when changed, like `footer_hidden`.
+    /// How tall the chat stands over the stage's corner, in points, once dragged; saved when
+    /// a resize ends.
+    chat_height: Option<u16>,
+    /// Saved straight to settings when changed.
     appearance: settings::Appearance,
     user_audio: BTreeMap<String, settings::UserAudio>,
     /// Settings > Audio > Even out voices. Saved straight away when changed.
@@ -241,7 +241,7 @@ struct App {
     stream_options: settings::Streaming,
     /// The streams' layout and details toggle, saved straight away and shared by every server.
     stream_view: settings::StreamView,
-    /// Settings > Chat. Saved straight to settings when changed, like `footer_hidden`.
+    /// Settings > Chat. Saved straight to settings when changed.
     chat_options: settings::Chat,
     /// The chat history on disk, opened the first time it is needed.
     chat_store: Option<chat_store::Store>,
@@ -1516,7 +1516,6 @@ enum Message {
     Join(u64),
     ToggleChannel(u64),
     ToggleSubscribeAll,
-    ToggleFooter,
     Appearance(settings::Appearance),
     OpenSettingsFolder,
     /// Opens the volume dialog for a person in the channel tree.
@@ -1544,13 +1543,16 @@ enum Message {
     LogPerson(Option<String>),
     LogPeople,
     LogClear,
-    /// Folds the server log down to its heading, or opens it again.
-    ToggleLog,
-    /// A resize of the server log ended: keep its size.
-    SaveLogPane,
+    /// Opens the log at the sidebar's foot, or folds it to its line.
+    LogOpen(bool),
+    /// A resize of the log ended: keep how it was left.
+    SaveLog,
+    /// Opens the chat over the stage's corner, or folds it away.
+    ChatOpen(bool),
+    /// A resize of the chat ended: keep its height.
+    SaveChatHeight,
     /// Lists who watches your shares under their count, or folds the list away.
     ToggleShareViewers,
-    SaveSidebarWidth,
     SharePreview(
         streaming::publishing::ShareSource,
         Option<streaming::publishing::Still>,
@@ -1720,6 +1722,8 @@ enum Message {
     /// Evens out one watched stream's sound, by stream ID, or stops, whatever the setting.
     ToggleStreamEvenOut(String),
     ToggleStreamStats,
+    /// Opens a ⋯ menu on the stage, or closes the one that is open.
+    StreamMore(Option<ui::StreamMenu>),
     /// The share dialog for one running share, or with `None` for starting another.
     OpenShare(Option<u64>),
     CloseShare,
@@ -1738,6 +1742,8 @@ enum Message {
     ShareSources(Result<Vec<streaming::publishing::ShareSource>, String>),
     ShareSource(streaming::publishing::ShareSource),
     ShareAudio(bool),
+    /// Whether the next share takes this computer's sound along, beside the button that starts it.
+    ShareSound(bool),
     StreamingHardwareAv1(bool),
     StreamingFastCapture(bool),
     ShareAudioOutput(audio::DeviceChoice),
@@ -1797,10 +1803,8 @@ enum Message {
     DeclineInstall(bool),
     RedoSetup,
     CancelSetup,
-    /// Text chat: writing, sending, and what the chat column shows.
+    /// Text chat: writing, sending, and what the chat shows.
     Chat(chat::Action),
-    /// Opens the hidden chat's box over the stage and holds it there, or puts it away.
-    ChatBox(bool),
 }
 
 /// "a", "a and b", "a, b and c".
@@ -1927,10 +1931,9 @@ impl App {
             channel_health_visible: Arc::new(AtomicBool::new(true)),
             subscribe_all: Arc::new(AtomicBool::new(true)),
             hide_system_clients: Arc::new(AtomicBool::new(true)),
-            footer_hidden: false,
             log_pane: settings::LogPane::default(),
             share_viewers_open: false,
-            sidebar_width: ui::SIDEBAR_WIDTH,
+            chat_height: None,
             appearance: settings::Appearance::default(),
             user_audio: BTreeMap::new(),
             even_out_voices: false,
@@ -2684,6 +2687,26 @@ impl App {
             self.raise_active(Source::StreamAudio, NO_SYSTEM_AUDIO_DEVICE);
         }
         device
+    }
+
+    /// Whether a share sends system audio, kept for the next one at once: it is chosen beside
+    /// the button that goes live and on a running share, not only in the dialog.
+    fn remember_share_sound(&mut self, on: bool) {
+        for session in &mut self.sessions {
+            // The dialog open on a running share shows that share's own.
+            if session.streaming.sharing.editing.is_none() {
+                session.streaming.sharing.audio = on;
+            }
+        }
+        if self.share_defaults.audio == on {
+            return;
+        }
+        self.share_defaults.audio = on;
+        let next = self.share_defaults;
+        self.save_preference(
+            |saved| saved.share = next,
+            "Your sharing settings apply for now but were not saved",
+        );
     }
 
     fn remember_share(&mut self) {
@@ -3623,10 +3646,9 @@ impl App {
         self.transmission = saved.transmission;
         self.keybinds = saved.keybinds.clone();
         self.keybind_draft = saved.keybinds;
-        self.footer_hidden = saved.footer_hidden;
         self.log_pane = saved.log_pane;
         self.share_viewers_open = saved.share_viewers_open;
-        self.sidebar_width = ui::sidebar_width(saved.sidebar_width);
+        self.chat_height = saved.chat_height;
         self.updater.auto_download = saved.auto_download_updates;
         self.appearance = saved.appearance;
         self.user_audio = saved.user_audio;
@@ -3688,10 +3710,11 @@ impl App {
             output_device_id: self.output.as_ref().map(|device| device.id.clone()),
             input_device_name: self.input.as_ref().map(|device| device.name.clone()),
             output_device_name: self.output.as_ref().map(|device| device.name.clone()),
-            footer_hidden: self.footer_hidden,
+            footer_hidden: self.saved.as_ref().is_some_and(|saved| saved.footer_hidden),
             log_pane: self.log_pane,
             share_viewers_open: self.share_viewers_open,
-            sidebar_width: (self.sidebar_width != ui::SIDEBAR_WIDTH).then_some(self.sidebar_width),
+            sidebar_width: self.saved.as_ref().and_then(|saved| saved.sidebar_width),
+            chat_height: self.chat_height,
             collapsed_channels: self
                 .saved
                 .as_ref()
@@ -3778,15 +3801,6 @@ impl App {
         servers
     }
 
-    /// Hides or shows the footer and stores only that choice, leaving unsaved edits alone.
-    fn set_footer_hidden(&mut self, hidden: bool) {
-        self.footer_hidden = hidden;
-        self.save_preference(
-            |saved| saved.footer_hidden = hidden,
-            "The footer choice applies for now but was not saved",
-        );
-    }
-
     /// Stores which channels this server's tree folds away, for the next time you connect.
     fn save_collapsed_channels(&mut self) {
         if self.loopback {
@@ -3838,13 +3852,44 @@ impl App {
         );
     }
 
-    /// Stores the server log's size and fold, leaving unsaved edits alone.
-    fn save_log_pane(&mut self) {
+    /// Opens the log at the sidebar's foot or folds it to its line, and keeps that.
+    fn set_log_open(&mut self, open: bool) {
+        if !open {
+            self.ui.log_people = false;
+            self.ui.log_search.focused = false;
+            let log = &mut self.server_mut().log;
+            log.searching = false;
+            log.clear_filter();
+        }
+        self.log_pane.collapsed = !open;
+        self.save_log();
+    }
+
+    /// Stores how tall the log stands and whether it is folded, leaving unsaved edits alone.
+    fn save_log(&mut self) {
         let pane = self.log_pane;
         self.save_preference(
             |saved| saved.log_pane = pane,
-            "The server log's size applies for now but was not saved",
+            "The log stays so for now but that was not saved",
         );
+    }
+
+    /// Opens the chat over the stage's corner or folds it away, and keeps that.
+    fn set_chat_open(&mut self, open: bool) {
+        if self.chat_options.hidden != open {
+            return;
+        }
+        self.chat_options.hidden = !open;
+        if !open {
+            self.ui.chat_input.focused = false;
+            self.ui.chat_lists = Default::default();
+            self.server_mut().chat.end_search();
+        }
+        self.save_preference(
+            |saved| saved.chat.hidden = !open,
+            "The chat stays so for now but that was not saved",
+        );
+        self.chat_seen();
     }
 
     /// Shows the folder holding the settings file, where custom themes are added.
@@ -5443,11 +5488,13 @@ impl App {
             Message::ToggleStreamEvenOut(stream) => {
                 self.server_mut().streaming.toggle_even_out(&stream);
             }
+            Message::StreamMore(menu) => self.ui.stream_menu = menu,
             Message::ToggleStreamStats => {
                 self.server_mut().streaming.show_stats = !self.server().streaming.show_stats;
                 self.save_stream_view();
             }
             Message::OpenShare(key) => {
+                self.leave_collection();
                 if self.live() && self.tab == Tab::Home {
                     let defaults = self.share_defaults;
                     let sharing = &mut self.server_mut().streaming.sharing;
@@ -5668,8 +5715,15 @@ impl App {
                     return self.start_share(source, access, true);
                 }
             }
+            Message::ShareSound(on) => self.remember_share_sound(on),
             // Always public, and it leaves the dialog's choices as they were.
             Message::QuickShare(source) => {
+                self.leave_collection();
+                // The dialog may have left the sound off for a camera, so the choice you made
+                // counts; one share sending it is enough.
+                let sound = self.share_defaults.audio;
+                let sharing = &mut self.server_mut().streaming.sharing;
+                sharing.audio = sound && !sharing.shares.iter().any(|share| share.system_audio);
                 return self.start_share(source, streaming::publishing::Access::Public, false);
             }
             Message::RefreshQuickSources => {
@@ -5711,12 +5765,11 @@ impl App {
                 self.command(client::Command::DecideViewer(key, id, allow));
             }
             Message::ShareSystemAudio(key, on) => {
-                let Some(quality) = self
-                    .server()
-                    .streaming
-                    .sharing
-                    .share(key)
-                    .map(|share| share.quality)
+                let Some((quality, camera)) =
+                    self.server().streaming.sharing.share(key).map(|share| {
+                        let camera = share.kind.as_ref().is_some_and(|kind| kind.is_camera());
+                        (share.quality, camera)
+                    })
                 else {
                     return Task::none();
                 };
@@ -5734,6 +5787,9 @@ impl App {
                 let sharing = &mut self.server_mut().streaming.sharing;
                 if sharing.editing == Some(key) {
                     sharing.audio = on;
+                }
+                if !camera {
+                    self.remember_share_sound(on);
                 }
                 self.command(client::Command::ConfigureSharing(key, live));
             }
@@ -6238,7 +6294,6 @@ impl App {
                 self.server_mut().password_error = None;
                 self.server_mut().channel_password.clear();
             }
-            Message::ToggleFooter => self.set_footer_hidden(!self.footer_hidden),
             Message::Updater(event) => {
                 if matches!(event, updater::Event::Dismiss) {
                     self.ui.update_hover = false;
@@ -6515,13 +6570,6 @@ impl App {
             }
             Message::Appearance(appearance) => self.set_appearance(appearance),
             Message::Chat(action) => return self.chat_action(action),
-            Message::ChatBox(open) => {
-                if open && self.live() && !self.chat_docked() {
-                    self.chat_box_show();
-                } else {
-                    self.chat_box_hide();
-                }
-            }
             Message::OpenSettingsFolder => self.open_settings_folder(),
             Message::OpenUserVolume(id) => {
                 if let Some(member) = self.find_member(id).filter(|m| !m.uid.is_empty()) {
@@ -6637,20 +6685,29 @@ impl App {
             }
             Message::LogPeople => self.ui.log_people = !self.ui.log_people,
             Message::LogClear => self.server_mut().log.clear_filter(),
-            Message::ToggleLog => {
-                self.log_pane.collapsed = !self.log_pane.collapsed;
-                self.save_log_pane();
+            Message::LogOpen(open) => self.set_log_open(open),
+            Message::SaveLog => self.save_log(),
+            Message::ChatOpen(open) => {
+                // Opened to write in, or to see what waits: it goes there before anything counts
+                // as read, and the caret is ready either way.
+                let write = open && self.live();
+                if write && self.chat_options.hidden {
+                    self.chat_show_waiting();
+                }
+                self.set_chat_open(open);
+                if write {
+                    self.ui.chat_input.focused = true;
+                }
             }
-            Message::SaveLogPane => self.save_log_pane(),
+            Message::SaveChatHeight => {
+                let height = self.chat_height;
+                self.save_preference(
+                    |saved| saved.chat_height = height,
+                    "The chat's height applies for now but was not saved",
+                );
+            }
             Message::ToggleShareViewers => {
                 self.set_share_viewers_open(!self.share_viewers_open);
-            }
-            Message::SaveSidebarWidth => {
-                let width = (self.sidebar_width != ui::SIDEBAR_WIDTH).then_some(self.sidebar_width);
-                self.save_preference(
-                    |saved| saved.sidebar_width = width,
-                    "The sidebar's width applies for now but was not saved",
-                );
             }
             Message::PreviewSound(sound) => self.preview_sound(sound),
             Message::SoundCues(on) => {
@@ -8380,16 +8437,7 @@ impl App {
     }
 
     // ---- text chat ----
-    /// Whether the chat column is docked beside the stage, rather than hidden behind its button.
-    fn chat_docked(&self) -> bool {
-        !self.chat_options.hidden
-            && self.window_size.0 >= ui::chat_dock_window(self)
-            && !(self.chat_options.hide_while_watching
-                && self.server().streaming.watched() > 0
-                && !self.ui.chat_over_stream)
-    }
-
-    /// Whether the chat is on screen right now: docked, or open over the stage.
+    /// Whether the chat is on screen right now, over the stage's corner.
     fn chat_showing(&self) -> bool {
         self.live()
             // In the background, a message waits as unread for you to come back.
@@ -8400,12 +8448,12 @@ impl App {
             && self.onboarding.is_none()
             // Settings covers it.
             && self.settings_page.is_none()
-            && (self.chat_docked() || self.ui.chat_box_open())
+            && !self.chat_options.hidden
     }
 
-    /// Whether the docked column shows what a search found, not a conversation.
+    /// Whether the chat shows what a search found, not a conversation.
     fn chat_finding(&self) -> bool {
-        self.chat_docked() && self.server().chat.finding()
+        !self.chat_options.hidden && self.server().chat.finding()
     }
 
     /// Clears the unread counts of what the chat has on screen, and its pop-up.
@@ -8504,9 +8552,15 @@ impl App {
         self.server_mut()
             .chat
             .open(chat::Scope::Private(key), &name, park);
-        self.chat_reveal();
-        self.chat_seen();
         self.chat_focus();
+        self.chat_seen();
+    }
+
+    /// Back to the stage from the collection, for what only shows there.
+    fn leave_collection(&mut self) {
+        if self.tab == Tab::Monster {
+            let _ = self.update(Message::ShowTab(Tab::Home));
+        }
     }
 
     /// Brings the stage back into view for a message answered from its notice: out of Settings,
@@ -8520,12 +8574,9 @@ impl App {
         }
     }
 
-    /// Puts the caret in the message box. Where the column isn't docked, that opens the chat's
-    /// box over the stage.
+    /// Puts the caret in the message box, opening the chat if it is folded away.
     fn chat_focus(&mut self) {
-        if !self.chat_docked() {
-            self.ui.chat_box = true;
-        }
+        self.set_chat_open(true);
         self.ui.chat_input.focused = true;
     }
 
@@ -8548,23 +8599,9 @@ impl App {
         self.server_mut().chat.open(scope, &name, park);
     }
 
-    /// Docks the chat column if it was hidden.
-    fn chat_reveal(&mut self) {
-        if self.chat_options.hidden {
-            self.set_chat_options(settings::Chat {
-                hidden: false,
-                ..self.chat_options
-            });
-        }
-        if self.chat_options.hide_while_watching && self.server().streaming.watched() > 0 {
-            self.ui.chat_over_stream = true;
-        }
-    }
-
-    /// Opens the hidden chat's box over the stage and holds it there, ready to type in. Tabs
-    /// show one conversation at a time, so it opens on one with something unread, a private one
-    /// first, unless the open one has some itself.
-    fn chat_box_show(&mut self) {
+    /// Tabs show one conversation at a time, so an opened chat goes to one with something
+    /// unread, a private one first, unless the open one has some itself.
+    fn chat_show_waiting(&mut self) {
         let chat = &self.server().chat;
         if self.chat_options.layout == chat::Layout::Tabs
             && !chat.everything
@@ -8580,17 +8617,6 @@ impl App {
                 self.chat_open(scope);
             }
         }
-        self.ui.chat_box = true;
-        self.ui.chat_input.focused = true;
-        self.chat_seen();
-    }
-
-    /// Puts the chat's box away: neither held open nor kept up by its message box.
-    fn chat_box_hide(&mut self) {
-        self.ui.chat_box = false;
-        self.ui.chat_box_menu = false;
-        self.ui.chat_input.focused = false;
-        self.ui.chat_lists = Default::default();
     }
 
     /// Changes a chat setting and stores only that. Setup keeps it for its own save.
@@ -8833,41 +8859,15 @@ impl App {
                 if !self.live() {
                     return Task::none();
                 }
-                if self.chat_docked() {
-                    if self.chat_options.hide_while_watching
-                        && self.server().streaming.watched() > 0
-                    {
-                        self.ui.chat_over_stream = false;
-                    } else {
-                        self.set_chat_options(settings::Chat {
-                            hidden: true,
-                            ..self.chat_options
-                        });
-                    }
-                    // Or the message box would hold the chat open over the stage.
-                    self.chat_box_hide();
-                } else if self.window_size.0 < ui::chat_dock_window(self) {
-                    // No room to dock: the box over the stage opens instead, or goes.
-                    if self.ui.chat_box_open() {
-                        self.chat_box_hide();
-                    } else {
-                        self.chat_box_show();
-                    }
-                } else {
-                    self.chat_reveal();
-                    self.ui.chat_box = false;
-                }
-                self.chat_seen();
+                return self.update(Message::ChatOpen(self.chat_options.hidden));
             }
             Action::Open(scope) => {
                 self.chat_come_back();
                 self.chat_open(scope);
-                self.chat_reveal();
-                self.chat_seen();
                 self.chat_focus();
+                self.chat_seen();
             }
             Action::Reply(scope) => {
-                // Answered where it showed: in the box over the stage, on that conversation.
                 self.chat_come_back();
                 self.chat_open(scope);
                 self.chat_focus();
@@ -8898,7 +8898,7 @@ impl App {
         self.server_mut().clear_client_details();
         self.server_mut().expanded_client = id;
     }
-    fn footer_connection_status(&self) -> (usage::Health, &'static str, String) {
+    fn connection_status(&self) -> (usage::Health, &'static str, String) {
         if self.live() && self.server().state.current.is_some() {
             let usage = self.server().connection_usage;
             // Unstable has already lasted seconds: it shows at once, not after the usual hold.
@@ -9078,7 +9078,7 @@ impl App {
         current_channel: bool,
     ) -> (usage::Health, String) {
         if member.is_self {
-            let (health, _, detail) = self.footer_connection_status();
+            let (health, _, detail) = self.connection_status();
             (health, detail)
         } else if !current_channel {
             (
@@ -9104,7 +9104,7 @@ impl App {
         if watch.phase != streaming::Phase::Receiving || watch.own.is_some() {
             return None;
         }
-        let (ours, _, _) = self.footer_connection_status();
+        let (ours, _, _) = self.connection_status();
         let theirs = self
             .find_member(watch.stream.publisher)
             .map_or(usage::Health::Unknown, |member| {
@@ -10019,29 +10019,39 @@ mod tests {
     }
 
     #[test]
-    fn folding_the_footer_saves_only_that_choice_and_survives_a_restart() {
-        let (mut app, root) = setup_fixture("footer");
+    fn the_log_and_the_chat_open_apart_and_survive_a_restart() {
+        let (mut app, root) = setup_fixture("log-chat");
         let path = root.join("settings.json");
         let saved = settings::Settings {
             nickname: "Saved name".into(),
+            // From a version whose status bar could be folded.
+            footer_hidden: true,
+            // And from one whose sidebar could be dragged.
+            sidebar_width: Some(280),
             ..Default::default()
         };
         settings::save(&path, &saved).unwrap();
         app.load_settings(path.clone());
-        assert!(!app.footer_hidden, "the footer starts expanded");
-        let _ = app.update(Message::ToggleFooter);
-        assert!(app.footer_hidden);
+        assert!(app.chat_options.hidden, "the chat starts folded");
+        let _ = app.update(Message::ChatOpen(true));
+        let _ = app.update(Message::LogOpen(true));
+        assert!(!app.chat_options.hidden && !app.log_pane.collapsed);
+        app.chat_height = Some(321);
+        let _ = app.update(Message::SaveChatHeight);
         let stored = settings::load(&path).unwrap().unwrap();
-        assert!(stored.footer_hidden);
+        assert!(!stored.chat.hidden && !stored.log_pane.collapsed);
+        assert_eq!(stored.chat_height, Some(321));
         assert_eq!(
             stored.nickname, "Saved name",
             "the rest of the file is untouched"
         );
-        let (mut restarted, _) = setup_fixture("footer-restart");
+        assert!(stored.footer_hidden, "older versions keep theirs");
+        assert_eq!(stored.sidebar_width, Some(280));
+        let _ = app.update(Message::ChatOpen(false));
+        let (mut restarted, _) = setup_fixture("log-chat-restart");
         restarted.load_settings(path.clone());
-        assert!(restarted.footer_hidden);
-        let _ = restarted.update(Message::ToggleFooter);
-        assert!(!settings::load(&path).unwrap().unwrap().footer_hidden);
+        assert!(restarted.chat_options.hidden && !restarted.log_pane.collapsed);
+        assert_eq!(restarted.chat_height, Some(321));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -11232,6 +11242,12 @@ mod tests {
     fn one_click_goes_live_publicly_and_leaves_the_dialogs_choices() {
         use streaming::publishing::{Access, ShareSource, SourceKind};
         let (mut app, mut commands) = moderation_app();
+        // A camera dialog left the sound off, which says nothing about the next screen.
+        app.devices.output = Some(audio::DeviceChoice {
+            id: "speakers".into(),
+            name: "Speakers".into(),
+        });
+        app.share_defaults.audio = true;
         app.server_mut().streaming.sharing.audio = false;
         app.server_mut().streaming.sharing.access = Access::Private;
         let defaults = app.share_defaults;
@@ -11244,6 +11260,7 @@ mod tests {
             client::Command::StartSharing(options) => {
                 assert_eq!(options.source, source);
                 assert_eq!(options.access, Access::Public);
+                assert!(options.audio.is_some(), "with the PC's sound, as chosen");
             }
             other => panic!("Unexpected command: {other:?}"),
         }
@@ -11478,6 +11495,8 @@ mod tests {
     /// A live session in Lobby with Mara and Theo, and an empty Games channel.
     fn session_fixture() -> (App, mpsc::Receiver<client::Command>) {
         let mut app = App::with_devices(audio::Devices::default(), None);
+        // It starts folded; most of what these tests check happens with it open.
+        app.chat_options.hidden = false;
         let (sender, commands) = mpsc::channel(16);
         live(&mut app, sender);
         app.server_mut().connected = true;
@@ -12313,24 +12332,24 @@ mod tests {
             ping_deviation_ms: Some(5.0),
             ..Default::default()
         };
-        assert_eq!(app.footer_connection_status().1, "Offline");
+        assert_eq!(app.connection_status().1, "Offline");
         app.server_mut().connected = true;
         // A problem shows once it has held, as readings arriving each second make it do.
         let reading = app.server().connection_usage.health();
         let start = Instant::now();
         app.server_mut().connection_health.update(reading, start);
-        assert_eq!(app.footer_connection_status().0, usage::Health::Good);
+        assert_eq!(app.connection_status().0, usage::Health::Good);
         app.server_mut()
             .connection_health
             .update(reading, start + usage::HEALTH_HOLD);
-        let (health, label, details) = app.footer_connection_status();
+        let (health, label, details) = app.connection_status();
         assert_eq!(health, usage::Health::Poor);
         assert_eq!(label, "Poor");
         assert_eq!(details, "Incoming packet loss: 6.0%");
         app.loopback = true;
-        assert_eq!(app.footer_connection_status().1, "Local test");
+        assert_eq!(app.connection_status().1, "Local test");
         app.server_mut().stopping = true;
-        assert_eq!(app.footer_connection_status().1, "Stopping");
+        assert_eq!(app.connection_status().1, "Stopping");
     }
 
     fn peer_sample(loss: f32, now: Instant) -> usage::ServerUsage {
@@ -12400,7 +12419,7 @@ mod tests {
         assert_eq!(app.member_health(&member, true).0, usage::Health::Unknown);
         member.is_self = true;
         app.server_mut().connection_usage = peer_sample(0.06, now).sample(now);
-        let (health, _, detail) = app.footer_connection_status();
+        let (health, _, detail) = app.connection_status();
         assert_eq!(app.member_health(&member, true), (health, detail));
     }
 
@@ -13297,7 +13316,7 @@ mod tests {
         let (mut app, _commands) = session_fixture();
         let id = app.active.unwrap();
         let mara = chat::Scope::Private("uid-2".into());
-        assert!(app.chat_docked());
+        assert!(!app.chat_options.hidden);
         // Tabs is on the channel: its lines are read as they arrive, a private one is not.
         let _ = app.update(Message::Backend(
             id,
@@ -13413,12 +13432,12 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_chat_shows_messages_and_lights_its_button() {
+    fn a_folded_chat_shows_messages_and_counts_what_waits() {
         let (mut app, _commands) = session_fixture();
         let id = app.active.unwrap();
         let mara = chat::Scope::Private("uid-2".into());
         let _ = app.update(Message::Chat(chat::Action::Toggle));
-        assert!(app.chat_options.hidden && !app.chat_docked());
+        assert!(app.chat_options.hidden);
         let _ = app.update(Message::Backend(
             id,
             chat_event(chat::Scope::Channel, "Me", "my own line", true),
@@ -13448,11 +13467,10 @@ mod tests {
             chat_event(mara.clone(), "Mara", "psst", false),
         ));
         assert_eq!(app.ui.chat_toast.as_ref().unwrap().entry.scope, mara);
-        // Reply opens the chat over the stage on that conversation, ready to type.
+        // Reply opens the chat on that conversation, ready to type.
         let _ = app.update(Message::Chat(chat::Action::Reply(mara.clone())));
         assert!(app.ui.chat_toast.is_none() && app.ui.chat_input.focused);
-        assert!(app.ui.chat_box_open());
-        assert!(app.chat_options.hidden, "A reply doesn't dock the column");
+        assert!(!app.chat_options.hidden);
         assert_eq!(app.server().chat.target, mara);
         assert_eq!(app.server().chat.unread(&mara), 0);
         assert_eq!(
@@ -13460,9 +13478,8 @@ mod tests {
             2,
             "The channel tab isn't open"
         );
-        // Open Chat docks it.
         let _ = app.update(Message::Chat(chat::Action::Open(chat::Scope::Channel)));
-        assert!(app.chat_docked());
+        assert!(!app.chat_options.hidden);
         assert_eq!(app.server().chat.unread_public(), 0);
     }
 
@@ -13669,6 +13686,7 @@ mod tests {
     #[test]
     fn the_chat_layout_and_hiding_are_saved_straight_away() {
         let (mut app, root) = saved_fixture("chat");
+        app.chat_options.hidden = false;
         let path = root.join("settings.json");
         let _ = app.update(Message::Chat(chat::Action::Layout(chat::Layout::Feed)));
         let (sender, _commands) = mpsc::channel(4);
@@ -13680,15 +13698,11 @@ mod tests {
         assert!(saved.chat.hidden);
         let _ = app.update(Message::Chat(chat::Action::Toggle));
         assert!(!settings::load(&path).unwrap().unwrap().chat.hidden);
-        // Too narrow to dock: the chat opens over the stage instead, and the choice stays as
-        // saved.
-        app.window_size = (crate::MIN_SIZE.0, 600.0);
-        assert!(!app.chat_docked());
+        // It is one chat, in the window and in full screen.
+        app.ui.fullscreen = Some(app.server().streaming.arrangement());
         let _ = app.update(Message::Chat(chat::Action::Toggle));
-        assert!(app.ui.chat_box && app.ui.chat_box_open());
-        assert!(!settings::load(&path).unwrap().unwrap().chat.hidden);
-        let _ = app.update(Message::Chat(chat::Action::Toggle));
-        assert!(!app.ui.chat_box_open(), "and goes again");
+        assert!(app.chat_options.hidden);
+        assert!(settings::load(&path).unwrap().unwrap().chat.hidden);
         let _ = std::fs::remove_dir_all(root);
     }
 }

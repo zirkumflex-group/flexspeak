@@ -7,11 +7,12 @@
 mod can3d;
 mod charts;
 mod chat;
+mod connection;
 mod file_card;
-mod footer;
 mod fx;
 mod home;
 pub mod icons;
+mod log;
 mod members;
 mod modals;
 mod monster;
@@ -34,7 +35,7 @@ use tokio::sync::mpsc;
 
 use crate::{App, Message, Tab, client, shortcuts, usage};
 
-pub use chat::{SHOWN as CHAT_LINES, dock_window as chat_dock_window};
+pub use chat::SHOWN as CHAT_LINES;
 pub use streams::fullscreen_allowed;
 pub use theme::Theme;
 
@@ -46,8 +47,8 @@ pub type StreamJob = dyn FnOnce(&dyn Fn(Message)) -> Message + Send;
 const QUICK_SOURCE_REFRESH: Duration = Duration::from_secs(15);
 
 /// A list that hangs open while the pointer rests on what opens it, or on the list: the chat's
-/// grouped tabs and its To line. Derived from when the pointer last came or went, so views stay
-/// pure.
+/// grouped tabs, its To line and the title bar's connection card. Derived from when the pointer
+/// last came or went, so views stay pure.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HoverList {
     /// The pointer is over what opens it.
@@ -56,6 +57,8 @@ pub struct HoverList {
     card: bool,
     /// Opened from the keyboard, so no pointer will close it.
     pinned: bool,
+    /// Opens with the pointer rather than once it has rested.
+    at_once: bool,
     was_open: bool,
     changed: Option<Instant>,
     /// What the view last drew, so `poll` redraws when a delay runs out.
@@ -67,8 +70,20 @@ impl HoverList {
     const OPEN_AFTER: Duration = Duration::from_millis(160);
     /// Forgives the pointer briefly slipping off the list.
     const CLOSE_AFTER: Duration = Duration::from_millis(280);
+    /// One that opens at once is often only crossed, so it goes sooner too: long enough to reach
+    /// it over the gap.
+    const CLOSE_AT_ONCE: Duration = Duration::from_millis(150);
     /// A wake just past either delay redraws the list in its new state.
     const WAKE: [Duration; 2] = [Duration::from_millis(170), Duration::from_millis(290)];
+
+    /// One that opens the moment it is pointed at: a reading you look up, off every path the
+    /// pointer usually takes.
+    pub fn at_once() -> Self {
+        Self {
+            at_once: true,
+            ..Self::default()
+        }
+    }
 
     fn inside(&self) -> bool {
         self.strip || self.card
@@ -80,9 +95,15 @@ impl HoverList {
             .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
         self.pinned
             || if self.inside() {
-                self.was_open || waited >= Self::OPEN_AFTER
+                self.at_once || self.was_open || waited >= Self::OPEN_AFTER
             } else {
-                self.was_open && waited < Self::CLOSE_AFTER
+                self.was_open
+                    && waited
+                        < if self.at_once {
+                            Self::CLOSE_AT_ONCE
+                        } else {
+                            Self::CLOSE_AFTER
+                        }
             }
     }
 
@@ -118,14 +139,14 @@ impl HoverList {
 /// What the servers' menu hangs from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServersMenu {
-    /// The server's name, at the head of the sidebar.
+    /// The server's name, in the title bar.
     Name,
     /// The rail's +.
     Rail,
 }
 
-/// A message shown while the chat column is hidden: a line over the corner of the stage, or a
-/// notice card where the stage is out of view.
+/// A message shown while the chat is folded away: over the stage's corner, or on a notice card
+/// where the stage isn't in view.
 #[derive(Debug, Clone)]
 pub struct ChatToast {
     pub entry: crate::chat::Entry,
@@ -307,11 +328,6 @@ pub struct UiState {
     pub channel_menu: Option<(u64, rune::PointerPress)>,
     /// The context menu's Move submenu is open.
     pub move_menu: bool,
-    /// The hidden chat's box is open over the stage. It stays until it is closed: a press on
-    /// the stream leaves it be.
-    pub chat_box: bool,
-    /// The box's list of conversations is open (Tabs).
-    pub chat_box_menu: bool,
     pub chat_input: TextEdit,
     /// The search over the chat's lines.
     pub chat_search: TextEdit,
@@ -323,13 +339,16 @@ pub struct UiState {
     pub chat_back: bool,
     /// Where the side-by-side bar and its tabs lie, to find tabs scrolled out of sight.
     pub chat_strip: ChatStrip,
+    /// When the chat's button opened it, whose second click lands on what is under it by then.
+    pub chat_opened: Option<Instant>,
+    /// While the chat's top edge is dragged: the height it had before, as settings keep it.
+    pub chat_before: Option<Option<u16>>,
     pub chat_toast: Option<ChatToast>,
     /// The pointer is over the new message, which keeps it up.
     pub chat_toast_hover: bool,
-    /// The chat was asked back while "hide while watching" had it hidden; lasts until the
-    /// streams end.
-    pub chat_over_stream: bool,
-    /// The lists that open under the pointer in the chat column: the channel group, the people
+    /// The card under the title bar's connection reading.
+    pub connection_card: HoverList,
+    /// The lists that open under the pointer in the chat: the channel group, the people
     /// group, and the message box's choice of where to send (`chat::List`).
     pub chat_lists: [HoverList; 3],
     /// Clear History was pressed once and waits for the press that confirms it.
@@ -350,10 +369,14 @@ pub struct UiState {
     pub streams_hover: bool,
     /// When the pointer last moved over the streams; their overlays hide once it rests.
     pub streams_moved: Instant,
+    /// What a touchpad has turned a stream's volume by, short of a whole percent.
+    pub wheel_rest: f32,
     /// The pointer has rested over the streams long enough to hide their overlays.
     pub streams_idle: bool,
     /// The pointer is over a stream's bar or the toolbar, which keeps the overlays up.
     pub streams_bar_hover: bool,
+    /// The ⋯ menu that is open on the stage: a stream's, by its id, or the stage's own.
+    pub stream_menu: Option<StreamMenu>,
     /// The stream tile under the pointer, which shows its bar over its picture.
     pub stream_hover: Option<String>,
     /// The last click on a stream, which the next one may make a double-click.
@@ -367,17 +390,11 @@ pub struct UiState {
     pub share_advanced: bool,
     /// The share dialog's Screen, Window or Camera choice while nothing of that kind is picked.
     pub share_group: Option<crate::streaming::publishing::SourceGroup>,
-    /// Whether the pointer is over the server log, which shows its search button.
-    pub log_hover: bool,
-    /// Whether the pointer is over the docked chat, which shows its search button.
-    pub chat_hover: bool,
     /// Whether the pointer is over the window's close button, which turns its glyph white.
     #[cfg(windows)]
     pub close_hover: bool,
-    /// The server log's splitter is being dragged.
-    pub log_resizing: bool,
-    /// The sidebar's edge is being dragged.
-    pub sidebar_resizing: bool,
+    /// While the splitter over the sidebar's log is dragged: how it stood before.
+    pub log_before: Option<crate::settings::LogPane>,
     pub log_people: bool,
     pub log_search: TextEdit,
     /// The first frame still has to build the frosted backdrop's pipelines.
@@ -431,15 +448,15 @@ impl Default for UiState {
             rail_menu: None,
             channel_menu: None,
             move_menu: false,
-            chat_box: false,
-            chat_box_menu: false,
             chat_input: TextEdit::new(""),
             chat_line_menu: None,
             chat_back: false,
             chat_strip: ChatStrip::default(),
+            chat_opened: None,
+            chat_before: None,
             chat_toast: None,
             chat_toast_hover: false,
-            chat_over_stream: false,
+            connection_card: HoverList::at_once(),
             chat_lists: Default::default(),
             chat_clear_armed: false,
             chat_drop: false,
@@ -452,20 +469,19 @@ impl Default for UiState {
             update_hover: false,
             streams_hover: false,
             streams_moved: Instant::now(),
+            wheel_rest: 0.0,
             streams_idle: false,
             streams_bar_hover: false,
+            stream_menu: None,
             stream_hover: None,
             tile_click: None,
             fullscreen: None,
             window_fullscreen: false,
             share_advanced: false,
             share_group: None,
-            log_hover: false,
-            chat_hover: false,
             #[cfg(windows)]
             close_hover: false,
-            log_resizing: false,
-            sidebar_resizing: false,
+            log_before: None,
             log_people: false,
             log_search: TextEdit::new(""),
             chat_search: TextEdit::new(""),
@@ -482,11 +498,13 @@ impl Default for UiState {
     }
 }
 
-impl UiState {
-    /// Whether the hidden chat's box is open over the stage.
-    pub fn chat_box_open(&self) -> bool {
-        self.chat_box
-    }
+/// What a ⋯ menu on the stage belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamMenu {
+    /// The whole stage: the button in the header over several streams.
+    Stage,
+    /// One stream, by its id: the button on its bar.
+    Stream(String),
 }
 
 /// The side-by-side chat bar as last laid out: `[x, y, w, h]` in window points.
@@ -861,13 +879,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         s.ui.next_quick_check = now;
     }
     if now >= s.next_usage_tick {
-        let resources = footer::resources(s);
-        let connection = s.footer_connection_status();
+        let connection = s.connection_status();
         let old_style = style(s);
         // Histories and time-dependent member health remain visible on these pages, and so does
         // the countdown to a dropped server's next try.
         let ticking_view = s.tab == Tab::Statistics
-            || (s.server().connected && (!s.footer_hidden || s.tab == Tab::Home))
+            || s.server().connected
+            || connection::open(s)
             || (s.server().outage.is_some()
                 && !s.server().connected
                 && matches!(s.tab, Tab::Home | Tab::Monster))
@@ -899,8 +917,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
         changed |= ticking_view
-            || connection != s.footer_connection_status()
-            || resources != footer::resources(s)
+            || connection != s.connection_status()
             || !std::rc::Rc::ptr_eq(&old_style, &style(s));
     }
     if s.resume.is_some() && !s.resume_started {
@@ -950,19 +967,19 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         s.ui.chat_toast = None;
         changed = true;
     }
-    if !s.server().streaming.active() {
-        s.ui.chat_over_stream = false;
-    }
-    // The box is the hidden chat's: docked, or with nobody to write to, there is none.
-    if s.ui.chat_box && (s.chat_docked() || !s.live()) {
-        s.ui.chat_box = false;
-        changed = true;
-    }
     for list in &mut s.ui.chat_lists {
         changed |= list.expired(now);
     }
+    changed |= s.ui.connection_card.expired(now);
+    // A stream that ended takes its open menu along, and the last but one the stage's.
+    if let Some(menu) = &s.ui.stream_menu
+        && !streams::has_menu(s, menu)
+    {
+        s.ui.stream_menu = None;
+        changed = true;
+    }
     // The streams' overlays step aside once the pointer rests on the picture.
-    let overlays_until = (s.ui.streams_hover && !s.ui.streams_idle)
+    let overlays_until = (s.ui.streams_hover && !s.ui.streams_idle && s.ui.stream_menu.is_none())
         .then(|| s.ui.streams_moved + streams::OVERLAY_IDLE);
     if overlays_until.is_some_and(|until| now >= until) {
         s.ui.streams_idle = true;
@@ -1032,46 +1049,44 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // Escape leaves the log's search, wherever the focus is.
-    if key.key == rune::Key::Escape && s.server().log.searching && s.settings_page.is_none() {
+    if key.key == rune::Key::Escape
+        && s.server().log.searching
+        && !s.log_pane.collapsed
+        && s.ui.fullscreen.is_none()
+        && s.settings_page.is_none()
+    {
         dispatch(s, tx, Message::LogSearch(false));
         return true;
     }
-    // Ctrl+F searches the chat, and Escape leaves the search.
+    // Ctrl+F searches the chat, open or folded, and Escape leaves the search.
     if key.is_command('f')
         && s.settings_page.is_none()
         && s.onboarding.is_none()
         && s.live()
         && s.tab != Tab::Statistics
-        && s.chat_docked()
     {
+        if s.chat_options.hidden {
+            dispatch(s, tx, Message::ChatOpen(true));
+        }
         dispatch(s, tx, Message::Chat(crate::chat::Action::Search(true)));
         return true;
     }
     if key.key == rune::Key::Escape
         && s.server().chat.searching
-        && s.chat_docked()
+        && !s.chat_options.hidden
         && s.settings_page.is_none()
     {
         dispatch(s, tx, Message::Chat(crate::chat::Action::Search(false)));
         return true;
     }
-    // Escape closes a list of the chat's held open from the keyboard.
+    // Escape closes a list held open from the keyboard.
     if key.key == rune::Key::Escape
         && s.ui
             .chat_lists
             .iter_mut()
+            .chain([&mut s.ui.connection_card])
             .fold(false, |any, list| list.unpin() | any)
     {
-        return true;
-    }
-    // Then it puts the chat's box away: it lies over the stream, full screen or not.
-    if key.key == rune::Key::Escape
-        && s.settings_page.is_none()
-        && s.onboarding.is_none()
-        && !s.chat_docked()
-        && s.ui.chat_box_open()
-    {
-        dispatch(s, tx, Message::ChatBox(false));
         return true;
     }
     // Escape brings a full-screen stream back into the window before anything else.
@@ -1096,7 +1111,7 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         dispatch(s, tx, message);
         return true;
     }
-    // ⇧⌘C hides the chat column or brings it back.
+    // ⇧⌘C opens the chat or folds it away.
     if key.is_command('c')
         && key.mods.shift
         && s.onboarding.is_none()
@@ -1146,17 +1161,6 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// The palette for the chosen scheme and theme.
-/// The connected sidebar's usual width, in points.
-pub const SIDEBAR_WIDTH: u16 = theme::size::SIDEBAR as u16;
-/// How narrow and how wide its edge can drag it.
-const SIDEBAR_MIN: u16 = 220;
-const SIDEBAR_MAX: u16 = 420;
-
-/// The sidebar's width from settings, kept within what its edge allows.
-pub fn sidebar_width(saved: Option<u16>) -> u16 {
-    saved.map_or(SIDEBAR_WIDTH, |width| width.clamp(SIDEBAR_MIN, SIDEBAR_MAX))
-}
-
 pub fn theme(s: &App) -> Theme {
     if !s.appearance.ignore_omarchy
         && let Some(current) = &s.omarchy
@@ -1285,15 +1289,11 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         // Settings reads it for its margins. Recording it must not commit: a committing layout
         // handler would re-run layout every frame.
         .on_layout_tx(move |s: &mut App, r: [f32; 4], tx: &mut Tx| {
-            // The widths that change the view: where the chat column docks or folds away, and
-            // where the status bar has room for its sparklines.
-            let at = chat::dock_window(s);
-            let band = |width: f32| (width >= at, footer::sparklines_fit(width));
-            let crossed = band(s.window_size.0) != band(r[2]);
             s.window_size = (r[2], r[3]);
             s.ui.window_zoom = zoom;
-            // Also when the window grew or shrank past what the interface size fits in.
-            if !crossed && interface_zoom(s) == zoom {
+            // Views that follow the window's size read its layout themselves; only growing or
+            // shrinking past what the interface size fits in changes the rest.
+            if interface_zoom(s) == zoom {
                 tx.live_only();
             }
         });
@@ -1357,7 +1357,6 @@ pub fn run(launch: Launch) {
         poll: Some(poll),
         on_key: Some(on_key),
         scenes: scenes::SCENES,
-        // Wide enough for the chat column beside the stage (`chat::MIN_DOCK_WINDOW`).
         ..AppSpec::new("Flexspeak", (1180.0, 790.0), placeholder, view)
     };
     let saved = launch

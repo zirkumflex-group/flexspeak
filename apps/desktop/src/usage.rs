@@ -618,6 +618,25 @@ impl ConnectionUsage {
         }
     }
 
+    /// What is wrong, in two words and a figure for the title bar: the worst of silence, loss and
+    /// ping.
+    pub fn trouble_text(self) -> String {
+        if let Some(seconds) = self.server_silent_seconds.filter(|_| self.unstable()) {
+            return format!("No answer · {seconds} s");
+        }
+        let loss = self
+            .packet_loss_in
+            .into_iter()
+            .chain(self.packet_loss_out)
+            .fold(0.0, f32::max);
+        // Loss is heard before a slow ping is.
+        if matches!(Health::loss(Some(loss)), Health::Fair | Health::Poor) {
+            return format!("{loss:.0}% loss");
+        }
+        self.ping_ms
+            .map_or_else(|| "Unstable".into(), |ping| format!("{ping:.0} ms"))
+    }
+
     /// The server has answered nothing for [`UNSTABLE_AFTER`]: packets aren't getting through,
     /// though the connection only gives up after 30 seconds.
     pub fn unstable(self) -> bool {

@@ -19,8 +19,10 @@ pub enum Variant {
     Floating,
     /// A toggled-on control (a selected page).
     Active,
-    /// Ending the call: a plain control that turns red under the pointer, so at rest the only
-    /// red beside the voice buttons is a share that is live.
+    /// What you press at the sidebar's foot: flat on the frame, with no edges of its own.
+    Quiet,
+    /// Ending the call: a [`Variant::Quiet`] that turns red under the pointer, so at rest the
+    /// only red beside the voice buttons is a share that is live.
     Hangup,
 }
 
@@ -75,10 +77,18 @@ fn skin(t: &Theme, v: Variant) -> Skin {
             hover: t.wash(0.10),
             press: t.wash(0.16),
         },
+        Variant::Quiet => Skin {
+            fill: t.wash(0.07),
+            top: Color::TRANSPARENT,
+            bottom: Color::TRANSPARENT,
+            ink: t.text,
+            hover: t.wash(0.05),
+            press: t.wash(0.09),
+        },
         Variant::Hangup => Skin {
-            fill: t.raised,
-            top: t.bevel_top,
-            bottom: t.bevel_bottom,
+            fill: t.wash(0.07),
+            top: Color::TRANSPARENT,
+            bottom: Color::TRANSPARENT,
             ink: t.text,
             hover: t.poor.alpha(0.32),
             press: t.poor.alpha(0.44),

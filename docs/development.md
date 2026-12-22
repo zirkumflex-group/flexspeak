@@ -53,7 +53,7 @@ A scene shows the switches and output device of the settings it loads. For a bef
 In `apps/desktop/src/`:
 
 - `main.rs`: the command line, the app state and its messages.
-- `ui/`: the Rune interface, one file per view (`home.rs`, `settings.rs`, `statistics.rs`, `streams.rs`, `chat.rs`, `onboarding.rs`, …), with tokens in `theme.rs`, shared building blocks in `widgets.rs` and preview scenes in `scenes.rs`. See the [design system](design-system.md).
+- `ui/`: the Rune interface, one file per view (`home.rs` for the title bar and the sidebar, `streams.rs` for the stage, `log.rs` for the server log at the sidebar's foot, `connection.rs` for the title bar's connection reading, `chat.rs` for the chat over the stage's corner, `settings.rs`, `statistics.rs`, `onboarding.rs`, …), with tokens in `theme.rs`, shared building blocks in `widgets.rs` and preview scenes in `scenes.rs`. See the [design system](design-system.md).
 - `client.rs`: the connection worker for one server, channel state, identity storage and the muted network probe.
 - `hub.rs`, `audio.rs`, `audio_processing.rs`, `transmission.rs`, `native_audio.rs`: shared audio devices, callback queues, Opus, resampling and playback, WebRTC processing and the transmission gate. `apps/desktop/native/audio.cpp` is the C interface to WebRTC's audio processing.
 - `streaming/`: watching and sharing streams over WebRTC (see [streaming](streaming.md)).

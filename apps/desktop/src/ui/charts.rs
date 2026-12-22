@@ -113,8 +113,9 @@ fn readings(quality: usage::ConnectionUsage) -> [Reading; 4] {
     ]
 }
 
-/// Width of a status-bar sparkline.
-const SPARK_WIDTH: f32 = 56.0;
+/// Width of a sparkline on the connection card.
+const SPARK_WIDTH: f32 = 84.0;
+const SPARK_HEIGHT: f32 = 18.0;
 
 fn help(reading: &Reading, status: &str) -> String {
     format!(
@@ -125,15 +126,9 @@ Last 60 s · auto-scaled · shaded band: ping variation",
     )
 }
 
-/// The status bar's connection readings, one line each: label, value, then a small sparkline
-/// where there is room for it. Idle time stays out; it says nothing about the connection.
-pub fn inline(
-    t: &Theme,
-    scope: &str,
-    quality: usage::ConnectionUsage,
-    history: &ConnectionHistory,
-    sparklines: bool,
-) -> Vec<El> {
+/// The connection card's readings, one line each: label, the last minute as a small line, then
+/// the figure. Idle time stays out; it says nothing about the connection.
+pub fn rows(t: &Theme, quality: usage::ConnectionUsage, history: &ConnectionHistory) -> Vec<El> {
     let p = paint(t);
     readings(quality)
         .into_iter()
@@ -145,36 +140,44 @@ pub fn inline(
                 _ => reading.short,
             };
             row()
-                .key(format!("{scope}-{}", reading.short))
+                .key(format!("connection-{}", reading.short))
+                .w_full()
+                .h(22.0)
                 .gap(8.0)
                 .center_y()
                 .help(help(&reading, reading.health.label()))
                 .label(format!("{} {}", reading.label, reading.value))
-                .child(text(label).font(ty::SMALL).color(t.muted).a11y_hidden())
                 .child(
-                    text(reading.value.clone())
-                        .font(ty::NUMERIC)
-                        .color(t.reading(reading.health))
+                    text(label)
+                        .font(ty::SMALL)
+                        .color(t.muted)
+                        .grow(1.0)
                         .a11y_hidden(),
                 )
-                .children(sparklines.then(|| {
+                .child(
                     rune::memo(
-                        format!("spark-{scope}-{}", reading.short),
+                        format!("spark-{}", reading.short),
                         (
                             history.revision,
                             reading.metric as u8,
-                            SPARK_WIDTH.to_bits(),
-                            16.0_f32.to_bits(),
                             color_key(p.grid),
                             color_key(p.band),
                             p.health.map(color_key),
                         ),
-                        || canvas(history.chart(reading.metric, SPARK_WIDTH, 16.0, &p)),
+                        || canvas(history.chart(reading.metric, SPARK_WIDTH, SPARK_HEIGHT, &p)),
                     )
                     .w(SPARK_WIDTH)
-                    .h(16.0)
-                    .a11y_hidden()
-                }))
+                    .h(SPARK_HEIGHT)
+                    .a11y_hidden(),
+                )
+                .child(
+                    row().w(74.0).justify_end().child(
+                        text(reading.value.clone())
+                            .font(ty::NUMERIC)
+                            .color(t.reading(reading.health))
+                            .a11y_hidden(),
+                    ),
+                )
         })
         .collect()
 }

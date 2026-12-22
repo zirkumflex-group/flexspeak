@@ -1604,7 +1604,7 @@ fn appearance_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
     sections
 }
 
-/// How text chat is laid out, and what a message does while the chat column is hidden.
+/// How text chat is laid out, and what a message does while the chat is folded.
 fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
     let options = s.chat_options;
     vec![
@@ -1616,7 +1616,7 @@ fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
         )
         .note(group_note(
             t,
-            "Both show channel, server and private messages in the column beside the stage.",
+            "Both show channel, server and private messages, in the bottom right corner.",
         )),
         Section::boxed(
             "chat-tabs",
@@ -1743,15 +1743,15 @@ fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
         )),
         Section::boxed(
             "chat-hidden",
-            "While Chat Is Hidden",
-            "chat messages hide hidden popup pop-up notification toast stream",
+            "While Chat Is Folded",
+            "chat messages hide hidden fold folded popup pop-up notification toast stream",
             vec![
                 item("Show new messages", 
                     "show new messages popup pop-up notification",
                     form_row(
                         t,
                         "Show new messages",
-                        Some("One line over the corner of the stream for 5 seconds. Press it to answer."),
+                        Some("In the bottom right corner for 5 seconds, also in full screen. Press one to answer."),
                         switch(
                             "chat-popups",
                             "Show new messages",
@@ -1772,7 +1772,7 @@ fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
                     form_row(
                         t,
                         "Only private messages",
-                        Some("Channel and server messages just light the dot on the chat button."),
+                        Some("Channel and server messages only put a dot on the chat's button."),
                         switch(
                             "chat-popups-private",
                             "Only private messages",
@@ -1788,35 +1788,14 @@ fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
                         ),
                     ),
                 ),
-                item("Hide chat while watching a stream", 
-                    "hide chat while watching a stream",
-                    form_row(
-                        t,
-                        "Hide chat while watching a stream",
-                        Some("The stream gets the room, and the chat opens over its corner."),
-                        switch(
-                            "chat-hide-watching",
-                            "Hide chat while watching a stream",
-                            options.hide_while_watching,
-                            true,
-                            k,
-                            |s, hide_while_watching| {
-                                Message::Chat(crate::chat::Action::Options(crate::settings::Chat {
-                                    hide_while_watching,
-                                    ..s.chat_options
-                                }))
-                            },
-                        ),
-                    ),
-                ),
             ],
         )
         .note(group_note(
             t,
             if cfg!(target_os = "macos") {
-                "Hide the chat with the button at its top right or ⇧⌘C. The chat button in the title bar then opens it over the corner of the stream, and docks it again from there."
+                "The chat opens over the bottom right corner and never resizes a stream. Its button there, or ⇧⌘C, opens and folds it; drag its top edge for more room."
             } else {
-                "Hide the chat with the button at its top right or Ctrl+Shift+C. The chat button in the title bar then opens it over the corner of the stream, and docks it again from there."
+                "The chat opens over the bottom right corner and never resizes a stream. Its button there, or Ctrl+Shift+C, opens and folds it; drag its top edge for more room."
             },
         )),
     ]

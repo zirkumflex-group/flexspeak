@@ -28,13 +28,13 @@ pub fn rgb(hex: u32) -> Color {
 pub struct Theme {
     /// Whether this is a dark palette; overlays and wells darken or lighten accordingly.
     pub dark: bool,
-    /// The window behind everything.
+    /// The window's frame: the title bar and the sidebar, one quiet tone with no rule between.
     pub canvas: Color,
-    /// Header, sidebar and footer chrome.
+    /// Bands across the frame, such as a dropped connection's.
     pub chrome: Color,
-    /// Cards, and the connected window's sidebar.
+    /// Cards and pages.
     pub surface: Color,
-    /// The stream pane: a step darker than the window, as a video player's backdrop.
+    /// The stream pane: well below the frame, so the picture is the brightest thing there is.
     pub stage: Color,
     /// Behind a stream's picture: its letterbox bars, and a stream not yet watched. The stage's
     /// own tone on dark palettes, so the bars melt into the pane; a dark slate on light ones,
@@ -83,14 +83,13 @@ struct Palette {
     on_accent: u32,
 }
 
-/// The stream pane's backdrop, from a palette's own neutrals so every theme follows: a step below
-/// the window on dark palettes, and the chrome's light grey on light ones, where the white
-/// sidebar stays the brightest panel.
+/// The stream pane's backdrop, from a palette's own neutrals so every theme follows: well below
+/// the frame on dark palettes, and a shade under it on light ones.
 fn stage(canvas: Color, chrome: Color, dark: bool) -> Color {
     if dark {
-        canvas.mix(Color::BLACK, 0.3)
+        canvas.mix(Color::BLACK, 0.5)
     } else {
-        chrome
+        chrome.mix(Color::BLACK, 0.03)
     }
 }
 
@@ -121,7 +120,7 @@ const fn palette(name: ThemeName, dark: bool) -> Palette {
     }
     match (name, dark) {
         (ThemeName::Flexspeak, true) => p!(
-            0x14161c, 0x1f222a, 0x282b34, 0x363a45, 0xecedf2, 0xa6a9b7, 0x7b7f8e, 0x8ea8ff,
+            0x16181d, 0x1e2026, 0x23262d, 0x2e323b, 0xeceef3, 0xa3a7b4, 0x787c8a, 0x8ea8ff,
             0x0b0f1c
         ),
         (ThemeName::Flexspeak, false) => p!(
@@ -174,16 +173,15 @@ pub mod size {
     /// Fields and pickers on the trailing side of a settings row.
     pub const FORM_CONTROL: f32 = 300.0;
     pub const HEADER: f32 = 40.0;
-    /// The status bar along the window's foot.
-    pub const FOOTER: f32 = 32.0;
-    /// The line each panel of the connected window opens with: the server, the stage and the
-    /// chat, so their names share one centre line.
+    /// The line over several streams: the channel, how many run in it, and the stage's tools.
     pub const PANEL_HEADER: f32 = 44.0;
-    pub const SIDEBAR: f32 = 260.0;
-    /// The window frame's one grid, from the left edge of the title bar, the sidebar and the
-    /// status bar. Fills (a row's highlight, a button) keep `EDGE` clear on both sides. The mark
-    /// that leads a line is centred in the `LEAD` column after it, and words start `LEAD_GAP`
-    /// after that, so every mark and every first word stands under the one above.
+    /// The line that heads the log at the sidebar's foot, and its search and fold.
+    pub const DOCK_HEADER: f32 = 36.0;
+    pub const SIDEBAR: f32 = 208.0;
+    /// The window frame's one grid, from the left edge of the title bar and the sidebar. Fills (a
+    /// row's highlight, a button) keep `EDGE` clear on both sides. The mark that leads a line is
+    /// centred in the `LEAD` column after it, and words start `LEAD_GAP` after that, so every
+    /// mark and every first word stands under the one above.
     pub const EDGE: f32 = 12.0;
     pub const LEAD: f32 = 18.0;
     pub const LEAD_GAP: f32 = 10.0;
@@ -200,7 +198,12 @@ pub mod radius {
 }
 
 pub mod motion {
-    use rune::Spring;
+    use rune::{Spring, SpringPair};
+    /// What opens under the pointer, which should be there as soon as it is looked at. For a
+    /// transition, which takes its springs from `.springs(..)` and not from `.motion(..)`.
+    pub const PROMPT: SpringPair = SpringPair::new(Spring::new(0.08, 0.0), Spring::new(0.08, 0.0));
+    /// What a press opens over the stage and folds away again.
+    pub const OPEN: SpringPair = SpringPair::new(QUICK, Spring::new(0.16, 0.0));
     /// Hover, press and small state changes.
     pub const QUICK: Spring = Spring::new(0.22, 0.0);
     /// Panels and layout moving into place.
@@ -221,6 +224,10 @@ pub mod ty {
     pub const BODY: TextStyle = TextStyle::new(13.0, 400.0);
     pub const BODY_STRONG: TextStyle = TextStyle::new(13.0, 560.0);
     pub const LABEL: TextStyle = TextStyle::new(13.0, 400.0);
+    /// What people write to each other, and who wrote it: a step above body text, since it is
+    /// read at a glance, often from the other monitor.
+    pub const CHAT: TextStyle = TextStyle::new(14.0, 400.0);
+    pub const CHAT_STRONG: TextStyle = TextStyle::new(14.0, 600.0);
     /// Names in the channel tree, a step above body text so the tree reads at a glance: people
     /// and empty channels, a channel with people in it, and your own channel.
     pub const TREE: TextStyle = TextStyle::new(14.0, 420.0);
@@ -304,21 +311,21 @@ impl Theme {
     fn dark_status() -> Self {
         Self {
             dark: true,
-            canvas: rgb(0x14161c),
-            chrome: rgb(0x1f222a),
-            surface: rgb(0x282b34),
-            stage: stage(rgb(0x14161c), rgb(0x1f222a), true),
-            screen: screen(rgb(0x14161c), rgb(0x1f222a), true),
-            raised: rgb(0x363a45),
-            hairline: Color::WHITE.alpha(0.11),
+            canvas: rgb(0x16181d),
+            chrome: rgb(0x1e2026),
+            surface: rgb(0x23262d),
+            stage: stage(rgb(0x16181d), rgb(0x1e2026), true),
+            screen: screen(rgb(0x16181d), rgb(0x1e2026), true),
+            raised: rgb(0x2e323b),
+            hairline: Color::WHITE.alpha(0.09),
             bevel_top: Color::WHITE.alpha(0.10),
             bevel_bottom: Color::WHITE.alpha(0.06),
             ink: Color::WHITE,
             recess: Color::BLACK.alpha(0.18),
-            knob: rgb(0xecedf2),
-            text: rgb(0xecedf2),
-            muted: rgb(0xa6a9b7),
-            faint: rgb(0x7b7f8e),
+            knob: rgb(0xeceef3),
+            text: rgb(0xeceef3),
+            muted: rgb(0xa3a7b4),
+            faint: rgb(0x787c8a),
             accent: rgb(0x8ea8ff),
             on_accent: rgb(0x0b0f1c),
             good: rgb(0x6fdc9a),
@@ -346,8 +353,8 @@ impl Theme {
         }
     }
 
-    /// A figure in the status bar: plain while it is fine, so a healthy bar stays quiet and a
-    /// colour there means something is off.
+    /// A figure about the connection or the app: plain while it is fine, so a colour there means
+    /// something is off.
     pub fn reading(&self, health: Health) -> Color {
         match health {
             Health::Good | Health::Unknown => self.text,
