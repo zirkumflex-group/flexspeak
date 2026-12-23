@@ -1270,6 +1270,16 @@ impl Chat {
             .copied()
     }
 
+    /// Takes a file out of whichever message box it waits in.
+    pub fn unstage(&mut self, file: u64) {
+        self.attached.retain(|&id| id != file);
+        for parked in &mut self.parked {
+            parked.files.retain(|&id| id != file);
+        }
+        self.parked
+            .retain(|parked| !parked.text.trim().is_empty() || !parked.files.is_empty());
+    }
+
     /// Your own latest message in the conversation the box is pointed at, to write again.
     pub fn last_own(&self) -> Option<&str> {
         self.entries

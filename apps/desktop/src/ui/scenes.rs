@@ -482,6 +482,11 @@ pub const SCENES: &[Scene] = &[
     ("chat-attached-light", chat_attached_light),
     ("chat-attached-one", chat_attached_one),
     ("chat-attached-busy", chat_attached_busy),
+    ("chat-folder", chat_folder),
+    ("chat-folder-light", chat_folder_light),
+    ("chat-folder-one", chat_folder_one),
+    ("chat-folder-zipping", chat_folder_zipping),
+    ("chat-folder-zipping-light", chat_folder_zipping_light),
     ("chat-file-cards", chat_file_cards),
     ("chat-file-cards-light", chat_file_cards_light),
     ("chat-file-code-open", chat_file_code_open),
@@ -1920,6 +1925,86 @@ fn chat_attached_busy(s: &mut App) {
             1_100_000 + n * 41_000,
         );
     }
+}
+
+/// Puts a folder in the message box as dropping it does, counted or still being counted.
+fn attach_folder(s: &mut App, name: &str, files: u64, bytes: u64, counted: bool) {
+    use crate::{chat_files::Source, folder_zip::Count};
+    let session = s.server_mut();
+    let folder = Source::Folder(name.into());
+    if let Ok(id) = session.staged.add(folder, name.into(), 0) {
+        let count = Count { files, bytes };
+        session.staged.counted(id, count, counted);
+        session.chat.attached.push(id);
+    }
+}
+
+/// Two folders dropped on the chat with a picture: one counted, and so ready to go, the other
+/// still being counted.
+fn chat_folder(s: &mut App) {
+    chat_attached_one(s);
+    attach_folder(s, "Raid logs week 51", 1_284, 3_200_000_000, true);
+    attach_folder(s, "addons", 18_402, 845_000_000, false);
+}
+
+fn chat_folder_light(s: &mut App) {
+    chat_folder(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// One folder on its own, counted: Enter zips and sends it.
+fn chat_folder_one(s: &mut App) {
+    chat_tabs(s);
+    s.server_mut().files_ready = true;
+    attach_folder(s, "Raid logs week 51", 1_284, 3_200_000_000, true);
+    s.ui.chat_input.focused = true;
+}
+
+/// Sent folders: one being zipped beside a file on its way, one that couldn't be, one waiting.
+fn chat_folder_zipping(s: &mut App) {
+    use crate::chat_files::Source;
+    chat_tabs(s);
+    let session = s.server_mut();
+    session.files_ready = true;
+    let files = &mut session.files;
+    let mut add = |name: &str, source: Source, size: u64| {
+        files
+            .add(chat::Scope::Channel, 1, source, name.into(), size)
+            .unwrap_or_default()
+    };
+    let folder = |name: &str| Source::Folder(name.into());
+    let clip = "Clip 2026-12-08 21-14.mp4";
+    let locked = add("Outlook", folder("Outlook"), 2_100_000_000);
+    let logs = add(
+        "Raid logs week 51",
+        folder("Raid logs week 51"),
+        3_200_000_000,
+    );
+    let going = add(clip, Source::Path(clip.into()), 845_000_000);
+    add("addons", folder("addons"), 845_000_000);
+    files.next();
+    files.zipped(
+        locked,
+        Err("mail.pst can't be read: The process cannot access the file because it is being used by another process. (os error 32)".into()),
+    );
+    files.next();
+    files.zipping(logs, 1_340_000_000);
+    files.next();
+    files.asked(
+        going,
+        Ok(flexspeak_api::ChatFile {
+            upload_url: "https://files.zirkumflex.io/api/v1/chat/uploads/1".into(),
+            upload_token: String::new(),
+            link: "https://files.zirkumflex.io/share#1".into(),
+            expires_at: 0,
+        }),
+    );
+    files.progress(going, 312_000_000, Some(9_400_000.0));
+}
+
+fn chat_folder_zipping_light(s: &mut App) {
+    chat_folder_zipping(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// A file sent in chat, as its line reads, from `from` in the Lobby; returns its link's secret.

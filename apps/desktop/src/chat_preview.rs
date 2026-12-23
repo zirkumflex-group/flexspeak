@@ -43,7 +43,8 @@ pub const TEXT_BYTES: u64 = 64 * 1024;
 /// How much of a zip's end is read first for its list of files: its central directory, unless
 /// the zip holds a great many.
 const ZIP_TAIL: u64 = 64 * 1024;
-/// The longest central directory read for a zip's list.
+/// The most of a central directory read for a zip's list. A longer one, of thousands of files,
+/// is read from its start, and its own count says how many there are.
 const ZIP_DIRECTORY: u64 = 1024 * 1024;
 /// Files a zip's preview names; the rest are counted.
 pub const ZIP_LISTED: usize = 8;
@@ -1143,15 +1144,20 @@ async fn zip(client: &reqwest::Client, grant: &Grant) -> Result<Body, Failure> {
         bytes
             .get(from..from + end.size as usize)
             .map(<[u8]>::to_vec)
-    } else if end.size <= ZIP_DIRECTORY {
-        let range = format!("bytes={}-{}", end.offset, end.offset + end.size - 1);
-        Some(read(client, grant, Some(range), end.size).await?.1)
     } else {
-        None
+        let length = end.size.min(ZIP_DIRECTORY);
+        let range = format!("bytes={}-{}", end.offset, end.offset + length - 1);
+        Some(read(client, grant, Some(range), length).await?.1)
     };
     Ok(match directory {
         Some(directory) => {
             let (files, count) = zip_files(&directory, end.entries);
+            // Past what was read only the count is known, which takes in the few folders too.
+            let count = if end.size > directory.len() as u64 {
+                count.max(usize::try_from(end.entries).unwrap_or(usize::MAX))
+            } else {
+                count
+            };
             Body::Zip { files, count }
         }
         None => Body::None,
@@ -1743,6 +1749,9 @@ mod tests {
         assert_eq!(count, 12);
         assert_eq!(files.len(), ZIP_LISTED);
         assert_eq!(files[0], ("mods/0.jar".to_owned(), 100));
+        // A directory too long to read whole still names its first files.
+        let start = &tail[from..from + 600];
+        assert_eq!(zip_files(start, end.entries).0, files);
         // An empty zip is its end record alone, as one sent in chat was.
         let empty = zip_of(&[], 0);
         assert_eq!(empty.len(), 22);

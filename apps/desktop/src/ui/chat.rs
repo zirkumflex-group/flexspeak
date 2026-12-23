@@ -20,6 +20,7 @@ use rune::{
 use rune_kit::{Kit, MenuItem, TextInput, context_menu};
 
 use super::home::tile_colour;
+use super::members::thousands;
 use super::theme::{Theme, motion, radius, shadow, size, ty};
 use super::widgets::{Variant, button, divider, icon_button, meter};
 use super::{ChatToast, dispatch, file_card, icons, notices, send};
@@ -1882,6 +1883,7 @@ fn composer(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
     let (mut placeholder, enabled) = prompt(s, head);
     let chat = &s.server().chat;
     let files = chat.attached.len();
+    let folders = has_folder(s);
     // With files waiting, the text is optional: they can go on their own.
     if files > 0 && enabled {
         placeholder = "Add a message".to_owned();
@@ -1999,7 +2001,7 @@ fn composer(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
         )
         .child(
             side.children(attach(s, t, enabled))
-                .child(send_button(t, files, ready)),
+                .child(send_button(t, files, folders, ready)),
         );
     let mut to = recipient(t, head);
     if feed {
@@ -2043,12 +2045,12 @@ fn composer(s: &App, t: &Theme, k: &Kit, head: &Head) -> El {
 
 /// The send arrow. It stands about where the button that opens the chat was, so the second half
 /// of a double-click there doesn't send what was left in the box.
-fn send_button(t: &Theme, files: usize, ready: bool) -> El {
+fn send_button(t: &Theme, files: usize, folders: bool, ready: bool) -> El {
     let button = icon_button(
         t,
         "chat-send",
         &icons::SEND,
-        send_help(files),
+        send_help(files, folders),
         Variant::Ghost,
         ready.then_some(Message::Chat(Action::Send)),
     );
@@ -2066,7 +2068,7 @@ fn send_button(t: &Theme, files: usize, ready: bool) -> El {
 }
 
 /// The send arrow's tooltip and name, which counts the files it sends.
-fn send_help(files: usize) -> String {
+fn send_help(files: usize, folders: bool) -> String {
     let key = if cfg!(target_os = "macos") {
         "Return"
     } else {
@@ -2074,7 +2076,9 @@ fn send_help(files: usize) -> String {
     };
     match files {
         0 => format!("Send · {key}"),
+        1 if folders => format!("Send With 1 Folder · {key}"),
         1 => format!("Send With 1 File · {key}"),
+        n if folders => format!("Send With {n} Items · {key}"),
         n => format!("Send With {n} Files · {key}"),
     }
 }
@@ -2437,8 +2441,21 @@ const TRAY_HEIGHT: f32 = 136.0;
 const TRAY_SHARED: f32 = 92.0;
 const UPLOADS_SHARED: f32 = 128.0;
 
-/// The files waiting in the message box, between who gets them and the field. Nothing of them
-/// has left this computer: Send sends them with the text, and each can be taken out first.
+/// Whether a folder waits in the message box, which its count then doesn't call a file.
+fn has_folder(s: &App) -> bool {
+    let server = s.server();
+    let mut waiting = server.chat.attached.iter();
+    waiting.any(|&id| {
+        server
+            .staged
+            .get(id)
+            .is_some_and(|file| file.folder.is_some())
+    })
+}
+
+/// The files and folders waiting in the message box, between who gets them and the field.
+/// Nothing of them has left this computer: Send sends them with the text, and each can be taken
+/// out first.
 fn tray(s: &App, t: &Theme, k: &Kit) -> Option<El> {
     let server = s.server();
     let files: Vec<&Staged> = server
@@ -2464,8 +2481,9 @@ fn tray(s: &App, t: &Theme, k: &Kit) -> Option<El> {
                 .center_y()
                 .child(
                     text(format!(
-                        "{} files · {}",
+                        "{} {} · {}",
                         files.len(),
+                        if has_folder(s) { "items" } else { "files" },
                         chat_files::size_text(total)
                     ))
                     .font(ty::CAPTION.features("'tnum' 1"))
@@ -2507,16 +2525,34 @@ fn tray(s: &App, t: &Theme, k: &Kit) -> Option<El> {
 }
 
 /// One file waiting in the message box: a picture's thumbnail or the kind's glyph, the name
-/// with its extension in view, its size, and the button that takes it out.
+/// with its extension in view, its size, and the button that takes it out. A folder says how many
+/// files it holds as well, and that they go as a zip once they are counted.
 fn staged(t: &Theme, file: &Staged) -> El {
     let size = chat_files::size_text(file.size);
+    let size = match &file.folder {
+        None => size,
+        Some(held) => {
+            let files = thousands(held.files);
+            let files = format!("{files} {}", if held.files == 1 { "file" } else { "files" });
+            match (held.counted, held.files) {
+                (true, _) => format!("{files} · {size} · goes as a zip"),
+                (false, 0) => "Counting its files".to_owned(),
+                (false, _) => format!("Counting · {files} · {size}"),
+            }
+        }
+    };
+    let glyph = if file.folder.is_some() {
+        &icons::FOLDER
+    } else {
+        file_card::glyph(chat_preview::Kind::of(&file.name))
+    };
     let preview = el().key("thumb").size(32.0, 32.0).radius(4.0).a11y_hidden();
     let preview = match &file.thumbnail {
         Some(pixels) => preview.pixels_fit(pixels, rune::SurfaceFit::Fill),
         None => preview
             .fill(t.wash(0.06))
             .center()
-            .child(icon(file_card::glyph(chat_preview::Kind::of(&file.name)), 16.0).color(t.muted)),
+            .child(icon(glyph, 16.0).color(t.muted)),
     };
     row()
         .key(format!("chat-staged-{}", file.id))
@@ -2597,6 +2633,11 @@ fn upload(t: &Theme, file: &Outgoing) -> El {
     let size = size_text(file.size);
     let (detail, ink, level) = match &file.state {
         State::Waiting => (format!("{size} · waiting"), t.faint, None),
+        State::Zipping(done) => (
+            format!("Zipping · {} of {size}", size_text(*done)),
+            t.muted,
+            Some(*done as f32 / file.size.max(1) as f32),
+        ),
         State::Asking => (format!("{size} · starting"), t.faint, Some(0.0)),
         State::Sending { sent, speed } => {
             let mut detail = format!("{} of {size}", size_text(*sent));
@@ -2637,12 +2678,15 @@ fn upload(t: &Theme, file: &Outgoing) -> El {
         }
         _ => {}
     }
-    let done = matches!(file.state, State::Failed(_) | State::Held(_));
     actions = actions.child(icon_button(
         t,
         "stop",
         &icons::X,
-        if done { "Remove" } else { "Stop sending" },
+        match file.state {
+            State::Failed(_) | State::Held(_) => "Remove",
+            State::Zipping(_) => "Stop zipping",
+            _ => "Stop sending",
+        },
         Variant::Ghost,
         Some(Message::ChatFileCancel(id)),
     ));

@@ -8,22 +8,29 @@
 //! in tus chunks, and once the last byte is in, its line is posted where it was sent. One file
 //! goes at a time on each server. [`Queue`] decides, as `chat_share` does: it hands out
 //! [`Effect`]s and takes answers, so tests feed it answers. [`upload`] moves the bytes.
+//!
+//! A folder (#130) waits in the message box too, once what it holds is counted. Sent, it is
+//! zipped first (`folder_zip`), beside the upload of whatever else can go, and its zip goes up
+//! as any file does.
 
 use std::{
+    fs::File,
     io::{Read, Seek, SeekFrom},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use chrono::{Local, TimeZone};
-use flexspeak_api::{CHAT_FILE_BYTES, CHAT_FILE_CHUNK, ChatFile, Problem, problem};
+use flexspeak_api::{
+    CHAT_FILE_BYTES, CHAT_FILE_CHUNK, CHAT_FILE_NAME_CHARS, ChatFile, Problem, problem,
+};
 use reqwest::{StatusCode, Url, header};
 
-use crate::{backend_api, chat};
+use crate::{backend_api, chat, folder_zip};
 
 /// How much one upload request carries: a quarter of what Files takes, so the bar moves often
 /// even on a slow line.
@@ -51,11 +58,17 @@ pub enum Source {
     Path(PathBuf),
     /// Bytes from the clipboard: a pasted screenshot.
     Bytes(Arc<[u8]>),
+    /// A folder on disk, to be zipped before it can go.
+    Folder(PathBuf),
+    /// A folder's zip, which goes from the disk with the last of these.
+    Zip(Arc<File>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum State {
     Waiting,
+    /// A folder being zipped: how many of its bytes are in so far.
+    Zipping(u64),
     /// Room is being asked of the backend.
     Asking,
     /// On its way to Files: the bytes in so far, and bytes a second while it goes.
@@ -78,6 +91,7 @@ pub struct Outgoing {
     pub channel: u64,
     pub source: Source,
     pub name: String,
+    /// What there is to send; for a folder not zipped yet, what it holds.
     pub size: u64,
     pub state: State,
     /// Where it goes on Files, once given: kept after a break to carry on from there.
@@ -99,6 +113,12 @@ impl Outgoing {
 /// What the app does for the queue.
 #[derive(Debug, Clone)]
 pub enum Effect {
+    /// Zip this folder; then [`Queue::zipped`].
+    Zip {
+        id: u64,
+        folder: PathBuf,
+        cancel: Arc<AtomicBool>,
+    },
     /// Ask the backend for room for this file.
     Ask { id: u64, name: String, size: u64 },
     /// Send the file to Files: from the start, or from where Files has it when `resume`.
@@ -158,7 +178,7 @@ impl Queue {
     }
 
     /// Adds a file for `to` (in `channel`, for the channel), or says why it can't go, in words
-    /// fit to show.
+    /// fit to show. A folder is listed as the zip it becomes.
     pub fn add(
         &mut self,
         to: chat::Scope,
@@ -167,7 +187,13 @@ impl Queue {
         name: String,
         size: u64,
     ) -> Result<u64, String> {
-        fits(&name, size)?;
+        let name = if matches!(source, Source::Folder(_)) {
+            let room = CHAT_FILE_NAME_CHARS - ".zip".len();
+            name.chars().take(room).chain(".zip".chars()).collect()
+        } else {
+            fits(&name, size)?;
+            name
+        };
         if self.files.len() >= LISTED {
             return Err(format!(
                 "{LISTED} files are listed already. Send {name} once some are through."
@@ -188,20 +214,33 @@ impl Queue {
         Ok(self.next)
     }
 
-    /// The next step for the first file waiting, when no other is on its way: asking for room,
-    /// or carrying on with the room it has.
+    /// The next step that can start now, if any; there can be another after it. The first file
+    /// waiting asks for room, or carries on with the room it has, when no other is on its way.
+    /// Beside that the first folder waiting is zipped, so the line isn't idle meanwhile; one at a
+    /// time, and one ahead, so zips don't fill the disk.
     pub fn next(&mut self) -> Option<Effect> {
-        if self
-            .files
-            .iter()
-            .any(|file| matches!(file.state, State::Asking | State::Sending { .. }))
-        {
-            return None;
+        let any = |test: fn(&Outgoing) -> bool| self.files.iter().any(test);
+        let sending = any(|file| matches!(file.state, State::Asking | State::Sending { .. }));
+        let zipping = any(|file| match file.state {
+            State::Zipping(_) => true,
+            State::Waiting => matches!(file.source, Source::Zip(_)),
+            _ => false,
+        });
+        let file = self.files.iter_mut().find(|file| {
+            let busy = match file.source {
+                Source::Folder(_) => zipping,
+                _ => sending,
+            };
+            file.state == State::Waiting && !busy
+        })?;
+        if let Source::Folder(folder) = &file.source {
+            file.state = State::Zipping(0);
+            return Some(Effect::Zip {
+                id: file.id,
+                folder: folder.clone(),
+                cancel: file.cancel.clone(),
+            });
         }
-        let file = self
-            .files
-            .iter_mut()
-            .find(|file| file.state == State::Waiting)?;
         match &file.room {
             Some(room) => {
                 file.state = State::Sending {
@@ -226,6 +265,36 @@ impl Queue {
                 })
             }
         }
+    }
+
+    /// How much of a folder is zipped.
+    pub fn zipping(&mut self, id: u64, done: u64) {
+        if let Some(file) = self.files.iter_mut().find(|file| file.id == id)
+            && matches!(file.state, State::Zipping(_))
+        {
+            file.state = State::Zipping(done);
+        }
+    }
+
+    /// The folder's zip is done and waits its turn, or it fails, to be zipped anew when tried
+    /// again. One taken off meanwhile lets go of its zip here.
+    pub fn zipped(&mut self, id: u64, zipped: Result<folder_zip::Zipped, String>) {
+        let Some(file) = self
+            .files
+            .iter_mut()
+            .find(|file| file.id == id && matches!(file.state, State::Zipping(_)))
+        else {
+            return;
+        };
+        let fitting = zipped.and_then(|zip| fits(&file.name, zip.size).map(|()| zip));
+        file.state = match fitting {
+            Ok(zip) => {
+                file.size = zip.size;
+                file.source = Source::Zip(zip.file);
+                State::Waiting
+            }
+            Err(why) => State::Failed(why),
+        };
     }
 
     /// The backend's answer to [`Effect::Ask`]: the upload, or the file fails. True in the
@@ -281,6 +350,8 @@ impl Queue {
         let file = &mut self.files[at];
         match result {
             Ok(()) => {
+                // It isn't read again, so a pasted picture or a zip needn't be kept.
+                file.source = Source::Bytes(Arc::default());
                 let room = file.room.as_ref()?;
                 Some(Effect::Post {
                     id,
@@ -333,9 +404,9 @@ impl Queue {
         }
     }
 
-    /// Takes a file off. One on its way stops at its next chunk and gives its room up itself;
-    /// one that failed, or waits to carry on, hands its room back to be given up. A held file
-    /// is all on Files, and stays there.
+    /// Takes a file off. A folder stops being zipped. A file on its way stops at its next chunk
+    /// and gives its room up itself; one that failed, or waits to carry on, hands its room back
+    /// to be given up. A held file is all on Files, and stays there.
     pub fn cancel(&mut self, id: u64) -> Option<Effect> {
         let at = self.files.iter().position(|file| file.id == id)?;
         let file = self.files.remove(at);
@@ -378,6 +449,15 @@ pub fn fits(name: &str, size: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a counted folder can go, or why not, in words fit to show. Files of nothing are fine:
+/// their zip isn't.
+pub fn folder_fits(name: &str, count: folder_zip::Count) -> Result<(), String> {
+    if count.files == 0 {
+        return Err(format!("{name} has no files in it."));
+    }
+    fits(name, count.bytes.max(1))
+}
+
 /// The longest side, in pixels, of a waiting picture's thumbnail: twice what the box draws.
 pub const THUMBNAIL: u32 = 96;
 
@@ -390,6 +470,18 @@ pub struct Staged {
     pub size: u64,
     /// A picture's thumbnail, once decoded, so the box shows what is about to go.
     pub thumbnail: Option<rune::Pixels>,
+    /// For a folder, what is known of what it holds.
+    pub folder: Option<Held>,
+}
+
+/// What a folder waiting in a message box holds; its bytes are [`Staged::size`].
+#[derive(Debug, Clone)]
+pub struct Held {
+    pub files: u64,
+    /// Whether all of it is counted. Until then it can't be sent.
+    pub counted: bool,
+    /// Gone with the folder, which stops the counting.
+    wanted: Arc<()>,
 }
 
 /// The files waiting in one server's message boxes. Which box each waits in, and so where it
@@ -403,7 +495,16 @@ pub struct Tray {
 impl Tray {
     /// Adds a file to wait in a message box, or says why it couldn't go, in words fit to show.
     pub fn add(&mut self, source: Source, name: String, size: u64) -> Result<u64, String> {
-        fits(&name, size)?;
+        let folder = if matches!(source, Source::Folder(_)) {
+            Some(Held {
+                files: 0,
+                counted: false,
+                wanted: Arc::default(),
+            })
+        } else {
+            fits(&name, size)?;
+            None
+        };
         self.next += 1;
         self.files.push(Staged {
             id: self.next,
@@ -411,8 +512,27 @@ impl Tray {
             name,
             size,
             thumbnail: None,
+            folder,
         });
         Ok(self.next)
+    }
+
+    /// What a waiting folder is counted for: gone once it is sent or removed.
+    pub fn wanted(&self, id: u64) -> Weak<()> {
+        self.get(id)
+            .and_then(|file| file.folder.as_ref())
+            .map_or_else(Weak::new, |held| Arc::downgrade(&held.wanted))
+    }
+
+    /// What a waiting folder holds, as far as it is counted.
+    pub fn counted(&mut self, id: u64, count: folder_zip::Count, done: bool) {
+        if let Some(file) = self.files.iter_mut().find(|file| file.id == id)
+            && let Some(held) = &mut file.folder
+        {
+            file.size = count.bytes;
+            held.files = count.files;
+            held.counted = done;
+        }
     }
 
     pub fn get(&self, id: u64) -> Option<&Staged> {
@@ -463,6 +583,7 @@ pub fn thumbnail(source: &Source, name: &str, size: u64) -> Option<crate::chat_p
                 .ok()?;
             decode(&bytes, THUMBNAIL)
         }
+        Source::Folder(_) | Source::Zip(_) => None,
     };
     decoded.map(|(picture, _)| picture)
 }
@@ -749,18 +870,21 @@ fn offset_of(response: &reqwest::Response) -> Option<u64> {
 
 /// Reads a file's chunks where they fall, so a broken chunk can be read again.
 enum Reader<'a> {
-    File(std::fs::File),
+    File(File),
     Bytes(&'a [u8]),
 }
 
 impl<'a> Reader<'a> {
     fn open(source: &'a Source) -> Result<Self, String> {
-        match source {
-            Source::Path(path) => std::fs::File::open(path)
-                .map(Reader::File)
-                .map_err(|error| format!("The file can't be read: {error}")),
-            Source::Bytes(bytes) => Ok(Reader::Bytes(bytes)),
-        }
+        let file = match source {
+            Source::Bytes(bytes) => return Ok(Reader::Bytes(bytes)),
+            Source::Path(path) => File::open(path),
+            // The same open file: it has no name to open it by, and one upload at a time reads it.
+            Source::Zip(zip) => zip.try_clone(),
+            Source::Folder(_) => Err(std::io::ErrorKind::IsADirectory.into()),
+        };
+        file.map(Reader::File)
+            .map_err(|error| format!("The file can't be read: {error}"))
     }
 
     fn read(&mut self, offset: u64, length: u64) -> Result<Vec<u8>, String> {
@@ -893,6 +1017,141 @@ mod tests {
         assert_eq!(to, chat::Scope::Server);
         queue.posted(second, Instant::now());
         assert!(queue.files().is_empty());
+    }
+
+    /// A folder's zip `size` bytes long, and whether it is still held anywhere.
+    fn zip_of(size: u64) -> (folder_zip::Zipped, Weak<File>) {
+        let file = Arc::new(File::open(std::env::current_exe().unwrap()).unwrap());
+        let held = Arc::downgrade(&file);
+        let zipped = folder_zip::Zipped {
+            file,
+            size,
+            held: folder_zip::Count {
+                files: 3,
+                bytes: 900,
+            },
+            took: Duration::from_millis(5),
+        };
+        (zipped, held)
+    }
+
+    fn add_folder(queue: &mut Queue, name: &str, bytes: u64) -> u64 {
+        let source = Source::Folder(name.into());
+        queue
+            .add(chat::Scope::Channel, 5, source, name.into(), bytes)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_folder_is_zipped_beside_an_upload_and_its_zip_goes_as_a_file() {
+        let mut queue = Queue::default();
+        let folder = add_folder(&mut queue, "raid logs", 900);
+        let next = add_folder(&mut queue, "screens", 50);
+        let file = add(&mut queue, "a.png", 10);
+        assert_eq!(queue.files()[0].name, "raid logs.zip");
+        // The file doesn't wait for the folder's zip, and one folder is zipped at a time.
+        assert!(matches!(queue.next(), Some(Effect::Zip { id, .. }) if id == folder));
+        assert!(matches!(queue.next(), Some(Effect::Ask { id, .. }) if id == file));
+        assert!(queue.next().is_none());
+        queue.zipping(folder, 300);
+        assert_eq!(queue.files()[0].state, State::Zipping(300));
+
+        let (zip, held) = zip_of(400);
+        queue.zipped(folder, Ok(zip));
+        assert_eq!(queue.files()[0].state, State::Waiting);
+        assert!(queue.next().is_none(), "one zip ahead is enough");
+        queue.asked(file, Ok(room()));
+        queue.sent(file, Ok(()));
+        queue.posted(file, Instant::now());
+        // Its room is asked for at the zip's size, and the next folder's turn comes.
+        assert!(
+            matches!(queue.next(), Some(Effect::Ask { id, name, size: 400 }) if id == folder && name == "raid logs.zip")
+        );
+        assert!(matches!(queue.next(), Some(Effect::Zip { id, .. }) if id == next));
+        let (Some(Effect::Upload { source, .. }), _) = queue.asked(folder, Ok(room())) else {
+            panic!("the zip goes");
+        };
+        assert!(matches!(source, Source::Zip(_)));
+        drop(source);
+        // A break keeps the zip for another try; once it's on Files it is let go.
+        queue.sent(folder, Err(Failure::Broke("The connection broke.".into())));
+        assert!(held.upgrade().is_some());
+        queue.retry(folder);
+        assert!(matches!(
+            queue.next(),
+            Some(Effect::Upload { resume: true, .. })
+        ));
+        let Some(Effect::Post { text, .. }) = queue.sent(folder, Ok(())) else {
+            panic!("done, its line is posted");
+        };
+        assert!(text.starts_with("raid logs.zip (400 B"), "{text}");
+        assert!(held.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_folder_taken_off_or_too_big_leaves_no_zip_behind() {
+        let mut queue = Queue::default();
+        let folder = add_folder(&mut queue, "raid logs", 900);
+        let Some(Effect::Zip { cancel, .. }) = queue.next() else {
+            panic!("it is zipped");
+        };
+        assert!(queue.cancel(folder).is_none(), "no room to give back");
+        assert!(cancel.load(Ordering::SeqCst), "the zipping hears it");
+        let (zip, held) = zip_of(400);
+        queue.zipped(folder, Ok(zip));
+        assert!(queue.files().is_empty() && held.upgrade().is_none());
+
+        // One that couldn't be zipped, or came out too big, is zipped anew when tried again.
+        let folder = add_folder(&mut queue, "raid logs", 900);
+        queue.next();
+        queue.zipped(folder, Err("a.log can't be read".into()));
+        assert_eq!(
+            queue.files()[0].state,
+            State::Failed("a.log can't be read".into())
+        );
+        queue.retry(folder);
+        assert!(matches!(queue.next(), Some(Effect::Zip { .. })));
+        let (zip, held) = zip_of(CHAT_FILE_BYTES + 1);
+        queue.zipped(folder, Ok(zip));
+        assert!(matches!(&queue.files()[0].state, State::Failed(why) if why.contains("25 GB")));
+        assert!(held.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_folders_zip_keeps_a_name_the_backend_takes() {
+        let mut queue = Queue::default();
+        add_folder(&mut queue, &"名".repeat(255), 900);
+        let name = &queue.files()[0].name;
+        assert_eq!(name.chars().count(), CHAT_FILE_NAME_CHARS);
+        assert!(name.ends_with("名.zip"));
+    }
+
+    #[test]
+    fn a_waiting_folder_is_counted_for_as_long_as_it_waits() {
+        let count = |files, bytes| folder_zip::Count { files, bytes };
+        let mut tray = Tray::default();
+        let id = tray
+            .add(Source::Folder("raid logs".into()), "raid logs".into(), 0)
+            .unwrap();
+        let wanted = tray.wanted(id);
+        tray.counted(id, count(3, 900), false);
+        let held = |tray: &Tray| {
+            let file = tray.get(id).unwrap();
+            let folder = file.folder.as_ref().unwrap();
+            (folder.files, file.size, folder.counted)
+        };
+        assert_eq!(held(&tray), (3, 900, false));
+        tray.counted(id, count(4, 1000), true);
+        assert_eq!(held(&tray), (4, 1000, true));
+        assert_eq!(wanted.strong_count(), 1);
+        tray.take(id);
+        assert_eq!(wanted.strong_count(), 0, "the counting hears it");
+        assert_eq!(tray.wanted(id).strong_count(), 0);
+
+        assert_eq!(folder_fits("raid logs", count(2, 0)), Ok(()));
+        assert!(folder_fits("raid logs", count(0, 0)).is_err());
+        let big = folder_fits("raid logs", count(1, CHAT_FILE_BYTES + 1));
+        assert!(big.unwrap_err().contains("25 GB"));
     }
 
     #[test]
