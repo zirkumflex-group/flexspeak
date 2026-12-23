@@ -185,6 +185,13 @@ pub struct ChatToast {
     pub until: Instant,
 }
 
+/// How long a notice about your microphone stays.
+pub const MIC_NOTICE: Duration = Duration::from_secs(8);
+/// The notice that you're muted comes at most this often,
+pub const MUTED_TALK_GAP: Duration = Duration::from_secs(60);
+/// and not this soon after you muted yourself.
+pub const JUST_MUTED: Duration = Duration::from_secs(10);
+
 impl ChatToast {
     pub const SHOWN: Duration = Duration::from_secs(5);
     /// How long it stays once the pointer lets go of it.
@@ -381,6 +388,12 @@ pub struct UiState {
     pub chat_toast: Option<ChatToast>,
     /// The pointer is over the new message, which keeps it up.
     pub chat_toast_hover: bool,
+    /// The notice that your microphone came on with this server, and when it goes.
+    pub mic_open: Option<(crate::hub::SessionId, Instant)>,
+    /// The notice that you're muted, put up because you talked, and when it goes.
+    pub muted_talk: Option<Instant>,
+    /// Until then you may talk while muted without being told.
+    pub muted_talk_after: Option<Instant>,
     /// The card under the title bar's connection reading.
     pub connection_card: HoverList,
     /// The lists that open under the pointer in the chat: the channel group, the people
@@ -392,6 +405,9 @@ pub struct UiState {
     pub chat_drop: bool,
     /// What one click can share, refreshed while you could go live.
     pub quick_sources: Vec<crate::streaming::publishing::ShareSource>,
+    /// The game windows shared so far. The list above has a game only while its window is open
+    /// in front of other games.
+    pub shared_games: Vec<crate::streaming::publishing::SourceKind>,
     pub quick_checking: bool,
     pub next_quick_check: Instant,
     /// Which group submenu of the member menu is open.
@@ -457,6 +473,8 @@ pub struct UiState {
     pub window_zoom: f32,
     /// Animations are off, by the setting here or the system's own, as the view last found it.
     pub reduced_motion: bool,
+    /// What the microphone meter shows; see `App::microphone_meter`.
+    pub microphone_meter: rune::Live<f32>,
 }
 
 impl UiState {
@@ -510,12 +528,16 @@ impl Default for UiState {
             chat_before: None,
             chat_toast: None,
             chat_toast_hover: false,
+            mic_open: None,
+            muted_talk: None,
+            muted_talk_after: None,
             connection_card: HoverList::at_once(),
             // The message box's list opens over what is being read, on the way into the field.
             chat_lists: [HoverList::quick(), HoverList::quick(), HoverList::default()],
             chat_clear_armed: false,
             chat_drop: false,
             quick_sources: Vec::new(),
+            shared_games: Vec::new(),
             quick_checking: false,
             next_quick_check: Instant::now(),
             groups_menu: None,
@@ -547,6 +569,7 @@ impl Default for UiState {
             warm_blur: true,
             window_zoom: 1.0,
             reduced_motion: false,
+            microphone_meter: rune::Live::new(0.0),
             unseen: false,
             changelog_open: false,
             sound_groups: std::collections::BTreeSet::new(),
@@ -683,30 +706,34 @@ pub fn dispatch(s: &mut App, tx: &mut Tx, message: Message) {
 /// `dispatch`, saying whether the message changed anything on screen. Backend updates
 /// deliver through `update_if` with this, since `live_only` can't stop their commit.
 fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
-    // Exact equality preserves the meter's accessibility value as well as its pixels.
-    // Statistics consumes counters and buffer sizes even when the meter is unchanged.
     let invisible = match &message {
         // Nothing a server says can show while the window is in the tray or minimized. The
         // state still changes, and `poll` redraws once when the window is back.
         Message::Backend(..) if s.ui.unseen => true,
+        // The meter moves by itself (`App::microphone_meter`). Statistics shows the counters and
+        // buffer sizes that come with it.
         Message::Backend(
             id,
             crate::client::Event::Meter {
-                level,
                 sent,
                 received,
                 audio_buffer_bytes,
+                ..
             },
         ) => s.session(*id).is_none_or(|session| {
-            let active = s.active == Some(*id);
-            (!active || s.level == *level)
-                && (s.tab != Tab::Statistics
-                    || (session.sent == *sent
-                        && session.received == *received
-                        && (!active || s.audio_buffer_bytes == *audio_buffer_bytes)))
+            s.tab != Tab::Statistics
+                || (session.sent == *sent
+                    && session.received == *received
+                    && (s.active != Some(*id) || s.audio_buffer_bytes == *audio_buffer_bytes))
         }),
+        // Comes once a second, as the tick does that redraws a connected window anyway. Drawing
+        // it as well is only worth it where its numbers are on show, or for news (below).
+        Message::Backend(_, crate::client::Event::Usage { .. }) => {
+            s.tab != Tab::Statistics && !connection::open(s)
+        }
         _ => false,
     };
+    let connection = connection_shown(s);
     let chatting = matches!(message, Message::Chat(_));
     let target = chatting.then(|| s.server().chat.target.clone());
     let place = own_place(s);
@@ -735,9 +762,18 @@ fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
         tx.wake_at(due);
     }
     s.sync_fields();
+    s.microphone_meter();
+    s.sync_push_to_talk();
     sync_tray(s);
     sync_fullscreen(s, tx);
-    !invisible
+    !invisible || (!s.ui.unseen && connection != connection_shown(s))
+}
+
+/// How the connection looks outside its own card: the header's dot, and the band over a server
+/// that stopped answering. A change of either shows at once.
+fn connection_shown(s: &App) -> (usage::Health, &'static str, Option<usage::Health>) {
+    let (health, label, _) = s.connection_status();
+    (health, label, home::unstable(s).map(|(_, health)| health))
 }
 
 /// The channel you are in and your own id there, once the server has said.
@@ -956,6 +992,23 @@ pub fn forward_shortcuts(
         });
 }
 
+/// Delivers what the settings writer has to say to the UI thread.
+pub fn forward_settings_reports(
+    handle: Option<rune::AppHandle<App>>,
+    mut reports: mpsc::UnboundedReceiver<crate::settings_writer::Report>,
+) {
+    let Some(handle) = handle else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("flexspeak-settings".into())
+        .spawn(move || {
+            while let Some(report) = reports.blocking_recv() {
+                handle.update(move |s, tx| dispatch(s, tx, Message::SettingsWritten(report)));
+            }
+        });
+}
+
 fn setup(s: &mut App, waker: Waker) {
     s.server().streaming.surfaces.set_waker(waker);
 }
@@ -974,6 +1027,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if appeared {
         // The quick-share buttons are checked again at once; they weren't while it was away.
         s.ui.next_quick_check = now;
+        // It says so for as long as if you had been there.
+        if let Some((_, until)) = &mut s.ui.mic_open {
+            *until = now + MIC_NOTICE;
+        }
     }
     if unseen {
         s.server().streaming.surfaces.set_unseen();
@@ -1016,6 +1073,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             dispatch(s, tx, message);
             changed = true;
         }
+        changed |= s.watch_muted_talk(now);
         changed |= ticking_view
             || connection != s.connection_status()
             || !std::rc::Rc::ptr_eq(&old_style, &style(s));
@@ -1077,6 +1135,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         s.ui.chat_toast = None;
         changed = true;
     }
+    if !unseen {
+        changed |= s.ui.mic_open.take_if(|(_, until)| now >= *until).is_some();
+        changed |= s.ui.muted_talk.take_if(|until| now >= *until).is_some();
+    }
     for list in &mut s.ui.chat_lists {
         changed |= list.expired(now);
     }
@@ -1121,6 +1183,22 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
 
 fn on_close(s: &mut App, tx: &mut Tx) {
     dispatch(s, tx, Message::Close);
+}
+
+/// On Windows the push-to-talk key reaches the window as well, where it does nothing but talk:
+/// it doesn't press the button you used last, as Space would, nor act as a stream's shortcut.
+/// In a text field it types.
+fn on_key_capture(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    let talks = cfg!(windows)
+        && s.transmission.mode == crate::transmission::Mode::PushToTalk
+        && s.server().connected
+        && s.key_capture.is_none()
+        && !tx.text_focused()
+        && s.keybinds.talks(key, tx.physical_key());
+    if talks {
+        tx.live_only();
+    }
+    talks
 }
 
 fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
@@ -1452,12 +1530,30 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     if s.ui.warm_blur {
         layer.push(blur_warm_up(&t));
     }
-    rune_kit::root(base, layer)
+    take_buttons(s, rune_kit::root(base, layer))
         .hover_motion_within(rune::Spring::new(0.12, 0.0), rune::Spring::new(0.28, 0.0))
         // Messages that arrive while another app is in front wait as unread.
         .on_window_focus(|s: &mut App, focused, tx: &mut Tx| {
             dispatch(s, tx, Message::WindowFocus(focused));
         })
+}
+
+/// Takes a press of a mouse button anywhere in `el` as push-to-talk's new shortcut, while that is
+/// being recorded. Only Windows tells the app about the mouse while it's in another window.
+pub(super) fn take_buttons(s: &App, el: El) -> El {
+    let recording = s
+        .key_capture
+        .as_ref()
+        .is_some_and(|capture| capture.binding == shortcuts::Binding::PushToTalk);
+    if !cfg!(windows) || !recording {
+        return el;
+    }
+    el.on_button(|s: &mut App, button, tx: &mut Tx| {
+        let recorded = shortcuts::record_button(button, tx.mods());
+        let taken = recorded != shortcuts::Recorded::Ignored;
+        dispatch(s, tx, Message::Recorded(recorded));
+        taken
+    })
 }
 
 /// A one-point speck of frosted glass in the canvas colour, for the first frame only. The
@@ -1537,7 +1633,15 @@ pub fn run(launch: Launch) {
             options
         })
         .compositor(fx::Effects::default())
+        // A clicked notification: the window comes forward as it does from the tray.
+        .on_open_url(|s, link, tx| {
+            if let Some(handle) = &s.handle {
+                handle.open();
+            }
+            dispatch(s, tx, Message::OpenNotice(link.to_owned()));
+        })
         .keep_running()
+        .on_key_capture(on_key_capture)
         .on_close(on_close)
         .run();
 }

@@ -40,8 +40,12 @@ const UDP_HEADER_SIZE: u32 = 8;
 const IPV4_HEADER_SIZE: u32 = 20;
 /// The shortest wait before a packet is sent again. On a link with a ping under a
 /// millisecond, srtt + 4 * srtt_dev comes to about 1 ms, so an ack that is a moment late
-/// counted as a loss: the packet went out twice, srtt doubled and the send window shrank.
+/// counted as a loss: the packet went out twice and the send window shrank.
 const MIN_RTO: Duration = Duration::from_millis(200);
+/// The longest wait before a packet is sent again, however often it was sent already.
+const MAX_RTO: Duration = Duration::from_secs(1);
+/// After this long without sending anything again, the send window starts over.
+const QUIET: Duration = Duration::from_secs(5);
 
 /// How long to wait for an ack before sending a packet again.
 fn retransmission_timeout(srtt: Duration, srtt_dev: Duration, max: Duration) -> Duration {
@@ -82,7 +86,24 @@ pub struct SendRecordId {
 	pub last: Instant,
 	/// How often the packet was already resent.
 	pub tries: usize,
+	/// How long to wait for the ack after `last`. Doubles with each try of this packet and
+	/// of no other: a lost packet says nothing about how long an answer to the next takes.
+	wait: Duration,
 	id: PacketId,
+}
+
+impl SendRecordId {
+	/// When the packet has to be sent again.
+	fn due(&self) -> Instant {
+		self.last + self.wait
+	}
+
+	/// The packet goes out now, and `rto` is how long an answer usually takes at most.
+	fn mark_sent(&mut self, now: Instant, rto: Duration) {
+		self.wait = if self.tries == 0 { rto } else { (self.wait * 2).clamp(rto, MAX_RTO) };
+		self.last = now;
+		self.tries += 1;
+	}
 }
 
 /// A record of a packet that can be resent.
@@ -247,11 +268,23 @@ pub struct Resender {
 	/// The send queue was never full since this time. We use this to not
 	/// increase the send window in this case.
 	no_congestion_since: Option<Instant>,
+	/// When a packet last had to be sent again.
+	last_resend: Option<Instant>,
+	/// When the send window was last reduced.
+	last_reduction: Option<Instant>,
+	/// If `config.srtt` comes from an answer of the other side. Until then it is a guess.
+	srtt_measured: bool,
+	/// When an answer last told how long the round trip takes. The answer to a packet that was
+	/// sent more than once doesn't: it can belong to any of them.
+	last_measured: Instant,
 
-	/// When the last packet was added to the send queue or received.
+	/// When the other side last answered something: a ping, a command or a step of the
+	/// handshake.
 	///
-	/// This is used to decide when to send ping packets.
-	last_receive: Instant,
+	/// What it sends on its own, like voice, doesn't count: that can still arrive over a way
+	/// on which nothing of ours gets through anymore. This is used to decide when the
+	/// connection is lost.
+	last_answer: Instant,
 	/// When the last packet was added to the send queue.
 	///
 	/// This is used to handle timeouts when disconnecting.
@@ -376,7 +409,7 @@ impl Ord for SendRecordId {
 			return Ordering::Less;
 		}
 		// The smallest time is the most important time
-		self.last.cmp(&other.last).reverse().then_with(||
+		self.due().cmp(&other.due()).reverse().then_with(||
 			// Else, the lower packet id is more important
 			self.id.part.cmp(&other.id.part).reverse())
 	}
@@ -417,8 +450,12 @@ impl Default for Resender {
 			w_max: UDP_SINK_CAPACITY as u16,
 			last_loss: now,
 			no_congestion_since: Some(now),
+			last_resend: None,
+			last_reduction: None,
+			srtt_measured: false,
+			last_measured: now,
 
-			last_receive: now,
+			last_answer: now,
 			last_send: now,
 			last_stat: now,
 
@@ -443,6 +480,7 @@ impl Resender {
 	}
 
 	pub fn ack_packet(con: &mut Connection, cx: &mut Context, p_type: PacketType, p_id: u16) {
+		con.resender.last_answer = Instant::now();
 		if p_type == PacketType::Ping {
 			Self::ack_ping(con, p_id);
 			return;
@@ -499,10 +537,6 @@ impl Resender {
 			let now = Instant::now();
 			con.resender.update_srtt(now - ping.sent);
 		}
-	}
-
-	pub fn received_packet(&mut self) {
-		self.last_receive = Instant::now();
 	}
 
 	/// Incoming voice in the stats being collected: packets due, and how many of those are
@@ -590,10 +624,10 @@ impl Resender {
 		self.state
 	}
 
-	/// How long ago the other side last sent us anything. Pings go out every second, so on a
-	/// healthy connection this stays around a second.
+	/// How long ago the other side last answered us. Pings go out every second, so on a healthy
+	/// connection this stays around a second.
 	pub fn silent_for(&self) -> Duration {
-		Instant::now().saturating_duration_since(self.last_receive)
+		Instant::now().saturating_duration_since(self.last_answer)
 	}
 
 	/// If the send queue is full if it reached the congestion window size or
@@ -679,10 +713,27 @@ impl Resender {
 
 	/// Add another duration to the stored smoothed rtt.
 	fn update_srtt(&mut self, rtt: Duration) {
-		let diff =
-			if rtt > self.config.srtt { rtt - self.config.srtt } else { self.config.srtt - rtt };
-		self.config.srtt_dev = self.config.srtt_dev * 3 / 4 + diff / 4;
-		self.config.srtt = self.config.srtt * 7 / 8 + rtt / 8;
+		if !self.srtt_measured {
+			// The first answer replaces the guess (RFC 6298). Averaged into it, a fast link
+			// kept a wait of a second and more until dozens of answers had come in.
+			self.config.srtt = rtt;
+			self.config.srtt_dev = rtt / 2;
+			if self.stats.rtt.is_zero() {
+				self.stats.rtt = rtt;
+			}
+		} else {
+			let diff = if rtt > self.config.srtt {
+				rtt - self.config.srtt
+			} else {
+				self.config.srtt - rtt
+			};
+			self.config.srtt_dev = self.config.srtt_dev * 3 / 4 + diff / 4;
+			self.config.srtt = self.config.srtt * 7 / 8 + rtt / 8;
+		}
+		// An answer this late was held up by an outage. The next one tells how long an answer
+		// takes now.
+		self.srtt_measured = rtt <= MAX_RTO;
+		self.last_measured = Instant::now();
 
 		// Rtt (non-smoothed)
 		let diff = if rtt > self.stats.rtt { rtt - self.stats.rtt } else { self.stats.rtt - rtt };
@@ -690,11 +741,46 @@ impl Resender {
 		self.stats.rtt = self.stats.rtt / 2 + rtt / 2;
 	}
 
+	/// Something had to be sent again: reduce the send window.
+	///
+	/// Packets that were lost together are one loss, so this happens at most once per `rto`.
+	/// Returns if the window changed.
+	fn reduce_window(&mut self, now: Instant, rto: Duration) -> bool {
+		if self.last_reduction.is_some_and(|last| now.saturating_duration_since(last) < rto) {
+			return false;
+		}
+		self.last_reduction = Some(now);
+		self.w_max = self.get_window();
+		self.last_loss = now;
+		self.no_congestion_since = None;
+		true
+	}
+
+	/// Forget old losses once nothing was sent again for a while. The window only grows while
+	/// the queue is full, so one bad moment would otherwise keep it small for good.
+	fn forget_losses(&mut self, now: Instant) {
+		if self.last_resend.is_some_and(|last| now.saturating_duration_since(last) >= QUIET) {
+			self.last_resend = None;
+			self.last_reduction = None;
+			self.w_max = UDP_SINK_CAPACITY as u16;
+			self.last_loss = now;
+			self.no_congestion_since = Some(now);
+		}
+	}
+
 	pub fn send_packet(con: &mut Connection, packet: OutUdpPacket) {
 		con.resender.last_send = Instant::now();
+		if con.resender.is_empty() {
+			con.resender.forget_losses(con.resender.last_send);
+		}
 		let rec = SendRecord {
 			sent: Instant::now(),
-			id: SendRecordId { last: Instant::now(), tries: 0, id: (&packet).into() },
+			id: SendRecordId {
+				last: Instant::now(),
+				tries: 0,
+				wait: Duration::ZERO,
+				id: (&packet).into(),
+			},
 			packet,
 		};
 
@@ -715,8 +801,6 @@ impl Resender {
 	pub fn poll_resend(con: &mut Connection, cx: &mut Context) -> Result<()> {
 		trace!(state = ?con.resender.send_queue, "Poll resend");
 		let timeout = con.resender.get_timeout();
-		// Send a packet at least every second
-		let max_send_rto = Duration::from_secs(1);
 
 		// Check if there are packets to send.
 		loop {
@@ -726,9 +810,8 @@ impl Resender {
 			let rto = retransmission_timeout(
 				con.resender.config.srtt,
 				con.resender.config.srtt_dev,
-				max_send_rto,
+				MAX_RTO,
 			);
-			let last_threshold = now - rto;
 
 			let mut rec = if let Some(rec) = con.resender.send_queue.peek_mut() {
 				rec
@@ -751,11 +834,11 @@ impl Resender {
 			};
 
 			// Check if we should resend this packet or not
-			if rec.tries != 0 && rec.last > last_threshold {
+			if rec.tries != 0 && rec.due() > now {
 				// Schedule next send
-				let dur = rec.last - last_threshold;
+				let due = rec.due();
 				let timers = con.resender.timers.as_mut().project();
-				timers.timeout.reset(now + dur);
+				timers.timeout.reset(due);
 				let timers = con.resender.timers.as_mut().project();
 				if let Poll::Ready(()) = timers.timeout.poll(cx) {
 					continue;
@@ -787,7 +870,7 @@ impl Resender {
 							to = to_s,
 							srtt = ?con.resender.config.srtt,
 							srtt_dev = ?con.resender.config.srtt_dev,
-							?rto,
+							rto = ?rec.wait,
 							send_window = window,
 							"Resend"
 						);
@@ -795,8 +878,7 @@ impl Resender {
 					}
 
 					// Successfully started sending the packet, update record
-					rec.last = now;
-					rec.tries += 1;
+					rec.mark_sent(now, rto);
 					full_rec.id = rec.clone();
 
 					let p_type = full_rec.packet.data().header().packet_type();
@@ -807,21 +889,14 @@ impl Resender {
 					con.resender.stats_counter.handle_loss_outgoing(&full_rec.packet, p_stat, len);
 					con.resender.stats.handle_loss_outgoing(p_stat, u64::from(len));
 
-					if rec.tries != 1 {
-						drop(rec);
-						// Double srtt on packet loss
-						con.resender.config.srtt *= 2;
-						if con.resender.config.srtt > timeout {
-							con.resender.config.srtt = timeout;
+					let tries = rec.tries;
+					drop(rec);
+					if tries != 1 {
+						con.resender.last_resend = Some(now);
+						// A packet that is lost again is still the same loss
+						if tries == 2 && con.resender.reduce_window(now, rto) {
+							con.resender.rebuild_send_queue();
 						}
-
-						// Handle congestion window
-						con.resender.w_max = con.resender.get_window();
-						con.resender.last_loss = Instant::now();
-						con.resender.no_congestion_since = None;
-						con.resender.rebuild_send_queue();
-					} else {
-						drop(rec);
 					}
 				}
 			}
@@ -873,18 +948,18 @@ impl Resender {
 			}
 		}
 
-		if con.resender.get_state() == ResenderState::Connected
-			&& !con.resender.full_send_queue.iter().any(|q| !q.is_empty())
-		{
-			// Send pings if we are connected and there are no packets in the queue
+		if con.resender.get_state() == ResenderState::Connected {
+			// Send a ping once the round trip was not measured for a while. Commands measure it as
+			// well, but not when each of them has to be sent again before its answer arrives:
+			// then only a ping tells that the way became that much longer.
 			loop {
 				let now = Instant::now();
-				let mut next_ping = con.resender.last_receive + Duration::from_secs(PING_SECONDS);
+				let mut next_ping = con.resender.last_measured + Duration::from_secs(PING_SECONDS);
 				if let Some(p) = con.resender.last_pings.last() {
-					if p.sent > con.resender.last_receive {
+					if p.sent > con.resender.last_measured {
 						next_ping = p.sent + Duration::from_secs(PING_SECONDS);
 					} else {
-						// We received a packet, clear the ping queue
+						// The round trip is known again, clear the ping queue
 						con.resender.last_pings.clear();
 					}
 				}
@@ -897,8 +972,10 @@ impl Resender {
 					if con.resender.last_pings.len() >= PING_COUNT {
 						let diff = con.resender.last_pings.last().unwrap().id
 							- con.resender.last_pings.first().unwrap().id;
-						// We did not receive a pong in between the last pings
-						if diff as usize == con.resender.last_pings.len() - 1 {
+						// We did not receive a pong in between the last pings, nor anything else
+						if diff as usize == con.resender.last_pings.len() - 1
+							&& con.resender.last_pings[0].sent > con.resender.last_answer
+						{
 							return Err(Error::Timeout("Server did not respond to pings"));
 						}
 					}
@@ -1116,6 +1193,8 @@ impl PacketStat {
 
 #[cfg(test)]
 mod tests {
+	use tokio::time;
+
 	use super::*;
 
 	#[test]
@@ -1137,5 +1216,95 @@ mod tests {
 		let rto =
 			retransmission_timeout(Duration::from_millis(335), Duration::from_millis(247), max);
 		assert_eq!(rto, max);
+	}
+
+	/// The estimate starts as a guess of 500 ms, and a link that answers within a millisecond
+	/// must not carry that guess along.
+	#[tokio::test(start_paused = true)]
+	async fn the_first_answer_replaces_the_guess() {
+		let mut resender = Resender::default();
+		resender.update_srtt(Duration::from_millis(40));
+		assert_eq!(resender.config.srtt, Duration::from_millis(40));
+		assert_eq!(resender.config.srtt_dev, Duration::from_millis(20));
+		assert_eq!(resender.stats.rtt, Duration::from_millis(40));
+		// From then on answers are averaged in.
+		resender.update_srtt(Duration::from_millis(80));
+		assert_eq!(resender.config.srtt, Duration::from_millis(45));
+		assert_eq!(resender.stats.rtt, Duration::from_millis(60));
+	}
+
+	/// The answers held up by an outage arrive all at once when it ends, seconds late.
+	#[tokio::test(start_paused = true)]
+	async fn an_answer_held_up_by_an_outage_is_soon_forgotten() {
+		let mut resender = Resender::default();
+		resender.update_srtt(Duration::from_millis(20));
+		resender.update_srtt(Duration::from_secs(8));
+		resender.update_srtt(Duration::from_millis(20));
+		assert_eq!(resender.config.srtt, Duration::from_millis(20));
+		assert_eq!(resender.config.srtt_dev, Duration::from_millis(10));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn each_packet_backs_off_on_its_own() {
+		let now = Instant::now();
+		let id = |packet_id| SendRecordId {
+			last: now,
+			tries: 0,
+			wait: Duration::ZERO,
+			id: PacketId {
+				packet_type: PacketType::Command,
+				part: PartialPacketId { generation_id: 0, packet_id },
+			},
+		};
+		let mut lost = id(1);
+		let mut waits = Vec::new();
+		let mut at = now;
+		for _ in 0..5 {
+			lost.mark_sent(at, MIN_RTO);
+			waits.push(lost.wait.as_millis());
+			at = lost.due();
+		}
+		assert_eq!(waits, [200, 400, 800, 1000, 1000]);
+
+		// The next one waits as long as ever, and comes first although it was sent later.
+		let mut next = id(2);
+		next.mark_sent(lost.last + Duration::from_millis(100), MIN_RTO);
+		assert_eq!(next.wait, MIN_RTO);
+		assert!(next > lost);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn packets_lost_together_shrink_the_window_once() {
+		let mut resender = Resender::default();
+		let start = resender.get_window();
+		let now = Instant::now();
+		assert!(resender.reduce_window(now, MIN_RTO));
+		let reduced = resender.get_window();
+		assert!(reduced < start);
+		for ms in [0, 1, 150] {
+			assert!(!resender.reduce_window(now + Duration::from_millis(ms), MIN_RTO));
+		}
+		assert_eq!(resender.get_window(), reduced);
+		// Lost again a round trip later
+		time::advance(MIN_RTO).await;
+		assert!(resender.reduce_window(now + MIN_RTO, MIN_RTO));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn the_window_starts_over_after_a_quiet_spell() {
+		let mut resender = Resender::default();
+		let start = resender.get_window();
+		for _ in 0..4 {
+			let now = Instant::now();
+			resender.last_resend = Some(now);
+			assert!(resender.reduce_window(now, MIN_RTO));
+			time::advance(MIN_RTO).await;
+		}
+		assert_eq!(resender.get_window(), 1);
+		resender.forget_losses(Instant::now());
+		assert_eq!(resender.get_window(), 1, "the last loss was only just now");
+		time::advance(QUIET).await;
+		resender.forget_losses(Instant::now());
+		assert_eq!(resender.get_window(), start);
 	}
 }

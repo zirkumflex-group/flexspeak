@@ -230,9 +230,11 @@ def build_opus(env):
         options = ["-G", "Visual Studio 17 2022", "-A", "x64"]
     elif sys.platform == "darwin":
         options = ["-DCMAKE_OSX_DEPLOYMENT_TARGET=14.2"]
+    # What goes into Opus stands beside its version: CI's cache goes by that file, and would
+    # keep handing out a build made with other options, for every release to build again.
     options += ["-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_INSTALL_PREFIX={install}",
                 "-DBUILD_SHARED_LIBS=OFF", "-DOPUS_STATIC_RUNTIME=ON",
-                "-DOPUS_BUILD_TESTING=OFF", "-DOPUS_BUILD_PROGRAMS=OFF"]
+                "-DOPUS_BUILD_TESTING=OFF", "-DOPUS_BUILD_PROGRAMS=OFF", *OPUS["options"]]
     stamp = install / "flexspeak-build.json"
     settings = json.dumps({"version": OPUS_VERSION, "options": options})
     if not stamp.is_file() or stamp.read_text(encoding="utf-8") != settings:
@@ -243,6 +245,13 @@ def build_opus(env):
         stamp.write_text(settings, encoding="utf-8")
     env.update(OPUS_NO_PKG="1", OPUS_LIB_DIR=str(install))
     return source
+
+
+def check_opus(executable):
+    """WebRTC has an Opus of its own, without the neural concealment. Which of the two the
+    linker took (`apps/desktop/build.rs`) shows nowhere else, only in how lost packets sound."""
+    if f"libopus {OPUS_VERSION}\0".encode() not in Path(executable).read_bytes():
+        raise ValueError(f"The program doesn't contain Opus {OPUS_VERSION}, but another one")
 
 
 def write_notices(destination, opus_source):
@@ -364,6 +373,7 @@ def build():
     if os.name == "nt":
         executable = cargo_target / "x86_64-pc-windows-msvc/release/flexspeak.exe"
         run(executable, "--help")
+        check_opus(executable)
         shutil.copy2(executable, stage / "Flexspeak.exe")
         shutil.copy2(executable, OUTPUT / "Flexspeak-windows-x64.exe")
         with zipfile.ZipFile(OUTPUT / "Flexspeak-windows-x64.zip", "w", zipfile.ZIP_DEFLATED) as archive:
@@ -388,6 +398,7 @@ def build():
         if any(path in dependencies for path in ("/opt/homebrew/", "/usr/local/")):
             raise ValueError("App links to a Homebrew library instead of being standalone")
         run(binary, "--help")
+        check_opus(binary)
         dmg = OUTPUT / "Flexspeak-macos-arm64.dmg"
         # dmgbuild writes Finder's layout directly, including icon positions and the
         # background arrow, on CI as well as on Macs with a desktop session.
@@ -398,6 +409,7 @@ def build():
     else:
         executable = cargo_target / "release/flexspeak"
         run(executable, "--help")
+        check_opus(executable)
         shutil.copy2(executable, stage / "flexspeak")
         shutil.copy2(ROOT / "scripts/flexspeak.desktop", stage)
         shutil.copy2(APP / "assets/icon/flexspeak.svg", stage)

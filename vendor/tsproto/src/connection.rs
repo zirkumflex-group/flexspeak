@@ -413,7 +413,6 @@ impl Connection {
 		let event = Event::ReceiveUdpPacket(&packet);
 		self.send_event(&event);
 
-		self.resender.received_packet();
 		PacketCodec::handle_udp_packet(self, cx, udp_buffer)?;
 
 		Ok(())
@@ -561,6 +560,11 @@ impl Stream for Connection {
 		match Resender::poll_ping(&mut self, cx) {
 			Ok(()) => {}
 			Err(e) => return Poll::Ready(Some(Err(e))),
+		}
+		// The ping is only queued. Left there until something else wakes the connection, the
+		// wait would count as part of its round trip.
+		if let Err(e) = self.poll_send_acks(cx) {
+			return Poll::Ready(Some(Err(e)));
 		}
 
 		// Return existing stream_items

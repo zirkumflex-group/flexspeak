@@ -27,8 +27,8 @@ use super::{BarHold, ShareMenu, StreamMenu, TileClick, TileDrag, chat, dispatch,
 use crate::streaming::{
     self, Strip, Watching, health, publishing,
     publishing::{
-        Access, Preset, PreviewState, Resolution, ShareSource, SourceGroup, SourceKind, Status,
-        Struggle,
+        Access, CAMERA_QUALITY, Preset, PreviewState, Resolution, ShareSource, SourceGroup,
+        SourceKind, Status, Struggle, Subject,
     },
 };
 use crate::{App, Message, usage};
@@ -1748,10 +1748,12 @@ fn preview_toggle(t: &Theme, status: &Status) -> El {
 /// bar its ink says so, on a stream's bar its box.
 fn sound_toggle(t: &Theme, status: &Status, lit: Variant) -> Option<El> {
     let on = status.system_audio;
-    if status.kind.as_ref().is_some_and(SourceKind::is_camera) && !on {
+    if status.kind.as_ref().is_some_and(SourceKind::is_camera) && !status.asks_sound() {
         return None;
     }
-    let help = if !on {
+    let help = if status.sound_lost {
+        "System audio stopped: its output is gone. Try again"
+    } else if !on {
         "System audio is not shared. Share it"
     } else if status.audio_level > 0.01 {
         "Sharing system audio: sound is going out. Stop sharing it"
@@ -2536,14 +2538,14 @@ fn tile(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f32) -
             // A small tile's bar shows it connecting with its pulsing dot.
             .child(col().gap(10.0).center().child(pulse(t.accent)).children(
                 (mode != Mode::Thumbnail).then(|| {
-                    text(watch.phase.label())
+                    text(watch.label())
                         .font(ty::SMALL)
                         .color(Color::WHITE.alpha(0.7))
                 }),
             )),
         None => video.child(
             col().gap(10.0).center().child(pulse(t.accent)).child(
-                text(watch.phase.label())
+                text(watch.label())
                     .font(ty::SMALL)
                     .color(Color::WHITE.alpha(0.7)),
             ),
@@ -3226,7 +3228,7 @@ fn controls(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f3
         let parts: Vec<String> = words.into_iter().chain(quality).collect();
         parts.join(" · ")
     } else {
-        watch.phase.label().to_owned()
+        watch.label().to_owned()
     };
     let title_width = |title: &str| text_width(title, 13.0);
     let detail_width = 8.0 + text_width(&detail, 11.5);
@@ -3396,6 +3398,7 @@ fn trouble(t: &Theme, problem: health::Problem, compact: bool) -> El {
     let glyph = match (problem.trouble, problem.reconnecting) {
         (Trouble::YourComputer, _) => &icons::CPU,
         (Trouble::StreamerPaused, _) => &icons::MONITOR_PAUSE,
+        (Trouble::FewerPictures, _) => &icons::GAUGE,
         (Trouble::Yours, false) => &icons::WIFI,
         (Trouble::Yours, true) => &icons::WIFI_OFF,
         (Trouble::Streamers, _) => &icons::SCREEN_SHARE,
@@ -3869,7 +3872,7 @@ pub fn share_dialog(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut V
     } else {
         body = body.child(source_picker(s, t, k));
         body = quality_fields(s, t, k, body, true, &mut menus).child(audio_field(s, t, k));
-        if sharing.audio && sharing.shares.iter().any(|share| share.system_audio) {
+        if sharing.audio && sharing.shares.iter().any(|share| share.asks_sound()) {
             body = body.child(faint(
                 t,
                 "Your other share sends your PC's sound already; whoever watches both hears it twice.",
@@ -3944,11 +3947,27 @@ pub fn share_dialog(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut V
 
 /// Performance or Quality, and while choosing a share also who may watch at the far end,
 /// with one line saying what it sends and a toggle for every value one by one. Editing a value
-/// there makes the line read "Custom" until a preset is picked again.
+/// there makes the line read "Custom" until a preset is picked again. For a camera, what one
+/// starts with comes first.
 fn quality_fields(s: &App, t: &Theme, k: &Kit, body: El, privacy: bool, menus: &mut Vec<El>) -> El {
     let sharing = &s.server().streaming.sharing;
     let quality = sharing.quality;
-    let preset = quality.preset();
+    let camera = (sharing.subject == Subject::Camera).then(|| {
+        (
+            &icons::VIDEO,
+            "Camera",
+            "1080p at 30 fps: a smooth picture that leaves room for a screen beside it",
+            Message::ShareQuality(CAMERA_QUALITY),
+        )
+    });
+    let preset = if camera.is_some() && quality == CAMERA_QUALITY {
+        Some(0)
+    } else {
+        let place = Preset::ALL
+            .iter()
+            .position(|p| Some(*p) == quality.preset());
+        place.map(|place| place + usize::from(camera.is_some()))
+    };
     let advanced = s.ui.share_advanced;
     let choices = row().w_full().gap(16.0).items_end().child(
         col()
@@ -3958,9 +3977,9 @@ fn quality_fields(s: &App, t: &Theme, k: &Kit, body: El, privacy: bool, menus: &
                 t,
                 "share-preset",
                 "Preset",
-                Preset::ALL
-                    .iter()
-                    .map(|p| {
+                camera
+                    .into_iter()
+                    .chain(Preset::ALL.iter().map(|p| {
                         let glyph = match p {
                             Preset::Performance => &icons::GAUGE,
                             Preset::Smooth => &icons::GAMEPAD,
@@ -3972,9 +3991,9 @@ fn quality_fields(s: &App, t: &Theme, k: &Kit, body: El, privacy: bool, menus: &
                             p.help(),
                             Message::ShareQuality(p.quality()),
                         )
-                    })
+                    }))
                     .collect(),
-                Preset::ALL.iter().position(|p| Some(*p) == preset),
+                preset,
             )),
     );
     // Set once and left alone, so it comes after the preset, with what it means beside it.
@@ -4167,6 +4186,15 @@ fn advanced_fields(s: &App, t: &Theme, k: &Kit, body: El, menus: &mut Vec<El>) -
 /// Whether your PC's sound goes along, in the words the stage's switch has; Flexspeak's own
 /// voices and sounds are left out of it.
 fn audio_field(s: &App, t: &Theme, k: &Kit) -> El {
+    let sharing = &s.server().streaming.sharing;
+    let lost = sharing
+        .editing_share()
+        .is_some_and(|share| share.sound_lost);
+    let note = if lost {
+        "Its output is gone. The sound comes back with the next one that works."
+    } else {
+        SYSTEM_AUDIO_NOTE
+    };
     row()
         .key("share-audio-field")
         .w_full()
@@ -4178,7 +4206,7 @@ fn audio_field(s: &App, t: &Theme, k: &Kit) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(text(INCLUDE_SOUND).font(ty::BODY).color(t.text))
-                .child(faint(t, SYSTEM_AUDIO_NOTE)),
+                .child(faint(t, note)),
         )
         .child(
             Switch::new(s.server().streaming.sharing.audio)

@@ -20,7 +20,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::mpsc;
 use tsclientlib::{
@@ -99,12 +99,12 @@ pub fn uid6(key: &tsproto_types::crypto::EccKeyPubP256) -> String {
     BASE64_STANDARD.encode(sha2::Sha256::digest(key.to_ts().as_bytes()))
 }
 
-/// Tells one identity from another in a number, for [`hub::Playback::who`].
-fn uid_hash(uid: &[u8]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    uid.hash(&mut hasher);
-    hasher.finish()
+/// Tells one identity from another in a number, for [`hub::Playback::who`]. It is kept in a
+/// file, so it has to be the same in every build. A uid is a digest, and so is the start of it.
+fn uid_number(uid: &[u8]) -> u64 {
+    uid.iter()
+        .take(8)
+        .fold(0, |number, byte| number << 8 | u64::from(*byte))
 }
 
 pub struct Config {
@@ -129,6 +129,10 @@ pub struct Config {
     /// The channel to be placed in on arrival, with its password: the server puts you there
     /// instead of its default channel, or in that one when it can't.
     pub channel: Option<(u64, String)>,
+    /// Nobody pressed Connect just now: a first connect that gets nowhere is tried again like
+    /// one that dropped, until it works or someone cancels it. The computer may have started
+    /// faster than its network.
+    pub unattended: bool,
     pub input: DeviceChoice,
     pub output: DeviceChoice,
 }
@@ -519,6 +523,8 @@ pub enum Cause {
     Restarting,
     /// The network refused to send, or no socket could be opened.
     Network,
+    /// The computer moved to another network, and the server stopped answering.
+    NetworkChanged,
     /// The server's name didn't resolve, as happens while the internet is down.
     Lookup,
     Full,
@@ -535,6 +541,7 @@ impl Cause {
             Self::NoAnswer => "The server isn't answering",
             Self::Restarting => "The server is restarting",
             Self::Network => "The network isn't available",
+            Self::NetworkChanged => "The network changed",
             Self::Lookup => "The server's address can't be looked up",
             Self::Full => "The server is full",
             Self::Refused => "The server turned the connection away",
@@ -1168,8 +1175,12 @@ impl Speakers {
 /// is set to, while people's clients send the channel's codec; in a music channel everyone
 /// does, so there the codec says nothing and the switch for each person decides.
 fn evened_out(setting: bool, person: bool, sent: CodecType, channel: Option<Codec>) -> bool {
-    let music_bot = sent == CodecType::OpusMusic && channel != Some(Codec::OpusMusic);
-    setting && person && !music_bot
+    setting && person && !music_bot(sent, channel)
+}
+
+/// Whether the codec gives a music bot away, as [`evened_out`] has it.
+fn music_bot(sent: CodecType, channel: Option<Codec>) -> bool {
+    sent == CodecType::OpusMusic && channel != Some(Codec::OpusMusic)
 }
 
 /// How the sender of this packet should play.
@@ -1198,13 +1209,14 @@ fn sender_playback(
     hub::Playback {
         gain: person.gain(),
         music: *codec == CodecType::OpusMusic,
+        bot: !person.even_out || music_bot(*codec, channel),
         even_out: evened_out(
             listening.even_out.load(Ordering::Relaxed),
             person.even_out,
             *codec,
             channel,
         ),
-        who: uid.map(|uid| uid_hash(&uid.0)),
+        who: uid.map(|uid| uid_number(&uid.0)),
     }
 }
 
@@ -1520,6 +1532,17 @@ fn order_channels(channels: Vec<Channel>) -> Vec<Channel> {
     ordered
 }
 
+/// Whether the server put a number behind the name we asked for, as it does while the
+/// connection we just lost still holds it.
+fn numbered(own: &str, wanted: &str) -> bool {
+    own.strip_prefix(wanted)
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// How often to ask for the name again, ten seconds apart. The server drops a lost connection
+/// after about thirty.
+const RENAMES: u8 = 5;
+
 fn update_codec(connection: &Connection, link: &Link) -> Result<()> {
     let state = connection.get_state()?;
     if let Some(client) = state.clients.get(&state.own_client)
@@ -1656,11 +1679,16 @@ async fn run_connection(
     }
     let _ = events.try_send(Event::Status("Resolving server and connecting…".into()));
     let mut options = Connection::build(config.address)
-        .name(config.nickname)
+        .name(config.nickname.clone())
         .identity(load_identity()?)
         .password(config.password)
         .metadata(own_metadata())
+        .keep_trying(config.unattended)
         .input_muted(true);
+    #[cfg(windows)]
+    {
+        options = options.on_socket(crate::network::mark_voice);
+    }
     if let Some((channel, password)) = config.channel {
         options = options.channel_id(ChannelId(channel));
         if !password.is_empty() {
@@ -1705,6 +1733,13 @@ async fn run_connection(
         let mut channel_polls = ChannelPolls::default();
         let mut last_info_check = Instant::now() - usage::REFRESH_INTERVAL;
         let mut pending_join: Option<(Ticket, u64, Instant)> = None;
+        // The password that join came with, kept apart from it so nothing prints it.
+        let mut join_password = String::new();
+        let mut watch = crate::network::Watch::default();
+        watch.begin(crate::network::local_address(None));
+        // When to ask for your own name again after a reconnect, and how often still.
+        let mut rename: Option<(Instant, u8)> = None;
+        let mut pending_rename: Option<Ticket> = None;
         let mut server_info_enabled = true;
         let mut last_voice = None;
         let mut last_whisper: Option<Instant> = None;
@@ -1726,8 +1761,8 @@ async fn run_connection(
         // old one goes: when the library says it dropped, or at once when we asked it to, before
         // anything else here can read a state that is no longer there.
         macro_rules! lose {
-            ($reason:expr) => {{
-                cause = Cause::of_loss($reason);
+            ($cause:expr) => {{
+                cause = $cause;
                 unstable = false;
                 streams.reset();
                 *flow.borrow_mut() = Flow::default();
@@ -1748,6 +1783,10 @@ async fn run_connection(
                 pending_info = None;
                 channel_polls = ChannelPolls::default();
                 pending_join = None;
+                join_password.clear();
+                watch.begin(crate::network::local_address(connection.get_server_address()));
+                rename = None;
+                pending_rename = None;
                 last_voice = None;
                 speakers.clear();
                 let network = traffic.reset_transport(Instant::now());
@@ -1794,7 +1833,7 @@ async fn run_connection(
                 Step::Command(Some(Command::Reconnect)) => {
                     connection.reconnect();
                     if connected && connection.get_state().is_err() {
-                        lose!(tsclientlib::TemporaryDisconnectReason::Requested);
+                        lose!(Cause::Requested);
                     }
                 },
                 Step::Command(Some(command)) => {
@@ -1822,6 +1861,7 @@ async fn run_connection(
                             if let Some(client) = state.clients.get(&state.own_client) {
                                 let handle = flow.borrow_mut().enqueue(client.client_move(ChannelId(id)).set_password(&password).to_packet(), Operation::Join)?;
                                 pending_join = Some((handle, id, Instant::now()));
+                                join_password = password;
                             }
                         },
                         Command::RefreshStreams => streams.refresh(&mut connection),
@@ -1955,7 +1995,15 @@ async fn run_connection(
                         let first_batch = !connected;
                         if !connected {
                             connected = true;
+                            if !been_connected {
+                                // Every voice packet passes this thread, so it runs ahead of
+                                // ordinary work like the audio thread does. Not before: the
+                                // server's puzzle can take a while.
+                                hub::prioritize_audio_thread();
+                            }
+                            rename = been_connected.then(|| (Instant::now() + Duration::from_secs(1), RENAMES));
                             been_connected = true;
+                            watch.begin(crate::network::local_address(connection.get_server_address()));
                             traffic.reset_transport(Instant::now());
                             last_usage = Instant::now();
                             server_info_enabled = true;
@@ -2081,7 +2129,7 @@ async fn run_connection(
                     },
                     StreamItem::IdentityLevelIncreasing(level) => { let _ = events.try_send(Event::Status(format!("Preparing server identity (security level {level})…"))); },
                     // One we asked for was handled when we asked.
-                    StreamItem::DisconnectedTemporarily(reason) => if connected { lose!(reason); },
+                    StreamItem::DisconnectedTemporarily(reason) => if connected { lose!(Cause::of_loss(reason)); },
                     StreamItem::NextReconnect { delay, failed } => {
                         if let Some(error) = &failed {
                             cause = Cause::of_attempt(error);
@@ -2153,8 +2201,20 @@ async fn run_connection(
                                     Err(_) => {},
                                 }
                             } else if streams.message_result(&mut connection, ticket, &reply.result) {
+                            } else if pending_rename == Some(ticket) {
+                                // Refused, the lost connection still holds it.
+                                pending_rename = None;
+                                rename = rename.filter(|_| reply.result.is_err());
                             } else if pending_join.is_some_and(|(pending, _, _)| pending == ticket) {
                                 let (_, id, _) = pending_join.take().unwrap();
+                                let password = std::mem::take(&mut join_password);
+                                if reply.result.is_ok() && !password.is_empty() {
+                                    let state = connection.get_state()?;
+                                    if state.clients.get(&state.own_client).is_some_and(|client| client.channel.0 == id) {
+                                        // A connection that drops comes back to this channel.
+                                        connection.remember_channel_password(ChannelId(id), password);
+                                    }
+                                }
                                 if let Err(error) = reply.result {
                                     if error.error == tsclientlib::TsError::ChannelAlreadyIn {
                                         // Being there is what the join was for.
@@ -2227,13 +2287,14 @@ async fn run_connection(
                 Step::Tick => {
                     if events.is_closed() { break; }
                     // A first connect that gets nowhere gives up; a dropped one doesn't.
-                    if !connected && !been_connected && deadline.elapsed() > Duration::from_secs(40) { return Err(anyhow::anyhow!("Connection timed out after 40 seconds.").context(Refusal::TimedOut)); }
+                    if !connected && !been_connected && !config.unattended && deadline.elapsed() > Duration::from_secs(40) { return Err(anyhow::anyhow!("Connection timed out after 40 seconds.").context(Refusal::TimedOut)); }
                     {
                         // A device going away is reported, never a reason to disconnect.
                         let trouble = audio.trouble();
                         if reported_trouble.as_ref() != Some(&trouble) && report_trouble(events, trouble.as_ref()) {
                             reported_trouble = Some(trouble);
                         }
+                        streams.publisher.set_voice_output(audio.output());
                         let can_send = connected && controls.capture_allowed() && connection.can_send_audio() && audio.is_active();
                         audio.set_can_send(can_send);
                         audio.set_silent(controls.desired.deafened || !connected);
@@ -2242,9 +2303,9 @@ async fn run_connection(
                         speakers.report(now, |talking| events.try_send(Event::Talking(talking)).is_ok());
                         let expired = flow.borrow_mut().expired(now);
                         for (ticket, operation) in expired {
-                            if controls.reply(ticket, false, false) {
-                                let _ = events.try_send(Event::Controls { confirmed: controls.confirmed, pending: false });
-                                let _ = events.try_send(Event::Warning { source: Source::Controls, detail: "The server did not acknowledge the mute/deafen update. Local audio protection remains applied.".into() });
+                            if controls.unanswered(ticket) {
+                                let _ = events.try_send(Event::Controls { confirmed: controls.confirmed, pending: true });
+                                let _ = events.try_send(Event::Warning { source: Source::Controls, detail: "The server did not acknowledge the mute/deafen update, so it is sent again. Local audio protection remains applied.".into() });
                             } else if let Some((_, wanted)) = subscription.filter(|(pending, _)| *pending == ticket) {
                                 subscription = None;
                                 subscribed = Some(wanted);
@@ -2255,6 +2316,8 @@ async fn run_connection(
                             } else if let Some(source) = requests.remove(&ticket) {
                                 let _ = events.try_send(Event::Warning { source, detail: format!("The server did not answer the {}.", operation.label()) });
                             } else if streams.timeout(&mut connection, ticket) {
+                            } else if pending_rename == Some(ticket) {
+                                pending_rename = None;
                             } else if pending_join.is_some_and(|(pending, _, _)| pending == ticket) {
                                 pending_join = None;
                                 let _ = events.try_send(Event::Warning { source: Source::Join, detail: "Channel join timed out. Try joining again.".into() });
@@ -2264,6 +2327,41 @@ async fn run_connection(
                                 else if channel_polls.disable(id, channel) { let _ = events.try_send(Event::ClientUsage { id: id.0, result: Err("Connection details timed out.") }); }
                             } else {
                                 tracing::debug!(operation = operation.label(), "Expired obsolete command");
+                            }
+                        }
+                        let address = connection.get_server_address();
+                        let local = || crate::network::local_address(address);
+                        if connected {
+                            // Packets that no longer reach the server: connect anew now, not when
+                            // half a minute without answers has made it certain.
+                            if let Ok(silence) = connection.get_server_silence()
+                                && let Some(change) = watch.connected(now, SystemTime::now(), silence, local) {
+                                tracing::warn!(target: "flexspeak::connection", ?change, silent_ms = silence.as_millis() as u64, "connecting anew");
+                                connection.reconnect();
+                                if connection.get_state().is_err() {
+                                    lose!(match change {
+                                        crate::network::Change::Address => Cause::NetworkChanged,
+                                        crate::network::Change::Woke => Cause::NoAnswer,
+                                    });
+                                    continue;
+                                }
+                            }
+                        } else if (been_connected || config.unattended) && watch.waiting(now, SystemTime::now(), local) {
+                            tracing::info!(target: "flexspeak::connection", "the network is back or another one; trying now");
+                            connection.reconnect();
+                        }
+                        if connected && pending_rename.is_none() && let Some((at, left)) = rename && now >= at {
+                            let state = connection.get_state()?;
+                            let own = state.clients.get(&state.own_client).map_or("", |client| client.name.as_str());
+                            if left == 0 || !numbered(own, &config.nickname) {
+                                rename = None;
+                            } else if state.clients.values().any(|client| client.name == config.nickname) {
+                                rename = Some((now + Duration::from_secs(1), left));
+                            } else {
+                                let command = state.client_update().set_name(&config.nickname);
+                                // No room among the commands is no reason to disconnect.
+                                pending_rename = flow.borrow_mut().enqueue(command.to_packet(), Operation::Rename).ok();
+                                rename = Some((now + Duration::from_secs(10), left - 1));
                             }
                         }
                         if connected && controls.needs_send(now) {
@@ -2287,6 +2385,7 @@ async fn run_connection(
                                 let network = traffic.sample(&stats.total_bytes, now);
                                 let mut quality = usage::connection_usage(stats, server_usage.as_ref(), last_voice, now);
                                 quality.server_silent_seconds = connection.get_server_silence().ok().map(|silence| silence.as_secs());
+                                audio.set_loss(quality.packet_loss_out);
                                 if quality.unstable() != unstable {
                                     unstable = quality.unstable();
                                     if unstable {
@@ -2437,17 +2536,22 @@ async fn run_loopback(
     Ok(())
 }
 
-/// Network-only check: never opens audio devices or transmits microphone audio.
+/// Network-only check: never opens audio devices or transmits microphone audio. It has an
+/// identity of its own, made up for the run, so the server never sees you twice while your
+/// client is connected. `RUST_LOG=tsproto=debug` prints every packet header.
 pub fn probe(address: &str) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
+            let identity = new_identity();
+            let started = Instant::now();
             let mut connection = Connection::build(address.to_owned())
                 .name("Flexspeak Check")
-                .identity(load_identity()?)
+                .identity(identity)
                 .input_muted(true)
                 .output_muted(true)
+                .log_udp_packets(true)
                 .connect()?;
             let result = tokio::time::timeout(Duration::from_secs(40), async {
                 loop {
@@ -2459,6 +2563,7 @@ pub fn probe(address: &str) -> Result<()> {
                                 continue;
                             };
                             println!("Connected to: {}", state.server);
+                            println!("Connected after: {} ms", started.elapsed().as_millis());
                             println!("Visible channels: {}", state.channels.len());
                             println!("Channel: {}", current.name);
                             println!("Probe is muted and deafened. No microphone was opened.");
@@ -2525,6 +2630,18 @@ mod tests {
             Cause::of_loss(tsclientlib::TemporaryDisconnectReason::Serverstop),
             Cause::ServerStopped
         );
+    }
+
+    #[test]
+    fn a_number_behind_the_name_is_the_servers_doing() {
+        assert!(numbered("Alex1", "Alex"));
+        assert!(numbered("Alex12", "Alex"));
+        assert!(!numbered("Alex", "Alex"));
+        // Another name, given by someone else, is left alone.
+        assert!(!numbered("Alexa", "Alex"));
+        assert!(!numbered("Sam1", "Alex"));
+        assert!(!numbered("", "Alex"));
+        assert!(!numbered("Alex 1", "Alex"));
     }
 
     #[test]
@@ -2928,6 +3045,8 @@ mod tests {
         // A bot sends music into a voice channel; a person never does.
         assert!(!evened_out(true, true, OpusMusic, voice_channel));
         assert!(!evened_out(true, true, OpusMusic, None));
+        assert!(music_bot(OpusMusic, voice_channel) && !music_bot(OpusVoice, voice_channel));
+        assert!(!music_bot(OpusMusic, Some(Codec::OpusMusic)));
         // In a music channel everyone sends the music codec.
         assert!(evened_out(true, true, OpusMusic, Some(Codec::OpusMusic)));
     }

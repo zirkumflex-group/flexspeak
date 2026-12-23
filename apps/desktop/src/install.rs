@@ -321,25 +321,16 @@ fn removal(exe: &Path, places: &Places) -> Option<Removal> {
     })
 }
 
-/// `--uninstall`, as Windows' Installed apps runs it: removes the shortcut and the entry, then
-/// the installed copy's files once this process has exited, and its folder if nothing else is
-/// left in it. Run from another copy (one still in Downloads, say), it removes the installed
-/// copy the same way and leaves the running one where it is. Settings and the identity stay.
-pub fn uninstall() -> anyhow::Result<()> {
-    if !cfg!(windows) {
-        anyhow::bail!(
-            "Uninstall Flexspeak with your package manager, or delete the app; settings stay."
-        );
-    }
-    // Only the files Flexspeak puts there are deleted (the updater's `.new` and `.old`, the
-    // installer's `.install`), and the folder only when that leaves it empty. The cleanup gets
-    // the folder through the environment and its script as -EncodedCommand, so no path or
-    // quote can change what it runs.
-    const SCRIPT: &str = r#"
+/// Only the files Flexspeak puts there are deleted (the updater's `.new` and `.old`, the
+/// installer's `.install`), and the folder only when that leaves it empty. The cleanup gets
+/// the folder through the environment and its script as -EncodedCommand, so no path or
+/// quote can change what it runs.
+pub(crate) const UNINSTALL: &str = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 Remove-Item -Path (Join-Path ([Environment]::GetFolderPath('Programs')) 'Flexspeak.lnk') -Force
 Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Flexspeak' -Recurse -Force
 Remove-Item -Path 'HKCU:\Software\Classes\AppUserModelId\io.venator.flexspeak' -Recurse -Force
+Remove-Item -Path 'HKCU:\Software\Classes\flexspeak-notice' -Recurse -Force
 if ($env:FLEXSPEAK_FOLDER) {
   $cleanup = {
     $ErrorActionPreference = 'SilentlyContinue'
@@ -353,6 +344,17 @@ if ($env:FLEXSPEAK_FOLDER) {
   Start-Process -WindowStyle Hidden -FilePath powershell.exe -ArgumentList @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)
 }
 "#;
+
+/// `--uninstall`, as Windows' Installed apps runs it: removes the shortcut and the entry, then
+/// the installed copy's files once this process has exited, and its folder if nothing else is
+/// left in it. Run from another copy (one still in Downloads, say), it removes the installed
+/// copy the same way and leaves the running one where it is. Settings and the identity stay.
+pub fn uninstall() -> anyhow::Result<()> {
+    if !cfg!(windows) {
+        anyhow::bail!(
+            "Uninstall Flexspeak with your package manager, or delete the app; settings stay."
+        );
+    }
     let exe = std::env::current_exe()?;
     let removal = removal(&exe, &Places::current());
     let (folder, wait) = match &removal {
@@ -363,7 +365,7 @@ if ($env:FLEXSPEAK_FOLDER) {
         None => (std::ffi::OsStr::new(""), "0"),
     };
     powershell(
-        SCRIPT,
+        UNINSTALL,
         &[
             ("FLEXSPEAK_FOLDER", folder),
             ("FLEXSPEAK_WAIT", wait.as_ref()),

@@ -13,6 +13,8 @@ pub struct Ticket(u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     Controls,
+    /// Your own name again, once the connection that was lost no longer holds it.
+    Rename,
     Subscribe,
     Join,
     Statistics,
@@ -39,6 +41,7 @@ impl Operation {
     pub fn label(self) -> &'static str {
         match self {
             Self::Controls => "mute/deafen update",
+            Self::Rename => "name change",
             Self::Subscribe => "channel subscription",
             Self::Join => "channel join",
             Self::Statistics => "connection statistics",
@@ -71,7 +74,7 @@ impl Operation {
     pub fn retried(self) -> bool {
         matches!(
             self,
-            Self::Controls | Self::Subscribe | Self::StreamCandidate
+            Self::Controls | Self::Rename | Self::Subscribe | Self::StreamCandidate
         ) || self.optional()
     }
     fn priority(self) -> u8 {
@@ -106,6 +109,7 @@ pub struct Flow {
     queue: VecDeque<Queued>,
     pending: HashMap<MessageHandle, Pending>,
     last_send: Option<Instant>,
+    last_control: Option<Instant>,
     last_optional: Option<Instant>,
     cooldown: Option<Instant>,
     backoff: u64,
@@ -121,6 +125,9 @@ const LIMIT: usize = 56;
 const CANDIDATE_ROOM: usize = 40;
 /// How long the server must stay content before the pace it slowed halves again.
 const EASE: Duration = Duration::from_secs(60);
+/// How often a mute or deafen may go out without waiting for its turn: enough for a person at
+/// the button, too little for one who keeps pressing it to look like flooding.
+const CONTROL_PACE: Duration = Duration::from_secs(1);
 impl Flow {
     pub fn enqueue(&mut self, command: OutCommand, operation: Operation) -> Result<Ticket> {
         let limit = if operation.priority() == 0 {
@@ -186,14 +193,23 @@ impl Flow {
             && self.optional_due(now)
     }
     fn next_ready(&self, now: Instant) -> Option<usize> {
-        if self.cooling_down(now)
-            || self.probe.is_some()
-            || self.pending.len() >= 8
-            || self.last_send.is_some_and(|at| {
-                now.saturating_duration_since(at) < Duration::from_millis(self.pace_ms.max(250))
-            })
-        {
+        if self.cooling_down(now) || self.probe.is_some() || self.pending.len() >= 8 {
             return None;
+        }
+        let pace = Duration::from_millis(self.pace_ms.max(250));
+        let within = |at: Option<Instant>, time| {
+            at.is_some_and(|at| now.saturating_duration_since(at) < time)
+        };
+        if within(self.last_send, pace) {
+            // Your voice waits for the server to confirm an unmute, so that one goes ahead of
+            // its turn.
+            return (!within(self.last_control, pace.max(CONTROL_PACE)))
+                .then(|| {
+                    self.queue
+                        .iter()
+                        .position(|item| item.operation == Operation::Controls)
+                })
+                .flatten();
         }
         self.queue
             .iter()
@@ -212,6 +228,9 @@ impl Flow {
             self.probe = Some(item.ticket);
         }
         self.last_send = Some(now);
+        if item.operation == Operation::Controls {
+            self.last_control = Some(now);
+        }
         if item.operation.optional() {
             self.last_optional = Some(now);
         }
@@ -325,8 +344,12 @@ pub struct Controls {
     pub confirmed: Option<AudioState>,
     pub pending: Option<(Ticket, AudioState)>,
     changed: Instant,
+    /// When the change may be sent.
+    due: Instant,
     blocked: bool,
 }
+/// Changes that follow each other this closely are toggling: only where it ends is sent.
+const TOGGLING: Duration = Duration::from_millis(150);
 impl Controls {
     pub fn new(now: Instant) -> Self {
         Self {
@@ -337,10 +360,15 @@ impl Controls {
             confirmed: None,
             pending: None,
             changed: now - Duration::from_secs(1),
+            due: now,
             blocked: false,
         }
     }
+    /// The first change goes out at once, as the microphone stays closed until the server has
+    /// confirmed it. Another one right behind it waits until no more follow.
     pub fn changed(&mut self, flow: &mut Flow, now: Instant) {
+        let toggling = now.saturating_duration_since(self.changed) < TOGGLING;
+        self.due = if toggling { now + TOGGLING } else { now };
         self.changed = now;
         self.blocked = false;
         if self.pending.is_some_and(|(ticket, _)| flow.cancel(ticket)) {
@@ -351,7 +379,7 @@ impl Controls {
         self.pending.is_none()
             && !self.blocked
             && self.confirmed != Some(self.desired)
-            && now.saturating_duration_since(self.changed) >= Duration::from_millis(150)
+            && now >= self.due
     }
     pub fn capture_allowed(&self) -> bool {
         !self.desired.muted && !self.desired.deafened && self.confirmed == Some(self.desired)
@@ -371,11 +399,20 @@ impl Controls {
         }
         true
     }
+    /// No answer came in time. The server may have taken it or not, so it is told once more.
+    pub fn unanswered(&mut self, ticket: Ticket) -> bool {
+        let ours = self.reply(ticket, false, true);
+        if ours {
+            self.confirmed = None;
+        }
+        ours
+    }
     pub fn reconnect(&mut self, now: Instant) {
         self.confirmed = None;
         self.pending = None;
         self.blocked = false;
         self.changed = now - Duration::from_secs(1);
+        self.due = now;
     }
 }
 
@@ -403,6 +440,7 @@ mod tests {
         let control = flow.enqueue(command(), Operation::Controls).unwrap();
         assert_eq!(flow.queue[flow.next_ready(now).unwrap()].ticket, control);
         flow.last_send = Some(now);
+        flow.last_control = Some(now);
         assert!(flow.next_ready(now + Duration::from_millis(249)).is_none());
         assert_eq!(flow.next_ready(now + Duration::from_millis(250)), Some(1));
         flow.cancel(control);
@@ -419,9 +457,81 @@ mod tests {
         assert!(flow.enqueue(command(), Operation::Controls).is_err());
     }
     #[test]
+    fn a_mute_goes_ahead_of_its_turn_once_a_second() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let mut flow = Flow::default();
+        flow.enqueue(command(), Operation::StreamSignal).unwrap();
+        flow.last_send = Some(now);
+        assert_eq!(flow.next_ready(now), None);
+        flow.enqueue(command(), Operation::Controls).unwrap();
+        assert_eq!(flow.next_ready(now), Some(1));
+        // Toggled again right after, it waits for its turn like the rest.
+        flow.last_control = Some(now);
+        assert_eq!(flow.next_ready(now + ms(100)), None);
+        assert_eq!(flow.next_ready(now + ms(250)), Some(1));
+        flow.last_send = Some(now + ms(900));
+        assert_eq!(flow.next_ready(now + ms(999)), None);
+        assert_eq!(flow.next_ready(now + ms(1000)), Some(1));
+        // Never while the server wants less of everything, or owes us eight answers.
+        flow.pace_ms = 2000;
+        assert_eq!(flow.next_ready(now + ms(1000)), None);
+        flow.pace_ms = 0;
+        flow.cooldown = Some(now + ms(5000));
+        assert_eq!(flow.next_ready(now + ms(1000)), None);
+        flow.cooldown = None;
+        for handle in 0..8 {
+            flow.pending.insert(
+                MessageHandle(handle),
+                Pending {
+                    ticket: Ticket(100),
+                    operation: Operation::StreamSignal,
+                    sent: now,
+                },
+            );
+        }
+        assert_eq!(flow.next_ready(now + ms(1000)), None);
+    }
+
+    /// Someone hammering the mute button sends no more than the pace every command keeps to.
+    #[test]
+    fn toggling_on_and_on_stays_within_the_pace() {
+        let start = Instant::now();
+        let mut flow = Flow::default();
+        let mut controls = Controls::new(start);
+        controls.confirmed = Some(controls.desired);
+        let mut sent = Vec::new();
+        for ms in (0..10_000).step_by(10) {
+            let now = start + Duration::from_millis(ms);
+            if ms % 160 == 0 {
+                controls.desired.muted = !controls.desired.muted;
+                controls.changed(&mut flow, now);
+            }
+            if controls.needs_send(now) {
+                let ticket = flow.enqueue(command(), Operation::Controls).unwrap();
+                controls.pending = Some((ticket, controls.desired));
+            }
+            if let Some(index) = flow.next_ready(now) {
+                let item = flow.queue.remove(index).unwrap();
+                flow.last_send = Some(now);
+                flow.last_control = Some(now);
+                sent.push(now);
+                // The server answers at once.
+                controls.reply(item.ticket, true, false);
+            }
+        }
+        assert!(sent.len() > 10);
+        assert!(
+            sent.windows(2)
+                .all(|two| two[1] - two[0] >= Duration::from_millis(250))
+        );
+    }
+
+    #[test]
     fn only_requests_flexspeak_resends_itself_count_as_retried() {
         for operation in [
             Operation::Controls,
+            Operation::Rename,
             Operation::Subscribe,
             Operation::Statistics,
             Operation::Discovery,
@@ -506,6 +616,28 @@ mod tests {
             "Flood feedback reduces the ongoing command rate"
         );
     }
+    /// The line was gone for longer than an answer is waited for, and came back.
+    #[test]
+    fn an_unmute_without_an_answer_is_sent_again() {
+        let now = Instant::now();
+        let mut flow = Flow::default();
+        let mut controls = Controls::new(now);
+        controls.confirmed = Some(controls.desired);
+        controls.desired.muted = false;
+        controls.changed(&mut flow, now);
+        controls.pending = Some((Ticket(1), controls.desired));
+        assert!(controls.unanswered(Ticket(1)));
+        assert!(!controls.capture_allowed());
+        assert!(controls.needs_send(now), "Nobody presses the button again");
+        // Muted again before that: the server may have taken the unmute, so it is told too.
+        let unmuted = std::mem::replace(&mut controls.desired.muted, true);
+        assert!(!unmuted && controls.needs_send(now));
+        controls.desired.muted = false;
+        controls.pending = Some((Ticket(2), controls.desired));
+        assert!(!controls.unanswered(Ticket(1)), "Only the latest counts");
+        controls.reply(Ticket(2), true, false);
+        assert!(controls.capture_allowed());
+    }
     #[test]
     fn returning_to_confirmed_state_cancels_unsent_toggles() {
         let now = Instant::now();
@@ -574,13 +706,20 @@ mod tests {
         controls.confirmed = Some(controls.desired);
         controls.desired.muted = false;
         controls.changed(&mut flow, now);
-        assert!(!controls.needs_send(now));
+        assert!(
+            controls.needs_send(now),
+            "The first change waits for nothing"
+        );
         assert!(!controls.capture_allowed());
         controls.pending = Some((Ticket(1), controls.desired));
         controls.desired.muted = true;
         controls.changed(&mut flow, now + Duration::from_millis(50));
         controls.reply(Ticket(1), true, false);
         assert!(!controls.capture_allowed());
+        assert!(
+            !controls.needs_send(now + Duration::from_millis(199)),
+            "One right behind it waits for more"
+        );
         assert!(controls.needs_send(now + Duration::from_millis(200)));
         controls.pending = Some((Ticket(2), controls.desired));
         controls.reply(Ticket(2), false, true);

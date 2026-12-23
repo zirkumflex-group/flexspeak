@@ -2,9 +2,10 @@ use anyhow::{Result, anyhow, ensure};
 use std::{ffi::c_void, ptr::NonNull};
 
 unsafe extern "C" {
-    fn flex_apm_create(echo: bool, gain: bool, noise: bool, level: i32) -> *mut c_void;
+    fn flex_apm_create(echo: bool, noise: bool, level: i32) -> *mut c_void;
+    fn flex_apm_create_gain(high_pass: bool, initial_db: f32) -> *mut c_void;
     fn flex_apm_destroy(processor: *mut c_void);
-    fn flex_apm_capture(processor: *mut c_void, pcm: *mut i16, delay_ms: i32) -> i32;
+    fn flex_apm_capture(processor: *mut c_void, pcm: *mut f32, delay_ms: i32) -> i32;
     fn flex_apm_render(processor: *mut c_void, pcm: *mut i16) -> i32;
     fn flex_apm_set_output_muted(processor: *mut c_void, muted: bool) -> i32;
     fn flex_apm_stats(processor: *mut c_void, out: *mut EchoStatsC) -> i32;
@@ -27,23 +28,31 @@ struct EchoStatsC {
     echo_out: [f64; 3],
 }
 
+/// Owns one native processor, used only by the voice worker.
 pub struct Apm(NonNull<c_void>);
 impl Apm {
-    pub fn new(settings: crate::audio_processing::Settings) -> Result<Self> {
-        // The pointer owns one native processor, used only by the voice worker.
-        let pointer = unsafe {
-            flex_apm_create(
-                settings.echo_cancellation,
-                settings.automatic_gain,
-                settings.noise_suppression,
-                settings.suppression_level as i32,
-            )
-        };
+    /// The high pass, with echo cancellation and WebRTC's own suppressor (at a level) as asked.
+    pub fn front(
+        echo: bool,
+        suppression: Option<crate::audio_processing::SuppressionLevel>,
+    ) -> Result<Self> {
+        let level = suppression.unwrap_or_default() as i32;
+        Self::own(unsafe { flex_apm_create(echo, suppression.is_some(), level) })
+    }
+
+    /// Automatic gain alone, starting at `initial_db`, after a high pass if nothing before it
+    /// has one.
+    pub fn gain(high_pass: bool, initial_db: f32) -> Result<Self> {
+        Self::own(unsafe { flex_apm_create_gain(high_pass, initial_db) })
+    }
+
+    fn own(pointer: *mut c_void) -> Result<Self> {
         Ok(Self(NonNull::new(pointer).ok_or_else(|| {
             anyhow!("Cannot initialize microphone processing")
         })?))
     }
-    pub fn capture(&mut self, pcm: &mut [i16; 480], delay: Option<i32>) -> Result<()> {
+
+    pub fn capture(&mut self, pcm: &mut [f32; 480], delay: Option<i32>) -> Result<()> {
         ensure!(
             delay.is_none_or(|value| (0..=500).contains(&value)),
             "Invalid echo delay"
@@ -217,15 +226,12 @@ mod tests {
     /// microphone. The processor starts muted, then after `muted_s` the output is used, and
     /// with `talk` someone speaks: syllables of shaped noise, unrelated to the music.
     fn simulate(muted_s: usize, music: f32, echo: f32, talk: bool) -> Run {
-        let settings = crate::audio_processing::Settings {
-            noise_suppression: talk,
-            suppression_level: crate::audio_processing::SuppressionLevel::Moderate,
-            automatic_gain: talk,
-            echo_cancellation: true,
-            typing_suppression: false,
-        };
-        let mut apm = Apm::new(settings).unwrap();
-        apm.set_output_muted(true).unwrap();
+        let level = crate::audio_processing::SuppressionLevel::Moderate;
+        let mut apm = Apm::front(true, talk.then_some(level)).unwrap();
+        let mut gain = talk.then(|| Apm::gain(false, 15.0).unwrap());
+        for apm in gain.iter_mut().chain([&mut apm]) {
+            apm.set_output_muted(true).unwrap();
+        }
         let (mut music_noise, mut voice_noise) = (Noise(0x1234_5678_9abc_def1), Noise(0x0fed_cba9));
         let (mut music_tone, mut voice_tone) =
             (Biquad::new(false, 3000.0), Biquad::new(false, 900.0));
@@ -242,10 +248,12 @@ mod tests {
         for block in 0..(muted_s + 12) * 100 {
             let open = block >= muted_s * 100;
             if block == muted_s * 100 {
-                apm.set_output_muted(false).unwrap();
+                for apm in gain.iter_mut().chain([&mut apm]) {
+                    apm.set_output_muted(false).unwrap();
+                }
             }
             let mut render = [0i16; 960];
-            let mut capture = [0i16; 480];
+            let mut capture = [0.0f32; 480];
             for i in 0..480 {
                 let t = (block * 480 + i) as f32 / 48_000.0;
                 let pitch = 220.0 * (1.0 + ((t * 0.5).floor() % 4.0) * 0.25);
@@ -262,13 +270,15 @@ mod tests {
                 } else {
                     0.00003 * voice_noise.next()
                 };
-                capture[i] = ((voice + heard) * 32767.0) as i16;
+                capture[i] = voice + heard;
             }
             apm.render(&mut render).unwrap();
             let raw = capture;
             apm.capture(&mut capture, Some(8)).unwrap();
-            for (x, y) in raw.iter().zip(&capture) {
-                let (x, y) = (f32::from(*x) / 32768.0, f32::from(*y) / 32768.0);
+            if let Some(gain) = &mut gain {
+                gain.capture(&mut capture, None).unwrap();
+            }
+            for (x, y) in raw.into_iter().zip(capture) {
                 energy[0] += f64::from(x * x);
                 energy[1] += f64::from(y * y);
                 if open {

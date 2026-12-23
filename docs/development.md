@@ -6,7 +6,7 @@ The root `Cargo.toml` is the workspace for `apps/desktop`, `packages/api` and th
 
 The toolchain is pinned in `rust-toolchain.toml`. Use `--locked`. The first build downloads the pinned protocol repository and its declarations submodule.
 
-libopus links statically. The binding finds an installed libopus through pkg-config where available, or builds its bundled copy with CMake. To choose an installed build, set `OPUS_LIB_DIR` to the directory that contains its `lib/` directory. The bundled fallback is older than current libopus. `.cargo/config.toml` sets what CMake 4 needs to build it. Release builds use the Opus version and checksum in `scripts/opus.json` instead (see [releases](releases.md#automation)).
+libopus links statically. The binding finds an installed libopus through pkg-config where available, or builds its bundled copy with CMake. To choose an installed build, set `OPUS_LIB_DIR` to the directory that contains its `lib/` directory. The bundled fallback is older than current libopus and fills in lost packets without a neural network. `.cargo/config.toml` sets what CMake 4 needs to build it. Release builds use the Opus version, checksum and options in `scripts/opus.json` instead (see [releases](releases.md#automation)). On Windows and macOS WebRTC brings an Opus of its own as well, and the linker would take that one for everything; `apps/desktop/build.rs` puts the one in `OPUS_LIB_DIR` first. The log's `session start` line names the version that runs (`opus`).
 
 On macOS, `sh scripts/macos-app.sh` builds `dist/Flexspeak.app`, ad-hoc signed with the microphone usage description, so permission prompts belong to the app rather than the terminal. Pass `debug` for a faster development build. CPAL needs macOS 14.2 or later.
 
@@ -36,7 +36,7 @@ cargo run --locked -- --identity-path
 cargo run --locked -- --settings-path
 ```
 
-`--probe` connects muted and deafened, reports server state, then disconnects. It never opens a microphone or plays audio. Every run of the client writes a log; `AGENTS.md` describes where and what it holds. `RUST_LOG=flexspeak=debug,tsclientlib=debug` adds connection detail; don't share logs that contain private server details.
+`--probe` connects muted and deafened under an identity made for the occasion, reports server state and how long connecting took, then disconnects. It never opens a microphone or plays audio. With `RUST_LOG=tsproto=debug` it also lists every packet of the connection by type and number. Every run of the client writes a log; `AGENTS.md` describes where and what it holds. `RUST_LOG=flexspeak=debug,tsclientlib=debug` adds connection detail; don't share logs that contain private server details.
 
 ## Previews
 
@@ -55,11 +55,14 @@ In `apps/desktop/src/`:
 - `main.rs`: the command line, the app state and its messages.
 - `ui/`: the Rune interface, one file per view (`home.rs` for the title bar and the sidebar, `streams.rs` for the stage, `log.rs` for the server log at the sidebar's foot, `connection.rs` for the title bar's connection reading, `chat.rs` for the chat over the stage's corner, `settings.rs`, `statistics.rs`, `onboarding.rs`, …; `monster.rs` for the Monster page, with a file per part of it in `monster/`), with tokens in `theme.rs`, shared building blocks in `widgets.rs` and preview scenes in `scenes.rs`. See the [design system](design-system.md).
 - `client.rs`: the connection worker for one server, channel state, identity storage and the muted network probe.
+- `network.rs`, `pacing.rs`: noticing a new network or a wake from sleep and marking voice packets for the Wi-Fi's voice class (Windows); how fast a file sent in chat may go up beside a call.
 - `hub.rs`, `audio.rs`, `audio_processing.rs`, `transmission.rs`, `native_audio.rs`: shared audio devices, callback queues, Opus, resampling and playback, WebRTC processing and the transmission gate. `apps/desktop/native/audio.cpp` is the C interface to WebRTC's audio processing.
-- `streaming/`: watching and sharing streams over WebRTC (see [streaming](streaming.md)).
+- `leveler.rs`, `voice_memory.rs`, `voice_levels.rs`: evening out voices and streams, the file that remembers people's levels, and the log's `levels` line.
+- `streaming/`: watching and sharing streams over WebRTC (see [streaming](streaming.md)). `sdp.rs` has the edits to the session descriptions, `pace.rs` what a share sends when and to whom, both without a connection so their tests run anywhere.
 - `command_flow.rs`, `alerts.rs`: paced server commands and the notices (see [error handling](error-handling.md)).
 - `usage.rs`, `memory.rs`, `profiler.rs`, `connection_charts.rs`: process and connection metrics, allocation accounting and traces (see [statistics](statistics.md)).
-- `settings.rs`, `settings_sync.rs`, `shortcuts.rs`, `onboarding.rs`, `ts6_import.rs`: the settings file, sync through the backend, global shortcuts and setup.
+- `settings.rs`, `settings_writer.rs`, `settings_sync.rs`, `shortcuts.rs`, `push_to_talk.rs`, `onboarding.rs`, `ts6_import.rs`: the settings file, the thread that writes it, sync through the backend, global shortcuts, the push-to-talk key on Windows (raw input), and setup.
+- `notify.rs`, `tray.rs`: system notifications with what a click on one opens, and the tray icon. Windows keeps two entries for them under `HKCU\Software\Classes`: `AppUserModelId\io.venator.flexspeak` for the name on a notification, and `flexspeak-notice` for the link a click opens. Both are written with the first notification of a run and removed by `--uninstall`.
 - `chat.rs`, `chat_store.rs`, `chat_share.rs`, `chat_files.rs`, `folder_zip.rs`, `chat_preview.rs`: the conversations, their file on this computer, the channel history shared through the backend, the files sent in chat by way of Zirkumflex Files, the zipping of folders sent there (its `times_a_folder` test measures it), and the previews and downloads of files sent to you (drawn by `ui/file_card.rs`).
 - `diagnostics.rs`, `memory_log.rs`: the log file.
 - `updater.rs`, `install.rs`, `changelog.rs`, `resume.rs`: in-app updates and self-install (see [releases](releases.md)).

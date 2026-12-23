@@ -8,7 +8,7 @@ use rune_kit::{Kit, Menu, MenuItem, Placement, context_menu};
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{
     Variant, button, card, divider, faint, heading, icon_button, icon_button_with, lead, lit_dot,
-    meter, muted, pulse, scroll_page, struck, vertical_divider,
+    live_meter, muted, pulse, scroll_page, struck, vertical_divider,
 };
 use super::{
     ServersMenu, chat, connection, dispatch, icons, log, members, monster, send, statistics,
@@ -253,7 +253,7 @@ fn home(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> E
 
 /// How long a connected server has answered nothing and how bad that is, once it is long enough
 /// to say so.
-fn unstable(s: &App) -> Option<(u64, usage::Health)> {
+pub(super) fn unstable(s: &App) -> Option<(u64, usage::Health)> {
     let session = s.server();
     let quality = session.connection_usage;
     if !session.connected {
@@ -346,7 +346,11 @@ fn reconnecting_window(s: &App, t: &Theme, window: El) -> El {
         .child(
             muted(
                 t,
-                reconnect_detail(session.outage.map(|outage| outage.cause), wait),
+                reconnect_detail(
+                    session.outage.map(|outage| outage.cause),
+                    wait,
+                    "reconnecting…",
+                ),
             )
             .grow(1.0)
             .min_w(0.0),
@@ -357,7 +361,7 @@ fn reconnecting_window(s: &App, t: &Theme, window: El) -> El {
             "Try Now",
             None,
             Variant::Secondary,
-            (wait.is_some() && !session.stopping).then_some(Message::Reconnect),
+            (!session.stopping).then_some(Message::Reconnect),
         ))
         .child(button(
             t,
@@ -388,14 +392,19 @@ fn reconnecting_window(s: &App, t: &Theme, window: El) -> El {
 }
 
 /// What the reconnecting strip says after "Connection lost": why it isn't back yet, then when it
-/// is tried next, in whole seconds rounded up so it never reads 0 while it still waits.
-fn reconnect_detail(cause: Option<client::Cause>, wait: Option<std::time::Duration>) -> String {
+/// is tried next, in whole seconds rounded up so it never reads 0 while it still waits. `trying`
+/// stands there while an attempt is under way.
+fn reconnect_detail(
+    cause: Option<client::Cause>,
+    wait: Option<std::time::Duration>,
+    trying: &str,
+) -> String {
     let next = match wait {
         Some(wait) => {
             let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
             format!("trying again in {seconds} s")
         }
-        None => "reconnecting…".to_owned(),
+        None => trying.to_owned(),
     };
     match cause {
         // Asked for, there is nothing to explain.
@@ -472,9 +481,15 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
         // Only while something is under way: idle, the buttons say all there is.
         let mut status = row().w_full().px(8.0).gap(8.0).center_y();
         if !s.server().stopping {
-            status = status.child(pulse(if s.loopback { t.live } else { t.accent }));
+            status = status.child(if s.loopback {
+                pulse(t.live)
+            } else {
+                attempt_dot(s.server(), t)
+            });
         }
-        status = status.child(muted(t, s.server().status.clone()).grow(1.0));
+        status = status
+            .child(muted(t, connect_status(s.server())).grow(1.0).min_w(0.0))
+            .children(try_now(s.server(), t));
         if busy && s.loopback {
             status = status.child(button(
                 t,
@@ -1084,7 +1099,45 @@ fn server_name(s: &App, t: &Theme, k: &Kit, name: String) -> El {
         .max_w(360.0)
 }
 
-/// The main pane while the server on screen is still connecting or reconnecting.
+/// What a server that isn't connected yet is doing. One that connects by itself, at sign-in or
+/// after an update, says why it isn't there yet and when it is tried next.
+fn connect_status(session: &crate::ServerSession) -> String {
+    match session.outage.filter(|_| !session.stopping) {
+        Some(outage) => reconnect_detail(
+            Some(outage.cause),
+            session.retry_in(Instant::now()),
+            "trying again…",
+        ),
+        None => session.status.clone(),
+    }
+}
+
+/// It pulses only while an attempt is under way, as the reconnecting strip's does.
+fn attempt_dot(session: &crate::ServerSession, t: &Theme) -> El {
+    if session.retry_in(Instant::now()).is_some() {
+        lit_dot(t.fair)
+    } else if session.outage.is_some() {
+        pulse(t.fair)
+    } else {
+        pulse(t.accent)
+    }
+}
+
+/// Makes the next attempt of a server that keeps trying now.
+fn try_now(session: &crate::ServerSession, t: &Theme) -> Option<El> {
+    (session.outage.is_some() && !session.stopping).then(|| {
+        button(
+            t,
+            "reconnect-now",
+            "Try Now",
+            None,
+            Variant::Secondary,
+            Some(Message::Reconnect),
+        )
+    })
+}
+
+/// The main pane while the server on screen is still connecting.
 fn connecting_pane(s: &App, t: &Theme) -> El {
     let session = s.server();
     col()
@@ -1100,21 +1153,27 @@ fn connecting_pane(s: &App, t: &Theme) -> El {
             row()
                 .gap(8.0)
                 .center_y()
-                .child(pulse(t.accent))
-                .child(muted(t, session.status.clone())),
+                .child(attempt_dot(session, t))
+                .child(muted(t, connect_status(session))),
         )
-        .child(button(
-            t,
-            "cancel-connecting",
-            if session.stopping {
-                "Stopping…"
-            } else {
-                "Cancel"
-            },
-            Some(&icons::DISCONNECT),
-            Variant::Secondary,
-            (!session.stopping).then_some(Message::Stop),
-        ))
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .children(try_now(session, t))
+                .child(button(
+                    t,
+                    "cancel-connecting",
+                    if session.stopping {
+                        "Stopping…"
+                    } else {
+                        "Cancel"
+                    },
+                    Some(&icons::DISCONNECT),
+                    Variant::Secondary,
+                    (!session.stopping).then_some(Message::Stop),
+                )),
+        )
 }
 
 /// The sidebar, always `size::SIDEBAR` wide: the channels and who is in them, then the log, then
@@ -1270,12 +1329,10 @@ fn voice_controls(s: &App, t: &Theme, k: &Kit) -> El {
     if s.server().streaming.sharing.active() {
         panel = panel.child(streams::live_bar(s, t, k));
     }
-    panel.children(share_row(s, t)).child(controls).child(meter(
-        t,
-        "mic-level",
-        s.microphone_meter_level(),
-        t.good,
-    ))
+    panel
+        .children(share_row(s, t))
+        .child(controls)
+        .child(live_meter(t, "mic-level", s.microphone_meter(), t.good))
 }
 
 /// The hairline over your controls, while the log stands open above them.

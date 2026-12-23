@@ -79,12 +79,6 @@ impl PacketCodec {
 			|| in_recv_win
 		{
 			if !packet.header().flags().contains(Flags::UNENCRYPTED) {
-				if p_type == PacketType::Ack && id == 1 && con.is_client {
-					// This is the ack packet for the clientinit, we take the
-					// initserver as ack instead.
-					return Ok(());
-				}
-
 				// The content is decrypted in place in packet_data. A failed
 				// attempt leaves it untouched, so the real key can follow the
 				// fake one.
@@ -106,7 +100,11 @@ impl PacketCodec {
 							Err(Error::WrongMac { p_type, generation_id: gen_id, packet_id: id })
 						}
 					}) {
-						con.stream_items.push_back(StreamItem::Error(e));
+						// Ack 1 is the answer to clientek. initserver confirms that one as
+						// well, so an ack that can't be read is no problem.
+						if !(p_type == PacketType::Ack && id == 1 && con.is_client) {
+							con.stream_items.push_back(StreamItem::Error(e));
+						}
 						return Ok(());
 					}
 				} else if let Some(params) = &mut con.params {
@@ -161,7 +159,9 @@ impl PacketCodec {
 								} else if con.is_client
 									&& c.data().packet().content().starts_with(b"initserver ")
 								{
-									// initserver acks clientinit
+									// initserver acks clientinit, and clientek, without which
+									// the server could not have read it
+									Resender::ack_packet(con, cx, PacketType::Command, 1);
 									Resender::ack_packet(con, cx, PacketType::Command, 2);
 								} else if !con.is_client
 									&& c.data().packet().content().starts_with(b"clientek ")

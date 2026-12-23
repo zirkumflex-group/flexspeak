@@ -64,4 +64,21 @@ fn main() {
         "cargo:rustc-link-search=native={}",
         directory.join("lib").display()
     );
+    // WebRTC brings an Opus of its own, and once that is in the program the linker doesn't look
+    // at another. The one chosen here, as every release does, is therefore linked whole and
+    // before any crate, and WebRTC uses it as well. Under a name of its own, so that no other
+    // opus.lib on the search path is taken for it.
+    println!("cargo:rerun-if-env-changed=OPUS_LIB_DIR");
+    if let Some(chosen) = std::env::var_os("OPUS_LIB_DIR").map(std::path::PathBuf::from) {
+        let (from, to) = match target.as_str() {
+            "windows" => ("opus.lib", "flexspeak_opus.lib"),
+            _ => ("libopus.a", "libflexspeak_opus.a"),
+        };
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let from = chosen.join("lib").join(from);
+        println!("cargo:rerun-if-changed={}", from.display());
+        std::fs::copy(from, out.join(to)).expect("copy the Opus library in OPUS_LIB_DIR");
+        println!("cargo:rustc-link-search=native={}", out.display());
+        println!("cargo:rustc-link-lib=static:+whole-archive=flexspeak_opus");
+    }
 }

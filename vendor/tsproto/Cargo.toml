@@ -45,5 +45,5 @@ quicklz = "0.3"
 [dev-dependencies]
 anyhow = "1"
 once_cell = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "signal", "test-util"] }
 tracing-subscriber = "0.3"

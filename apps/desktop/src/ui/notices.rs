@@ -37,9 +37,15 @@ pub fn over_settings() -> El {
 pub fn stack(s: &App, t: &Theme, k: &Kit) -> Option<El> {
     let update = super::updates::notice(s, t, k);
     let message = super::chat::toast(s, t);
+    let microphone = microphone_on(s, t).or_else(|| muted_talk(s, t));
     let caffeine = caffeine_low(s, t);
     let visible = s.alerts.visible();
-    if update.is_none() && message.is_none() && caffeine.is_none() && visible.is_empty() {
+    if update.is_none()
+        && message.is_none()
+        && microphone.is_none()
+        && caffeine.is_none()
+        && visible.is_empty()
+    {
         return None;
     }
     let hidden = visible.len().saturating_sub(SHOWN);
@@ -49,6 +55,7 @@ pub fn stack(s: &App, t: &Theme, k: &Kit) -> Option<El> {
         .gap(8.0)
         .children(update)
         .children(message)
+        .children(microphone)
         .children(caffeine)
         .children(
             visible
@@ -142,6 +149,75 @@ pub fn top(
                 .mt(-4.0)
                 .mr(-6.0),
         )
+}
+
+/// You connected with the microphone on. In the red of what is live, since people hear you.
+fn microphone_on(s: &App, t: &Theme) -> Option<El> {
+    s.ui.mic_open
+        .filter(|(id, _)| s.active == Some(*id) && s.microphone_open())?;
+    let title = "Your microphone is on";
+    let detail = format!("People on {} can hear you.", s.server().title());
+    Some(
+        card(t, "notice-mic-on", title)
+            .child(top(
+                t,
+                &icons::MIC,
+                t.live,
+                title,
+                detail,
+                "notice-mic-on-close",
+                Some(Message::MicNoticeClose),
+            ))
+            .child(row().w_full().justify_end().child(button(
+                t,
+                "notice-mic-on-mute",
+                "Mute",
+                Some(&icons::MIC_OFF),
+                Variant::Primary,
+                Some(Message::Mute),
+            ))),
+    )
+}
+
+/// You talked while muted.
+fn muted_talk(s: &App, t: &Theme) -> Option<El> {
+    s.ui.muted_talk
+        .filter(|_| s.live() && s.server().muted && !s.server().deafened)?;
+    let title = "You're muted";
+    Some(
+        card(t, "notice-muted-talk", title)
+            .child(top(
+                t,
+                &icons::MIC_OFF,
+                t.accent,
+                title,
+                "Nobody hears what you say.",
+                "notice-muted-talk-close",
+                Some(Message::MicNoticeClose),
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .gap(size::GAP)
+                    .justify_end()
+                    .child(button(
+                        t,
+                        "notice-muted-talk-never",
+                        "Don't Show Again",
+                        None,
+                        Variant::Ghost,
+                        Some(Message::MutedNotice(false)),
+                    ))
+                    .child(button(
+                        t,
+                        "notice-muted-talk-unmute",
+                        "Unmute",
+                        Some(&icons::MIC),
+                        Variant::Primary,
+                        Some(Message::Mute),
+                    )),
+            ),
+    )
 }
 
 /// Your caffeine has fallen under the level set on the Monster page. Not a problem of the

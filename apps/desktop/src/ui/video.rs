@@ -167,8 +167,36 @@ struct Placement {
     uniform: gpu::Buffer,
     group: gpu::BindGroup,
 }
+/// What `video.wgsl` reads: three planes, the placement and a sampler for its gathers.
+fn bindings(device: &gpu::Device) -> gpu::BindGroupLayout {
+    let entries: Vec<_> = (0..5)
+        .map(|binding| gpu::BindGroupLayoutEntry {
+            binding,
+            visibility: gpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: match binding {
+                3 => gpu::BindingType::Buffer {
+                    ty: gpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                4 => gpu::BindingType::Sampler(gpu::SamplerBindingType::NonFiltering),
+                _ => gpu::BindingType::Texture {
+                    sample_type: gpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: gpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            },
+            count: None,
+        })
+        .collect();
+    device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
+        label: Some("I420"),
+        entries: &entries,
+    })
+}
 struct Gpu {
     layout: gpu::BindGroupLayout,
+    nearest: gpu::Sampler,
     shader: gpu::ShaderModule,
     pipelines: Vec<(gpu::TextureFormat, gpu::RenderPipeline)>,
     pictures: [Option<Picture>; SLOTS],
@@ -239,32 +267,7 @@ impl Videos {
         let key = f.device_key();
         if self.gpu.as_ref().is_none_or(|(k, _)| *k != key) {
             tracing::info!(gpu = rune::describe_gpu(f.device), "video drawn on");
-            let entries: Vec<_> = (0..4)
-                .map(|binding| gpu::BindGroupLayoutEntry {
-                    binding,
-                    visibility: gpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: if binding == 3 {
-                        gpu::BindingType::Buffer {
-                            ty: gpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        }
-                    } else {
-                        gpu::BindingType::Texture {
-                            sample_type: gpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: gpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        }
-                    },
-                    count: None,
-                })
-                .collect();
-            let layout = f
-                .device
-                .create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
-                    label: Some("I420"),
-                    entries: &entries,
-                });
+            let layout = bindings(f.device);
             let shader = f.device.create_shader_module(gpu::ShaderModuleDescriptor {
                 label: Some("I420 BT.601 limited"),
                 source: gpu::ShaderSource::Wgsl(
@@ -276,10 +279,16 @@ impl Videos {
                     .into(),
                 ),
             });
+            // Past the edge of a picture its last pixels go on, as they do for `textureLoad`.
+            let nearest = f.device.create_sampler(&gpu::SamplerDescriptor {
+                label: Some("Video plane"),
+                ..Default::default()
+            });
             self.gpu = Some((
                 key,
                 Gpu {
                     layout,
+                    nearest,
                     shader,
                     pipelines: Vec::new(),
                     pictures: std::array::from_fn(|_| None),
@@ -492,6 +501,10 @@ impl Videos {
                             binding: 3,
                             resource: uniform.as_entire_binding(),
                         },
+                        gpu::BindGroupEntry {
+                            binding: 4,
+                            resource: gpu::BindingResource::Sampler(&gpu.nearest),
+                        },
                     ],
                 });
                 *placement = Some(Placement {
@@ -519,6 +532,282 @@ impl Videos {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::render::Gpu as Device;
+
+    /// What `video.wgsl` makes of an I420 picture drawn over a whole target of `size`, as RGBA,
+    /// and the milliseconds the GPU took for each of `frames`.
+    fn drawn(
+        gpu: &Device,
+        planes: [&[u8]; 3],
+        picture: (u32, u32),
+        size: (u32, u32),
+        frames: usize,
+    ) -> (Vec<u8>, Vec<f64>) {
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let layout = Layout {
+            size: picture,
+            nv12: false,
+        };
+        let shader = device.create_shader_module(gpu::ShaderModuleDescriptor {
+            label: None,
+            source: gpu::ShaderSource::Wgsl(
+                format!(
+                    "{}\n{}",
+                    rune::render::CLIP_WGSL,
+                    include_str!("video.wgsl")
+                )
+                .into(),
+            ),
+        });
+        let format = gpu::TextureFormat::Rgba8Unorm;
+        let bindings = bindings(device);
+        let planned = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&bindings)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&planned),
+            vertex: gpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: gpu::PrimitiveState {
+                topology: gpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(gpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(format.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let views = [0, 1, 2].map(|n| {
+            let texture = device.create_texture(&gpu::TextureDescriptor {
+                label: None,
+                size: layout.extent(n),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: gpu::TextureDimension::D2,
+                format: layout.format(n),
+                usage: gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                texture.as_image_copy(),
+                planes[n],
+                gpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(layout.row(n)),
+                    rows_per_image: None,
+                },
+                layout.extent(n),
+            );
+            texture.create_view(&Default::default())
+        });
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let mut placement = vec![0.0, 0.0, w, h, 0.0, 0.0, w, h];
+        placement.extend([0.0; 4]);
+        placement.extend([w, h, 0.0, 0.0, picture.0 as f32, picture.1 as f32, 0.0, 1.0]);
+        placement.extend([1.0, 0.0, 0.0, 0.0]);
+        let placement: Vec<u8> = placement
+            .iter()
+            .flat_map(|v: &f32| v.to_ne_bytes())
+            .collect();
+        assert_eq!(placement.len(), PLACEMENT_BYTES);
+        let uniform = device.create_buffer_init(&gpu::util::BufferInitDescriptor {
+            label: None,
+            contents: &placement,
+            usage: gpu::BufferUsages::UNIFORM,
+        });
+        let nearest = device.create_sampler(&gpu::SamplerDescriptor::default());
+        let view = gpu::BindingResource::TextureView;
+        let resources = [
+            view(&views[0]),
+            view(&views[1]),
+            view(&views[2]),
+            uniform.as_entire_binding(),
+            gpu::BindingResource::Sampler(&nearest),
+        ];
+        let entries: Vec<_> = (0..)
+            .zip(resources)
+            .map(|(binding, resource)| gpu::BindGroupEntry { binding, resource })
+            .collect();
+        let group = device.create_bind_group(&gpu::BindGroupDescriptor {
+            label: None,
+            layout: &bindings,
+            entries: &entries,
+        });
+        let target = device.create_texture(&gpu::TextureDescriptor {
+            label: None,
+            size: gpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: gpu::TextureDimension::D2,
+            format,
+            usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let shown = target.create_view(&Default::default());
+        let buffer = |size, usage| {
+            device.create_buffer(&gpu::BufferDescriptor {
+                label: None,
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let pitch = (size.0 * 4).next_multiple_of(gpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let read = gpu::BufferUsages::MAP_READ | gpu::BufferUsages::COPY_DST;
+        let pixels = buffer(u64::from(pitch * size.1), read);
+        let times = buffer(16, read);
+        let resolved = buffer(
+            16,
+            gpu::BufferUsages::QUERY_RESOLVE | gpu::BufferUsages::COPY_SRC,
+        );
+        let stamps = device.create_query_set(&gpu::QuerySetDescriptor {
+            label: None,
+            ty: gpu::QueryType::Timestamp,
+            count: 2,
+        });
+        let bytes = |buffer: &gpu::Buffer| {
+            buffer.map_async(gpu::MapMode::Read, .., |mapped| mapped.unwrap());
+            device.poll(gpu::PollType::wait_indefinitely()).unwrap();
+            let bytes = buffer.get_mapped_range(..).unwrap().to_vec();
+            buffer.unmap();
+            bytes
+        };
+        let mut took = Vec::new();
+        for _ in 0..frames {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(gpu::RenderPassColorAttachment {
+                    view: &shown,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Default::default(),
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: Some(gpu::RenderPassTimestampWrites {
+                    query_set: &stamps,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: Some(1),
+                }),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..4, 0..1);
+            drop(pass);
+            encoder.resolve_query_set(&stamps, 0..2, &resolved, 0);
+            encoder.copy_buffer_to_buffer(&resolved, 0, &times, 0, 16);
+            queue.submit([encoder.finish()]);
+            let ticks = bytes(&times);
+            let ticks = ticks.as_chunks::<8>().0;
+            let [from, to] = [0, 1].map(|n| u64::from_ne_bytes(ticks[n]));
+            took.push((to - from) as f64 * f64::from(queue.get_timestamp_period()) / 1e6);
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            gpu::TexelCopyBufferInfo {
+                buffer: &pixels,
+                layout: gpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: None,
+                },
+            },
+            target.size(),
+        );
+        queue.submit([encoder.finish()]);
+        let rows = bytes(&pixels);
+        let rows = rows.chunks(pitch as usize);
+        let rgba = rows.flat_map(|row| &row[..size.0 as usize * 4]).copied();
+        (rgba.collect(), took)
+    }
+
+    /// Enlarging sharpens edges without a halo, changes no colour, and stays cheap. Set
+    /// `WGPU_ADAPTER_NAME` to measure another GPU than the one that drives the display.
+    #[test]
+    #[ignore = "Draws on the GPU"]
+    fn an_enlarged_picture_is_crisp_true_and_cheap() {
+        let wanted = gpu::Features::TIMESTAMP_QUERY;
+        let gpu = Device::try_with_features(Device::instance(), None, wanted).unwrap();
+        println!("{}", rune::describe_gpu(&gpu.device));
+        gpu::register_wgsl_compiler();
+        gpu.device
+            .on_uncaptured_error(Arc::new(|error: gpu::Error| panic!("{error}")));
+
+        // Squares of 16 pixels in every brightness, each with colours of its own.
+        let (w, h) = (256_usize, 256_usize);
+        let square = |x: usize, y: usize, size: usize| (y / size) * (w / 16) + x / size;
+        let y: Vec<u8> = (0..w * h).map(|n| square(n % w, n / w, 16) as u8).collect();
+        let half = w / 2;
+        let colour = |times: usize| -> Vec<u8> {
+            let place = |n| square(n % half, n / half, 8);
+            (0..half * half)
+                .map(|n| (place(n) * times % 256) as u8)
+                .collect()
+        };
+        let (cb, cr) = (colour(37), colour(101));
+        let picture = (w as u32, h as u32);
+        let at = |pixels: &[u8], width: usize, x: usize, y: usize| -> [u8; 3] {
+            let at = (y * width + x) * 4;
+            [pixels[at], pixels[at + 1], pixels[at + 2]]
+        };
+        let (same, _) = drawn(&gpu, [&y, &cb, &cr], picture, picture, 1);
+        let (large, _) = drawn(&gpu, [&y, &cb, &cr], picture, (640, 640), 1);
+        for (x, y) in (0..16).flat_map(|y| (0..16).map(move |x| (x, y))) {
+            let large = at(&large, 640, x * 40 + 20, y * 40 + 20);
+            let same = at(&same, w, x * 16 + 8, y * 16 + 8);
+            assert!(
+                (0..3).all(|n| large[n].abs_diff(same[n]) <= 1),
+                "square {x} {y} keeps its colour: {large:?}, not {same:?}"
+            );
+        }
+
+        // A black and white edge, twice the size: linear filtering would go a quarter of the way
+        // on the dark side of it, and three on the other.
+        let grey = vec![128; half * half];
+        let y: Vec<u8> = (0..w * h)
+            .map(|n| if n % w < 128 { 16 } else { 235 })
+            .collect();
+        let (edge, _) = drawn(&gpu, [&y, &grey, &grey], picture, (512, 512), 1);
+        let row: Vec<u8> = (250..262).map(|x| at(&edge, 512, x, 100)[0]).collect();
+        println!("{row:?}");
+        assert!(row.is_sorted(), "no halo: {row:?}");
+        assert!(
+            row[4] == 0 && row[7] == 255,
+            "none beyond the pixels beside it"
+        );
+        assert!(row[5] < 56 && row[6] > 199, "{row:?}");
+
+        // 1080p on a 4K screen.
+        let picture = (1920, 1080);
+        let noise: Vec<u8> = (0..1920 * 1080u32)
+            .map(|n| (n.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let colour = &noise[..960 * 540];
+        let (_, mut took) = drawn(&gpu, [&noise, colour, colour], picture, (3840, 2160), 100);
+        took.sort_by(f64::total_cmp);
+        println!("1080p on 4K: {:.3} ms, {:.3} at worst", took[50], took[99]);
+        assert!(took[50] < 8.0, "{} ms", took[50]);
+    }
 
     /// Every plane has to start where Direct3D 12 can copy a texture from, whatever the size,
     /// and its rows must not reach into the next one.

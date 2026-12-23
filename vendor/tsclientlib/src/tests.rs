@@ -140,7 +140,7 @@ fn ladder(start: usize, steps: usize) -> Vec<u64> {
 }
 
 #[test]
-fn reconnect_waits_less_when_our_own_network_refused() {
+fn reconnect_waits_longest_for_a_server_that_shut_down() {
 	use std::time::Duration;
 	let network = crate::first_reconnect_step(
 		crate::TemporaryDisconnectReason::Network(std::io::ErrorKind::Other),
@@ -149,42 +149,242 @@ fn reconnect_waits_less_when_our_own_network_refused() {
 	assert_eq!(crate::reconnect_delay(network), Duration::from_secs(1));
 	assert_eq!(ladder(network, 6), [1, 2, 5, 10, 10, 10]);
 
-	// The server not answering or shutting down keeps the old 10 seconds.
-	for reason in [
-		crate::TemporaryDisconnectReason::Timeout("ping"),
-		crate::TemporaryDisconnectReason::Serverstop,
-	] {
-		assert_eq!(
-			crate::reconnect_delay(crate::first_reconnect_step(reason, None)),
-			Duration::from_secs(10)
-		);
-	}
+	// A timeout came after half a minute without an answer, which was wait enough.
+	let timeout =
+		crate::first_reconnect_step(crate::TemporaryDisconnectReason::Timeout("ping"), None);
+	assert_eq!(crate::reconnect_delay(timeout), Duration::from_secs(1));
+	// A server that just shut down gets 10 seconds to come back.
+	let stopped = crate::first_reconnect_step(crate::TemporaryDisconnectReason::Serverstop, None);
+	assert_eq!(crate::reconnect_delay(stopped), Duration::from_secs(10));
 }
 
 #[test]
-fn a_server_that_stays_down_is_asked_less_and_less_often() {
+fn a_server_that_stays_down_is_asked_every_quarter_minute() {
 	let start = crate::first_reconnect_step(crate::TemporaryDisconnectReason::Serverstop, None);
-	// Every 10 s while a restart is likely, then slower, then once a minute for good.
-	assert_eq!(ladder(start, 12), [10, 10, 10, 15, 20, 30, 45, 60, 60, 60, 60, 60]);
+	assert_eq!(ladder(start, 7), [10, 10, 10, 15, 15, 15, 15]);
+	// With what is added at random, no wait is longer than 20 seconds.
+	assert!(crate::RECONNECT_DELAYS.iter().all(|delay| delay.mul_f64(1.25).as_secs() < 20));
 }
 
 #[test]
 fn a_connection_that_drops_again_soon_goes_on_to_longer_delays() {
 	use crate::TemporaryDisconnectReason::{Network, Requested, Serverstop, Timeout};
-	// It came back at the 30 s step and fell over within a minute: the next wait is longer.
+	// It came back at the last 10 s step and fell over within a minute: the next wait is longer.
 	assert_eq!(
-		crate::reconnect_delay(crate::first_reconnect_step(Serverstop, Some(8))).as_secs(),
-		45
+		crate::reconnect_delay(crate::first_reconnect_step(Serverstop, Some(5))).as_secs(),
+		15
 	);
 	assert_eq!(
-		crate::reconnect_delay(crate::first_reconnect_step(Timeout("ping"), Some(10))).as_secs(),
-		60
+		crate::reconnect_delay(crate::first_reconnect_step(Timeout("ping"), Some(6))).as_secs(),
+		15
 	);
 	// Back at the first try: the ladder still moves on rather than starting over.
 	assert_eq!(crate::first_reconnect_step(Serverstop, Some(3)), 4);
 	assert_eq!(crate::first_reconnect_step(Network(std::io::ErrorKind::Other), Some(0)), 1);
 	// Asked for, it is at once.
-	assert_eq!(crate::first_reconnect_step(Requested, Some(9)), 0);
+	assert_eq!(crate::first_reconnect_step(Requested, Some(5)), 0);
+	assert_eq!(crate::first_wait(Requested, 0), std::time::Duration::ZERO);
+	assert!(crate::first_wait(Timeout("ping"), 0) >= crate::reconnect_delay(0));
+}
+
+#[test]
+fn reconnecting_now_replaces_a_wait_or_an_attempt_but_not_one_that_just_began() {
+	use std::time::{Duration, Instant};
+	let now = Instant::now();
+	assert!(crate::can_start_over(now + Duration::from_secs(9), now));
+	assert!(!crate::can_start_over(now, now));
+	assert!(!crate::can_start_over(now, now + Duration::from_millis(900)));
+	assert!(crate::can_start_over(now, now + Duration::from_secs(1)));
+}
+
+/// What a stand-in for a server does with an attempt, and after how many milliseconds.
+#[derive(Clone, Copy)]
+enum Answer {
+	Connects(u64),
+	/// Another server lives at the address.
+	Another(u64),
+	Refuses(u64),
+	Silent,
+}
+
+fn addr(last: u8) -> std::net::SocketAddr {
+	std::net::SocketAddr::from(([10, 0, 0, last], 9987))
+}
+
+/// Connects with `known` as the last address, a lookup that finds `found` (each after so many
+/// milliseconds) and servers at some addresses. Returns the address that worked, how many
+/// milliseconds everything took, and the addresses that were tried.
+async fn connect_among(
+	known: Option<u8>,
+	found: &[(u64, u8)],
+	servers: &[(u8, Answer)],
+) -> (crate::Result<u8>, u128, Vec<(u8, bool)>) {
+	use futures::prelude::*;
+	use std::time::Duration;
+	use tokio::time::{sleep, sleep_until, Instant};
+	let start = Instant::now();
+	let resolved = futures::stream::iter(found.to_vec()).then(move |(ms, last)| async move {
+		sleep_until(start + Duration::from_millis(ms)).await;
+		Ok(addr(last))
+	});
+	let tried = std::cell::RefCell::new(Vec::new());
+	let res =
+		crate::try_addresses("server".into(), known.map(addr), resolved, |address, at_known| {
+			let last = (1..=9).find(|&last| addr(last) == address).unwrap();
+			tried.borrow_mut().push((last, at_known));
+			let answer = servers.iter().find(|(server, _)| *server == last).unwrap().1;
+			async move {
+				match answer {
+					Answer::Connects(ms) => {
+						sleep(Duration::from_millis(ms)).await;
+						Ok(last)
+					}
+					Answer::Another(ms) => {
+						sleep(Duration::from_millis(ms)).await;
+						if at_known {
+							Err(crate::Error::ServerUidMismatch(crate::UidBuf(Vec::new())))
+						} else {
+							Ok(last)
+						}
+					}
+					Answer::Refuses(ms) => {
+						sleep(Duration::from_millis(ms)).await;
+						Err(crate::Error::ConnectTs(crate::TsError::ServerInvalidPassword))
+					}
+					Answer::Silent => {
+						sleep(Duration::from_secs(5)).await;
+						Err(crate::Error::InitserverTimeout)
+					}
+				}
+			}
+		})
+		.await;
+	(res, start.elapsed().as_millis(), tried.into_inner())
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_address_is_tried_without_waiting_for_the_lookup() {
+	let (res, took, tried) =
+		connect_among(Some(1), &[(4000, 1)], &[(1, Answer::Connects(30))]).await;
+	assert_eq!((res.unwrap(), took), (1, 30));
+	assert_eq!(tried, [(1, true)]);
+	// Without one, the lookup comes first.
+	let (res, took, _) = connect_among(None, &[(4000, 1)], &[(1, Answer::Connects(30))]).await;
+	assert_eq!((res.unwrap(), took), (1, 4030));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_moved_is_found_at_its_new_address() {
+	let servers = [(1, Answer::Silent), (2, Answer::Connects(30))];
+	let (res, took, tried) = connect_among(Some(1), &[(20, 2)], &servers).await;
+	assert_eq!((res.unwrap(), took), (2, 20 + 1500 + 30));
+	assert_eq!(tried, [(1, true), (2, false)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_server_at_the_last_address_is_left_alone() {
+	let servers = [(1, Answer::Another(30)), (2, Answer::Connects(30))];
+	let (res, _, tried) = connect_among(Some(1), &[(100, 2)], &servers).await;
+	assert_eq!(res.unwrap(), 2);
+	assert_eq!(tried, [(1, true), (2, false)]);
+	// Set up again at the same address, the lookup leads to it, and that is the user's server.
+	let (res, _, tried) = connect_among(Some(1), &[(100, 1)], &servers).await;
+	assert_eq!(res.unwrap(), 1);
+	assert_eq!(tried, [(1, true), (1, false)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_address_that_did_not_answer_is_not_tried_twice() {
+	let (res, took, tried) = connect_among(Some(1), &[(20, 1)], &[(1, Answer::Silent)]).await;
+	assert!(crate::retry_reconnect(&res.unwrap_err()));
+	assert_eq!(took, 5000);
+	assert_eq!(tried, [(1, true)]);
+	// Nor does a name server that is gone make it any longer.
+	let (res, took, _) = connect_among(Some(1), &[], &[(1, Answer::Silent)]).await;
+	assert!(matches!(res, Err(crate::Error::ConnectFailed { errors, .. }) if errors.len() == 1));
+	assert_eq!(took, 5000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_at_the_last_address_is_final() {
+	let servers = [(1, Answer::Refuses(30)), (2, Answer::Connects(30))];
+	let (res, _, tried) = connect_among(Some(1), &[(100, 2)], &servers).await;
+	assert!(!crate::retry_reconnect(&res.unwrap_err()));
+	assert_eq!(tried, [(1, true)]);
+}
+
+/// A connection that tries `address` and is polled for `time`, and what it yields.
+async fn poll_first_connect(
+	address: &str,
+	keep_trying: bool,
+	items: usize,
+) -> Vec<crate::Result<crate::StreamItem>> {
+	use futures::prelude::*;
+	create_logger();
+	let mut con = crate::Connection::build(address.to_string())
+		.identity(crate::Identity::create())
+		.keep_trying(keep_trying)
+		.connect()
+		.unwrap();
+	let events = con.events().take(items).collect::<Vec<_>>().await;
+	events
+}
+
+/// Port 1 on this computer: nothing listens there, so every attempt times out.
+#[tokio::test(start_paused = true)]
+async fn a_first_connect_is_tried_again_when_asked_to() {
+	use crate::StreamItem::NextReconnect;
+	let events = poll_first_connect("127.0.0.1:1", true, 3).await;
+	let waits: Vec<_> = events
+		.iter()
+		.map(|event| match event {
+			Ok(NextReconnect { delay, failed: Some(_) }) => delay.as_secs(),
+			other => panic!("{:?}", other),
+		})
+		.collect();
+	assert!(waits[0] >= 2 && waits[1] >= 5 && waits[2] >= 10, "{:?}", waits);
+
+	let events = poll_first_connect("127.0.0.1:1", false, 1).await;
+	assert!(matches!(events[..], [Err(crate::Error::ConnectFailed { .. })]));
+	// Asking again can't help with an address that is none.
+	let events = poll_first_connect("server:port", true, 1).await;
+	assert!(matches!(events[..], [Err(crate::Error::ResolveAddress(_))]));
+}
+
+#[test]
+fn a_first_connect_that_was_turned_away_is_not_tried_again() {
+	use crate::{turned_away, Error, TsError};
+	for error in [
+		TsError::ServerIsBooting,
+		TsError::ServerMaxclientsReached,
+		TsError::ClientTooManyClonesConnected,
+	] {
+		assert!(!turned_away(&Error::ConnectTs(error)), "{}", error);
+	}
+	assert!(!turned_away(&Error::InitserverTimeout));
+	assert!(!turned_away(&Error::ConnectFailed { address: "a".into(), errors: Vec::new() }));
+	let refused = || Error::ConnectTs(TsError::ServerInvalidPassword);
+	assert!(turned_away(&refused()));
+	assert!(turned_away(&Error::ConnectFailed {
+		address: "a".into(),
+		errors: vec![Error::InitserverTimeout, refused()],
+	}));
+}
+
+#[test]
+fn a_channel_password_is_kept_only_for_its_channel() {
+	use crate::ChannelId;
+	let mut options = crate::Connection::build("server").channel("Lobby").channel_password("a");
+	options.move_to(ChannelId(4));
+	assert_eq!(options.get_channel(), Some("/4"));
+	assert_eq!(options.get_channel_password(), None);
+
+	options.channel_password = Some("b".into());
+	options.move_to(ChannelId(4));
+	assert_eq!(options.get_channel_password(), Some("b"));
+	options.move_to(ChannelId(5));
+	assert_eq!(options.get_channel(), Some("/5"));
+	assert_eq!(options.get_channel_password(), None);
 }
 
 #[test]

@@ -98,7 +98,7 @@ pub(super) fn start_with_servers(
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios"))]
 mod native {
     use super::*;
-    use crate::streaming::{MAX_CANDIDATES, PlaneData, protocol};
+    use crate::streaming::{MAX_CANDIDATES, PlaneData, protocol, sdp};
     use anyhow::{anyhow, bail, ensure};
     use futures::StreamExt;
     use libwebrtc::{
@@ -106,14 +106,14 @@ mod native {
         audio_stream::native::NativeAudioStream,
         ice_candidate::IceCandidate,
         media_stream_track::MediaStreamTrack,
-        peer_connection::{AnswerOptions, PeerConnection, PeerConnectionState},
+        peer_connection::{AnswerOptions, IceGatheringState, PeerConnection, PeerConnectionState},
         peer_connection_factory::{
             ContinualGatheringPolicy, IceServer, PeerConnectionFactory, RtcConfiguration,
             native::PeerConnectionFactoryExt,
         },
         rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit},
         session_description::{SdpType, SessionDescription},
-        stats::{IceCandidatePairState, RtcStats},
+        stats::{IceCandidatePairState, InboundRtpStats, RtcStats},
         video_frame::{BoxVideoBuffer, BoxVideoFrame},
         video_stream::native::NativeVideoStream,
     };
@@ -142,10 +142,21 @@ mod native {
             .map_err(|_| anyhow!("The video event queue is unavailable"))
     }
 
+    /// The answer with the share's sound asked for in stereo, and to be sent again when it is
+    /// lost where the publisher offers that. Text that doesn't read back leaves it as it was.
+    fn with_full_sound(answer: SessionDescription, offer: &str) -> SessionDescription {
+        let mut text = sdp::with_stereo(&answer.to_string(), true);
+        if sdp::resends_sound(offer) {
+            text = sdp::with_resends(&text);
+        }
+        SessionDescription::parse(&text, SdpType::Answer).unwrap_or(answer)
+    }
+
     async fn accept_offer(
         pc: &PeerConnection,
         sdp: &str,
         candidates: &mut Vec<Input>,
+        gathering: &sdp::Gathering,
         output: &mpsc::Sender<Output>,
     ) -> Result<()> {
         protocol::offer(sdp)?;
@@ -165,6 +176,7 @@ mod native {
             .create_answer(AnswerOptions::default())
             .await
             .map_err(|_| anyhow!("Could not create a video answer"))?;
+        let answer = with_full_sound(answer, sdp);
         let wire = answer.to_string();
         // This binding cannot safely inspect an empty sender track; validate the generated SDP.
         ensure!(
@@ -176,7 +188,14 @@ mod native {
         pc.set_local_description(answer)
             .await
             .map_err(|_| anyhow!("Could not apply the video answer"))?;
-        send(output, Output::Signal(protocol::answer(wire)))
+        // The way in travels with the answer rather than as commands that wait behind it.
+        let (wire, later) = sdp::with_candidates(&wire, gathering.take().await);
+        send(output, Output::Signal(protocol::answer(wire)))?;
+        for candidate in later {
+            // One there is no room for is left out: the answer has the likeliest.
+            let _ = output.try_send(Output::Signal(candidate));
+        }
+        Ok(())
     }
 
     async fn add_candidate(pc: &PeerConnection, candidate: Input) {
@@ -216,9 +235,19 @@ mod native {
             .map_err(|_| anyhow!("Could not initialize the native video receiver"))?;
         let (callbacks, mut callback_rx) = mpsc::channel(64);
         let overflow = Arc::new(AtomicBool::new(false));
+        let gathering = sdp::Gathering::default();
+        {
+            let gathering = gathering.clone();
+            pc.on_ice_gathering_state_change(Some(Box::new(move |state| {
+                if state == IceGatheringState::Complete {
+                    gathering.finish();
+                }
+            })));
+        }
         {
             let tx = callbacks.clone();
             let full = overflow.clone();
+            let gathering = gathering.clone();
             let adapters = crate::streaming::adapters::VirtualAdapters::current();
             pc.on_ice_candidate(Some(Box::new(move |candidate| {
                 let sdp = candidate.candidate();
@@ -227,8 +256,9 @@ mod native {
                     tracing::debug!(target: "flexspeak::stream", "candidate on a virtual machine adapter left out");
                     return;
                 }
-                let event = Callback::Candidate(json!({"cmd":"iceCandidate", "args":{"sdp":sdp, "mid":candidate.sdp_mid(), "mLine":candidate.sdp_mline_index()}}));
-                if tx.try_send(event).is_err() { full.store(true, Ordering::Relaxed); }
+                let value = json!({"cmd":"iceCandidate", "args":{"sdp":sdp, "mid":candidate.sdp_mid(), "mLine":candidate.sdp_mline_index()}});
+                let Some(value) = gathering.hold(value) else { return; };
+                if tx.try_send(Callback::Candidate(value)).is_err() { full.store(true, Ordering::Relaxed); }
             })));
         }
         {
@@ -256,7 +286,7 @@ mod native {
                 pc.add_transceiver_for_media(media, RtpTransceiverInit { direction: RtpTransceiverDirection::RecvOnly, stream_ids: vec![], send_encodings: vec![] })
                     .map_err(|_| anyhow!("Could not create a receive-only media track"))?;
             }
-            let accept = tokio::time::timeout(Duration::from_secs(15), accept_offer(&pc, &offer, &mut pending, output));
+            let accept = tokio::time::timeout(Duration::from_secs(15), accept_offer(&pc, &offer, &mut pending, &gathering, output));
             tokio::select! {
                 _ = cancel.changed() => return Ok(()),
                 result = accept => result.map_err(|_| anyhow!("Video negotiation timed out"))??,
@@ -268,7 +298,8 @@ mod native {
             let mut candidate_count = 0;
             let mut stats_request = None;
             let mut health = crate::streaming::health::Tracker::default();
-            let mut last_audio_packets = 0;
+            let mut still = crate::streaming::health::Stillness::default();
+            let mut heard = Heard::default();
             // Since when nobody sees the picture, and whether decoding rests for that. The
             // sound plays on, and the connection stays as it is.
             let mut unseen: Option<Instant> = None;
@@ -282,7 +313,7 @@ mod native {
                     _ = cancel.changed() => break,
                     message = input.recv() => match message {
                         Some(Input::Offer(sdp)) => {
-                            let negotiation = tokio::time::timeout(Duration::from_secs(15), accept_offer(&pc, &sdp, &mut pending, output));
+                            let negotiation = tokio::time::timeout(Duration::from_secs(15), accept_offer(&pc, &sdp, &mut pending, &gathering, output));
                             tokio::select! { _ = cancel.changed() => break, result = negotiation => result.map_err(|_| anyhow!("Video renegotiation timed out"))?? }
                         },
                         Some(candidate) => {
@@ -317,6 +348,7 @@ mod native {
                         // Every decoded frame, at its decoded size: the picture keeps the source's
                         // resolution and frame rate. Rune shows the newest one each time it draws.
                         present_frame(frame, generation, &surface)?;
+                        still.frame(Instant::now());
                         if !first_frame { first_frame = true; send(output, Output::Playing)?; }
                     },
                     frame = async { match &mut audio { Some(stream) => stream.next().await, None => std::future::pending().await } } => {
@@ -341,6 +373,7 @@ mod native {
                             resting = true;
                             tracing::debug!(target: "flexspeak::stream", generation, "nobody sees it, decoding rests");
                             factory.set_video_decoding(false);
+                            still.rest();
                         }
                         ensure!(first_frame || started.elapsed() < Duration::from_secs(30), "No decoded video arrived within 30 seconds");
                         ensure!(disconnected.is_none_or(|at| at.elapsed() < RECONNECT_GRACE), INTERRUPTED);
@@ -351,7 +384,7 @@ mod native {
                     result = async { match &mut stats_request { Some(request) => request.await, None => std::future::pending().await } } => {
                         stats_request = None;
                         if let Ok(Ok(stats)) = result {
-                            let (mut summary, mut counters, audio_packets) = summarize_stats(&stats);
+                            let (mut summary, mut counters) = summarize_stats(&stats);
                             summary.resting = resting;
                             if resting {
                                 // What isn't decoded on purpose is no trouble; what goes missing is.
@@ -362,8 +395,13 @@ mod native {
                             if first_frame {
                                 summary.media = health.update(Instant::now(), counters, disconnected.is_some());
                             }
-                            summary.audio = audio_packets > last_audio_packets;
-                            last_audio_packets = audio_packets;
+                            summary.receive.freeze_seconds = still.seconds(Instant::now());
+                            summary.audio = summary.sound.packets > heard.packets;
+                            summary.sound.buffer_ms = heard.buffer_ms(&stats, summary.sound.packets);
+                            let playout = surface.playout();
+                            summary.sound.holes = playout.holes;
+                            summary.sound.skips = playout.skips;
+                            summary.sound.queue_ms = playout.queue_ms;
                             summary.shown_frames = surface.presented();
                             let _ = output.try_send(Output::Stats(Box::new(summary)));
                         }
@@ -469,32 +507,67 @@ mod native {
         assert!(maximum <= 1, "maximum channel difference {maximum}");
     }
 
-    /// What the view shows, the counters [`health::Tracker`] reads, and the audio packets so far.
+    /// The entry for the `kind` of media this connection receives, "audio" or "video".
+    fn inbound<'a>(stats: &'a [RtcStats], kind: &str) -> Option<&'a InboundRtpStats> {
+        stats.iter().find_map(|stat| match stat {
+            RtcStats::InboundRtp(stat) if stat.stream.kind == kind => Some(stat),
+            _ => None,
+        })
+    }
+
+    /// The sound's running totals at the last report.
+    #[derive(Default)]
+    struct Heard {
+        packets: u64,
+        /// Seconds every sample waited in the receiver's buffer, added up, and how many did.
+        waited: f64,
+        samples: u64,
+    }
+
+    impl Heard {
+        /// How long sound waited in the receiver's buffer since the last report, on average.
+        fn buffer_ms(&mut self, stats: &[RtcStats], packets: u64) -> f64 {
+            self.packets = packets;
+            let Some(audio) = inbound(stats, "audio") else {
+                return 0.0;
+            };
+            let waited = audio.inbound.jitter_buffer_delay;
+            let samples = audio.inbound.jitter_buffer_emitted_count;
+            let since = (waited - self.waited, samples.saturating_sub(self.samples));
+            (self.waited, self.samples) = (waited, samples);
+            if since.1 == 0 {
+                0.0
+            } else {
+                since.0 * 1000.0 / since.1 as f64
+            }
+        }
+    }
+
+    /// What the view shows, and the counters [`health::Tracker`] reads.
     ///
     /// [`health::Tracker`]: crate::streaming::health::Tracker
-    fn summarize_stats(stats: &[RtcStats]) -> (Stats, crate::streaming::health::Counters, u64) {
+    fn summarize_stats(stats: &[RtcStats]) -> (Stats, crate::streaming::health::Counters) {
         let mut summary = Stats::default();
         let mut counters = crate::streaming::health::Counters::default();
-        let audio_packets = stats
-            .iter()
-            .find_map(|stat| match stat {
-                RtcStats::InboundRtp(stat) if stat.stream.kind == "audio" => {
-                    Some(stat.received.packets_received)
-                }
-                _ => None,
-            })
-            .unwrap_or(0);
-        let inbound = stats.iter().find_map(|stat| match stat {
-            RtcStats::InboundRtp(stat) if stat.stream.kind == "video" => Some(stat),
-            _ => None,
-        });
-        if let Some(inbound) = inbound {
+        if let Some(audio) = inbound(stats, "audio") {
+            let made_up = audio.inbound.concealed_samples;
+            summary.sound = crate::streaming::Sound {
+                packets: audio.received.packets_received,
+                lost: audio.received.packets_lost,
+                // Counted at 48 kHz, as Opus is decoded.
+                concealed_ms: made_up.saturating_sub(audio.inbound.silent_concealed_samples) as f64
+                    / 48.0,
+                ..Default::default()
+            };
+        }
+        if let Some(inbound) = inbound(stats, "video") {
             counters.video_packets = inbound.received.packets_received;
             counters.packets_lost = inbound.received.packets_lost;
             counters.frames_received = inbound.inbound.frames_received;
             counters.frames_decoded = u64::from(inbound.inbound.frames_decoded);
             counters.frames_dropped = u64::from(inbound.inbound.frames_dropped);
             counters.freezes = inbound.inbound.freeze_count;
+            counters.nacks = inbound.inbound.nack_count;
             counters.keyframe_requests = inbound.inbound.pli_count + inbound.inbound.fir_count;
             counters.decode_seconds = inbound.inbound.total_decode_time;
             summary.receive = crate::streaming::Receive {
@@ -505,7 +578,9 @@ mod native {
                 keyframes: inbound.inbound.key_frames_decoded,
                 frames_dropped: inbound.inbound.frames_dropped,
                 freezes: inbound.inbound.freeze_count,
-                freeze_seconds: inbound.inbound.total_freeze_duration,
+                // The binding looks for this one under a name libwebrtc doesn't use, so it is
+                // measured here instead.
+                freeze_seconds: 0.0,
                 jitter_ms: inbound.received.jitter * 1000.0,
                 rtt_ms: 0.0,
             };
@@ -569,7 +644,7 @@ mod native {
                 );
             }
         }
-        (summary, counters, audio_packets)
+        (summary, counters)
     }
 
     #[cfg(test)]

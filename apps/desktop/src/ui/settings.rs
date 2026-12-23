@@ -14,8 +14,8 @@ use rune_kit::{Kit, Switch, TextInput};
 use super::theme::{Theme, motion, radius, shadow, size, ty};
 use super::widgets::{
     Range, Variant, button, choice, choice_of_words, divider, faint, field, form_row,
-    form_row_with, group, group_note, group_title, icon_button, labelled, meter, percent_slider,
-    picker, scroll_page, slider, with_figure,
+    form_row_with, group, group_note, group_title, icon_button, labelled, live_meter,
+    percent_slider, picker, scroll_page, slider, with_figure,
 };
 use super::{dispatch, icons, send, updates};
 use crate::settings::{Appearance, ColorScheme, ThemeName};
@@ -404,6 +404,7 @@ fn sections(
                 "audio talk send",
                 transmission_rows(s, t, k, layer),
             ),
+            muting_section(s, t, k),
         ],
         SettingsPage::Sounds => sound_sections(s, t, k, layer),
         SettingsPage::Shortcuts => vec![shortcut_section(s, t, k)],
@@ -721,6 +722,7 @@ pub fn window(
         Some(notices) => panel.portal(super::notices::OVER_SETTINGS, notices),
         None => panel,
     };
+    let panel = super::take_buttons(s, panel);
     layer.push(
         // The app stays in view behind Settings, frosted rather than only dimmed.
         el().key("settings-scrim")
@@ -1752,6 +1754,30 @@ fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
                 "Ctrl+Shift+C opens and folds the chat."
             },
         )),
+        Section::boxed(
+            "chat-away",
+            "While the Window Is Away",
+            "chat messages notification toast banner minimized hidden tray background away",
+            vec![item(
+                "Tell me who wrote to me",
+                "private messages mentions notification system windows mac notify",
+                form_row(
+                    t,
+                    "Tell me who wrote to me",
+                    Some(
+                        "A system notification for private messages and mentions, without what they say.",
+                    ),
+                    switch(
+                        "message-notices",
+                        "Tell me who wrote to me",
+                        s.message_notices,
+                        true,
+                        k,
+                        |_, on| Message::TellOfMessages(on),
+                    ),
+                ),
+            )],
+        ),
     ]
 }
 
@@ -2464,10 +2490,10 @@ fn audio_rows(s: &App, _cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El
                         .w_full()
                         .gap(12.0)
                         .center_y()
-                        .child(el().grow(1.0).min_w(0.0).child(meter(
+                        .child(el().grow(1.0).min_w(0.0).child(live_meter(
                             t,
                             "input-meter",
-                            s.microphone_meter_level(),
+                            s.microphone_meter(),
                             t.good,
                         )))
                         .child(test),
@@ -2633,6 +2659,25 @@ fn watching_section(s: &App, t: &Theme, k: &Kit) -> Section {
                         true,
                         k,
                         |_, on| Message::EvenOutStreams(on),
+                    ),
+                ),
+            ),
+            item(
+                "Lower streams while someone talks",
+                "lower streams while someone talks voice speech speaking duck ducking quieter turn down stream sound audio volume attenuate",
+                form_row(
+                    t,
+                    "Lower streams while someone talks",
+                    Some(
+                        "They come back once nobody has spoken for a moment. Music bots don't count.",
+                    ),
+                    switch(
+                        "lower-streams",
+                        "Lower streams while someone talks",
+                        s.home.streaming.surfaces.lower(),
+                        true,
+                        k,
+                        |_, on| Message::LowerStreams(on),
                     ),
                 ),
             ),
@@ -2917,86 +2962,95 @@ fn sound_sections(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Secti
     ]
 }
 
-fn typing_row(s: &App, t: &Theme, k: &Kit) -> Row {
+/// The one choice of what takes noise out of the microphone, of those this computer can run.
+fn suppression_row(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Row {
+    use audio_processing::Suppression;
+    let options = s.audio_processing;
+    let choices: Vec<Suppression> = Suppression::ALL
+        .into_iter()
+        .filter(|choice| choice.available())
+        .collect();
+    // Standard, chosen on another computer, does nothing on one that can't run it.
+    let chosen = options.for_session(false).suppression();
+    let detail = match chosen {
+        Suppression::Off => "Fans, hum and keyboard clicks are sent along.",
+        Suppression::Standard => "Takes out fans, hum and other steady noise.",
+        Suppression::Strong => "Takes out fans, hum, keyboard clicks and other clatter.",
+    };
     item(
-        "Typing suppression",
-        "typing suppression keyboard clicks clatter rnnoise noise",
+        "Noise suppression",
+        "background fans hum noise strength level typing keyboard clicks clatter rnnoise webrtc off standard strong",
         form_row(
             t,
-            "Typing suppression",
-            Some("Keyboard clicks and other clatter."),
-            switch(
-                "typing-suppression-switch",
-                "Typing suppression",
-                s.audio_processing.typing_suppression,
-                true,
+            "Noise suppression",
+            Some(detail),
+            picker(
                 k,
-                |s, on| processing_with(s, |o| o.typing_suppression = on),
+                s,
+                "noise-suppression",
+                choices.iter().map(ToString::to_string).collect(),
+                Some(chosen.to_string().as_str()),
+                "Choose…",
+                true,
+                size::FORM_CONTROL,
+                move |index| Message::AudioProcessing(options.with_suppression(choices[index])),
+                layer,
             ),
         )
-        .key("typing-suppression"),
+        .key("noise-suppression"),
     )
 }
 
 fn processing_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Row> {
+    let mut rows = vec![suppression_row(s, t, k, layer)];
     if !audio_processing::AVAILABLE {
-        return vec![
-            item(
-                "Noise suppression and echo cancellation",
-                "noise suppression echo cancellation gain",
-                form_row(
-                    t,
-                    "Noise suppression and echo cancellation",
-                    Some("Available on Mac and Windows."),
-                    el(),
-                ),
+        rows.push(item(
+            "Automatic gain and echo cancellation",
+            "automatic gain echo cancellation volume loudness playback feedback",
+            form_row(
+                t,
+                "Automatic gain and echo cancellation",
+                Some("Available on Mac and Windows."),
+                el(),
             ),
-            typing_row(s, t, k),
-        ];
+        ));
+        return rows;
     }
     let options = s.audio_processing;
-    let levels: Vec<String> = audio_processing::SuppressionLevel::ALL
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    let rows = [
-        form_row(
-            t,
-            "Noise suppression",
-            Some("Fans, hum and other steady noise."),
-            switch(
-                "noise-suppression-switch",
-                "Noise suppression",
-                options.noise_suppression,
-                true,
-                k,
-                |s, on| processing_with(s, |o| o.noise_suppression = on),
-            ),
-        )
-        .key("noise-suppression"),
-        form_row(
-            t,
+    if options.suppression() == audio_processing::Suppression::Standard {
+        let levels: Vec<String> = audio_processing::SuppressionLevel::ALL
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        rows.push(item(
             "Suppression level",
-            Some("Higher levels take some voice with them."),
-            picker(
-                k,
-                s,
-                "suppression-level",
-                levels,
-                Some(options.suppression_level.to_string().as_str()),
-                "Choose…",
-                options.noise_suppression,
-                size::FORM_CONTROL,
-                move |index| {
-                    Message::AudioProcessing(audio_processing::Settings {
-                        suppression_level: audio_processing::SuppressionLevel::ALL[index],
-                        ..options
-                    })
-                },
-                layer,
-            ),
-        )
-        .key("suppression-level"),
+            "noise strength",
+            form_row(
+                t,
+                "Suppression level",
+                Some("Higher levels take some voice with them."),
+                picker(
+                    k,
+                    s,
+                    "suppression-level",
+                    levels,
+                    Some(options.suppression_level.to_string().as_str()),
+                    "Choose…",
+                    true,
+                    size::FORM_CONTROL,
+                    move |index| {
+                        Message::AudioProcessing(audio_processing::Settings {
+                            suppression_level: audio_processing::SuppressionLevel::ALL[index],
+                            ..options
+                        })
+                    },
+                    layer,
+                ),
+            )
+            .key("suppression-level"),
+        ));
+    }
+    let switches = [
         form_row(
             t,
             "Automatic gain",
@@ -3027,18 +3081,15 @@ fn processing_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Row>
         .key("echo-cancellation"),
     ];
     let names = [
-        ("Noise suppression", "background fans hum"),
-        ("Suppression level", "noise strength"),
         ("Automatic gain", "control volume loudness"),
         ("Echo cancellation", "playback feedback"),
     ];
-    let mut rows: Vec<Row> = rows
-        .into_iter()
-        .zip(names)
-        .map(|(e, (title, terms))| item(title, terms, e))
-        .collect();
-    // After noise suppression: it is the second, stronger pass.
-    rows.insert(2, typing_row(s, t, k));
+    rows.extend(
+        switches
+            .into_iter()
+            .zip(names)
+            .map(|(e, (title, terms))| item(title, terms, e)),
+    );
     rows
 }
 
@@ -3182,6 +3233,56 @@ fn transmission_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Ro
         .collect()
 }
 
+/// How the microphone starts on a server, and the notice for talking while it is muted.
+fn muting_section(s: &App, t: &Theme, k: &Kit) -> Section {
+    use crate::settings::MicStart;
+    let mut rows = vec![item(
+        "When connecting",
+        "when connecting start muted unmuted open microphone as i left it last remember join",
+        form_row(
+            t,
+            "When connecting",
+            Some(match s.mic_start {
+                MicStart::Muted => "You unmute yourself on every server.",
+                MicStart::AsLeft => {
+                    "Each server's microphone and sound go back to how you left them."
+                }
+            }),
+            choice_of_words(
+                t,
+                "mic-start",
+                "When connecting",
+                MicStart::ALL
+                    .into_iter()
+                    .map(|start| (start.title().to_owned(), Message::MicStart(start)))
+                    .collect(),
+                MicStart::ALL.iter().position(|start| *start == s.mic_start),
+            ),
+        ),
+    )];
+    // Without speech detection every noise would count as talking.
+    if audio_processing::AVAILABLE {
+        rows.push(item(
+            "Tell me when I talk while muted",
+            "talking while muted notice hint reminder warning",
+            form_row(
+                t,
+                "Tell me when I talk while muted",
+                Some("A notice in the corner, once a minute at most."),
+                switch(
+                    "muted-notice",
+                    "Tell me when I talk while muted",
+                    s.muted_notice,
+                    true,
+                    k,
+                    |_, on| Message::MutedNotice(on),
+                ),
+            ),
+        ));
+    }
+    Section::boxed("muting", "Muting", "audio microphone mute", rows)
+}
+
 /// Operating-system access, with its note. Onboarding shows it too.
 /// The permission rows for setup, whose step title already says Permissions.
 pub fn permissions(s: &App, t: &Theme) -> El {
@@ -3323,8 +3424,13 @@ fn shortcut_row(
             ),
         );
     };
+    let mouse = cfg!(windows) && binding == shortcuts::Binding::PushToTalk;
     let recorder = TextInput::new(&s.ui.key_capture)
-        .placeholder("Press a shortcut…")
+        .placeholder(if mouse {
+            "Press a key or mouse button…"
+        } else {
+            "Press a shortcut…"
+        })
         .label(format!("Press the new shortcut for {label}"))
         .width(None)
         .height(size::CONTROL)
@@ -3386,7 +3492,11 @@ fn shortcut_section(s: &App, t: &Theme, k: &Kit) -> Section {
             ),
             item(
                 "Push to talk",
-                "push to talk ptt hold transmit",
+                if cfg!(windows) {
+                    "push to talk ptt hold transmit mouse button"
+                } else {
+                    "push to talk ptt hold transmit"
+                },
                 shortcut_row(
                     s,
                     t,

@@ -357,6 +357,102 @@ mod tests {
     }
 
     #[test]
+    fn the_sound_button_says_what_goes_out_and_a_press_tries_again() {
+        let (mut publisher, mut commands, _output) = fixture();
+        let (events, mut heard) = mpsc::channel(128);
+        publisher.link.events = events;
+        let speakers = DeviceChoice {
+            id: "speakers".into(),
+            name: "Speakers".into(),
+        };
+        let live = publish_media::Live {
+            audio: Some(speakers.clone()),
+            quality: Quality::default(),
+        };
+        publisher.configure(1, live.clone()).unwrap();
+        assert!(commands.try_recv().is_ok());
+        // What the window was told last about the button, and whether the notice went away.
+        let mut told = || {
+            let (mut on, mut recovered) = (None, false);
+            while let Ok(event) = heard.try_recv() {
+                match event {
+                    client::Event::Streaming(Event::Publishing(status)) => {
+                        assert!(status.asks_sound());
+                        on = Some(status.system_audio);
+                    }
+                    client::Event::Recovered(Source::StreamAudio) => recovered = true,
+                    _ => {}
+                }
+            }
+            (on, recovered)
+        };
+        assert_eq!(told(), (Some(true), false));
+        // The headset is gone and nothing takes its place.
+        publisher
+            .media_event(1, publish_media::Output::Sound(false))
+            .unwrap();
+        assert_eq!(told(), (Some(false), false));
+        assert!(publisher.active(), "the picture carries on");
+        // The button asks for what is asked for already, and the worker is told to try.
+        publisher.configure(1, live.clone()).unwrap();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(publish_media::Input::Configure(sent)) if sent == live
+        ));
+        publisher
+            .media_event(1, publish_media::Output::Sound(true))
+            .unwrap();
+        assert_eq!(told(), (Some(true), true));
+        publisher.configure(1, live).unwrap();
+        assert!(commands.try_recv().is_err(), "it sounds, so nothing to do");
+    }
+
+    #[test]
+    fn a_share_hears_where_this_app_plays_its_voices() {
+        let (mut publisher, mut commands, _output) = fixture();
+        let device = |id: &str| DeviceChoice {
+            id: id.into(),
+            name: id.into(),
+        };
+        publisher.set_voice_output(None);
+        assert!(commands.try_recv().is_err(), "not known yet");
+        publisher.set_voice_output(Some(device("headset")));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(publish_media::Input::VoiceOutput(Some(output))) if output.id == "headset"
+        ));
+        // Said once, and again only when the voices move to a stand-in.
+        publisher.set_voice_output(Some(device("headset")));
+        assert!(commands.try_recv().is_err());
+        publisher.set_voice_output(Some(device("speakers")));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(publish_media::Input::VoiceOutput(Some(output))) if output.id == "speakers"
+        ));
+        publisher.set_voice_output(None);
+        assert!(commands.try_recv().is_err(), "it last played there");
+    }
+
+    #[test]
+    fn a_computer_without_an_av1_encoder_just_says_vp8() {
+        let running = |asked: bool, runs: bool| {
+            let mut publisher = publisher();
+            add(
+                &mut publisher,
+                Options {
+                    hardware_av1: asked,
+                    ..options()
+                },
+            );
+            publisher.shares[0].hardware_av1 = runs;
+            publisher.shares[0].running_note()
+        };
+        assert_eq!(running(true, true), "Private · Hardware AV1");
+        assert_eq!(running(true, false), "Private · VP8");
+        assert_eq!(running(false, false), "Private");
+    }
+
+    #[test]
     fn stale_peer_events_cannot_reopen_or_remove_a_new_attempt() {
         let (mut publisher, mut commands, _output) = fixture();
         notify(&mut publisher, "notifyjoinstreamrequest", "id=ours clid=2");
@@ -648,6 +744,7 @@ mod tests {
             quality: Preset::Performance.quality(),
             access: Access::Public,
             audio: false,
+            ..ShareDefaults::default()
         };
         let json = serde_json::to_string(&defaults).unwrap();
         assert!(
@@ -686,6 +783,55 @@ mod tests {
             Some(Preset::Performance),
             "not over the running share the dialog shows"
         );
+    }
+
+    #[test]
+    fn a_camera_and_a_game_keep_a_quality_of_their_own() {
+        let mut defaults = ShareDefaults::default();
+        let screen = Preset::Quality.quality();
+        assert_eq!(defaults.quality_for(Subject::Screen), screen);
+        assert_eq!(defaults.quality_for(Subject::Camera), CAMERA_QUALITY);
+        assert!(CAMERA_QUALITY.validate().is_ok());
+        let smooth = Preset::Smooth.quality();
+        assert_eq!(defaults.quality_for(Subject::Game), smooth);
+        // Going live with what they start with leaves nothing to write, so older builds still
+        // read the file.
+        defaults.keep(Subject::Camera, CAMERA_QUALITY);
+        defaults.keep(Subject::Game, smooth);
+        assert!(defaults.is_default());
+        let json = serde_json::to_string(&defaults).unwrap();
+        assert!(!json.contains("camera") && !json.contains("game"), "{json}");
+
+        // A file from before: what was chosen goes on for screens, windows and games.
+        let mut own = screen;
+        own.video_kbps = 12_000;
+        let json = format!(r#"{{"quality":{}}}"#, serde_json::to_string(&own).unwrap());
+        let mut defaults = serde_json::from_str::<ShareDefaults>(&json).unwrap();
+        assert_eq!(defaults.quality_for(Subject::Screen), own);
+        assert_eq!(defaults.quality_for(Subject::Game), own);
+        assert_eq!(defaults.quality_for(Subject::Camera), CAMERA_QUALITY);
+
+        // From then on each keeps its own.
+        let light = Preset::Performance.quality();
+        defaults.keep(Subject::Camera, light);
+        defaults.keep(Subject::Game, smooth);
+        defaults.keep(Subject::Screen, screen);
+        let json = serde_json::to_string(&defaults).unwrap();
+        let back = serde_json::from_str::<ShareDefaults>(&json).unwrap();
+        assert_eq!(back.upgraded(), defaults);
+        assert_eq!(back.quality_for(Subject::Screen), screen);
+        assert_eq!(back.quality_for(Subject::Game), smooth);
+        assert_eq!(back.quality_for(Subject::Camera), light);
+
+        // A value no share can run with is dropped, and the rest kept.
+        let mut broken = back;
+        broken.camera = Some(Quality {
+            frame_rate: 0,
+            ..light
+        });
+        let mended = broken.upgraded();
+        assert_eq!(mended.quality_for(Subject::Camera), CAMERA_QUALITY);
+        assert_eq!(mended.quality_for(Subject::Game), smooth);
     }
 
     #[test]
@@ -1020,8 +1166,8 @@ pub struct Options {
     /// waiting for it (Windows only; see `streaming/wgc.rs`). Falls back to the standard
     /// capture, at the start or during the share.
     pub fast_capture: bool,
-    /// Settings > Streaming: offer AV1 from the NVIDIA hardware encoder before VP8 (Windows,
-    /// RTX 40 series and newer). Without such a GPU, VP8 is used as before.
+    /// Settings > Streaming, on by default: offer AV1 from the NVIDIA hardware encoder before
+    /// VP8 (Windows, RTX 40 series and newer). Without such a GPU, VP8 is used.
     pub hardware_av1: bool,
 }
 
@@ -1194,6 +1340,27 @@ impl Preset {
     }
 }
 
+/// What a share shows, as far as its quality goes: each keeps the quality last chosen for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Subject {
+    /// A screen, or a window that isn't known to be a game.
+    #[default]
+    Screen,
+    Game,
+    Camera,
+}
+
+/// What a camera starts with: a talking head needs far fewer bits than a screen full of text,
+/// and moving matters more than sharpness. It often runs beside a screen share, on the same
+/// upload.
+pub const CAMERA_QUALITY: Quality = Quality {
+    resolution: Resolution::P1080,
+    frame_rate: 30,
+    video_kbps: 3000,
+    audio_kbps: 128,
+    struggle: Struggle::Smoothness,
+};
+
 /// The name a share is announced under. It says only what kind of share it is: a window's
 /// title can hold private text (a browser tab, a document), so it never leaves this machine.
 /// Viewers see who shares, and the publisher's own sidebar tile shows the source.
@@ -1231,6 +1398,8 @@ pub struct Status {
     pub kind: Option<SourceKind>,
     /// Whether system audio goes out with it.
     pub system_audio: bool,
+    /// It should, but the output it came from is gone and no other works.
+    pub sound_lost: bool,
     pub quality: Quality,
     /// Whether you asked to see its own picture.
     pub preview: bool,
@@ -1241,6 +1410,13 @@ pub struct Status {
     pub video_frames: u64,
     pub audio_frames: u64,
     pub audio_level: f32,
+}
+
+impl Status {
+    /// Whether system audio was asked for, whether or not it sounds now.
+    pub fn asks_sound(&self) -> bool {
+        self.system_audio || self.sound_lost
+    }
 }
 
 /// The source the share dialog starts on when none was picked: the main screen, so Go Live
@@ -1268,7 +1444,13 @@ pub fn default_source(sources: &[ShareSource], quick: &[ShareSource]) -> Option<
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShareDefaults {
+    /// For screens and windows.
     pub quality: Quality,
+    /// For cameras and for windows known to be games, once chosen for one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera: Option<Quality>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub game: Option<Quality>,
     pub access: Access,
     pub audio: bool,
 }
@@ -1276,6 +1458,8 @@ impl Default for ShareDefaults {
     fn default() -> Self {
         Self {
             quality: Quality::default(),
+            camera: None,
+            game: None,
             access: Access::default(),
             audio: true,
         }
@@ -1284,6 +1468,33 @@ impl Default for ShareDefaults {
 impl ShareDefaults {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// What a share of this starts with. A game gets the preset made for games, but not over a
+    /// quality you chose for screens and windows: until you choose one for games, that counts
+    /// for them, too.
+    pub fn quality_for(&self, subject: Subject) -> Quality {
+        match subject {
+            Subject::Screen => self.quality,
+            Subject::Camera => self.camera.unwrap_or(CAMERA_QUALITY),
+            Subject::Game => self.game.unwrap_or(if self.quality == Quality::default() {
+                Preset::Smooth.quality()
+            } else {
+                self.quality
+            }),
+        }
+    }
+
+    /// Keeps the quality last chosen for this, and leaves the others alone.
+    pub fn keep(&mut self, subject: Subject, quality: Quality) {
+        if quality == self.quality_for(subject) {
+            return;
+        }
+        match subject {
+            Subject::Screen => self.quality = quality,
+            Subject::Camera => self.camera = Some(quality),
+            Subject::Game => self.game = Some(quality),
+        }
     }
 
     /// Choices saved with the four presets before Performance and Quality: Sharp text becomes
@@ -1301,6 +1512,9 @@ impl ShareDefaults {
         if let Some(preset) = preset.filter(|_| q.struggle == Struggle::default()) {
             self.quality = preset.quality();
         }
+        let valid = |quality: &Quality| quality.validate().is_ok();
+        self.camera = self.camera.filter(valid);
+        self.game = self.game.filter(valid);
         self
     }
 }
@@ -1379,6 +1593,9 @@ pub struct Ui {
     pub audio: bool,
     pub audio_device: Option<DeviceChoice>,
     pub quality: Quality,
+    /// What that quality is for: the kind of source chosen, or that of the running share the
+    /// dialog shows.
+    pub subject: Subject,
     pub access: Access,
     /// Every running share, the oldest first.
     pub shares: Vec<Status>,
@@ -1398,6 +1615,7 @@ impl Default for Ui {
             audio: true,
             audio_device: None,
             quality: Quality::default(),
+            subject: Subject::default(),
             access: Access::default(),
             shares: Vec::new(),
             editing: None,
@@ -1485,7 +1703,7 @@ impl Ui {
         if self.editing_share().is_some() {
             return;
         }
-        self.quality = defaults.quality;
+        self.quality = defaults.quality_for(self.subject);
         self.access = defaults.access;
         if !self.selected.as_ref().is_some_and(|s| s.kind.is_camera()) {
             self.audio = defaults.audio;
@@ -1633,6 +1851,8 @@ struct Share {
     fast_capture: bool,
     /// Whether hardware AV1 is offered to viewers, once capture started.
     hardware_av1: bool,
+    /// Whether the worker records the system audio it was asked for.
+    sounding: bool,
     /// A change to the running share the worker was too busy to take yet.
     unsent: Option<publish_media::Live>,
     /// Whether you asked to see this share's own picture.
@@ -1662,6 +1882,7 @@ impl Share {
             },
             fast_capture: false,
             hardware_av1: false,
+            sounding: true,
             unsent: None,
             shown: None,
         }
@@ -1680,7 +1901,8 @@ impl Share {
         match (self.options.hardware_av1, self.hardware_av1) {
             (false, _) => {}
             (true, true) => parts.push("Hardware AV1"),
-            (true, false) => parts.push("VP8, AV1 unavailable"),
+            // On by default, so it also stands for a computer that has no such encoder.
+            (true, false) => parts.push("VP8"),
         }
         match (self.options.fast_capture, self.fast_capture) {
             (false, _) => {}
@@ -1698,7 +1920,8 @@ impl Share {
         status.access = self.options.access;
         status.source = self.options.source.name.clone();
         status.kind = Some(self.options.source.kind.clone());
-        status.system_audio = self.options.audio.is_some();
+        status.system_audio = self.options.audio.is_some() && self.sounding;
+        status.sound_lost = self.options.audio.is_some() && !self.sounding;
         status.quality = self.options.quality;
         status.preview = self.preview;
         status.shown = self
@@ -1765,8 +1988,13 @@ impl Share {
     fn configure(&mut self, live: publish_media::Live) -> Result<()> {
         live.quality.validate()?;
         ensure!(self.worker.is_some(), "Sharing has stopped");
-        if self.options.audio == live.audio && self.options.quality == live.quality {
+        // Asked for as it is while it doesn't sound, the worker tries again.
+        let again = live.audio.is_some() && !self.sounding;
+        if self.options.audio == live.audio && self.options.quality == live.quality && !again {
             return Ok(());
+        }
+        if self.options.quality == live.quality {
+            self.sounding = true;
         }
         self.options.audio = live.audio.clone();
         self.options.quality = live.quality;
@@ -2113,6 +2341,15 @@ impl Share {
                 self.status.audio_level = level;
                 self.emit(link);
             }
+            publish_media::Output::Sound(on) => {
+                self.sounding = on;
+                if on {
+                    let _ = link
+                        .events
+                        .try_send(client::Event::Recovered(Source::StreamAudio));
+                }
+                self.emit(link);
+            }
             // The share carries on, so this is no "Screen sharing stopped".
             publish_media::Output::Warning(detail) => {
                 let _ = link.events.try_send(client::Event::Warning {
@@ -2143,6 +2380,9 @@ pub struct Publisher {
     surfaces: Arc<Surfaces>,
     /// Whether this server is the one on screen; only then do shares show their own picture.
     foreground: bool,
+    /// Where this app plays its voices now, which shares leave out of their system audio. It is
+    /// another output than the chosen one while that is gone.
+    voice_output: Option<DeviceChoice>,
 }
 
 impl Publisher {
@@ -2165,6 +2405,7 @@ impl Publisher {
             next_key: 0,
             surfaces,
             foreground: false,
+            voice_output: None,
         }
     }
     pub fn active(&self) -> bool {
@@ -2286,7 +2527,24 @@ impl Publisher {
         }
         self.settle();
     }
-    pub fn start(&mut self, options: Options) -> Result<()> {
+    /// The output this app's voices play on now, if it has one.
+    pub fn set_voice_output(&mut self, output: Option<DeviceChoice>) {
+        if output.is_some() {
+            self.voice_output = output;
+        }
+        for share in &mut self.shares {
+            if share.active()
+                && self.voice_output.is_some()
+                && share.options.voice_output != self.voice_output
+                && share
+                    .command(publish_media::Input::VoiceOutput(self.voice_output.clone()))
+                    .is_ok()
+            {
+                share.options.voice_output = self.voice_output.clone();
+            }
+        }
+    }
+    pub fn start(&mut self, mut options: Options) -> Result<()> {
         ensure!(
             self.shares.len() < MAX_SHARES,
             "You can share up to {MAX_SHARES} streams at once. Stop one first."
@@ -2310,6 +2568,9 @@ impl Publisher {
             "Wait for the server cooldown before sharing"
         );
         options.quality.validate()?;
+        if self.voice_output.is_some() {
+            options.voice_output = self.voice_output.clone();
+        }
         let worker = publish_media::start(options.clone())?;
         self.next_key += 1;
         let mut share = Share::new(self.next_key, worker, options);

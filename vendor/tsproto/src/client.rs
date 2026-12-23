@@ -354,7 +354,6 @@ impl Client {
 			break;
 		}
 
-		let clientek_id;
 		{
 			let command = self.get_command().await?;
 
@@ -473,9 +472,10 @@ impl Client {
 				OutCommand::new(Direction::C2S, Flags::empty(), PacketType::Command, "clientek");
 			cmd.write_arg("ek", &ek_s);
 			cmd.write_arg("proof", &proof_s);
-			clientek_id = self.send_packet(cmd.into_packet())?;
+			// Don't wait for the ack: the caller sends clientinit next. If either gets lost, or
+			// a server can't read clientinit yet, the resender sends it again.
+			self.send_packet(cmd.into_packet())?;
 		}
-		self.wait_for_ack(clientek_id).await?;
 
 		Ok(())
 	}
@@ -732,7 +732,8 @@ mod tests {
 
 	use super::*;
 	use crate::connection::Event;
-	use crate::resend::PartialPacketId;
+	use crate::license::LicenseBlockType;
+	use crate::resend::{PacketStat, PartialPacketId};
 
 	static TRACING: Lazy<()> = Lazy::new(|| tracing_subscriber::fmt().with_test_writer().init());
 
@@ -917,6 +918,88 @@ mod tests {
 		}
 	}
 
+	/// The type and id of a packet.
+	type Sent = (PacketType, u16);
+
+	/// The client's socket on a line that loses some packets, and a record of all it sent.
+	struct LossySocket {
+		inner: SimulatedSocket,
+		/// Each entry loses one packet.
+		lose: Mutex<Vec<Sent>>,
+		sent: Arc<Mutex<Vec<Sent>>>,
+	}
+
+	impl Socket for LossySocket {
+		fn poll_recv_from(
+			&self,
+			cx: &mut Context,
+			buf: &mut ReadBuf,
+		) -> Poll<io::Result<SocketAddr>> {
+			self.inner.poll_recv_from(cx, buf)
+		}
+
+		fn poll_send_to(
+			&self,
+			cx: &mut Context,
+			buf: &[u8],
+			target: SocketAddr,
+		) -> Poll<io::Result<usize>> {
+			let packet = InPacket::try_new(Direction::C2S, buf).unwrap();
+			let id = (packet.header().packet_type(), packet.header().packet_id());
+			self.sent.lock().unwrap().push(id);
+			let mut lose = self.lose.lock().unwrap();
+			if let Some(i) = lose.iter().position(|l| *l == id) {
+				lose.remove(i);
+				return Poll::Ready(Ok(buf.len()));
+			}
+			self.inner.poll_send_to(cx, buf, target)
+		}
+
+		fn local_addr(&self) -> io::Result<SocketAddr> {
+			self.inner.local_addr()
+		}
+	}
+
+	/// The client's socket on a way to the server that takes this long.
+	struct SlowSocket {
+		inner: SimulatedSocket,
+		takes: Arc<Mutex<Duration>>,
+		sent: Arc<Mutex<Vec<Sent>>>,
+	}
+
+	impl Socket for SlowSocket {
+		fn poll_recv_from(
+			&self,
+			cx: &mut Context,
+			buf: &mut ReadBuf,
+		) -> Poll<io::Result<SocketAddr>> {
+			self.inner.poll_recv_from(cx, buf)
+		}
+
+		fn poll_send_to(
+			&self,
+			_: &mut Context,
+			buf: &[u8],
+			target: SocketAddr,
+		) -> Poll<io::Result<usize>> {
+			let packet = InPacket::try_new(Direction::C2S, buf).unwrap();
+			let id = (packet.header().packet_type(), packet.header().packet_id());
+			self.sent.lock().unwrap().push(id);
+			let (inner, packet) = (self.inner.clone(), buf.to_vec());
+			let takes = *self.takes.lock().unwrap();
+			tokio::spawn(async move {
+				time::sleep(takes).await;
+				let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+				let _ = inner.poll_send_to(&mut cx, &packet, target);
+			});
+			Poll::Ready(Ok(buf.len()))
+		}
+
+		fn local_addr(&self) -> io::Result<SocketAddr> {
+			self.inner.local_addr()
+		}
+	}
+
 	pub struct TestConnection {
 		pub client: Client,
 		pub server: Client,
@@ -949,6 +1032,15 @@ mod tests {
 			crate::log::add_logger_with_verbosity(3, &mut server);
 
 			Ok(Self { client, server })
+		}
+
+		/// A connection whose client loses these packets, and what the client sends.
+		fn lossy(lose: Vec<Sent>) -> Result<(Self, Arc<Mutex<Vec<Sent>>>)> {
+			let addr = "127.0.0.1:0".parse()?;
+			let (inner, socket1) = SimulatedSocket::pair(addr, addr);
+			let sent = Arc::new(Mutex::new(Vec::new()));
+			let socket0 = LossySocket { inner, lose: Mutex::new(lose), sent: sent.clone() };
+			Ok((Self::new_with_sockets(Box::new(socket0), Box::new(socket1))?, sent))
 		}
 
 		pub fn set_connected(&mut self) {
@@ -1064,6 +1156,53 @@ mod tests {
 			matches!(r, super::Result::<()>::Err(Error::TsProto(crate::Error::Timeout(_)))),
 			"Connection should timeout (result: {:?})",
 			r
+		);
+		Ok(())
+	}
+
+	/// A ping leaves when its time has come, not when something else happens next.
+	#[tokio::test(start_paused = true)]
+	async fn a_ping_measures_only_the_line() -> Result<()> {
+		let mut state = TestConnection::new()?;
+		state.set_connected();
+		// Only the client pings, half a second away from its other timers.
+		state.server.resender.set_state(ResenderState::Connecting);
+		for wait in [500, 1500] {
+			tokio::select!(
+				_ = time::sleep(Duration::from_millis(wait)) => {}
+				_ = state.client.wait_disconnect() => bail!("Unexpected disconnect"),
+				_ = state.server.wait_disconnect() => bail!("Unexpected disconnect"),
+			);
+			state.client.send_packet(OutPacket::new_with_dir(
+				Direction::C2S,
+				Flags::empty(),
+				PacketType::Ping,
+			))?;
+		}
+		// The answers to the first of those and to the one the client sent by itself since
+		assert_eq!(state.client.resender.stats.total_packets[PacketStat::InKeepalive as usize], 2);
+		assert!(state.client.resender.stats.rtt < Duration::from_millis(5));
+		Ok(())
+	}
+
+	/// Voice that still comes in is no sign that ours gets through: only answers count.
+	#[tokio::test(start_paused = true)]
+	async fn a_server_that_talks_but_never_answers_is_lost() -> Result<()> {
+		let pings = (0..100).map(|id| (PacketType::Ping, id)).collect();
+		let (mut state, _) = TestConnection::lossy(pings)?;
+		state.set_connected();
+		tokio::select!(
+			_ = time::sleep(Duration::from_millis(10_500)) => {}
+			_ = state.client.wait_disconnect() => bail!("Unexpected disconnect"),
+			_ = state.server.wait_disconnect() => bail!("Unexpected disconnect"),
+		);
+		// The server's own pings, one each second
+		assert!(state.client.resender.stats.total_packets[PacketStat::InKeepalive as usize] >= 9);
+		assert_eq!(state.client.resender.silent_for(), Duration::from_millis(10_500));
+		tokio::select!(
+			_ = time::sleep(Duration::from_secs(25)) => bail!("Still waiting for an answer"),
+			r = state.client.wait_disconnect() => assert!(matches!(r, Err(Error::TsProto(crate::Error::Timeout(_))))),
+			_ = state.server.wait_disconnect() => bail!("Unexpected disconnect"),
 		);
 		Ok(())
 	}
@@ -1348,5 +1487,246 @@ mod tests {
 	#[tokio::test]
 	async fn some_out_of_order() -> Result<()> {
 		out_of_order_test(vec![5, 3, 7, 8, 2, 0, 6, 1]).await
+	}
+
+	/// The app sends a command a second in a busy channel. When the way to the server gets much
+	/// longer, each of them is sent again before its answer can be there, and such an answer
+	/// measures nothing: the ping has to come from somewhere else.
+	#[tokio::test(start_paused = true)]
+	async fn a_longer_way_is_noticed_among_steady_commands() -> Result<()> {
+		for far in [500, 1500] {
+			let addr = "127.0.0.1:0".parse()?;
+			let (inner, socket1) = SimulatedSocket::pair(addr, addr);
+			let takes = Arc::new(Mutex::new(Duration::from_millis(20)));
+			let sent = Arc::new(Mutex::new(Vec::new()));
+			let socket0 = SlowSocket { inner, takes: takes.clone(), sent: sent.clone() };
+			let mut state = TestConnection::new_with_sockets(Box::new(socket0), Box::new(socket1))?;
+			state.set_connected();
+			for second in 0..30 {
+				if second == 10 {
+					let rtt = state.client.resender.stats.rtt;
+					assert!(rtt < Duration::from_millis(30), "{:?}", rtt);
+					*takes.lock().unwrap() = Duration::from_millis(far);
+					sent.lock().unwrap().clear();
+				}
+				let cmd = OutCommand::new(
+					Direction::C2S,
+					Flags::empty(),
+					PacketType::Command,
+					"clientupdate",
+				);
+				state.client.send_packet(cmd.into_packet())?;
+				tokio::select!(
+					_ = time::sleep(Duration::from_secs(1)) => {}
+					r = state.client.wait_disconnect() => bail!("Unexpected disconnect: {:?}", r),
+					_ = state.server.wait_disconnect() => bail!("Unexpected disconnect"),
+				);
+			}
+			let rtt = state.client.resender.stats.rtt;
+			let commands =
+				sent.lock().unwrap().iter().filter(|(t, _)| *t == PacketType::Command).count();
+			assert!(rtt > Duration::from_millis(far * 8 / 10), "{:?} for {} ms", rtt, far);
+			// Known, it is waited for. The longest wait is a second.
+			assert!(far > 1000 || commands <= 23, "{} commands were sent for 20", commands);
+		}
+		Ok(())
+	}
+
+	/// The server's side of the handshake, until the connection ends.
+	async fn serve_handshake(server: &mut Client) -> Result<()> {
+		let first = PartialPacketId { generation_id: 0, packet_id: 1 };
+		let command = PacketType::Command.to_usize().unwrap();
+		server.codec.outgoing_p_ids[command] = Default::default();
+		server.codec.incoming_p_ids[command] = first;
+		// A real server answers the clientinitiv in the last init packet with ack 0, so the
+		// answer to clientek is ack 1.
+		server.codec.outgoing_p_ids[PacketType::Ack.to_usize().unwrap()] = first;
+		let root = EccKeyPrivEd25519::create();
+		let block = EccKeyPrivEd25519::create();
+		let now = OffsetDateTime::now_utc();
+		let mut licenses = Licenses::new().build(|mut b| {
+			b.add_block(LicenseBlockType::Ephemeral)
+				.public_key(&block.to_pub())
+				.not_valid_before(now - ::time::Duration::DAY)
+				.not_valid_after(now + ::time::Duration::DAY);
+		})?;
+		licenses.blocks[0].private_key = Some(block);
+		let server_ek = licenses.derive_private_key(0, root.clone())?;
+		let beta = [7; 54];
+		let mut alpha = [0; 10];
+		let mut client_key = None;
+
+		let arg = |command: &[u8], name: &[u8]| {
+			CommandParser::new(command).1.find_map(|item| match item {
+				CommandItem::Argument(arg) if arg.name() == name => {
+					Some(String::from_utf8(arg.value().get().into_owned()).unwrap())
+				}
+				_ => None,
+			})
+		};
+
+		while let Some(item) = server.next().await {
+			match item? {
+				StreamItem::C2SInit(packet) => match packet.data().data() {
+					C2SInitData::Init0 { .. } => {
+						server.send_packet(OutS2CInit1::new(&[1; 16], [2; 4]))?;
+					}
+					C2SInitData::Init2 { .. } => {
+						server.send_packet(OutS2CInit3::new(&[3; 64], &[5; 64], 2, &[6; 100]))?;
+					}
+					C2SInitData::Init4 { command, .. } => {
+						let decoded = BASE64_STANDARD.decode(arg(command, b"alpha").unwrap())?;
+						alpha.copy_from_slice(&decoded);
+						let omega = arg(command, b"omega").unwrap();
+						client_key = Some(EccKeyPubP256::from_ts(&omega)?);
+
+						let key = server.private_key.clone();
+						let mut cmd = OutCommand::new(
+							Direction::S2C,
+							Flags::empty(),
+							PacketType::Command,
+							"initivexpand2",
+						);
+						cmd.write_arg("l", &BASE64_STANDARD.encode(&licenses.data));
+						cmd.write_arg("beta", &BASE64_STANDARD.encode(beta));
+						cmd.write_arg("omega", &key.to_pub().to_ts());
+						cmd.write_arg("ot", &1);
+						cmd.write_arg("proof", &BASE64_STANDARD.encode(key.sign(&licenses.data)));
+						cmd.write_arg("root", &root.to_pub().to_base64());
+						server.send_packet(cmd.into_packet())?;
+					}
+				},
+				StreamItem::Command(command) => {
+					let content = command.data().packet().content();
+					match CommandParser::new(content).0 {
+						b"clientek" => {
+							let ek = EccKeyPubEd25519::from_base64(&arg(content, b"ek").unwrap())?;
+							let ek = ek.0.decompress().unwrap();
+							let (iv, mac) = algs::compute_iv_mac(&alpha, &beta, &server_ek, &ek);
+							let key = client_key.take().unwrap();
+							server.params = Some(ConnectedParams::new(key, iv, mac));
+						}
+						b"clientinit" => {
+							let mut cmd = OutCommand::new(
+								Direction::S2C,
+								Flags::empty(),
+								PacketType::Command,
+								"initserver",
+							);
+							cmd.write_arg("aclid", &5);
+							server.send_packet(cmd.into_packet())?;
+							server.params.as_mut().unwrap().c_id = 5;
+							server.resender.set_state(ResenderState::Connected);
+						}
+						_ => {}
+					}
+				}
+				_ => {}
+			}
+		}
+		Ok(())
+	}
+
+	/// Connects over a line that loses these packets of the client and stays for another three
+	/// seconds. Returns how long `connect` and how long everything up to `initserver` took,
+	/// and the commands the client sent.
+	async fn handshake(lose: Vec<Sent>) -> Result<(Duration, Duration, Vec<u16>)> {
+		let (mut state, sent) = TestConnection::lossy(lose)?;
+		let client = &mut state.client;
+		let connect = async {
+			let start = time::Instant::now();
+			client.connect().await?;
+			let handshake = start.elapsed();
+			let init =
+				OutCommand::new(Direction::C2S, Flags::empty(), PacketType::Command, "clientinit");
+			client.send_packet(init.into_packet())?;
+			client
+				.filter_commands(|_, command| {
+					let content = command.data().packet().content();
+					Ok(content.starts_with(b"initserver").then_some(()))
+				})
+				.await?;
+			let connected = start.elapsed();
+			let _ = time::timeout(Duration::from_secs(3), client.wait_disconnect()).await;
+			Result::<_>::Ok((handshake, connected))
+		};
+		let (handshake, connected) = tokio::select!(
+			r = connect => r?,
+			r = serve_handshake(&mut state.server) => bail!("The server ended early: {:?}", r),
+		);
+		let commands = sent.lock().unwrap().clone();
+		let commands =
+			commands.into_iter().filter(|(t, _)| *t == PacketType::Command).map(|(_, id)| id);
+		Ok((handshake, connected, commands.collect()))
+	}
+
+	/// Nothing is lost, so nothing is waited for and nothing is sent twice.
+	#[tokio::test(start_paused = true)]
+	async fn the_handshake_takes_no_longer_than_the_answers() -> Result<()> {
+		let (_, connected, commands) = handshake(vec![]).await?;
+		assert!(connected < Duration::from_millis(50), "took {:?}", connected);
+		assert_eq!(commands, [1, 2]);
+		Ok(())
+	}
+
+	/// clientinit follows clientek at once. A server that has not read clientek can't read
+	/// clientinit either, so both are sent again.
+	#[tokio::test(start_paused = true)]
+	async fn a_lost_clientek_is_sent_again_with_clientinit() -> Result<()> {
+		let (handshake, connected, commands) = handshake(vec![(PacketType::Command, 1)]).await?;
+		assert!(handshake < Duration::from_millis(50), "took {:?}", handshake);
+		assert!(connected < Duration::from_millis(700), "took {:?}", connected);
+		assert_eq!(commands[..4], [1, 2, 1, 2]);
+		Ok(())
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_lost_clientinit_is_sent_again() -> Result<()> {
+		let (_, connected, commands) = handshake(vec![(PacketType::Command, 2)]).await?;
+		assert!(connected < Duration::from_millis(400), "took {:?}", connected);
+		assert_eq!(commands, [1, 2, 2]);
+		Ok(())
+	}
+
+	/// After an outage, a lost command is repeated as quickly as before it.
+	#[tokio::test(start_paused = true)]
+	async fn an_outage_does_not_slow_down_later_commands() -> Result<()> {
+		let first = (PacketType::Command, 1);
+		let (mut state, _) =
+			TestConnection::lossy(vec![first, first, first, first, (PacketType::Command, 2)])?;
+		state.set_connected();
+		let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+		state.server.event_listeners.push(Box::new(move |event: &Event| {
+			if let Event::ReceivePacket(packet) = event {
+				if packet.header().packet_type() == PacketType::Command {
+					send.send(time::Instant::now()).unwrap();
+				}
+			}
+		}));
+		let mut took = Vec::new();
+		for _ in 0..2 {
+			let start = time::Instant::now();
+			let cmd = OutCommand::new(
+				Direction::C2S,
+				Flags::empty(),
+				PacketType::Command,
+				"clientupdate",
+			);
+			state.client.send_packet(cmd.into_packet())?;
+			tokio::select!(
+				arrived = recv.recv() => took.push(arrived.unwrap() - start),
+				_ = state.client.wait_disconnect() => bail!("Unexpected disconnect"),
+				_ = state.server.wait_disconnect() => bail!("Unexpected disconnect"),
+			);
+			// Take the ack and a few pongs.
+			tokio::select!(
+				_ = time::sleep(Duration::from_secs(3)) => {}
+				_ = state.client.wait_disconnect() => bail!("Unexpected disconnect"),
+				_ = state.server.wait_disconnect() => bail!("Unexpected disconnect"),
+			);
+		}
+		assert!(took[0] > Duration::from_secs(1), "the outage took {:?}", took[0]);
+		assert!(took[1] <= Duration::from_millis(210), "took {:?}", took[1]);
+		Ok(())
 	}
 }

@@ -28,6 +28,8 @@ mod leveler;
 mod memory;
 #[path = "../../../desktop/src/monster.rs"]
 mod monster;
+#[path = "../../../desktop/src/network.rs"]
+mod network;
 #[path = "../../../desktop/src/profiler.rs"]
 mod profiler;
 #[path = "../../../desktop/src/streaming/mod.rs"]

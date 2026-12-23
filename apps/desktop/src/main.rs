@@ -25,11 +25,15 @@ mod memory_log;
 mod monster;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native_audio;
+mod network;
 mod notify;
 mod omarchy;
 mod onboarding;
+mod pacing;
 mod permissions;
 mod profiler;
+#[cfg(windows)]
+mod push_to_talk;
 mod resume;
 mod reveal_sound;
 mod secret;
@@ -37,6 +41,7 @@ mod server_log;
 mod session_end;
 mod settings;
 mod settings_sync;
+mod settings_writer;
 mod shortcuts;
 mod sounds;
 mod streaming;
@@ -49,6 +54,7 @@ mod ui;
 mod updater;
 mod usage;
 mod voice_levels;
+mod voice_memory;
 mod window_icon;
 mod window_place;
 
@@ -87,7 +93,7 @@ fn main() -> anyhow::Result<()> {
     // The client and `--probe` keep a log file; previews and the other tools only print.
     let logged = match args.first().map(String::as_str) {
         None | Some("--probe") => true,
-        Some(first) => first == autostart::MINIMIZED,
+        Some(first) => first == autostart::MINIMIZED || notify::is_link(first),
     } && !args.iter().any(|arg| ui::is_tool_flag(arg));
     let terminal = !logged || args.first().is_some_and(|arg| arg == "--probe");
     diagnostics::init(logged, logged && settings::debug_logging_saved(), terminal);
@@ -149,6 +155,8 @@ fn main() -> anyhow::Result<()> {
         Some("--uninstall") => return install::uninstall(),
         // Start with Windows, with Start Minimized: the window waits in the notification area.
         Some(autostart::MINIMIZED) => {}
+        // A click on a notification. The window goes to what it was about (`ui::run`).
+        Some(link) if notify::is_link(link) => {}
         // Rune's headless preview tooling (`--snap`, `--scene`, `--tree`, …) reads the rest.
         Some(other) if ui::is_tool_flag(other) => {}
         Some(other) => anyhow::bail!("Unknown argument '{other}'. Use --help."),
@@ -157,6 +165,7 @@ fn main() -> anyhow::Result<()> {
     // Previews and other tools run beside the real client, so only the client itself is single.
     let tool = ui::tooling();
     if !tool {
+        rune::url_schemes([notify::SCHEME]);
         // A second launch brings the running window forward, from the tray too, and ends.
         if !rune::single_instance("io.venator.flexspeak") {
             diagnostics::discard();
@@ -166,15 +175,20 @@ fn main() -> anyhow::Result<()> {
         session_end::install();
         tray::allow();
         // Rune ends the process once the app has quit and never returns from `run`, so the
-        // log's last line is written from its last step.
-        rune::fast_exit(diagnostics::session_end);
+        // last settings and the log's last line are written from its last step.
+        rune::fast_exit(last_step);
     }
     ui::run(ui::Launch {
         restore_place: !tool,
         minimized: !tool && args.iter().any(|arg| arg == autostart::MINIMIZED),
     });
-    diagnostics::session_end();
+    last_step();
     Ok(())
+}
+
+fn last_step() {
+    settings_writer::finish();
+    diagnostics::session_end();
 }
 
 struct App {
@@ -195,6 +209,10 @@ struct App {
     ts6: Option<ts6_import::Imported>,
     shortcut_error: Option<String>,
     settings_path: Option<PathBuf>,
+    /// Writes the settings on a thread of its own. Without one, as in tests, saving waits.
+    settings_writer: Option<Arc<settings_writer::Writer>>,
+    /// The last settings didn't reach the disk, and an alert says so until some do.
+    settings_unwritten: bool,
     alerts: Alerts,
     settings_message: Option<String>,
     hub: Arc<hub::AudioHub>,
@@ -224,6 +242,8 @@ struct App {
     even_out_streams: bool,
     /// `user_audio` and `even_out_voices` as the voice threads read them.
     listening: Arc<client::Listening>,
+    /// How loud people were in earlier runs.
+    voice_memory: voice_memory::VoiceMemory,
     /// Each streamer's stream volume, by identity, as saved: where their streams start. Each
     /// stream then has its own for as long as it runs.
     stream_volumes: BTreeMap<String, u16>,
@@ -259,8 +279,20 @@ struct App {
     /// System notifications shown, by title.
     #[cfg(test)]
     shown_toasts: Vec<String>,
+    #[cfg(test)]
+    toast_links: Vec<String>,
     /// When the last system notification went out, so a burst shows one.
     last_toast: Option<Instant>,
+    /// What a click on one of them leads to.
+    notice_links: notify::Links,
+    /// Messages for you since the window was last in front.
+    missed: Vec<Missed>,
+    /// A notification says who wrote to you while the window is out of sight.
+    message_notices: bool,
+    /// How the microphone starts on a server you connect to.
+    mic_start: settings::MicStart,
+    /// A notice says so when you talk while muted.
+    muted_notice: bool,
     /// `custom_themes` as written in the settings file.
     custom_themes: Vec<serde_json::Value>,
     theme_library: themes::Library,
@@ -349,6 +381,8 @@ struct App {
     /// What shared channel history asked of the backend, for tests, which run nothing.
     #[cfg(test)]
     chat_share_sent: Vec<(hub::SessionId, chat_share::Effect)>,
+    /// Holds uploads back while they would delay your voice.
+    pace: Arc<pacing::Pace>,
     /// What files sent in chat asked of the backend and Files, for tests, which run nothing.
     #[cfg(test)]
     chat_files_sent: Vec<(hub::SessionId, chat_files::Effect)>,
@@ -392,6 +426,9 @@ struct App {
     resume_started: bool,
     /// The channel, with its password, the next connection asks to arrive in.
     arrive_in: Option<(u64, String)>,
+    /// The next connection wasn't asked for by hand: at sign-in, or after an update's restart.
+    /// Nobody may be there to press Connect again, so it keeps trying like a dropped one.
+    unattended: bool,
     auto_connect_checked: bool,
     /// Every server connected or connecting, oldest first.
     sessions: Vec<ServerSession>,
@@ -497,6 +534,9 @@ struct ServerSession {
     streaming: streaming::View,
     /// Bring this server to the front once it connects, since you just asked for it.
     activate_on_connect: bool,
+    /// Its microphone was set when it connected, and that hasn't come up yet: the notice waits
+    /// until this is the server you speak to.
+    mic_unsaid: bool,
     /// Where to go once connected: the saved server's default channel, or where this server
     /// was before an update's restart.
     resume: Option<resume::Server>,
@@ -574,6 +614,7 @@ impl ServerSession {
             channel_secret: None,
             streaming: streaming::View::sharing(surfaces, visible),
             activate_on_connect: false,
+            mic_unsaid: false,
             resume: None,
         }
     }
@@ -589,11 +630,11 @@ impl ServerSession {
         }
     }
 
-    /// How long until a dropped connection is tried again, while it waits to be; `None` while an
-    /// attempt is under way, or when the connection hasn't dropped.
+    /// How long until a connection that dropped, or one made at sign-in that hasn't got through
+    /// yet, is tried again; `None` while an attempt is under way.
     fn retry_in(&self, now: Instant) -> Option<std::time::Duration> {
         self.outage
-            .filter(|_| self.reconnecting && !self.connected)
+            .filter(|_| !self.connected)
             .map(|outage| outage.next_try.saturating_duration_since(now))
             .filter(|wait| !wait.is_zero())
     }
@@ -993,6 +1034,12 @@ fn trace_stream(session: u64, event: &streaming::Event) {
             freeze_seconds = (stats.receive.freeze_seconds * 10.0).round() / 10.0,
             jitter_ms = stats.receive.jitter_ms.round(),
             rtt_ms = stats.receive.rtt_ms.round(),
+            audio_lost = stats.sound.lost,
+            audio_concealed_ms = stats.sound.concealed_ms.round(),
+            audio_buffer_ms = stats.sound.buffer_ms.round(),
+            audio_holes = stats.sound.holes,
+            audio_skips = stats.sound.skips,
+            audio_queue_ms = stats.sound.queue_ms.round(),
             "stats"
         ),
         Event::Catalog(streams) => tracing::debug!(
@@ -1305,8 +1352,9 @@ fn picked_for_auto_watch(
         .any(|member| member.id == publisher && !member.is_self && people.contains(&member.uid))
 }
 
-/// When a failed watch of someone you auto-watch is tried again: soon at first, then less
-/// often. After the last try it waits for you, as any failed watch does.
+/// When a watch that broke off by itself is tried again, or a failed one of someone you
+/// auto-watch: soon at first, then less often. After the last try it waits for you, as any
+/// failed watch does.
 const WATCH_RETRIES: [std::time::Duration; 3] = [
     std::time::Duration::from_secs(3),
     std::time::Duration::from_secs(10),
@@ -1315,8 +1363,8 @@ const WATCH_RETRIES: [std::time::Duration; 3] = [
 /// How long a stream must go without failing for its tries to start over.
 const WATCH_RETRY_RESET: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// A dropped connection on its way back, as the client last described it. The client tries
-/// again by itself, less often the longer the server stays away.
+/// A connection on its way back, or one made at sign-in on its way, as the client last
+/// described it. The client tries again by itself, less often the longer the server stays away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Outage {
     /// Why it isn't back yet.
@@ -1325,7 +1373,7 @@ struct Outage {
     next_try: Instant,
 }
 
-/// The tries at a stream of someone you auto-watch since its watch failed.
+/// The tries at a stream since its watch broke off or failed.
 #[derive(Debug, Clone, Copy)]
 struct WatchRetry {
     tries: usize,
@@ -1335,10 +1383,11 @@ struct WatchRetry {
 }
 
 /// Notes that the watch of `stream` failed, and returns how long until it is tried again if
-/// it still may be.
+/// it still may be. A streamer who has to let you in `by_hand` is asked only once more.
 fn retry_watch(
     retries: &mut HashMap<String, WatchRetry>,
     stream: &str,
+    by_hand: bool,
     now: Instant,
 ) -> Option<std::time::Duration> {
     let retry = retries.entry(stream.to_owned()).or_insert(WatchRetry {
@@ -1350,7 +1399,8 @@ fn retry_watch(
         retry.tries = 0;
     }
     retry.failed = now;
-    let delay = WATCH_RETRIES.get(retry.tries).copied();
+    let most = if by_hand { 1 } else { WATCH_RETRIES.len() };
+    let delay = WATCH_RETRIES[..most].get(retry.tries).copied();
     retry.tries += usize::from(delay.is_some());
     retry.due = delay.map(|delay| now + delay);
     delay
@@ -1447,6 +1497,23 @@ fn asked_to_watch(
         .collect()
 }
 
+/// A system notification, and what a click on it leads to.
+struct Toast {
+    title: String,
+    body: String,
+    about: notify::About,
+}
+
+/// Private messages and lines that name you, in one conversation, that came while another
+/// window was in front.
+struct Missed {
+    session: hub::SessionId,
+    scope: chat::Scope,
+    count: u32,
+    /// A notification said so: one for each conversation until you come back.
+    told: bool,
+}
+
 /// A shortcut being recorded, and why the last key press wasn't accepted.
 pub struct KeyCapture {
     binding: shortcuts::Binding,
@@ -1472,6 +1539,8 @@ enum Message {
     CancelRecording,
     Recorded(shortcuts::Recorded),
     ReloadSettings,
+    /// How the last settings fared on disk; heard only when that is news.
+    SettingsWritten(settings_writer::Report),
     CopySettingsPath,
     /// Copies the error log as text, for a bug report.
     CopyErrorLog,
@@ -1534,6 +1603,7 @@ enum Message {
     UserEvenOut(bool),
     EvenOutVoices(bool),
     EvenOutStreams(bool),
+    LowerStreams(bool),
     CloseUserVolume,
     /// Silences or restores a person for you alone.
     ToggleUserMute(u16),
@@ -1579,6 +1649,14 @@ enum Message {
     CloseRemember(bool),
     /// Settings: what the close button does while connected.
     SetCloseButton(settings::CloseButton),
+    /// Settings: say who wrote to you while the window is out of sight.
+    TellOfMessages(bool),
+    /// Settings: how the microphone starts on a server you connect to.
+    MicStart(settings::MicStart),
+    /// Settings: say so when you talk while muted. The notice's own Don't Show Again too.
+    MutedNotice(bool),
+    /// Closes the notice that your microphone is on, or that it is muted.
+    MicNoticeClose,
     /// Settings: start with Windows, and whether in the tray.
     SetAutostart(autostart::Autostart),
     /// The tray's Disconnect: leaves the server on screen without asking.
@@ -1587,6 +1665,8 @@ enum Message {
     ConfirmDisconnect(bool),
     /// The window gained or lost the system's focus.
     WindowFocus(bool),
+    /// A notification was clicked; its link says which.
+    OpenNotice(String),
     UsageTick,
     ShowTab(Tab),
     OpenSettings(SettingsPage),
@@ -1847,6 +1927,18 @@ fn spoken_list(items: &[String]) -> String {
     }
 }
 
+/// What the microphone meter shows for a reading from 0 to 1: one of 32 steps, as smaller moves
+/// can't be told apart on its bar, and nothing below -60 dB. So a quiet room draws nothing.
+fn meter_step(reading: f32) -> f32 {
+    const STEPS: f32 = 32.0;
+    const FLOOR: f32 = 0.031_6;
+    if reading < FLOOR {
+        0.0
+    } else {
+        (reading * STEPS).round() / STEPS
+    }
+}
+
 impl App {
     fn new(handle: Option<rune::AppHandle<App>>) -> Self {
         let (devices, error) = match audio::devices() {
@@ -1863,12 +1955,16 @@ impl App {
         app.autostart = autostart::current();
         app.system_dark = system_appearance::is_dark().unwrap_or(true);
         app.monster.set_server(monster::built_in_server());
+        let writer = settings_writer::shared();
+        ui::forward_settings_reports(app.handle.clone(), writer.reports());
+        app.settings_writer = Some(writer);
         match settings::path() {
             Ok(path) => app.load_settings(path),
             Err(error) => app.alerts.raise(Source::SettingsLoad, format!("{error:#}")),
         }
         app.omarchy = omarchy::poll(&app.theme_library);
         let (mut shortcuts, events) = shortcuts::Shortcuts::new(app.ptt.clone());
+        let _ = shortcuts.set_ptt_used(app.transmission.mode == transmission::Mode::PushToTalk);
         if app.onboarding.is_none() {
             app.shortcut_error = shortcuts
                 .configure(&app.keybinds)
@@ -1898,9 +1994,13 @@ impl App {
                 .is_some_and(|saved| saved.skip_install_prompt);
         if app.updater.unsupported().is_none() {
             updater::clean_up();
+            updater::forget_installed_later();
             let first = Instant::now() + updater::FIRST_CHECK_DELAY;
             app.updater.next_check = Some(first);
             app.updater.next_listen = Some(first);
+        }
+        if let Some(path) = &app.settings_path {
+            audio_processing::GAINS.load(&audio_processing::Gains::path(path));
         }
         if app.onboarding.is_none()
             && let Some(path) = &app.settings_path
@@ -1955,6 +2055,8 @@ impl App {
             ts6: None,
             shortcut_error: None,
             settings_path: None,
+            settings_writer: None,
+            settings_unwritten: false,
             alerts,
             settings_message: None,
             hub: Arc::new(hub::AudioHub::default()),
@@ -1973,6 +2075,7 @@ impl App {
             even_out_voices: false,
             even_out_streams: false,
             listening: Arc::default(),
+            voice_memory: Default::default(),
             stream_volumes: BTreeMap::new(),
             stream_volumes_changed: None,
             stream_muted: BTreeSet::new(),
@@ -1997,7 +2100,14 @@ impl App {
             played_sounds: Vec::new(),
             #[cfg(test)]
             shown_toasts: Vec::new(),
+            #[cfg(test)]
+            toast_links: Vec::new(),
             last_toast: None,
+            notice_links: notify::Links::default(),
+            missed: Vec::new(),
+            message_notices: true,
+            mic_start: settings::MicStart::default(),
+            muted_notice: true,
             custom_themes: Vec::new(),
             theme_library: themes::Library::new(&[]),
             omarchy: None,
@@ -2061,6 +2171,7 @@ impl App {
             chat_share_sent: Vec::new(),
             #[cfg(test)]
             chat_files_sent: Vec::new(),
+            pace: Arc::default(),
             reveal_sound: None,
             announce: None,
             unbox_sound: None,
@@ -2086,6 +2197,7 @@ impl App {
             resume: None,
             resume_started: false,
             arrive_in: None,
+            unattended: false,
             auto_connect_checked: false,
             sessions: Vec::new(),
             active: None,
@@ -2128,6 +2240,7 @@ impl App {
             },
             muted: server.muted,
             deafened: server.deafened,
+            unread: self.missed.iter().map(|missed| missed.count).sum(),
         })
     }
 
@@ -2309,6 +2422,7 @@ impl App {
         self.ui.close_chat_lists();
         self.chat_seen();
         self.sync_page_visibility();
+        self.say_microphone();
     }
 
     /// Picks another server to show after this one goes, or none.
@@ -2361,21 +2475,33 @@ impl App {
         self.alerts.raise_in(id.0, server, source, detail);
     }
 
-    /// Lines up another try at a failed watch of someone you auto-watch, unless its tries are
-    /// used up. True if one is coming.
-    fn retry_failed_watch(&mut self, id: hub::SessionId, stream: &streaming::StreamInfo) -> bool {
+    /// Lines up another try at a watch that broke off by itself, or a failed one of someone you
+    /// auto-watch, unless its tries are used up. True if one is coming.
+    fn retry_failed_watch(
+        &mut self,
+        id: hub::SessionId,
+        stream: &streaming::StreamInfo,
+        broke_off: bool,
+        by_hand: bool,
+    ) -> bool {
         let picked = self.session(id).is_some_and(|session| {
             session.connected
-                && picked_for_auto_watch(
-                    &session.state.channels,
-                    stream.publisher,
-                    &self.auto_watch,
-                )
+                && (broke_off
+                    || picked_for_auto_watch(
+                        &session.state.channels,
+                        stream.publisher,
+                        &self.auto_watch,
+                    ))
         });
         let Some(session) = self.session_mut(id).filter(|_| picked) else {
             return false;
         };
-        let delay = retry_watch(&mut session.watch_retries, &stream.id, Instant::now());
+        let delay = retry_watch(
+            &mut session.watch_retries,
+            &stream.id,
+            by_hand,
+            Instant::now(),
+        );
         let tries = session
             .watch_retries
             .get(&stream.id)
@@ -2385,15 +2511,17 @@ impl App {
             session = id.0,
             stream = stream.id.as_str(),
             tries,
+            broke_off,
+            by_hand,
             again_in_s = delay.map_or(0, |delay| delay.as_secs()),
-            "auto-watched stream failed; {}",
+            "watch failed; {}",
             if delay.is_some() { "trying again" } else { "no tries left" }
         );
         delay.is_some()
     }
 
-    /// The failed watches due another try, by session: still live, not watched, and shared by
-    /// someone still picked for auto-watch.
+    /// The failed watches due another try, by session: still live, and either still holding
+    /// their place on the stage or not watched and shared by someone still picked for auto-watch.
     fn due_watch_retries(&mut self, now: Instant) -> Vec<(hub::SessionId, String)> {
         let people = &self.auto_watch;
         let mut due = Vec::new();
@@ -2402,6 +2530,25 @@ impl App {
                 retry.due.is_some()
                     || now.saturating_duration_since(retry.failed) < WATCH_RETRY_RESET
             });
+            // A try that went out has the client take its place over at once. One still held by
+            // now was refused, as while the server asks to slow down, and the client said so.
+            let refused: Vec<String> = session
+                .streaming
+                .held()
+                .map(|watch| watch.stream.id.clone())
+                .filter(|stream| {
+                    let retry = session.watch_retries.get(stream);
+                    retry.is_none_or(|retry| retry.due.is_none())
+                })
+                .collect();
+            for stream in refused {
+                session.streaming.forget(&stream);
+            }
+            let held: Vec<String> = session
+                .streaming
+                .held()
+                .map(|watch| watch.stream.id.clone())
+                .collect();
             let mut watched = session.streaming.watched();
             for (stream, retry) in &mut session.watch_retries {
                 if retry.due.is_none_or(|at| at > now) {
@@ -2409,6 +2556,10 @@ impl App {
                 }
                 retry.due = None;
                 if !session.connected {
+                    continue;
+                }
+                if held.contains(stream) {
+                    due.push((session.id, stream.clone()));
                     continue;
                 }
                 let live: Vec<_> = session
@@ -2474,6 +2625,11 @@ impl App {
         {
             let value = !self.server().muted;
             self.set_muted(id, value);
+            self.note_microphone(id);
+            self.ui.mic_open = None;
+            self.ui.muted_talk = None;
+            // Whoever just muted knows it, and goes on talking to somebody in the room.
+            self.ui.muted_talk_after = Some(Instant::now() + ui::JUST_MUTED);
             self.play_sound(if value {
                 sounds::Sound::MicOff
             } else {
@@ -2488,6 +2644,9 @@ impl App {
         {
             let value = !self.server().deafened;
             self.set_deafened(id, value);
+            self.note_microphone(id);
+            self.ui.mic_open = None;
+            self.ui.muted_talk = None;
             self.play_sound(if value {
                 sounds::Sound::Deafened
             } else {
@@ -2501,12 +2660,12 @@ impl App {
     /// Asks for attention while the window is in the background: the taskbar button flashes
     /// until it comes to the front, and `toast` shows as a system notification, one per
     /// `TOAST_GAP` at most. Does nothing while the window is in front.
-    fn background_attention(&mut self, toast: Option<(String, String)>) {
+    fn background_attention(&mut self, toast: Option<Toast>) {
         if self.window_focused {
             return;
         }
         window_place::flash(true);
-        let Some((title, body)) = toast else {
+        let Some(toast) = toast else {
             return;
         };
         let now = Instant::now();
@@ -2517,18 +2676,97 @@ impl App {
             return;
         }
         self.last_toast = Some(now);
-        self.show_toast(&title, &body);
+        self.show_toast(toast);
     }
 
     /// Shows a system notification.
-    fn show_toast(&mut self, title: &str, body: &str) {
+    fn show_toast(&mut self, toast: Toast) {
+        let Toast { title, body, about } = toast;
+        let link = self.notice_links.link(about);
         #[cfg(test)]
         {
             let _ = body;
-            self.shown_toasts.push(title.to_owned());
+            self.shown_toasts.push(title);
+            self.toast_links.push(link);
         }
         #[cfg(not(test))]
-        notify::show(title, body);
+        notify::show(&title, &body, link);
+    }
+
+    /// Goes to what the clicked notification with this link was about. The window is on its way
+    /// to the front, and stays as it is for a link from an earlier run or a server you've left.
+    fn open_notice(&mut self, link: &str) -> Task {
+        use notify::About;
+        if self.onboarding.is_some() {
+            return Task::none();
+        }
+        let Some(about) = self.notice_links.about(link).cloned() else {
+            return Task::none();
+        };
+        if let About::Messages(id, _)
+        | About::Poke(id, _)
+        | About::Watch(id)
+        | About::Microphone(id) = &about
+        {
+            if self.session(*id).is_none_or(|session| session.stopping) {
+                return Task::none();
+            }
+            let _ = self.update(Message::SwitchServer(*id));
+        }
+        match about {
+            About::Messages(_, scope) => {
+                return self.update(Message::Chat(chat::Action::Open(scope)));
+            }
+            // Its card lies over whatever is open; the others waiting come after it.
+            About::Poke(_, key) => {
+                let pokes = &mut self.server_mut().pokes;
+                if let Some(at) = pokes.iter().position(|poke| poke.key == key) {
+                    pokes[..=at].rotate_right(1);
+                }
+            }
+            About::Watch(_) | About::Microphone(_) => {
+                self.leave_collection();
+                self.chat_come_back();
+            }
+            About::Caffeine => return self.update(Message::CaffeineLowClose(true)),
+        }
+        Task::none()
+    }
+
+    /// Counts a message for you that came while another window was in front, for the tray icon,
+    /// and says who it is from in a notification: only while the window is out of sight, where
+    /// a flashing taskbar button may not be seen or isn't there, and once for a conversation
+    /// until you come back. Never what was said, as notifications show on a locked screen too.
+    fn message_missed(&mut self, id: hub::SessionId, entry: &chat::Entry) {
+        let known = self
+            .missed
+            .iter()
+            .position(|missed| missed.session == id && missed.scope == entry.scope);
+        let index = known.unwrap_or_else(|| {
+            self.missed.push(Missed {
+                session: id,
+                scope: entry.scope.clone(),
+                count: 0,
+                told: false,
+            });
+            self.missed.len() - 1
+        });
+        let away = self.window_hidden || self.ui.unseen;
+        let missed = &mut self.missed[index];
+        missed.count = missed.count.saturating_add(1);
+        if missed.told || !away || !self.message_notices {
+            return;
+        }
+        missed.told = true;
+        self.show_toast(Toast {
+            title: if entry.scope.is_private() {
+                format!("{} sent you a message", entry.from)
+            } else {
+                format!("{} mentioned you", entry.from)
+            },
+            body: "Open Flexspeak to read it.".into(),
+            about: notify::About::Messages(id, entry.scope.clone()),
+        });
     }
 
     fn play_sound(&mut self, sound: sounds::Sound) {
@@ -2619,12 +2857,60 @@ impl App {
         }
     }
 
-    /// Keeps what this share used for the next one, on every server.
+    /// What a share of `kind` shows, as far as its quality goes.
+    fn share_subject(
+        &self,
+        kind: Option<&streaming::publishing::SourceKind>,
+    ) -> streaming::publishing::Subject {
+        use streaming::publishing::{SourceKind, Subject};
+        let game = |kind: &SourceKind| {
+            let known = &self.ui.quick_sources;
+            known.iter().any(|source| source.kind == *kind) || self.ui.shared_games.contains(kind)
+        };
+        match kind {
+            Some(SourceKind::Camera(_)) => Subject::Camera,
+            Some(window @ SourceKind::Window(_)) if game(window) => Subject::Game,
+            _ => Subject::Screen,
+        }
+    }
+
+    /// Puts the quality kept for the kind of source now chosen in the share dialog there, once
+    /// that is another kind than before. What was set for the last kind is kept for it first.
+    fn follow_share_source(&mut self) {
+        let sharing = &self.server().streaming.sharing;
+        let subject = self.share_subject(sharing.selected.as_ref().map(|source| &source.kind));
+        if sharing.editing_share().is_some() || sharing.subject == subject {
+            return;
+        }
+        let mut next = self.share_defaults;
+        // A closed dialog's was kept as it closed, and another server's may have come since.
+        if self.server().streaming.share_open {
+            next.keep(sharing.subject, sharing.quality);
+            self.save_share_defaults(next);
+        }
+        let sharing = &mut self.server_mut().streaming.sharing;
+        sharing.subject = subject;
+        sharing.quality = next.quality_for(subject);
+    }
+
+    fn save_share_defaults(&mut self, next: streaming::publishing::ShareDefaults) {
+        if next == self.share_defaults {
+            return;
+        }
+        self.share_defaults = next;
+        self.save_preference(
+            |saved| saved.share = next,
+            "Your sharing settings apply for now but were not saved",
+        );
+    }
+
+    /// Starts a share as the dialog has it, which the next one starts with on every server
+    /// (`dialog`), or with one press, at the quality kept for that kind of source.
     fn start_share(
         &mut self,
         source: streaming::publishing::ShareSource,
         access: streaming::publishing::Access,
-        remember: bool,
+        dialog: bool,
     ) -> Task {
         let sharing = &self.server().streaming.sharing;
         if !self.server().connected
@@ -2649,7 +2935,13 @@ impl App {
         } else {
             None
         };
-        let quality = self.server().streaming.sharing.quality;
+        let subject = self.share_subject(Some(&source.kind));
+        let quality = if dialog {
+            self.server().streaming.sharing.quality
+        } else {
+            self.share_defaults.quality_for(subject)
+        };
+        let kind = source.kind.clone();
         let settings::Streaming {
             fast_capture,
             hardware_av1,
@@ -2663,13 +2955,18 @@ impl App {
                 access,
                 // Windows only: elsewhere it isn't asked for, so the dialog doesn't report it.
                 fast_capture: fast_capture && cfg!(windows),
-                hardware_av1,
+                hardware_av1: hardware_av1 && cfg!(windows),
             },
         )) {
             self.server_mut().streaming.share_open = false;
             self.server_mut().streaming.sharing.previews.clear();
-            if remember {
+            if dialog {
                 self.remember_share();
+            }
+            if subject == streaming::publishing::Subject::Game
+                && !self.ui.shared_games.contains(&kind)
+            {
+                self.ui.shared_games.push(kind);
             }
             self.ui.open = None;
         }
@@ -2747,12 +3044,10 @@ impl App {
         if self.share_defaults.audio == on {
             return;
         }
-        self.share_defaults.audio = on;
-        let next = self.share_defaults;
-        self.save_preference(
-            |saved| saved.share = next,
-            "Your sharing settings apply for now but were not saved",
-        );
+        self.save_share_defaults(streaming::publishing::ShareDefaults {
+            audio: on,
+            ..self.share_defaults
+        });
     }
 
     fn remember_share(&mut self) {
@@ -2768,9 +3063,8 @@ impl App {
         let others = sharing
             .shares
             .iter()
-            .any(|share| Some(share.key) != sharing.editing && share.system_audio);
-        let next = streaming::publishing::ShareDefaults {
-            quality: sharing.quality,
+            .any(|share| Some(share.key) != sharing.editing && share.asks_sound());
+        let mut next = streaming::publishing::ShareDefaults {
             access: sharing.access,
             // A camera share turns system sound off without that being a preference.
             audio: if camera || others {
@@ -2778,18 +3072,16 @@ impl App {
             } else {
                 sharing.audio
             },
+            ..self.share_defaults
         };
+        next.keep(sharing.subject, sharing.quality);
         if next == self.share_defaults {
             return;
         }
-        self.share_defaults = next;
         for session in &mut self.sessions {
             session.streaming.sharing.apply(next);
         }
-        self.save_preference(
-            |saved| saved.share = next,
-            "Your sharing settings apply for now but were not saved",
-        );
+        self.save_share_defaults(next);
     }
 
     fn save_sounds(&mut self) {
@@ -2929,6 +3221,29 @@ impl App {
         }
         self.save_caffeine();
         self.commit_nickname();
+        self.save_gains(false);
+    }
+
+    /// Keeps what automatic gain has learned about each microphone, when that has changed.
+    /// Off the interface's thread while the app runs on, and at once when it is about to end.
+    fn save_gains(&self, running: bool) {
+        let Some(path) = &self.settings_path else {
+            return;
+        };
+        let Some(learned) = audio_processing::GAINS.unsaved() else {
+            return;
+        };
+        let path = audio_processing::Gains::path(path);
+        let save = move || {
+            if let Err(error) = audio_processing::Gains::save(&path, &learned) {
+                tracing::warn!(%error, "Microphone gain not saved");
+            }
+        };
+        if running {
+            std::thread::spawn(save);
+        } else {
+            save();
+        }
     }
 
     /// Saves the caffeine switches and mark, if they changed since they were last saved.
@@ -3093,6 +3408,99 @@ impl App {
         }
     }
 
+    /// Notes how the microphone and the sound are left on a server, while connecting goes back
+    /// to that. A file of this computer's own: it isn't synced.
+    fn note_microphone(&mut self, id: hub::SessionId) {
+        if self.mic_start != settings::MicStart::AsLeft || self.loopback {
+            return;
+        }
+        let Some(session) = self
+            .session(id)
+            .filter(|session| session.connected || session.reconnecting)
+        else {
+            return;
+        };
+        let address = session.address.trim().to_owned();
+        let left = settings::MicLeft {
+            muted: session.muted,
+            deafened: session.deafened,
+        };
+        let known = |saved: &settings::Settings| saved.mic_left.get(&address) == Some(&left);
+        if self.saved.as_ref().is_some_and(|saved| !known(saved)) {
+            self.save_preference(
+                |saved| {
+                    saved.mic_left.insert(address, left);
+                },
+                "How you left the microphone was not saved",
+            );
+        }
+    }
+
+    /// Whether what you say goes out by itself: on the server on screen, where it lets you
+    /// talk, and not only while a key is held.
+    fn microphone_open(&self) -> bool {
+        let server = self.server();
+        // Until it has heard that you unmuted, a server doesn't let you talk either.
+        let refused = !server.state.can_talk
+            && server
+                .state
+                .current_members()
+                .iter()
+                .any(|member| member.is_self && !member.mic_muted);
+        self.live()
+            && !server.muted
+            && !server.deafened
+            && !refused
+            && self.transmission.mode != transmission::Mode::PushToTalk
+    }
+
+    /// Says it once for each connection that came up with the microphone open, as soon as that
+    /// server is the one you speak to: at once, or when you switch to it or it takes over from
+    /// one that went.
+    fn say_microphone(&mut self) {
+        let Some(id) = self.active.filter(|_| self.live()) else {
+            return;
+        };
+        if std::mem::take(&mut self.server_mut().mic_unsaid) && self.microphone_open() {
+            self.microphone_came_on(id);
+        }
+    }
+
+    /// Says that people hear you on the server you came to: on the window, and in a system
+    /// notification while that is out of sight, as when Flexspeak starts with Windows.
+    fn microphone_came_on(&mut self, id: hub::SessionId) {
+        self.ui.mic_open = Some((id, Instant::now() + ui::MIC_NOTICE));
+        if self.window_hidden || self.ui.unseen {
+            let server = self.server().title().to_owned();
+            self.show_toast(Toast {
+                title: "Your microphone is on".into(),
+                body: format!("You're connected to {server}, and people there can hear you."),
+                about: notify::About::Microphone(id),
+            });
+        }
+    }
+
+    /// Once a second: puts up the notice that you're muted when you talk all the same, at most
+    /// once a minute, and has the microphone listened to for it only while the notice could
+    /// come up. True when it did.
+    fn watch_muted_talk(&mut self, now: Instant) -> bool {
+        let server = self.server();
+        let listen = self.muted_notice
+            && !self.ui.unseen
+            && self.live()
+            && server.muted
+            && !server.deafened
+            && server.state.can_talk
+            && self.ui.muted_talk_after.is_none_or(|at| now >= at);
+        self.hub.listen_while_muted(listen);
+        if !(self.hub.talked_while_muted() && listen) {
+            return false;
+        }
+        self.ui.muted_talk = Some(now + ui::MIC_NOTICE);
+        self.ui.muted_talk_after = Some(now + ui::MUTED_TALK_GAP);
+        true
+    }
+
     /// Files from before the collection server was built in may name the one typed in Settings
     /// then. A session with another server is no good with this one, and neither is the
     /// settings version that account saw, so both are dropped; true when they were. The old
@@ -3135,6 +3543,7 @@ impl App {
                     hide_system_clients = saved.hide_system_clients,
                     even_out_voices = saved.even_out_voices,
                     even_out_streams = saved.even_out_streams,
+                    lower_streams = saved.lower_streams,
                     interface_size = saved.interface_size,
                     close_button = ?saved.close_button,
                     auto_download_updates = saved.auto_download_updates,
@@ -3152,6 +3561,7 @@ impl App {
                 self.alerts.raise(Source::SettingsLoad,format!("{error:#}. The file was not changed. Repair it and Reload, or Save to replace it with the values shown."));
             }
         }
+        self.voice_memory.open(&path, &self.hub);
         self.settings_path = Some(path);
         if forget_session {
             self.forget_backend_session_file();
@@ -3198,6 +3608,12 @@ impl App {
 
     fn begin_setup(&mut self) {
         self.find_ts6();
+        // There is no file yet, so nobody has chosen these. A TeamSpeak 6 import and setup's
+        // own steps come after.
+        self.audio_processing = audio_processing::Settings::first_run();
+        self.transmission = transmission::Settings::first_run();
+        self.even_out_voices = true;
+        self.sync_listening();
         self.onboarding = Some(onboarding::Step::Username);
         self.ui.nickname.focused = true;
         self.onboarding_error = None;
@@ -3453,7 +3869,9 @@ impl App {
         let mut shown = None;
         for index in self.auto_connect_servers() {
             let address = self.servers[index].address.trim().to_owned();
+            self.unattended = true;
             tasks.push(self.update(Message::Connect(index)));
+            self.unattended = false;
             if let Some(id) = self.session_at(&address).map(|session| session.id)
                 && let Some(session) = self.session_mut(id)
             {
@@ -3727,6 +4145,7 @@ impl App {
         self.even_out_voices = saved.even_out_voices;
         self.sync_listening();
         self.set_even_out_streams(saved.even_out_streams);
+        self.home.streaming.surfaces.set_lower(saved.lower_streams);
         self.stream_volumes = saved.stream_volumes;
         self.stream_muted = saved.stream_muted;
         self.auto_watch = saved.auto_watch;
@@ -3743,6 +4162,9 @@ impl App {
             apply_stream_view(&mut session.streaming, saved.stream_view);
         }
         self.chat_options = saved.chat;
+        self.message_notices = saved.message_notices;
+        self.mic_start = saved.mic_start;
+        self.muted_notice = saved.muted_notice;
         self.caffeine = saved.caffeine;
         // A weight from a hand-edited file is kept inside what the page offers.
         self.caffeine_weight = saved.caffeine_weight_kg.map(|kg| {
@@ -3806,6 +4228,7 @@ impl App {
             hide_system_clients: self.hide_system_clients.load(Ordering::Relaxed),
             even_out_voices: self.even_out_voices,
             even_out_streams: self.even_out_streams,
+            lower_streams: self.home.streaming.surfaces.lower(),
             sounds: self.sounds.clone(),
             share: self.share_defaults,
             streaming: self.stream_options,
@@ -3813,6 +4236,14 @@ impl App {
             debug_logging: self.debug_logging,
             interface_size: self.interface_size,
             chat: self.chat_options,
+            message_notices: self.message_notices,
+            mic_start: self.mic_start,
+            mic_left: self
+                .saved
+                .as_ref()
+                .map(|saved| saved.mic_left.clone())
+                .unwrap_or_default(),
+            muted_notice: self.muted_notice,
             caffeine: self.caffeine,
             caffeine_weight_kg: self.caffeine_weight,
             skip_install_prompt: self.never_install
@@ -4350,16 +4781,24 @@ impl App {
         if self.saved.as_ref() == Some(&next) {
             return;
         }
-        match self.write_settings(&next) {
+        const FAILED: &str = "Settings from your account were not saved";
+        match self.write_settings(&next, FAILED) {
             Ok(()) => {
+                let was_open = self.microphone_open();
                 self.apply_settings(next);
                 self.retune_audio();
-                self.alerts.recover(Source::SettingsSave);
+                self.settings_handed_over();
+                // Push-to-talk was changed for another way of talking on another computer.
+                if !was_open
+                    && self.microphone_open()
+                    && let Some(id) = self.active
+                {
+                    self.microphone_came_on(id);
+                }
             }
-            Err(error) => self.alerts.raise(
-                Source::SettingsSave,
-                format!("Settings from your account were not saved: {error:#}"),
-            ),
+            Err(error) => self
+                .alerts
+                .raise(Source::SettingsSave, format!("{FAILED}: {error:#}")),
         }
     }
 
@@ -4370,10 +4809,10 @@ impl App {
             return;
         };
         change(&mut saved);
-        match self.write_settings(&saved) {
+        match self.write_settings(&saved, failed) {
             Ok(()) => {
                 self.saved = Some(saved);
-                self.alerts.recover(Source::SettingsSave);
+                self.settings_handed_over();
             }
             Err(error) => self
                 .alerts
@@ -4523,7 +4962,9 @@ impl App {
             self.arrive_in = saved
                 .channel
                 .map(|channel| (channel, saved.channel_password.clone()));
+            self.unattended = true;
             tasks.push(self.update(Message::Connect(index)));
+            self.unattended = false;
             self.arrive_in = None;
             if let Some(id) = self.session_at(&address).map(|session| session.id)
                 && let Some(session) = self.session_mut(id)
@@ -4542,17 +4983,45 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// Writes the settings file. A tooling run (`--snap`, `--scene`, …) writes nothing: its
-    /// scene is made up, and would land in the real file, or in one its made-up path names.
-    fn write_settings(&self, settings: &settings::Settings) -> anyhow::Result<()> {
+    /// Has the settings file written, without waiting for the disk: a failure comes back as
+    /// `Message::SettingsWritten`, with `failed` in front of it. A tooling run (`--snap`,
+    /// `--scene`, …) writes nothing: its scene is made up, and would land in the real file, or
+    /// in one its made-up path names.
+    fn write_settings(&self, settings: &settings::Settings, failed: &str) -> anyhow::Result<()> {
         if ui::tooling() {
             return Ok(());
         }
-        let path = self
-            .settings_path
+        let path = self.settings_file()?;
+        match &self.settings_writer {
+            Some(writer) => writer.save(path, settings, failed),
+            None => settings::save(path, settings),
+        }
+    }
+
+    /// Writes the settings file before going on, for setup: it ends only once they are kept.
+    fn write_settings_now(&self, settings: &settings::Settings) -> anyhow::Result<()> {
+        if ui::tooling() {
+            return Ok(());
+        }
+        let path = self.settings_file()?;
+        match &self.settings_writer {
+            Some(writer) => writer.save_now(path, settings),
+            None => settings::save(path, settings),
+        }
+    }
+
+    fn settings_file(&self) -> anyhow::Result<&Path> {
+        self.settings_path
             .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Settings path is unavailable"))?;
-        settings::save(path, settings)
+            .ok_or_else(|| anyhow::anyhow!("Settings path is unavailable"))
+    }
+
+    /// The settings are written or on their way there. An alert about a disk that refused the
+    /// last ones stays until the writer says one worked.
+    fn settings_handed_over(&mut self) {
+        if !self.settings_unwritten {
+            self.alerts.recover(Source::SettingsSave);
+        }
     }
 
     fn save_settings(&mut self) -> bool {
@@ -4570,9 +5039,10 @@ impl App {
             return false;
         }
         self.keybinds = saved.keybinds.clone();
-        match self.write_settings(&saved) {
+        match self.write_settings_now(&saved) {
             Ok(()) => {
                 self.apply_settings(saved);
+                self.settings_unwritten = false;
                 self.alerts.recover(Source::SettingsSave);
                 self.alerts.recover(Source::SettingsLoad);
                 true
@@ -4625,6 +5095,22 @@ impl App {
             self.report_taken_shortcuts(keys);
         }
         Ok(())
+    }
+
+    /// Has the push-to-talk key listened for while it is how you talk, and left alone otherwise.
+    fn sync_push_to_talk(&mut self) {
+        let used = self.transmission.mode == transmission::Mode::PushToTalk;
+        let Some(shortcuts) = &mut self.shortcuts else {
+            return;
+        };
+        match shortcuts.set_ptt_used(used) {
+            Ok(false) => {}
+            Ok(true) => {
+                let keys = self.keybinds.clone();
+                self.report_taken_shortcuts(&keys);
+            }
+            Err(error) => self.alerts.raise(Source::Shortcuts, format!("{error:#}")),
+        }
     }
 
     /// Says which shortcuts another app holds, or clears that once none is.
@@ -4744,6 +5230,7 @@ impl App {
             } else {
                 self.arrive_in.take()
             },
+            unattended: self.unattended && !loopback,
             input,
             output,
         };
@@ -4957,8 +5444,12 @@ impl App {
                 self.audio_unsaved = true;
             }
             Message::AudioProcessing(options) => {
-                // Without WebRTC only typing suppression applies; refuse the other effects.
-                if options.for_session(false) == options {
+                // Without WebRTC only strong suppression runs; refuse to turn the rest on. A
+                // file from another computer may have it on, which stays for that computer.
+                let suppression = options.suppression();
+                let kept = suppression.available()
+                    && options == self.audio_processing.with_suppression(suppression);
+                if kept || options.for_session(false) == options {
                     self.audio_processing = options;
                     self.save_audio();
                 }
@@ -5022,6 +5513,9 @@ impl App {
                     && let Some(path) = self.settings_path.clone()
                 {
                     self.alerts.begin(Source::SettingsLoad);
+                    if let Some(writer) = &self.settings_writer {
+                        writer.settle(settings_writer::FINISH_LIMIT);
+                    }
                     match settings::load(&path) {
                         Ok(Some(saved)) => match self.configure_shortcuts(&saved.keybinds) {
                             Ok(()) => {
@@ -5042,6 +5536,13 @@ impl App {
             }
             Message::CopyErrorLog => return Task::Copy(self.alerts.history_text()),
             Message::ClearErrorLog => self.alerts.clear_history(),
+            Message::SettingsWritten(result) => {
+                self.settings_unwritten = result.is_err();
+                match result {
+                    Ok(()) => self.alerts.recover(Source::SettingsSave),
+                    Err(problem) => self.alerts.raise(Source::SettingsSave, problem),
+                }
+            }
             Message::CopySettingsPath => {
                 if let Some(path) = &self.settings_path {
                     return Task::Copy(path.display().to_string());
@@ -5244,10 +5745,11 @@ impl App {
                         under_mg = self.caffeine.low(),
                         "caffeine low"
                     );
-                    self.background_attention(Some((
-                        "Caffeine running dangerously low".to_owned(),
-                        format!("You're under {} mg. Time for a can?", self.caffeine.low()),
-                    )));
+                    self.background_attention(Some(Toast {
+                        title: "Caffeine running dangerously low".into(),
+                        body: format!("You're under {} mg. Time for a can?", self.caffeine.low()),
+                        about: notify::About::Caffeine,
+                    }));
                 }
             }
             Message::CaffeineLowClose(add) => {
@@ -5607,7 +6109,6 @@ impl App {
             Message::OpenShare(key) => {
                 self.leave_collection();
                 if self.live() && self.tab == Tab::Home {
-                    let defaults = self.share_defaults;
                     let sharing = &mut self.server_mut().streaming.sharing;
                     let shown = key.and_then(|key| sharing.share(key)).cloned();
                     if shown.is_none() && sharing.full() {
@@ -5619,15 +6120,22 @@ impl App {
                         Some(share) => {
                             sharing.quality = share.quality;
                             sharing.access = share.access;
-                            sharing.audio = share.system_audio;
+                            sharing.audio = share.asks_sound();
+                            let subject = self.share_subject(share.kind.as_ref());
+                            self.server_mut().streaming.sharing.subject = subject;
                         }
                         None => {
                             // How the last share ended is old news in a dialog starting a new one.
                             sharing.ended.clear();
-                            sharing.apply(defaults);
                             sharing.pick_free();
+                            let chosen = sharing.selected.as_ref().map(|s| s.kind.clone());
+                            let subject = self.share_subject(chosen.as_ref());
+                            let defaults = self.share_defaults;
+                            let sharing = &mut self.server_mut().streaming.sharing;
+                            sharing.subject = subject;
+                            sharing.apply(defaults);
                             // One share sending system audio is enough; a second would double it.
-                            if sharing.shares.iter().any(|share| share.system_audio) {
+                            if sharing.shares.iter().any(|share| share.asks_sound()) {
                                 sharing.audio = false;
                             }
                         }
@@ -5726,7 +6234,10 @@ impl App {
                 .filter(|source| !sharing.in_use(source));
                 match next {
                     Some(source) => return self.update(Message::ShareSource(source)),
-                    None => self.server_mut().streaming.sharing.selected = None,
+                    None => {
+                        self.server_mut().streaming.sharing.selected = None;
+                        self.follow_share_source();
+                    }
                 }
             }
             Message::ShareAccess(access) => {
@@ -5779,6 +6290,7 @@ impl App {
                         }
                         self.server_mut().streaming.sharing.sources = sources;
                         self.server_mut().streaming.sharing.pick_free();
+                        self.follow_share_source();
                         return self.take_share_preview();
                     }
                     Err(error) => self.raise_active(Source::StreamPublish, error),
@@ -5792,6 +6304,7 @@ impl App {
                         self.server_mut().streaming.sharing.audio = false;
                     }
                     self.server_mut().streaming.sharing.selected = Some(source);
+                    self.follow_share_source();
                     return self.take_share_preview();
                 }
             }
@@ -5841,7 +6354,7 @@ impl App {
                 // counts; one share sending it is enough, and a camera starts without.
                 let sound = self.share_defaults.audio && !source.kind.is_camera();
                 let sharing = &mut self.server_mut().streaming.sharing;
-                sharing.audio = sound && !sharing.shares.iter().any(|share| share.system_audio);
+                sharing.audio = sound && !sharing.shares.iter().any(|share| share.asks_sound());
                 return self.start_share(source, self.quick_access(), false);
             }
             Message::RefreshQuickSources => {
@@ -5982,6 +6495,8 @@ impl App {
                     return Task::perform(
                         async move {
                             tokio::task::spawn_blocking(move || {
+                                // The bundle takes the file along as it is now.
+                                settings_writer::finish();
                                 diagnostics::save_bundle(report).map_err(|e| format!("{e:#}"))
                             })
                             .await
@@ -6025,8 +6540,10 @@ impl App {
                 {
                     self.save_stream_volumes();
                 }
+                self.save_gains(true);
                 self.process_usage = self.process_monitor.sample();
                 let now = Instant::now();
+                self.voice_memory.tick(&self.hub, now);
                 let nickname = self.nickname.trim().to_owned();
                 for session in &mut self.sessions {
                     if session.connected {
@@ -6342,7 +6859,20 @@ impl App {
                 return self.start(true);
             }
             Message::Reconnect => {
-                self.command(client::Command::Reconnect);
+                if self.server().connected || self.server().reconnecting {
+                    self.command(client::Command::Reconnect);
+                } else {
+                    // Without internet at sign-in, every server waits: one press tries them all.
+                    let waiting: Vec<_> = self
+                        .sessions
+                        .iter()
+                        .filter(|session| session.outage.is_some() && !session.reconnecting)
+                        .map(|session| session.id)
+                        .collect();
+                    for id in waiting {
+                        self.send_to(id, client::Command::Reconnect);
+                    }
+                }
             }
             Message::Stop => {
                 // Leaving cuts a live share off for its viewers, so that asks first.
@@ -6726,6 +7256,14 @@ impl App {
                     "Evening out streams applies for now but was not saved",
                 );
             }
+            // The voice tick reads it from the stream surfaces, which every server shares.
+            Message::LowerStreams(on) => {
+                self.home.streaming.surfaces.set_lower(on);
+                self.save_preference(
+                    |saved| saved.lower_streams = on,
+                    "Lowering streams applies for now but was not saved",
+                );
+            }
             // Saved here rather than on every step of the slider.
             Message::CloseUserVolume => {
                 if self.ui.user_volume.take().is_some() {
@@ -6911,6 +7449,37 @@ impl App {
                 |saved| saved.close_button = choice,
                 "The close choice applies for now but was not saved",
             ),
+            Message::TellOfMessages(on) => {
+                self.message_notices = on;
+                self.save_preference(
+                    |saved| saved.message_notices = on,
+                    "The notification choice applies for now but was not saved",
+                );
+            }
+            Message::MicStart(start) => {
+                self.mic_start = start;
+                self.save_preference(
+                    |saved| saved.mic_start = start,
+                    "The microphone choice applies for now but was not saved",
+                );
+                // From here on it counts how you leave it, starting with how it is.
+                let ids: Vec<_> = self.sessions.iter().map(|session| session.id).collect();
+                for id in ids {
+                    self.note_microphone(id);
+                }
+            }
+            Message::MutedNotice(on) => {
+                self.muted_notice = on;
+                self.ui.muted_talk = None;
+                self.save_preference(
+                    |saved| saved.muted_notice = on,
+                    "The notice choice applies for now but was not saved",
+                );
+            }
+            Message::MicNoticeClose => {
+                self.ui.mic_open = None;
+                self.ui.muted_talk = None;
+            }
             Message::SetAutostart(wanted) => match autostart::set(wanted) {
                 Ok(()) => self.autostart = wanted,
                 Err(error) => self.alerts.raise(
@@ -6922,9 +7491,20 @@ impl App {
                 self.window_focused = focused;
                 if focused {
                     self.window_hidden = false;
+                    for missed in std::mem::take(&mut self.missed) {
+                        if missed.told {
+                            let about = notify::About::Messages(missed.session, missed.scope);
+                            let link = self.notice_links.link(about);
+                            #[cfg(test)]
+                            self.toast_links.retain(|shown| *shown != link);
+                            #[cfg(not(test))]
+                            notify::withdraw(link);
+                        }
+                    }
                     self.chat_seen();
                 }
             }
+            Message::OpenNotice(link) => return self.open_notice(&link),
             Message::Quit => {
                 self.close_prompt = false;
                 self.save_window_place();
@@ -6932,6 +7512,7 @@ impl App {
                     self.save_stream_volumes();
                 }
                 self.flush_unsaved();
+                self.voice_memory.save(&self.hub);
                 if self.idle() {
                     return Task::Exit;
                 }
@@ -7046,15 +7627,15 @@ impl App {
             // Nothing to hear or show beyond the strip: the attempts come quietly until one
             // gets through, which "Reconnected" says.
             client::Event::Reconnecting { wait, cause } => {
-                session.outage = session.reconnecting.then(|| Outage {
+                session.outage = (!session.connected).then(|| Outage {
                     cause,
                     next_try: Instant::now() + wait,
                 });
             }
             client::Event::Connected(detail) => {
                 session.outage = None;
+                let back = std::mem::take(&mut session.reconnecting);
                 if !loopback {
-                    let back = std::mem::take(&mut session.reconnecting);
                     let (sound, words) = if back {
                         (sounds::Sound::Reconnected, "Reconnected")
                     } else {
@@ -7064,6 +7645,7 @@ impl App {
                     sounds_due.push(sound);
                 }
                 session.connected = true;
+                session.mic_unsaid |= !back;
                 session.detail = detail;
                 session.history_due = session.chat.needs_restoring();
                 session.resume_until = Some(Instant::now() + RESUME_CHANNEL_WAIT);
@@ -7075,19 +7657,25 @@ impl App {
                 {
                     session.collapsed_channels = folded.iter().copied().collect();
                 }
-                session.status = if loopback {
-                    "Local microphone test — only you can hear this"
-                } else {
-                    "Connected — microphone starts muted"
-                }
-                .into();
                 let take_over = session.activate_on_connect;
-                // A new session starts muted; restore the microphone as it was.
-                let restored = session.resume.as_mut().map(|resume| {
-                    let state = (resume.muted, resume.deafened);
-                    (resume.muted, resume.deafened) = (true, false);
-                    state
-                });
+                // A new session starts muted; restore the microphone as it was, before a
+                // restart or when you last left this server. A connection that came back by
+                // itself still has it as you set it.
+                let left = self
+                    .saved
+                    .as_ref()
+                    .filter(|_| !back && self.mic_start == settings::MicStart::AsLeft)
+                    .and_then(|saved| saved.mic_left.get(session.address.trim()))
+                    .map(|left| (left.muted, left.deafened));
+                let restored = session
+                    .resume
+                    .as_mut()
+                    .map(|resume| {
+                        let state = (resume.muted, resume.deafened);
+                        (resume.muted, resume.deafened) = (true, false);
+                        state
+                    })
+                    .or(left);
                 self.alerts.recover_in(id.0, Source::Connection);
                 let address = session.address.trim().to_owned();
                 self.alerts.recover_at(&address);
@@ -7101,8 +7689,24 @@ impl App {
                         self.set_deafened(id, true);
                     }
                 }
+                let mode = self.transmission.mode;
+                if let Some(session) = self.session_mut(id) {
+                    session.status = if loopback {
+                        "Local microphone test — only you can hear this"
+                    } else if session.muted || session.deafened {
+                        "Connected — microphone starts muted"
+                    } else if mode == transmission::Mode::PushToTalk {
+                        "Connected — hold push-to-talk to talk"
+                    } else {
+                        "Connected — microphone starts on"
+                    }
+                    .into();
+                }
                 if take_over {
                     self.activate(Some(id));
+                }
+                if self.active == Some(id) {
+                    self.say_microphone();
                 }
             }
             client::Event::State(state) => {
@@ -7281,14 +7885,15 @@ impl App {
                 let message = chat::plain(&message);
                 sounds_due.push(sounds::Sound::Poke);
                 // A poke always notifies, in front or not, and never waits for an earlier one.
-                poke_toast = Some((
-                    format!("{from} poked you"),
-                    if message.is_empty() {
+                poke_toast = Some(Toast {
+                    title: format!("{from} poked you"),
+                    body: if message.is_empty() {
                         "Open Flexspeak to reply.".to_owned()
                     } else {
                         message.clone()
                     },
-                ));
+                    about: notify::About::Poke(id, key.clone()),
+                });
                 if session.pokes.len() >= 10 {
                     session.pokes.remove(0);
                 }
@@ -7303,10 +7908,11 @@ impl App {
                 if let Some(name) =
                     asked_to_watch(&session.streaming.sharing.shares, &event).first()
                 {
-                    toast = Some((
-                        format!("{name} asked to watch your stream"),
-                        "Open Flexspeak to let them in.".to_owned(),
-                    ));
+                    toast = Some(Toast {
+                        title: format!("{name} asked to watch your stream"),
+                        body: "Open Flexspeak to let them in.".into(),
+                        about: notify::About::Watch(id),
+                    });
                 }
                 for sound in &share_sounds {
                     let words = match sound {
@@ -7370,7 +7976,19 @@ impl App {
                 // finds it still on screen.
                 let on_screen = matches!(&event, streaming::Event::State { generation, .. }
                     if session.streaming.watching.iter().any(|w| w.generation == *generation));
-                session.streaming.update(event.clone());
+                // A picture that broke off keeps its place while it is tried again.
+                let broke_off = session.streaming.broke_off(&event);
+                let mut by_hand = false;
+                if let streaming::Event::State { stream, .. } = &event {
+                    let watch = session.streaming.watching(&stream.id);
+                    by_hand = watch.is_some_and(|watch| watch.comeback.by_hand);
+                    if broke_off {
+                        session.streaming.hold(&stream.id);
+                    }
+                }
+                if !broke_off {
+                    session.streaming.update(event.clone());
+                }
                 match &event {
                     streaming::Event::State {
                         phase,
@@ -7378,12 +7996,17 @@ impl App {
                         stream,
                         ..
                     } => match phase {
-                        // Someone you auto-watch is tried again a few times before you hear of
-                        // it, unless they said no.
+                        // A picture that broke off, and someone you auto-watch, is tried again a
+                        // few times before you hear of it, unless they said no.
                         streaming::Phase::Failed => {
                             if streaming::publisher_said_no(detail)
-                                || !self.retry_failed_watch(id, stream)
+                                || !self.retry_failed_watch(id, stream, broke_off, by_hand)
                             {
+                                if let Some(session) = self.session_mut(id)
+                                    && broke_off
+                                {
+                                    session.streaming.forget(&stream.id);
+                                }
                                 self.raise_for(id, Source::StreamWatch, detail)
                             }
                         }
@@ -7480,6 +8103,11 @@ impl App {
                     .update(connection.health(), Instant::now());
                 if session.connected && !loopback {
                     session.connection_history.push(Instant::now(), connection);
+                    let silent = connection
+                        .server_silent_seconds
+                        .is_some_and(|seconds| seconds >= 3);
+                    self.pace
+                        .report(id.0, connection.ping_ms, silent, Instant::now());
                 }
             }
             client::Event::MemberStats { id: client, stats } => {
@@ -7529,6 +8157,7 @@ impl App {
                     !session.password.is_empty(),
                 );
                 self.alerts.close_server(id.0);
+                self.pace.hung_up(id.0);
                 let audio_failed = matches!(error, Some((Source::Audio, _)));
                 let saved = self
                     .servers
@@ -7577,6 +8206,12 @@ impl App {
                     self.activate(next);
                 }
                 self.sessions.remove(index);
+                // Nothing is left to read there. Its notifications still go when you're back.
+                for missed in &mut self.missed {
+                    if missed.session == id {
+                        missed.count = 0;
+                    }
+                }
                 if self.sessions.is_empty() {
                     // The devices close with the last server, and with them what was wrong.
                     self.alerts.recover(Source::AudioFallback);
@@ -7605,11 +8240,11 @@ impl App {
         if toast.is_some() {
             self.background_attention(toast);
         }
-        if let Some((title, body)) = poke_toast {
+        if let Some(toast) = poke_toast {
             if !self.window_focused {
                 window_place::flash(true);
             }
-            self.show_toast(&title, &body);
+            self.show_toast(toast);
         }
         if restore
             && !self.loopback
@@ -8329,6 +8964,7 @@ impl App {
     /// or posts a file's line. Tests keep the list as well, and run none of the tasks.
     fn chat_file_effect(&mut self, id: hub::SessionId, effect: chat_files::Effect) -> Task {
         use chat_files::Effect;
+        let pace = self.pace.clone();
         #[cfg(test)]
         if !matches!(effect, Effect::Post { .. }) {
             self.chat_files_sent.push((id, effect.clone()));
@@ -8393,7 +9029,7 @@ impl App {
                 resume,
                 cancel,
             } => Task::stream(move |emit| {
-                // The bar moves a few times a second, not with every chunk on a fast line.
+                // The bar moves a few times a second.
                 let last = std::cell::Cell::new(None::<Instant>);
                 let progress = |sent: u64, speed: Option<f64>| {
                     let now = Instant::now();
@@ -8406,7 +9042,9 @@ impl App {
                     }
                 };
                 let sent = updater::block_on(async {
-                    Ok(chat_files::upload(&room, &source, size, resume, &cancel, &progress).await)
+                    let sent =
+                        chat_files::upload(&room, &source, size, resume, &cancel, &pace, &progress);
+                    Ok(sent.await)
                 });
                 Message::ChatFileSent(
                     id,
@@ -8718,6 +9356,7 @@ impl App {
         if for_you && !self.window_focused {
             self.play_sound(sounds::Sound::PrivateMessage);
             self.background_attention(None);
+            self.message_missed(id, &entry);
         }
         let Some(session) = self.session_mut(id) else {
             return;
@@ -9216,6 +9855,15 @@ impl App {
         }
     }
 
+    /// The microphone meter's bar, moved to the level now. It draws itself, so a new reading
+    /// needs no new view.
+    fn microphone_meter(&self) -> &rune::Live<f32> {
+        self.ui
+            .microphone_meter
+            .set(meter_step(self.microphone_meter_level()));
+        &self.ui.microphone_meter
+    }
+
     fn microphone_meter_level(&self) -> f32 {
         if self.microphone_icon() == Icon::Mic {
             self.level.sqrt().min(1.0)
@@ -9477,6 +10125,39 @@ mod tests {
         let _ = app.update(Message::ServerAddress(address.into()));
         let _ = app.update(Message::ServerPassword(password.into()));
         let _ = app.update(Message::SubmitServer);
+    }
+
+    #[test]
+    fn a_slow_disk_holds_nothing_up_and_one_that_refuses_still_raises_the_alert() {
+        let (mut app, root) = saved_fixture("slow-disk");
+        let (writer, disk) = settings_writer::tests::slow_disk();
+        let mut reports = writer.reports();
+        app.settings_writer = Some(writer.clone());
+        let rename = |app: &mut App, name: &str| {
+            app.save_preference(|saved| saved.nickname = name.into(), "Kept for now");
+            app.saved.as_ref().unwrap().nickname.clone()
+        };
+        let long = std::time::Duration::from_secs(30);
+        // Nobody answers the disk yet, so a save that waited for it would hang here.
+        assert_eq!(rename(&mut app, "Robin"), "Robin");
+        assert_eq!(disk.begun.recv_timeout(long).unwrap(), "Robin");
+        assert!(app.alerts.visible().is_empty());
+        disk.answer.send(false).unwrap();
+        let report = reports.blocking_recv().unwrap();
+        let _ = app.update(Message::SettingsWritten(report));
+        assert_eq!(app.alerts.visible().len(), 1);
+        // The next change is on its way, but nothing has reached the disk yet.
+        rename(&mut app, "Kim");
+        assert_eq!(app.alerts.visible().len(), 1);
+        disk.answer.send(true).unwrap();
+        let _ = app.update(Message::SettingsWritten(reports.blocking_recv().unwrap()));
+        assert!(app.alerts.visible().is_empty());
+        // Loading the file again waits for what is on its way there.
+        rename(&mut app, "Sam");
+        disk.answer.send(true).unwrap();
+        let _ = app.update(Message::ReloadSettings);
+        assert_eq!(*disk.written.lock().unwrap(), ["Kim", "Sam"]);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -9968,6 +10649,7 @@ mod tests {
                 stats: streaming::Stats::default(),
                 frame: None,
                 own: None,
+                comeback: Default::default(),
             });
         share_running(&mut app);
         let _ = app.update(Message::StreamLayout(Some(streaming::Strip::Beside)));
@@ -10027,6 +10709,15 @@ mod tests {
         let path = root.join("settings.json");
         assert_eq!(app.onboarding, Some(onboarding::Step::Username));
         assert!(app.nickname.is_empty() && app.address.is_empty() && !path.exists());
+        // Someone new sounds good to others, and hears everyone at one level.
+        let first = audio_processing::Settings::first_run();
+        assert_eq!(first.suppression(), audio_processing::Suppression::Strong);
+        assert_eq!(app.audio_processing, first);
+        assert_eq!(
+            app.transmission.mode == transmission::Mode::VoiceActivation,
+            audio_processing::AVAILABLE
+        );
+        assert!(app.even_out_voices && app.listening.even_out.load(Ordering::Relaxed));
         let _ = app.update(Message::SetupNext);
         assert_eq!(app.onboarding, Some(onboarding::Step::Username));
         assert!(app.onboarding_error.is_some());
@@ -10050,6 +10741,10 @@ mod tests {
         let _ = app.update(Message::SetupNext);
         assert_eq!(app.onboarding, Some(onboarding::Step::Devices));
         let _ = app.update(Message::Input(app.devices.inputs[1].clone()));
+        // The device step shows the same choices, and what is picked there is what is saved.
+        let _ = app.update(Message::AudioProcessing(
+            first.with_suppression(audio_processing::Suppression::Off),
+        ));
         let (sender, _) = mpsc::channel(4);
         live(&mut app, sender);
         app.loopback = true;
@@ -10083,6 +10778,16 @@ mod tests {
         );
         assert_eq!(saved.input_device_id.as_deref(), Some("mic-b"));
         assert_eq!(saved.output_device_id.as_deref(), Some("speaker"));
+        assert_eq!(
+            saved.audio_processing.suppression(),
+            audio_processing::Suppression::Off
+        );
+        assert_eq!(
+            saved.audio_processing.automatic_gain,
+            audio_processing::AVAILABLE
+        );
+        assert_eq!(saved.transmission, transmission::Settings::first_run());
+        assert!(saved.even_out_voices);
         assert_eq!(saved.keybinds.toggle_mute, "F8");
         assert!(
             !std::fs::read_to_string(&path)
@@ -10685,7 +11390,11 @@ mod tests {
             "Speakers",
             "not on this computer"
         );
-        assert_eq!(app.transmission.mode, transmission::Mode::PushToTalk);
+        assert_eq!(
+            app.transmission.mode,
+            transmission::Mode::PushToTalk,
+            "over what someone new starts with"
+        );
         assert_eq!(app.transmission.ptt_release_ms, 200);
 
         // Your own choice comes first, and the rest of TeamSpeak's servers are kept.
@@ -10968,13 +11677,168 @@ mod tests {
         let mut retries = HashMap::new();
         let now = Instant::now();
         assert_eq!(
-            retry_watch(&mut retries, "s", now + WATCH_RETRY_RESET),
+            retry_watch(&mut retries, "s", false, now + WATCH_RETRY_RESET),
             Some(WATCH_RETRIES[0])
         );
         assert_eq!(
-            retry_watch(&mut retries, "s", now + WATCH_RETRY_RESET * 2),
+            retry_watch(&mut retries, "s", false, now + WATCH_RETRY_RESET * 2),
             Some(WATCH_RETRIES[0])
         );
+    }
+
+    /// The stream someone shares in the session fixture, listed in the channel.
+    fn live_stream(app: &mut App) -> streaming::StreamInfo {
+        let members = app.server().state.current_members();
+        let publisher = members.iter().find(|member| !member.is_self).unwrap().id;
+        let stream = streaming::StreamInfo {
+            id: "s".into(),
+            publisher,
+            name: "Screen".into(),
+            viewers: 0,
+            has_audio: true,
+            server_relayed: false,
+        };
+        streaming_event(app, streaming::Event::Catalog(vec![stream.clone()]));
+        stream
+    }
+
+    fn streaming_event(app: &mut App, event: streaming::Event) {
+        let id = app.active.unwrap();
+        let _ = app.update(Message::Backend(id, client::Event::Streaming(event)));
+    }
+
+    /// Takes a watch through `phases`; a failed one was interrupted.
+    fn watch_goes(
+        app: &mut App,
+        stream: &streaming::StreamInfo,
+        generation: u64,
+        phases: &[streaming::Phase],
+    ) {
+        for phase in phases {
+            let event = streaming::Event::State {
+                generation,
+                slot: 0,
+                stream: stream.clone(),
+                phase: *phase,
+                detail: if *phase == streaming::Phase::Failed {
+                    "The video connection was interrupted. Watch again to reconnect.".into()
+                } else {
+                    String::new()
+                },
+            };
+            streaming_event(app, event);
+        }
+    }
+
+    /// The streams tried again by `seconds` from now.
+    fn tried_after(app: &mut App, seconds: u64) -> Vec<String> {
+        let later = Instant::now() + std::time::Duration::from_secs(seconds);
+        let due = app.due_watch_retries(later).into_iter();
+        due.map(|(_, stream)| stream).collect()
+    }
+
+    #[test]
+    fn a_stream_that_breaks_off_comes_back_by_itself_unless_you_stop_it() {
+        use streaming::Phase::{Failed, Negotiating, Receiving, Requesting};
+        let (mut app, _commands) = session_fixture();
+        if !streaming::AVAILABLE {
+            return;
+        }
+        let stream = live_stream(&mut app);
+        let label = |app: &App| app.server().streaming.watching("s").map(|w| w.label());
+        let reported = |app: &App| {
+            app.alerts
+                .history()
+                .any(|logged| logged.source == Source::StreamWatch)
+        };
+        assert!(app.auto_watch.is_empty(), "nobody is picked for it");
+        let whole = [Requesting, Negotiating, Receiving, Failed];
+        watch_goes(&mut app, &stream, 1, &whole);
+        assert_eq!(label(&app), Some("Reconnecting"), "it keeps its place");
+        assert!(!reported(&app), "a try is coming");
+        assert!(tried_after(&mut app, 2).is_empty());
+        assert_eq!(tried_after(&mut app, 3), ["s"]);
+        watch_goes(&mut app, &stream, 2, &[Requesting, Negotiating]);
+        assert_eq!(label(&app), Some("Reconnecting"));
+        // Back again, it is a stream like any other.
+        watch_goes(&mut app, &stream, 2, &[Receiving]);
+        assert_eq!(label(&app), Some(Receiving.label()));
+
+        // Down for good, the tries run out: it leaves the stage and says why.
+        watch_goes(&mut app, &stream, 2, &[Failed]);
+        assert_eq!(tried_after(&mut app, 10), ["s"], "the second is later");
+        watch_goes(&mut app, &stream, 3, &[Requesting, Failed]);
+        assert_eq!(tried_after(&mut app, 30), ["s"]);
+        assert!(!reported(&app));
+        watch_goes(&mut app, &stream, 4, &[Requesting, Negotiating, Failed]);
+        assert_eq!(label(&app), None);
+        assert!(reported(&app));
+        assert!(tried_after(&mut app, 600).is_empty());
+
+        // Your Stop ends it while it waits, and while it is tried.
+        app.server_mut().watch_retries.clear();
+        watch_goes(&mut app, &stream, 5, &whole);
+        let _ = app.update(Message::StopWatching(Some("s".into())));
+        assert_eq!(label(&app), None);
+        assert!(tried_after(&mut app, 600).is_empty());
+        watch_goes(&mut app, &stream, 6, &whole);
+        assert_eq!(tried_after(&mut app, 3), ["s"]);
+        watch_goes(&mut app, &stream, 7, &[Requesting]);
+        let _ = app.update(Message::StopWatching(Some("s".into())));
+        assert_eq!(label(&app), None);
+        assert!(tried_after(&mut app, 600).is_empty());
+
+        // One that never showed a picture waits for you, as before.
+        watch_goes(&mut app, &stream, 8, &[Requesting, Negotiating, Failed]);
+        assert_eq!(label(&app), None);
+        assert!(tried_after(&mut app, 600).is_empty());
+    }
+
+    #[test]
+    fn a_stream_on_its_way_back_leaves_when_there_is_nothing_to_come_back_to() {
+        use streaming::Phase::{Failed, Negotiating, Receiving, Requesting};
+        let (mut app, _commands) = session_fixture();
+        if !streaming::AVAILABLE {
+            return;
+        }
+        let stream = live_stream(&mut app);
+        let whole = [Requesting, Negotiating, Receiving, Failed];
+        watch_goes(&mut app, &stream, 1, &whole);
+        streaming_event(&mut app, streaming::Event::Catalog(Vec::new()));
+        assert!(
+            app.server().streaming.watching.is_empty(),
+            "its share ended"
+        );
+        assert!(tried_after(&mut app, 600).is_empty());
+
+        // The client could not start the try, so nothing takes the place over.
+        live_stream(&mut app);
+        app.server_mut().watch_retries.clear();
+        watch_goes(&mut app, &stream, 2, &whole);
+        assert_eq!(tried_after(&mut app, 3), ["s"]);
+        assert_eq!(app.server().streaming.watching.len(), 1);
+        assert!(tried_after(&mut app, 4).is_empty());
+        assert!(app.server().streaming.watching.is_empty());
+    }
+
+    #[test]
+    fn a_streamer_who_lets_people_in_by_hand_is_asked_once_more_at_most() {
+        use streaming::Phase::{Failed, Negotiating, Receiving, Requesting};
+        let (mut app, _commands) = session_fixture();
+        if !streaming::AVAILABLE {
+            return;
+        }
+        let stream = live_stream(&mut app);
+        watch_goes(&mut app, &stream, 1, &[Requesting, Negotiating, Receiving]);
+        app.server_mut().streaming.watching[0].comeback.by_hand = true;
+        watch_goes(&mut app, &stream, 1, &[Failed]);
+        assert_eq!(tried_after(&mut app, 3), ["s"]);
+        watch_goes(&mut app, &stream, 2, &[Requesting]);
+        // Whether they answer or not, that was it.
+        app.server_mut().streaming.watching[0].comeback.by_hand = true;
+        watch_goes(&mut app, &stream, 2, &[Failed]);
+        assert!(app.server().streaming.watching.is_empty());
+        assert!(tried_after(&mut app, 600).is_empty());
     }
 
     #[test]
@@ -10992,6 +11856,140 @@ mod tests {
         assert_eq!(app.share_defaults.quality, Preset::Performance.quality());
         assert_eq!(app.share_defaults.access, Access::Public);
         assert!(app.share_defaults.audio);
+    }
+
+    #[test]
+    fn screens_cameras_and_games_each_keep_their_own_quality() {
+        use streaming::publishing::{
+            CAMERA_QUALITY, Preset, Quality, ShareSource, SourceKind, Status,
+        };
+        let (mut app, mut commands) = moderation_app();
+        app.share_defaults.audio = false;
+        let source = |kind, name: &str| ShareSource {
+            kind,
+            name: name.into(),
+        };
+        let screen = source(SourceKind::Screen(Some(0)), "Main screen");
+        let window = source(SourceKind::Window(1), "Notes");
+        let game = source(SourceKind::Window(2), "Game");
+        let camera = source(SourceKind::Camera("desk".into()), "Camera · Desk");
+        app.ui.quick_sources = vec![screen.clone(), game.clone()];
+        let started = |commands: &mut tokio::sync::mpsc::Receiver<client::Command>| loop {
+            if let client::Command::StartSharing(options) = commands.try_recv().unwrap() {
+                break options.quality;
+            }
+        };
+        let mut quick = |app: &mut App, source: &ShareSource| {
+            let _ = app.update(Message::QuickShare(source.clone()));
+            started(&mut commands)
+        };
+        let standard = Preset::Quality.quality();
+        assert_eq!(quick(&mut app, &screen), standard);
+        assert_eq!(quick(&mut app, &window), standard);
+        assert_eq!(quick(&mut app, &game), Preset::Smooth.quality());
+        assert_eq!(quick(&mut app, &camera), CAMERA_QUALITY);
+        assert!(app.edited_settings().share.camera.is_none());
+
+        // The dialog shows what is kept for the source picked in it, and keeps a change for
+        // that kind alone.
+        let shown = |app: &App| app.server().streaming.sharing.quality;
+        app.server_mut().streaming.sharing.sources =
+            vec![screen.clone(), window.clone(), game.clone(), camera.clone()];
+        app.server_mut().streaming.sharing.selected = Some(screen.clone());
+        let _ = app.update(Message::OpenShare(None));
+        assert_eq!(shown(&app), standard);
+        let _ = app.update(Message::ShareSource(camera.clone()));
+        assert_eq!(shown(&app), CAMERA_QUALITY);
+        assert!(!app.server().streaming.sharing.audio);
+        let _ = app.update(Message::ShareVideoBitrate(2000));
+        let own = Quality {
+            video_kbps: 2000,
+            ..CAMERA_QUALITY
+        };
+        let _ = app.update(Message::ShareSource(window.clone()));
+        assert_eq!(shown(&app), standard);
+        let _ = app.update(Message::ShareQuality(Preset::Performance.quality()));
+        let _ = app.update(Message::ShareSource(screen.clone()));
+        assert_eq!(
+            shown(&app),
+            Preset::Performance.quality(),
+            "screens and windows are one"
+        );
+        let _ = app.update(Message::ShareSource(game.clone()));
+        assert_eq!(
+            shown(&app),
+            Preset::Performance.quality(),
+            "yours, until you choose one for games"
+        );
+        let _ = app.update(Message::ShareQuality(Preset::Smooth.quality()));
+        let _ = app.update(Message::CloseShare);
+        let saved = app.edited_settings().share;
+        assert_eq!(saved.quality, Preset::Performance.quality());
+        assert_eq!(saved.camera, Some(own));
+        assert_eq!(saved.game, Some(Preset::Smooth.quality()));
+        assert_eq!(quick(&mut app, &screen), Preset::Performance.quality());
+        assert_eq!(quick(&mut app, &game), Preset::Smooth.quality());
+        assert_eq!(quick(&mut app, &camera), own);
+
+        // Changed while the camera runs, it is kept for cameras, too.
+        app.server_mut()
+            .streaming
+            .update(streaming::Event::Publishing(Status {
+                key: 7,
+                active: true,
+                kind: Some(camera.kind.clone()),
+                quality: own,
+                ..Default::default()
+            }));
+        let _ = app.update(Message::OpenShare(Some(7)));
+        assert_eq!(shown(&app), own);
+        let _ = app.update(Message::ShareVideoBitrate(4000));
+        let _ = app.update(Message::CloseShare);
+        assert_eq!(app.share_defaults.camera.unwrap().video_kbps, 4000);
+        assert_eq!(app.share_defaults.quality, Preset::Performance.quality());
+        // And the next dialog starts on what it has chosen.
+        app.server_mut().streaming.sharing.selected = Some(screen.clone());
+        let _ = app.update(Message::OpenShare(None));
+        assert_eq!(shown(&app), Preset::Performance.quality());
+    }
+
+    #[test]
+    fn a_closed_dialog_leaves_what_another_server_chose_since() {
+        use streaming::publishing::{CAMERA_QUALITY, ShareSource, SourceKind};
+        let (mut app, _first, second) = two_servers();
+        let source = |kind, name: &str| ShareSource {
+            kind,
+            name: name.into(),
+        };
+        let screen = source(SourceKind::Screen(Some(0)), "Main screen");
+        let camera = source(SourceKind::Camera("desk".into()), "Camera · Desk");
+        let choose = |app: &mut App, source: &ShareSource| {
+            let _ = app.update(Message::ShareSource(source.clone()));
+        };
+        app.share_defaults.audio = false;
+        // Each server's dialog was last left on another kind.
+        let _ = app.update(Message::SwitchServer(second.0));
+        for sharing in app.sessions.iter_mut().map(|s| &mut s.streaming.sharing) {
+            sharing.sources = vec![screen.clone(), camera.clone()];
+        }
+        let _ = app.update(Message::OpenShare(None));
+        choose(&mut app, &camera);
+        let _ = app.update(Message::CloseShare);
+        assert_eq!(app.share_defaults.camera, None);
+        let first = app.sessions[0].id;
+        let _ = app.update(Message::SwitchServer(first));
+        let _ = app.update(Message::OpenShare(None));
+        choose(&mut app, &camera);
+        let _ = app.update(Message::ShareVideoBitrate(2000));
+        choose(&mut app, &screen);
+        let _ = app.update(Message::CloseShare);
+        let chosen = app.share_defaults.camera.unwrap();
+        assert_eq!(chosen.video_kbps, 2000);
+        assert_ne!(chosen, CAMERA_QUALITY);
+        // Back on the other one, the + looks again for what there is, and the camera is gone.
+        let _ = app.update(Message::SwitchServer(second.0));
+        let _ = app.update(Message::ShareSources(Ok(vec![screen])));
+        assert_eq!(app.share_defaults.camera, Some(chosen));
     }
 
     #[test]
@@ -11268,6 +12266,142 @@ mod tests {
         poke(&mut app);
         poke(&mut app);
         assert_eq!(app.shown_toasts.len(), 3, "no wait between pokes");
+    }
+
+    #[test]
+    fn one_notification_a_conversation_says_who_wrote_while_the_window_is_away() {
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        let mara = chat::Scope::Private("uid-2".into());
+        let theo = chat::Scope::Private("uid-3".into());
+        let write = |app: &mut App, scope: &chat::Scope, from: &str| {
+            let _ = app.update(Message::Backend(
+                id,
+                chat_event(scope.clone(), from, "the words stay here", false),
+            ));
+        };
+        let unread = |app: &App| app.tray_status().map_or(0, |status| status.unread);
+        // In front there is nothing to say, and behind other windows its taskbar button flashes.
+        write(&mut app, &mara, "Mara");
+        assert_eq!(unread(&app), 0);
+        let _ = app.update(Message::WindowFocus(false));
+        write(&mut app, &mara, "Mara");
+        assert!(app.shown_toasts.is_empty());
+        // In the tray it has none.
+        app.window_hidden = true;
+        write(&mut app, &mara, "Mara");
+        write(&mut app, &mara, "Mara");
+        write(&mut app, &theo, "Theo");
+        write(&mut app, &chat::Scope::Channel, "Lukas");
+        assert_eq!(
+            app.shown_toasts,
+            ["Mara sent you a message", "Theo sent you a message"],
+            "each at once, whatever the last notification was, and nobody twice"
+        );
+        if tray::SUPPORTED {
+            assert_eq!(
+                unread(&app),
+                4,
+                "the channel's own lines aren't for you alone"
+            );
+        }
+        // Someone names you in the channel.
+        let mut entry = app.server().chat.entries().last().unwrap().clone();
+        entry.mention = true;
+        app.chat_arrived(id, entry);
+        assert_eq!(app.shown_toasts.last().unwrap(), "Lukas mentioned you");
+        // Back at the window it starts over, and the notifications go.
+        assert_eq!(app.toast_links.len(), 3);
+        let _ = app.update(Message::WindowFocus(true));
+        assert_eq!(unread(&app), 0);
+        assert!(app.toast_links.is_empty());
+        app.hide_window();
+        write(&mut app, &mara, "Mara");
+        assert_eq!(app.shown_toasts.len(), 4);
+        // Switched off, the tray's mark stays.
+        let _ = app.update(Message::TellOfMessages(false));
+        write(&mut app, &theo, "Theo");
+        assert_eq!(app.shown_toasts.len(), 4);
+        if tray::SUPPORTED {
+            assert_eq!(unread(&app), 2);
+        }
+        // Nothing waits on a server you've left, and what it left in the notification centre
+        // goes when you're back.
+        let _ = app.update(Message::Backend(id, client::Event::Stopped(None)));
+        assert_eq!(unread(&app), 0);
+        assert_eq!(app.toast_links.len(), 1);
+        let _ = app.update(Message::WindowFocus(true));
+        assert!(app.toast_links.is_empty());
+    }
+
+    #[test]
+    fn a_click_on_a_notification_opens_what_it_was_about() {
+        let (mut app, _commands) = session_fixture();
+        let first = app.active.unwrap();
+        let mara = chat::Scope::Private("uid-2".into());
+        app.hide_window();
+        let _ = app.update(Message::Backend(
+            first,
+            chat_event(mara.clone(), "Mara", "psst", false),
+        ));
+        // Meanwhile another server is on screen, on a page without a chat, under Settings.
+        let (second, _more) = connection(&mut app);
+        app.server_mut().connected = true;
+        let _ = app.update(Message::ShowTab(Tab::Statistics));
+        app.open_settings(SettingsPage::Audio);
+        for made_up in ["flexspeak-notice://open/0/1", "nonsense"] {
+            let _ = app.update(Message::OpenNotice(made_up.into()));
+            assert_eq!(app.active, Some(second));
+            assert!(app.settings_page.is_some(), "only the window comes forward");
+        }
+        let link = app.toast_links[0].clone();
+        let _ = app.update(Message::OpenNotice(link.clone()));
+        assert_eq!(app.active, Some(first));
+        assert!(app.tab == Tab::Home && app.settings_page.is_none());
+        assert_eq!(app.server().chat.target, mara);
+
+        // A poke's card comes up over whatever is open, before those that came earlier.
+        for (from, key) in [("Theo", "uid-3"), ("Mara", "uid-2")] {
+            let _ = app.update(Message::Backend(
+                second,
+                client::Event::Poked {
+                    from: from.into(),
+                    key: key.into(),
+                    sender: 2,
+                    message: String::new(),
+                },
+            ));
+        }
+        let _ = app.update(Message::OpenNotice(app.toast_links[2].clone()));
+        assert_eq!(app.active, Some(second));
+        let waiting: Vec<_> = app.server().pokes.iter().map(|poke| &poke.from).collect();
+        assert_eq!(waiting, ["Mara", "Theo"]);
+
+        // The server it came from is gone: nothing to go to.
+        let _ = app.update(Message::Backend(first, client::Event::Stopped(None)));
+        let _ = app.update(Message::OpenNotice(link));
+        assert_eq!(app.active, Some(second));
+    }
+
+    #[test]
+    fn a_click_on_a_request_to_watch_or_on_the_caffeine_notice_goes_to_its_page() {
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        let click = |app: &mut App, about| {
+            app.show_toast(Toast {
+                title: String::new(),
+                body: String::new(),
+                about,
+            });
+            let link = app.toast_links.last().unwrap().clone();
+            let _ = app.update(Message::OpenNotice(link));
+        };
+        app.caffeine_low = true;
+        click(&mut app, notify::About::Caffeine);
+        assert!(app.tab == Tab::Monster && !app.caffeine_low);
+        app.open_settings(SettingsPage::Audio);
+        click(&mut app, notify::About::Watch(id));
+        assert!(app.tab == Tab::Home && app.settings_page.is_none());
     }
 
     #[test]
@@ -11693,6 +12827,50 @@ mod tests {
     }
 
     #[test]
+    fn servers_that_connect_by_themselves_say_when_they_are_tried_next() {
+        let (mut app, _commands) = session_fixture();
+        let connected = app.active.unwrap();
+        let _ = app.update(Message::Backend(connected, client::Event::Stopped(None)));
+        let waits = [(4, client::Cause::Lookup), (9, client::Cause::NoAnswer)];
+        let mut waiting = Vec::new();
+        for (wait, cause) in waits {
+            let (id, commands) = connection(&mut app);
+            let _ = app.update(Message::Backend(
+                id,
+                client::Event::Reconnecting {
+                    wait: std::time::Duration::from_secs(wait),
+                    cause,
+                },
+            ));
+            waiting.push((id, commands));
+        }
+        for ((id, _), (wait, cause)) in waiting.iter().zip(waits) {
+            let session = app.session(*id).unwrap();
+            assert_eq!(session.outage.unwrap().cause, cause);
+            let left = session.retry_in(Instant::now()).unwrap();
+            assert!(left.as_secs() == wait - 1 || left.as_secs() == wait);
+            assert!(!session.reconnecting, "it had never connected");
+        }
+        // One press tries every server that waits.
+        let _ = app.update(Message::Reconnect);
+        for (_, commands) in &mut waiting {
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(client::Command::Reconnect)
+            ));
+        }
+        // Connected at last, it is a first connection like any other.
+        app.played_sounds.clear();
+        let id = waiting[0].0;
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Connected(String::new()),
+        ));
+        assert_eq!(app.played_sounds, [sounds::Sound::Connected]);
+        assert!(app.session(id).unwrap().outage.is_none());
+    }
+
+    #[test]
     fn a_poke_on_any_server_plays_its_sound() {
         let (mut app, _commands) = session_fixture();
         let id = app.active.unwrap();
@@ -11714,6 +12892,222 @@ mod tests {
         app.played_sounds.clear();
         app.play_sound(sounds::Sound::Poke);
         assert_eq!(app.played_sounds, [sounds::Sound::Poke]);
+    }
+
+    #[test]
+    fn the_microphone_starts_muted_or_as_you_left_it_and_an_open_one_is_said() {
+        use settings::MicStart;
+        let (mut app, root) = saved_fixture("mic-start");
+        app.address = "one.example".into();
+        let connect = |app: &mut App| {
+            let (id, commands) = connection(app);
+            let _ = app.update(Message::Backend(
+                id,
+                client::Event::Connected(String::new()),
+            ));
+            (id, commands)
+        };
+        let leave = |app: &mut App, id| {
+            let _ = app.update(Message::Backend(id, client::Event::Stopped(None)));
+        };
+        let state = |app: &App| (app.server().muted, app.server().deafened);
+        // As it always was: muted, however it was left.
+        let (id, _commands) = connect(&mut app);
+        assert_eq!(state(&app), (true, false));
+        assert!(app.server().status.contains("starts muted"));
+        let _ = app.update(Message::Mute);
+        assert!(app.saved.as_ref().unwrap().mic_left.is_empty(), "not kept");
+        leave(&mut app, id);
+        let (id, _commands) = connect(&mut app);
+        assert_eq!(state(&app), (true, false));
+        assert!(app.ui.mic_open.is_none());
+
+        // Chosen while connected, it counts from how it is now.
+        let _ = app.update(Message::Mute);
+        let _ = app.update(Message::MicStart(MicStart::AsLeft));
+        leave(&mut app, id);
+        let (id, mut commands) = connect(&mut app);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::Mute(false))
+        ));
+        assert_eq!(state(&app), (false, false));
+        assert!(app.server().status.contains("starts on"));
+        assert_eq!(app.ui.mic_open.map(|(server, _)| server), Some(id));
+        assert!(app.shown_toasts.is_empty(), "the window says it");
+        // The notice's button mutes, and the notice goes.
+        let _ = app.update(Message::Mute);
+        assert!(app.ui.mic_open.is_none());
+        // What the server restarting brings back is as you set it, not as you left it before.
+        let _ = app.update(Message::Mute);
+        app.server_mut().reconnecting = true;
+        app.server_mut().muted = true;
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Connected(String::new()),
+        ));
+        assert!(app.server().muted);
+        assert!(app.ui.mic_open.is_none());
+        app.server_mut().muted = false;
+
+        // Out of sight, a notification says it.
+        leave(&mut app, id);
+        app.hide_window();
+        let (id, _commands) = connect(&mut app);
+        assert_eq!(app.shown_toasts, ["Your microphone is on"]);
+        // Deafened counts as well, and somewhere new it starts muted.
+        let _ = app.update(Message::Deafen);
+        leave(&mut app, id);
+        let (id, _commands) = connect(&mut app);
+        assert_eq!(state(&app), (false, true));
+        assert!(app.ui.mic_open.is_none(), "nobody hears you deafened");
+        let _ = app.update(Message::Deafen);
+        leave(&mut app, id);
+        app.address = "two.example".into();
+        let (id, _commands) = connect(&mut app);
+        assert_eq!(state(&app), (true, false));
+        leave(&mut app, id);
+
+        // With push-to-talk nobody hears you until you hold the key.
+        app.address = "one.example".into();
+        app.transmission.mode = transmission::Mode::PushToTalk;
+        let _connected = connect(&mut app);
+        assert_eq!(state(&app), (false, false));
+        assert!(app.server().status.contains("push-to-talk"));
+        assert!(app.ui.mic_open.is_none());
+        assert_eq!(app.shown_toasts.len(), 1);
+
+        // It is all in the file for the next start.
+        let saved = settings::load(app.settings_path.as_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.mic_start, MicStart::AsLeft);
+        assert_eq!(
+            saved.mic_left.get("one.example"),
+            Some(&settings::MicLeft {
+                muted: false,
+                deafened: false
+            })
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_microphone_that_came_on_out_of_sight_is_said_once_that_server_is_the_one_shown() {
+        use settings::MicStart;
+        let (mut app, root) = saved_fixture("mic-second");
+        app.mic_start = MicStart::AsLeft;
+        let open = settings::MicLeft {
+            muted: false,
+            deafened: false,
+        };
+        let saved = app.saved.as_mut().unwrap();
+        saved.mic_left.insert("one.example".into(), open);
+        saved.mic_left.insert("two.example".into(), open);
+        app.address = "one.example".into();
+        let (one, _first) = connection(&mut app);
+        app.address = "two.example".into();
+        let (two, _second) = connection(&mut app);
+        app.activate(Some(one));
+        for id in [one, two] {
+            let _ = app.update(Message::Backend(
+                id,
+                client::Event::Connected(String::new()),
+            ));
+        }
+        let said = |app: &App| app.ui.mic_open.map(|(server, _)| server);
+        assert_eq!(said(&app), Some(one));
+
+        // The first server goes, and people on the second hear you from then on.
+        app.hide_window();
+        app.shown_toasts.clear();
+        let _ = app.update(Message::Backend(one, client::Event::Stopped(None)));
+        assert_eq!(app.active, Some(two));
+        assert!(app.microphone_open());
+        assert_eq!(said(&app), Some(two));
+        assert_eq!(app.shown_toasts, ["Your microphone is on"]);
+
+        // Said once: going there again is no news.
+        app.ui.mic_open = None;
+        app.activate(None);
+        app.activate(Some(two));
+        assert_eq!(said(&app), None);
+        assert_eq!(app.shown_toasts.len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_synced_way_of_talking_that_opens_the_microphone_is_said() {
+        let (mut app, root) = saved_fixture("mic-synced");
+        let (id, _commands) = connection(&mut app);
+        let saved = app.saved.as_mut().unwrap();
+        saved.transmission.mode = transmission::Mode::PushToTalk;
+        app.transmission.mode = transmission::Mode::PushToTalk;
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Connected(String::new()),
+        ));
+        let from_elsewhere = |app: &App, mode| {
+            let mut other = app.saved.clone().unwrap();
+            other.transmission.mode = mode;
+            settings::Synced::from_settings(&other)
+        };
+        // Muted, it opens nothing.
+        let synced = from_elsewhere(&app, transmission::Mode::VoiceActivation);
+        app.apply_synced(synced);
+        assert_eq!(app.transmission.mode, transmission::Mode::VoiceActivation);
+        assert!(app.ui.mic_open.is_none());
+
+        let synced = from_elsewhere(&app, transmission::Mode::PushToTalk);
+        app.apply_synced(synced);
+        let _ = app.update(Message::Mute);
+        assert!(!app.microphone_open());
+        let synced = from_elsewhere(&app, transmission::Mode::Continuous);
+        app.apply_synced(synced);
+        assert!(app.microphone_open());
+        assert_eq!(app.ui.mic_open.map(|(server, _)| server), Some(id));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn talking_while_muted_is_said_once_a_minute_and_not_to_whoever_just_muted() {
+        let (mut app, _commands) = session_fixture();
+        app.server_mut().state.can_talk = true;
+        assert!(app.server().muted);
+        let start = Instant::now();
+        let second = std::time::Duration::from_secs(1);
+        // The hub hears you all along; the first tick asks it to.
+        let talk = |app: &mut App, at: Instant| {
+            app.hub.talk_while_muted();
+            app.watch_muted_talk(at)
+        };
+        assert!(talk(&mut app, start));
+        assert!(app.hub.talk_while_muted(), "it is listened for");
+        assert!(app.ui.muted_talk.is_some());
+        assert!(!talk(&mut app, start + 30 * second));
+        assert!(!app.hub.talk_while_muted(), "nor listened for meanwhile");
+        assert!(talk(&mut app, start + ui::MUTED_TALK_GAP));
+        // Unmuting takes the notice away; muting again is no accident.
+        let _ = app.update(Message::Mute);
+        assert!(app.ui.muted_talk.is_none());
+        assert!(!talk(&mut app, start + 200 * second), "everyone hears you");
+        let _ = app.update(Message::Mute);
+        app.ui.muted_talk_after = Some(start + 300 * second);
+        assert!(!talk(&mut app, start + 299 * second));
+        assert!(talk(&mut app, start + 300 * second));
+        // Not deafened, not while nobody could see it, and not once switched off.
+        let later = start + 900 * second;
+        let _ = app.update(Message::Deafen);
+        assert!(!talk(&mut app, later));
+        let _ = app.update(Message::Deafen);
+        app.ui.unseen = true;
+        assert!(!talk(&mut app, later));
+        app.ui.unseen = false;
+        let _ = app.update(Message::MutedNotice(false));
+        assert!(app.ui.muted_talk.is_none());
+        assert!(!talk(&mut app, later));
+        let _ = app.update(Message::MutedNotice(true));
+        assert!(talk(&mut app, later));
     }
 
     #[test]
@@ -12070,6 +13464,23 @@ mod tests {
     }
 
     #[test]
+    fn streams_are_lowered_for_voices_only_once_that_is_switched_on() {
+        let (mut app, _commands) = session_fixture();
+        assert!(!app.home.streaming.surfaces.lower(), "off unless chosen");
+        let _ = app.update(Message::LowerStreams(true));
+        assert!(
+            app.server().streaming.surfaces.lower(),
+            "one switch for every server"
+        );
+        let saved = app.edited_settings();
+        assert!(saved.lower_streams);
+        let _ = app.update(Message::LowerStreams(false));
+        assert!(!app.edited_settings().lower_streams);
+        app.apply_settings(saved);
+        assert!(app.home.streaming.surfaces.lower());
+    }
+
+    #[test]
     fn a_stream_is_evened_out_by_its_own_button() {
         let (mut app, _commands) = session_fixture();
         let id = app.active.unwrap();
@@ -12236,6 +13647,27 @@ mod tests {
             commands.try_recv(),
             Ok(client::Command::ConfigureSharing(1, live)) if live.audio.is_none()
         ));
+    }
+
+    #[test]
+    fn a_share_that_lost_its_sound_still_asks_for_it_whatever_else_changes() {
+        let (mut app, mut commands) = session_fixture();
+        share_running(&mut app);
+        app.tab = Tab::Home;
+        app.devices.output = Some(audio::DeviceChoice {
+            id: "headset".into(),
+            name: "Headset".into(),
+        });
+        let share = &mut app.server_mut().streaming.sharing.shares[0];
+        (share.system_audio, share.sound_lost) = (false, true);
+        let _ = app.update(Message::OpenShare(Some(1)));
+        while commands.try_recv().is_ok() {}
+        assert!(app.server().streaming.sharing.audio, "it is on, not off");
+        let _ = app.update(Message::ShareFrameRate(48));
+        match commands.try_recv() {
+            Ok(client::Command::ConfigureSharing(1, live)) => assert!(live.audio.is_some()),
+            other => panic!("Unexpected command: {other:?}"),
+        }
     }
 
     #[test]
@@ -13069,6 +14501,10 @@ mod tests {
             ..settings::Settings::default()
         });
         assert_eq!(app.edited_settings().audio_processing, chosen);
+        // Another suppressor can be chosen beside effects this computer can't run.
+        let strong = chosen.with_suppression(audio_processing::Suppression::Strong);
+        let _ = app.update(Message::AudioProcessing(strong));
+        assert_eq!(app.audio_processing, strong);
         let (sender, _commands) = mpsc::channel(1);
         live(&mut app, sender);
         app.server_mut().muted = true;
@@ -14626,6 +16062,26 @@ mod chat_files_tests {
             "{line}"
         );
         assert!(app.server().files.files().is_empty());
+    }
+
+    #[test]
+    fn an_upload_is_held_back_only_while_you_are_on_a_server() {
+        let (mut app, id, _commands) = ready();
+        assert_eq!(app.pace.next(Instant::now()).0, pacing::PIECE);
+        let connection = usage::ConnectionUsage {
+            ping_ms: Some(20.0),
+            ..usage::ConnectionUsage::default()
+        };
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Usage {
+                network: usage::NetworkUsage::default(),
+                connection,
+            },
+        ));
+        assert!(app.pace.next(Instant::now()).0 < pacing::PIECE);
+        let _ = app.update(Message::Backend(id, client::Event::Stopped(None)));
+        assert_eq!(app.pace.next(Instant::now()).0, pacing::PIECE);
     }
 
     #[test]

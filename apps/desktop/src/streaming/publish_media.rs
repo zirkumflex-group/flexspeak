@@ -22,8 +22,11 @@ pub enum Input {
     Add(PeerKey),
     Remove(PeerKey),
     Signal(PeerKey, protocol::Input),
-    /// Changes system audio and quality while the share runs.
+    /// Changes system audio and quality while the share runs. The same again asks for system
+    /// audio that isn't running once more.
     Configure(Live),
+    /// This app plays its voices on another output now. System audio leaves those out.
+    VoiceOutput(Option<crate::audio::DeviceChoice>),
     /// Shows the pictures sent to viewers on this surface too, under this generation, or
     /// stops showing them.
     Preview(Option<(Arc<super::Surface>, u64)>),
@@ -52,8 +55,10 @@ pub enum Output {
         audio: u64,
         level: f32,
     },
-    /// System audio could not be opened after a change; the share carries on without it.
-    /// Shown as "System audio not shared", so other problems need a variant of their own.
+    /// Whether system audio goes out now, for a share that asked for it.
+    Sound(bool),
+    /// System audio could not be opened or its output went away; the share carries on without
+    /// it. Shown as "System audio not shared", so other problems need a variant of their own.
     Warning(String),
     /// Fast capture gave up during the share, which carries on with the standard capture.
     StandardCapture(String),
@@ -194,7 +199,9 @@ mod native {
     use super::super::camera;
     use super::super::{
         MAX_CANDIDATES,
+        pace::{Limits, Line, Looks, Next, Pictures, Reading, SoundClock},
         publishing::{MAX_VIEWERS, Quality, SourceKind, Struggle},
+        sdp,
     };
     use super::*;
     use crate::audio::{self, RateConverter};
@@ -221,7 +228,9 @@ mod native {
         audio_track::RtcAudioTrack,
         ice_candidate::IceCandidate,
         media_stream_track::MediaStreamTrack,
-        peer_connection::{OfferOptions, PeerConnection, PeerConnectionState},
+        peer_connection::{
+            BitrateSettings, IceGatheringState, OfferOptions, PeerConnection, PeerConnectionState,
+        },
         peer_connection_factory::{
             ContinualGatheringPolicy, IceServer, PeerConnectionFactory, RtcConfiguration,
             native::PeerConnectionFactoryExt,
@@ -231,11 +240,11 @@ mod native {
         session_description::{SdpType, SessionDescription},
         video_frame::{BoxVideoBuffer, I420Buffer, VideoBuffer, VideoFrame, VideoRotation},
         video_source::{VideoResolution, native::NativeVideoSource},
-        video_track::RtcVideoTrack,
     };
     use std::{
         borrow::Cow,
         collections::HashMap,
+        f32::consts::FRAC_1_SQRT_2,
         sync::Mutex,
         time::{Duration, Instant},
     };
@@ -693,15 +702,52 @@ mod native {
         #[cfg(target_os = "windows")]
         Others(super::super::process_audio::Capture),
     }
+    /// The samples of one block for viewers: 10 ms in stereo, the only size WebRTC takes without
+    /// a queue of its own, which fell behind the sound card or ran dry.
+    const BLOCK: usize = 480 * 2;
+
+    fn block(samples: Vec<i16>) -> AudioFrame<'static> {
+        AudioFrame {
+            data: Cow::Owned(samples),
+            sample_rate: 48000,
+            num_channels: 2,
+            samples_per_channel: (BLOCK / 2) as u32,
+        }
+    }
+
     struct SystemAudio {
-        _recording: Recording,
+        /// `None` only in tests, which fill the queue themselves.
+        _recording: Option<Recording>,
+        /// The id of the one output it records, or `None` while it records every other app.
+        output: Option<String>,
         queue: Arc<ArrayQueue<[f32; 2]>>,
         errors: Arc<ArrayQueue<String>>,
         converter: RateConverter,
+        /// Converted sound that isn't a whole block yet, and the peak so far.
+        ready: Vec<i16>,
+        peak: f32,
         /// Sound was passed over while nobody watched, so the converter's history is stale.
         skipped: bool,
     }
     impl SystemAudio {
+        fn new(
+            recording: Option<Recording>,
+            output: Option<String>,
+            queue: Arc<ArrayQueue<[f32; 2]>>,
+            errors: Arc<ArrayQueue<String>>,
+            rate: u32,
+        ) -> Result<Self> {
+            Ok(Self {
+                _recording: recording,
+                output,
+                queue,
+                errors,
+                converter: RateConverter::new(rate, 48000, 2, rate as usize / 100)?,
+                ready: Vec::with_capacity(BLOCK * 2),
+                peak: 0.0,
+                skipped: false,
+            })
+        }
         /// Records `selected`. When that is the output this app plays to (`voice_output`), the
         /// app's own voices and sounds are left out where the system allows: on Windows by
         /// recording every other app instead, on macOS by the patched tap in our cpal fork.
@@ -717,18 +763,8 @@ mod native {
                 let errors = Arc::new(ArrayQueue::new(4));
                 match process_audio::Capture::open(queue.clone(), errors.clone(), active.clone()) {
                     Ok(capture) => {
-                        return Ok(Self {
-                            _recording: Recording::Others(capture),
-                            queue,
-                            errors,
-                            converter: RateConverter::new(
-                                process_audio::RATE,
-                                48000,
-                                2,
-                                process_audio::RATE as usize / 100,
-                            )?,
-                            skipped: false,
-                        });
+                        let recording = Some(Recording::Others(capture));
+                        return Self::new(recording, None, queue, errors, process_audio::RATE);
                     }
                     Err(error) => tracing::warn!(
                         "System audio without this app's sound is unavailable, sharing the whole output: {error:#}"
@@ -761,66 +797,249 @@ mod native {
                 SampleFormat::I32 => stream!(i32), SampleFormat::U16 => stream!(u16),
                 SampleFormat::F64 => stream!(f64), other => bail!("Unsupported system-audio format: {other}"),
             }.context("Cannot capture system audio. Check system-audio recording permission and the selected output device.")?;
-            let converter = RateConverter::new(
-                config.sample_rate(),
-                48000,
-                2,
-                config.sample_rate() as usize / 100,
-            )?;
             stream.play()?;
-            Ok(Self {
-                _recording: Recording::Output(stream),
+            Self::new(
+                Some(Recording::Output(stream)),
+                Some(selected.id.clone()),
                 queue,
                 errors,
-                converter,
-                skipped: false,
-            })
+                config.sample_rate(),
+            )
         }
         /// The next 10 ms and its peak. With nobody to hear it (`wanted` false) the sound is
         /// only measured for the meter, not converted: there is no frame.
         fn next(&mut self, wanted: bool) -> Result<Option<(Option<AudioFrame<'static>>, f32)>> {
             if let Some(error) = self.errors.pop() {
-                bail!("System audio stopped: {error}");
+                bail!(error);
             }
-            if self.queue.len() < self.converter.input[0].len() {
-                return Ok(None);
-            }
-            let mut level = 0.0_f32;
-            if !wanted {
-                self.skipped = true;
-                for _ in 0..self.converter.input[0].len() {
+            loop {
+                if wanted && self.ready.len() >= BLOCK {
+                    let samples = self.ready.drain(..BLOCK).collect();
+                    let peak = std::mem::take(&mut self.peak);
+                    return Ok(Some((Some(block(samples)), peak)));
+                }
+                if self.queue.len() < self.converter.input[0].len() {
+                    return Ok(None);
+                }
+                // The first viewer's sound starts clean, not blended with what was passed over.
+                if wanted && std::mem::take(&mut self.skipped) {
+                    self.converter.reset();
+                }
+                for i in 0..self.converter.input[0].len() {
                     let frame = self.queue.pop().unwrap_or([0.0; 2]);
-                    level = level.max(frame[0].abs()).max(frame[1].abs());
+                    for (c, sample) in frame.into_iter().enumerate() {
+                        self.converter.input[c][i] = sample;
+                        self.peak = self.peak.max(sample.abs());
+                    }
                 }
-                return Ok(Some((None, level)));
-            }
-            // The first viewer's sound starts clean, not blended with what was passed over.
-            if std::mem::take(&mut self.skipped) {
-                self.converter.reset();
-            }
-            for i in 0..self.converter.input[0].len() {
-                let frame = self.queue.pop().unwrap_or([0.0; 2]);
-                for (c, sample) in frame.into_iter().enumerate() {
-                    self.converter.input[c][i] = sample;
-                    level = level.max(sample.abs());
+                if !wanted {
+                    self.skipped = true;
+                    self.ready.clear();
+                    return Ok(Some((None, std::mem::take(&mut self.peak))));
                 }
-            }
-            let (samples, count) = self.converter.process()?;
-            let mut data = Vec::with_capacity(count * 2);
-            for i in 0..count {
-                for channel in samples.iter().take(2) {
-                    data.push((channel[i].clamp(-1.0, 1.0) * 32767.0) as i16);
+                let (samples, count) = self.converter.process()?;
+                for i in 0..count {
+                    for channel in samples.iter().take(2) {
+                        self.ready
+                            .push((channel[i].clamp(-1.0, 1.0) * 32767.0) as i16);
+                    }
                 }
             }
-            Ok(Some((
-                Some(AudioFrame {
-                    data: Cow::Owned(data),
-                    sample_rate: 48000,
-                    num_channels: 2,
-                    samples_per_channel: count as u32,
-                }),
-                level,
-            )))
+        }
+    }
+
+    /// Where a share's system audio can come from. Tests stand in for it.
+    trait Outputs {
+        /// The chosen output while it is plugged in, else the one Windows or macOS plays to
+        /// instead, where the other apps' sound has gone as well.
+        fn stand_in(&self, chosen: &audio::DeviceChoice) -> audio::DeviceChoice;
+        fn open(
+            &self,
+            device: &audio::DeviceChoice,
+            voice_output: Option<&audio::DeviceChoice>,
+        ) -> Result<SystemAudio>;
+    }
+
+    /// This computer's outputs. A false flag discards every sample.
+    struct Speakers(Arc<AtomicBool>);
+    impl Outputs for Speakers {
+        fn stand_in(&self, chosen: &audio::DeviceChoice) -> audio::DeviceChoice {
+            audio::stand_in(chosen, false).unwrap_or_else(|| chosen.clone())
+        }
+        fn open(
+            &self,
+            device: &audio::DeviceChoice,
+            voice_output: Option<&audio::DeviceChoice>,
+        ) -> Result<SystemAudio> {
+            SystemAudio::open(device, voice_output, self.0.clone())
+        }
+    }
+
+    /// How often a share that records a stand-in looks whether the chosen output is back.
+    const LOOK_BACK: Duration = Duration::from_secs(30);
+    /// How long a recording runs before losing it counts as a new loss. One that opens and fails
+    /// at once is a device that doesn't work, and is tried less and less often.
+    const STEADY: Duration = Duration::from_secs(10);
+
+    /// The system audio a share was asked for, recorded for as long as an output allows. Losing
+    /// it never ends the share: the picture carries on, the sharer is told once, and the sound
+    /// comes back with the next output that works.
+    struct Sound<O> {
+        outputs: O,
+        wanted: Option<audio::DeviceChoice>,
+        /// Where this app plays its voices now, which must not end up in the share.
+        voice_output: Option<audio::DeviceChoice>,
+        capture: Option<SystemAudio>,
+        looks: Looks,
+        /// Why the sound stopped, until the sharer is told or it is back.
+        lost: Option<String>,
+        /// When it last made sure that it still records the right output.
+        checked: Instant,
+        /// When the running recording started.
+        opened: Instant,
+    }
+    impl<O: Outputs> Sound<O> {
+        fn new(outputs: O, voice_output: Option<audio::DeviceChoice>) -> Self {
+            Self {
+                outputs,
+                wanted: None,
+                voice_output,
+                capture: None,
+                looks: Looks::default(),
+                lost: None,
+                checked: Instant::now(),
+                opened: Instant::now(),
+            }
+        }
+        fn open(&mut self, now: Instant) -> Result<()> {
+            // The old recording goes first, so the same device can open again.
+            self.capture = None;
+            self.checked = now;
+            let Some(wanted) = &self.wanted else {
+                return Ok(());
+            };
+            let device = self.outputs.stand_in(wanted);
+            let opened = self.outputs.open(&device, self.voice_output.as_ref())?;
+            if device.id != wanted.id {
+                tracing::info!(target: "flexspeak::stream", "system audio comes from a stand-in output");
+            }
+            self.capture = Some(opened);
+            self.opened = now;
+            self.looks.found();
+            self.lost = None;
+            Ok(())
+        }
+        /// Turns system audio on, off or to another output, as the sharer asked.
+        fn set(
+            &mut self,
+            wanted: Option<audio::DeviceChoice>,
+            now: Instant,
+            said: &mut Vec<Output>,
+        ) {
+            self.wanted = wanted;
+            self.looks = Looks::default();
+            self.lost = None;
+            let opened = self.open(now);
+            if self.wanted.is_none() {
+                return;
+            }
+            said.push(Output::Sound(opened.is_ok()));
+            if let Err(error) = opened {
+                self.looks.again(now);
+                said.push(Output::Warning(format!(
+                    "System audio could not be turned on: {error:#}"
+                )));
+            }
+        }
+        /// The recording stopped. Windows needs a moment to move what plays to another output,
+        /// and only if that doesn't bring the sound back is there something to tell.
+        fn lose(&mut self, error: &anyhow::Error, now: Instant) {
+            tracing::warn!(target: "flexspeak::stream", %error, "system audio stopped; the share carries on");
+            self.capture = None;
+            self.lost = Some(format!("{error:#}"));
+            if now.saturating_duration_since(self.opened) >= STEADY {
+                self.looks = Looks::default();
+                self.looks.soon(now);
+            } else {
+                self.looks.again(now);
+            }
+        }
+        /// This app plays its voices somewhere else now. A recording of that very output would
+        /// carry them to every viewer, and one of a stand-in may have had its day.
+        fn voice_moved(&mut self, voice_output: Option<audio::DeviceChoice>, now: Instant) {
+            self.voice_output = voice_output;
+            let voice = self.voice_output.as_ref().map(|device| device.id.as_str());
+            let Some(wanted) = &self.wanted else {
+                return;
+            };
+            match &self.capture {
+                Some(capture) => {
+                    if let Some(output) = capture.output.as_deref()
+                        && (output != wanted.id || Some(output) == voice)
+                    {
+                        self.capture = None;
+                        self.lost = Some("The output it came from changed".into());
+                        self.looks.now(now);
+                    }
+                }
+                None => {
+                    self.looks = Looks::default();
+                    self.looks.soon(now);
+                }
+            }
+        }
+        /// Looks for an output again when it is time to.
+        fn look(&mut self, now: Instant, said: &mut Vec<Output>) {
+            let Some(wanted) = &self.wanted else {
+                return;
+            };
+            if let Some(capture) = &self.capture {
+                if capture
+                    .output
+                    .as_deref()
+                    .is_some_and(|output| output != wanted.id)
+                    && now.saturating_duration_since(self.checked) >= LOOK_BACK
+                {
+                    self.checked = now;
+                    if Some(self.outputs.stand_in(wanted).id) != capture.output {
+                        self.lost = Some("The output it came from changed".into());
+                        self.capture = None;
+                        self.looks.now(now);
+                    }
+                }
+                return;
+            }
+            if !self.looks.due(now) {
+                if self.looks.over() {
+                    self.tell_lost(said);
+                }
+                return;
+            }
+            match self.open(now) {
+                Ok(()) => {
+                    tracing::info!(target: "flexspeak::stream", "system audio is shared again");
+                    said.push(Output::Sound(true));
+                }
+                Err(error) => {
+                    self.looks.again(now);
+                    if !self.tell_lost(said) {
+                        tracing::debug!(target: "flexspeak::stream", "system audio is still unavailable: {error:#}");
+                    }
+                }
+            }
+        }
+        /// Tells the sharer that the sound stopped, unless they know. Returns whether it did.
+        fn tell_lost(&mut self, said: &mut Vec<Output>) -> bool {
+            let Some(lost) = self.lost.take() else {
+                return false;
+            };
+            said.push(Output::Sound(false));
+            said.push(Output::Warning(format!(
+                "System audio stopped ({}). Your share carries on, and the sound comes back as \
+                 soon as an output works.",
+                lost.trim_end_matches('.')
+            )));
+            true
         }
     }
     #[cfg(target_os = "macos")]
@@ -844,12 +1063,29 @@ mod native {
         };
         match frame {
             [left, right] => [sample(*left), sample(*right)],
-            _ => {
-                // CPAL exposes channel count, not a speaker map; retain every surround channel.
-                let mono = frame.iter().map(|value| sample(*value)).sum::<f32>()
-                    / frame.len().max(1) as f32;
-                [mono, mono]
+            [one] => [sample(*one); 2],
+            // CPAL gives the number of channels, not which is which, but every layout starts
+            // with the front pair, and these are the common ones: left and right take turns,
+            // after a centre and a subwoofer where there are six or more. The centre and the
+            // back go to the front pair at the usual -3 dB; the subwoofer is left out, as
+            // everywhere. Ordinary stereo sound stays as loud as it was.
+            [left, right, rest @ ..] => {
+                let (centre, sides) = match rest {
+                    [_, _] => (None, rest),
+                    [centre, _, sides @ ..] if matches!(sides.len(), 2 | 4) => {
+                        (Some(*centre), sides)
+                    }
+                    _ => (None, &rest[..0]),
+                };
+                let mut front = [sample(*left), sample(*right)];
+                for (channel, value) in sides.iter().enumerate() {
+                    front[channel % 2] += FRAC_1_SQRT_2 * sample(*value);
+                }
+                front.map(|front| {
+                    (front + centre.map_or(0.0, |c| FRAC_1_SQRT_2 * sample(c))).clamp(-1.0, 1.0)
+                })
             }
+            [] => [0.0; 2],
         }
     }
     fn loopback<T: SizedSample>(
@@ -885,6 +1121,12 @@ mod native {
     }
     struct Peer {
         pc: PeerConnection,
+        /// The share's pictures on their way to this viewer. Each has a source of their own:
+        /// WebRTC holds a shared one back to the slowest viewer's frame rate.
+        video: NativeVideoSource,
+        /// How their connection does, and the last reading of it.
+        line: Line,
+        read: Option<Totals>,
         answered: bool,
         /// Its answer is being applied; candidates wait for it.
         answering: bool,
@@ -900,8 +1142,10 @@ mod native {
     const RECONNECT_GRACE: Duration = Duration::from_secs(10);
     /// How often a share nobody watches yet captures, to keep its checks alive.
     const IDLE_FRAME: Duration = Duration::from_secs(1);
-    /// How often each viewer's connection is read for the log.
+    /// How often each viewer's connection is read, for what it gets and for the log.
     const VIEWER_STATS: Duration = Duration::from_secs(2);
+    /// Below this sound bitrate one channel sounds better than two.
+    const STEREO_KBPS: u32 = 48;
 
     /// Each viewer's connection, read together. A viewer whose stats don't come in time is
     /// left out of that round.
@@ -961,6 +1205,65 @@ mod native {
             "viewer stats"
         );
     }
+    /// What a viewer's video came to since they joined.
+    #[derive(Clone, Copy)]
+    struct Totals {
+        at: Instant,
+        bytes: u64,
+        /// How often they asked for a whole picture.
+        asked: u32,
+    }
+
+    impl Peer {
+        /// Follows a viewer's connection. What that calls for, and whether the viewer asked for
+        /// a whole picture since the last time.
+        fn read(
+            &mut self,
+            stats: &[libwebrtc::stats::RtcStats],
+            quality: Quality,
+            pixels: u32,
+            camera: bool,
+        ) -> (Next, bool) {
+            use libwebrtc::stats::RtcStats;
+            let Some(out) = stats.iter().find_map(|stat| match stat {
+                RtcStats::OutboundRtp(stat) if stat.stream.kind == "video" => Some(stat),
+                _ => None,
+            }) else {
+                return (Next::default(), false);
+            };
+            let now = Totals {
+                at: Instant::now(),
+                bytes: out.sent.bytes_sent,
+                asked: out.outbound.pli_count + out.outbound.fir_count,
+            };
+            let Some(before) = self.read.replace(now) else {
+                return (Next::default(), false);
+            };
+            let remote = stats.iter().find_map(|stat| match stat {
+                RtcStats::RemoteInboundRtp(stat) if stat.remote_inbound.local_id == out.rtc.id => {
+                    Some(&stat.remote_inbound)
+                }
+                _ => None,
+            });
+            let vp8 = stats.iter().any(|stat| {
+                matches!(stat, RtcStats::Codec(codec) if codec.rtc.id == out.stream.codec_id
+                    && codec.codec.mime_type.eq_ignore_ascii_case("video/VP8"))
+            });
+            let time = now.at.saturating_duration_since(before.at).as_secs_f64();
+            let reading = Reading {
+                target: out.outbound.target_bitrate,
+                sent: now.bytes.saturating_sub(before.bytes) as f64 * 8.0 / time.max(0.1),
+                lost: remote.map_or(0.0, |remote| remote.fraction_lost),
+                round_trip: remote
+                    .and_then(|remote| Duration::try_from_secs_f64(remote.round_trip_time).ok())
+                    .unwrap_or_default(),
+            };
+            // WebRTC shrinks a camera's VP8 picture by itself, and nothing else.
+            let next = self.line.read(reading, quality, pixels, !(camera && vp8));
+            (next, now.asked != before.asked)
+        }
+    }
+
     /// The shortest time between two pictures of your own preview: 30 a second is plenty for a
     /// picture you only glance at, and leaves the encoder its time.
     const PREVIEW_FRAME: Duration = Duration::from_millis(33);
@@ -1042,7 +1345,7 @@ mod native {
     }
     /// A finished signaling step of one viewer.
     enum Step {
-        Offered(Peer, String),
+        Offered(Box<Peer>, String),
         Answered,
         Candidates,
     }
@@ -1068,11 +1371,17 @@ mod native {
         peer: &mut Peer,
         id: PeerKey,
         signal: protocol::Input,
+        quality: Quality,
         negotiating: &mut FuturesUnordered<Negotiation>,
     ) -> Result<()> {
         match signal {
             protocol::Input::Answer(sdp) if !peer.answered && !peer.answering => {
-                let answer = SessionDescription::parse(&sdp, SdpType::Answer)?;
+                // Sound goes out in stereo whether the viewer's app asks for that or not: one
+                // that plays a single channel folds the two, and keeps the bass WebRTC cuts
+                // from a single one.
+                let sound = sdp::with_stereo(&sdp, quality.audio_kbps >= STEREO_KBPS);
+                let answer = SessionDescription::parse(&sound, SdpType::Answer)
+                    .or_else(|_| SessionDescription::parse(&sdp, SdpType::Answer))?;
                 let pc = peer.pc.clone();
                 peer.answering = true;
                 negotiating.push(step(id, async move {
@@ -1218,7 +1527,7 @@ mod native {
     #[allow(clippy::too_many_arguments)]
     async fn add_peer(
         factory: &PeerConnectionFactory,
-        video: &RtcVideoTrack,
+        video: NativeVideoSource,
         audio: &RtcAudioTrack,
         id: PeerKey,
         callbacks: mpsc::Sender<Callback>,
@@ -1237,8 +1546,12 @@ mod native {
             }];
         }
         let pc = factory.create_peer_connection(config)?;
+        let track = factory.create_video_track("shared-video", video.clone());
         let peer = Peer {
             pc,
+            video,
+            line: Line::default(),
+            read: None,
             answered: false,
             answering: false,
             candidates: vec![],
@@ -1252,14 +1565,24 @@ mod native {
         // would, so only those count as overflow.
         // Nobody can reach a virtual machine's adapter (see `adapters`).
         let adapters = crate::streaming::adapters::VirtualAdapters::current();
+        let gathering = sdp::Gathering::default();
+        let (held, gathered) = (gathering.clone(), gathering.clone());
+        peer.pc
+            .on_ice_gathering_state_change(Some(Box::new(move |state| {
+                if state == IceGatheringState::Complete {
+                    gathered.finish();
+                }
+            })));
         peer.pc.on_ice_candidate(Some(Box::new(move |c| {
             let sdp = c.candidate();
             if adapters.hosts(&sdp) {
                 tracing::debug!(target: "flexspeak::stream", "candidate on a virtual machine adapter left out");
                 return;
             }
-            let _ = tx.try_send(Callback::Candidate(id,serde_json::json!({"cmd":"iceCandidate","args":{"sdp":sdp,"mid":c.sdp_mid(),"mLine":c.sdp_mline_index()}})));
+            let value = serde_json::json!({"cmd":"iceCandidate","args":{"sdp":sdp,"mid":c.sdp_mid(),"mLine":c.sdp_mline_index()}});
+            if let Some(value) = held.hold(value) { let _ = tx.try_send(Callback::Candidate(id,value)); }
         })));
+        let tx = callbacks.clone();
         peer.pc
             .on_connection_state_change(Some(Box::new(move |state| {
                 if callbacks.try_send(Callback::State(id, state)).is_err() {
@@ -1273,7 +1596,7 @@ mod native {
         };
         let transceiver = peer
             .pc
-            .add_transceiver(MediaStreamTrack::Video(video.clone()), init())?;
+            .add_transceiver(MediaStreamTrack::Video(track), init())?;
         let codecs = codecs.to_vec();
         ensure!(
             codecs
@@ -1285,15 +1608,38 @@ mod native {
         peer.pc
             .add_transceiver(MediaStreamTrack::Audio(audio.clone()), init())?;
         let offer = peer.pc.create_offer(OfferOptions::default()).await?;
+        // Lost sound can be asked for again, as lost video always could.
+        let offer =
+            SessionDescription::parse(&sdp::with_resends(&offer.to_string()), SdpType::Offer)
+                .unwrap_or(offer);
         let wire = offer.to_string();
         protocol::offer(&wire)?;
         peer.pc.set_local_description(offer).await?;
-        limit(&peer.pc, quality)?;
+        limit(&peer.pc, quality, peer.line.limits(quality))?;
+        // The way in travels with the offer rather than as commands that wait behind it.
+        let candidates = gathering.take().await;
+        let (gathered, bytes) = (candidates.len(), wire.len());
+        let (wire, later) = sdp::with_candidates(&wire, candidates);
+        tracing::info!(
+            target: "flexspeak::stream",
+            viewer = id.client,
+            serial = id.serial,
+            carried = gathered - later.len(),
+            later = later.len(),
+            bytes,
+            bytes_with_candidates = wire.len(),
+            "offer ready"
+        );
+        for candidate in later {
+            let _ = tx.try_send(Callback::Candidate(id, candidate));
+        }
         Ok((peer, wire))
     }
-    /// Caps one viewer's video and audio at the share's quality. Also used while the share
-    /// runs, so a changed bitrate or frame rate reaches viewers already watching.
-    fn limit(pc: &PeerConnection, quality: Quality) -> Result<()> {
+    /// Caps one viewer's video and audio at the share's quality, and at what their connection
+    /// carries. Also used while the share runs, so a changed bitrate or frame rate reaches
+    /// viewers already watching. None of it negotiates anything anew.
+    fn limit(pc: &PeerConnection, quality: Quality, limits: Limits) -> Result<()> {
+        bitrate(pc, limits, None)?;
         for sender in pc.senders() {
             let video = matches!(sender.track(), Some(MediaStreamTrack::Video(_)));
             let mut params = sender.parameters();
@@ -1310,10 +1656,27 @@ mod native {
                     quality.audio_bitrate()
                 });
                 if video {
-                    encoding.max_framerate = Some(f64::from(quality.fps()));
+                    encoding.max_framerate = Some(limits.fps);
+                    encoding.scale_resolution_down_by = Some(limits.shrink);
                 }
             }
             sender.set_parameters(params)?;
+        }
+        Ok(())
+    }
+    fn bitrate(pc: &PeerConnection, limits: Limits, most: Option<u64>) -> Result<()> {
+        Ok(pc.set_bitrate(BitrateSettings {
+            min_bitrate_bps: limits.floor,
+            max_bitrate_bps: most,
+            ..BitrateSettings::default()
+        })?)
+    }
+    /// Has libwebrtc find out whether a viewer's connection carries `rate` bit/s, with a burst
+    /// of some hundredths of a second. It sends one whenever the most it may use goes up, except
+    /// while the line is full.
+    fn measure(pc: &PeerConnection, limits: Limits, rate: u64) -> Result<()> {
+        for most in [Some(rate - 1), Some(rate), None] {
+            bitrate(pc, limits, most)?;
         }
         Ok(())
     }
@@ -1336,6 +1699,17 @@ mod native {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick
     }
+    /// How soon to look again for a picture that is nearly there.
+    const LOOK: Duration = Duration::from_millis(2);
+    /// Waits for the next video tick, or with `nearly` for the next look in between. Whether it
+    /// was the tick.
+    async fn next_look(tick: &mut tokio::time::Interval, nearly: bool) -> bool {
+        tokio::select! {
+            biased;
+            _ = tick.tick() => true,
+            _ = tokio::time::sleep(LOOK), if nearly => false,
+        }
+    }
     /// Packs a largest size into one atomic, so the capture callback reads it without a lock.
     fn pack((width, height): (u32, u32)) -> u64 {
         (u64::from(width) << 32) | u64::from(height)
@@ -1356,14 +1730,7 @@ mod native {
         let factory = PeerConnectionFactory::default();
         factory.set_adm_recording_enabled(false);
         factory.set_adm_playout_enabled(false);
-        let video = NativeVideoSource::new(
-            VideoResolution {
-                width: options.quality.max_size().0,
-                height: options.quality.max_size().1,
-            },
-            !options.source.kind.is_camera(),
-        );
-        let video_track = factory.create_video_track("shared-video", video.clone());
+        let camera = options.source.kind.is_camera();
         let codecs = video_codecs(&factory, options.hardware_av1);
         let hardware_av1 = codecs
             .first()
@@ -1374,12 +1741,13 @@ mod native {
             asked_hardware_av1 = options.hardware_av1,
             fast_capture = options.fast_capture,
             quality = ?options.quality,
-            camera = options.source.kind.is_camera(),
+            camera,
             "share starting"
         );
         // The official TS6 client silently drops an offer without an audio section, so a share
-        // without system audio still negotiates this track and simply never feeds it.
-        let audio = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 50);
+        // without system audio still negotiates this track and sends silence on it. No queue:
+        // blocks go out as they come, and `SoundClock` says where silence belongs.
+        let audio = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 0);
         let audio_track = factory.create_audio_track("system-audio", audio.clone());
         let mut quality = options.quality;
         quality.validate()?;
@@ -1437,11 +1805,13 @@ mod native {
         }
         #[cfg(target_os = "windows")]
         let fast_started = fast.is_some();
-        // Fast capture's newest frame. Windows sends frames only when the picture changes,
-        // but encoders expect one every tick (a viewer who joins needs one to start from),
-        // so it is sent again until a newer one arrives, as the standard capture does.
-        #[cfg(target_os = "windows")]
-        let mut fast_frame: Option<VideoFrame<Shared>> = None;
+        // The newest picture, and whether it has still to go out. Fast capture's is sent again
+        // until a newer one arrives: Windows gives frames only when the picture changes, but
+        // encoders expect them steadily, and a viewer who joins needs one to start from.
+        let mut picture: Option<VideoFrame<Shared>> = None;
+        let mut fresh = false;
+        // When it was taken, which its time stamp says so that motion plays as it happened.
+        let mut taken = Instant::now();
         #[cfg(target_os = "macos")]
         let fast_started = false;
         #[cfg(not(target_os = "ios"))]
@@ -1476,11 +1846,13 @@ mod native {
             let sink = sink.clone();
             super::super::broadcast::attach(Box::new(move |picture| sink.nv12(&picture)))
         };
-        let mut audio_device = options.audio.clone();
-        let mut system_audio = audio_device
-            .as_ref()
-            .map(|device| SystemAudio::open(device, options.voice_output.as_ref(), active.clone()))
-            .transpose()?;
+        // What the sound has to tell the sharer, sent on after each step.
+        let mut said: Vec<Output> = Vec::new();
+        let mut sound = Sound::new(Speakers(active.clone()), options.voice_output.clone());
+        if options.audio.is_some() {
+            sound.set(options.audio.clone(), Instant::now(), &mut said);
+        }
+        let mut sound_clock = SoundClock::default();
         let (callbacks, mut callback_rx) = mpsc::channel(128);
         let overflow = Arc::new(AtomicBool::new(false));
         let mut peers: HashMap<PeerKey, Peer> = HashMap::new();
@@ -1494,6 +1866,8 @@ mod native {
             "stun:turn2.teamspeak.com:3478".into(),
         ];
         let start = Instant::now();
+        // The last picture's time stamp, in microseconds. They only ever go up.
+        let mut stamp = 0_i64;
         let mut last_video = Instant::now();
         let mut last_stats = Instant::now();
         let mut last_viewer_stats = Instant::now();
@@ -1501,8 +1875,10 @@ mod native {
         let mut frames = 0;
         let mut audio_frames = 0;
         let mut level = 0.0_f32;
-        let mut tick = audio_tick(system_audio.is_some());
+        let mut ticking = sound.capture.is_some();
+        let mut tick = audio_tick(ticking);
         let mut video_tick = frame_tick(quality);
+        let mut pictures = Pictures::new(frame_interval(quality), start);
         let mut preview: Option<Preview> = None;
         let result = async {
             loop {
@@ -1511,6 +1887,15 @@ mod native {
                 // Your own preview on screen counts as someone watching.
                 let previewed = preview.as_ref().is_some_and(|p| p.surface.shown());
                 idle.store(peers.is_empty() && adding.is_empty() && frames > 0 && !previewed, Ordering::Relaxed);
+                for event in said.drain(..) { emit(events,event)?; }
+                // Whoever watches gets sound without a break, be it silence.
+                let brisk = sound.capture.is_some() || !peers.is_empty();
+                if brisk != ticking { ticking = brisk; tick = audio_tick(brisk); }
+                // A picture that is on its way from the GPU, or came right after the last one.
+                #[cfg(target_os = "windows")]
+                let nearly = fresh || fast.as_ref().is_some_and(crate::streaming::wgc::Capture::waiting);
+                #[cfg(not(target_os = "windows"))]
+                let nearly = fresh;
                 tokio::select! {
                     biased;
                     _ = cancel.changed() => return Ok(()),
@@ -1523,56 +1908,59 @@ mod native {
                                     continue;
                                 }
                                 adding.insert(id, Vec::new());
-                                let (factory, video, audio) = (factory.clone(), video_track.clone(), audio_track.clone());
+                                let video = NativeVideoSource::new(VideoResolution { width: quality.max_size().0, height: quality.max_size().1 }, !camera);
+                                // They start from the picture there is. Until its first one a
+                                // source sends black.
+                                if let Some(picture) = &picture { video.capture_frame(picture); }
+                                pictures.wake(Instant::now());
+                                let (factory, audio) = (factory.clone(), audio_track.clone());
                                 let (callbacks, overflow, servers, codecs) = (callbacks.clone(), overflow.clone(), servers.clone(), codecs.clone());
                                 negotiating.push(step(id, async move {
-                                    let (peer, offer) = add_peer(&factory,&video,&audio,id,callbacks,overflow,servers,quality,&codecs).await?;
-                                    Ok(Step::Offered(peer, offer))
+                                    let (peer, offer) = add_peer(&factory,video,&audio,id,callbacks,overflow,servers,quality,&codecs).await?;
+                                    Ok(Step::Offered(Box::new(peer), offer))
                                 }));
                             },
                             Input::Remove(id) => { peers.remove(&id); adding.remove(&id); },
                             Input::Configure(live) => {
-                                if live.audio != audio_device {
-                                    // The old capture goes first, so the same device can reopen.
-                                    system_audio = None;
-                                    audio_device = live.audio;
-                                    if let Some(device) = &audio_device {
-                                        match SystemAudio::open(device, options.voice_output.as_ref(), active.clone()) {
-                                            Ok(opened) => system_audio = Some(opened),
-                                            Err(error) => {
-                                                audio_device = None;
-                                                emit(events, Output::Warning(format!("System audio could not be turned on: {error:#}")))?;
-                                            }
-                                        }
-                                    }
-                                    tick = audio_tick(system_audio.is_some());
+                                // Asked for again as it was, with no sound: the sharer pressed the button.
+                                let again = live.quality == quality && sound.capture.is_none();
+                                if live.audio != sound.wanted || (live.audio.is_some() && again) {
+                                    sound.set(live.audio, Instant::now(), &mut said);
                                     level = 0.0;
                                 }
                                 if live.quality != quality && live.quality.validate().is_ok() {
                                     quality = live.quality;
                                     largest.store(pack(quality.max_size()), Ordering::Relaxed);
                                     video_tick = frame_tick(quality);
-                                    #[cfg(target_os = "windows")]
-                                    if let Some(running) = &mut fast {
-                                        // The last frame may be larger than the new limit.
-                                        fast_frame = None;
-                                        if let Err(error) = running.reconfigure(quality.max_size(), frame_interval(quality)) {
-                                            fast = None;
-                                            capture = Some(fall_back(&options.source.kind, &sink, events, &error)?);
+                                    pictures.set_interval(frame_interval(quality), Instant::now());
+                                    // A still screen gives no other picture, so the last one is
+                                    // made to fit and carries the new quality.
+                                    if let Some(picture) = &mut picture {
+                                        let (width, height) = quality.max_size();
+                                        if picture.buffer.0.width() > width || picture.buffer.0.height() > height {
+                                            picture.buffer = Shared::new(Box::new(fit(picture.buffer.0.to_i420(), (width, height), &mut None)));
                                         }
                                     }
+                                    #[cfg(target_os = "windows")]
+                                    if let Some(running) = &mut fast
+                                        && let Err(error) = running.reconfigure(quality.max_size(), frame_interval(quality))
+                                    {
+                                        fast = None;
+                                        capture = Some(fall_back(&options.source.kind, &sink, events, &error)?);
+                                    }
                                     for (id, peer) in &peers {
-                                        if let Err(error) = limit(&peer.pc, quality) {
+                                        if let Err(error) = limit(&peer.pc, quality, peer.line.limits(quality)) {
                                             tracing::warn!("Could not apply the new quality to viewer {id:?}: {error:#}");
                                         }
                                     }
                                 }
                             },
+                            Input::VoiceOutput(device) => sound.voice_moved(device, Instant::now()),
                             Input::Preview(next) => {
                                 preview = next.map(|(surface, generation)| Preview::new(surface, generation));
                             },
                             Input::Signal(id,input) => {
-                                if let Some(Err(error)) = peers.get_mut(&id).map(|peer| signal(peer,id,input,&mut negotiating)) {
+                                if let Some(Err(error)) = peers.get_mut(&id).map(|peer| signal(peer,id,input,quality,&mut negotiating)) {
                                     leave(&mut peers, id, events, &error)?;
                                 }
                             },
@@ -1586,7 +1974,13 @@ mod native {
                             // Candidates there is no room for are left out, as above.
                             if sent.is_ok() { for value in gathered { let _ = emit(events,Output::Signal(id,value)); } }
                             match sent {
-                                Ok(()) => { peers.insert(id,peer); },
+                                Ok(()) => {
+                                    // The quality may have changed while the offer was made.
+                                    if let Err(error) = limit(&peer.pc, quality, peer.line.limits(quality)) {
+                                        tracing::warn!("Could not apply the quality to viewer {id:?}: {error:#}");
+                                    }
+                                    peers.insert(id,*peer);
+                                },
                                 Err(error) => leave(&mut peers, id, events, &error)?,
                             }
                         },
@@ -1609,6 +2003,8 @@ mod native {
                         },
                         Callback::State(id,PeerConnectionState::Connected) => if let Some(peer) = peers.get_mut(&id) {
                             peer.disconnected = None;
+                            // Their first pictures, at the full rate even of a still screen.
+                            pictures.wake(Instant::now());
                             emit(events,Output::Connected(id))?;
                         },
                         // Disconnected can recover by itself; the tick ends it after a grace.
@@ -1620,45 +2016,51 @@ mod native {
                         },
                         _ => {},
                     },
-                    _ = video_tick.tick() => {
+                    ticked = next_look(&mut video_tick, nearly) => {
                         // Nobody watches yet: an occasional frame keeps the checks and the
                         // first viewer's start, without capturing at full rate for no one.
-                        if idle.load(Ordering::Relaxed) && last_video.elapsed() < IDLE_FRAME { continue; }
+                        if ticked && idle.load(Ordering::Relaxed) && last_video.elapsed() < IDLE_FRAME { continue; }
                         #[cfg(not(target_os = "ios"))]
-                        if let Some(capture) = &mut capture { capture.capture_frame(); }
+                        if ticked && let Some(capture) = &mut capture { capture.capture_frame(); }
                         #[cfg(target_os = "windows")]
                         if let Some(running) = &mut fast {
-                            match running.poll() {
-                                Ok(Some(buffer)) => {
-                                    fast_frame = Some(VideoFrame::new(VideoRotation::VideoRotation0,Shared::new(buffer)));
-                                    if let Some(preview) = &mut preview { preview.behind = true; }
+                            match if ticked { running.poll() } else { running.look() } {
+                                Ok(Some(new)) => {
+                                    picture = Some(VideoFrame::new(VideoRotation::VideoRotation0,Shared::new(new.buffer)));
+                                    taken = new.taken;
+                                    fresh = true;
                                 },
                                 Ok(None) => {},
                                 // The screen or window itself is gone: nothing else can capture it.
                                 Err(error) if running.closed() => return Err(error),
                                 Err(error) => {
                                     fast = None;
-                                    fast_frame = None;
                                     capture = Some(fall_back(&options.source.kind, &sink, events, &error)?);
                                 },
                             }
-                            if let Some(frame) = &mut fast_frame {
-                                frame.timestamp_us = start.elapsed().as_micros() as i64;
-                                video.capture_frame(frame); last_video = Instant::now(); frames += 1;
-                                if let Some(preview) = preview.as_mut() && preview.due() { preview.show(&frame.buffer); }
-                                if frames == 1 { emit(events,Output::Ready { fast_capture: true, hardware_av1 })?; }
-                            }
                         }
                         if let Some(buffer) = latest.lock().unwrap().take() {
-                            let buffer = Shared::new(Box::new(buffer));
+                            picture = Some(VideoFrame::new(rotation(),Shared::new(Box::new(buffer))));
+                            taken = Instant::now();
+                            fresh = true;
+                        }
+                        #[cfg(target_os = "windows")]
+                        let repeats = fast.is_some();
+                        #[cfg(not(target_os = "windows"))]
+                        let repeats = false;
+                        let now = Instant::now();
+                        if (fresh || repeats) && pictures.due(fresh, now) && let Some(frame) = &mut picture {
+                            let since = if fresh { taken } else { now }.saturating_duration_since(start);
+                            stamp = (stamp + 1).max(since.as_micros() as i64);
+                            frame.timestamp_us = stamp;
+                            for peer in peers.values() { peer.video.capture_frame(frame); }
                             if let Some(preview) = preview.as_mut() {
-                                preview.behind = true;
-                                if preview.due() { preview.show(&buffer); }
+                                preview.behind |= fresh;
+                                if preview.due() { preview.show(&frame.buffer); }
                             }
-                            let mut frame = VideoFrame::new(rotation(),buffer);
-                            frame.timestamp_us = start.elapsed().as_micros() as i64;
-                            video.capture_frame(&frame); last_video = Instant::now(); frames += 1;
-                            if frames == 1 { emit(events,Output::Ready { fast_capture: false, hardware_av1 })?; }
+                            pictures.sent(fresh, now);
+                            fresh = false; last_video = now; frames += 1;
+                            if frames == 1 { emit(events,Output::Ready { fast_capture: repeats, hardware_av1 })?; }
                         }
                     }
                     _ = tick.tick() => {
@@ -1666,14 +2068,26 @@ mod native {
                         let stalled_camera = options.source.kind.is_camera() && frames > 0 && last_video.elapsed() > Duration::from_secs(5);
                         ensure!(!stalled_camera, "Camera stopped delivering video. Check its connection and start sharing again.");
                         ensure!(frames > 0 || last_video.elapsed() < Duration::from_secs(60),"No video frames arrived. Check capture permission and choose an available source.");
-                        if let Some(capture) = &mut system_audio {
-                            for _ in 0..4 {
-                                let Some((frame,peak)) = capture.next(!peers.is_empty())? else { break; };
-                                if let Some(frame) = frame {
-                                    tokio::select! { _ = cancel.changed() => return Ok(()), result = tokio::time::timeout(Duration::from_secs(1),audio.capture_frame(&frame)) => result.context("System audio delivery stalled")?? }
-                                }
-                                level = level.max(peak); audio_frames += 1;
+                        let now = Instant::now();
+                        sound.look(now, &mut said);
+                        let watched = !peers.is_empty();
+                        let mut blocks = Vec::new();
+                        // Bounded by what the capture's buffer holds.
+                        while let Some(capture) = &mut sound.capture {
+                            match capture.next(watched) {
+                                Ok(Some((frame,peak))) => { blocks.extend(frame); level = level.max(peak); audio_frames += 1; },
+                                Ok(None) => break,
+                                Err(error) => sound.lose(&error, now),
                             }
+                        }
+                        if watched {
+                            let silent = if blocks.is_empty() { sound_clock.silence(now) } else { sound_clock.sound(now, blocks.len() as u32) };
+                            for frame in std::iter::repeat_with(|| block(vec![0; BLOCK])).take(silent as usize).chain(blocks) {
+                                // Without a queue it is taken at once, and refused only if it weren't a whole block.
+                                audio.capture_frame(&frame).await?;
+                            }
+                        } else {
+                            sound_clock = SoundClock::default();
                         }
                         let expired: Vec<_> = peers.iter().filter_map(|(id,p)| {
                             let unanswered = !p.answered && p.started.elapsed() > Duration::from_secs(45);
@@ -1685,28 +2099,42 @@ mod native {
                             let _ = events.try_send(Output::Stats { video:frames,audio:audio_frames,level });
                             level = 0.0; last_stats = Instant::now();
                         }
-                        if reading_viewers.is_none() && last_viewer_stats.elapsed() >= VIEWER_STATS && tracing::enabled!(target: "flexspeak::stream", tracing::Level::DEBUG) {
+                        if reading_viewers.is_none() && watched && last_viewer_stats.elapsed() >= VIEWER_STATS {
                             last_viewer_stats = Instant::now();
                             reading_viewers = Some(viewer_stats(peers.iter()));
                         }
                     }
                     read = async { match &mut reading_viewers { Some(reading) => reading.await, None => std::future::pending().await } } => {
                         reading_viewers = None;
-                        for (id, stats) in read { log_viewer(id, &stats); }
+                        let pixels = picture.as_ref().map_or(0, |picture| picture.buffer.0.width() * picture.buffer.0.height());
+                        for (id, stats) in read {
+                            if tracing::enabled!(target: "flexspeak::stream", tracing::Level::DEBUG) { log_viewer(id, &stats); }
+                            let Some(peer) = peers.get_mut(&id) else { continue; };
+                            let (next, asked) = peer.read(&stats, quality, pixels, camera);
+                            // A new whole picture starts out rough, so a still screen sharpens again.
+                            if asked { pictures.wake(Instant::now()); }
+                            let limits = peer.line.limits(quality);
+                            if let Some(rate) = next.measure {
+                                tracing::debug!(target: "flexspeak::stream", viewer = id.client, serial = id.serial, kbps = rate / 1000, "measuring a viewer's connection again");
+                                if let Err(error) = measure(&peer.pc, limits, rate) { tracing::warn!("Could not measure the connection of viewer {id:?}: {error:#}"); }
+                            }
+                            if next.changed {
+                                tracing::info!(target: "flexspeak::stream", viewer = id.client, serial = id.serial, fps = limits.fps, shrink = limits.shrink, floor_kbps = limits.floor.map(|floor| floor / 1000), "viewer's limits changed");
+                                if let Err(error) = limit(&peer.pc, quality, limits) { tracing::warn!("Could not change the limits of viewer {id:?}: {error:#}"); }
+                            }
+                        }
                     }
                 }
             }
         }.await;
         active.store(false, Ordering::Release);
-        video_track.set_enabled(false);
         audio_track.set_enabled(false);
-        audio.clear_buffer();
         peers.clear();
         #[cfg(not(target_os = "ios"))]
         drop(capture);
         #[cfg(not(target_os = "ios"))]
         drop(camera_capture);
-        drop(system_audio);
+        drop(sound);
         result
     }
 
@@ -1715,6 +2143,10 @@ mod native {
         use super::*;
         use crate::streaming::{Surface, rtc};
         use libwebrtc::video_frame::{NV12Buffer, VideoBuffer};
+        use std::{
+            net::{SocketAddr, UdpSocket},
+            sync::atomic::AtomicU64,
+        };
 
         /// Sharing a still screen sends the same picture again and again, which must not draw
         /// the window again; a picture that came too soon after the last still has to show.
@@ -1821,11 +2253,302 @@ mod native {
         fn system_audio_keeps_stereo_and_surround_center_without_invalid_samples() {
             assert_eq!(stereo_sample(&[0.75_f32, -0.25]), [0.75, -0.25]);
             assert_eq!(stereo_sample(&[0.5_f32]), [0.5, 0.5]);
-            assert_eq!(
-                stereo_sample(&[0.0_f32, 0.0, 0.6, 0.0, 0.0, 0.0]),
-                [0.1, 0.1]
-            );
             assert_eq!(stereo_sample(&[f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+            assert_eq!(stereo_sample::<f32>(&[]), [0.0, 0.0]);
+            let close = |got: [f32; 2], want: [f32; 2]| {
+                got.iter()
+                    .zip(want)
+                    .all(|(got, want)| (got - want).abs() < 1e-6)
+            };
+            // Stereo sound on a surround output keeps its two sides and its loudness.
+            for channels in [3, 4, 5, 6, 7, 8] {
+                let mut frame = vec![0.0_f32; channels];
+                (frame[0], frame[1]) = (0.75, -0.25);
+                assert!(close(stereo_sample(&frame), [0.75, -0.25]), "{channels}");
+            }
+            // The centre goes to both sides, the back and the sides to theirs, all at -3 dB,
+            // and the subwoofer nowhere.
+            const HALF: f32 = FRAC_1_SQRT_2 * 0.5;
+            assert!(close(
+                stereo_sample(&[0.0_f32, 0.0, 0.5, 1.0, 0.0, 0.0]),
+                [HALF, HALF]
+            ));
+            assert!(close(stereo_sample(&[0.0_f32, 0.0, 0.5, 0.0]), [HALF, 0.0]));
+            for (channel, want) in [
+                (4, [HALF, 0.0]),
+                (5, [0.0, HALF]),
+                (6, [HALF, 0.0]),
+                (7, [0.0, HALF]),
+            ] {
+                let mut frame = [0.0_f32; 8];
+                frame[channel] = 0.5;
+                assert!(close(stereo_sample(&frame), want), "{channel}");
+            }
+            assert_eq!(
+                stereo_sample(&[1.0_f32; 8]),
+                [1.0, 1.0],
+                "never past full scale"
+            );
+        }
+
+        fn output(id: &str) -> audio::DeviceChoice {
+            audio::DeviceChoice {
+                id: id.into(),
+                name: id.into(),
+            }
+        }
+
+        /// A recording without a device: the test puts its sound in and its errors.
+        type Feed = (Arc<ArrayQueue<[f32; 2]>>, Arc<ArrayQueue<String>>);
+        fn recording(output: Option<&str>, rate: u32) -> (SystemAudio, Feed) {
+            let queue = Arc::new(ArrayQueue::new(rate as usize / 4));
+            let errors = Arc::new(ArrayQueue::new(4));
+            let feed = (queue.clone(), errors.clone());
+            let output = output.map(str::to_owned);
+            let capture = SystemAudio::new(None, output, queue, errors, rate).unwrap();
+            (capture, feed)
+        }
+
+        /// WebRTC takes blocks of exactly 10 ms, whatever the sound card's own rate makes of them.
+        #[test]
+        fn shared_sound_leaves_in_whole_blocks_at_any_rate() {
+            for rate in [48_000_u32, 44_100, 96_000, 32_000] {
+                let (mut capture, (queue, errors)) = recording(None, rate);
+                let mut blocks = 0;
+                let mut heard = 0.0_f32;
+                // Two seconds in uneven pieces.
+                let mut given = 0_u32;
+                for piece in 0..200_u32 {
+                    let count = rate / 100 + [7, 0, 13, 1][piece as usize % 4];
+                    for _ in 0..count {
+                        let at = given as f32 / rate as f32;
+                        let tone = (at * 440.0 * std::f32::consts::TAU).sin() * 0.5;
+                        queue.push([tone, -tone]).unwrap();
+                        given += 1;
+                    }
+                    while let Some((frame, peak)) = capture.next(true).unwrap() {
+                        let frame = frame.expect("someone hears it");
+                        assert_eq!((frame.data.len(), frame.samples_per_channel), (960, 480));
+                        assert!(frame.data.as_chunks::<2>().0.iter().all(|[l, r]| *l == -*r));
+                        blocks += 1;
+                        heard = heard.max(peak);
+                    }
+                }
+                let seconds = f64::from(given) / f64::from(rate);
+                assert!(
+                    (f64::from(blocks) - seconds * 100.0).abs() < 5.0,
+                    "{rate} Hz: {blocks} blocks for {seconds} s"
+                );
+                assert!((0.45..=0.51).contains(&heard), "{heard}");
+                // Nobody listens: measured only, and what was left over isn't kept for later.
+                while queue.pop().is_some() {}
+                for _ in 0..rate / 50 {
+                    queue.push([0.25, 0.0]).unwrap();
+                }
+                let (frame, peak) = capture.next(false).unwrap().expect("a block to measure");
+                assert!(frame.is_none() && peak == 0.25);
+                errors.push("gone".into()).unwrap();
+                assert_eq!(capture.next(true).unwrap_err().to_string(), "gone");
+            }
+        }
+
+        /// Outputs that come and go as the test says, and what was opened on them.
+        #[derive(Clone, Default)]
+        struct Rack(std::rc::Rc<std::cell::RefCell<RackState>>);
+        #[derive(Default)]
+        struct RackState {
+            /// Plugged in, the system's default first.
+            plugged: Vec<String>,
+            /// What was opened: the output, and whether the app's own voices were left out.
+            opened: Vec<(String, bool)>,
+            feed: Option<Feed>,
+            /// Every recording opens and then fails at once.
+            broken: bool,
+        }
+        impl Rack {
+            fn plug(&self, ids: &[&str]) {
+                self.0.borrow_mut().plugged = ids.iter().map(|id| (*id).to_owned()).collect();
+            }
+            /// The device behind the running recording goes away.
+            fn pull(&self) {
+                let state = self.0.borrow();
+                let (_, errors) = state.feed.as_ref().expect("something records");
+                errors.push("OS Error -2004287484".into()).unwrap();
+            }
+            fn opened(&self) -> Vec<(String, bool)> {
+                std::mem::take(&mut self.0.borrow_mut().opened)
+            }
+        }
+        impl Outputs for Rack {
+            fn stand_in(&self, chosen: &audio::DeviceChoice) -> audio::DeviceChoice {
+                let state = self.0.borrow();
+                if state.plugged.contains(&chosen.id) {
+                    return chosen.clone();
+                }
+                state
+                    .plugged
+                    .first()
+                    .map_or(chosen.clone(), |id| output(id))
+            }
+            fn open(
+                &self,
+                device: &audio::DeviceChoice,
+                voice_output: Option<&audio::DeviceChoice>,
+            ) -> Result<SystemAudio> {
+                let mut state = self.0.borrow_mut();
+                ensure!(state.plugged.contains(&device.id), "it is gone");
+                let others = voice_output.is_none_or(|voice| voice.id == device.id);
+                state.opened.push((device.id.clone(), others));
+                let (capture, feed) = recording((!others).then_some(device.id.as_str()), 48_000);
+                if state.broken {
+                    feed.1.push("OS Error -2004287484".into()).unwrap();
+                }
+                state.feed = Some(feed);
+                Ok(capture)
+            }
+        }
+
+        /// What the sharer is told: "on", "off" or a warning's words.
+        fn told(said: &mut Vec<Output>) -> Vec<String> {
+            said.drain(..)
+                .map(|event| match event {
+                    Output::Sound(true) => "on".into(),
+                    Output::Sound(false) => "off".into(),
+                    Output::Warning(detail) => detail,
+                    _ => panic!("the sound says nothing else"),
+                })
+                .collect()
+        }
+        /// The publisher's tick as far as sound goes, for `seconds` from `now`.
+        fn play(sound: &mut Sound<Rack>, now: &mut Instant, seconds: u64, said: &mut Vec<Output>) {
+            for _ in 0..seconds * 10 {
+                *now += Duration::from_millis(100);
+                sound.look(*now, said);
+                while let Some(capture) = &mut sound.capture {
+                    match capture.next(true) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(error) => sound.lose(&error, *now),
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_lost_output_costs_the_share_its_sound_for_a_while_and_nothing_else() {
+            let rack = Rack::default();
+            rack.plug(&["speakers", "headset"]);
+            let mut now = Instant::now();
+            let mut said = Vec::new();
+            let mut sound = Sound::new(rack.clone(), Some(output("mic-headset")));
+            sound.set(Some(output("headset")), now, &mut said);
+            assert_eq!(told(&mut said), ["on"]);
+            assert_eq!(rack.opened(), [("headset".into(), false)]);
+
+            // The headset turns off and another output is there: heard again without a word.
+            rack.plug(&["speakers"]);
+            rack.pull();
+            play(&mut sound, &mut now, 2, &mut said);
+            assert_eq!(told(&mut said), ["on"]);
+            assert_eq!(rack.opened(), [("speakers".into(), false)]);
+            // Once the headset is back, within half a minute, it is recorded again.
+            rack.plug(&["speakers", "headset"]);
+            play(&mut sound, &mut now, 35, &mut said);
+            assert_eq!(told(&mut said), ["on"]);
+            assert_eq!(rack.opened(), [("headset".into(), false)]);
+
+            // Nothing is left to record: one warning, however long it lasts.
+            rack.plug(&[]);
+            rack.pull();
+            play(&mut sound, &mut now, 60, &mut said);
+            let words = told(&mut said);
+            assert_eq!(words.len(), 2, "{words:?}");
+            assert_eq!(words[0], "off");
+            assert!(
+                words[1].contains("OS Error -2004287484") && words[1].contains("carries on"),
+                "{words:?}"
+            );
+            assert!(sound.capture.is_none() && rack.opened().is_empty());
+            // It comes back by itself.
+            rack.plug(&["headset"]);
+            play(&mut sound, &mut now, 31, &mut said);
+            assert_eq!(told(&mut said), ["on"]);
+            assert_eq!(rack.opened(), [("headset".into(), false)]);
+
+            // Turned off, nothing looks for it any more.
+            sound.set(None, now, &mut said);
+            play(&mut sound, &mut now, 60, &mut said);
+            assert!(told(&mut said).is_empty() && rack.opened().is_empty());
+        }
+
+        #[test]
+        fn an_output_that_fails_as_soon_as_it_opens_is_not_tried_for_ever() {
+            let rack = Rack::default();
+            rack.plug(&["headset"]);
+            rack.0.borrow_mut().broken = true;
+            let mut now = Instant::now();
+            let mut said = Vec::new();
+            let mut sound = Sound::new(rack.clone(), None);
+            sound.set(Some(output("headset")), now, &mut said);
+            play(&mut sound, &mut now, 60, &mut said);
+            assert!((3..10).contains(&rack.opened().len()));
+            play(&mut sound, &mut now, 1200, &mut said);
+            assert!(rack.opened().len() < 25);
+            let words = told(&mut said);
+            assert_eq!(words[words.len() - 2], "off");
+            assert!(words.last().unwrap().contains("carries on"), "{words:?}");
+            let warnings = words.iter().filter(|said| said.contains("carries on"));
+            assert_eq!(warnings.count(), 1);
+            // It works again, and a press on the sound button finds that out.
+            rack.0.borrow_mut().broken = false;
+            sound.set(Some(output("headset")), now, &mut said);
+            play(&mut sound, &mut now, 60, &mut said);
+            assert_eq!(told(&mut said), ["on"]);
+            assert_eq!(rack.opened().len(), 1);
+        }
+
+        #[test]
+        fn a_share_never_records_the_output_the_call_moved_to() {
+            let rack = Rack::default();
+            rack.plug(&["speakers", "headset"]);
+            let mut now = Instant::now();
+            let mut said = Vec::new();
+            // The game plays on the speakers and the call in the headset.
+            let mut sound = Sound::new(rack.clone(), Some(output("headset")));
+            sound.set(Some(output("speakers")), now, &mut said);
+            assert_eq!(rack.opened(), [("speakers".into(), false)]);
+            // The headset goes, and the call moves to the speakers too: recorded without it.
+            rack.plug(&["speakers"]);
+            sound.voice_moved(Some(output("speakers")), now);
+            play(&mut sound, &mut now, 1, &mut said);
+            assert_eq!(rack.opened(), [("speakers".into(), true)]);
+            assert_eq!(told(&mut said), ["on", "on"], "and nothing to warn about");
+            // Back in the headset, every other app is still recorded, so nothing starts again.
+            sound.voice_moved(Some(output("headset")), now);
+            play(&mut sound, &mut now, 40, &mut said);
+            assert!(rack.opened().is_empty() && told(&mut said).is_empty());
+        }
+
+        #[test]
+        fn sound_that_never_started_says_so_and_a_press_or_a_new_output_tries_again() {
+            let rack = Rack::default();
+            let mut now = Instant::now();
+            let mut said = Vec::new();
+            let mut sound = Sound::new(rack.clone(), None);
+            sound.set(Some(output("headset")), now, &mut said);
+            let words = told(&mut said);
+            assert_eq!(words[0], "off");
+            assert!(words[1].starts_with("System audio could not be turned on"));
+            // It has stopped looking by now.
+            play(&mut sound, &mut now, 1200, &mut said);
+            rack.plug(&["headset"]);
+            play(&mut sound, &mut now, 60, &mut said);
+            assert!(told(&mut said).is_empty() && rack.opened().is_empty());
+            // The call found an output again, so the share may, too.
+            sound.voice_moved(Some(output("headset")), now);
+            play(&mut sound, &mut now, 1, &mut said);
+            assert_eq!(told(&mut said), ["on"]);
+            assert_eq!(rack.opened(), [("headset".into(), true)]);
         }
         const HD: (u32, u32) = (1280, 720);
 
@@ -2132,58 +2855,354 @@ a=rtpmap:45 AV1/90000
             Ok(())
         }
 
-        #[tokio::test]
-        #[ignore = "Native codec/UDP integration; generated pixels and audio only, no capture or server"]
-        async fn publisher_sends_generated_video_and_stereo_audio() -> Result<()> {
+        /// What a line does to the packets a publisher sends.
+        #[derive(Default)]
+        struct Weather {
+            delay_ms: AtomicU64,
+            loss_percent: AtomicU64,
+            /// What it carries, or 0 for anything.
+            kbps: AtomicU64,
+        }
+        /// Stands between a publisher and a viewer in this process, each of which is told the
+        /// relay's address in place of the other's.
+        struct Relay {
+            weather: Arc<Weather>,
+            /// Where they really are: the publisher, then the viewer.
+            ends: Arc<[Mutex<Option<SocketAddr>>; 2]>,
+            /// What each of them talks to.
+            sockets: Option<[Arc<UdpSocket>; 2]>,
+            stop: Arc<AtomicBool>,
+        }
+        impl Relay {
+            fn new() -> Self {
+                Self {
+                    weather: Arc::default(),
+                    ends: Arc::default(),
+                    sockets: None,
+                    stop: Arc::default(),
+                }
+            }
+            /// `text`, a description or a candidate of end `from`, with one address left in it:
+            /// the relay's. `None` when nothing is left.
+            fn rewrite(&mut self, text: &str, from: usize) -> Result<Option<String>> {
+                let mut kept = Vec::new();
+                for line in text.lines() {
+                    let fields: Vec<&str> = line.split(' ').collect();
+                    if !line.contains("candidate:") {
+                        kept.push(line.to_owned());
+                        continue;
+                    }
+                    let address: Option<std::net::Ipv4Addr> =
+                        fields.get(4).and_then(|a| a.parse().ok());
+                    let (Some(address), true) = (address, fields[2] == "udp") else {
+                        continue;
+                    };
+                    let mut end = self.ends[from].lock().unwrap();
+                    if end.is_some() {
+                        continue;
+                    }
+                    *end = Some(SocketAddr::from((address, fields[5].parse()?)));
+                    drop(end);
+                    if self.sockets.is_none() {
+                        self.start(address)?;
+                    }
+                    let faces = &self.sockets.as_ref().expect("started")[1 - from];
+                    let port = faces.local_addr()?.port().to_string();
+                    let mut fields = fields;
+                    fields[5] = &port;
+                    kept.push(fields.join(" "));
+                }
+                Ok((!kept.is_empty()).then(|| kept.join("\r\n") + "\r\n"))
+            }
+            fn start(&mut self, address: std::net::Ipv4Addr) -> Result<()> {
+                let socket = || -> Result<Arc<UdpSocket>> {
+                    let socket = UdpSocket::bind((address, 0))?;
+                    socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+                    Ok(Arc::new(socket))
+                };
+                let sockets = [socket()?, socket()?];
+                for from in [0, 1] {
+                    let (here, there) = (sockets[from].clone(), sockets[1 - from].clone());
+                    let (weather, stop) = (self.weather.clone(), self.stop.clone());
+                    let ends = self.ends.clone();
+                    let (queue, queued) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+                    std::thread::spawn(move || {
+                        let mut bytes = [0_u8; 2048];
+                        let mut free = Instant::now();
+                        let mut dice = 7_u32;
+                        while !stop.load(Ordering::Relaxed) {
+                            let Ok((size, _)) = here.recv_from(&mut bytes) else {
+                                continue;
+                            };
+                            let now = Instant::now();
+                            let mut due = now;
+                            // Only what the publisher sends has weather.
+                            if from == 0 {
+                                dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                                if u64::from(dice >> 16) % 100
+                                    < weather.loss_percent.load(Ordering::Relaxed)
+                                {
+                                    continue;
+                                }
+                                let kbps = weather.kbps.load(Ordering::Relaxed);
+                                free = free.max(now);
+                                // A router that holds half a second and drops the rest.
+                                if let Some(takes) = (size as u64 * 8000).checked_div(kbps) {
+                                    if free > now + Duration::from_millis(500) {
+                                        continue;
+                                    }
+                                    free += Duration::from_micros(takes);
+                                }
+                                due = free
+                                    + Duration::from_millis(
+                                        weather.delay_ms.load(Ordering::Relaxed),
+                                    );
+                            }
+                            if queue.send((due, bytes[..size].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    std::thread::spawn(move || {
+                        for (due, bytes) in queued {
+                            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                            let to = *ends[1 - from].lock().unwrap();
+                            if let Some(to) = to {
+                                let _ = there.send_to(&bytes, to);
+                            }
+                        }
+                    });
+                }
+                self.sockets = Some(sockets);
+                Ok(())
+            }
+        }
+        impl Drop for Relay {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+        }
+
+        fn test_factory() -> PeerConnectionFactory {
             let factory = PeerConnectionFactory::default();
             factory.set_adm_recording_enabled(false);
             factory.set_adm_playout_enabled(false);
-            let video = NativeVideoSource::new(
-                VideoResolution {
-                    width: 320,
-                    height: 180,
-                },
-                true,
-            );
-            let video_track = factory.create_video_track("test-screen", video.clone());
-            let audio = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 50);
-            let audio_track = factory.create_audio_track("test-system-audio", audio.clone());
-            let (callbacks, mut callback_rx) = mpsc::channel(128);
-            let key = PeerKey {
-                client: 7,
-                serial: 1,
-            };
-            let (sender, sdp) = add_peer(
-                &factory,
-                &video_track,
-                &audio_track,
-                key,
-                callbacks,
-                Arc::new(AtomicBool::new(false)),
-                vec![],
-                Quality::default(),
-                &video_codecs(&factory, true),
-            )
-            .await?;
-            ensure!(
-                sdp.contains("m=video") && sdp.contains("m=audio"),
-                "Offer must contain both tracks"
-            );
-            ensure!(
-                rtx_for_every_video_codec(&sdp) && sdp.contains("a=ssrc-group:FID"),
-                "Every offered video codec needs RTX, so padding stays off the video stream"
-            );
-            let surface = Arc::new(Surface::default());
-            let generation = surface.begin();
-            let mut receiver =
-                rtc::start_with_servers(sdp, vec![], generation, surface.clone(), vec![])?;
-            ensure!(
-                video_codecs(&factory, false)
-                    .iter()
-                    .filter(|c| !c.mime_type.eq_ignore_ascii_case("video/rtx"))
-                    .all(|c| c.mime_type.eq_ignore_ascii_case("video/VP8")),
-                "Without the hardware AV1 option only VP8 may be offered"
-            );
+            factory
+        }
+
+        /// A publisher and one viewer in this process, joined as the app joins them.
+        struct Pair {
+            sender: Peer,
+            receiver: rtc::Receiver,
+            surface: Arc<Surface>,
+            offer: String,
+            answer: String,
+            stats: Box<crate::streaming::Stats>,
+            _relay: Option<Relay>,
+        }
+        impl Pair {
+            /// `asks_stereo` off is a viewer whose app says nothing about stereo.
+            async fn join(
+                factory: &PeerConnectionFactory,
+                audio: &NativeAudioSource,
+                quality: Quality,
+                hardware_av1: bool,
+                asks_stereo: bool,
+                mut relay: Option<Relay>,
+            ) -> Result<Self> {
+                let key = PeerKey {
+                    client: 7,
+                    serial: 1,
+                };
+                let (callbacks, mut callback_rx) = mpsc::channel(128);
+                let (width, height) = quality.max_size();
+                let video = NativeVideoSource::new(VideoResolution { width, height }, true);
+                video.capture_frame(&VideoFrame::new(
+                    VideoRotation::VideoRotation0,
+                    noise(64, 64, 0),
+                ));
+                let track = factory.create_audio_track("test-system-audio", audio.clone());
+                let (mut sender, offer) = add_peer(
+                    factory,
+                    video,
+                    &track,
+                    key,
+                    callbacks,
+                    Arc::new(AtomicBool::new(false)),
+                    vec![],
+                    quality,
+                    &video_codecs(factory, hardware_av1),
+                )
+                .await?;
+                let mut passed = |text: &str, from: usize| match &mut relay {
+                    Some(relay) => relay.rewrite(text, from),
+                    None => Ok(Some(text.to_owned())),
+                };
+                let surface = Arc::new(Surface::default());
+                let given = passed(&offer, 0)?.context("The offer went missing")?;
+                let mut receiver = rtc::start_with_servers(
+                    given,
+                    vec![],
+                    surface.begin(),
+                    surface.clone(),
+                    vec![],
+                )?;
+                let mut answer = String::new();
+                let mut negotiating = FuturesUnordered::new();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        tokio::select! {
+                            Some(callback) = callback_rx.recv() => if let Callback::Candidate(_, value) = callback {
+                                let text = value["args"]["sdp"].as_str().unwrap_or_default().to_owned();
+                                ensure!(!offer.contains(&text), "Sent in the offer and once more: {text}");
+                                if let Some(text) = passed(&text, 0)?
+                                    && let Some(input) = protocol::incoming_signal(&candidate_value(&value, text.trim()).to_string())? {
+                                    receiver.input.send(input).await?;
+                                }
+                            },
+                            Some((_, result)) = negotiating.next(), if !negotiating.is_empty() => if let Step::Answered = result? {
+                                sender.answered = true;
+                                let early = std::mem::take(&mut sender.candidates);
+                                negotiating.push(step(key, add_candidates(sender.pc.clone(), early)));
+                            },
+                            event = receiver.output.recv() => match event {
+                                Some(rtc::Output::Signal(value)) if value["cmd"] == "answer" => {
+                                    answer = value["args"]["answer"].as_str().context("Missing answer")?.to_owned();
+                                    let mut given = passed(&answer, 1)?.context("The answer went missing")?;
+                                    if !asks_stereo { given = sdp::with_stereo(&given, false); }
+                                    signal(&mut sender, key, protocol::Input::Answer(given), quality, &mut negotiating)?;
+                                },
+                                Some(rtc::Output::Signal(value)) => {
+                                    let text = value["args"]["sdp"].as_str().unwrap_or_default().to_owned();
+                                    ensure!(!answer.contains(&text), "Sent in the answer and once more: {text}");
+                                    if let Some(text) = passed(&text, 1)?
+                                        && let Some(input) = protocol::incoming_signal(&candidate_value(&value, text.trim()).to_string())? {
+                                        signal(&mut sender, key, input, quality, &mut negotiating)?;
+                                    }
+                                },
+                                Some(rtc::Output::TransportConnected) => return Ok(()),
+                                Some(rtc::Output::Failed(error)) => bail!(error),
+                                Some(_) => {},
+                                None => bail!("Receiver stopped"),
+                            },
+                        }
+                    }
+                })
+                .await
+                .context("The two did not connect")??;
+                Ok(Self {
+                    sender,
+                    receiver,
+                    surface,
+                    offer,
+                    answer,
+                    stats: Box::default(),
+                    _relay: relay,
+                })
+            }
+            /// Takes in what the viewer reports.
+            fn drain(&mut self) -> Result<()> {
+                while let Ok(event) = self.receiver.output.try_recv() {
+                    match event {
+                        rtc::Output::Stats(stats) => self.stats = stats,
+                        rtc::Output::Failed(error) => bail!(error),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+            /// What the publisher may send this viewer, and what it did send.
+            async fn outbound(&self) -> Result<Outbound> {
+                use libwebrtc::stats::RtcStats;
+                let mut result = Outbound::default();
+                for stat in self.sender.pc.get_stats().await? {
+                    if let RtcStats::OutboundRtp(stat) = stat {
+                        if stat.stream.kind == "video" {
+                            result.kbps = stat.outbound.target_bitrate / 1000.0;
+                            result.pictures = stat.outbound.frames_sent;
+                            result.width = stat.outbound.frame_width;
+                            result.encoder = stat.outbound.encoder_implementation;
+                        } else {
+                            result.sound_again = stat.outbound.retransmitted_packets_sent;
+                        }
+                    }
+                }
+                Ok(result)
+            }
+            /// What the share does with the viewer's stats every two seconds.
+            async fn follow(&mut self, quality: Quality, pixels: u32) -> Result<()> {
+                let stats = self.sender.pc.get_stats().await?;
+                let (next, _) = self.sender.read(&stats, quality, pixels, false);
+                let limits = self.sender.line.limits(quality);
+                if let Some(rate) = next.measure {
+                    measure(&self.sender.pc, limits, rate)?;
+                }
+                if next.changed {
+                    limit(&self.sender.pc, quality, limits)?;
+                }
+                Ok(())
+            }
+        }
+        #[derive(Default)]
+        struct Outbound {
+            /// What the encoder may use.
+            kbps: f64,
+            /// How many pictures went out so far, and how wide the last one was.
+            pictures: u32,
+            width: u32,
+            encoder: String,
+            /// How many packets of sound went out again.
+            sound_again: u64,
+        }
+        fn candidate_value(value: &Value, sdp: &str) -> Value {
+            let mut value = value.clone();
+            value["args"]["sdp"] = sdp.into();
+            value
+        }
+
+        /// A picture of soft tiles moved along by `shift` rows, about as hard to encode as a game.
+        fn noise(width: u32, height: u32, shift: usize) -> Shared {
+            let mut buffer = I420Buffer::new(width, height);
+            let (sy, _, _) = buffer.strides();
+            let (y, u, v) = buffer.data_mut();
+            for (row, line) in y.chunks_mut(sy as usize).enumerate() {
+                let row = row + shift;
+                for (column, pixels) in line.chunks_mut(16).enumerate() {
+                    let tile = ((row / 16 * 131 + column) as u32).wrapping_mul(2_654_435_761);
+                    pixels.fill(80 + (tile >> 26) as u8 + (row % 16) as u8);
+                }
+            }
+            u.fill(110);
+            v.fill(140);
+            Shared::new(Box::new(buffer))
+        }
+
+        /// Pictures to go through in turn, made beforehand as that takes longer than a tick.
+        fn reel((width, height): (u32, u32)) -> Vec<Shared> {
+            (0..12)
+                .map(|shift| noise(width, height, shift * 24))
+                .collect()
+        }
+
+        /// How strong `frequency` is in every `channels`th sample of `samples`, 0 to 1.
+        fn tone(samples: &[f32], channel: usize, frequency: f64) -> f64 {
+            let mut at = [0.0_f64; 2];
+            let count = samples.len() / 2;
+            for (n, frame) in samples.as_chunks::<2>().0.iter().enumerate() {
+                let angle = n as f64 * frequency * std::f64::consts::TAU / 48000.0;
+                at[0] += f64::from(frame[channel]) * angle.cos();
+                at[1] += f64::from(frame[channel]) * angle.sin();
+            }
+            at[0].hypot(at[1]) * 2.0 / count as f64
+        }
+
+        /// The whole way from a share to a viewer, with generated pictures and sound: the picture
+        /// keeps its colours, and the sound arrives in stereo with its bass, for a viewer whose app
+        /// asks for that and for one that doesn't.
+        #[tokio::test]
+        #[ignore = "Native codec/UDP integration; generated pixels and audio only, no capture or server"]
+        async fn publisher_sends_generated_video_and_stereo_audio() -> Result<()> {
+            let factory = test_factory();
             let expected = if video_codecs(&factory, true)[0]
                 .mime_type
                 .eq_ignore_ascii_case("video/AV1")
@@ -2192,104 +3211,476 @@ a=rtpmap:45 AV1/90000
             } else {
                 "VP8"
             };
-            let mut negotiated = None;
-            let mut answered = false;
-            let mut pending = Vec::new();
-            let mut decoded_video = 0;
-            let mut decoded_audio = 0;
-            let mut peak = 0.0_f32;
-            let mut distinct = HashMap::new();
-            let start = Instant::now();
-            let mut count = 0_u64;
-            let mut tick = tokio::time::interval(Duration::from_millis(10));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            tokio::time::timeout(Duration::from_secs(20),async {
-                loop {
-                    tokio::select! {
-                        Some(callback) = callback_rx.recv() => if let Callback::Candidate(_,value) = callback
-                            && let Some(candidate) = protocol::incoming_signal(&value.to_string())? {
-                                receiver.input.send(candidate).await?;
-                            },
-                        event = receiver.output.recv() => match event {
-                            Some(rtc::Output::Signal(value)) if value["cmd"] == "answer" => {
-                                let sdp = value["args"]["answer"].as_str().context("Missing answer")?;
-                                ensure!(!sdp.contains("a=sendrecv") && !sdp.contains("a=sendonly"),"Receiver must not send media");
-                                ensure!(rtx_for_every_video_codec(sdp), "The viewer must accept RTX for its video codec");
-                                negotiated = first_video_codec(sdp);
-                                sender.pc.set_remote_description(SessionDescription::parse(sdp,SdpType::Answer)?).await?;
-                                answered = true;
-                                for candidate in pending.drain(..) { add_candidate(&sender.pc,candidate).await; }
-                            },
-                            Some(rtc::Output::Signal(value)) => if let Some(candidate) = protocol::incoming_signal(&value.to_string())? {
-                                if answered { add_candidate(&sender.pc,candidate).await; } else { pending.push(candidate); }
-                            },
-                            Some(rtc::Output::Failed(error)) => bail!(error),
-                            Some(_) => {},
-                            None => bail!("Receiver stopped"),
-                        },
-                        _ = tick.tick() => {
-                            count += 1;
-                            if count.is_multiple_of(3) {
-                                // The same red picture in both layouts, turn about: the standard
-                                // capture and cameras send I420, fast capture sends NV12 to NVENC.
-                                let luma = 60+(count%100) as u8;
-                                let buffer: libwebrtc::video_frame::BoxVideoBuffer = if count.is_multiple_of(2) {
-                                    let mut buffer = I420Buffer::new(320,180);
-                                    let (y,u,v) = buffer.data_mut(); y.fill(luma); u.fill(90); v.fill(220);
-                                    Box::new(buffer)
-                                } else {
-                                    let mut buffer = libwebrtc::video_frame::NV12Buffer::new(320,180);
-                                    let (y,uv) = buffer.data_mut(); y.fill(luma);
-                                    for pair in uv.as_chunks_mut::<2>().0 { *pair = [90,220]; }
-                                    Box::new(buffer)
-                                };
-                                let mut frame = VideoFrame::new(VideoRotation::VideoRotation0,buffer); frame.timestamp_us = start.elapsed().as_micros() as i64;
-                                video.capture_frame(&frame);
-                            }
-                            let mut data = Vec::with_capacity(960);
-                            for i in 0..480 { let sample = (((count*480+i) as f64 * 440.0 * std::f64::consts::TAU/48000.0).sin()*8000.0) as i16; data.extend([sample,sample]); }
-                            audio.capture_frame(&AudioFrame {data:Cow::Owned(data),sample_rate:48000,num_channels:2,samples_per_channel:480}).await?;
-                            if let Some(crate::streaming::Image { pixels, .. }) = surface.take() {
-                                let pixels: &[u8] = pixels.as_ref(); distinct.insert(pixels[(90*320+160)*4],()); decoded_video += 1;
-                                // Swapped or misplaced chroma would turn the red blue or green.
-                                let [r, g, b] = [0, 1, 2].map(|c| i32::from(pixels[(90*320+160)*4+c]));
-                                ensure!(r > g + 60 && r > b + 60, "The picture must stay red, got {r} {g} {b}");
-                            }
-                            let mut pcm = [0.0_f32;960]; surface.mix_audio(&mut pcm, &mut |_, _| {});
-                            let block_peak = pcm.iter().map(|v| v.abs()).fold(0.0_f32,f32::max);
-                            if block_peak > 0.01 { decoded_audio += 1; } peak = peak.max(block_peak);
-                        },
-                    }
-                    if decoded_video>=8 && decoded_audio>=20 && distinct.len()>=2 && peak>0.03 { break; }
+            ensure!(
+                video_codecs(&factory, false)
+                    .iter()
+                    .filter(|c| !c.mime_type.eq_ignore_ascii_case("video/rtx"))
+                    .all(|c| c.mime_type.eq_ignore_ascii_case("video/VP8")),
+                "Without the hardware AV1 option only VP8 may be offered"
+            );
+            for asks_stereo in [true, false] {
+                let audio = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 0);
+                let mut pair = Pair::join(
+                    &factory,
+                    &audio,
+                    Quality::default(),
+                    true,
+                    asks_stereo,
+                    None,
+                )
+                .await?;
+                for (sdp, who) in [(&pair.offer, "offer"), (&pair.answer, "answer")] {
+                    ensure!(
+                        rtx_for_every_video_codec(sdp),
+                        "Every video codec in the {who} needs RTX, so padding stays off the video stream"
+                    );
+                    ensure!(
+                        sdp::resends_sound(sdp),
+                        "The {who} must let sound be sent again"
+                    );
+                    ensure!(
+                        sdp.contains("\r\na=candidate:"),
+                        "The {who} must carry its addresses"
+                    );
                 }
-                Ok::<_,anyhow::Error>(())
-            }).await.context("Generated publishing test timed out")??;
+                ensure!(pair.offer.contains("m=audio") && pair.offer.contains("a=ssrc-group:FID"));
+                ensure!(
+                    !pair.answer.contains("a=sendrecv") && !pair.answer.contains("a=sendonly"),
+                    "Receiver must not send media"
+                );
+                ensure!(
+                    pair.answer.contains("stereo=1"),
+                    "The viewer must ask for stereo"
+                );
+                let negotiated = first_video_codec(&pair.answer);
+                ensure!(
+                    negotiated.as_deref() == Some(expected),
+                    "Expected {expected} video, negotiated {negotiated:?}"
+                );
+                let mut decoded_video = 0;
+                let mut distinct = std::collections::HashSet::new();
+                let mut heard: Vec<f32> = Vec::new();
+                let start = Instant::now();
+                let mut count = 0_u64;
+                let mut tick = tokio::time::interval(Duration::from_millis(10));
+                // Half a second to settle, then a second and a half to listen to.
+                while heard.len() < 2 * 48000 * 2 || decoded_video < 8 || distinct.len() < 2 {
+                    ensure!(
+                        start.elapsed() < Duration::from_secs(20),
+                        "Generated publishing test timed out: {decoded_video} pictures, {} samples",
+                        heard.len()
+                    );
+                    tick.tick().await;
+                    pair.drain()?;
+                    count += 1;
+                    if count.is_multiple_of(3) {
+                        // The same red picture in both layouts, turn about: the standard
+                        // capture and cameras send I420, fast capture sends NV12 to NVENC.
+                        let luma = 60 + (count % 100) as u8;
+                        let buffer: BoxVideoBuffer = if count.is_multiple_of(2) {
+                            let mut buffer = I420Buffer::new(320, 180);
+                            let (y, u, v) = buffer.data_mut();
+                            y.fill(luma);
+                            u.fill(90);
+                            v.fill(220);
+                            Box::new(buffer)
+                        } else {
+                            let mut buffer = NV12Buffer::new(320, 180);
+                            let (y, uv) = buffer.data_mut();
+                            y.fill(luma);
+                            for chroma in uv.as_chunks_mut::<2>().0 {
+                                *chroma = [90, 220];
+                            }
+                            Box::new(buffer)
+                        };
+                        let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
+                        frame.timestamp_us = start.elapsed().as_micros() as i64;
+                        pair.sender.video.capture_frame(&frame);
+                    }
+                    // Its own tone on each side, and the same deep one on both.
+                    let mut data = Vec::with_capacity(960);
+                    for i in 0..480 {
+                        let at = (count * 480 + i) as f64 * std::f64::consts::TAU / 48000.0;
+                        let bass = (at * 50.0).sin();
+                        for own in [440.0, 1000.0] {
+                            data.push((((at * own).sin() + bass) * 6000.0) as i16);
+                        }
+                    }
+                    audio.capture_frame(&block(data)).await?;
+                    if let Some(crate::streaming::Image { pixels, .. }) = pair.surface.take() {
+                        // Until the first picture of the share itself, the test's own.
+                        let at = (pixels.len() / 8) * 4;
+                        let [r, g, b] = [0, 1, 2].map(|c| i32::from(pixels[at + c]));
+                        if decoded_video > 0 || r > g + 60 {
+                            decoded_video += 1;
+                            distinct.insert(r);
+                            // Swapped or misplaced chroma would turn the red blue or green.
+                            ensure!(
+                                r > g + 60 && r > b + 60,
+                                "The picture must stay red, got {r} {g} {b}"
+                            );
+                        }
+                    }
+                    let mut pcm = [0.0_f32; 960];
+                    pair.surface.mix_audio(&mut pcm, &mut |_, _| {});
+                    if start.elapsed() > Duration::from_millis(500) {
+                        heard.extend(pcm);
+                    }
+                }
+                // Tenths of a second, as the player stretches sound a little here and there.
+                let strength = |channel, frequency| {
+                    let mut parts: Vec<f64> = heard
+                        .as_chunks::<9600>()
+                        .0
+                        .iter()
+                        .map(|part| tone(part, channel, frequency))
+                        .collect();
+                    parts.sort_by(f64::total_cmp);
+                    parts[parts.len() / 2]
+                };
+                let sides = [[440.0, 1000.0], [1000.0, 440.0]];
+                for (channel, [own, other]) in sides.into_iter().enumerate() {
+                    let (own, other, bass) = (
+                        strength(channel, own),
+                        strength(channel, other),
+                        strength(channel, 50.0),
+                    );
+                    println!(
+                        "asks for stereo: {asks_stereo}, channel {channel}: own tone {own:.3}, the other side's {other:.4}, bass {bass:.3}"
+                    );
+                    ensure!(
+                        (own - 0.183).abs() < 0.03,
+                        "A side's own tone keeps its strength"
+                    );
+                    ensure!(
+                        other < own * 0.05,
+                        "The other side's tone must not be heard"
+                    );
+                    ensure!((bass / own - 1.0).abs() < 0.12, "The bass must survive");
+                }
+                ensure!(
+                    !factory.adm_recording_enabled(),
+                    "The publishing test must never enable microphone capture"
+                );
+                println!(
+                    "Publisher proof: {expected} video, {decoded_video} decoded video frames, {} distinct levels; offer {} bytes, answer {} bytes; no capture devices or server",
+                    distinct.len(),
+                    pair.offer.len(),
+                    pair.answer.len()
+                );
+                let Pair {
+                    sender,
+                    mut receiver,
+                    surface,
+                    ..
+                } = pair;
+                drop(sender);
+                let mut receiver_output =
+                    std::mem::replace(&mut receiver.output, mpsc::channel(1).1);
+                drop(receiver);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while receiver_output.recv().await.is_some() {}
+                })
+                .await?;
+                assert!(surface.take().is_none());
+                // The last of the sound dies away in the first block after.
+                surface.mix_audio(&mut [0.0; 960], &mut |_, _| {});
+                let mut pcm = [0.0; 960];
+                surface.mix_audio(&mut pcm, &mut |_, _| {});
+                assert!(pcm.iter().all(|v| *v == 0.0));
+            }
+            Ok(())
+        }
+
+        /// Lost sound comes again: a line that loses a packet in twenty.
+        #[tokio::test]
+        #[ignore = "Native codec/UDP integration; generated audio only, no capture or server"]
+        async fn lost_sound_is_sent_again() -> Result<()> {
+            let factory = test_factory();
+            let audio = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 0);
+            let relay = Relay::new();
+            let weather = relay.weather.clone();
+            let quality = Quality::default();
+            let pair = Pair::join(&factory, &audio, quality, false, true, Some(relay)).await?;
+            weather.loss_percent.store(5, Ordering::Relaxed);
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            for count in 0..600_u64 {
+                tick.tick().await;
+                let tone = |i| ((count * 480 + i) as f64 * 0.0576).sin() * 8000.0;
+                let data = (0..480).flat_map(|i| [tone(i) as i16; 2]).collect();
+                audio.capture_frame(&block(data)).await?;
+            }
+            let again = pair.outbound().await?.sound_again;
+            println!("300 packets of sound at 5% loss: {again} sent again");
+            ensure!((5..60).contains(&again), "{again} packets were sent again");
+            Ok(())
+        }
+
+        /// What a share does with its pictures on each video tick, without a capture.
+        struct Show {
+            pair: Pair,
+            audio: NativeAudioSource,
+            quality: Quality,
+            reel: Vec<Shared>,
+            pictures: Pictures,
+            start: Instant,
+            tick: usize,
+            /// Whether the viewer's stats are followed, and when they last were.
+            follows: bool,
+            read: Instant,
+        }
+        impl Show {
+            async fn run(
+                &mut self,
+                seconds: f64,
+                moving: bool,
+                mut each: impl FnMut(f64),
+            ) -> Result<()> {
+                let interval = frame_interval(self.quality);
+                let begun = Instant::now();
+                let mut next = begun;
+                let mut ticks = tokio::time::interval(Duration::from_millis(10));
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                while begun.elapsed().as_secs_f64() < seconds {
+                    ticks.tick().await;
+                    self.pair.drain()?;
+                    each(begun.elapsed().as_secs_f64());
+                    self.audio.capture_frame(&block(vec![0; BLOCK])).await?;
+                    let now = Instant::now();
+                    if self.follows && now - self.read >= VIEWER_STATS {
+                        self.read = now;
+                        self.pair.follow(self.quality, 1280 * 720).await?;
+                    }
+                    if now < next {
+                        continue;
+                    }
+                    next += interval;
+                    self.tick += usize::from(moving);
+                    if self.pictures.due(moving, now) {
+                        let mut picture = VideoFrame::new(
+                            VideoRotation::VideoRotation0,
+                            self.reel[self.tick % self.reel.len()].clone(),
+                        );
+                        picture.timestamp_us = self.start.elapsed().as_micros() as i64;
+                        self.pair.sender.video.capture_frame(&picture);
+                        self.pictures.sent(moving, now);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        /// A quiet screen, a few late packets, then motion: the connection was fine all along, and
+        /// the picture has to move at once. Shown without the floor and the measuring first, as it
+        /// was, then with them.
+        #[tokio::test]
+        #[ignore = "Native codec/UDP integration over a simulated line, about 45 s; no capture or server"]
+        async fn late_packets_after_a_still_picture_leave_it_moving() -> Result<()> {
+            let factory = test_factory();
+            let quality = Quality::default();
+            let mut results = Vec::new();
+            for helped in [false, true] {
+                let audio = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 0);
+                let relay = Relay::new();
+                let weather = relay.weather.clone();
+                weather.delay_ms.store(15, Ordering::Relaxed);
+                let pair = Pair::join(&factory, &audio, quality, false, true, Some(relay)).await?;
+                if !helped {
+                    let mut limits = pair.sender.line.limits(quality);
+                    limits.floor = None;
+                    limit(&pair.sender.pc, quality, limits)?;
+                }
+                let start = Instant::now();
+                let mut show = Show {
+                    pair,
+                    audio,
+                    quality,
+                    reel: reel((1280, 720)),
+                    pictures: Pictures::new(frame_interval(quality), start),
+                    start,
+                    tick: 0,
+                    follows: helped,
+                    read: start,
+                };
+                show.run(5.0, true, |_| {}).await?;
+                let moving = show.pair.outbound().await?.kbps;
+                show.run(6.0, false, |_| {}).await?;
+                let still = show.pair.outbound().await?.kbps;
+                // Packets come later and later for half a second, then on time again.
+                show.run(1.2, false, |at| {
+                    let late = if at < 0.6 { at } else { (1.2 - at).max(0.0) } * 500.0;
+                    weather.delay_ms.store(15 + late as u64, Ordering::Relaxed);
+                })
+                .await?;
+                weather.delay_ms.store(15, Ordering::Relaxed);
+                let mut before = show.pair.outbound().await?;
+                let late = before.kbps;
+                let mut line = format!(
+                    "helped {helped}: target {moving:.0} kbit/s moving, {still:.0} still, {late:.0} after late packets; then moving:"
+                );
+                let (mut slowest, mut least) = (u32::MAX, f64::MAX);
+                for second in 0..8 {
+                    show.run(1.0, true, |_| {}).await?;
+                    let now = show.pair.outbound().await?;
+                    let fps = now.pictures - before.pictures;
+                    slowest = slowest.min(fps);
+                    if second >= 4 {
+                        least = least.min(now.kbps);
+                    }
+                    line += &format!(" {fps} fps at {:.0}", now.kbps);
+                    before = now;
+                }
+                println!("{line}");
+                results.push((late, slowest, least));
+            }
+            let (late, slowest, least) = results[1];
             ensure!(
-                !factory.adm_recording_enabled(),
-                "The publishing test must never enable microphone capture"
+                late >= 350.0,
+                "The target fell below the floor to {late:.0}"
             );
+            ensure!(slowest >= 15, "The picture fell to {slowest} a second");
             ensure!(
-                negotiated.as_deref() == Some(expected),
-                "Expected {expected} video, negotiated {negotiated:?}"
+                least >= 1500.0,
+                "Seconds later the target was still {least:.0}"
             );
-            println!(
-                "Publisher proof: {expected} video, {decoded_video} decoded video frames, {} distinct levels, {decoded_audio} stereo audio blocks, peak {peak}; no capture devices or server",
-                distinct.len()
-            );
-            video_track.set_enabled(false);
-            audio_track.set_enabled(false);
-            audio.clear_buffer();
-            drop(sender);
-            let mut receiver_output = std::mem::replace(&mut receiver.output, mpsc::channel(1).1);
-            drop(receiver);
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while receiver_output.recv().await.is_some() {}
-            })
-            .await?;
-            assert!(surface.take().is_none());
-            let mut pcm = [0.0; 960];
-            surface.mix_audio(&mut pcm, &mut |_, _| {});
-            assert!(pcm.iter().all(|v| *v == 0.0));
+            Ok(())
+        }
+
+        /// A graphics card encodes only so many videos at once. Whoever watches beyond that gets
+        /// their picture from the processor instead.
+        #[tokio::test]
+        #[ignore = "Uses the graphics card's encoder for about 20 s; generated pixels only, no capture or server"]
+        async fn viewers_beyond_the_encoders_limit_still_get_a_picture() -> Result<()> {
+            let factory = test_factory();
+            if !video_codecs(&factory, true)
+                .iter()
+                .any(|codec| codec.mime_type.eq_ignore_ascii_case("video/AV1"))
+            {
+                println!("No AV1 encoder here");
+                return Ok(());
+            }
+            let quality = Quality::default();
+            let audio = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 0);
+            let mut pairs = Vec::new();
+            for _ in 0..14 {
+                pairs.push(Pair::join(&factory, &audio, quality, true, true, None).await?);
+            }
+            // As the graphics card makes them for its encoder, and the other one has to take them.
+            let reel: Vec<_> = reel((640, 360))
+                .iter()
+                .map(|picture| {
+                    let from = picture.0.to_i420();
+                    let mut to = NV12Buffer::new(640, 360);
+                    let stride = from.strides().0 as usize;
+                    let own = to.strides().0 as usize;
+                    let (y, uv) = to.data_mut();
+                    for (row, line) in y.chunks_mut(own).enumerate() {
+                        line[..640].copy_from_slice(&from.data().0[row * stride..][..640]);
+                    }
+                    uv.fill(128);
+                    Shared::new(Box::new(to))
+                })
+                .collect();
+            let start = Instant::now();
+            let mut tick = frame_tick(quality);
+            let mut count = 0;
+            while start.elapsed() < Duration::from_secs(8) {
+                tick.tick().await;
+                count += 1;
+                let mut picture = VideoFrame::new(
+                    VideoRotation::VideoRotation0,
+                    reel[count % reel.len()].clone(),
+                );
+                picture.timestamp_us = start.elapsed().as_micros() as i64;
+                for pair in &mut pairs {
+                    pair.sender.video.capture_frame(&picture);
+                    pair.drain()?;
+                }
+            }
+            let mut encoders = Vec::new();
+            for (viewer, pair) in pairs.iter().enumerate() {
+                let sent = pair.outbound().await?;
+                let shown = pair.surface.picture().map_or(0, |(frame, _)| frame.width);
+                ensure!(
+                    shown == 640 && sent.pictures > 150,
+                    "Viewer {} got {} pictures",
+                    viewer + 1,
+                    sent.pictures
+                );
+                encoders.push(sent.encoder);
+            }
+            println!("Fourteen viewers at once, all with a picture, from {encoders:?}");
+            Ok(())
+        }
+
+        /// A line that really carries only so much: what a struggling viewer gets, and that the
+        /// one beside them on a good line loses nothing by it.
+        #[tokio::test]
+        #[ignore = "Native codec/UDP integration over a simulated line, about 50 s; no capture or server"]
+        async fn a_weak_line_changes_one_viewers_picture_alone() -> Result<()> {
+            let factory = test_factory();
+            let size = (1280_u32, 720_u32);
+            let reel = reel(size);
+            for struggle in Struggle::ALL {
+                let quality = Quality {
+                    struggle,
+                    ..Quality::default()
+                };
+                let audio = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 0);
+                let relay = Relay::new();
+                let weather = relay.weather.clone();
+                let mut weak =
+                    Pair::join(&factory, &audio, quality, false, true, Some(relay)).await?;
+                let mut good = Pair::join(&factory, &audio, quality, false, true, None).await?;
+                weather.kbps.store(400, Ordering::Relaxed);
+                let clock = Instant::now();
+                let mut tick = tokio::time::interval(frame_interval(quality));
+                let mut read = Instant::now();
+                let mut count = 0;
+                let mut seen = Vec::new();
+                while clock.elapsed() < Duration::from_secs(24) {
+                    tick.tick().await;
+                    count += 1;
+                    let mut picture = VideoFrame::new(
+                        VideoRotation::VideoRotation0,
+                        reel[count % reel.len()].clone(),
+                    );
+                    picture.timestamp_us = clock.elapsed().as_micros() as i64;
+                    for pair in [&mut weak, &mut good] {
+                        pair.sender.video.capture_frame(&picture);
+                        pair.drain()?;
+                    }
+                    if read.elapsed() >= VIEWER_STATS {
+                        read = Instant::now();
+                        for pair in [&mut weak, &mut good] {
+                            pair.follow(quality, size.0 * size.1).await?;
+                        }
+                        seen.push((weak.outbound().await?, good.outbound().await?));
+                    }
+                }
+                let last = seen.len() - 1;
+                let fps = |of: fn(&(Outbound, Outbound)) -> &Outbound| {
+                    f64::from(of(&seen[last]).pictures - of(&seen[last - 2]).pictures) / 4.0
+                };
+                let (weak_fps, good_fps) = (fps(|seen| &seen.0), fps(|seen| &seen.1));
+                let (weak_now, good_now) = &seen[last];
+                println!(
+                    "{}: weak line {weak_fps} fps, {} wide, target {:.0}, {:?}; good line {good_fps} fps, {} wide",
+                    struggle.label(),
+                    weak_now.width,
+                    weak_now.kbps,
+                    weak.sender.line.limits(quality),
+                    good_now.width,
+                );
+                ensure!(
+                    good_fps > 25.0 && good_now.width == 1280,
+                    "The good line lost something"
+                );
+                match struggle {
+                    Struggle::Sharpness => ensure!(weak_now.width == 1280 && weak_fps < 20.0),
+                    Struggle::Smoothness => ensure!(weak_now.width < 1280 && weak_fps > 20.0),
+                }
+            }
             Ok(())
         }
     }

@@ -24,6 +24,7 @@ pub const SCENES: &[Scene] = &[
     ("servers-poked", servers_poked),
     ("servers-switched", servers_switched),
     ("servers-connecting", servers_connecting),
+    ("servers-connecting-waiting", servers_connecting_waiting),
     ("server-reconnecting", server_reconnecting),
     ("server-reconnecting-waiting", server_reconnecting_waiting),
     (
@@ -113,6 +114,9 @@ pub const SCENES: &[Scene] = &[
     ("caffeine-names-light", caffeine_names_light),
     ("caffeine-names-long", caffeine_names_long),
     ("caffeine-low", caffeine_low),
+    ("microphone-on", microphone_on),
+    ("microphone-on-light", microphone_on_light),
+    ("talking-while-muted", talking_while_muted),
     ("caffeine-low-light", caffeine_low_light),
     ("monster-connected", monster_connected),
     ("monster-unboxed", monster_unboxed),
@@ -195,6 +199,8 @@ pub const SCENES: &[Scene] = &[
     ("settings-more-themes", settings_more_themes),
     ("settings-audio", settings_audio),
     ("settings-audio-ptt", settings_audio_ptt),
+    ("settings-audio-ptt-recording", settings_audio_ptt_recording),
+    ("settings-audio-as-left", settings_audio_as_left),
     ("settings-audio-even-out", settings_audio_even_out),
     ("settings-audio-unplugged", settings_audio_unplugged),
     ("member-volume-even-out", member_volume_even_out),
@@ -213,6 +219,7 @@ pub const SCENES: &[Scene] = &[
     ("server-edit", server_edit),
     ("server-edit-remove", server_edit_remove),
     ("home-connecting", home_connecting),
+    ("home-connecting-waiting", home_connecting_waiting),
     ("settings-shortcuts", settings_shortcuts),
     ("settings-shortcuts-recording", settings_shortcuts_recording),
     ("settings-shortcuts-taken", settings_shortcuts_taken),
@@ -230,6 +237,7 @@ pub const SCENES: &[Scene] = &[
     ("interface-size-large", interface_size_large),
     ("settings-interface-size", settings_interface_size),
     ("audio-processing", audio_processing_page),
+    ("audio-processing-standard", audio_processing_standard),
     ("push-to-talk", push_to_talk_page),
     ("push-to-talk-connected", push_to_talk_connected),
     ("member-menu", member_menu),
@@ -256,6 +264,7 @@ pub const SCENES: &[Scene] = &[
     ("share", share),
     ("share-opened", share_opened),
     ("share-windows", share_windows),
+    ("share-camera", share_camera),
     ("share-mac", share_mac),
     ("share-advanced", share_advanced),
     ("share-custom", share_custom),
@@ -293,6 +302,8 @@ pub const SCENES: &[Scene] = &[
         "sharing-dialog-audio-no-device",
         sharing_dialog_audio_no_device,
     ),
+    ("sharing-sound-lost", sharing_sound_lost),
+    ("sharing-dialog-sound-lost", sharing_dialog_sound_lost),
     ("sharing-preview", sharing_preview),
     ("sharing-preview-hover", sharing_preview_hover),
     ("sharing-screen-hover", sharing_screen_hover),
@@ -353,6 +364,8 @@ pub const SCENES: &[Scene] = &[
     ("multiview-four", multiview_four),
     ("multiview-three-below", multiview_three_below),
     ("multiview-three-beside", multiview_three_beside),
+    ("watching-reconnecting", watching_reconnecting),
+    ("multiview-reconnecting", multiview_reconnecting),
     ("multiview-fullscreen", multiview_fullscreen),
     ("multiview-fullscreen-hover", multiview_fullscreen_hover),
     ("multiview-fullscreen-light", multiview_fullscreen_light),
@@ -370,6 +383,7 @@ pub const SCENES: &[Scene] = &[
     ("watching-trouble-between", watching_trouble_between),
     ("watching-trouble-paused", watching_trouble_paused),
     ("watching-trouble-computer", watching_trouble_computer),
+    ("watching-trouble-fewer", watching_trouble_fewer),
     (
         "watching-trouble-reconnecting",
         watching_trouble_reconnecting,
@@ -709,6 +723,16 @@ fn servers_switched(s: &mut App) {
 fn servers_connecting(s: &mut App) {
     let [.., friends] = servers(s);
     s.activate(Some(friends));
+}
+
+/// A server that connects at sign-in, beside one that is there already: it says why it isn't
+/// yet and when it is tried next.
+fn servers_connecting_waiting(s: &mut App) {
+    servers_connecting(s);
+    s.server_mut().outage = Some(crate::Outage {
+        cause: client::Cause::NoAnswer,
+        next_try: Instant::now() + Duration::from_millis(8_500),
+    });
 }
 
 /// The server shut down: the last known channels and chat stay, dimmed, under one line, while
@@ -3160,6 +3184,27 @@ fn caffeine_low_light(s: &mut App) {
     s.appearance.light_theme = settings::ThemeName::Ocean;
 }
 
+/// Connected with the microphone on, as it was left there.
+fn microphone_on(s: &mut App) {
+    connected(s);
+    s.server_mut().muted = false;
+    s.ui.mic_open = s
+        .active
+        .map(|id| (id, Instant::now() + super::MIC_NOTICE * 60));
+}
+
+fn microphone_on_light(s: &mut App) {
+    microphone_on(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// Said something while muted.
+fn talking_while_muted(s: &mut App) {
+    connected(s);
+    s.server_mut().muted = true;
+    s.ui.muted_talk = Some(Instant::now() + super::MIC_NOTICE * 60);
+}
+
 /// Mara opens a Legendary: her row lights up in its colour and the channel gets the card.
 fn monster_unboxed(s: &mut App) {
     unboxed(s, crate::monster::Rarity::Legendary, "Ultra Gold", 487);
@@ -3879,6 +3924,22 @@ fn settings_audio_ptt(s: &mut App) {
     s.transmission.mode = crate::transmission::Mode::PushToTalk;
 }
 
+/// Its key being recorded; on Windows a mouse button will do as well.
+fn settings_audio_ptt_recording(s: &mut App) {
+    settings_audio_ptt(s);
+    let _ = s.update(crate::Message::RecordShortcut(
+        crate::shortcuts::Binding::PushToTalk,
+    ));
+    s.sync_fields();
+}
+
+/// The microphone goes back to how it was left on each server.
+fn settings_audio_as_left(s: &mut App) {
+    settings_at(s, SettingsPage::Audio);
+    s.mic_start = settings::MicStart::AsLeft;
+    s.muted_notice = false;
+}
+
 /// An emptied nickname, committed: the reason shows under the field.
 fn settings_nickname_empty(s: &mut App) {
     settings_page(s);
@@ -3896,10 +3957,11 @@ fn settings_streaming(s: &mut App) {
     };
 }
 
-/// Streams evened out, under Watching.
+/// Streams evened out and lowered for voices, under Watching.
 fn settings_streaming_even_out(s: &mut App) {
     settings_streaming(s);
     s.even_out_streams = true;
+    s.home.streaming.surfaces.set_lower(true);
 }
 
 fn settings_streaming_even_out_light(s: &mut App) {
@@ -3958,6 +4020,15 @@ fn home_connecting(s: &mut App) {
     let id = add_session(s, "Friday Squad", "voice.friday.gg:9988");
     s.activate(Some(id));
     s.server_mut().status = "Connecting to voice.friday.gg:9988…".into();
+}
+
+/// Signed in before the internet was up: the server set to connect at sign-in keeps trying.
+fn home_connecting_waiting(s: &mut App) {
+    home_connecting(s);
+    s.server_mut().outage = Some(crate::Outage {
+        cause: client::Cause::Lookup,
+        next_try: Instant::now() + Duration::from_millis(4_500),
+    });
 }
 
 /// The microphone menu open inside the window: it draws above the panel.
@@ -4084,6 +4155,12 @@ fn audio_processing_page(s: &mut App) {
         voice_threshold_db: -45,
         ..transmission::Settings::default()
     };
+}
+
+/// Standard noise suppression, which has a level of its own.
+fn audio_processing_standard(s: &mut App) {
+    audio_processing_page(s);
+    s.audio_processing.typing_suppression = false;
 }
 
 /// Settings with push-to-talk chosen and its key set.
@@ -4630,6 +4707,14 @@ fn share_windows(s: &mut App) {
     finish_share_previews(s);
 }
 
+/// Camera picked: it starts with a quality of its own, first among the presets.
+fn share_camera(s: &mut App) {
+    use crate::streaming::publishing::SourceGroup;
+    share_opened(s);
+    let _ = s.update(crate::Message::ShareGroup(SourceGroup::Camera));
+    finish_share_previews(s);
+}
+
 /// On a Mac the system asks which screen or window once sharing starts, so the one tile says so.
 fn share_mac(s: &mut App) {
     use crate::streaming::publishing::{ShareSource, SourceKind};
@@ -4697,6 +4782,32 @@ fn sharing_dialog_audio_no_device(s: &mut App) {
     no_system_audio_device(s);
 }
 
+/// The headset the sound came from went away and no other output works: the share carries on,
+/// its sound button is off, and a notice says so once.
+fn sharing_sound_lost(s: &mut App) {
+    sharing(s);
+    lose_sound(s);
+}
+
+/// The same from the open dialog: the switch stays on, as the sound is still wanted.
+fn sharing_dialog_sound_lost(s: &mut App) {
+    sharing_stream_options(s);
+    s.server_mut().streaming.sharing.audio = true;
+    lose_sound(s);
+}
+
+fn lose_sound(s: &mut App) {
+    let share = first_share(s);
+    (share.system_audio, share.sound_lost) = (false, true);
+    let id = s.active.expect("connected").0;
+    s.alerts.raise_in(
+        id,
+        None,
+        Source::StreamAudio,
+        "System audio stopped (the device is no longer available). Your share carries on, and the sound comes back as soon as an output works.",
+    );
+}
+
 fn no_system_audio_device(s: &mut App) {
     let id = s.active.expect("connected").0;
     s.alerts
@@ -4717,7 +4828,7 @@ fn sharing_stream_options(s: &mut App) {
 /// AV1 and fast capture were asked for but are unavailable: the dialog says what runs.
 fn sharing_stream_options_unavailable(s: &mut App) {
     sharing_stream_options(s);
-    first_share(s).detail = "Public · VP8, AV1 unavailable · Standard capture".into();
+    first_share(s).detail = "Public · VP8 · Standard capture".into();
 }
 
 /// Fast capture gave up during the share: a notice says so, and the dialog names the
@@ -5880,6 +5991,25 @@ fn watching_trouble_computer(s: &mut App) {
     stream_media(s, 0, crate::streaming::health::Media::Decoding);
 }
 
+/// The picture stutters because far fewer pictures than usual are sent, though both
+/// connections are fine.
+fn watching_trouble_fewer(s: &mut App) {
+    watching_solo(s);
+    stream_media(s, 0, crate::streaming::health::Media::Sparse);
+}
+
+/// A stream that broke off by itself and is about to be tried again.
+fn watching_reconnecting(s: &mut App) {
+    watching_solo(s);
+    s.server_mut().streaming.hold("s1");
+}
+
+/// The same for the large one of three, which keeps its place.
+fn multiview_reconnecting(s: &mut App) {
+    multiview_three_below(s);
+    s.server_mut().streaming.hold("s2");
+}
+
 /// The connection dropped and is trying to recover; neither side's server link explains it.
 fn watching_trouble_reconnecting(s: &mut App) {
     watching_solo(s);
@@ -6310,6 +6440,82 @@ mod tests {
         rt.on_key = Some(super::super::on_key);
         rt.frame(0.0);
         rt
+    }
+
+    thread_local! {
+        static VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The window's view, counting how often it is built.
+    fn counted_view(s: &App, cx: &mut rune::Cx<App>) -> rune::El {
+        VIEWS.set(VIEWS.get() + 1);
+        super::super::view(s, cx)
+    }
+
+    /// The events a quiet call brings in one second, and how often they built the view.
+    fn a_second_in_a_call(
+        rt: &mut Runtime<App>,
+        mut level: impl FnMut(u64) -> f32,
+        usage: usage::ConnectionUsage,
+    ) -> usize {
+        let id = rt.state.active.unwrap();
+        let send = |rt: &mut Runtime<App>, message| {
+            rt.update(|s, tx| super::super::dispatch(s, tx, message));
+            rt.frame(0.02);
+        };
+        VIEWS.set(0);
+        for tenth in 0..10 {
+            let event = client::Event::Meter {
+                level: level(tenth),
+                sent: tenth,
+                received: tenth,
+                audio_buffer_bytes: 0,
+            };
+            send(rt, crate::Message::Backend(id, event));
+        }
+        let event = client::Event::Usage {
+            network: Default::default(),
+            connection: usage,
+        };
+        send(rt, crate::Message::Backend(id, event));
+        send(rt, crate::Message::UsageTick);
+        VIEWS.get()
+    }
+
+    #[test]
+    fn a_call_builds_the_view_once_a_second_and_the_meter_still_moves() {
+        let mut app = App::with_devices(crate::audio::Devices::default(), None);
+        connected(&mut app);
+        let good = app.server().connection_usage;
+        let mut rt = Runtime::new(app, counted_view, (1180.0, 790.0), Env::new(true, 1.0));
+        for _ in 0..60 {
+            rt.frame(1.0 / 30.0);
+        }
+        // Room noise and speech alike. The tick once a second is what is left.
+        let speech = |tenth: u64| 0.1 + 0.05 * tenth as f32;
+        assert_eq!(a_second_in_a_call(&mut rt, speech, good), 1);
+        assert_eq!(rt.state.level, speech(9), "the reading itself is kept");
+        let shown = rt.state.ui.microphone_meter.get();
+        assert!((shown - speech(9).sqrt()).abs() <= 1.0 / 64.0, "{shown}");
+        assert_eq!(
+            a_second_in_a_call(&mut rt, |t| 0.0004 + 0.00005 * t as f32, good),
+            1
+        );
+        assert_eq!(rt.state.ui.microphone_meter.get(), 0.0, "a quiet room");
+
+        // A server that stops answering shows at once, and so does its recovery.
+        let silent = |seconds| usage::ConnectionUsage {
+            server_silent_seconds: Some(seconds),
+            ..good
+        };
+        assert_eq!(a_second_in_a_call(&mut rt, |_| 0.0, silent(2)), 1);
+        assert!(a_second_in_a_call(&mut rt, |_| 0.0, silent(6)) > 1);
+        assert_eq!(a_second_in_a_call(&mut rt, |_| 0.0, silent(7)), 1);
+        assert!(a_second_in_a_call(&mut rt, |_| 0.0, good) > 1);
+
+        // Statistics shows the counters, so every one of them counts there.
+        rt.state.tab = Tab::Statistics;
+        assert!(a_second_in_a_call(&mut rt, |_| 0.0, good) >= 10);
     }
 
     #[test]
@@ -8868,6 +9074,127 @@ mod tests {
     }
 
     #[test]
+    fn the_notices_about_your_microphone_do_what_their_buttons_say() {
+        let mut rt = runtime(microphone_on, (900.0, 790.0));
+        settle(&mut rt);
+        assert!(rt.find("notice-mic-on").is_some());
+        click(&mut rt, "notice-mic-on-close");
+        assert!(rt.find("notice-mic-on").is_none());
+        assert!(!rt.state.server().muted);
+        // With push-to-talk, or on another server, there is nothing to warn of.
+        rt.update(|s, _| {
+            microphone_on(s);
+            s.transmission.mode = crate::transmission::Mode::PushToTalk;
+        });
+        settle(&mut rt);
+        assert!(rt.find("notice-mic-on").is_none());
+        // Nor where the server doesn't let you talk. Until it has heard that you unmuted it
+        // doesn't either, and that is no reason to hold the notice back.
+        for (heard, shown) in [(false, true), (true, false)] {
+            rt.update(move |s, _| {
+                microphone_on(s);
+                s.transmission.mode = crate::transmission::Mode::VoiceActivation;
+                let state = &mut s.server_mut().state;
+                state.can_talk = false;
+                let own = state
+                    .current
+                    .as_mut()
+                    .and_then(|channel| channel.members.iter_mut().find(|member| member.is_self));
+                own.expect("you are in the channel").mic_muted = !heard;
+            });
+            settle(&mut rt);
+            assert_eq!(rt.find("notice-mic-on").is_some(), shown);
+        }
+
+        let mut rt = runtime(talking_while_muted, (900.0, 790.0));
+        settle(&mut rt);
+        assert!(rt.find("notice-muted-talk-unmute").is_some());
+        click(&mut rt, "notice-muted-talk-close");
+        assert!(rt.find("notice-muted-talk").is_none() && rt.state.muted_notice);
+        rt.update(|s, _| talking_while_muted(s));
+        settle(&mut rt);
+        click(&mut rt, "notice-muted-talk-never");
+        assert!(rt.find("notice-muted-talk").is_none() && !rt.state.muted_notice);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_push_to_talk_key_only_talks_and_does_not_press_the_button_used_last() {
+        let mut rt = runtime(settings_chat, (1100.0, 1900.0));
+        rt.hooks.on_key_capture = Some(crate::ui::on_key_capture);
+        rt.state.server_mut().connected = true;
+        rt.state.transmission.mode = crate::transmission::Mode::PushToTalk;
+        rt.state.keybinds.push_to_talk = "Space".into();
+        settle(&mut rt);
+        scroll_into_view(&mut rt, "settings-body-Chat", "message-notices");
+        click(&mut rt, "message-notices");
+        let chosen = rt.state.message_notices;
+        let space = |rt: &mut Runtime<App>, mods| {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Text(" ".into()),
+                mods,
+            });
+            settle(rt);
+        };
+        space(&mut rt, rune::Mods::default());
+        space(
+            &mut rt,
+            rune::Mods {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(rt.state.message_notices, chosen);
+        // Any other key still works, and so does this one while it isn't for talking.
+        rt.state.keybinds.push_to_talk = "Ctrl+Shift+Space".into();
+        space(&mut rt, rune::Mods::default());
+        assert_eq!(rt.state.message_notices, !chosen);
+        rt.state.keybinds.push_to_talk = "Space".into();
+        rt.state.transmission.mode = crate::transmission::Mode::VoiceActivation;
+        space(&mut rt, rune::Mods::default());
+        assert_eq!(rt.state.message_notices, chosen);
+        // In a text field it types.
+        rt.state.transmission.mode = crate::transmission::Mode::PushToTalk;
+        key(&mut rt, rune::Key::Text("/".into()), false);
+        assert!(rt.state.ui.settings_search.focused);
+        key(&mut rt, rune::Key::Text("a".into()), false);
+        space(&mut rt, rune::Mods::default());
+        assert_eq!(rt.state.settings_query, "a ");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_mouse_button_pressed_anywhere_becomes_the_push_to_talk_key_being_recorded() {
+        use crate::shortcuts::Binding;
+        use rune::PointerButton;
+        fn setup_ptt(s: &mut App) {
+            setup_shortcuts(s);
+            s.transmission.mode = crate::transmission::Mode::PushToTalk;
+            let _ = s.update(crate::Message::RecordShortcut(Binding::PushToTalk));
+            s.sync_fields();
+        }
+        for scene in [setup_ptt, settings_audio_ptt_recording] {
+            // On its row, and elsewhere: over Settings' sidebar, or beside setup's page.
+            for at in [None, Some((150.0, 700.0))] {
+                let mut rt = runtime(scene, (1100.0, 900.0));
+                settle(&mut rt);
+                let (x, y) = at.or_else(|| rt.find("cancel-recording")).expect("the row");
+                rt.button_down(x, y, PointerButton::Back);
+                rt.button_up(x, y, PointerButton::Back);
+                settle(&mut rt);
+                assert!(rt.state.key_capture.is_none(), "recorded at {x} {y}");
+                assert_eq!(rt.state.keybind_draft.push_to_talk, "Mouse4");
+            }
+        }
+        // Mute is a shortcut of the system's, which has no mouse buttons.
+        let mut rt = runtime(settings_shortcuts_recording, (1100.0, 900.0));
+        settle(&mut rt);
+        rt.button_down(500.0, 400.0, PointerButton::Back);
+        settle(&mut rt);
+        assert!(rt.state.key_capture.is_some());
+    }
+
+    #[test]
     fn a_search_narrows_the_flavours_and_enter_adds_the_first() {
         let mut rt = runtime(monster_search, (1100.0, 1500.0));
         settle(&mut rt);
@@ -9507,6 +9834,21 @@ mod tests {
         rt.elements()
             .iter()
             .any(|e| !e.exiting && e.text.as_deref().is_some_and(|text| text.contains(words)))
+    }
+
+    #[test]
+    fn a_server_that_keeps_trying_says_so_and_can_be_tried_now() {
+        for scene in [home_connecting_waiting, servers_connecting_waiting] {
+            let rt = runtime(scene, (900.0, 790.0));
+            assert!(says(&rt, "trying again in "));
+            assert!(rt.find("reconnect-now").is_some());
+        }
+        // Connecting by hand, there is nothing to wait for.
+        for scene in [home_connecting, servers_connecting] {
+            let rt = runtime(scene, (900.0, 790.0));
+            assert!(!says(&rt, "trying again"));
+            assert!(rt.find("reconnect-now").is_none());
+        }
     }
 
     #[test]
@@ -10714,6 +11056,20 @@ mod tests {
         search(&mut rt, "audio output");
         assert!(rt.find("found-audio-output").is_some());
         assert!(rt.find("found-audio-microphone").is_none());
+        search(&mut rt, "muted");
+        assert!(rt.find("found-audio-when-connecting").is_some());
+        assert_eq!(
+            rt.find("found-audio-tell-me-when-i-talk-while-muted")
+                .is_some(),
+            crate::audio_processing::AVAILABLE
+        );
+        search(&mut rt, "notification");
+        assert!(rt.find("found-chat-tell-me-who-wrote-to-me").is_some());
+        search(&mut rt, "mouse button");
+        assert_eq!(
+            rt.find("found-shortcuts-push-to-talk").is_some(),
+            cfg!(windows)
+        );
         // History is the chat's, not the changelog's or the error log's.
         search(&mut rt, "history");
         assert!(rt.find("found-chat-keep-chat-history").is_some());
@@ -10764,7 +11120,7 @@ mod tests {
         let _ = rt.state.update(crate::Message::SettingsTargetSeen(jump));
         assert!(rt.state.ui.settings_target.is_none());
         // The arrow keys move through the results and come round at the ends.
-        key(&mut rt, rune::Key::Text("suppression".into()), false);
+        key(&mut rt, rune::Key::Text("even out".into()), false);
         assert_eq!(rt.state.ui.settings_pick, 0);
         key(&mut rt, rune::Key::Down, false);
         assert_eq!(rt.state.ui.settings_pick, 1);
@@ -10864,6 +11220,29 @@ mod tests {
         rt.state.sync_fields();
         assert_eq!(rt.state.address, "ts.zirkumflex.io");
         assert_eq!(rt.state.ui.address.text, "ts.zirkumflex.io");
+    }
+
+    #[test]
+    fn noise_suppression_is_one_choice_and_only_standard_has_a_level() {
+        use crate::audio_processing::{AVAILABLE, Suppression};
+        let mut rt = runtime(settings_audio, (900.0, 2000.0));
+        settle(&mut rt);
+        let offered: Vec<Suppression> = Suppression::ALL
+            .into_iter()
+            .filter(|choice| choice.available())
+            .collect();
+        for (index, choice) in offered.into_iter().enumerate().rev() {
+            press(&mut rt, "noise-suppression");
+            settle(&mut rt);
+            press(&mut rt, &format!("option{index}"));
+            settle(&mut rt);
+            assert_eq!(rt.state.audio_processing.suppression(), choice);
+            assert_eq!(
+                rt.find("suppression-level").is_some(),
+                AVAILABLE && choice == Suppression::Standard
+            );
+        }
+        assert_eq!(rt.state.audio_processing.suppression(), Suppression::Off);
     }
 
     // The switches exist only where WebRTC processing is built (Mac and Windows).

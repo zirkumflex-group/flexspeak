@@ -11,8 +11,9 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    panic::AssertUnwindSafe,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
@@ -40,10 +41,18 @@ const SETTLE: Duration = Duration::from_secs(3);
 /// How often to look for a chosen device to come back while another stands in.
 const LOOK_BACK: Duration = Duration::from_secs(3);
 const BACKOFF_MAX: Duration = Duration::from_secs(15);
+/// A panic this soon after the devices opened waits before the next try, longer each time.
+const CALM: Duration = Duration::from_secs(60);
 /// How long the devices stay open after the last server has gone, for a sound still playing.
 const LAST_SOUND: Duration = Duration::from_secs(4);
 /// What the device still holds once the last sample has been handed to it.
 const SOUND_TAIL: Duration = Duration::from_millis(60);
+
+/// Locks what the hub shares with the connections and the window, even after a panic in one of
+/// them: the hub starts its audio over then, and nobody else should fall with it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Something wrong with the devices that every server shares and none disconnects over.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +105,11 @@ pub struct Playback {
     pub even_out: bool,
     /// Whether this packet used the music codec, for the log.
     pub music: bool,
-    /// Tells one person from the next on the same client id, when their identity is known.
+    /// A music bot, by its codec or because you left it out of evening out voices: its sound is
+    /// no one talking.
+    pub bot: bool,
+    /// Tells one person from the next on the same client id, when their identity is known, and
+    /// knows them again on another one.
     pub who: Option<u64>,
 }
 
@@ -106,8 +119,35 @@ impl Default for Playback {
             gain: 1.0,
             even_out: false,
             music: false,
+            bot: false,
             who: None,
         }
+    }
+}
+
+/// How loud people were when they were last heard while evened out, by [`Playback::who`], the
+/// latest last. For the next time they talk: after they reconnect, or you do, or the app
+/// restarts, they have another client id and start at the right volume all the same.
+#[derive(Debug, Default)]
+struct KnownLevels(Vec<(u64, f32)>);
+
+impl KnownLevels {
+    /// More people than anyone has heard lately.
+    const MOST: usize = 300;
+
+    fn of(&self, who: u64) -> Option<f32> {
+        let known = self.0.iter().rev().find(|(other, _)| *other == who);
+        known.map(|(_, level)| *level)
+    }
+
+    fn keep(&mut self, who: u64, level: f32) {
+        // Whoever is talking was heard a moment ago, so they are found near the end.
+        if let Some(at) = self.0.iter().rposition(|(other, _)| *other == who) {
+            self.0.remove(at);
+        } else if self.0.len() >= Self::MOST {
+            self.0.remove(0);
+        }
+        self.0.push((who, level));
     }
 }
 
@@ -117,15 +157,27 @@ impl Default for Playback {
 struct Talker {
     playback: Playback,
     leveler: Leveler,
+    speech: crate::streaming::duck::Speech,
 }
 
 impl Talker {
-    /// Takes what came with their packet. Someone new on this client id starts over.
-    fn set(&mut self, playback: Playback) {
+    /// Takes what came with their packet. Someone new on this client id starts over, from the
+    /// level they had when they were last heard.
+    fn set(&mut self, playback: Playback, known: &Mutex<KnownLevels>) {
         if playback.who != self.playback.who {
-            self.leveler = Leveler::default();
+            let who = playback.who.filter(|_| playback.even_out);
+            let level = who.and_then(|who| lock(known).of(who));
+            self.leveler = level.map_or_else(Leveler::default, Leveler::remembering);
+            self.speech = Default::default();
         }
         self.playback = playback;
+    }
+
+    /// Whether they speak in this block of their audio as decoded, loud enough at the volume it
+    /// is played at to lower the streams you watch.
+    fn speaks(&mut self, stereo: &[f32]) -> bool {
+        let volume = self.volume();
+        !self.playback.bot && self.speech.hear(stereo, volume)
     }
 
     /// How they are played, for the log.
@@ -143,12 +195,20 @@ impl Talker {
     }
 
     /// Their audio as decoded, on its way into the mix.
-    fn heard(&mut self, stereo: &[f32]) {
+    fn heard(&mut self, stereo: &mut [f32]) {
+        // The one this audio is played at.
+        let gain = self.leveler.gain();
         if self.playback.even_out {
             self.leveler.hear(stereo);
         } else {
             self.leveler.rest(stereo.len() / 2);
         }
+        self.leveler.limit(stereo, gain);
+    }
+
+    /// Who they are and how loud, once both are known.
+    fn known(&self) -> Option<(u64, f32)> {
+        self.playback.who.zip(self.leveler.settled())
     }
 }
 
@@ -158,10 +218,14 @@ struct Line {
     incoming: Mutex<AudioHandler>,
     /// Everyone heard on this server so far. Locked after `incoming`.
     talkers: Mutex<HashMap<ClientId, Talker>>,
+    /// Shared by every line. Locked last.
+    known: Arc<Mutex<KnownLevels>>,
     /// Deafened or not connected: its voices are not played.
     silent: AtomicBool,
     can_send: AtomicBool,
     codec: Mutex<(CodecType, u8)>,
+    /// How much of your voice this server says it is losing, in percent, while it says so.
+    loss: Mutex<Option<f32>>,
     voice: mpsc::Sender<Voice>,
 }
 
@@ -172,11 +236,11 @@ impl Line {
         packet: InAudioBuf,
         playback: Playback,
     ) -> Result<Option<ClientId>, tsclientlib::audio::Error> {
-        let mut incoming = self.incoming.lock().unwrap();
+        let mut incoming = lock(&self.incoming);
         let result = incoming.handle_packet(id, packet);
-        let mut talkers = self.talkers.lock().unwrap();
+        let mut talkers = lock(&self.talkers);
         let talker = talkers.entry(id).or_default();
-        talker.set(playback);
+        talker.set(playback, &self.known);
         // Set on every packet, because a pause in speech drops the queue and its volume.
         if let Some(queue) = incoming.get_mut_queues().get_mut(&id) {
             queue.volume = talker.volume();
@@ -189,6 +253,8 @@ impl Line {
 struct Shared {
     lines: Mutex<Vec<Arc<Line>>>,
     trouble: Mutex<Option<Trouble>>,
+    /// Where voices play now: the chosen output, or its stand-in while that is gone.
+    output: Mutex<Option<DeviceChoice>>,
     level: AtomicU32,
     transmitting: AtomicBool,
     buffer_bytes: AtomicUsize,
@@ -213,8 +279,13 @@ pub struct AudioHub {
     opening: AtomicUsize,
     /// Set as the app quits: nothing is left to play, and nothing is waited for.
     hushed: AtomicBool,
+    /// The window wants to know when you talk while muted.
+    listen_muted: AtomicBool,
+    /// You did, since the window last asked.
+    talked_muted: AtomicBool,
     /// Settings chosen while the devices are open, for the hub's thread to reopen them with.
     retune: Mutex<Option<Retune>>,
+    known: Arc<Mutex<KnownLevels>>,
     /// The phone's audio moved elsewhere: open the devices again.
     #[cfg(target_os = "ios")]
     restart: AtomicBool,
@@ -236,17 +307,33 @@ impl AudioHub {
         if let Ok(device) = self.device.try_lock()
             && let Some(device) = device.as_ref()
         {
-            let mut sounds = device.shared.sounds.lock().unwrap();
+            let mut sounds = lock(&device.shared.sounds);
             if sounds.len() < PENDING {
                 sounds.push(chime);
             }
         }
     }
 
+    /// Whether to listen for you talking while you are muted, on the server on screen.
+    pub fn listen_while_muted(&self, on: bool) {
+        self.listen_muted.store(on, Ordering::Release);
+    }
+
+    /// Whether you talked while muted since this was last asked.
+    pub fn talked_while_muted(&self) -> bool {
+        self.talked_muted.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    pub fn talk_while_muted(&self) -> bool {
+        self.talked_muted.store(true, Ordering::Release);
+        self.listen_muted.load(Ordering::Acquire)
+    }
+
     /// Reopens the shared devices with these choices, if any are open, without waiting for
     /// them: the hub's thread picks the change up on its next tick.
     pub fn retune(&self, retune: Retune) {
-        *self.retune.lock().unwrap() = Some(retune);
+        *lock(&self.retune) = Some(retune);
     }
 
     /// Opens the devices again, without waiting for them. For a phone, where AirPods coming or
@@ -256,9 +343,22 @@ impl AudioHub {
         self.restart.store(true, Ordering::Release);
     }
 
+    /// How loud people were when they were last heard, the latest last, to keep for another run.
+    pub fn known_levels(&self) -> Vec<(u64, f32)> {
+        lock(&self.known).0.clone()
+    }
+
+    /// Takes what [`Self::known_levels`] gave in an earlier run.
+    pub fn know_levels(&self, levels: impl IntoIterator<Item = (u64, f32)>) {
+        let mut known = lock(&self.known);
+        for (who, level) in levels {
+            known.keep(who, level);
+        }
+    }
+
     #[cfg(test)]
     pub fn pending_retune(&self) -> Option<Retune> {
-        self.retune.lock().unwrap().clone()
+        lock(&self.retune).clone()
     }
 
     /// Stops every sound and stops waiting for one to finish. For quitting.
@@ -278,17 +378,17 @@ impl AudioHub {
     /// open, which can include a permission dialog, so never call this on the UI thread.
     pub fn attach(self: &Arc<Self>, id: SessionId, open: Open) -> Result<Link> {
         self.opening.fetch_add(1, Ordering::AcqRel);
-        let mut device = self.device.lock().unwrap();
+        let mut device = lock(&self.device);
         self.opening.fetch_sub(1, Ordering::AcqRel);
         if device.is_none() {
             // Fresh devices open with the current choices, so an earlier change is spent.
-            self.retune.lock().unwrap().take();
+            lock(&self.retune).take();
             *device = Some(Device::open(self.clone(), open)?);
         }
         let device = device.as_mut().expect("just opened");
         device.users += 1;
-        let (line, voice) = Line::new(id);
-        device.shared.lines.lock().unwrap().push(line.clone());
+        let (line, voice) = Line::new(id, self.known.clone());
+        lock(&device.shared.lines).push(line.clone());
         Ok(Link {
             hub: self.clone(),
             shared: device.shared.clone(),
@@ -299,16 +399,11 @@ impl AudioHub {
     }
 
     fn detach(&self, line: &Arc<Line>) {
-        let mut guard = self.device.lock().unwrap();
+        let mut guard = lock(&self.device);
         let Some(device) = guard.as_mut() else {
             return;
         };
-        device
-            .shared
-            .lines
-            .lock()
-            .unwrap()
-            .retain(|other| !Arc::ptr_eq(other, line));
+        lock(&device.shared.lines).retain(|other| !Arc::ptr_eq(other, line));
         device.users -= 1;
         if device.users == 0 {
             // Keep the lock until the devices have closed, so a connection arriving now opens
@@ -321,16 +416,18 @@ impl AudioHub {
 }
 
 impl Line {
-    fn new(id: SessionId) -> (Arc<Self>, mpsc::Receiver<Voice>) {
+    fn new(id: SessionId, known: Arc<Mutex<KnownLevels>>) -> (Arc<Self>, mpsc::Receiver<Voice>) {
         let (voice, receiver) = mpsc::channel(VOICE_BACKLOG);
         (
             Arc::new(Self {
                 id: id.0,
                 incoming: Mutex::new(AudioHandler::new()),
                 talkers: Mutex::default(),
+                known,
                 silent: AtomicBool::new(true),
                 can_send: AtomicBool::new(false),
                 codec: Mutex::new((CodecType::OpusVoice, 7)),
+                loss: Mutex::default(),
                 voice,
             }),
             receiver,
@@ -340,7 +437,7 @@ impl Line {
 
 /// Asks Windows and iOS to schedule this thread as audio work, ahead of ordinary threads, so a
 /// busy machine doesn't hold up the refill of the playback queue. It lasts until the thread ends.
-fn prioritize_audio_thread() {
+pub(crate) fn prioritize_audio_thread() {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
@@ -372,7 +469,7 @@ impl Device {
                 // CPAL streams belong to the thread that made them, so they are opened here.
                 // Without a working device the connection goes ahead, and the hub keeps trying.
                 let mut core = Core::closed(thread_shared, hub, &open);
-                core.reopen(Instant::now());
+                core.guarded(Instant::now(), Core::reopen);
                 let description = core.engine.as_ref().map_or_else(
                     || "No audio device".to_owned(),
                     |engine| engine.description.clone(),
@@ -460,7 +557,12 @@ impl Link {
 
     /// What's wrong with the devices right now, if anything. Every server shares this.
     pub fn trouble(&self) -> Option<Trouble> {
-        self.shared.trouble.lock().unwrap().clone()
+        lock(&self.shared.trouble).clone()
+    }
+
+    /// Where voices play now, or last did while no device works.
+    pub fn output(&self) -> Option<DeviceChoice> {
+        self.shared.output.lock().unwrap().clone()
     }
 
     pub fn set_can_send(&self, can_send: bool) {
@@ -473,7 +575,12 @@ impl Link {
 
     /// The codec to encode with while this server is active.
     pub fn set_codec(&self, codec: CodecType, quality: u8) {
-        *self.line.codec.lock().unwrap() = (codec, quality);
+        *lock(&self.line.codec) = (codec, quality);
+    }
+
+    /// The outgoing loss the server reports, in percent, or `None` when it hasn't lately.
+    pub fn set_loss(&self, percent: Option<f32>) {
+        *self.line.loss.lock().unwrap() = percent;
     }
 
     pub fn receive(&self, packet: InAudioBuf, playback: Playback) {
@@ -490,7 +597,7 @@ impl Link {
 
     /// Stops this server's voices only; the device keeps playing every other server.
     pub fn clear_playback(&self) {
-        *self.line.incoming.lock().unwrap() = AudioHandler::new();
+        *lock(&self.line.incoming) = AudioHandler::new();
     }
 
     pub fn level(&self) -> f32 {
@@ -527,6 +634,8 @@ struct Core {
     next_attempt: Instant,
     opened_at: Instant,
     backoff: Duration,
+    /// It panicked with no devices open: nothing runs until the next attempt.
+    paused: bool,
     /// The codec the last engine encoded with, for packets owed while there is none.
     codec: CodecType,
     shared: Arc<Shared>,
@@ -561,6 +670,7 @@ impl Core {
             next_attempt: now,
             opened_at: now,
             backoff: RETRY,
+            paused: false,
             codec: CodecType::OpusVoice,
             shared,
             hub,
@@ -585,36 +695,86 @@ impl Core {
             let now = Instant::now();
             match stopped.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                _ => return self.finish_sounds(),
+                _ => return self.guarded(now, |core, _| core.finish_sounds()),
             }
             // After a stall, carry on rather than rush through the missed ticks.
             if next + 10 * TICK < now {
                 next = now;
             }
-            let retune = self.hub.retune.lock().unwrap().take();
-            if let Some(retune) = retune {
-                self.retune(retune, now);
-            }
-            #[cfg(target_os = "ios")]
-            if self.hub.restart.swap(false, Ordering::AcqRel) {
-                self.restart(now);
-            }
-            if now >= self.next_attempt {
-                self.maintain(now);
-            }
-            if self.engine.is_none() {
-                self.silence();
-            } else if let Err(error) = self.tick(now) {
-                self.lose(&error, now);
-            }
+            self.guarded(now, Self::step);
         }
+    }
+
+    /// Everything the hub does every 10 ms.
+    fn step(&mut self, now: Instant) {
+        let retune = lock(&self.hub.retune).take();
+        if let Some(retune) = retune {
+            self.retune(retune, now);
+        }
+        #[cfg(target_os = "ios")]
+        if self.hub.restart.swap(false, Ordering::AcqRel) {
+            self.restart(now);
+        }
+        if now >= self.next_attempt {
+            self.maintain(now);
+        }
+        if self.engine.is_none() {
+            self.silence();
+        } else if let Err(error) = self.tick(now) {
+            self.lose(&error, now);
+        }
+    }
+
+    /// Runs `work`. Should it panic, the audio starts over: a fault in one block of it ends
+    /// neither the calls nor the app.
+    fn guarded(&mut self, now: Instant, work: impl FnOnce(&mut Self, Instant)) {
+        if self.paused && now < self.next_attempt {
+            return;
+        }
+        self.paused = false;
+        // Whatever it left half done is thrown away in `recover`.
+        if std::panic::catch_unwind(AssertUnwindSafe(|| work(self, now))).is_err() {
+            self.recover(now);
+        }
+    }
+
+    /// Drops the devices and everything the voices and streams had going, any of which may be
+    /// what panicked. The devices open again on a later step, at once if they ran for a while:
+    /// a panic that comes back every time doesn't spin or fill the log, which has its place and
+    /// backtrace from the panic hook.
+    fn recover(&mut self, now: Instant) {
+        let ran = (self.engine.is_some()).then(|| now.saturating_duration_since(self.opened_at));
+        self.paused = ran.is_none();
+        self.close();
+        for line in lock(&self.shared.lines).iter() {
+            *lock(&line.incoming) = AudioHandler::new();
+            lock(&line.talkers).clear();
+        }
+        self.surfaces.restart_audio();
+        lock(&self.shared.sounds).clear();
+        self.levels = Default::default();
+        self.next_attempt = if ran.is_some_and(|ran| ran >= CALM) {
+            self.backoff = RETRY;
+            now
+        } else {
+            let wait = self.backoff;
+            self.backoff = (wait * 2).min(BACKOFF_MAX);
+            now + wait
+        };
+        let wait = self.next_attempt.saturating_duration_since(now);
+        tracing::error!(?ran, ?wait, "Audio panicked; starting it over");
+        self.set_trouble(Some(Trouble::Unavailable(
+            "Flexspeak's audio stopped unexpectedly. You stay connected, and Flexspeak tries \
+             again in a moment."
+                .into(),
+        )));
     }
 
     /// Whether a sound is on its way to the device or still coming out of it.
     fn sounding(&self) -> bool {
-        self.engine.as_ref().is_some_and(|engine| {
-            engine.sounding() || !self.shared.sounds.lock().unwrap().is_empty()
-        })
+        self.engine
+            .as_ref()
+            .is_some_and(|engine| engine.sounding() || !lock(&self.shared.sounds).is_empty())
     }
 
     /// Plays out the sounds already due before the devices go, so the last server leaving
@@ -643,7 +803,7 @@ impl Core {
     }
 
     fn set_trouble(&self, trouble: Option<Trouble>) {
-        *self.shared.trouble.lock().unwrap() = trouble;
+        *lock(&self.shared.trouble) = trouble;
     }
 
     /// With no device, tries again. With a stand-in, goes back to the chosen devices once
@@ -653,10 +813,7 @@ impl Core {
             self.reopen(now);
             return;
         }
-        let standing_in = matches!(
-            *self.shared.trouble.lock().unwrap(),
-            Some(Trouble::Fallback(_))
-        );
+        let standing_in = matches!(*lock(&self.shared.trouble), Some(Trouble::Fallback(_)));
         self.next_attempt = now + if standing_in { LOOK_BACK } else { RETRY };
         if standing_in
             && crate::audio::stand_in(&self.open.input, true).as_ref() == Some(&self.open.input)
@@ -687,6 +844,7 @@ impl Core {
                 self.engine = Some(engine);
                 self.opened_at = now;
                 self.next_attempt = now + RETRY;
+                self.shared.output.lock().unwrap().clone_from(&output);
                 self.set_trouble(stand_in_notice(
                     &self.open,
                     input.as_ref().expect("opened"),
@@ -783,12 +941,12 @@ impl Core {
     /// While no device works: voices are dropped rather than queued, and nothing is sent.
     fn silence(&mut self) {
         let shared = self.shared.clone();
-        let lines = shared.lines.lock().unwrap();
+        let lines = lock(&shared.lines);
         for line in lines.iter() {
-            *line.incoming.lock().unwrap() = AudioHandler::new();
+            *lock(&line.incoming) = AudioHandler::new();
         }
         self.settle_owed(&lines);
-        shared.sounds.lock().unwrap().clear();
+        lock(&shared.sounds).clear();
         shared.level.store(0.0_f32.to_bits(), Ordering::Relaxed);
         shared.transmitting.store(false, Ordering::Relaxed);
         shared.buffer_bytes.store(0, Ordering::Relaxed);
@@ -800,17 +958,12 @@ impl Core {
 
     fn tick(&mut self, now: Instant) -> Result<()> {
         let shared = self.shared.clone();
-        let lines = shared.lines.lock().unwrap();
+        let lines = lock(&shared.lines);
         let find = |id: u64| lines.iter().find(|line| line.id == id);
         let active = find(self.hub.active());
         let routed = active.map_or(0, |line| line.id);
         if self.routed != routed {
-            // Echo cancellation and gain start over from here, as on a fresh start.
-            tracing::info!(
-                from = self.routed,
-                to = routed,
-                "voice routed; microphone processing restarted"
-            );
+            tracing::info!(from = self.routed, to = routed, "voice routed");
             let closing = self.engine().end_utterance()?;
             if let Some(line) = find(self.routed) {
                 for data in closing {
@@ -821,10 +974,18 @@ impl Core {
             self.applied = None;
         }
         if let Some(line) = active {
-            let codec = *line.codec.lock().unwrap();
+            let codec = *lock(&line.codec);
             if self.applied != Some(codec) {
-                self.engine().set_codec(codec.0, codec.1)?;
+                // The devices are fine, whatever the encoder says: opening them again would
+                // only silence everyone for a moment. The last codec that worked stays.
+                if let Err(error) = self.engine().set_codec(codec.0, codec.1) {
+                    tracing::warn!(%error, codec = ?codec.0, quality = codec.1, "Voice codec refused");
+                }
                 self.applied = Some(codec);
+            }
+            let loss = *line.loss.lock().unwrap();
+            if let Err(error) = self.engine().set_loss(loss, now) {
+                tracing::debug!(%error, "Voice recovery data refused");
             }
         }
         let can_send = active.is_some_and(|line| line.can_send.load(Ordering::Acquire));
@@ -835,13 +996,18 @@ impl Core {
             self.transmission,
         );
         self.engine().set_capture(capture)?;
+        // With push-to-talk, what is said without the key was never meant for anybody here.
+        let listen = self.hub.listen_muted.load(Ordering::Acquire)
+            && (self.transmission.mode != crate::transmission::Mode::PushToTalk
+                || self.ptt.load(Ordering::Acquire));
+        self.engine().listen_while_muted(listen);
         self.surfaces
             .set_audio_enabled(active.is_some_and(|line| !line.silent.load(Ordering::Acquire)));
         if self.hub.hushed.load(Ordering::Acquire) {
-            shared.sounds.lock().unwrap().clear();
+            lock(&shared.sounds).clear();
             self.engine().hush();
         }
-        for chime in std::mem::take(&mut *shared.sounds.lock().unwrap()) {
+        for chime in std::mem::take(&mut *lock(&shared.sounds)) {
             self.engine().play(chime);
         }
         let surfaces = self.surfaces.clone();
@@ -849,18 +1015,21 @@ impl Core {
         let engine = self.engine.as_mut().expect("ticked with devices open");
         engine.levels.on = crate::voice_levels::on();
         let metered = engine.levels.on;
+        let lowers = surfaces.lower();
         let packets = engine.tick(false, |stereo| {
+            let mut talking = false;
             for line in lines
                 .iter()
                 .filter(|line| !line.silent.load(Ordering::Acquire))
             {
-                let mut incoming = line.incoming.lock().unwrap();
-                let mut talkers = line.talkers.lock().unwrap();
+                let mut incoming = lock(&line.incoming);
+                let mut talkers = lock(&line.talkers);
                 incoming.fill_buffer_with_proc(stereo, |id, samples| {
                     if metered {
                         levels.heard(line.id, id.0, samples);
                     }
                     if let Some(talker) = talkers.get_mut(id) {
+                        talking |= lowers && talker.speaks(samples);
                         talker.heard(samples);
                     }
                 });
@@ -871,6 +1040,9 @@ impl Core {
                         continue;
                     };
                     queue.volume = talker.volume();
+                    if let Some((who, level)) = talker.known() {
+                        lock(&line.known).keep(who, level);
+                    }
                     if metered {
                         levels.played(line.id, id.0, talker.played(), queue.late_frames());
                     }
@@ -882,6 +1054,7 @@ impl Core {
                     }
                 }
             }
+            surfaces.voices(stereo, talking);
             surfaces.mix_audio(stereo, |slot, samples, played| {
                 if metered {
                     levels.stream(slot, samples, played);
@@ -889,10 +1062,13 @@ impl Core {
             });
         })?;
         levels.report(now, &mut engine.levels, self.open.volume.percent());
+        if engine.talked_while_muted() {
+            self.hub.talked_muted.store(true, Ordering::Release);
+        }
         let mut heard = tsclientlib::audio::VoiceStats::default();
         let mut queued = 0;
         for line in lines.iter() {
-            let mut incoming = line.incoming.lock().unwrap();
+            let mut incoming = lock(&line.incoming);
             let stats = incoming.take_stats();
             heard.played += stats.played;
             heard.concealed += stats.concealed;
@@ -1035,7 +1211,7 @@ mod tests {
 
     impl Rig {
         fn line(&self, id: u64) -> (Arc<Line>, mpsc::Receiver<Voice>) {
-            let (line, voice) = Line::new(SessionId(id));
+            let (line, voice) = Line::new(SessionId(id), self.hub.known.clone());
             line.silent.store(false, Ordering::Release);
             line.can_send.store(true, Ordering::Release);
             self.shared.lines.lock().unwrap().push(line.clone());
@@ -1066,6 +1242,48 @@ mod tests {
             }
             total
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn talking_while_muted_is_noticed_when_asked_for_and_nobody_else_is_heard() {
+        /// Two seconds of a voice at the microphone, with someone else heard meanwhile or not.
+        fn talk(rig: &mut Rig, line: &Line, other: bool) -> bool {
+            let mut packets = talking_packets(if other { 100 } else { 0 }).into_iter();
+            for frame in 0..100 {
+                if let Some(packet) = packets.next() {
+                    line.hear(ClientId(42), packet, Playback::default())
+                        .unwrap();
+                }
+                for sample in 0..FRAME {
+                    let at = (frame * FRAME + sample) as f32 / RATE as f32 * std::f32::consts::TAU;
+                    let value = (at * 180.0).sin() * 0.12 + (at * 540.0).sin() * 0.04;
+                    rig.core.engine().push_mic(value);
+                }
+                rig.tick();
+                rig.core.engine().drain_playback();
+            }
+            rig.hub.talked_while_muted()
+        }
+        let mut rig = rig(crate::transmission::Settings::default());
+        let (line, _voice) = rig.line(1);
+        rig.hub.set_active(Some(SessionId(1)));
+        line.can_send.store(false, Ordering::Release);
+        assert!(!talk(&mut rig, &line, false), "nobody asked");
+        rig.hub.listen_while_muted(true);
+        assert!(talk(&mut rig, &line, false));
+        assert!(!rig.hub.talked_while_muted(), "said once");
+        // Loudspeakers would bring back what others say.
+        assert!(!talk(&mut rig, &line, true));
+        // With push-to-talk, only what is said with the key held is meant for anybody.
+        *line.incoming.lock().unwrap() = AudioHandler::new();
+        rig.core.transmission.mode = crate::transmission::Mode::PushToTalk;
+        assert!(!talk(&mut rig, &line, false));
+        rig.core.ptt.store(true, Ordering::Release);
+        assert!(talk(&mut rig, &line, false));
+        // Unmuted, everyone hears it and there is nothing to notice.
+        line.can_send.store(true, Ordering::Release);
+        assert!(!talk(&mut rig, &line, false));
     }
 
     fn drain(voice: &mut mpsc::Receiver<Voice>) -> Vec<Vec<u8>> {
@@ -1200,6 +1418,50 @@ mod tests {
     }
 
     #[test]
+    fn moving_between_voice_and_music_channels_keeps_the_devices_and_the_microphone() {
+        let mut rig = rig(crate::transmission::Settings::default());
+        let (line, mut voice) = rig.line(1);
+        rig.hub.set_active(Some(SessionId(1)));
+        rig.tick();
+        for codec in [CodecType::OpusMusic, CodecType::OpusVoice] {
+            rig.speak();
+            rig.speak();
+            drain(&mut voice);
+            *line.codec.lock().unwrap() = (codec, 7);
+            // A failed tick is what closes and opens the devices again.
+            rig.speak();
+            rig.speak();
+            let sent: Vec<_> = std::iter::from_fn(|| voice.try_recv().ok()).collect();
+            assert!(sent.iter().any(|voice| !voice.data.is_empty()));
+            assert!(
+                sent.iter()
+                    .all(|voice| voice.data.is_empty() || voice.codec == codec),
+                "{:?}",
+                rig.core.engine().codec
+            );
+        }
+        // A codec the encoder refuses leaves the last one in use.
+        *line.codec.lock().unwrap() = (CodecType::SpeexWideband, 7);
+        rig.speak();
+        assert_eq!(rig.core.engine().codec, CodecType::OpusVoice);
+        assert!(drain(&mut voice).iter().any(|packet| !packet.is_empty()));
+    }
+
+    #[test]
+    fn packets_lost_on_the_way_to_the_active_server_turn_recovery_data_on() {
+        let mut rig = rig(crate::transmission::Settings::default());
+        let (a, _va) = rig.line(1);
+        let (b, _vb) = rig.line(2);
+        rig.hub.set_active(Some(SessionId(1)));
+        *b.loss.lock().unwrap() = Some(8.0);
+        rig.tick();
+        assert!(!rig.core.engine().recovering, "you don't speak there");
+        *a.loss.lock().unwrap() = Some(8.0);
+        rig.tick();
+        assert!(rig.core.engine().recovering);
+    }
+
+    #[test]
     fn a_persons_volume_sets_how_loud_they_are_mixed() {
         let mut rig = rig(crate::transmission::Settings::default());
         let (a, _voice) = rig.line(1);
@@ -1263,29 +1525,214 @@ mod tests {
     }
 
     #[test]
+    fn a_shout_of_someone_turned_up_stays_under_full_scale() {
+        let mut rig = rig(crate::transmission::Settings::default());
+        let (a, _voice) = rig.line(1);
+        let even = Playback {
+            even_out: true,
+            ..Playback::default()
+        };
+        // They talk at 40 dB under full scale, then shout at half of it.
+        let quiet = talking_packets_at(150, 0.01);
+        let shout = talking_packets_at(200, 0.5).split_off(150);
+        let mut loudest = 0f32;
+        for (index, packet) in quiet.into_iter().chain(shout).enumerate() {
+            a.hear(ClientId(42), packet, even).unwrap();
+            for _ in 0..2 {
+                rig.tick();
+                let played = rig.core.engine().drain_playback();
+                // The shout reaches the ear a few packets later; its first moment is let through.
+                if index >= 156 {
+                    let peak = |peak: f32, sample: &f32| peak.max(sample.abs());
+                    loudest = played.iter().flatten().fold(loudest, peak);
+                }
+            }
+        }
+        assert!(lock(&a.talkers)[&ClientId(42)].leveler.gain_db() > 10.0);
+        // −3 dBFS, which the limiter over everyone's sum leaves alone.
+        assert!((0.6..0.75).contains(&loudest), "{loudest}");
+    }
+
+    #[test]
     fn someone_new_on_a_client_id_is_measured_afresh() {
+        let known = Mutex::default();
         let mut talker = Talker::default();
         let even = Playback {
             even_out: true,
             who: Some(1),
             ..Playback::default()
         };
-        talker.set(even);
+        talker.set(even, &known);
         for _ in 0..300 {
-            talker.heard(&[0.01; 960]);
+            talker.heard(&mut [0.01; 960]);
         }
         assert!(talker.leveler.gain_db() > 10.0);
-        talker.set(Playback {
+        let music = Playback {
             music: true,
             ..even
-        });
+        };
+        talker.set(music, &known);
         assert!(talker.leveler.gain_db() > 10.0, "the same person keeps it");
-        talker.set(Playback {
+        let other = Playback {
             who: Some(2),
             ..even
-        });
+        };
+        talker.set(other, &known);
         assert_eq!(talker.leveler.gain_db(), 0.0);
         assert_eq!(talker.volume(), 1.0);
+    }
+
+    #[test]
+    fn someone_heard_before_starts_at_their_volume_on_another_connection() {
+        let mut rig = rig(crate::transmission::Settings::default());
+        let (first, _voice) = rig.line(1);
+        let even = Playback {
+            even_out: true,
+            who: Some(7),
+            ..Playback::default()
+        };
+        for packet in talking_packets_at(150, 0.01) {
+            first.hear(ClientId(42), packet, even).unwrap();
+            rig.heard(2);
+        }
+        let [(7, level)] = rig.hub.known_levels()[..] else {
+            panic!("{:?}", rig.hub.known_levels());
+        };
+        assert!((-50.0..-35.0).contains(&level), "{level}");
+
+        // They come back under another client id, on a server joined since.
+        let (second, _voice) = rig.line(2);
+        let first_packet = |who: Option<u64>, even_out: bool, id: u16| {
+            let packet = talking_packets_at(1, 0.01).remove(0);
+            let playback = Playback {
+                who,
+                even_out,
+                ..even
+            };
+            second.hear(ClientId(id), packet, playback).unwrap();
+            lock(&second.talkers)[&ClientId(id)].leveler.gain_db()
+        };
+        assert!(first_packet(Some(7), true, 1) > 15.0);
+        // Not while their volume is left alone, and nobody else in their place.
+        assert_eq!(first_packet(Some(7), false, 2), 0.0);
+        assert_eq!(first_packet(Some(8), true, 3), 0.0);
+        assert_eq!(first_packet(None, true, 4), 0.0);
+    }
+
+    #[test]
+    fn the_people_heard_longest_ago_are_forgotten_first() {
+        let mut known = KnownLevels::default();
+        let most = KnownLevels::MOST as u64;
+        for who in 0..most {
+            known.keep(who, -20.0);
+        }
+        known.keep(0, -30.0);
+        known.keep(most, -25.0);
+        assert_eq!(known.0.len(), KnownLevels::MOST);
+        assert_eq!(known.of(1), None);
+        assert_eq!(known.of(0), Some(-30.0));
+        assert_eq!(known.of(2), Some(-20.0));
+        assert_eq!(
+            known.0[KnownLevels::MOST - 2..],
+            [(0, -30.0), (most, -25.0)]
+        );
+    }
+
+    /// What `panic!` does, without the report.
+    fn unwind() -> ! {
+        std::panic::resume_unwind(Box::new("in a test"))
+    }
+
+    #[test]
+    fn a_panic_on_the_audio_thread_starts_the_audio_over_and_ends_nothing() {
+        let mut rig = rig(crate::transmission::Settings::default());
+        let (line, mut voice) = rig.line(1);
+        rig.hub.set_active(Some(SessionId(1)));
+        for packet in talking_packets(10) {
+            line.hear(ClientId(42), packet, Playback::default())
+                .unwrap();
+        }
+        let surfaces = rig.core.surfaces.clone();
+        let generation = surfaces.get(0).begin();
+        rig.speak();
+        // As much as has to be queued before any of it plays.
+        surfaces.get(0).publish_audio(generation, &[16384; 4 * 960]);
+        assert!(drain(&mut voice).iter().all(|packet| !packet.is_empty()));
+
+        // In the middle of the mix, with every lock held that it holds then.
+        let now = Instant::now();
+        rig.core.guarded(now, |core, _| {
+            let shared = core.shared.clone();
+            let lines = lock(&shared.lines);
+            let _incoming = lock(&lines[0].incoming);
+            let _talkers = lock(&lines[0].talkers);
+            core.surfaces.mix_audio(&mut [0.0; 960], |_, _, _| unwind());
+        });
+        assert!(rig.core.engine.is_none());
+        assert!(matches!(
+            *lock(&rig.shared.trouble),
+            Some(Trouble::Unavailable(_))
+        ));
+        assert!(lock(&line.incoming).get_queues().is_empty());
+        assert!(lock(&line.talkers).is_empty());
+        assert_eq!(rig.core.next_attempt, now + RETRY);
+
+        // The connection, the window and the stream carry on as before.
+        let packet = talking_packets(1).remove(0);
+        line.hear(ClientId(42), packet, Playback::default())
+            .unwrap();
+        surfaces.get(0).publish_audio(generation, &[8192; 4 * 960]);
+        let mut mixed = [0.0; 960];
+        surfaces.mix_audio(&mut mixed, |_, _, _| {});
+        let loudest = mixed.iter().copied().fold(0.0, f32::max);
+        assert!(
+            (loudest - 0.25).abs() < 0.001,
+            "only what came since: {loudest}"
+        );
+        // And whoever heard you talk is told that you stopped.
+        rig.core.guarded(now, Core::step);
+        assert_eq!(drain(&mut voice), [Vec::<u8>::new()]);
+    }
+
+    #[test]
+    fn a_panic_that_comes_back_waits_longer_each_time() {
+        let mut rig = rig(crate::transmission::Settings::default());
+        let start = Instant::now();
+        // Ten minutes of ticks in which opening the devices works and the next moment panics.
+        let mut panics = 0;
+        for tick in 0..60_000 {
+            rig.core.guarded(start + tick * TICK, |core, now| {
+                if now >= core.next_attempt {
+                    core.engine = Some(AudioEngine::without_devices(core.transmission).unwrap());
+                    core.opened_at = now;
+                }
+                if core.engine.is_some() {
+                    panics += 1;
+                    unwind();
+                }
+            });
+        }
+        assert!((10..50).contains(&panics), "{panics}");
+        // The same without devices, where nothing says when to try again.
+        let start = start + 60_000 * TICK;
+        let mut panics = 0;
+        for tick in 0..60_000 {
+            rig.core.guarded(start + tick * TICK, |_, _| {
+                panics += 1;
+                unwind();
+            });
+        }
+        assert!((10..50).contains(&panics), "{panics}");
+
+        // A single one after a long call: the devices are back at once.
+        let engine = AudioEngine::without_devices(rig.core.transmission).unwrap();
+        rig.core.engine = Some(engine);
+        rig.core.paused = false;
+        rig.core.opened_at = start;
+        let now = start + CALM;
+        rig.core.guarded(now, |_, _| unwind());
+        assert_eq!(rig.core.next_attempt, now);
+        assert_eq!(rig.core.backoff, RETRY);
     }
 
     #[test]
@@ -1348,32 +1795,66 @@ mod tests {
         rig.hub.set_active(Some(SessionId(1)));
         rig.tick();
         let generation = rig.core.surfaces.get(0).begin();
-        rig.core
-            .surfaces
-            .get(0)
-            .publish_audio(generation, &[16384, 16384]);
+        let publish = |rig: &Rig| {
+            let surface = rig.core.surfaces.get(0);
+            surface.publish_audio(generation, &[8192; 10 * 960]);
+        };
+        publish(&rig);
+        assert!(rig.heard(5) > 0.0);
         a.silent.store(true, Ordering::Release);
-        rig.tick();
-        rig.core
-            .surfaces
-            .get(0)
-            .publish_audio(generation, &[16384, 16384]);
-        let mut silent = [0.0; 2];
-        rig.core.surfaces.mix_audio(&mut silent, |_, _, _| {});
+        // What was playing dies away, and what is on its way to the device comes out.
+        rig.heard(5);
+        publish(&rig);
         assert_eq!(
-            silent, [0.0; 2],
+            rig.heard(5),
+            0.0,
             "deafening the active server silences its streams"
         );
         rig.hub.set_active(None);
         a.silent.store(false, Ordering::Release);
         rig.tick();
-        rig.core
-            .surfaces
-            .get(0)
-            .publish_audio(generation, &[16384, 16384]);
-        let mut silent = [0.0; 2];
-        rig.core.surfaces.mix_audio(&mut silent, |_, _, _| {});
-        assert_eq!(silent, [0.0; 2], "no active server, no stream audio");
+        publish(&rig);
+        assert_eq!(rig.heard(5), 0.0, "no active server, no stream audio");
+    }
+
+    #[test]
+    fn a_voice_lowers_the_streams_unless_it_is_a_bot_muted_or_not_asked_for() {
+        // What streams are turned down to after a third of a second of someone talking.
+        let lowered = |on: bool, playback: Playback| {
+            let mut rig = rig(crate::transmission::Settings::default());
+            let (a, _voice) = rig.line(1);
+            rig.hub.set_active(Some(SessionId(1)));
+            rig.core.surfaces.set_lower(on);
+            for packet in talking_packets(16) {
+                a.hear(ClientId(42), packet, playback).unwrap();
+                rig.heard(1);
+            }
+            rig.core.surfaces.lowered()
+        };
+        let person = Playback::default();
+        assert!((lowered(true, person) - 0.316).abs() < 0.01, "10 dB down");
+        assert_eq!(lowered(false, person), 1.0, "off");
+        assert_eq!(
+            lowered(
+                true,
+                Playback {
+                    bot: true,
+                    ..person
+                }
+            ),
+            1.0
+        );
+        assert_eq!(
+            lowered(
+                true,
+                Playback {
+                    gain: 0.0,
+                    ..person
+                }
+            ),
+            1.0,
+            "muted for you"
+        );
     }
 
     #[test]

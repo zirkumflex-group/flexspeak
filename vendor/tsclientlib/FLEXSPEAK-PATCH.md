@@ -17,6 +17,26 @@ Local changes:
   protocol declarations or unrelated handshake/crypto behavior.
 - `ConnectOptions::metadata` sets `client_meta_data` in `clientinit` (upstream always sends
   it empty), so Flexspeak can name its build to other Flexspeak clients.
+- `src/resolver.rs`: the steps of a lookup (tsdns, SRV records, the name itself) run side by
+  side with 5 s each, in the same order of preference: once one has an address, the better ones
+  get 2 s more. Upstream runs them in turn, without a limit. An SRV answer with other records
+  in it no longer panics, and records of weight 0 are used (upstream drops them).
+- Reconnecting: `RECONNECT_DELAYS` and where they start depend on why the connection was lost,
+  the last known address is tried alongside the lookup (`try_addresses`; the server's identity
+  is checked before anything about us is sent), `Connection::reconnect` drops a live connection,
+  or replaces a wait or a running attempt, and `StreamItem::NextReconnect` tells when the next
+  one starts. `ConnectOptions::keep_trying` does the same for a first connect.
+- `Connection::remember_channel_password` keeps the password of the channel we are in for a
+  reconnect, and moving elsewhere forgets it.
+- `Connection::get_server_address` and `get_server_silence`, and `ConnectOptions::on_socket`,
+  which hands out the UDP socket once it is made.
+- The jitter buffer in `src/audio.rs` is largely rewritten: packets that come out of order at
+  the start of an utterance are in time, the buffer grows only for packets that were really
+  late and shrinks again, a talker's network is remembered between utterances, a delay left by
+  a stall is worked off by leaving out pitch periods, and a packet that doesn't decode is
+  filled in. `AudioHandler` also counts packets for each talker.
+- `src/audio/decoder.rs` calls the Opus decoder directly, so it can set the complexity that
+  turns on neural concealment. The `audiopus-unstable` feature is gone with audiopus's decoder.
 - Keep the stable upstream formatting options and allow five pre-existing Clippy
   lint categories only in this vendored crate; application lints remain strict.
 

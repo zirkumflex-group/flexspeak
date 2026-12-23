@@ -1015,6 +1015,49 @@ fn forget_other_downloads(cache: &Path, keep: &str) {
     }
 }
 
+/// How long a new build runs before its download goes. One that crashes at launch, or was never
+/// put in place, leaves it there, and nothing has to be fetched twice.
+const SETTLED: Duration = Duration::from_secs(60);
+
+/// Removes the download this build was installed from, and older ones, once the app has run for
+/// a while. It is well over a hundred megabytes, and nothing reads it again.
+pub fn forget_installed_later() {
+    let Some(running) = Build::running() else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("update-cache".into())
+        .spawn(move || {
+            std::thread::sleep(SETTLED);
+            if let Ok(cache) = updates_dir() {
+                forget_installed(&cache, running);
+            }
+        });
+}
+
+/// Removes the downloads of `running` and builds before it. A newer one waits to be installed.
+/// What can't be removed, because something has it open, is tried again at the next launch.
+fn forget_installed(cache: &Path, running: Build) {
+    let Ok(entries) = fs::read_dir(cache) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let build = entry.file_name().to_str().and_then(Build::parse_tag);
+        if build.is_none_or(|build| build > running) {
+            continue;
+        }
+        let folder = entry.path();
+        // Without its marker what is left of a folder counts as no download.
+        let _ = fs::remove_file(folder.join(VERIFIED));
+        match fs::remove_dir_all(&folder) {
+            Ok(()) => tracing::info!(target: "flexspeak::update", ?build, "removed its download"),
+            Err(error) => {
+                tracing::debug!(target: "flexspeak::update", ?build, %error, "its download stays for now")
+            }
+        }
+    }
+}
+
 /// The marker a finished download leaves: the checksum it was verified against.
 const VERIFIED: &str = "verified";
 
@@ -1760,6 +1803,57 @@ pub fn block_on<T>(future: impl Future<Output = Result<T, String>>) -> Result<T,
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn the_download_a_build_came_from_goes_and_a_newer_one_stays() {
+        let cache = scratch("forget-installed");
+        for tag in [
+            "v0.1.0-build.5",
+            "v0.1.0-build.6",
+            "v0.1.0-build.7",
+            "something-else",
+        ] {
+            fs::create_dir_all(cache.join(tag)).unwrap();
+            fs::write(cache.join(tag).join(VERIFIED), "digest").unwrap();
+            fs::write(cache.join(tag).join(WINDOWS_ZIP), "archive").unwrap();
+        }
+        forget_installed(&cache, RUNNING);
+        let mut left: Vec<_> = fs::read_dir(&cache)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["something-else", "v0.1.0-build.7"]);
+        assert!(cache.join("v0.1.0-build.7").join(WINDOWS_ZIP).exists());
+        // Nothing to remove, or no cache at all, is fine.
+        forget_installed(&cache, RUNNING);
+        fs::remove_dir_all(&cache).unwrap();
+        forget_installed(&cache, RUNNING);
+    }
+
+    /// Windows refuses to delete an open file. The rest goes, and what stays is no download.
+    #[cfg(windows)]
+    #[test]
+    fn a_download_in_use_is_left_for_the_next_launch() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let cache = scratch("forget-installed-in-use");
+        let folder = cache.join("v0.1.0-build.6");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(VERIFIED), "digest").unwrap();
+        fs::write(folder.join(WINDOWS_EXE), "program").unwrap();
+        let open = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(folder.join(WINDOWS_EXE))
+            .unwrap();
+        forget_installed(&cache, RUNNING);
+        assert!(folder.join(WINDOWS_EXE).exists());
+        assert!(!folder.join(VERIFIED).exists());
+        drop(open);
+        forget_installed(&cache, RUNNING);
+        assert!(!folder.exists());
+        fs::remove_dir_all(&cache).unwrap();
+    }
 
     #[test]
     fn notes_are_sorted_into_sections_and_combined_across_skipped_builds() {
