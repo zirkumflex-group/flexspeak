@@ -6,7 +6,7 @@ Date: **2026-11-12**. The design the backend (`packages/backend`, first built as
 
 **Built:** the server (now `packages/backend`, see its README), the rules shared with the app (now `packages/api`, crate `flexspeak-api`: the crate root is the contract and wins where this document differs, the rules are its `monster` module), and the app's side: a collection server address built into the app (`FLEXSPEAK_BACKEND_URL` in `.cargo/config.toml`), sign-in by email code, a passkey made on a page the server hosts while the app waits, linking Flexspeak's own identity, the collection, the one-time upload of cans kept on the computer, the leaderboard and other people's boards.
 
-**Not built yet:** the sign-in link in the email (the code only), invites, review flags and the events table, the offline queue and "unopened" cans, finding TeamSpeak 3 and 6 identities, removing a passkey or unlinking an identity from the page, Passkeys go through the browser on every system; the system dialogs described under Passkey are not used.
+**Not built yet:** the sign-in link in the email (the code only), invites, review flags and the events table, the offline queue and "unopened" cans, removing a passkey or unlinking an identity from the page, Passkeys go through the browser on every system; the system dialogs described under Passkey are not used.
 
 **Added since:** settings sync (`/v1/settings`), so an account is no longer only for the Monster page, and a production setup with dated backups in `packages/backend/deploy` (see `packages/backend/DEPLOY.md`).
 
@@ -134,10 +134,10 @@ Where identities are found:
 | Source | Where | State |
 | --- | --- | --- |
 | Flexspeak | `identity.txt` (`client::load_identity`), one for each install | Readable today |
-| TeamSpeak 6 | Its `settings.db`, which `ts6_import` already opens for other settings | **To check:** where and how it stores identities. Not documented |
-| TeamSpeak 3 | Its `settings.db` | **To check:** same |
+| TeamSpeak 6 | Its `settings.db`, field 17 of the records in `ProtobufItems` (`identities.rs`) | Built: imported in Settings, then offered here |
+| TeamSpeak 3 | Its `settings.db`, the same way, or a file it exported | Built, the same |
 
-TeamSpeak's files are opened read-only, and only when Link is pressed. A private key is read only to sign the challenge below, and is never copied, saved or logged, as `ts6_import` does for login data today. Identities on another computer are offered when the person signs in there.
+TeamSpeak's files are opened read-only, and only when Import is pressed. The step offers Flexspeak's own identity and the ones imported, since those are the ones you can be on a server with; an import copies the private key into Flexspeak's own folder, and it is never sent or logged. Identities on another computer are offered when the person signs in there.
 
 For each identity being linked:
 

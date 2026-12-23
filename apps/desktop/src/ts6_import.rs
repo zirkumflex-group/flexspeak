@@ -3,7 +3,7 @@
 //! The client keeps its settings in a SQLite database. Only the audio settings, saved server
 //! bookmarks and display name are read, and only when the user asks. The display name shares a
 //! record with login data: that field alone is copied out, and the rest is never kept or logged.
-//! Server passwords and identities are not copied.
+//! Server passwords are not copied. Identities come over separately (`identities.rs`).
 //!
 //! TeamSpeak doesn't document this format, so anything that doesn't look as expected is skipped.
 
@@ -104,7 +104,7 @@ fn read_audio(audio: &Value, imported: &mut Imported) {
     }
 }
 
-enum Field<'a> {
+pub(crate) enum Field<'a> {
     Number(u64),
     Bytes(&'a [u8]),
 }
@@ -123,7 +123,7 @@ fn varint(bytes: &mut &[u8]) -> Option<u64> {
 }
 
 /// A protobuf message's fields, or `None` if it isn't one.
-fn fields(mut bytes: &[u8]) -> Option<Vec<(u64, Field<'_>)>> {
+pub(crate) fn fields(mut bytes: &[u8]) -> Option<Vec<(u64, Field<'_>)>> {
     let mut found = Vec::new();
     while !bytes.is_empty() {
         let tag = varint(&mut bytes)?;

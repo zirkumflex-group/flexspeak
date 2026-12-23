@@ -11,7 +11,7 @@ use super::widgets::{
     live_meter, muted, pulse, scroll_page, struck, vertical_divider,
 };
 use super::{
-    ServersMenu, chat, connection, dispatch, icons, log, members, monster, send, statistics,
+    ServersMenu, chat, connection, dispatch, icons, log, members, monster, rail, send, statistics,
     streams,
 };
 use crate::{App, Message, Tab, client, usage};
@@ -73,8 +73,8 @@ fn header(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
     // The logo stands over the rail while that shows, and the title over the sidebar; without
     // the rail both keep to the sidebar's own columns.
     let (start, gap) = if rail_shown(s) {
-        let start = (RAIL - size::LEAD) / 2.0;
-        (start, RAIL + size::EDGE - start - size::LEAD)
+        let start = (rail::RAIL - size::LEAD) / 2.0;
+        (start, rail::RAIL + size::EDGE - start - size::LEAD)
     } else {
         (size::EDGE, size::LEAD_GAP)
     };
@@ -191,18 +191,18 @@ pub(super) fn stage_showing(s: &App) -> bool {
 /// are two servers to switch between. With one, the server's name in the title bar has the rest.
 fn rail_shown(s: &App) -> bool {
     let connecting = !s.server().connected && !s.server().reconnecting;
-    s.tab != Tab::Statistics && server_window(s) && (connecting || s.rail_sessions().count() > 1)
+    s.tab != Tab::Statistics && server_window(s) && (connecting || rail::stands(s))
 }
 
 fn home(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
-    rail_menu(s, k, layer);
+    rail::menu(s, k, layer);
     servers_overlay(s, k, layer);
     // A server coming back from a dropped connection keeps its window: only a first connect
     // shows the connecting pane.
     if server_window(s) {
         let reconnecting = !s.server().connected && s.server().reconnecting;
         if !s.server().connected && !reconnecting {
-            return row().w_full().h_full().child(server_rail(s, t, k)).child(
+            return row().w_full().h_full().child(rail::view(s, t, k)).child(
                 pane(t)
                     .fill(t.stage)
                     .grow(1.0)
@@ -210,13 +210,9 @@ fn home(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> E
                     .child(connecting_pane(s, t)),
             );
         }
-        // One server has nothing to switch between, so there is no rail: its name in the
-        // title bar lists the others.
-        let hidden = s.rail_sessions().count() < 2;
         let window = row()
             .w_full()
             .h_full()
-            .children((!hidden).then(|| server_rail(s, t, k)))
             .child(sidebar(s, cx, t, k, layer))
             // The two tones part the sidebar from the stage; the line keeps a picture off it.
             .child(
@@ -240,13 +236,21 @@ fn home(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> E
                 // Over the stage's corner, so opening it never moves what is on the stage.
                 .children(chat::corner(s, cx, t, k, layer)),
             );
-        if reconnecting {
-            return reconnecting_window(s, t, window);
-        }
-        if let Some(silence) = unstable(s) {
-            return unstable_window(t, silence, window);
-        }
-        return window;
+        let window = if reconnecting {
+            reconnecting_window(s, t, window)
+        } else if let Some(silence) = unstable(s) {
+            unstable_window(t, silence, window)
+        } else {
+            window
+        };
+        // One server has nothing to switch between, so there is no rail: its name in the
+        // title bar lists the others. The rail stands outside what one server's trouble dims
+        // and moves: the others are as they were.
+        return row()
+            .w_full()
+            .h_full()
+            .children(rail::stands(s).then(|| rail::view(s, t, k)))
+            .child(window.grow(1.0).min_w(0.0));
     }
     saved_servers(s, t, k)
 }
@@ -394,7 +398,7 @@ fn reconnecting_window(s: &App, t: &Theme, window: El) -> El {
 /// What the reconnecting strip says after "Connection lost": why it isn't back yet, then when it
 /// is tried next, in whole seconds rounded up so it never reads 0 while it still waits. `trying`
 /// stands there while an attempt is under way.
-fn reconnect_detail(
+pub(super) fn reconnect_detail(
     cause: Option<client::Cause>,
     wait: Option<std::time::Duration>,
     trying: &str,
@@ -463,7 +467,7 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
                 // Inset by the rows' own padding, so it ends where the Connect buttons do.
                 list = list.child(el().h(1.0).w_full().px(8.0).child(divider(t)));
             }
-            list = list.child(server_row(t, index, server, session, busy, ready));
+            list = list.child(server_row(s, t, index, server, session, busy, ready));
         }
         content = content.child(
             k.scroll_bar(
@@ -548,6 +552,7 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
 
 /// One saved server: its name and address, and Connect — or Cancel while it connects.
 fn server_row(
+    s: &App,
     t: &Theme,
     index: usize,
     server: &crate::settings::Server,
@@ -631,17 +636,17 @@ fn server_row(
             t.accent.alpha(0.0)
         })
         .motion(motion::QUICK)
-        .child(saved_tile(server.title()))
+        .child(saved_tile(s, server.title(), &server.address))
         .child(names)
         .child(connect)
 }
 
 /// The tile that leads a saved server's row, here and in Settings.
-pub(super) fn saved_tile(title: &str) -> El {
+pub(super) fn saved_tile(s: &App, title: &str, address: &str) -> El {
     el().size(32.0, 32.0)
         .radius(radius::CONTROL)
         .center()
-        .fill(tile_colour(title))
+        .fill(rail::server_colour(s, address))
         .child(
             text(initials(title))
                 .font(ty::SMALL_STRONG)
@@ -654,10 +659,6 @@ pub(super) fn saved_tile(title: &str) -> El {
 /// frame had something to press, and a sequence that starts at zero paints nothing there until
 /// the pointer moves, so a tap right after the start would be lost.
 const ENTRANCE: &[rune::Beat] = &[rune::Beat::new(0.0).opacity(0.01), rune::Beat::new(0.25)];
-
-const RAIL_TILE: f32 = 44.0;
-/// The rail's width: the tile with `INSET` either side, as wide as the gap between the cards.
-pub const RAIL: f32 = RAIL_TILE + 2.0 * INSET;
 
 /// Up to two letters that stand for a server: its first two words, or its first two letters.
 pub(super) fn initials(name: &str) -> String {
@@ -680,228 +681,9 @@ pub(super) fn initials(name: &str) -> String {
         .collect()
 }
 
-/// The hues a server or a person may get: eight, evenly apart at one lightness and strength,
-/// so tiles sit together as a set and none passes for a status colour.
-const TILE_HUES: [f32; 8] = [20.0, 65.0, 110.0, 165.0, 210.0, 255.0, 300.0, 340.0];
-
-/// A colour of its own for each server, the same every time it's connected.
-pub(super) fn tile_colour(name: &str) -> rune::Color {
-    let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
-        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
-    });
-    rune::oklch(0.55, 0.12, TILE_HUES[hash as usize % TILE_HUES.len()])
-}
-
-/// A tile's marker for pokes that arrived while another server was active.
-fn poke_marker(t: &Theme, pokes: u32) -> El {
-    let mut marker = row()
-        .absolute(20.0, -6.0)
-        .h(20.0)
-        .px(5.0)
-        .gap(2.0)
-        .center()
-        .radius(radius::PILL)
-        .fill(t.accent)
-        .border(2.0, t.canvas)
-        .a11y_hidden()
-        .child(icon(&icons::HAND, 11.0).color(t.on_accent));
-    if pokes > 1 {
-        marker = marker.child(
-            text(pokes.min(99).to_string())
-                .font(ty::CAPTION)
-                .color(t.on_accent),
-        );
-    }
-    marker
-}
-
-/// One server on the rail: its tile, and beneath it your microphone or sound there while
-/// either is off, struck through as the tree draws everyone's. On is the usual state and
-/// shows nothing.
-fn rail_entry(t: &Theme, session: &crate::ServerSession, active: bool) -> El {
-    let name = session.title().to_owned();
-    let mut tile = el()
-        .size(RAIL_TILE, RAIL_TILE)
-        .radius(RAIL_TILE / 2.0)
-        .center()
-        .fill(tile_colour(&name))
-        .motion(motion::QUICK)
-        .child(
-            text(initials(&name))
-                .font(ty::BODY_STRONG)
-                .color(rune::Color::WHITE),
-        );
-    if !session.talking.is_empty() {
-        tile = tile.border(2.0, t.good);
-    }
-    // The server on screen wears a ring; the tile keeps its shape.
-    if active {
-        tile = tile.outline(2.0, 2.0, t.accent);
-    }
-    let unread = session.chat.unread_private();
-    if session.unseen_pokes > 0 {
-        tile = tile.child(poke_marker(t, session.unseen_pokes));
-    } else if unread > 0 && !active {
-        // Private messages waiting on a server that isn't on screen.
-        tile = tile.child(
-            chat::badge(t, unread, t.private)
-                .absolute(22.0, -5.0)
-                .border(2.0, t.canvas)
-                .h(20.0)
-                .min_w(20.0)
-                .radius(10.0),
-        );
-    }
-    if !session.connected && !session.stopping {
-        tile = tile.child(
-            el().absolute(32.0, 32.0)
-                .size(14.0, 14.0)
-                .radius(7.0)
-                .center()
-                .fill(t.canvas)
-                .child(pulse(t.fair)),
-        );
-    }
-    let off = [
-        (session.microphone_off(), &icons::MIC_OFF_GLYPH),
-        (session.deafened, &icons::HEADPHONE_OFF_GLYPH),
-    ];
-    let status = off.iter().any(|(is_off, _)| *is_off).then(|| {
-        row().gap(4.0).center_y().children(
-            off.iter()
-                .filter(|(is_off, _)| *is_off)
-                .map(|(_, glyph)| struck(t, glyph, &icons::STRIKE, 13.0)),
-        )
-    });
-    // Global shortcuts act on the server on screen, which the tooltip says where it matters.
-    let help = if active {
-        format!("{name}\nShortcuts control this server")
-    } else {
-        name.clone()
-    };
-    row()
-        .key(format!("rail-{}", session.id.0))
-        .role("button")
-        .w_full()
-        .center()
-        .help(help)
-        .label(name)
-        .focusable(true)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(send(Message::SwitchServer(session.id)))
-        .on_secondary_press({
-            let id = session.id;
-            move |s: &mut App, point: PointerPress, _: &mut Tx| {
-                s.ui.rail_menu = Some((id, point));
-            }
-        })
-        .child(col().gap(5.0).center().child(tile).children(status))
-}
-
-/// Right-clicking a server in the rail.
-fn rail_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
-    let Some((id, point)) = s.ui.rail_menu else {
-        return;
-    };
-    let Some(session) = s.rail_sessions().find(|session| session.id == id) else {
-        return;
-    };
-    let saved = s
-        .servers
-        .iter()
-        .position(|server| server.address.trim() == session.address.trim());
-    let mut menu = context_menu("rail-menu", el(), Some(point))
-        .min_width(180.0)
-        .on_close(|s: &mut App| s.ui.rail_menu = None)
-        .group_label(session.title().to_owned());
-    if let Some(index) = saved {
-        menu = menu.item(
-            MenuItem::new("Edit Server…")
-                .icon(&icons::PENCIL)
-                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                    s.ui.rail_menu = None;
-                    dispatch(s, tx, Message::EditServer(index));
-                }),
-        );
-    }
-    let menu = menu.item(
-        MenuItem::new("Disconnect")
-            .icon(&icons::DISCONNECT)
-            .danger(true)
-            .disabled(session.stopping)
-            .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                s.ui.rail_menu = None;
-                dispatch(s, tx, Message::StopServer(id));
-            }),
-    );
-    let _ = menu.build(k, layer);
-}
-
-/// The servers you're connected to, down the left of the window.
-fn server_rail(s: &App, t: &Theme, k: &Kit) -> El {
-    let mut tiles = col().w_full().pt(10.0).pb(12.0).gap(12.0);
-    for session in s.rail_sessions() {
-        tiles = tiles.child(rail_entry(t, session, s.active == Some(session.id)));
-    }
-    tiles = tiles
-        .child(
-            row()
-                .w_full()
-                .center()
-                .child(el().w(32.0).h(1.0).fill(t.hairline)),
-        )
-        .child(
-            row().w_full().center().child(
-                Menu::new(SERVERS_RAIL)
-                    .open(s.ui.servers_menu == Some(ServersMenu::Rail))
-                    .trigger(
-                        el().key("rail-add")
-                            .role("button")
-                            .label("Connect to another server")
-                            .help("Connect to another server")
-                            .size(RAIL_TILE, RAIL_TILE)
-                            .radius(RAIL_TILE / 2.0)
-                            .center()
-                            .fill(t.surface)
-                            .border(1.0, t.hairline)
-                            .focusable(true)
-                            .cursor(rune::Cursor::Pointer)
-                            .hover(t.wash(0.08))
-                            .on_press(|s: &mut App| {
-                                s.ui.servers_menu = match s.ui.servers_menu {
-                                    Some(ServersMenu::Rail) => None,
-                                    _ => Some(ServersMenu::Rail),
-                                };
-                            })
-                            .child(icon(&icons::PLUS, 18.0).color(t.muted).a11y_hidden()),
-                    )
-                    .build_trigger(k),
-            ),
-        );
-    col()
-        .key("server-rail")
-        .w(RAIL)
-        .h_full()
-        .child(scroll_page(k, "rail-scroll", tiles))
-}
-
 /// The servers' menu under the server's name, and beside the rail's +.
 const SERVERS: &str = "servers";
-const SERVERS_RAIL: &str = "servers-rail";
-
-/// A server's round initials at a menu row's size, in the hue its rail tile has.
-fn server_tile(name: &str, size: f32) -> El {
-    el().size(size, size)
-        .radius(size / 2.0)
-        .center()
-        .fill(tile_colour(name))
-        .child(
-            text(initials(name))
-                .font(rune::TextStyle::new((size * 0.44).round(), 650.0))
-                .color(rune::Color::WHITE),
-        )
-        .a11y_hidden()
-}
+pub(super) const SERVERS_RAIL: &str = "servers-rail";
 
 /// What the servers' menu lists: under the name, the ones you are on while there are several,
 /// to switch between (`joined`; the rail's + stands beside their tiles); the saved ones, which
@@ -924,7 +706,7 @@ fn servers_menu(s: &App, key: &str, joined: bool) -> Menu {
         let unread = session.chat.unread_private();
         let mut item = MenuItem::new(name.clone())
             .key(format!("servers-on-{}", session.id.0))
-            .lead(server_tile(&name, size::LEAD))
+            .lead(rail::small_tile(s, &name, &session.address, size::LEAD))
             .checked(active);
         if unread > 0 && !active {
             item = item.badge(unread.min(99).to_string());
@@ -947,7 +729,7 @@ fn servers_menu(s: &App, key: &str, joined: bool) -> Menu {
         let name = server.title().to_owned();
         let mut item = MenuItem::new(name.clone())
             .key(format!("servers-saved-{index}"))
-            .lead(server_tile(&name, size::LEAD).opacity(0.75))
+            .lead(rail::small_tile(s, &name, &server.address, size::LEAD).opacity(0.75))
             .shortcut("Connect")
             .disabled(busy);
         // A named server's address is its tooltip: the row has room for the name only.
@@ -1101,7 +883,7 @@ fn server_name(s: &App, t: &Theme, k: &Kit, name: String) -> El {
 
 /// What a server that isn't connected yet is doing. One that connects by itself, at sign-in or
 /// after an update, says why it isn't there yet and when it is tried next.
-fn connect_status(session: &crate::ServerSession) -> String {
+pub(super) fn connect_status(session: &crate::ServerSession) -> String {
     match session.outage.filter(|_| !session.stopping) {
         Some(outage) => reconnect_detail(
             Some(outage.cause),
@@ -1258,16 +1040,15 @@ fn selection_bar(s: &App, t: &Theme) -> Option<El> {
 /// What is yours, at the very foot of the sidebar: going live or what you share, your
 /// microphone, your sound and the way out, then your microphone's level.
 fn voice_controls(s: &App, t: &Theme, k: &Kit) -> El {
-    let enabled = s.server().connected && !s.loopback && !s.server().stopping;
-    // Deafening keeps the microphone off, but the mute button still changes your own mute,
-    // which is what you get back once you undeafen. The icon shows what is sent: nothing.
-    let deafened_open = s.server().deafened && !s.server().muted && s.server().state.can_talk;
+    // One microphone and one pair of ears: with several servers these two switch all of them,
+    // and the marks on the rail switch one.
+    let enabled = !s.switchable().is_empty();
     let mut controls = row().w_full().gap(6.0).center_y();
     for (key, glyph, label, message, off, on) in [
         (
             "mute",
             s.microphone_icon().glyph(),
-            microphone_help(s, deafened_open),
+            microphone_help(s),
             Message::Mute,
             (s.microphone_icon() == crate::Icon::MicOff).then_some(&icons::MIC_OFF_GLYPH),
             enabled,
@@ -1275,17 +1056,9 @@ fn voice_controls(s: &App, t: &Theme, k: &Kit) -> El {
         (
             "deafen",
             s.playback_icon().glyph(),
-            with_key(
-                if s.server().deafened {
-                    "Undeafen"
-                } else {
-                    "Deafen"
-                }
-                .to_owned(),
-                &s.keybinds.toggle_deafen,
-            ),
+            deafen_help(s),
             Message::Deafen,
-            s.server().deafened.then_some(&icons::HEADPHONE_OFF_GLYPH),
+            (s.playback_icon() == crate::Icon::HeadphoneOff).then_some(&icons::HEADPHONE_OFF_GLYPH),
             enabled,
         ),
     ] {
@@ -1311,7 +1084,11 @@ fn voice_controls(s: &App, t: &Theme, k: &Kit) -> El {
             t,
             "disconnect",
             &icons::DISCONNECT,
-            "Disconnect",
+            if s.rail_sessions().count() > 1 {
+                format!("Disconnect from {}", s.server().title())
+            } else {
+                "Disconnect".to_owned()
+            },
             Variant::Hangup,
             (!s.server().stopping).then_some(Message::Stop),
         )));
@@ -1341,21 +1118,42 @@ fn divider_over(s: &App, t: &Theme) -> Option<El> {
 }
 
 /// The microphone button's tooltip: why it is on or off, what a click does with its global
-/// key, and how you talk in push-to-talk or voice activation.
-fn microphone_help(s: &App, deafened_open: bool) -> String {
-    let action = if s.server().muted {
-        "Unmute microphone"
-    } else if deafened_open {
-        "Mute microphone · it stays off while you're deafened"
+/// key, and how you talk in push-to-talk or voice activation. With several servers it names
+/// those that hear you, and those a click opens again.
+pub(super) fn microphone_help(s: &App) -> String {
+    let session = s.server();
+    let (servers, mutes) = s.mute_key();
+    let (state, action) = if s.switchable().len() > 1 {
+        let heard = s.switchable().into_iter().filter(|s| s.hears_you());
+        let heard: Vec<_> = heard.map(|session| session.id).collect();
+        (
+            if heard.is_empty() {
+                "Nobody hears you".to_owned()
+            } else {
+                format!("Heard on {}", s.named(&heard))
+            },
+            if mutes {
+                "Mute everywhere".to_owned()
+            } else {
+                format!("Unmute on {}", s.named(&servers))
+            },
+        )
     } else {
-        "Mute microphone"
+        (
+            format!("Microphone: {}", s.microphone_status()),
+            // Deafening keeps the microphone off, but the button still changes your own mute,
+            // which is what you get back once you undeafen.
+            if session.muted {
+                "Unmute microphone"
+            } else if session.deafened && !session.state.silenced {
+                "Mute microphone · it stays off while you're deafened"
+            } else {
+                "Mute microphone"
+            }
+            .to_owned(),
+        )
     };
-    let mut help = format!(
-        "Microphone: {}
-{}",
-        s.microphone_status(),
-        with_key(action.to_owned(), &s.keybinds.toggle_mute)
-    );
+    let mut help = format!("{state}\n{}", with_key(action, &s.keybinds.toggle_mute));
     match s.transmission.mode {
         crate::transmission::Mode::PushToTalk => {
             let key = s.keybinds.push_to_talk.trim();
@@ -1375,6 +1173,18 @@ Voice activation",
         crate::transmission::Mode::Continuous => {}
     }
     help
+}
+
+/// The sound button's tooltip: what a click does, with its global key.
+pub(super) fn deafen_help(s: &App) -> String {
+    let (servers, deafens) = s.deafen_key();
+    let action = match (s.switchable().len() > 1, deafens) {
+        (false, _) if s.server().deafened => "Undeafen".to_owned(),
+        (false, _) => "Deafen".to_owned(),
+        (true, true) => "Deafen everywhere".to_owned(),
+        (true, false) => format!("Undeafen on {}", s.named(&servers)),
+    };
+    with_key(action, &s.keybinds.toggle_deafen)
 }
 
 /// A control's help with the global key bound to it, as "Settings · Ctrl+," reads.
@@ -1614,7 +1424,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                 s.server().connected,
                 s.loopback,
                 s.server().deafened,
-                s.microphone_icon() == crate::Icon::MicOff,
+                s.loopback || s.server().hears_you(),
                 s.ui.drag.as_ref().and_then(|drag| drag.target),
             ),
             || {
@@ -1922,8 +1732,7 @@ const LEVEL_LINE: f32 = 13.0;
 
 /// One person, `step` in from where a channel's row starts.
 fn member_row(s: &App, t: &Theme, member: &client::Member, current: bool, step: f32) -> El {
-    let mic_muted =
-        member.mic_muted || (member.is_self && s.microphone_icon() == crate::Icon::MicOff);
+    let mic_muted = member.mic_muted || (member.is_self && !s.loopback && !s.server().hears_you());
     let sound_muted = member.sound_muted || (member.is_self && s.server().deafened);
     let talking = s.server().talking.contains(&member.id);
     let mic = if mic_muted {

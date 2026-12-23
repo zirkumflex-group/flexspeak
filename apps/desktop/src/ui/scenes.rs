@@ -38,6 +38,14 @@ pub const SCENES: &[Scene] = &[
     ("server-unstable", server_unstable),
     ("server-unstable-severe", server_unstable_severe),
     ("servers-add", servers_add),
+    ("servers-eight", servers_eight),
+    ("servers-eight-light", servers_eight_light),
+    ("servers-heard", servers_heard),
+    ("servers-heard-light", servers_heard_light),
+    ("servers-nobody-hears", servers_nobody_hears),
+    ("servers-live-elsewhere", servers_live_elsewhere),
+    ("servers-reconnecting", servers_reconnecting),
+    ("servers-rail-menu", servers_rail_menu),
     ("setup-ts6-offer", setup_ts6_offer),
     ("setup-ts6-server", setup_ts6_server),
     ("setup-ts6-devices", setup_ts6_devices),
@@ -231,6 +239,15 @@ pub const SCENES: &[Scene] = &[
     ("server-add-connect", server_add_connect),
     ("server-edit", server_edit),
     ("server-edit-remove", server_edit_remove),
+    ("server-edit-identity", server_edit_identity),
+    ("server-edit-identities", server_edit_identities),
+    ("server-add-import", server_add_import),
+    ("settings-identities", settings_identities),
+    ("settings-identities-light", settings_identities_light),
+    ("settings-identities-none", settings_identities_none),
+    ("setup-identity", setup_identity),
+    ("setup-identity-import", setup_identity_import),
+    ("monster-identities", monster_identities),
     ("home-connecting", home_connecting),
     ("home-connecting-waiting", home_connecting_waiting),
     ("settings-shortcuts", settings_shortcuts),
@@ -384,6 +401,19 @@ pub const SCENES: &[Scene] = &[
     ("multiview-fullscreen-hover", multiview_fullscreen_hover),
     ("multiview-fullscreen-light", multiview_fullscreen_light),
     ("multiview-strip-hover", multiview_strip_hover),
+    ("multiview-fold-beside", multiview_fold_beside),
+    ("multiview-fold-below", multiview_fold_below),
+    ("multiview-fold-chat", multiview_fold_chat),
+    ("multiview-folded-beside", multiview_folded_beside),
+    ("multiview-folded-below", multiview_folded_below),
+    ("multiview-folded-chat", multiview_folded_chat),
+    ("multiview-folded-fullscreen", multiview_folded_fullscreen),
+    ("multiview-folded-light", multiview_folded_light),
+    ("multiview-hidden-one", multiview_hidden_one),
+    ("multiview-hidden-menu", multiview_hidden_menu),
+    ("multiview-hidden-grid", multiview_hidden_grid),
+    ("multiview-hidden-fullscreen", multiview_hidden_fullscreen),
+    ("multiview-offer-hover", multiview_offer_hover),
     ("multiview-strip-turned", multiview_strip_turned),
     ("multiview-strip-menu", multiview_strip_menu),
     ("watching-offer-menu", watching_offer_menu),
@@ -648,7 +678,6 @@ fn another_server(s: &mut App, name: &str, address: &str) -> hub::SessionId {
     session.connected = true;
     session.state.server = name.into();
     session.state.server_version = "6.0.0".into();
-    session.state.can_talk = true;
     id
 }
 
@@ -708,7 +737,108 @@ fn servers_poked(s: &mut App) {
     }
 }
 
-/// Switched to a server where the mic is off: the panel and shortcuts follow it.
+/// Eight servers, each in a colour of its own, with every kind of thing that can wait there.
+fn servers_eight(s: &mut App) {
+    let [raid, work, _] = servers(s);
+    let names = [
+        ("Friday Squad", "friday.example"),
+        ("Minecraft", "craft.example"),
+        ("Uni", "uni.example"),
+        ("Beta", "beta.example"),
+    ];
+    let more = names.map(|(name, address)| another_server(s, name, address));
+    s.session_mut(raid).expect("raid").unseen_mentions = 3;
+    s.session_mut(work).expect("work").unseen_pokes = 1;
+    let friday = s.session_mut(more[0]).expect("friday");
+    friday.muted = false;
+    friday.unseen_mentions = 12;
+    let craft = s.session_mut(more[1]).expect("craft");
+    craft.connected = false;
+    craft.reconnecting = true;
+    craft.muted = false;
+    craft.outage = Some(crate::Outage {
+        cause: client::Cause::ServerStopped,
+        next_try: Instant::now() + Duration::from_millis(11_500),
+    });
+}
+
+fn servers_eight_light(s: &mut App) {
+    servers_eight(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// You speak and two servers hear you; on one of them, off screen, somebody answers.
+fn servers_heard(s: &mut App) {
+    let [raid, ..] = servers(s);
+    let me = s.server().own_id().expect("you are in the channel");
+    s.server_mut().talking = [me].into();
+    let session = s.session_mut(raid).expect("raid");
+    session.muted = false;
+    let lobby = client::Channel {
+        id: 1,
+        name: "Raid night".into(),
+        members: vec![
+            member(1, "Jan", true, false),
+            member(2, "Theo", false, false),
+        ],
+        members_visible: true,
+        ..client::Channel::default()
+    };
+    session.state.channels = vec![lobby.clone()];
+    session.state.current = Some(lobby);
+    session.talking = [1, 2].into();
+}
+
+fn servers_heard_light(s: &mut App) {
+    servers_heard(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// The mute key was pressed: every mark on the rail is struck, and the button with them.
+fn servers_nobody_hears(s: &mut App) {
+    servers_heard(s);
+    for session in &mut s.sessions {
+        session.muted = true;
+        session.talking.clear();
+    }
+}
+
+/// Your screen goes out on a server that isn't on screen, and two watch it.
+fn servers_live_elsewhere(s: &mut App) {
+    let [raid, ..] = servers(s);
+    let session = s.session_mut(raid).expect("raid");
+    session.muted = false;
+    let sharing = &mut session.streaming.sharing;
+    sharing.update(crate::streaming::publishing::Status {
+        key: 1,
+        active: true,
+        live: true,
+        viewers: vec![(2, "Theo".into(), true), (3, "Ines".into(), true)],
+        ..Default::default()
+    });
+}
+
+/// The server on screen dropped out: its page is dimmed, the rail beside it isn't.
+fn servers_reconnecting(s: &mut App) {
+    servers(s);
+    let session = s.server_mut();
+    session.connected = false;
+    session.reconnecting = true;
+    session.talking.clear();
+    session.outage = Some(crate::Outage {
+        cause: client::Cause::Restarting,
+        next_try: Instant::now() + Duration::from_millis(11_500),
+    });
+}
+
+/// A right-click on a server in the rail, while you share there.
+fn servers_rail_menu(s: &mut App) {
+    servers_live_elsewhere(s);
+    let raid = s.rail_sessions().nth(1).expect("raid").id;
+    s.ui.rail_menu = Some((raid, rune::PointerPress { x: 40.0, y: 150.0 }));
+}
+
+/// Switched to a server where the mic is off: the marks on the rail say who still hears you.
 fn servers_switched(s: &mut App) {
     let [raid, ..] = servers(s);
     s.activate(Some(raid));
@@ -2463,8 +2593,7 @@ fn connected(s: &mut App) {
     s.server_mut().connected = true;
     s.server_mut().muted = false;
     s.level = 0.3;
-    s.transmitting = true;
-    s.server_mut().state.can_talk = true;
+    s.server_mut().transmitting = true;
     s.server_mut().state.server = "Zirkumflex".into();
     s.server_mut().state.server_version = "6.0.0".into();
     let lobby = client::Channel {
@@ -2558,7 +2687,7 @@ fn connected_quiet(s: &mut App) {
         deafened: true,
     });
     s.level = 0.0;
-    s.transmitting = false;
+    s.server_mut().transmitting = false;
 }
 
 /// Seeing only your own channel: the toggle beside the server's name is lit, and the other
@@ -3202,9 +3331,10 @@ fn caffeine_low_light(s: &mut App) {
 fn microphone_on(s: &mut App) {
     connected(s);
     s.server_mut().muted = false;
-    s.ui.mic_open = s
-        .active
-        .map(|id| (id, Instant::now() + super::MIC_NOTICE * 60));
+    s.ui.mic_open = Some(super::MicOpen {
+        servers: s.active.into_iter().collect(),
+        until: Instant::now() + super::MIC_NOTICE * 60,
+    });
 }
 
 fn microphone_on_light(s: &mut App) {
@@ -3562,7 +3692,7 @@ fn identity_step(s: &mut App, linked: bool) {
     );
     s.monster.session = Some("scene".into());
     s.monster.me = Some(scene_me());
-    s.monster.own_identity = Some(own_identity(false));
+    s.monster.found = vec![own_identity(false)];
 }
 
 fn monster_sign_in_identity(s: &mut App) {
@@ -4056,6 +4186,96 @@ fn server_edit(s: &mut App) {
     s.sync_fields();
 }
 
+/// Three identities brought over from TeamSpeak, the first server connecting with one of them.
+fn identities(s: &mut App) {
+    let kept = |id: &str, name: &str, uid: &str, level| crate::identities::Kept {
+        id: id.repeat(40),
+        name: name.into(),
+        uid: uid.into(),
+        level,
+    };
+    s.identities.teamspeak = vec!["settings.db".into()];
+    s.identities.kept = vec![
+        kept("a", "Default", "q0Fz7mGQyV1oBk2sW8xTnLrHd4E=", 29),
+        kept("b", "Raid Night", "Zt3pXc9LhUuK5wSaRj0vMyNbQe8=", 24),
+        kept("c", "Work", "8mVdYqT1gJkCfPz6oXrIw2LsHbA=", 21),
+    ];
+    s.servers[0].identity = "a".repeat(40);
+}
+
+/// Edit Server with identities to choose from, one of them chosen.
+fn server_edit_identity(s: &mut App) {
+    settings_page(s);
+    identities(s);
+    let _ = s.update(crate::Message::EditServer(0));
+    s.sync_fields();
+}
+
+/// The same with the list open.
+fn server_edit_identities(s: &mut App) {
+    server_edit_identity(s);
+    s.ui.open = Some("server-identity");
+}
+
+/// Add Server on a computer that has TeamSpeak, before anything was imported.
+fn server_add_import(s: &mut App) {
+    settings_page(s);
+    s.identities.teamspeak = vec!["settings.db".into()];
+    let _ = s.update(crate::Message::AddServer);
+    s.sync_fields();
+}
+
+/// Settings > Server right after importing.
+fn settings_identities(s: &mut App) {
+    settings_page(s);
+    identities(s);
+    s.identities.note = Some(Ok("3 identities added.".into()));
+}
+
+fn settings_identities_light(s: &mut App) {
+    settings_identities(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// An import that found nothing.
+fn settings_identities_none(s: &mut App) {
+    settings_page(s);
+    s.identities.teamspeak = vec!["settings.db".into()];
+    s.identities.note = Some(Err("TeamSpeak has no identity on this computer.".into()));
+}
+
+/// Setup's Server step after using TeamSpeak's settings, its identities among them.
+fn setup_identity(s: &mut App) {
+    setup_ts6_server(s);
+    s.servers.push(settings::Server::default());
+    identities(s);
+    s.servers.clear();
+    s.setup_identity = Some((None, "a".repeat(40)));
+}
+
+/// The same where only TeamSpeak 3 is found, so there was nothing else to carry over.
+fn setup_identity_import(s: &mut App) {
+    setup(s);
+    s.identities.teamspeak = vec!["settings.db".into()];
+}
+
+/// Identities opened from the Monster page: one linked at sign-in, the rest brought over since.
+fn monster_identities(s: &mut App) {
+    identity_step(s, true);
+    let brought = |name: &str, uid: &str| crate::monster::FoundIdentity {
+        source: crate::monster::TEAMSPEAK_SOURCE,
+        name: name.into(),
+        uid: uid.into(),
+        linked: false,
+    };
+    s.monster.gate = Some(crate::monster::Gate::Identity(vec![
+        own_identity(true),
+        brought("Default", "q0Fz7mGQyV1oBk2sW8xTnLrHd4E="),
+        brought("Raid Night", "Zt3pXc9LhUuK5wSaRj0vMyNbQe8="),
+    ]));
+    s.monster.identities_asked = true;
+}
+
 /// Remove pressed once in Edit Server: the second press removes the server.
 fn server_edit_remove(s: &mut App) {
     server_edit(s);
@@ -4231,7 +4451,7 @@ fn push_to_talk_connected(s: &mut App) {
         mode: transmission::Mode::PushToTalk,
         ..transmission::Settings::default()
     };
-    s.transmitting = false;
+    s.server_mut().transmitting = false;
     s.server_mut().talking = [2].into();
 }
 
@@ -5369,7 +5589,7 @@ fn evening_watching(s: &mut App) {
     s.server_mut().streaming.sharing.shares.clear();
     s.server_mut().muted = true;
     s.level = 0.0;
-    s.transmitting = false;
+    s.server_mut().transmitting = false;
     for channel in &mut s.server_mut().state.channels {
         if channel.id == 1 {
             channel.members.clear();
@@ -5428,7 +5648,7 @@ fn evening_talking(s: &mut App) {
     evening_watching(s);
     s.server_mut().muted = false;
     s.level = 0.3;
-    s.transmitting = true;
+    s.server_mut().transmitting = true;
     s.server_mut().talking = [1].into();
 }
 
@@ -5921,6 +6141,96 @@ fn multiview_strip_hover(s: &mut App) {
     s.ui.stream_hover = Some("s1".into());
 }
 
+/// The pointer over the large stream: the handle that folds the small ones away stands between
+/// them.
+fn multiview_fold_beside(s: &mut App) {
+    multiview_three_beside(s);
+    s.ui.streams_hover = true;
+    s.ui.stream_hover = Some("s2".into());
+}
+
+/// The same with the small ones below.
+fn multiview_fold_below(s: &mut App) {
+    multiview_fold_beside(s);
+    s.server_mut().streaming.strip = crate::streaming::Strip::Below;
+}
+
+/// The same with the chat open as tall as it goes, over the small streams and the handle's place.
+fn multiview_fold_chat(s: &mut App) {
+    multiview_fold_beside(s);
+    s.chat_options.hidden = false;
+    s.chat_height = Some(5000);
+}
+
+/// The small ones folded away from beside the large one: the handle is at the pane's edge.
+fn multiview_folded_beside(s: &mut App) {
+    multiview_fold_beside(s);
+    s.server_mut().streaming.others_hidden = true;
+}
+
+/// Folded away from below it: the handle is above the bar.
+fn multiview_folded_below(s: &mut App) {
+    multiview_fold_below(s);
+    s.server_mut().streaming.others_hidden = true;
+}
+
+/// Folded away with the chat open over the edge the handle is at.
+fn multiview_folded_chat(s: &mut App) {
+    multiview_fold_chat(s);
+    s.server_mut().streaming.others_hidden = true;
+}
+
+fn multiview_folded_fullscreen(s: &mut App) {
+    multiview_fold_beside(s);
+    s.ui.fullscreen = Some(s.server().streaming.arrangement());
+    s.ui.window_fullscreen = true;
+    s.server_mut().streaming.others_hidden = true;
+}
+
+fn multiview_folded_light(s: &mut App) {
+    multiview_folded_beside(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// One small stream put away: the others take its room, and a button in the header has it.
+fn multiview_hidden_one(s: &mut App) {
+    multiview_four(s);
+    s.server_mut().streaming.focused = Some("s2".into());
+    s.server_mut().streaming.hide("s3");
+}
+
+/// Two put away, and the list that brings them back.
+fn multiview_hidden_menu(s: &mut App) {
+    multiview_hidden_one(s);
+    s.server_mut().streaming.hide("s4");
+    s.ui.stream_menu = Some(super::StreamMenu::Hidden);
+}
+
+/// The grid without the one put away, and the pointer over another, whose bar has the button.
+fn multiview_hidden_grid(s: &mut App) {
+    multiview_four(s);
+    s.server_mut().streaming.show_grid();
+    s.server_mut().streaming.hide("s3");
+    s.ui.streams_hover = true;
+    s.ui.stream_hover = Some("s1".into());
+}
+
+/// The same button in full screen, on the toolbar that floats over the streams.
+fn multiview_hidden_fullscreen(s: &mut App) {
+    multiview_hidden_one(s);
+    s.ui.fullscreen = Some(s.server().streaming.arrangement());
+    s.ui.window_fullscreen = true;
+    s.ui.streams_hover = true;
+}
+
+/// The pointer over a stream you haven't joined, beside the one you watch.
+fn multiview_offer_hover(s: &mut App) {
+    watching(s);
+    s.stream_view.hide_unjoined = false;
+    s.ui.streams_hover = true;
+    s.ui.stream_hover = Some("s2".into());
+}
+
 /// The wheel turning a small tile's sound: its bar says how loud it is meanwhile.
 fn multiview_strip_turned(s: &mut App) {
     multiview_strip_hover(s);
@@ -6207,7 +6517,7 @@ fn close_prompt_no_tray(s: &mut App) {
 /// Disconnect while sharing live asks first.
 fn disconnect_sharing(s: &mut App) {
     sharing(s);
-    s.disconnect_prompt = true;
+    s.disconnect_prompt = s.active;
 }
 
 fn password(s: &mut App) {
@@ -6511,7 +6821,7 @@ fn update_check_failed(s: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::super::ShareMenu;
-    use super::super::home::{initials, tile_colour};
+    use super::super::home::initials;
     use super::super::theme;
     use super::*;
     use rune::{Env, Runtime};
@@ -7291,13 +7601,447 @@ mod tests {
         }
     }
 
+    /// Whatever happens on a server, its tile and its mark stay where they are.
+    #[test]
+    fn nothing_that_happens_on_a_server_moves_the_rail() {
+        let place = |scene: fn(&mut App)| {
+            let mut rt = runtime(scene, (1280.0, 800.0));
+            settle(&mut rt);
+            let ids: Vec<u64> = rt.state.rail_sessions().take(4).map(|s| s.id.0).collect();
+            ids.iter()
+                .map(|id| rect(&rt, &format!("rail-plate-{id}")))
+                .collect::<Vec<_>>()
+        };
+        let still = place(servers_rail);
+        assert_eq!(still.len(), 4);
+        for scene in [
+            servers_heard as fn(&mut App),
+            servers_nobody_hears,
+            servers_poked,
+            servers_live_elsewhere,
+            servers_reconnecting,
+            servers_connecting,
+            servers_eight,
+        ] {
+            assert_eq!(place(scene), still);
+        }
+    }
+
+    #[test]
+    fn a_servers_mark_mutes_it_and_its_tile_shows_it() {
+        let mut rt = runtime(servers_heard, (1280.0, 800.0));
+        let (first, second, third) = {
+            let mut servers = rt.state.rail_sessions().map(|session| session.id);
+            let mut next = || servers.next().unwrap();
+            (next(), next(), next())
+        };
+        let mut receivers = Vec::new();
+        for id in [first, second, third] {
+            let (sender, receiver) = tokio::sync::mpsc::channel(16);
+            rt.state.session_mut(id).unwrap().session = Some(sender);
+            receivers.push(receiver);
+        }
+        settle(&mut rt);
+        click(&mut rt, &format!("rail-mic-{}", second.0));
+        assert!(rt.state.session(second).unwrap().muted);
+        assert!(!rt.state.session(first).unwrap().muted);
+        assert_eq!(rt.state.active, Some(first));
+        // Deafened there, it undeafens.
+        assert!(rt.state.session(third).unwrap().deafened);
+        click(&mut rt, &format!("rail-mic-{}", third.0));
+        assert!(!rt.state.session(third).unwrap().deafened);
+        // The sidebar's button is about them all.
+        click(&mut rt, &format!("rail-mic-{}", second.0));
+        click(&mut rt, "mute");
+        assert!(rt.state.sessions.iter().all(|session| session.muted));
+        click(&mut rt, &format!("rail-{}", second.0));
+        assert_eq!(rt.state.active, Some(second));
+    }
+
+    #[test]
+    fn ctrl_and_a_number_shows_that_server() {
+        let mut rt = runtime(servers_rail, (1280.0, 800.0));
+        settle(&mut rt);
+        let servers: Vec<_> = rt.state.rail_sessions().map(|s| s.id).collect();
+        for (number, shown) in [('2', 1), ('9', 1), ('1', 0)] {
+            key(&mut rt, rune::Key::Command(number), true);
+            assert_eq!(rt.state.active, Some(servers[shown]), "{number}");
+        }
+        rt.state.settings_page = Some(crate::SettingsPage::Server);
+        key(&mut rt, rune::Key::Command('2'), true);
+        assert_eq!(rt.state.active, Some(servers[0]), "not under Settings");
+    }
+
+    /// The hide button is in the same corner of every small box, and takes away only its own.
+    #[test]
+    fn one_press_hides_a_small_stream_and_one_brings_it_back() {
+        let mut rt = runtime(multiview_three_below, (1600.0, 950.0));
+        settle(&mut rt);
+        let large = rect(&rt, "tile-s2");
+        let hover = |rt: &mut Runtime<App>, id: &str| {
+            let [x, y, width, height] = rect(rt, &format!("tile-{id}"));
+            rt.pointer_move(x + width / 2.0, y + height / 2.0);
+            settle(rt);
+        };
+        hover(&mut rt, "s2");
+        assert!(rt.find("hide-stream").is_none(), "not on the large one");
+        hover(&mut rt, "s1");
+        click(&mut rt, "hide-stream");
+        settle(&mut rt);
+        assert!(rt.find("tile-s1").is_none() && rt.find("tile-s3").is_some());
+        assert_eq!(rect(&rt, "tile-s2")[3], large[3], "the large one stays put");
+        assert!(rt.find("show-hidden").is_some());
+        click(&mut rt, "show-hidden");
+        settle(&mut rt);
+        assert!(rt.find("tile-s1").is_some() && rt.find("show-hidden").is_none());
+        // Both away, the large one has the stage, with the tab that brings them back.
+        for id in ["s1", "s3"] {
+            hover(&mut rt, id);
+            click(&mut rt, "hide-stream");
+            settle(&mut rt);
+        }
+        assert!(rt.find("tile-s3").is_none() && rt.find("stage-header").is_none());
+        hover(&mut rt, "s2");
+        click(&mut rt, "fold-streams");
+        double_click_over(&mut rt);
+        settle(&mut rt);
+        assert!(rt.find("tile-s1").is_some() && rt.find("tile-s3").is_some());
+        assert!(rt.find("show-hidden").is_none());
+        // So does Escape, rather than making a grid of the one that is left.
+        for id in ["s1", "s3"] {
+            hover(&mut rt, id);
+            click(&mut rt, "hide-stream");
+            settle(&mut rt);
+        }
+        key(&mut rt, rune::Key::Escape, false);
+        settle(&mut rt);
+        assert!(rt.find("tile-s1").is_some() && rt.find("tile-s3").is_some());
+        assert_eq!(rt.state.server().streaming.focused.as_deref(), Some("s2"));
+    }
+
+    /// One press on the handle between them leaves only the large stream, and one on the same
+    /// handle at the edge brings the small ones back where they were.
+    #[test]
+    fn the_handle_folds_the_small_streams_away_and_brings_them_back() {
+        use crate::streaming::Strip;
+        for strip in [Strip::Beside, Strip::Below] {
+            let scene = match strip {
+                Strip::Beside => multiview_three_beside,
+                Strip::Below => multiview_three_below,
+            };
+            let mut rt = runtime(scene, (1600.0, 950.0));
+            settle(&mut rt);
+            assert!(rt.find("fold-streams").is_none(), "only with the pointer");
+            let tiles = ["s1", "s2", "s3"].map(|id| format!("tile-{id}"));
+            let before = tiles.each_ref().map(|tile| rect(&rt, tile));
+            let [x, y] = [before[1][0] + 200.0, before[1][1] + 200.0];
+            rt.pointer_move(x, y);
+            settle(&mut rt);
+            // In the middle of the gap between the large one and the small ones.
+            let handle = rect(&rt, "fold-streams");
+            let side = usize::from(strip == Strip::Below);
+            let middle = handle[side] + handle[side + 2] / 2.0;
+            let large_end = before[1][side] + before[1][side + 2];
+            assert!(
+                middle > large_end && middle < before[0][side],
+                "{strip:?}: {handle:?} between {:?} and {:?}",
+                before[1],
+                before[0]
+            );
+
+            click(&mut rt, "fold-streams");
+            assert!(rt.find("tile-s1").is_none() && rt.find("tile-s3").is_none());
+            let pane = rect(&rt, "main-pane");
+            assert_eq!(rect(&rt, "tile-s2"), pane, "the large one has the pane");
+            let handle = rect(&rt, "fold-streams");
+            if strip == Strip::Beside {
+                assert_eq!(handle[0] + handle[2], pane[0] + pane[2], "at its edge");
+            } else {
+                let bar = rect(&rt, "solo-bar");
+                assert!(handle[1] + handle[3] <= bar[1], "clear of the bar");
+            }
+            assert!(rt.find("fold-count").is_some(), "it says how many");
+
+            click(&mut rt, "fold-streams");
+            settle(&mut rt);
+            assert_eq!(tiles.each_ref().map(|tile| rect(&rt, tile)), before);
+            assert_eq!(
+                rt.state.server().streaming.focused.as_deref(),
+                Some("s2"),
+                "the press is the handle's, not that of the stream now under the pointer"
+            );
+        }
+    }
+
+    /// Lets the time pass in which a press on the handle may be half a double-click.
+    fn double_click_over(rt: &mut Runtime<App>) {
+        let over = std::time::Instant::now() + super::super::streams::DOUBLE_CLICK;
+        assert!(super::super::streams::tick(&mut rt.state, over).0);
+    }
+
+    /// The small streams the handle brings back slide under the pointer: the second press of a
+    /// double one on the handle makes none of them large, joins none and hides none.
+    #[test]
+    fn a_double_click_on_the_fold_handle_only_brings_the_streams_back() {
+        fn watched(s: &mut App) {
+            watching_second(s);
+            s.chat_options.hidden = true;
+            s.server_mut().streaming.focused = Some("s1".into());
+            s.server_mut().streaming.strip = crate::streaming::Strip::Beside;
+            s.server_mut().streaming.others_hidden = true;
+        }
+        fn offered(s: &mut App) {
+            watching(s);
+            s.stream_view.hide_unjoined = false;
+            s.chat_options.hidden = true;
+            s.server_mut().streaming.strip = crate::streaming::Strip::Beside;
+            s.server_mut().streaming.others_hidden = true;
+        }
+        // One picture under the pointer, one offer, and the eye in the upper one's bar.
+        for (scene, large, small) in [
+            (watched as fn(&mut App), "s1", "s2"),
+            (offered, "s1", "s2"),
+            (multiview_folded_beside, "s2", "s1"),
+        ] {
+            let mut rt = runtime(scene, (1400.0, 900.0));
+            let (sender, mut commands) = tokio::sync::mpsc::channel(8);
+            rt.state.server_mut().session = Some(sender);
+            settle(&mut rt);
+            hover(&mut rt, &format!("tile-{large}"));
+            let [x, y, _, height] = rect(&rt, "fold-streams");
+            // On its inner side, where the stream comes to lie.
+            let (x, y) = (x + 4.0, y + height / 2.0);
+            let press = |rt: &mut Runtime<App>| {
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                for _ in 0..4 {
+                    rt.frame(1.0 / 60.0);
+                }
+            };
+            rt.pointer_move(x, y);
+            press(&mut rt);
+            // A hand is never quite still.
+            rt.pointer_move(x + 1.0, y);
+            press(&mut rt);
+            settle(&mut rt);
+            let under = rect(&rt, &format!("tile-{small}"));
+            assert!(under[0] < x && x < under[0] + under[2], "under the pointer");
+            assert!(under[1] < y && y < under[1] + under[3]);
+            let streaming = &rt.state.server().streaming;
+            assert!(!streaming.others_hidden);
+            assert!(!streaming.is_hidden(small), "the eye there wasn't meant");
+            assert_eq!(streaming.stage().unwrap().stream.id, large);
+            assert!(rt.state.ui.fullscreen.is_none());
+            assert!(commands.try_recv().is_err(), "not joined either");
+            // Elsewhere a press counts at once, and there once a double-click's time is over.
+            let (_, at) = rt.state.ui.streams_unfolded.expect("still that recent");
+            double_click_over(&mut rt);
+            assert!(rt.state.ui.streams_unfolded.is_none());
+            let elsewhere = (at.0 - 200.0, at.1);
+            rt.state.ui.streams_unfolded = Some((std::time::Instant::now(), elsewhere));
+            rt.pointer_move(x, y);
+            settle(&mut rt);
+            press(&mut rt);
+            settle(&mut rt);
+            let streaming = &rt.state.server().streaming;
+            let watched = matches!(
+                commands.try_recv(),
+                Ok(crate::client::Command::WatchStream(id)) if id == small
+            );
+            assert!(
+                watched
+                    || streaming.is_hidden(small)
+                    || streaming.focused.as_deref() == Some(small),
+                "what is under the pointer took it"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wheel_on_the_fold_handle_turns_the_stream_under_it() {
+        for scene in [
+            multiview_folded_beside as fn(&mut App),
+            multiview_fold_beside,
+        ] {
+            let mut rt = runtime(scene, (1600.0, 950.0));
+            rt.state.server_mut().streaming.set_volume("s2", 80);
+            settle(&mut rt);
+            let (x, y) = rt.find("fold-streams").unwrap();
+            rt.pointer_move(x, y);
+            rt.frame(1.0 / 60.0);
+            rt.wheel_event(rune::WheelEvent::new(0.0, 120.0).at(x, y));
+            settle(&mut rt);
+            assert_eq!(rt.state.server().streaming.volume("s2"), 85);
+        }
+    }
+
+    #[test]
+    fn the_fold_handle_glides_to_the_edge_as_one_element() {
+        let mut rt = runtime(multiview_fold_beside, (1600.0, 950.0));
+        settle(&mut rt);
+        glides(&mut rt, "fold-streams", "tile-s2");
+        assert!(rt.state.server().streaming.others_hidden);
+        let before = rect(&rt, "fold-streams")[0];
+        let (x, y) = rt.find("fold-streams").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (now, count) = drawn(&rt, "fold-streams");
+        let after = rect(&rt, "fold-streams")[0];
+        assert_eq!(count, 1);
+        assert!(after < now[0] && now[0] < before, "on its way back in");
+    }
+
+    /// The grid has no large stream to leave alone, and a dragged stream may be dropped there.
+    #[test]
+    fn the_fold_handle_is_only_there_when_it_can_be_used() {
+        let mut rt = runtime(multiview_three, (1600.0, 950.0));
+        settle(&mut rt);
+        hover(&mut rt, "tile-s2");
+        assert!(rt.find("fold-streams").is_none(), "not in the grid");
+
+        let mut rt = runtime(multiview_three_beside, (1600.0, 950.0));
+        settle(&mut rt);
+        hover(&mut rt, "tile-s1");
+        assert!(rt.find("fold-streams").is_some(), "over a small one too");
+        let (x, y) = rt.find("tile-s1").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x - 60.0, y);
+        settle(&mut rt);
+        assert!(rt.state.ui.tile_drag.is_some());
+        assert!(rt.find("fold-streams").is_none(), "not during a drag");
+        rt.pointer_up(x - 60.0, y);
+    }
+
+    /// Whatever the chat covers, in every size of window and chat, the handle isn't under it,
+    /// nor under the toolbar of full screen.
+    #[test]
+    fn nothing_covers_the_fold_handle_in_a_small_window() {
+        nothing_covers_the_fold_handle((1000.0, 640.0));
+    }
+
+    #[test]
+    fn nothing_covers_the_fold_handle_on_a_laptop() {
+        nothing_covers_the_fold_handle((1280.0, 720.0));
+    }
+
+    #[test]
+    fn nothing_covers_the_fold_handle_on_a_large_screen() {
+        nothing_covers_the_fold_handle((1920.0, 1080.0));
+    }
+
+    fn nothing_covers_the_fold_handle(size: (f32, f32)) {
+        use crate::streaming::Strip;
+        let mut cases = Vec::new();
+        for tall in [None, Some(420), Some(636), Some(5000)] {
+            for strip in [Strip::Beside, Strip::Below] {
+                for (folded, full) in [(false, false), (true, false), (false, true)] {
+                    cases.push((size, tall, strip, folded, full));
+                }
+            }
+        }
+        for case @ (size, tall, strip, folded, full) in cases {
+            let mut app = App::with_devices(crate::audio::Devices::default(), None);
+            // One of four put away, so that full screen's toolbar is at its widest.
+            multiview_hidden_one(&mut app);
+            app.ui.streams_hover = true;
+            app.chat_options.hidden = false;
+            app.chat_height = tall;
+            app.server_mut().streaming.strip = strip;
+            app.server_mut().streaming.others_hidden = folded;
+            if full {
+                app.ui.fullscreen = Some(app.server().streaming.arrangement());
+                app.ui.window_fullscreen = true;
+            }
+            let mut rt = Runtime::new(app, super::super::view, size, Env::new(true, 2.0));
+            settle(&mut rt);
+            let handle = rect(&rt, "fold-streams");
+            let apart = |other: [f32; 4]| {
+                (0..2).any(|side| {
+                    handle[side] + handle[side + 2] <= other[side] + 0.5
+                        || other[side] + other[side + 2] <= handle[side] + 0.5
+                })
+            };
+            let chat = rect(&rt, "chat");
+            assert!(apart(chat), "{case:?}: {handle:?} under {chat:?}");
+            if full {
+                let voice = rect(&rt, "voice-buttons");
+                let tools = rect(&rt, "streams-tools");
+                assert!(apart(voice) && apart(tools), "{case:?}: {handle:?}");
+            }
+            let pane = rect(&rt, "main-pane");
+            let inside = (0..2).all(|side| {
+                handle[side] >= pane[side] - 0.5
+                    && handle[side] + handle[side + 2] <= pane[side] + pane[side + 2] + 0.5
+            });
+            assert!(inside, "{case:?}: {handle:?} in {pane:?}");
+        }
+    }
+
+    /// A row of chips under the streams makes their room smaller, not the chat taller.
+    #[test]
+    fn the_fold_handle_stays_on_its_line_over_a_row_of_offers() {
+        let mut app = App::with_devices(crate::audio::Devices::default(), None);
+        multiview_fold_beside(&mut app);
+        app.stream_view.hide_unjoined = true;
+        let mut offer = app.server().streaming.watching[0].stream.clone();
+        offer.id = "s9".into();
+        app.server_mut().streaming.catalog.push(offer);
+        app.chat_options.hidden = false;
+        app.chat_height = Some(640);
+        let mut rt = Runtime::new(
+            app,
+            super::super::view,
+            (1280.0, 800.0),
+            Env::new(true, 2.0),
+        );
+        settle(&mut rt);
+        assert!(rt.find("also-live").is_some());
+        let (large, small) = (rect(&rt, "tile-s2"), rect(&rt, "tile-s1"));
+        let handle = rect(&rt, "fold-streams");
+        let middle = handle[0] + handle[2] / 2.0;
+        assert!(large[0] + large[2] < middle && middle < small[0]);
+        assert!(handle[1] + handle[3] <= rect(&rt, "chat")[1]);
+    }
+
+    #[test]
+    fn several_hidden_streams_come_back_from_a_list() {
+        let mut rt = runtime(multiview_hidden_menu, (1600.0, 950.0));
+        settle(&mut rt);
+        click(&mut rt, "show-s3");
+        settle(&mut rt);
+        assert!(rt.find("tile-s3").is_some() && rt.find("tile-s4").is_none());
+        assert!(rt.state.ui.stream_menu.is_none());
+        click(&mut rt, "show-hidden");
+        settle(&mut rt);
+        assert!(rt.find("tile-s4").is_some());
+    }
+
+    #[test]
+    fn servers_have_colours_of_their_own() {
+        use super::super::rail::server_colour;
+        let mut rt = runtime(servers_eight, (1280.0, 800.0));
+        settle(&mut rt);
+        let s = &rt.state;
+        let addresses: Vec<_> = s.sessions.iter().map(|s| s.address.clone()).collect();
+        let colours: Vec<_> = addresses
+            .iter()
+            .map(|address| format!("{:?}", server_colour(s, address)))
+            .collect();
+        let different: std::collections::BTreeSet<_> = colours.iter().collect();
+        assert_eq!(different.len(), addresses.len());
+    }
+
     #[test]
     fn a_tile_shows_the_server_state_without_a_fake_list() {
         assert_eq!(initials("Raid Night"), "RN");
         assert_eq!(initials("Zirkumflex"), "ZI");
         assert_eq!(initials("ts.example.org"), "TE");
         assert_eq!(initials(""), "");
-        assert_eq!(tile_colour("Raid Night"), tile_colour("Raid Night"));
     }
 
     #[test]
@@ -7405,7 +8149,7 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.ui.rail_menu.map(|(open, _)| open), Some(id));
         assert_eq!(rt.state.active, active, "right-clicking doesn't switch");
-        click(&mut rt, "rail-menu-item1");
+        click(&mut rt, "rail-menu-disconnect");
         assert!(rt.state.ui.rail_menu.is_none());
         assert!(rt.state.session(id).is_none_or(|session| session.stopping));
     }
@@ -7835,6 +8579,41 @@ mod tests {
         );
     }
 
+    /// The list opens over the dialog, a pick changes this server alone, and Escape closes the
+    /// list before the dialog.
+    #[test]
+    fn an_identity_is_picked_in_the_server_dialog() {
+        let mut rt = runtime(server_edit_identity, (1280.0, 800.0));
+        settle(&mut rt);
+        click(&mut rt, "server-identity-trigger");
+        assert_eq!(rt.state.ui.open, Some("server-identity"));
+        key(&mut rt, rune::Key::Escape, false);
+        assert_eq!(rt.state.ui.open, None);
+        assert!(rt.state.server_editor.is_some(), "the dialog stays");
+        click(&mut rt, "server-identity-trigger");
+        click(&mut rt, "option2");
+        assert_eq!(
+            rt.state.server_editor.as_ref().unwrap().identity,
+            "b".repeat(40)
+        );
+        assert_eq!(rt.state.servers[0].identity, "a".repeat(40), "not yet");
+        click(&mut rt, "submit-server");
+        assert_eq!(rt.state.servers[0].identity, "b".repeat(40));
+        assert!(rt.state.servers[1].identity.is_empty());
+    }
+
+    /// An identity a saved server connects with can't be removed from under it.
+    #[test]
+    fn only_an_unused_identity_is_removed_and_on_the_second_press() {
+        let mut rt = runtime(settings_identities, (1280.0, 1000.0));
+        settle(&mut rt);
+        let remove = |id: &str| format!("remove-identity-{}", id.repeat(40));
+        click(&mut rt, &remove("a"));
+        assert_eq!(rt.state.identities.removing, None);
+        click(&mut rt, &remove("b"));
+        assert_eq!(rt.state.identities.removing, Some("b".repeat(40)));
+    }
+
     #[test]
     fn the_identity_is_linked_through_the_server() {
         use crate::monster::{Answer, Effect, api};
@@ -7842,25 +8621,28 @@ mod tests {
         settle(&mut rt);
         click(&mut rt, "monster-link-identity-0");
         settle(&mut rt);
-        assert_eq!(rt.state.monster.sent, [Effect::Link]);
+        assert_eq!(rt.state.monster.sent, [Effect::Link(SCENE_UID.into())]);
         assert!(
             rt.find("monster-linked-0").is_none(),
             "not until it answers"
         );
         deliver(
             &mut rt,
-            crate::Message::MonsterAnswer(Answer::Linked(Ok(api::Me {
-                id: 1,
-                name: "Sam".into(),
-                email: SCENE_EMAIL.into(),
-                hidden: false,
-                imported: true,
-                identities: vec![api::LinkedIdentity {
-                    uid: SCENE_UID.into(),
-                    source: "Flexspeak".into(),
-                    linked_at: 1,
-                }],
-            }))),
+            crate::Message::MonsterAnswer(Answer::Linked(
+                SCENE_UID.into(),
+                Ok(api::Me {
+                    id: 1,
+                    name: "Sam".into(),
+                    email: SCENE_EMAIL.into(),
+                    hidden: false,
+                    imported: true,
+                    identities: vec![api::LinkedIdentity {
+                        uid: SCENE_UID.into(),
+                        source: "Flexspeak".into(),
+                        linked_at: 1,
+                    }],
+                }),
+            )),
         );
         settle(&mut rt);
         assert!(rt.find("monster-linked-0").is_some());
@@ -9266,27 +10048,20 @@ mod tests {
         });
         settle(&mut rt);
         assert!(rt.find("notice-mic-on").is_none());
-        // Nor where the server doesn't let you talk. Until it has heard that you unmuted it
-        // doesn't either, and that is no reason to hold the notice back.
-        for (heard, shown) in [(false, true), (true, false)] {
+        // Nor where the channel doesn't let you talk.
+        for silenced in [false, true] {
             rt.update(move |s, _| {
                 microphone_on(s);
                 s.transmission.mode = crate::transmission::Mode::VoiceActivation;
-                let state = &mut s.server_mut().state;
-                state.can_talk = false;
-                let own = state
-                    .current
-                    .as_mut()
-                    .and_then(|channel| channel.members.iter_mut().find(|member| member.is_self));
-                own.expect("you are in the channel").mic_muted = !heard;
+                s.server_mut().state.silenced = silenced;
             });
             settle(&mut rt);
-            assert_eq!(rt.find("notice-mic-on").is_some(), shown);
+            assert_eq!(rt.find("notice-mic-on").is_some(), !silenced);
         }
         // Turned off from the notice itself, it goes and the microphone stays as it is.
         rt.update(|s, _| {
             microphone_on(s);
-            s.server_mut().state.can_talk = true;
+            s.server_mut().state.silenced = false;
         });
         settle(&mut rt);
         click(&mut rt, "notice-mic-on-never");
@@ -9309,7 +10084,11 @@ mod tests {
     fn the_push_to_talk_key_only_talks_and_does_not_press_the_button_used_last() {
         let mut rt = runtime(settings_chat, (1100.0, 1900.0));
         rt.hooks.on_key_capture = Some(crate::ui::on_key_capture);
-        rt.state.server_mut().connected = true;
+        // The server on screen may be on its way while another one hears you.
+        let shown = add_session(&mut rt.state, "One", "one.example");
+        let other = add_session(&mut rt.state, "Two", "two.example");
+        rt.state.activate(Some(shown));
+        rt.state.session_mut(other).unwrap().connected = true;
         rt.state.transmission.mode = crate::transmission::Mode::PushToTalk;
         rt.state.keybinds.push_to_talk = "Space".into();
         settle(&mut rt);
@@ -10540,8 +11319,8 @@ mod tests {
         let (x, y) = rt.find("stage").unwrap();
         rt.pointer_move(x + 5.0, y);
         settle(&mut rt);
-        // The tab at the picture's foot brings the others back, and the layouts with them.
-        click(&mut rt, "show-others");
+        // The handle over the picture's bar brings the others back, and the layouts with them.
+        click(&mut rt, "fold-streams");
         click(&mut rt, "layout-grid");
         key(&mut rt, rune::Key::Escape, false);
         settle(&mut rt);
@@ -10872,7 +11651,8 @@ mod tests {
             watches
         };
         assert_eq!(asked(&mut rt, x + 12.0, y + 12.0), 1, "in its corner");
-        assert_eq!(asked(&mut rt, x + width - 12.0, y + height - 12.0), 1);
+        assert_eq!(asked(&mut rt, x + width - 12.0, y + 12.0), 1);
+        assert_eq!(asked(&mut rt, x + 12.0, y + height - 12.0), 1);
         let (button_x, button_y) = rt.find("watch-s2").unwrap();
         assert_eq!(asked(&mut rt, button_x, button_y), 1, "once on the button");
         assert!(rt.state.ui.stream_menu.is_none());

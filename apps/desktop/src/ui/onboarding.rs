@@ -7,7 +7,8 @@ use super::icons;
 use super::settings;
 use super::theme::{Theme, motion, size, ty};
 use super::widgets::{
-    Variant, big_button, button, card, error_text, faint, field, muted, scroll_page, title,
+    Variant, big_button, button, card, error_text, faint, field, form_row, muted, scroll_page,
+    title,
 };
 use crate::{App, Message, onboarding::Step};
 
@@ -22,7 +23,8 @@ fn ts6_offer(s: &App, t: &Theme) -> Option<El> {
     } else {
         (
             "TeamSpeak 6 found on this computer",
-            "Brings over your name, servers, audio devices and talk mode, but no passwords.",
+            "Brings over your name, identities, servers, audio devices and talk mode, but no \
+             passwords.",
         )
     };
     let mut line = row().w_full().gap(12.0).center_y().child(
@@ -349,6 +351,18 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>, 
                     Some(Message::SetupNext),
                 )
                 .help("Kept only until you quit"),
+            )
+            .children(
+                settings::identity_field(
+                    s,
+                    t,
+                    k,
+                    &s.identity_in_setup(),
+                    true,
+                    size::FORM_CONTROL,
+                    layer,
+                )
+                .map(|field| form_row(t, "Identity", Some(settings::IDENTITY_HELP), field).px(0.0)),
             )
             .children(ts6_servers(s, t)),
         Step::Permissions => settings::permissions(s, t),

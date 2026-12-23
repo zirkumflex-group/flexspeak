@@ -663,7 +663,9 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 vec![button(
                     t,
                     "monster-enter",
-                    if in_setup {
+                    if s.monster.identities_asked {
+                        "Done"
+                    } else if in_setup {
                         "Continue"
                     } else {
                         "Open My Collection"
@@ -694,7 +696,9 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 let enter = button(
                     t,
                     "monster-enter",
-                    if none_linked {
+                    if s.monster.identities_asked {
+                        "Done"
+                    } else if none_linked {
                         "Skip for Now"
                     } else {
                         "Continue"
@@ -712,7 +716,14 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
             };
             vec![
                 gate_mark(t, &icons::LINK),
-                title(t, "Link Your TeamSpeak Identity"),
+                title(
+                    t,
+                    if found.len() > 1 {
+                        "Link Your TeamSpeak Identities"
+                    } else {
+                        "Link Your TeamSpeak Identity"
+                    },
+                ),
                 muted(
                     t,
                     "Optional. It lets people you share a server with find your collection. The \
@@ -739,7 +750,8 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
         card.self_center().mt(24.0)
     };
     card.gap(20.0)
-        .child(gate_steps(t, gate.step()))
+        // Opened from the page it stands alone; there is no sign-in to be a step of.
+        .children((!tracker.identities_asked).then(|| gate_steps(t, gate.step())))
         .child(
             col()
                 .w_full()
@@ -750,7 +762,7 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 .border(1.0, t.hairline)
                 .children(form),
         )
-        .children((!in_setup).then(|| {
+        .children((!in_setup && !tracker.identities_asked).then(|| {
             faint(
                 t,
                 "Only this page needs an account. The rest of Flexspeak works without one.",
@@ -823,6 +835,18 @@ fn tabs(s: &App, t: &Theme, section: Section) -> El {
                 .children(sync_status(s).map(|line| faint(t, line).key("monster-sync-status")))
                 .child(icon(&icons::USER, 14.0).color(t.faint).a11y_hidden())
                 .child(faint(t, me.email.clone()).truncate())
+                // Signing in offers them once; this is for one brought over since.
+                .children((!s.identities.kept.is_empty()).then(|| {
+                    button(
+                        t,
+                        "monster-identities-open",
+                        "Identities",
+                        None,
+                        Variant::Ghost,
+                        Some(Message::Monster(Action::Identities)),
+                    )
+                    .help("Link your TeamSpeak identities to this account")
+                }))
                 .child(flush_end(button(
                     t,
                     "monster-sign-out",

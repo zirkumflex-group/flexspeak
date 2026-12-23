@@ -465,13 +465,6 @@ pub struct AudioEngine {
     monitor: VecDeque<f32>,
     /// Notification sounds still to play, mixed over voice even while deafened.
     chimes: Chimes,
-    encoder: Encoder,
-    pub codec: CodecType,
-    /// The channel's voice quality, 0 to 10.
-    quality: usize,
-    recovery: Recovery,
-    /// Whether the encoder is set to send recovery data.
-    pub recovering: bool,
     output_target: usize,
     pub description: String,
     /// Voice levels since the hub last read them.
@@ -649,8 +642,6 @@ impl AudioEngine {
         output_target: usize,
         description: String,
     ) -> Result<Self> {
-        let mut encoder = Encoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)?;
-        encoder.set_bitrate(Bitrate::BitsPerSecond(32_768))?;
         // The microphone is processed from the start; only sending waits for `set_capture`.
         capture.clear(true);
         let mut processor = processor;
@@ -682,11 +673,6 @@ impl AudioEngine {
             pcm: Processed::default(),
             monitor: VecDeque::new(),
             chimes: Chimes::default(),
-            encoder,
-            codec: CodecType::OpusVoice,
-            quality: 7,
-            recovery: Recovery::default(),
-            recovering: false,
             output_target,
             description,
             levels: Default::default(),
@@ -729,76 +715,19 @@ impl AudioEngine {
         Ok(())
     }
 
-    /// Empties the microphone pipeline: the worker fell too far behind it, or what comes now is
-    /// for another `listener`, who must hear nothing said before. The processor stays either
-    /// way, with what it has learned about the room and the voice.
-    fn reset_capture(&mut self, listener: bool) -> Result<()> {
+    /// Empties the microphone pipeline, as the worker fell too far behind it. The processor stays,
+    /// with what it has learned about the room and the voice.
+    fn reset_capture(&mut self) -> Result<()> {
         self.capture.clear(true);
         self.input_rate.reset();
         self.input_clock = ResampleClock::default();
         self.input_len = 0;
         self.input_at = None;
-        if listener {
-            self.processor.forget();
-        } else {
-            self.processor.clear();
-        }
+        self.processor.clear();
         if let Some(reference) = &mut self.reference {
             reference.reset();
         }
         self.reset_sending()
-    }
-
-    pub fn set_codec(&mut self, codec: CodecType, quality: u8) -> Result<()> {
-        let quality = quality.min(10) as usize;
-        let bitrate = match codec {
-            CodecType::OpusVoice => [
-                4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 36864, 40960, 45056,
-            ][quality],
-            CodecType::OpusMusic => [
-                7200, 14400, 21600, 28800, 36000, 43200, 50400, 57600, 64800, 72000, 79200,
-            ][quality],
-            _ => bail!(
-                "This prototype supports Opus channels only. Select an Opus Voice or Opus Music channel."
-            ),
-        };
-        let application = if codec == CodecType::OpusMusic {
-            Application::Audio
-        } else {
-            Application::Voip
-        };
-        if self.encoder.application()? != application {
-            // Opus takes another application only before its first frame, so what was being said
-            // ends here and goes on as a new utterance.
-            self.packet_boundary.end();
-            self.encoder.reset_state()?;
-            self.encoder.set_application(application)?;
-        }
-        self.encoder.set_bitrate(Bitrate::BitsPerSecond(bitrate))?;
-        self.codec = codec;
-        self.quality = quality;
-        tracing::info!(?codec, quality, bitrate, "voice codec");
-        self.set_recovery()
-    }
-
-    /// Takes how much of your voice the server says it is losing, in percent, when it says so.
-    pub fn set_loss(&mut self, percent: Option<f32>, now: Instant) -> Result<()> {
-        self.recovery.update(percent, now);
-        self.set_recovery()
-    }
-
-    /// Turns the encoder's recovery data on or off, where the codec carries it at all.
-    fn set_recovery(&mut self) -> Result<()> {
-        let wanted = self.recovery.on
-            && self.codec == CodecType::OpusVoice
-            && self.quality >= Recovery::QUALITY;
-        if wanted != std::mem::replace(&mut self.recovering, wanted) {
-            self.encoder.set_inband_fec(wanted)?;
-            self.encoder
-                .set_packet_loss_perc(if wanted { Recovery::EXPECTED } else { 0 })?;
-            tracing::info!(on = wanted, "voice recovery data");
-        }
-        Ok(())
     }
 
     /// Remembers every few seconds what automatic gain has settled at, for the next time this
@@ -812,16 +741,6 @@ impl AudioEngine {
                 audio_processing::GAINS.note(&self.microphone, db);
             }
         }
-    }
-
-    /// Ends any utterance in progress and clears the microphone pipeline, so nothing spoken to
-    /// one server reaches another. Returns the packets that close that utterance.
-    pub fn end_utterance(&mut self) -> Result<Vec<Vec<u8>>> {
-        self.set_capture(false)?;
-        self.reset_capture(true)?;
-        let mut packets = Vec::new();
-        self.packet_boundary.flush(&mut packets);
-        Ok(packets)
     }
 
     /// Plays a short sound over the voices, after any sound already going unless it is urgent.
@@ -901,13 +820,10 @@ impl AudioEngine {
             })
     }
 
-    /// Codec work and resampling happen on the worker, never in an OS audio callback. `mix` adds
-    /// whatever should be heard into each stereo block.
-    pub fn tick(
-        &mut self,
-        loopback: bool,
-        mut mix: impl FnMut(&mut [f32]),
-    ) -> Result<Vec<Vec<u8>>> {
+    /// Resampling and processing happen on the worker, never in an OS audio callback. `mix` adds
+    /// whatever should be heard into each stereo block. What you said comes back for the servers
+    /// that hear you, each with a [`VoiceEncoder`] of its own.
+    pub fn tick(&mut self, loopback: bool, mut mix: impl FnMut(&mut [f32])) -> Result<Vec<Spoken>> {
         let _trace = profiler::scope(Category::AudioProcessing, "audio.process");
         if let Some(error) = self.errors.pop() {
             bail!("Audio device failed: {error}");
@@ -937,7 +853,7 @@ impl AudioEngine {
             );
         }
         if causes & Discontinuity::PILED_UP != 0 {
-            self.reset_capture(false)?;
+            self.reset_capture()?;
         } else if causes != 0
             && let Some(reference) = &mut self.reference
         {
@@ -949,8 +865,8 @@ impl AudioEngine {
         if let Some(reference) = &mut self.reference {
             reference.process(&mut self.processor)?;
         }
-        let mut packets = Vec::new();
-        self.packet_boundary.flush(&mut packets);
+        let mut spoken = Vec::new();
+        self.packet_boundary.flush(&mut spoken);
         for _ in 0..self.capture.samples.len() {
             let Some(sample) = self.capture.pop() else {
                 break;
@@ -1005,23 +921,19 @@ impl AudioEngine {
                         self.monitor.pop_front();
                     }
                 } else {
-                    if self.packet_boundary.begin(&mut packets) {
-                        self.encoder.reset_state()?;
-                    }
-                    let mut encoded = [0; 1275];
-                    let count = self.encoder.encode_float(&frame, &mut encoded)?;
-                    packets.push(encoded[..count].to_vec());
+                    self.packet_boundary.begin(&mut spoken);
+                    spoken.push(Spoken::Frame(Box::new(frame)));
                 }
             }
             if !self.voice_gate.active() {
                 self.packet_boundary.end();
-                self.packet_boundary.flush(&mut packets);
+                self.packet_boundary.flush(&mut spoken);
             }
         }
         if !self.transmitting() {
             self.packet_boundary.end();
         }
-        self.packet_boundary.flush(&mut packets);
+        self.packet_boundary.flush(&mut spoken);
         // Keep only ~20 ms of device audio queued, so stop/mute stays responsive.
         for _ in 0..4 {
             if self.playback.len() >= self.output_target {
@@ -1071,7 +983,7 @@ impl AudioEngine {
                     .push([left.clamp(-1.0, 1.0), right.clamp(-1.0, 1.0)]);
             }
         }
-        Ok(packets)
+        Ok(spoken)
     }
 }
 
@@ -1085,6 +997,114 @@ impl AudioEngine {
 
     pub fn drain_playback(&self) -> Vec<[f32; 2]> {
         std::iter::from_fn(|| self.playback.pop()).collect()
+    }
+}
+
+/// What the microphone has for everyone who hears you.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Spoken {
+    /// 20 ms of your voice.
+    Frame(Box<[f32; FRAME]>),
+    /// You stopped: muted, let go of the key, or paused.
+    End,
+}
+
+/// Your voice on its way to one server. Each has its own, since their channels differ in codec
+/// and quality, their connections in what gets lost, and you may be muted on one of them in the
+/// middle of a sentence.
+pub struct VoiceEncoder {
+    encoder: Encoder,
+    pub codec: CodecType,
+    /// The channel's voice quality, 0 to 10.
+    quality: usize,
+    recovery: Recovery,
+    /// Whether the encoder is set to send recovery data.
+    pub recovering: bool,
+    /// In the middle of an utterance.
+    talking: bool,
+}
+
+impl VoiceEncoder {
+    pub fn new() -> Result<Self> {
+        let mut encoder = Encoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)?;
+        encoder.set_bitrate(Bitrate::BitsPerSecond(32_768))?;
+        Ok(Self {
+            encoder,
+            codec: CodecType::OpusVoice,
+            quality: 7,
+            recovery: Recovery::default(),
+            recovering: false,
+            talking: false,
+        })
+    }
+
+    /// Takes the codec and quality of the channel you are in there. True when that ended what
+    /// was being said, which goes on as a new utterance.
+    pub fn set_codec(&mut self, codec: CodecType, quality: u8) -> Result<bool> {
+        let quality = quality.min(10) as usize;
+        let bitrate = match codec {
+            CodecType::OpusVoice => [
+                4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 36864, 40960, 45056,
+            ][quality],
+            CodecType::OpusMusic => [
+                7200, 14400, 21600, 28800, 36000, 43200, 50400, 57600, 64800, 72000, 79200,
+            ][quality],
+            _ => bail!(
+                "This prototype supports Opus channels only. Select an Opus Voice or Opus Music channel."
+            ),
+        };
+        let application = if codec == CodecType::OpusMusic {
+            Application::Audio
+        } else {
+            Application::Voip
+        };
+        let mut ended = false;
+        if self.encoder.application()? != application {
+            // Opus takes another application only before its first frame.
+            ended = self.end();
+            self.encoder.reset_state()?;
+            self.encoder.set_application(application)?;
+        }
+        self.encoder.set_bitrate(Bitrate::BitsPerSecond(bitrate))?;
+        self.codec = codec;
+        self.quality = quality;
+        self.set_recovery()?;
+        Ok(ended)
+    }
+
+    /// Takes how much of your voice the server says it is losing, in percent, when it says so.
+    pub fn set_loss(&mut self, percent: Option<f32>, now: Instant) -> Result<()> {
+        self.recovery.update(percent, now);
+        self.set_recovery()
+    }
+
+    /// Turns the encoder's recovery data on or off, where the codec carries it at all.
+    fn set_recovery(&mut self) -> Result<()> {
+        let wanted = self.recovery.on
+            && self.codec == CodecType::OpusVoice
+            && self.quality >= Recovery::QUALITY;
+        if wanted != std::mem::replace(&mut self.recovering, wanted) {
+            self.encoder.set_inband_fec(wanted)?;
+            self.encoder
+                .set_packet_loss_perc(if wanted { Recovery::EXPECTED } else { 0 })?;
+        }
+        Ok(())
+    }
+
+    /// 20 ms of your voice as a packet. The first of an utterance starts the encoder afresh, as
+    /// the listeners' decoders do.
+    pub fn encode(&mut self, frame: &[f32; FRAME]) -> Result<Vec<u8>> {
+        if !std::mem::replace(&mut self.talking, true) {
+            self.encoder.reset_state()?;
+        }
+        let mut encoded = [0; 1275];
+        let count = self.encoder.encode_float(frame, &mut encoded)?;
+        Ok(encoded[..count].to_vec())
+    }
+
+    /// Ends the utterance. True when one was under way, whose listeners are to be told.
+    pub fn end(&mut self) -> bool {
+        std::mem::take(&mut self.talking)
     }
 }
 
@@ -2366,18 +2386,15 @@ mod tests {
         // Unmuted, the same audio is sent and measured.
         engine.set_capture(true)?;
         speak(&mut engine);
-        let packets = engine.tick(false, |_| {})?;
-        assert!(
-            packets.iter().any(|packet| !packet.is_empty()),
-            "{packets:?}"
-        );
+        let spoken = engine.tick(false, |_| {})?;
+        assert!(spoken.iter().any(is_voice));
         assert!(engine.levels.mic.captured.samples() > 0);
         assert!(engine.levels.sent_frames > 0);
         // Muting again ends the utterance and stops sending at once.
         engine.set_capture(false)?;
         speak(&mut engine);
-        let packets = engine.tick(false, |_| {})?;
-        assert!(packets.iter().all(Vec::is_empty), "{packets:?}");
+        let spoken = engine.tick(false, |_| {})?;
+        assert!(!spoken.iter().any(is_voice));
         assert!(engine.capture.samples.is_empty());
         Ok(())
     }
@@ -2402,8 +2419,12 @@ mod tests {
         Ok(())
     }
 
-    /// 100 ms of a tone into the microphone, and the packets it makes.
-    fn hum(engine: &mut AudioEngine) -> Result<Vec<Vec<u8>>> {
+    fn is_voice(spoken: &Spoken) -> bool {
+        matches!(spoken, Spoken::Frame(_))
+    }
+
+    /// 100 ms of a tone into the microphone, and what comes out for the servers.
+    fn hum(engine: &mut AudioEngine) -> Result<Vec<Spoken>> {
         for i in 0..FRAME * 5 {
             let at = i as f32 / RATE as f32;
             engine.push_mic((at * 440.0 * std::f32::consts::TAU).sin() * 0.3);
@@ -2413,23 +2434,21 @@ mod tests {
 
     #[test]
     fn the_codec_changes_between_voice_and_music_while_you_speak() -> Result<()> {
-        let mut engine = AudioEngine::without_devices(crate::transmission::Settings::default())?;
-        engine.set_codec(CodecType::OpusVoice, 7)?;
-        engine.set_capture(true)?;
+        let frame = [0.1; FRAME];
+        let mut voice = VoiceEncoder::new()?;
+        assert!(!voice.set_codec(CodecType::OpusVoice, 7)?);
+        assert!(!voice.end(), "nothing was said yet");
         for codec in [CodecType::OpusMusic, CodecType::OpusVoice] {
-            let packets = hum(&mut engine)?;
-            assert!(packets.iter().any(|packet| !packet.is_empty()));
-            engine.set_codec(codec, 7)?;
-            assert_eq!(engine.codec, codec);
+            assert!(!voice.encode(&frame)?.is_empty());
             // What was being said ends, and goes on as a new utterance.
-            let packets = hum(&mut engine)?;
-            assert!(packets[0].is_empty(), "{packets:?}");
-            assert!(packets[1..].iter().all(|packet| !packet.is_empty()));
+            assert!(voice.set_codec(codec, 7)?);
+            assert_eq!(voice.codec, codec);
+            assert!(!voice.end());
+            assert!(!voice.encode(&frame)?.is_empty());
         }
         // Another quality of the same codec interrupts nothing.
-        engine.set_codec(CodecType::OpusVoice, 10)?;
-        let packets = hum(&mut engine)?;
-        assert!(packets.iter().all(|packet| !packet.is_empty()));
+        assert!(!voice.set_codec(CodecType::OpusVoice, 10)?);
+        assert!(voice.end());
         Ok(())
     }
 
@@ -2437,38 +2456,38 @@ mod tests {
     fn recovery_data_goes_out_only_while_your_packets_get_lost() -> Result<()> {
         let start = Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
-        let mut engine = AudioEngine::without_devices(crate::transmission::Settings::default())?;
-        engine.set_codec(CodecType::OpusVoice, 7)?;
-        let sent = |engine: &AudioEngine| {
-            let expected = engine.encoder.packet_loss_perc().unwrap();
-            assert_eq!(engine.encoder.inband_fec().unwrap(), expected > 0);
+        let mut voice = VoiceEncoder::new()?;
+        voice.set_codec(CodecType::OpusVoice, 7)?;
+        let sent = |voice: &VoiceEncoder| {
+            let expected = voice.encoder.packet_loss_perc().unwrap();
+            assert_eq!(voice.encoder.inband_fec().unwrap(), expected > 0);
             expected
         };
         for loss in [None, Some(0.0), Some(1.0)] {
-            engine.set_loss(loss, at(0))?;
-            assert_eq!(sent(&engine), 0);
+            voice.set_loss(loss, at(0))?;
+            assert_eq!(sent(&voice), 0);
         }
-        engine.set_loss(Some(3.0), at(1))?;
-        assert_eq!(sent(&engine), 10);
+        voice.set_loss(Some(3.0), at(1))?;
+        assert_eq!(sent(&voice), 10);
         // The figure going missing changes nothing, a clean minute does, and loss in between
         // starts that minute over.
-        engine.set_loss(None, at(100))?;
-        engine.set_loss(Some(0.0), at(101))?;
-        engine.set_loss(Some(0.0), at(160))?;
-        assert_eq!(sent(&engine), 10);
-        engine.set_loss(Some(2.0), at(160))?;
-        engine.set_loss(Some(0.0), at(161))?;
-        engine.set_loss(Some(0.0), at(220))?;
-        assert_eq!(sent(&engine), 10);
+        voice.set_loss(None, at(100))?;
+        voice.set_loss(Some(0.0), at(101))?;
+        voice.set_loss(Some(0.0), at(160))?;
+        assert_eq!(sent(&voice), 10);
+        voice.set_loss(Some(2.0), at(160))?;
+        voice.set_loss(Some(0.0), at(161))?;
+        voice.set_loss(Some(0.0), at(220))?;
+        assert_eq!(sent(&voice), 10);
         // It would switch music to speech coding, and dull a low quality.
-        engine.set_codec(CodecType::OpusMusic, 7)?;
-        assert_eq!(sent(&engine), 0);
-        engine.set_codec(CodecType::OpusVoice, 5)?;
-        assert_eq!(sent(&engine), 0);
-        engine.set_codec(CodecType::OpusVoice, 6)?;
-        assert_eq!(sent(&engine), 10);
-        engine.set_loss(Some(0.0), at(221))?;
-        assert_eq!(sent(&engine), 0);
+        voice.set_codec(CodecType::OpusMusic, 7)?;
+        assert_eq!(sent(&voice), 0);
+        voice.set_codec(CodecType::OpusVoice, 5)?;
+        assert_eq!(sent(&voice), 0);
+        voice.set_codec(CodecType::OpusVoice, 6)?;
+        assert_eq!(sent(&voice), 10);
+        voice.set_loss(Some(0.0), at(221))?;
+        assert_eq!(sent(&voice), 0);
         Ok(())
     }
 
@@ -2505,16 +2524,16 @@ mod tests {
                 (Discontinuity::ECHO_PILED_UP, false),
                 (Discontinuity::PILED_UP, true),
             ] {
-                assert!(hum(&mut engine)?.iter().any(|packet| !packet.is_empty()));
+                assert!(hum(&mut engine)?.iter().any(is_voice));
                 engine.capture.discontinuity.set(cause);
-                let packets = hum(&mut engine)?;
+                let spoken = hum(&mut engine)?;
                 assert_eq!(
-                    packets.iter().any(Vec::is_empty),
+                    spoken.contains(&Spoken::End),
                     ends,
-                    "echo {echo_cancellation}, cause {cause}: {packets:?}"
+                    "echo {echo_cancellation}, cause {cause}"
                 );
                 // What was queued is only dropped when it had piled up.
-                assert_eq!(packets.len() >= 5, !ends, "{packets:?}");
+                assert_eq!(spoken.len() >= 5, !ends, "{}", spoken.len());
             }
         }
         Ok(())

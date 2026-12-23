@@ -1,9 +1,10 @@
 //! Flexspeak's icon in the Windows notification area or the macOS menu bar, as TeamSpeak has
 //! one: a ring while your microphone is open that lights up while you talk, a struck
-//! microphone while muted and struck headphones while deafened. It follows the server on
-//! screen, the one your microphone goes to, and shows the app's badge when that one isn't
-//! connected. A dot on it says that messages for you came in while the window was away, on
-//! whichever server. A click brings the window forward; the menu mutes, deafens, shows or quits.
+//! microphone while muted and struck headphones while deafened, or the app's badge while no
+//! server is connected. It stands for every server you are on: the ring shows as long as one of
+//! them can hear you. A dot on it says that messages for you came in while the window was away,
+//! on whichever server. A click brings the window forward; the menu mutes and deafens on every
+//! server, disconnects the one on screen, shows or quits.
 //!
 //! Windows uses Rune's own tray. macOS stays on the `tray-icon` crate: Rune's tray opens its
 //! menu on a secondary click there, where a menu bar item opens on any click. Linux has none
@@ -58,8 +59,11 @@ impl State {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
     pub state: State,
-    /// The server on screen; empty while it isn't connected.
+    /// The servers that hear you, or all you are on while none does; empty while there is none.
     pub server: String,
+    /// The server on screen, which Disconnect leaves, where there are others.
+    pub leaves: Option<String>,
+    /// On every server, as the items switch them all.
     pub muted: bool,
     pub deafened: bool,
     /// Messages for you that came since the window was last in front.
@@ -85,6 +89,18 @@ impl Status {
             text.extend(self.server.chars().take(60));
         }
         text
+    }
+
+    /// The menu's item that leaves a server. It says which where there are several.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn disconnect(&self) -> String {
+        match &self.leaves {
+            Some(server) => {
+                let server: String = server.chars().take(40).collect();
+                format!("Disconnect From {server}")
+            }
+            None => "Disconnect".into(),
+        }
     }
 
     /// The parts the icon shows.
@@ -324,7 +340,7 @@ mod native {
         vec![
             TrayItem::check("mute", "Mute Microphone", status.muted).enabled(connected),
             TrayItem::check("deafen", "Deafen", status.deafened).enabled(connected),
-            TrayItem::action("disconnect", "Disconnect").enabled(connected),
+            TrayItem::action("disconnect", status.disconnect()).enabled(connected),
             TrayItem::Separator,
             TrayItem::action("show", "Show Flexspeak"),
             TrayItem::action("quit", "Quit Flexspeak"),
@@ -614,6 +630,7 @@ mod tests {
         let mut status = Status {
             state: State::Muted,
             server: "ts.zirkumflex.io".into(),
+            leaves: None,
             muted: true,
             deafened: false,
             unread: 0,
@@ -634,6 +651,7 @@ mod tests {
         let offline = Status {
             state: State::Offline,
             server: String::new(),
+            leaves: None,
             muted: true,
             deafened: false,
             unread: 0,
@@ -693,6 +711,7 @@ mod tests {
         let mut status = Status {
             state: State::Muted,
             server: "ts.zirkumflex.io".into(),
+            leaves: None,
             muted: true,
             deafened: false,
             unread: 0,
@@ -735,6 +754,7 @@ mod tests {
         let status = Status {
             state: State::Open,
             server: "ts.zirkumflex.io".into(),
+            leaves: None,
             muted: false,
             deafened: false,
             unread: 0,

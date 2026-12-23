@@ -18,6 +18,7 @@ mod diagnostics;
 mod folder_zip;
 mod hub;
 mod icons;
+mod identities;
 mod install;
 mod leveler;
 mod memory;
@@ -225,7 +226,11 @@ struct App {
     audio_processing: audio_processing::Settings,
     transmission: transmission::Settings,
     ptt: Arc<AtomicBool>,
-    transmitting: bool,
+    /// The servers the mute key muted, all at once, while it is still in charge of them: pressed
+    /// again it opens these, and none you muted by hand. Muting any by hand ends that.
+    muted_by_key: Vec<hub::SessionId>,
+    /// The same for the deafen key.
+    deafened_by_key: Vec<hub::SessionId>,
     channel_health_visible: Arc<AtomicBool>,
     subscribe_all: Arc<AtomicBool>,
     /// Settings > Server > Hide system clients, as the connections read it. Saved straight
@@ -329,6 +334,14 @@ struct App {
     output: Option<audio::DeviceChoice>,
     /// Saved servers. Adding, editing or removing one saves the list straight away.
     servers: Vec<settings::Server>,
+    /// The TeamSpeak identities brought over, for saved servers to connect with.
+    identities: identities::Identities,
+    /// The one chosen on setup's Server step: for which saved server, or `None` for one that is
+    /// new, and which identity.
+    setup_identity: Option<(Option<String>, String)>,
+    /// The one TeamSpeak uses where no other is chosen, after an import in setup: for the
+    /// servers setup adds.
+    setup_usual: Option<String>,
     /// Server passwords by address, kept until the app quits and never saved.
     server_passwords: HashMap<String, String>,
     /// The Add or Edit Server dialog, while it is open.
@@ -349,7 +362,8 @@ struct App {
     close_prompt: bool,
     close_remember: bool,
     /// Disconnect asked first, because you were sharing live.
-    disconnect_prompt: bool,
+    /// The server to leave once you say yes, since you share there.
+    disconnect_prompt: Option<hub::SessionId>,
     /// The window has the system's focus; false while another app is in front or it is minimized.
     window_focused: bool,
     /// The window is hidden in the tray.
@@ -390,8 +404,8 @@ struct App {
     /// Files sent in chat, on every server: their previews, downloads and the picture open
     /// full size.
     previews: chat_preview::Previews,
-    /// The public key of the identity Flexspeak connects with, read once to tell whether the
-    /// account has it linked; `Some(None)` when it couldn't be read.
+    /// The public key of Flexspeak's own identity, read once to tell whether the account has it
+    /// linked; `Some(None)` when it couldn't be read.
     own_key: Option<Option<tsproto_types::crypto::EccKeyPubP256>>,
     /// What shared channel history asked of the backend, for tests, which run nothing.
     #[cfg(test)]
@@ -447,16 +461,23 @@ struct App {
     auto_connect_checked: bool,
     /// Every server connected or connecting, oldest first.
     sessions: Vec<ServerSession>,
-    /// The server the window shows and the microphone goes to.
+    /// The server the window shows. The microphone goes to every one you are unmuted on.
     active: Option<hub::SessionId>,
     /// Stands in for the active server while there is none: the saved-server page and setup.
     home: ServerSession,
     next_session: u64,
+    /// How often the server on screen has changed, for [`ServerSession::shown`].
+    switches: u64,
+    /// Servers connect at launch and you haven't chosen one to look at: one that is up may
+    /// take the place of one that can't be reached.
+    settling: bool,
 }
 
 /// One server you're connected to, or connecting to, and what the window shows for it.
 struct ServerSession {
     log: server_log::Log,
+    /// The public key of the identity you are here with; `None` for Flexspeak's own.
+    identity: Option<tsproto_types::crypto::EccKeyPubP256>,
     /// The connection dropped and is coming back.
     reconnecting: bool,
     /// Why it isn't back yet and when it is next tried, once the client has said.
@@ -465,9 +486,16 @@ struct ServerSession {
     refusal: Option<client::Refusal>,
     /// The first list of streams after joining shows who was already live, not who just went live.
     catalog_seen: bool,
-    /// Who you were watching when the connection dropped, by identity, to watch again once it
-    /// is back and they are still live.
-    rewatch: Vec<String>,
+    /// Until then the list is still filling up, as it does over a moment once you have arrived
+    /// on the server, in the channel or from another server: what it adds was live before.
+    catalog_quiet: Option<Instant>,
+    /// What to watch again once it is in the list of streams: what you watched when the
+    /// connection dropped or you went to another server, and those you always watch who went
+    /// live meanwhile.
+    rewatch: Vec<Again>,
+    /// When whatever isn't live by then is no longer waited for. Set once this server is the one
+    /// shown and connected.
+    rewatch_until: Option<Instant>,
     /// Streams of people you auto-watch whose watch failed, by stream, to be tried again.
     watch_retries: HashMap<String, WatchRetry>,
     /// The channel you asked to join, to tell that apart from being moved.
@@ -506,6 +534,11 @@ struct ServerSession {
     pokes: Vec<Poke>,
     /// Pokes that arrived while another server was active, for the marker on the rail.
     unseen_pokes: u32,
+    /// Channel and server lines that named you while another server was active.
+    unseen_mentions: u32,
+    /// When this server was last the one shown, counted in switches: the last one you looked
+    /// at comes forward when the one on screen goes.
+    shown: u64,
     /// Text messages and pokes since connecting.
     chat: chat::Chat,
     /// This connection still has to bring the saved conversations back, which its first tree
@@ -526,6 +559,8 @@ struct ServerSession {
     expanded_client: Option<u16>,
     /// Clients heard right now, including yourself while you transmit.
     talking: BTreeSet<u16>,
+    /// Your microphone is open here just now: on, and by the key or your voice if it needs one.
+    transmitting: bool,
     /// Who just opened a Monster card, shown on their row for a few seconds.
     unboxed: BTreeMap<u16, monster::Lit>,
     client_usage: BTreeMap<u16, Result<usage::ServerUsage, &'static str>>,
@@ -549,17 +584,37 @@ struct ServerSession {
     streaming: streaming::View,
     /// Bring this server to the front once it connects, since you just asked for it.
     activate_on_connect: bool,
-    /// Its microphone was set when it connected, and that hasn't come up yet: the notice waits
-    /// until this is the server you speak to.
-    mic_unsaid: bool,
     /// Where to go once connected: the saved server's default channel, or where this server
     /// was before an update's restart.
     resume: Option<resume::Server>,
+    /// The microphone and the sound as they are to be once connected, after an update's restart.
+    mic: Option<MicBack>,
     /// Until when `resume` waits for its channel: the server sends the channel list in parts,
     /// and can place you in the lobby before the rest of the list has arrived.
     resume_until: Option<Instant>,
     /// What you shared here before an update's restart, until it is live again or given up on.
     reshare: Option<Reshare>,
+}
+
+/// How the microphone and the sound were on a server before an update's restart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MicBack {
+    muted: bool,
+    deafened: bool,
+    /// The key did that everywhere, and undoes it.
+    muted_by_key: bool,
+    deafened_by_key: bool,
+}
+
+impl MicBack {
+    fn new(saved: &resume::Server) -> Option<Self> {
+        (!saved.untouched).then_some(Self {
+            muted: saved.muted,
+            deafened: saved.deafened,
+            muted_by_key: saved.muted_by_key,
+            deafened_by_key: saved.deafened_by_key,
+        })
+    }
 }
 
 /// Shares to take up again after an update's restart, once back in the channel they ran in.
@@ -644,11 +699,15 @@ impl ServerSession {
             quiet_channel_change: false,
             kicked: false,
             log: server_log::Log::default(),
+            identity: None,
             reconnecting: false,
             outage: None,
             refusal: None,
             catalog_seen: false,
+            catalog_quiet: None,
             rewatch: Vec::new(),
+            rewatch_until: None,
+            shown: 0,
             watch_retries: HashMap::new(),
             resume_until: None,
             reshare: None,
@@ -675,6 +734,7 @@ impl ServerSession {
             group_edit: None,
             pokes: Vec::new(),
             unseen_pokes: 0,
+            unseen_mentions: 0,
             chat: chat::Chat::default(),
             history_due: false,
             share: chat_share::Share::default(),
@@ -700,8 +760,9 @@ impl ServerSession {
             channel_secret: None,
             streaming: streaming::View::sharing(surfaces, visible),
             activate_on_connect: false,
-            mic_unsaid: false,
+            transmitting: false,
             resume: None,
+            mic: None,
         }
     }
 
@@ -716,6 +777,106 @@ impl ServerSession {
         }
     }
 
+    /// Notes what you watch, to watch it again once you are back from another server, laid out
+    /// as it was. Not what somebody let you in to by hand: they would be asked again each time.
+    fn leave_streams(&mut self) {
+        let watches = self.streaming.watches();
+        let again = watches.filter(|watch| !watch.comeback.by_hand);
+        let again: Vec<_> = again
+            .map(|watch| Again::Stream(watch.stream.id.clone()))
+            .collect();
+        self.expect(again);
+        self.streaming.leave(|watch| !watch.comeback.by_hand);
+        self.streaming.clear_picture();
+    }
+
+    /// Notes whom you watch as the connection drops, and how the stage is laid out: as it was
+    /// `before` one stream took the whole screen, if one did. By the time you are back they may
+    /// be on a new stream: a server that restarts throws everybody out.
+    fn lose_streams(&mut self, before: Option<streaming::Arrangement>) {
+        if let Some(before) = before {
+            self.streaming.arrange(before);
+        }
+        let members = || self.state.channels.iter().flat_map(|c| &c.members);
+        let watched = self
+            .streaming
+            .watches()
+            .filter_map(|watch| members().find(|member| member.id == watch.stream.publisher))
+            .filter(|member| !member.uid.is_empty())
+            .map(|member| Again::Person(member.uid.clone()))
+            .collect();
+        self.expect(watched);
+        self.streaming.leave(|_| true);
+    }
+
+    /// Adds to what is watched again, each thing once.
+    fn expect(&mut self, streams: Vec<Again>) {
+        for again in streams {
+            if !self.rewatch.contains(&again) {
+                self.rewatch.push(again);
+            }
+        }
+        self.rewatch_until = None;
+    }
+
+    /// Whether nothing you watched before is expected any more.
+    fn rewatch_over(&self, now: Instant) -> bool {
+        match self.rewatch_until {
+            Some(until) => now >= until,
+            None => self.rewatch.is_empty(),
+        }
+    }
+
+    /// The streams in the new list that are to be watched again. Whoever isn't back in time is
+    /// let go: a stream doesn't open by itself long after.
+    fn watch_again(&mut self, catalog: &[streaming::StreamInfo], now: Instant) -> Vec<String> {
+        if self.rewatch_over(now) {
+            self.rewatch.clear();
+            self.streaming.settle();
+        }
+        if self.rewatch.is_empty() {
+            return Vec::new();
+        }
+        let until = *self.rewatch_until.get_or_insert(now + REWATCH_WAIT);
+        let members = self.state.channels.iter().flat_map(|c| &c.members);
+        let uids: BTreeMap<u16, &String> = members.map(|member| (member.id, &member.uid)).collect();
+        let mut due = Vec::new();
+        let mut waiting = Vec::new();
+        for again in std::mem::take(&mut self.rewatch) {
+            let mut there = catalog
+                .iter()
+                .filter(|stream| match &again {
+                    Again::Stream(id) => stream.id == *id,
+                    Again::Person(uid) => uids.get(&stream.publisher) == Some(&uid),
+                })
+                .peekable();
+            if there.peek().is_none() && now < until {
+                waiting.push(again.clone());
+            }
+            for stream in there {
+                if self.streaming.watching(&stream.id).is_none() && !due.contains(&stream.id) {
+                    due.push(stream.id.clone());
+                }
+            }
+        }
+        if waiting.is_empty() && due.is_empty() {
+            self.streaming.settle();
+        }
+        for stream in &due {
+            self.show_what_opens(stream);
+        }
+        self.rewatch = waiting;
+        due
+    }
+
+    /// Before a stream opens by itself: put away while it was only on offer, it would be heard
+    /// and not seen. One you watched and put away stays away.
+    fn show_what_opens(&mut self, stream: &str) {
+        if !self.streaming.had_a_place(stream) {
+            self.streaming.unhide(stream);
+        }
+    }
+
     /// How long until a connection that dropped, or one made at sign-in that hasn't got through
     /// yet, is tried again; `None` while an attempt is under way.
     fn retry_in(&self, now: Instant) -> Option<std::time::Duration> {
@@ -725,11 +886,10 @@ impl ServerSession {
             .filter(|wait| !wait.is_zero())
     }
 
-    /// Goes to `channel` once connected, with the microphone as a new session has it.
+    /// Goes to `channel` once connected.
     fn join_on_connect(&mut self, channel: u64) {
         self.resume = Some(resume::Server {
             channel: Some(channel),
-            muted: true,
             ..resume::Server::default()
         });
     }
@@ -776,8 +936,42 @@ impl ServerSession {
             && channel.spacer().is_none()
     }
 
-    fn microphone_off(&self) -> bool {
-        self.muted || self.deafened || !self.connected || !self.state.can_talk
+    /// Whether what you say goes to this server, as soon as you say it or hold the key.
+    fn hears_you(&self) -> bool {
+        self.connected && !self.stopping && !self.muted && !self.deafened && !self.state.silenced
+    }
+
+    /// Whether the microphone and sound can be switched: while connected, and while a dropped
+    /// connection comes back, when the change waits and applies once it's back.
+    fn controls_reachable(&self) -> bool {
+        (self.connected || self.reconnecting) && !self.stopping
+    }
+
+    fn own_id(&self) -> Option<u16> {
+        let mut members = self.state.channels.iter().flat_map(|c| &c.members);
+        members
+            .find(|member| member.is_self)
+            .map(|member| member.id)
+    }
+
+    /// Whether your voice is going out here right now.
+    fn hearing_you(&self) -> bool {
+        self.own_id().is_some_and(|id| self.talking.contains(&id))
+    }
+
+    /// Whether someone else is talking here.
+    fn others_talking(&self) -> bool {
+        let own = self.own_id();
+        self.talking.iter().any(|id| Some(*id) != own)
+    }
+}
+
+/// Names as a sentence lists them: “A”, “A and B”, “A, B and C”.
+fn listed(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
     }
 }
 
@@ -849,6 +1043,8 @@ struct ServerEditor {
     password: String,
     /// Keep the password in the settings file, sealed for this user (Windows only).
     remember: bool,
+    /// The id of the identity to connect with; empty for Flexspeak's own.
+    identity: String,
     error: Option<String>,
     /// Remove was pressed once; the second press removes the server.
     remove_armed: bool,
@@ -1005,7 +1201,7 @@ fn trace_event(id: hub::SessionId, event: &client::Event) {
             tracing::info!(target: "flexspeak::connection", session, status = status.as_str(), "status")
         }
         Event::Connected(name) => {
-            tracing::info!(target: "flexspeak::connection", session, server = name.as_str(), "connected")
+            tracing::info!(target: "flexspeak::connection", session, audio = name.as_str(), "connected")
         }
         Event::Warning { source, detail } => tracing::warn!(
             target: "flexspeak::connection", session, ?source, detail = detail.as_str(), "warning"
@@ -1337,6 +1533,20 @@ fn log_activity(log: &mut server_log::Log, activity: &client::Activity) {
     log.add(tone, name, action);
 }
 
+/// Something to watch again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Again {
+    /// This very stream, by ID: somebody may run a screen and a camera, and you watched one.
+    Stream(String),
+    /// Whatever this person streams, by identity.
+    Person(String),
+}
+
+/// How long the list of streams takes to fill up once you have arrived somewhere.
+const ALREADY_LIVE: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long somebody you watched is waited for once you are back.
+const REWATCH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Who else in your channel went live or stopped, from its list of streams: logged, and
 /// returned as the sounds for it.
 fn stream_changes(
@@ -1344,7 +1554,12 @@ fn stream_changes(
     catalog: &[streaming::StreamInfo],
 ) -> Vec<sounds::Sound> {
     const STARTED: &str = "started sharing";
-    if !std::mem::replace(&mut session.catalog_seen, true) {
+    let first = !std::mem::replace(&mut session.catalog_seen, true);
+    if first
+        || session
+            .catalog_quiet
+            .is_some_and(|until| Instant::now() < until)
+    {
         return Vec::new();
     }
     let member = |publisher: u16| {
@@ -1502,22 +1717,33 @@ fn retry_watch(
     delay
 }
 
-/// Lays a server's streams out as saved: where the others go and whether details show.
-/// Flexspeak's own TeamSpeak identity, for linking to the collection, under the nickname in
-/// use. `None` if it can't be read; the step then offers nothing to link.
-fn own_identity(nickname: &str) -> Option<monster::FoundIdentity> {
-    match client::load_identity() {
-        Ok(identity) => Some(monster::FoundIdentity {
+/// The identities to offer for linking to the collection: Flexspeak's own, under the nickname in
+/// use, and those brought over from TeamSpeak. One that can't be read is left out.
+fn linkable(nickname: &str, kept: &[identities::Kept]) -> Vec<monster::FoundIdentity> {
+    let own = client::load_identity()
+        .map_err(|error| {
+            tracing::warn!("Flexspeak's identity can't be offered for linking: {error:#}");
+        })
+        .ok()
+        .map(|identity| monster::FoundIdentity {
             source: monster::OWN_SOURCE,
             name: nickname.trim().to_owned(),
             uid: identity.key().to_pub().get_uid(),
             linked: false,
-        }),
-        Err(error) => {
-            tracing::warn!("Flexspeak's identity can't be offered for linking: {error:#}");
-            None
-        }
-    }
+        });
+    let names = identities::names(kept);
+    own.into_iter()
+        .chain(
+            kept.iter()
+                .zip(names)
+                .map(|(kept, name)| monster::FoundIdentity {
+                    source: monster::TEAMSPEAK_SOURCE,
+                    name,
+                    uid: kept.uid.clone(),
+                    linked: false,
+                }),
+        )
+        .collect()
 }
 
 /// Where your cans are kept: beside the settings. A tooling run (`--scene`, …) has no such
@@ -1527,6 +1753,7 @@ fn collection_home(settings: Option<&Path>) -> Option<&Path> {
     settings.filter(|_| !ui::tooling())
 }
 
+/// Lays a server's streams out as saved: where the others go and whether details show.
 fn apply_stream_view(streaming: &mut streaming::View, view: settings::StreamView) {
     streaming.strip = if view.beside {
         streaming::Strip::Beside
@@ -1673,6 +1900,18 @@ enum Message {
     ServerPassword(String),
     /// Add/Edit Server's Remember Password.
     ServerRemember(bool),
+    /// The identity to connect with, by its id, in Add/Edit Server or setup's Server step;
+    /// empty for Flexspeak's own.
+    ServerIdentity(String),
+    /// Bring over the identities TeamSpeak has on this computer.
+    ImportIdentities,
+    /// Choose files TeamSpeak exported identities to, and bring over what they hold.
+    PickIdentityFiles,
+    IdentityFiles(Vec<PathBuf>),
+    /// What an import did or why it failed, and the identities here now.
+    IdentitiesImported(Result<identities::Imported, String>, Vec<identities::Kept>),
+    /// The first press asks, the second removes it.
+    RemoveIdentity(String),
     /// The server password prompt's field, its Remember Password, Connect and Cancel.
     PromptPassword(String),
     PromptRemember(bool),
@@ -1762,6 +2001,16 @@ enum Message {
     SetAutostart(autostart::Autostart),
     /// The tray's Disconnect: leaves the server on screen without asking.
     TrayDisconnect,
+    /// Mutes or unmutes you on one server, on screen or not.
+    MuteOn(hub::SessionId),
+    DeafenOn(hub::SessionId),
+    /// What the mute key does: every server at once.
+    /// Unmutes you on this server and mutes you on the others.
+    TalkOnlyOn(hub::SessionId),
+    /// Ends every stream of yours on this server.
+    StopSharingOn(hub::SessionId),
+    /// Mutes you where the notice says that people hear you.
+    MicNoticeMute,
     /// The answer to Disconnect while sharing live: `true` disconnects.
     ConfirmDisconnect(bool),
     /// The window gained or lost the system's focus.
@@ -1917,6 +2166,12 @@ enum Message {
     StreamLayout(Option<streaming::Strip>),
     /// Tuck the streams around the stage away, or bring them back.
     HideOtherStreams(bool),
+    /// Brings back the streams around the one that has the stage to itself.
+    ShowOthers,
+    /// Puts one of the small streams away.
+    HideStream(String),
+    /// Brings back a stream that was put away, or all of them.
+    ShowStream(Option<String>),
     /// One stream fills the screen on its own.
     StreamAlone(String),
     /// Every stream fills the screen as the stage lays them out now.
@@ -2102,6 +2357,12 @@ impl App {
             app.updater.next_check = Some(first);
             app.updater.next_listen = Some(first);
         }
+        if !ui::tooling() {
+            match identities::folder() {
+                Ok(folder) => app.identities.open(folder),
+                Err(error) => tracing::warn!("No place for TeamSpeak identities: {error:#}"),
+            }
+        }
         if let Some(path) = &app.settings_path {
             audio_processing::GAINS.load(&audio_processing::Gains::path(path));
         }
@@ -2167,7 +2428,8 @@ impl App {
             audio_processing: audio_processing::Settings::default(),
             transmission: transmission::Settings::default(),
             ptt: Arc::new(AtomicBool::new(false)),
-            transmitting: false,
+            muted_by_key: Vec::new(),
+            deafened_by_key: Vec::new(),
             channel_health_visible: Arc::new(AtomicBool::new(true)),
             subscribe_all: Arc::new(AtomicBool::new(true)),
             hide_system_clients: Arc::new(AtomicBool::new(true)),
@@ -2237,6 +2499,9 @@ impl App {
             nickname: "Flexspeak".into(),
             password: String::new(),
             servers: Vec::new(),
+            identities: identities::Identities::default(),
+            setup_identity: None,
+            setup_usual: None,
             server_passwords: HashMap::new(),
             server_password_prompt: None,
             server_editor: None,
@@ -2249,7 +2514,9 @@ impl App {
             installing: false,
             close_prompt: false,
             close_remember: false,
-            disconnect_prompt: false,
+            disconnect_prompt: None,
+            switches: 0,
+            settling: false,
             window_focused: true,
             window_hidden: false,
             window_place: None,
@@ -2326,28 +2593,42 @@ impl App {
         if self.closing || self.appearance.hide_tray_icon || !tray::SUPPORTED {
             return None;
         }
-        let server = self.server();
-        let connected = server.connected && !server.stopping;
-        let state = if !connected {
+        let servers: Vec<_> = self
+            .rail_sessions()
+            .filter(|session| session.connected && !session.stopping)
+            .collect();
+        let deafened = servers.iter().all(|session| session.deafened);
+        // The ticks are what a click would undo, as on the buttons in the window.
+        let mute_undone = servers.is_empty() || !self.mute_key().1;
+        let deafen_undone = servers.is_empty() || !self.deafen_key().1;
+        // Of the servers whose microphone is on: a server that hears you is never hidden
+        // behind another one that doesn't.
+        let open: Vec<_> = servers
+            .iter()
+            .filter(|session| !session.muted && !session.deafened)
+            .copied()
+            .collect();
+        let state = if servers.is_empty() {
             tray::State::Offline
-        } else if server.deafened {
-            tray::State::Deafened
-        } else if server.muted {
-            tray::State::Muted
-        } else if self.own_id().is_some_and(|id| server.talking.contains(&id)) {
+        } else if open.iter().any(|session| session.hearing_you()) {
             tray::State::Talking
-        } else {
+        } else if !open.is_empty() {
             tray::State::Open
+        } else if deafened {
+            tray::State::Deafened
+        } else {
+            tray::State::Muted
         };
+        let about = if open.is_empty() { &servers } else { &open };
+        let names: Vec<_> = about.iter().map(|session| session.title()).collect();
+        let shown = self.server();
         Some(tray::Status {
             state,
-            server: if connected {
-                server.title().to_owned()
-            } else {
-                String::new()
-            },
-            muted: server.muted,
-            deafened: server.deafened,
+            server: listed(&names),
+            // Which one the menu disconnects, where that isn't plain.
+            leaves: (self.rail_sessions().count() > 1).then(|| shown.title().to_owned()),
+            muted: mute_undone,
+            deafened: deafen_undone,
             unread: self.missed.iter().map(|missed| missed.count).sum(),
         })
     }
@@ -2433,7 +2714,6 @@ impl App {
         }
     }
 
-    /// Whether the window is on a server you're connected to.
     /// What the memory line says the app is doing: watches and shares on every server, by kind
     /// and format only.
     fn memory_activity(&self) -> memory_log::Activity {
@@ -2476,20 +2756,33 @@ impl App {
         activity
     }
 
+    /// Whether the window is on a server you're connected to.
     fn live(&self) -> bool {
         self.server().connected && !self.loopback && !self.server().stopping
     }
 
-    /// The servers on the rail, oldest first. One being disconnected leaves the rail at once,
-    /// unless it's the last one and the page is still showing it.
+    /// The servers on the rail, in the order of the saved list so each keeps its place, then
+    /// the rest, oldest first. One being disconnected leaves the rail at once, unless it's the
+    /// last one and the page is still showing it.
     fn rail_sessions(&self) -> impl Iterator<Item = &ServerSession> {
         let showing = self.active;
-        self.sessions
+        let mut sessions: Vec<_> = self
+            .sessions
             .iter()
-            .filter(move |session| !session.stopping || Some(session.id) == showing)
+            .filter(|session| !session.stopping || Some(session.id) == showing)
+            .collect();
+        sessions.sort_by_key(|session| {
+            let address = session.address.trim();
+            self.servers
+                .iter()
+                .position(|server| server.address.trim() == address)
+                .unwrap_or(usize::MAX)
+        });
+        sessions.into_iter()
     }
 
-    /// Makes a server the one shown and spoken to.
+    /// Makes a server the one shown, whose streams you see and hear. Your voice goes on to
+    /// every server you are unmuted on.
     fn activate(&mut self, id: Option<hub::SessionId>) {
         if self.active == id {
             return;
@@ -2501,15 +2794,18 @@ impl App {
             if let Some(before) = before {
                 old.streaming.arrange(before);
             }
-            // The session stops these streams itself; this clears them from the screen now.
-            old.streaming.clear_picture();
+            // The session stops these streams itself; this clears them from the screen now. They
+            // are back, laid out as they are, once you are.
+            old.leave_streams();
             old.streaming.share_open = false;
             old.streaming.others_hidden
         };
         let view = self.stream_view;
+        self.settling = false;
         self.active = id;
+        self.switches += 1;
+        let switches = self.switches;
         self.hub.set_active(id);
-        self.transmitting = false;
         self.level = 0.0;
         self.ui.open = None;
         self.ui.member_menu = None;
@@ -2525,20 +2821,57 @@ impl App {
         apply_stream_view(&mut new.streaming, view);
         new.streaming.others_hidden = others_hidden;
         new.unseen_pokes = 0;
+        new.unseen_mentions = 0;
+        new.shown = switches;
+        // Off screen the list of its streams isn't kept up, so what is new in it isn't news.
+        new.catalog_quiet = Some(Instant::now() + ALREADY_LIVE);
         new.activate_on_connect = false;
         self.ui.chat_toast = None;
         self.ui.close_chat_lists();
         self.chat_seen();
         self.sync_page_visibility();
-        self.say_microphone();
     }
 
-    /// Picks another server to show after this one goes, or none.
+    /// Picks another server to show after this one goes, or none: the one you looked at last,
+    /// and one that is up before one that isn't.
     fn next_active(&self, leaving: hub::SessionId) -> Option<hub::SessionId> {
-        self.sessions
-            .iter()
-            .find(|session| session.id != leaving && !session.stopping)
+        self.rail_sessions()
+            .filter(|session| session.id != leaving && !session.stopping)
+            .min_by_key(|session| (!session.connected, std::cmp::Reverse(session.shown)))
             .map(|session| session.id)
+    }
+
+    /// At launch, while you haven't chosen a server to look at: when the one shown can't be
+    /// reached and another is up, that one is shown. Once the one shown has been up, it stays.
+    fn show_one_that_is_up(&mut self) {
+        self.settling &= !self.server().connected;
+        let waiting = |session: &ServerSession| !session.connected && session.outage.is_some();
+        if self.settling && self.active.is_some() && waiting(self.server()) {
+            let up = self.rail_sessions().find(|session| session.connected);
+            if let Some(id) = up.map(|session| session.id) {
+                self.activate(Some(id));
+            }
+        }
+    }
+
+    /// Ends one of your streams on a server, or all of them.
+    fn stop_sharing(&mut self, id: hub::SessionId, key: Option<u64>) {
+        self.end_reshare(id);
+        if let Some(session) = self.session(id) {
+            session.streaming.sharing.stop_capture(key);
+        }
+        self.send_to(id, client::Command::StopSharing(key));
+    }
+
+    /// Disconnects from a server. While you share there it asks first: leaving cuts the stream
+    /// off for its viewers.
+    fn leave_server(&mut self, id: hub::SessionId) {
+        let sharing = |session: &ServerSession| session.streaming.sharing.active();
+        if self.session(id).is_some_and(sharing) {
+            self.disconnect_prompt = Some(id);
+        } else {
+            self.stop_session(id);
+        }
     }
 
     /// Ends a server's connection and moves the window to another if there is one.
@@ -2553,6 +2886,7 @@ impl App {
             self.play_sound(sounds::Sound::Disconnected);
         }
         self.send_to(id, client::Command::Stop);
+        self.ui.rail_kept = false;
         if let Some(session) = self.session_mut(id) {
             session.stopping = true;
             session.status = "Disconnecting…".into();
@@ -2633,7 +2967,9 @@ impl App {
     fn due_watch_retries(&mut self, now: Instant) -> Vec<(hub::SessionId, String)> {
         let people = &self.auto_watch;
         let mut due = Vec::new();
-        for session in &mut self.sessions {
+        let shown = self.active;
+        // Off screen nothing plays, so those wait until you are back.
+        for session in self.sessions.iter_mut().filter(|s| Some(s.id) == shown) {
             session.watch_retries.retain(|_, retry| {
                 retry.due.is_some()
                     || now.saturating_duration_since(retry.failed) < WATCH_RETRY_RESET
@@ -2658,6 +2994,7 @@ impl App {
                 .map(|watch| watch.stream.id.clone())
                 .collect();
             let mut watched = session.streaming.watched();
+            let mut opening = Vec::new();
             for (stream, retry) in &mut session.watch_retries {
                 if retry.due.is_none_or(|at| at > now) {
                     continue;
@@ -2684,8 +3021,11 @@ impl App {
                     })
                     .cloned()
                     .collect();
-                let again = auto_watchable(&session.streaming, &live, &mut watched);
-                due.extend(again.into_iter().map(|stream| (session.id, stream)));
+                opening.extend(auto_watchable(&session.streaming, &live, &mut watched));
+            }
+            for stream in opening {
+                session.show_what_opens(&stream);
+                due.push((session.id, stream));
             }
         }
         due
@@ -2721,58 +3061,226 @@ impl App {
         }
     }
 
-    /// Whether the microphone and sound can be switched: while connected, and while a dropped
-    /// connection comes back, when the change waits and applies once it's back.
-    fn controls_reachable(&self) -> bool {
-        self.live() || (self.server().reconnecting && !self.loopback && !self.server().stopping)
+    /// The servers whose microphone and sound can be switched, as the rail has them.
+    fn switchable(&self) -> Vec<&ServerSession> {
+        self.rail_sessions()
+            .filter(|session| !self.loopback && session.controls_reachable())
+            .collect()
     }
 
-    fn toggle_mute(&mut self) {
-        if self.controls_reachable()
-            && let Some(id) = self.active
-        {
-            let value = !self.server().muted;
-            self.set_muted(id, value);
-            self.note_microphone(id);
-            self.ui.mic_open = None;
-            self.ui.muted_talk = None;
-            // Whoever just muted knows it, and goes on talking to somebody in the room.
-            self.ui.muted_talk_after = Some(Instant::now() + ui::JUST_MUTED);
-            self.play_sound(if value {
-                sounds::Sound::MicOff
-            } else {
-                sounds::Sound::MicOn
-            });
+    /// Mutes or unmutes you on one server: its mark on the rail did.
+    fn toggle_mute(&mut self, id: hub::SessionId) {
+        let servers = self.switchable();
+        if let Some(session) = servers.iter().find(|session| session.id == id) {
+            let value = !session.muted;
+            self.end_key_mute(false);
+            self.mute_on(&[id], value);
         }
     }
 
-    fn toggle_deafen(&mut self) {
-        if self.controls_reachable()
-            && let Some(id) = self.active
-        {
-            let value = !self.server().deafened;
-            self.set_deafened(id, value);
-            self.note_microphone(id);
-            self.ui.mic_open = None;
-            self.ui.muted_talk = None;
-            self.play_sound(if value {
-                sounds::Sound::Deafened
-            } else {
-                sounds::Sound::Undeafened
-            });
+    fn toggle_deafen(&mut self, id: hub::SessionId) {
+        let servers = self.switchable();
+        if let Some(session) = servers.iter().find(|session| session.id == id) {
+            let value = !session.deafened;
+            self.end_key_deafen(false);
+            self.deafen_on(&[id], value);
         }
+    }
+
+    /// The servers the mute button and its key switch, and whether they mute them. There is one
+    /// microphone, and the key is pressed inside a game, whichever server is on screen: so they
+    /// mute wherever you are unmuted, and open again only what they muted; with nothing of
+    /// their own to open, the server on screen.
+    fn mute_key(&self) -> (Vec<hub::SessionId>, bool) {
+        let servers = self.switchable();
+        let ids = |keep: &dyn Fn(&ServerSession) -> bool| -> Vec<_> {
+            let kept = servers.iter().filter(|session| keep(session));
+            kept.map(|session| session.id).collect()
+        };
+        let heard = servers.iter().any(|s| !s.muted && !s.deafened);
+        let its_own = ids(&|session| session.muted && self.muted_by_key.contains(&session.id));
+        if !heard && !its_own.is_empty() {
+            return (its_own, false);
+        }
+        let shown = servers.iter().find(|s| Some(s.id) == self.active);
+        match shown.or(servers.first()) {
+            Some(shown) if !heard && shown.muted => (vec![shown.id], false),
+            _ => (ids(&|session| !session.muted), true),
+        }
+    }
+
+    /// The mute button, its key and the tray's item.
+    fn toggle_mute_everywhere(&mut self) {
+        let (ids, value) = self.mute_key();
+        if !ids.is_empty() {
+            self.mute_on(&ids, value);
+            if value {
+                self.muted_by_key = ids;
+            } else {
+                self.end_key_mute(true);
+            }
+        }
+    }
+
+    /// Whether the mute key has you muted everywhere, or had before an update's restart from
+    /// which the server isn't back yet.
+    fn key_muted(&self) -> bool {
+        let mut coming = self.sessions.iter().filter_map(|session| session.mic);
+        !self.muted_by_key.is_empty() || coming.any(|mic| mic.muted && mic.muted_by_key)
+    }
+
+    fn key_deafened(&self) -> bool {
+        let mut coming = self.sessions.iter().filter_map(|session| session.mic);
+        !self.deafened_by_key.is_empty() || coming.any(|mic| mic.deafened && mic.deafened_by_key)
+    }
+
+    /// The mute key's own is over: `undone` by the key, which opens a server that isn't back yet
+    /// as well, or because you switched one by hand, which leaves that server as it is.
+    fn end_key_mute(&mut self, undone: bool) {
+        self.muted_by_key.clear();
+        for mic in self.sessions.iter_mut().filter_map(|s| s.mic.as_mut()) {
+            mic.muted &= !(undone && mic.muted_by_key);
+            mic.muted_by_key = false;
+        }
+    }
+
+    fn end_key_deafen(&mut self, undone: bool) {
+        self.deafened_by_key.clear();
+        for mic in self.sessions.iter_mut().filter_map(|s| s.mic.as_mut()) {
+            mic.deafened &= !(undone && mic.deafened_by_key);
+            mic.deafened_by_key = false;
+        }
+    }
+
+    /// The servers the deafen button and its key switch, by the same rule, and whether they
+    /// deafen them.
+    fn deafen_key(&self) -> (Vec<hub::SessionId>, bool) {
+        let servers = self.switchable();
+        let ids = |keep: &dyn Fn(&ServerSession) -> bool| -> Vec<_> {
+            let kept = servers.iter().filter(|session| keep(session));
+            kept.map(|session| session.id).collect()
+        };
+        let hearing = ids(&|session| !session.deafened);
+        if !hearing.is_empty() {
+            return (hearing, true);
+        }
+        let its_own = ids(&|session| self.deafened_by_key.contains(&session.id));
+        if !its_own.is_empty() {
+            return (its_own, false);
+        }
+        let shown = servers.iter().find(|s| Some(s.id) == self.active);
+        let shown = shown.or(servers.first()).map(|session| session.id);
+        (shown.into_iter().collect(), shown.is_none())
+    }
+
+    fn toggle_deafen_everywhere(&mut self) {
+        let (ids, value) = self.deafen_key();
+        if !ids.is_empty() {
+            self.deafen_on(&ids, value);
+            if value {
+                self.deafened_by_key = ids;
+            } else {
+                self.end_key_deafen(true);
+            }
+        }
+    }
+
+    /// Servers in a sentence, in the rail's order: their names, or how many past three.
+    fn named(&self, ids: &[hub::SessionId]) -> String {
+        if ids.len() > 3 {
+            return format!("{} servers", ids.len());
+        }
+        let names: Vec<_> = self
+            .rail_sessions()
+            .filter(|session| ids.contains(&session.id))
+            .map(ServerSession::title)
+            .collect();
+        listed(&names)
+    }
+
+    /// Unmutes you on this server and mutes you on every other.
+    fn talk_only_on(&mut self, id: hub::SessionId) {
+        let servers = self.switchable();
+        if !servers.iter().any(|session| session.id == id) {
+            return;
+        }
+        let others = servers.iter().filter(|s| s.id != id && !s.muted);
+        let others: Vec<_> = others.map(|session| session.id).collect();
+        let deafened = servers.iter().any(|s| s.id == id && s.deafened);
+        self.end_key_mute(false);
+        for other in others {
+            self.set_muted(other, true);
+            self.note_microphone(other);
+        }
+        if deafened {
+            self.end_key_deafen(false);
+            self.set_deafened(id, false);
+        }
+        self.mute_those_coming(id);
+        self.mute_on(&[id], false);
+    }
+
+    /// Has every other server that hasn't got through yet come up muted, whatever it was to do.
+    fn mute_those_coming(&mut self, but: hub::SessionId) {
+        let as_left = self.mic_start == settings::MicStart::AsLeft;
+        let left = self.saved.as_ref().filter(|_| as_left);
+        for session in self.sessions.iter_mut().filter(|s| s.id != but) {
+            if session.controls_reachable() {
+                continue;
+            }
+            let left = left.and_then(|saved| saved.mic_left.get(session.address.trim()));
+            let mic = session.mic.unwrap_or_else(|| MicBack {
+                deafened: left.is_some_and(|left| left.deafened),
+                ..MicBack::default()
+            });
+            session.mic = Some(MicBack { muted: true, ..mic });
+        }
+    }
+
+    /// Switches the microphone on these servers, with one sound for all.
+    fn mute_on(&mut self, ids: &[hub::SessionId], value: bool) {
+        for id in ids {
+            self.set_muted(*id, value);
+            self.note_microphone(*id);
+        }
+        self.ui.mic_open = None;
+        self.ui.muted_talk = None;
+        // Whoever just muted knows it, and goes on talking to somebody in the room.
+        self.ui.muted_talk_after = Some(Instant::now() + ui::JUST_MUTED);
+        self.play_sound(if value {
+            sounds::Sound::MicOff
+        } else {
+            sounds::Sound::MicOn
+        });
+    }
+
+    fn deafen_on(&mut self, ids: &[hub::SessionId], value: bool) {
+        for id in ids {
+            self.set_deafened(*id, value);
+            self.note_microphone(*id);
+        }
+        self.ui.mic_open = None;
+        self.ui.muted_talk = None;
+        self.play_sound(if value {
+            sounds::Sound::Deafened
+        } else {
+            sounds::Sound::Undeafened
+        });
     }
 
     /// Plays an event's sound, if sounds are on and that one isn't turned off. It waits for a
     /// sound already playing, unless it answers something you just did.
-    /// Asks for attention while the window is in the background: the taskbar button flashes
-    /// until it comes to the front, and `toast` shows as a system notification, one per
-    /// `TOAST_GAP` at most. Does nothing while the window is in front.
-    fn background_attention(&mut self, toast: Option<Toast>) {
-        if self.window_focused {
+    /// Asks for attention to something the window doesn't show: while it is in the background,
+    /// when its taskbar button flashes until it comes to the front, or because it is about a
+    /// server that isn't on screen. `toast` shows as a system notification, one per `TOAST_GAP`
+    /// at most.
+    fn background_attention(&mut self, id: Option<hub::SessionId>, toast: Option<Toast>) {
+        if self.window_focused && (id.is_none() || id == self.active) {
             return;
         }
-        window_place::flash(true);
+        if !self.window_focused {
+            window_place::flash(true);
+        }
         let Some(toast) = toast else {
             return;
         };
@@ -2841,6 +3349,12 @@ impl App {
         Task::none()
     }
 
+    /// “ on Zirkumflex”, for the end of a sentence, while there are several servers it could be.
+    fn on_server(&self, id: hub::SessionId) -> String {
+        let session = self.session(id).filter(|_| self.sessions.len() > 1);
+        session.map_or_else(String::new, |session| format!(" on {}", session.title()))
+    }
+
     /// Counts a message for you that came while another window was in front, for the tray icon,
     /// and says who it is from in a notification: only while the window is out of sight, where
     /// a flashing taskbar button may not be seen or isn't there, and once for a conversation
@@ -2866,11 +3380,12 @@ impl App {
             return;
         }
         missed.told = true;
+        let on = self.on_server(id);
         self.show_toast(Toast {
             title: if entry.scope.is_private() {
-                format!("{} sent you a message", entry.from)
+                format!("{} sent you a message{on}", entry.from)
             } else {
-                format!("{} mentioned you", entry.from)
+                format!("{} mentioned you{on}", entry.from)
             },
             body: "Open Flexspeak to read it.".into(),
             about: notify::About::Messages(id, entry.scope.clone()),
@@ -2882,6 +3397,20 @@ impl App {
             #[cfg(test)]
             self.played_sounds.push(sound);
             self.send_sound(sound, sound.urgent());
+        }
+    }
+
+    /// Plays a sound of something that happened on a server. Who comes and goes on one you
+    /// aren't looking at isn't heard while you are deafened there. What is for you always is.
+    fn play_sound_from(&mut self, id: hub::SessionId, sound: sounds::Sound) {
+        let passing = match sound.group() {
+            sounds::Group::People => true,
+            sounds::Group::Streams => sound != sounds::Sound::WatchRequested,
+            _ => false,
+        };
+        let deafened = self.session(id).is_some_and(|session| session.deafened);
+        if !(passing && deafened && self.active != Some(id)) {
+            self.play_sound(sound);
         }
     }
 
@@ -3663,8 +4192,10 @@ impl App {
         self.sync_listening();
     }
 
-    /// A layout picked in full screen is the one to keep when leaving it.
+    /// A layout you pick is the one to keep: when leaving full screen, and while streams are
+    /// still coming back.
     fn keep_arrangement(&mut self) {
+        self.server_mut().streaming.settle();
         if self.ui.fullscreen.is_some() {
             self.ui.fullscreen = Some(self.server().streaming.arrangement());
         }
@@ -3810,45 +4341,31 @@ impl App {
         }
     }
 
-    /// Whether what you say goes out by itself: on the server on screen, where it lets you
-    /// talk, and not only while a key is held.
-    fn microphone_open(&self) -> bool {
-        let server = self.server();
-        // Until it has heard that you unmuted, a server doesn't let you talk either.
-        let refused = !server.state.can_talk
-            && server
-                .state
-                .current_members()
-                .iter()
-                .any(|member| member.is_self && !member.mic_muted);
-        self.live()
-            && !server.muted
-            && !server.deafened
-            && !refused
+    /// Whether what you say goes out to this server by itself, and not only while a key is held.
+    fn microphone_open(&self, id: hub::SessionId) -> bool {
+        !self.loopback
             && self.transmission.mode != transmission::Mode::PushToTalk
+            && self.session(id).is_some_and(ServerSession::hears_you)
     }
 
-    /// Says it once for each connection that came up with the microphone open, as soon as that
-    /// server is the one you speak to: at once, or when you switch to it or it takes over from
-    /// one that went.
-    fn say_microphone(&mut self) {
-        let Some(id) = self.active.filter(|_| self.live()) else {
-            return;
-        };
-        if std::mem::take(&mut self.server_mut().mic_unsaid) && self.microphone_open() {
-            self.microphone_came_on(id);
-        }
-    }
-
-    /// Says that people hear you on the server you came to: on the window, and in a system
-    /// notification while that is out of sight, as when Flexspeak starts with Windows.
+    /// Says that people hear you on a server you came to, on screen or not: on the window, and
+    /// in a system notification while that is out of sight, as when Flexspeak starts with
+    /// Windows. Several that come up together share the notice.
     fn microphone_came_on(&mut self, id: hub::SessionId) {
-        if !self.mic_on_notice {
+        if !self.mic_on_notice || !self.microphone_open(id) {
             return;
         }
-        self.ui.mic_open = Some((id, Instant::now() + ui::MIC_NOTICE));
-        if self.window_hidden || self.ui.unseen {
-            let server = self.server().title().to_owned();
+        let mut servers = self.ui.mic_open.take().map_or(Vec::new(), |on| on.servers);
+        servers.retain(|other| *other != id && self.microphone_open(*other));
+        servers.push(id);
+        self.ui.mic_open = Some(ui::MicOpen {
+            servers,
+            until: Instant::now() + ui::MIC_NOTICE,
+        });
+        if (self.window_hidden || self.ui.unseen)
+            && let Some(session) = self.session(id)
+        {
+            let server = session.title().to_owned();
             self.show_toast(Toast {
                 title: "Your microphone is on".into(),
                 body: format!("You're connected to {server}, and people there can hear you."),
@@ -3859,15 +4376,18 @@ impl App {
 
     /// Once a second: puts up the notice that you're muted when you talk all the same, at most
     /// once a minute, and has the microphone listened to for it only while the notice could
-    /// come up. True when it did.
+    /// come up. True when it did. Heard on any server, you are talking to somebody.
     fn watch_muted_talk(&mut self, now: Instant) -> bool {
-        let server = self.server();
+        let (would_open, mutes) = self.mute_key();
+        let could_talk = would_open.iter().any(|id| {
+            self.session(*id).is_some_and(|session| {
+                session.connected && !session.deafened && !session.state.silenced
+            })
+        });
         let listen = self.muted_notice
             && !self.ui.unseen
-            && self.live()
-            && server.muted
-            && !server.deafened
-            && server.state.can_talk
+            && !mutes
+            && could_talk
             && self.ui.muted_talk_after.is_none_or(|at| now >= at);
         self.hub.listen_while_muted(listen);
         if !(self.hub.talked_while_muted() && listen) {
@@ -4001,6 +4521,7 @@ impl App {
         self.password.clear();
         self.servers.clear();
         self.server_editor = None;
+        (self.setup_identity, self.setup_usual) = (None, None);
         self.tab = Tab::Home;
         self.close_settings();
         self.sync_page_visibility();
@@ -4027,12 +4548,16 @@ impl App {
 
     /// Saves what setup collected; false if it couldn't, with the problem already shown.
     fn save_setup(&mut self) -> bool {
+        // Saving goes back to the first server of the list, which needn't be the one it is about.
+        let (about, password) = (self.address.clone(), self.password.clone());
         if !self.save_settings() {
             return false;
         }
-        if !self.password.is_empty() {
-            self.server_passwords
-                .insert(self.address.trim().into(), self.password.clone());
+        if !password.is_empty()
+            && let Some(server) = self.saved_at(&about)
+        {
+            let address = server.address.trim().to_owned();
+            self.server_passwords.insert(address, password);
         }
         true
     }
@@ -4041,6 +4566,7 @@ impl App {
     fn close_setup(&mut self) {
         self.onboarding = None;
         self.redoing_setup = false;
+        (self.setup_identity, self.setup_usual) = (None, None);
         self.tab = Tab::Home;
         self.sync_page_visibility();
     }
@@ -4112,6 +4638,24 @@ impl App {
             .find(|session| !self.loopback && session.address.trim() == address)
     }
 
+    /// The dialogs know their server by its place in the list, and a list that arrives from
+    /// another computer may have it elsewhere, or not at all: Edit Server then adds it.
+    fn follow_servers(&mut self, new: &[settings::Server]) {
+        let servers = &self.servers;
+        let place = |index: usize| {
+            let address = onboarding::address_key(&servers.get(index)?.address);
+            new.iter()
+                .position(|server| onboarding::address_key(&server.address) == address)
+        };
+        if let Some(editor) = &mut self.server_editor {
+            editor.index = editor.index.and_then(place);
+        }
+        self.server_password_prompt = self.server_password_prompt.take().and_then(|prompt| {
+            let index = place(prompt.index)?;
+            Some(ServerPasswordPrompt { index, ..prompt })
+        });
+    }
+
     /// Whether the server at `index` is in use, so it can't be edited or removed.
     fn server_in_use(&self, index: usize) -> bool {
         self.servers
@@ -4125,11 +4669,7 @@ impl App {
         let editor = self.server_editor.clone()?;
         let normalized = onboarding::normalize_address(&editor.address);
         let address = normalized.clone().unwrap_or_default();
-        let same = |server: &settings::Server| {
-            onboarding::normalize_address(&server.address)
-                .unwrap_or_else(|_| server.address.trim().to_lowercase())
-                == address
-        };
+        let same = |server: &settings::Server| onboarding::address_key(&server.address) == address;
         let error = if let Err(error) = normalized {
             Some(error)
         } else if editor.index.is_some_and(|index| self.server_in_use(index)) {
@@ -4169,6 +4709,7 @@ impl App {
                 .and_then(|index| self.servers.get(index))
                 .filter(|server| server.address.trim() == address)
                 .and_then(|server| server.default_channel.clone()),
+            identity: editor.identity,
         };
         let mut servers = self.servers.clone();
         let index = match editor.index {
@@ -4210,6 +4751,156 @@ impl App {
         if server.password != sealed {
             server.password = sealed;
             self.set_servers(servers);
+        }
+    }
+
+    /// The identity a server being added starts with: the one every saved server uses, or
+    /// Flexspeak's own.
+    fn usual_identity(&self) -> String {
+        settings::usual_identity(&self.servers)
+    }
+
+    /// The saved server with this address, however it is spelled.
+    fn saved_at(&self, address: &str) -> Option<&settings::Server> {
+        let address = onboarding::address_key(address);
+        let mut servers = self.servers.iter();
+        servers.find(|server| onboarding::address_key(&server.address) == address)
+    }
+
+    /// Which saved server setup's Server step is about, if it is saved.
+    fn setup_about(&self) -> Option<String> {
+        let saved = self.saved_at(&self.address)?;
+        Some(onboarding::address_key(&saved.address))
+    }
+
+    /// The identity setup's Server step shows: the one chosen there, else the one the server is
+    /// saved with, as when setup runs again.
+    fn identity_in_setup(&self) -> String {
+        let about = self.setup_about();
+        let chosen = self.setup_identity.as_ref();
+        if let Some((_, identity)) = chosen.filter(|(server, _)| *server == about) {
+            return identity.clone();
+        }
+        let saved = about.and_then(|address| self.saved_at(&address));
+        saved.map_or_else(
+            || self.identity_of_added(),
+            |server| server.identity.clone(),
+        )
+    }
+
+    /// The identity a server setup adds starts with.
+    fn identity_of_added(&self) -> String {
+        let usual = self.setup_usual.clone();
+        usual.unwrap_or_else(|| self.usual_identity())
+    }
+
+    /// The names of the saved servers that connect with this identity.
+    fn servers_with_identity(&self, id: &str) -> Vec<&str> {
+        self.servers
+            .iter()
+            .filter(|server| server.identity == id)
+            .map(settings::Server::title)
+            .collect()
+    }
+
+    /// Reads identities from TeamSpeak's settings here, or from files it exported, and keeps
+    /// them. It waits for the disk, and up to a second for TeamSpeak, on a worker thread.
+    fn import_identities(&mut self, files: Option<Vec<PathBuf>>) -> Task {
+        let Some(folder) = self.identities.folder.clone() else {
+            return Task::none();
+        };
+        if std::mem::replace(&mut self.identities.importing, true) {
+            return Task::none();
+        }
+        self.identities.note = None;
+        self.identities.removing = None;
+        let databases = self.identities.teamspeak.clone();
+        Task::Perform(Box::new(move || {
+            let found = match &files {
+                Some(files) => identities::from_files(files),
+                None => identities::from_databases(&databases),
+            };
+            let result = found.and_then(|found| identities::keep(&folder, found));
+            Message::IdentitiesImported(
+                result.map_err(|error| format!("{error:#}")),
+                identities::list(&folder),
+            )
+        }))
+    }
+
+    fn identities_imported(
+        &mut self,
+        result: Result<identities::Imported, String>,
+        kept: Vec<identities::Kept>,
+    ) {
+        self.identities.importing = false;
+        self.identities.kept = kept;
+        let count = |n: usize| {
+            if n == 1 {
+                "1 identity".to_owned()
+            } else {
+                format!("{n} identities")
+            }
+        };
+        self.identities.note = Some(match &result {
+            Ok(imported) => {
+                tracing::info!(
+                    added = imported.added.len(),
+                    known = imported.known.len(),
+                    "TeamSpeak identities imported"
+                );
+                match (imported.added.len(), imported.known.len()) {
+                    (0, 0) => Err("TeamSpeak has no identity on this computer.".into()),
+                    (0, known) => Ok(format!("Nothing new. {} already here.", count(known))),
+                    (added, _) => Ok(format!("{} added.", count(added))),
+                }
+            }
+            Err(error) => {
+                tracing::warn!("TeamSpeak identities can't be imported: {error}");
+                Err(format!("{error}."))
+            }
+        });
+        // Asked for while choosing one: the one TeamSpeak would use is chosen, to be changed.
+        // In setup only for servers that are new: one saved before knows you as you are there.
+        if let Some(usual) = result.ok().and_then(|imported| imported.usual) {
+            if let Some(editor) = &mut self.server_editor {
+                if editor.identity.is_empty() {
+                    editor.identity = usual;
+                }
+            } else if self.onboarding.is_some() {
+                self.setup_usual = Some(usual);
+            }
+        }
+        self.relink();
+    }
+
+    /// Forgets an identity no saved server uses, on the second press.
+    fn remove_identity(&mut self, id: String) {
+        if !self.servers_with_identity(&id).is_empty() {
+            return;
+        }
+        if self.identities.removing.as_ref() != Some(&id) {
+            self.identities.removing = Some(id);
+            return;
+        }
+        self.identities.removing = None;
+        let Some(folder) = self.identities.folder.clone() else {
+            return;
+        };
+        self.identities.note = identities::remove(&folder, &id)
+            .err()
+            .map(|error| Err(format!("{error:#}.")));
+        self.identities.kept = identities::list(&folder);
+        self.setup_identity.take_if(|(_, chosen)| *chosen == id);
+        self.setup_usual.take_if(|usual| *usual == id);
+        self.relink();
+    }
+
+    /// Offers the account the identities as they are now, if it was offered them before.
+    fn relink(&mut self) {
+        if !self.monster.found.is_empty() {
+            let found = linkable(&self.nickname, &self.identities.kept);
+            self.monster.found(found);
         }
     }
 
@@ -4259,6 +4950,7 @@ impl App {
         }
         if shown.is_some() {
             self.activate(shown);
+            self.settling = true;
         }
         Task::batch(tasks)
     }
@@ -4372,11 +5064,14 @@ impl App {
         else {
             return Task::none();
         };
-        // You're connected with Flexspeak's own identity; a TeamSpeak 6 server shows its row
-        // by a uid the account doesn't keep, so the key decides.
+        // A TeamSpeak 6 server shows your row by a uid the account doesn't keep, so the key of the
+        // identity you're there with decides.
         let linked = self.monster.linked(&own.1)
-            || client::load_identity()
-                .is_ok_and(|identity| self.monster.linked_key(&identity.key().to_pub(), &own.1));
+            || match self.server().identity.clone() {
+                Some(key) => Some(key),
+                None => self.own_key(),
+            }
+            .is_some_and(|key| self.monster.linked_key(&key, &own.1));
         if !linked {
             return Task::none();
         }
@@ -4494,6 +5189,7 @@ impl App {
         if self.idle() {
             self.address = first;
         }
+        self.follow_servers(&saved.servers);
         self.servers = saved.servers;
         // Remembered passwords open for this session; the in-memory ones win.
         for server in &self.servers {
@@ -4653,10 +5349,10 @@ impl App {
             && let Some(imported) = &self.ts6
         {
             for address in &imported.servers {
-                if !servers
-                    .iter()
-                    .any(|server| server.address.trim() == address)
-                {
+                let key = onboarding::address_key(address);
+                let same =
+                    |server: &settings::Server| onboarding::address_key(&server.address) == key;
+                if !servers.iter().any(same) {
                     servers.push(settings::Server::new(address));
                 }
             }
@@ -4669,6 +5365,23 @@ impl App {
                 }
             }
         }
+        // The server setup is about gets the identity shown there, and so do those added with
+        // it if it is new. The others saved before keep theirs.
+        if self.onboarding.is_some() {
+            let about = onboarding::address_key(&self.address);
+            let shown = self.identity_in_setup();
+            let added = match self.setup_about() {
+                Some(_) => self.identity_of_added(),
+                None => shown.clone(),
+            };
+            for server in &mut servers {
+                if onboarding::address_key(&server.address) == about {
+                    server.identity.clone_from(&shown);
+                } else if self.saved_at(&server.address).is_none() {
+                    server.identity.clone_from(&added);
+                }
+            }
+        }
         servers
     }
 
@@ -4678,12 +5391,7 @@ impl App {
             return vec![settings::Server::new(address)];
         }
         let mut servers = self.servers.clone();
-        if self.onboarding.is_some()
-            && !address.is_empty()
-            && !servers
-                .iter()
-                .any(|server| server.address.trim() == address)
-        {
+        if self.onboarding.is_some() && !address.is_empty() && self.saved_at(address).is_none() {
             servers.insert(0, settings::Server::new(address));
         }
         servers
@@ -4826,7 +5534,11 @@ impl App {
             .iter()
             .map(|session| {
                 serde_json::json!({
+                    "session": session.id.0,
                     "address": session.address,
+                    "on_screen": self.active == Some(session.id),
+                    "muted": session.muted,
+                    "deafened": session.deafened,
                     "status": format!("{:?}", session.status),
                     "watching": session
                         .streaming
@@ -4960,7 +5672,7 @@ impl App {
                 Task::none()
             }
             Effect::FindIdentity => {
-                let found = own_identity(&self.nickname);
+                let found = linkable(&self.nickname, &self.identities.kept);
                 self.monster.found(found);
                 Task::none()
             }
@@ -4990,18 +5702,22 @@ impl App {
                 },
                 move |result| answer(Answer::Polled(generation, result)),
             ),
-            Effect::Link => Task::perform(
-                async move {
-                    let identity =
-                        client::load_identity().map_err(|error| backend_api::Problem {
-                            error: backend_api::problem::INVALID.into(),
-                            message: format!("{error:#}"),
-                            tries_left: None,
-                        })?;
-                    server.link_identity(&identity, monster::OWN_SOURCE).await
-                },
-                move |result| answer(Answer::Linked(result)),
-            ),
+            Effect::Link(uid) => {
+                let kept = self.identities.kept.iter().find(|kept| kept.uid == uid);
+                let (identity, source) = match kept {
+                    Some(kept) => (self.identities.load(&kept.id), monster::TEAMSPEAK_SOURCE),
+                    None => (client::load_identity(), monster::OWN_SOURCE),
+                };
+                let identity = identity.map_err(|error| backend_api::Problem {
+                    error: backend_api::problem::INVALID.into(),
+                    message: format!("{error:#}"),
+                    tries_left: None,
+                });
+                Task::perform(
+                    async move { server.link_identity(&identity?, source).await },
+                    move |result| answer(Answer::Linked(uid, result)),
+                )
+            }
             Effect::Cans => Task::perform(async move { server.cans().await }, move |result| {
                 answer(Answer::Cans(result))
             }),
@@ -5166,16 +5882,19 @@ impl App {
         const FAILED: &str = "Settings from your account were not saved";
         match self.write_settings(&next, FAILED) {
             Ok(()) => {
-                let was_open = self.microphone_open();
+                let open = |app: &Self| -> Vec<hub::SessionId> {
+                    let ids = app.sessions.iter().map(|session| session.id);
+                    ids.filter(|id| app.microphone_open(*id)).collect()
+                };
+                let was_open = open(self);
                 self.apply_settings(next);
                 self.retune_audio();
                 self.settings_handed_over();
                 // Push-to-talk was changed for another way of talking on another computer.
-                if !was_open
-                    && self.microphone_open()
-                    && let Some(id) = self.active
-                {
-                    self.microphone_came_on(id);
+                for id in open(self) {
+                    if !was_open.contains(&id) {
+                        self.microphone_came_on(id);
+                    }
                 }
             }
             Err(error) => self
@@ -5277,11 +5996,31 @@ impl App {
 
     /// The page, servers and channels to return to after an update's restart.
     fn resume_snapshot(&self) -> resume::Resume {
+        // One whose connection is coming back belongs there as well as one that is up.
+        let back_after_update =
+            |session: &ServerSession| session.controls_reachable() || session.outage.is_some();
         let servers = self
             .sessions
             .iter()
-            .filter(|session| session.connected && !self.loopback && !session.stopping)
+            .filter(|session| !self.loopback && back_after_update(session))
             .map(|session| {
+                // Not once through yet, as at sign-in without a network: it goes where it was
+                // going, with the microphone it was to have.
+                if !session.controls_reachable() {
+                    let mic = session.mic.unwrap_or_default();
+                    let going = session.resume.clone().unwrap_or_default();
+                    return resume::Server {
+                        address: session.address.clone(),
+                        password: session.password.clone(),
+                        muted: mic.muted,
+                        deafened: mic.deafened,
+                        muted_by_key: mic.muted_by_key,
+                        deafened_by_key: mic.deafened_by_key,
+                        untouched: session.mic.is_none(),
+                        shares: Vec::new(),
+                        ..going
+                    };
+                }
                 let channel = session.state.current.as_ref().map(|channel| channel.id);
                 let shares = if self.share_after_update {
                     self.shares_to_resume(session)
@@ -5300,6 +6039,9 @@ impl App {
                         .unwrap_or_default(),
                     muted: session.muted,
                     deafened: session.deafened,
+                    muted_by_key: self.muted_by_key.contains(&session.id),
+                    deafened_by_key: self.deafened_by_key.contains(&session.id),
+                    untouched: false,
                     shares,
                 }
             })
@@ -5314,7 +6056,7 @@ impl App {
             servers,
             self.active
                 .and_then(|id| self.session(id))
-                .filter(|session| session.connected && !session.stopping)
+                .filter(|session| back_after_update(session))
                 .map(|session| session.address.clone()),
         )
     }
@@ -5360,6 +6102,7 @@ impl App {
             {
                 session.activate_on_connect = false;
                 session.reshare = Reshare::new(&saved, restarted);
+                session.mic = MicBack::new(&saved);
                 session.resume = Some(saved);
             }
         }
@@ -5588,15 +6331,35 @@ impl App {
             self.raise_active(Source::Connection, "Enter a server address and nickname.");
             return Task::none();
         }
-        let id = hub::SessionId(self.next_session);
-        self.next_session += 1;
         let address = self.address.trim().to_owned();
-        let name = self
+        let saved = self
             .servers
             .iter()
-            .find(|server| server.address.trim() == address)
-            .map(|server| server.name.clone())
-            .unwrap_or_default();
+            .find(|server| server.address.trim() == address);
+        let name = saved.map(|server| server.name.clone()).unwrap_or_default();
+        // Never another in its place: to the server you would be someone else.
+        let chosen = saved.filter(|server| !loopback && !server.identity.is_empty());
+        let identity = match chosen
+            .map(|server| self.identities.load(&server.identity))
+            .transpose()
+        {
+            Ok(identity) => identity,
+            Err(error) => {
+                self.alerts.raise_refused_at(
+                    &address,
+                    chosen.map(|server| server.title().to_owned()),
+                    Source::Connection,
+                    "The identity chosen for this server isn't on this computer. Choose another \
+                     in the server's settings.",
+                    &format!("{error:#}"),
+                    false,
+                );
+                return Task::none();
+            }
+        };
+        let key = identity.as_ref().map(|identity| identity.key().to_pub());
+        let id = hub::SessionId(self.next_session);
+        self.next_session += 1;
         let surfaces = self.home.streaming.surfaces.clone();
         let visible = self.home.streaming.visible.clone();
         let config = client::Config {
@@ -5615,6 +6378,7 @@ impl App {
             address: address.clone(),
             nickname: self.nickname.trim().into(),
             password: self.password.clone(),
+            identity,
             channel: if loopback {
                 None
             } else {
@@ -5626,15 +6390,23 @@ impl App {
         };
         if self.idle() {
             self.ptt.store(false, Ordering::Release);
-            self.transmitting = false;
         }
         self.alerts.begin(Source::Audio);
         self.alerts.begin(Source::Worker);
         match client::start(config, loopback) {
             Ok((sender, events)) => {
+                // The log's other lines have the number alone.
+                tracing::info!(
+                    target: "flexspeak::connection",
+                    session = id.0,
+                    address = address.as_str(),
+                    own_identity = key.is_none(),
+                    "connecting"
+                );
                 let mut session =
                     ServerSession::new(id, name, address, self.password.clone(), surfaces, visible);
                 session.session = Some(sender);
+                session.identity = key;
                 session.controls_pending = !loopback;
                 session.status = if loopback {
                     "Opening local microphone test…"
@@ -5753,6 +6525,7 @@ impl App {
                         self.apply_ts6(&imported);
                         self.ts6 = Some(imported);
                         self.onboarding_error = None;
+                        return self.import_identities(None);
                     }
                     // TeamSpeak's format isn't documented, so this can happen after its updates.
                     Err(_) => {
@@ -5824,8 +6597,8 @@ impl App {
             }
             Message::DismissAlert(id) => self.alerts.dismiss(id),
             Message::Shortcut(action) => match action {
-                shortcuts::Action::Mute => self.toggle_mute(),
-                shortcuts::Action::Deafen => self.toggle_deafen(),
+                shortcuts::Action::Mute => self.toggle_mute_everywhere(),
+                shortcuts::Action::Deafen => self.toggle_deafen_everywhere(),
                 shortcuts::Action::PushToTalk(_) => {}
             },
             Message::PlaybackVolume(percent) => {
@@ -6133,11 +6906,17 @@ impl App {
                         under_mg = self.caffeine.low(),
                         "caffeine low"
                     );
-                    self.background_attention(Some(Toast {
-                        title: "Caffeine running dangerously low".into(),
-                        body: format!("You're under {} mg. Time for a can?", self.caffeine.low()),
-                        about: notify::About::Caffeine,
-                    }));
+                    self.background_attention(
+                        None,
+                        Some(Toast {
+                            title: "Caffeine running dangerously low".into(),
+                            body: format!(
+                                "You're under {} mg. Time for a can?",
+                                self.caffeine.low()
+                            ),
+                            about: notify::About::Caffeine,
+                        }),
+                    );
                 }
             }
             Message::CaffeineLowClose(add) => {
@@ -6381,6 +7160,16 @@ impl App {
                     self.server_mut().watch_retries.remove(&id);
                     self.begin_alert(Source::StreamWatch);
                     self.begin_alert(Source::StreamFrame);
+                    let session = self.server_mut();
+                    session.streaming.unhide(&id);
+                    session.streaming.unfold();
+                    if session.rewatch_over(Instant::now()) {
+                        session.streaming.settle();
+                    }
+                    // Also once full screen gives the stage back.
+                    if let Some(before) = &mut self.ui.fullscreen {
+                        before.others_hidden = false;
+                    }
                     self.command(client::Command::WatchStream(id));
                 }
             }
@@ -6408,6 +7197,32 @@ impl App {
                 self.server_mut().streaming.others_hidden = hidden;
                 self.keep_arrangement();
             }
+            Message::ShowOthers => {
+                // Hidden together, or else one by one until none was left.
+                let together = ui::others(self) > 0;
+                let streaming = &mut self.server_mut().streaming;
+                streaming.others_hidden = false;
+                if !together {
+                    streaming.unhide_all();
+                }
+                self.keep_arrangement();
+            }
+            // It plays on, as the others do when they are hidden together. The bar it was
+            // hidden from goes with it.
+            Message::HideStream(id) => {
+                self.server_mut().streaming.hide(&id);
+                self.ui.stream_hover.take_if(|hovered| *hovered == id);
+            }
+            Message::ShowStream(id) => {
+                let streaming = &mut self.server_mut().streaming;
+                match id {
+                    Some(id) => streaming.unhide(&id),
+                    None => streaming.unhide_all(),
+                }
+                // From a stream alone on the stage: there it is to be seen.
+                streaming.others_hidden = false;
+                self.keep_arrangement();
+            }
             // One stream takes the whole screen with the others tucked away; leaving puts
             // everything back as it was.
             Message::StreamAlone(id) => {
@@ -6415,6 +7230,7 @@ impl App {
                     let before = self.server().streaming.arrangement();
                     self.ui.fullscreen.get_or_insert(before);
                     let streaming = &mut self.server_mut().streaming;
+                    streaming.settle();
                     streaming.focus(&id);
                     streaming.others_hidden = true;
                 }
@@ -6777,11 +7593,10 @@ impl App {
             Message::ShareAgain(id, found) => self.shares_found(id, found),
             Message::StopSharing(key) => {
                 if let Some(id) = self.active {
-                    self.end_reshare(id);
+                    self.stop_sharing(id, key);
                 }
-                self.server().streaming.sharing.stop_capture(key);
-                self.command(client::Command::StopSharing(key));
             }
+            Message::StopSharingOn(id) => self.stop_sharing(id, None),
             Message::DecideViewer(key, id, allow) => {
                 self.command(client::Command::DecideViewer(key, id, allow));
             }
@@ -7118,9 +7933,11 @@ impl App {
                     if alone {
                         self.open_settings(SettingsPage::Server);
                     }
+                    self.identities.note = None;
                     self.server_editor = Some(ServerEditor {
                         alone,
                         connect: alone,
+                        identity: self.usual_identity(),
                         ..ServerEditor::default()
                     });
                 }
@@ -7131,6 +7948,7 @@ impl App {
                 if alone {
                     self.open_settings(SettingsPage::Server);
                 }
+                self.identities.note = None;
                 if let Some(server) = self.servers.get(index) {
                     self.server_editor = Some(ServerEditor {
                         alone,
@@ -7143,6 +7961,7 @@ impl App {
                             .cloned()
                             .unwrap_or_default(),
                         remember: !server.password.is_empty(),
+                        identity: server.identity.clone(),
                         ..ServerEditor::default()
                     });
                 }
@@ -7163,6 +7982,18 @@ impl App {
                     editor.password = value;
                 }
             }
+            Message::ServerIdentity(id) => {
+                if let Some(editor) = &mut self.server_editor {
+                    editor.identity = id;
+                } else if self.onboarding.is_some() {
+                    self.setup_identity = Some((self.setup_about(), id));
+                }
+            }
+            Message::ImportIdentities => return self.import_identities(None),
+            Message::PickIdentityFiles => return Task::PickIdentityFiles,
+            Message::IdentityFiles(files) => return self.import_identities(Some(files)),
+            Message::IdentitiesImported(result, kept) => self.identities_imported(result, kept),
+            Message::RemoveIdentity(id) => self.remove_identity(id),
             Message::ServerAutoConnect(index, on) => {
                 let mut servers = self.servers.clone();
                 if let Some(server) = servers.get_mut(index) {
@@ -7264,16 +8095,12 @@ impl App {
                 }
             }
             Message::Stop => {
-                // Leaving cuts a live share off for its viewers, so that asks first.
-                if self.server().streaming.sharing.active() {
-                    self.disconnect_prompt = true;
-                } else if let Some(id) = self.active {
-                    self.stop_session(id);
+                if let Some(id) = self.active {
+                    self.leave_server(id);
                 }
             }
             Message::ConfirmDisconnect(leave) => {
-                self.disconnect_prompt = false;
-                if leave && let Some(id) = self.active {
+                if let Some(id) = self.disconnect_prompt.take().filter(|_| leave) {
                     self.stop_session(id);
                 }
             }
@@ -7282,17 +8109,29 @@ impl App {
                     self.stop_session(id);
                 }
             }
-            Message::StopServer(id) => self.stop_session(id),
+            Message::StopServer(id) => self.leave_server(id),
             Message::SwitchServer(id) => {
                 if self.session(id).is_some_and(|session| !session.stopping) {
                     for session in &mut self.sessions {
                         session.activate_on_connect = false;
                     }
+                    self.settling = false;
                     self.activate(Some(id));
                 }
             }
-            Message::Mute => self.toggle_mute(),
-            Message::Deafen => self.toggle_deafen(),
+            Message::Mute => self.toggle_mute_everywhere(),
+            Message::Deafen => self.toggle_deafen_everywhere(),
+            Message::MuteOn(id) => self.toggle_mute(id),
+            Message::DeafenOn(id) => self.toggle_deafen(id),
+            Message::TalkOnlyOn(id) => self.talk_only_on(id),
+            Message::MicNoticeMute => {
+                let named = self.ui.mic_open.take().map_or(Vec::new(), |on| on.servers);
+                let named = named.into_iter().filter(|id| self.microphone_open(*id));
+                let named: Vec<_> = named.collect();
+                if !named.is_empty() {
+                    self.mute_on(&named, true);
+                }
+            }
             Message::Join(id) => {
                 if self.can_request_join(id) {
                     self.begin_alert(Source::Join);
@@ -7578,6 +8417,7 @@ impl App {
                     self.close_settings();
                     self.tab = Tab::Home;
                     self.redoing_setup = true;
+                    (self.setup_identity, self.setup_usual) = (None, None);
                     self.find_ts6();
                     self.onboarding = Some(onboarding::Step::Username);
                     self.ui.nickname.focused = true;
@@ -7695,6 +8535,7 @@ impl App {
                             .collect();
                         let mut watched = streaming.watched();
                         for stream in auto_watchable(streaming, &live, &mut watched) {
+                            self.server_mut().streaming.unhide(&stream);
                             self.command(client::Command::WatchStream(stream));
                         }
                     }
@@ -7965,6 +8806,7 @@ impl App {
         let loopback = self.loopback;
         let active = self.active == Some(id);
         let tabs = self.chat_options.layout == chat::Layout::Tabs;
+        let on = self.on_server(id);
         let session = &mut self.sessions[index];
         let mut sounds_due = Vec::new();
         let mut rewatch_streams: Vec<String> = Vec::new();
@@ -7993,23 +8835,8 @@ impl App {
                         .add(server_log::Tone::Left, "", "Connection lost");
                     sounds_due.push(sounds::Sound::ConnectionLost);
                 }
-                if session.streaming.watched() > 0 {
-                    let uid = |publisher: u16| {
-                        session
-                            .state
-                            .channels
-                            .iter()
-                            .flat_map(|channel| &channel.members)
-                            .find(|member| member.id == publisher)
-                            .map(|member| member.uid.clone())
-                    };
-                    session.rewatch = session
-                        .streaming
-                        .watches()
-                        .filter_map(|watch| uid(watch.stream.publisher))
-                        .filter(|uid| !uid.is_empty())
-                        .collect();
-                }
+                let before = self.ui.fullscreen.take_if(|_| active);
+                session.lose_streams(before);
                 session.catalog_seen = false;
                 // Back, the channel is read again for what was said meanwhile, which goes after
                 // what you saw before the drop.
@@ -8038,6 +8865,7 @@ impl App {
                     cause,
                     next_try: Instant::now() + wait,
                 });
+                self.show_one_that_is_up();
             }
             client::Event::Connected(detail) => {
                 session.outage = None;
@@ -8052,7 +8880,6 @@ impl App {
                     sounds_due.push(sound);
                 }
                 session.connected = true;
-                session.mic_unsaid |= !back;
                 session.detail = detail;
                 session.history_due = session.chat.needs_restoring();
                 session.resume_until = Some(Instant::now() + RESUME_CHANNEL_WAIT);
@@ -8064,7 +8891,7 @@ impl App {
                 {
                     session.collapsed_channels = folded.iter().copied().collect();
                 }
-                let take_over = session.activate_on_connect;
+                let take_over = std::mem::take(&mut session.activate_on_connect);
                 // A new session starts muted; restore the microphone as it was, before a
                 // restart or when you last left this server. A connection that came back by
                 // itself still has it as you set it.
@@ -8074,27 +8901,40 @@ impl App {
                     .filter(|_| !back && self.mic_start == settings::MicStart::AsLeft)
                     .and_then(|saved| saved.mic_left.get(session.address.trim()))
                     .map(|left| (left.muted, left.deafened));
-                let restored = session
-                    .resume
-                    .as_mut()
-                    .map(|resume| {
-                        let state = (resume.muted, resume.deafened);
-                        (resume.muted, resume.deafened) = (true, false);
-                        state
-                    })
-                    .or(left);
+                let mic = session.mic.take();
+                let restored = mic.map(|mic| (mic.muted, mic.deafened)).or(left);
                 self.alerts.recover_in(id.0, Source::Connection);
                 let address = session.address.trim().to_owned();
                 self.alerts.recover_at(&address);
                 if let Some((muted, deafened)) = restored
                     && !loopback
                 {
-                    if !muted {
+                    // The key muted or deafened you everywhere: that goes for a server that
+                    // comes up meanwhile, and the key opens it with the others.
+                    if !muted && self.key_muted() {
+                        self.muted_by_key.push(id);
+                    } else if !muted {
                         self.set_muted(id, false);
                     }
                     if deafened {
                         self.set_deafened(id, true);
                     }
+                }
+                if !back && !loopback && self.key_deafened() {
+                    if !self.session(id).is_some_and(|session| session.deafened) {
+                        self.deafened_by_key.push(id);
+                    }
+                    self.set_deafened(id, true);
+                }
+                // What the key did before an update's restart it still undoes.
+                if let Some(mic) = mic.filter(|_| !loopback) {
+                    if mic.muted && mic.muted_by_key {
+                        self.muted_by_key.push(id);
+                    }
+                    if mic.deafened && mic.deafened_by_key {
+                        self.deafened_by_key.push(id);
+                    }
+                    self.note_microphone(id);
                 }
                 let mode = self.transmission.mode;
                 if let Some(session) = self.session_mut(id) {
@@ -8109,11 +8949,13 @@ impl App {
                     }
                     .into();
                 }
-                if take_over {
+                // Full screen isn't taken away for it: the server waits on the rail.
+                if take_over && self.ui.fullscreen.is_none() {
                     self.activate(Some(id));
                 }
-                if self.active == Some(id) {
-                    self.say_microphone();
+                self.show_one_that_is_up();
+                if !back {
+                    self.microphone_came_on(id);
                 }
             }
             client::Event::State(state) => {
@@ -8137,6 +8979,7 @@ impl App {
                 }
                 if channel_changed {
                     session.catalog_seen = false;
+                    session.catalog_quiet = Some(Instant::now() + ALREADY_LIVE);
                     session.client_usage.clear();
                     session.client_health.clear();
                     if let Some(channel) = &state.current {
@@ -8308,7 +9151,7 @@ impl App {
                 sounds_due.push(sounds::Sound::Poke);
                 // A poke always notifies, in front or not, and never waits for an earlier one.
                 poke_toast = Some(Toast {
-                    title: format!("{from} poked you"),
+                    title: format!("{from} poked you{on}"),
                     body: if message.is_empty() {
                         "Open Flexspeak to reply.".to_owned()
                     } else {
@@ -8331,7 +9174,7 @@ impl App {
                     asked_to_watch(&session.streaming.sharing.shares, &event).first()
                 {
                     toast = Some(Toast {
-                        title: format!("{name} asked to watch your stream"),
+                        title: format!("{name} asked to watch your stream{on}"),
                         body: "Open Flexspeak to let them in.".into(),
                         about: notify::About::Watch(id),
                     });
@@ -8348,29 +9191,18 @@ impl App {
                 if let streaming::Event::Catalog(catalog) = &event {
                     let auto = auto_watch_streams(session, catalog, &self.auto_watch);
                     sounds_due.extend(stream_changes(session, catalog));
-                    // Back from a dropped connection: watch again whoever is still live.
-                    if session.connected && !session.rewatch.is_empty() {
-                        let rewatch = std::mem::take(&mut session.rewatch);
-                        let members: Vec<_> = session
-                            .state
-                            .channels
-                            .iter()
-                            .flat_map(|channel| &channel.members)
-                            .collect();
-                        rewatch_streams = catalog
-                            .iter()
-                            .filter(|stream| {
-                                members.iter().any(|member| {
-                                    member.id == stream.publisher && rewatch.contains(&member.uid)
-                                })
-                            })
-                            .map(|stream| stream.id.clone())
-                            .collect();
-                    }
-                    for stream in auto {
-                        if !rewatch_streams.contains(&stream) {
-                            rewatch_streams.push(stream);
+                    // Streams play only on the server on screen: the others are watched once
+                    // you are there.
+                    if active && session.connected {
+                        rewatch_streams = session.watch_again(catalog, Instant::now());
+                        for stream in auto {
+                            if !rewatch_streams.contains(&stream) {
+                                session.show_what_opens(&stream);
+                                rewatch_streams.push(stream);
+                            }
                         }
+                    } else {
+                        session.expect(auto.into_iter().map(Again::Stream).collect());
                     }
                 }
                 // A streamer's stream starts at the volume saved for them, and muted if that
@@ -8393,6 +9225,16 @@ impl App {
                     } else if let Some(volume) = volume {
                         session.streaming.volumes.insert(stream.id.clone(), volume);
                     }
+                }
+                // As the connection drops, its streams end one by one before it says so itself:
+                // with the first of them, all are still there to be noted, and go together. One
+                // by one, the last would count as all there is, and come out of hiding for it.
+                if matches!(&event, streaming::Event::State { phase: streaming::Phase::Stopped, detail, .. }
+                    if streaming::connection_ended(detail))
+                {
+                    let before = self.ui.fullscreen.take_if(|_| active);
+                    session.lose_streams(before);
+                    session.streaming.clear_picture();
                 }
                 // Your own Stop forgets the stream first, so only an end you didn't ask for
                 // finds it still on screen.
@@ -8448,11 +9290,7 @@ impl App {
                     _ => {}
                 }
             }
-            client::Event::Transmitting(value) => {
-                if active {
-                    self.transmitting = value;
-                }
-            }
+            client::Event::Transmitting(value) => session.transmitting = value,
             client::Event::Meter {
                 level,
                 sent,
@@ -8578,6 +9416,7 @@ impl App {
                     session.refusal.take(),
                     !session.password.is_empty(),
                 );
+                let brought = session.identity.is_some();
                 self.alerts.close_server(id.0);
                 self.pace.hung_up(id.0);
                 let audio_failed = matches!(error, Some((Source::Audio, _)));
@@ -8613,7 +9452,12 @@ impl App {
                                 &address,
                                 Some(name),
                                 source,
-                                refusal.sentence(),
+                                match refusal {
+                                    client::Refusal::IdentityInUse if brought => {
+                                        client::IDENTITY_ELSEWHERE
+                                    }
+                                    _ => refusal.sentence(),
+                                },
                                 &detail,
                                 !refusal.deliberate(),
                             ),
@@ -8625,9 +9469,17 @@ impl App {
                 }
                 if active {
                     let next = self.next_active(id);
+                    let settling = self.settling;
                     self.activate(next);
+                    // You didn't choose that one either, so it goes on if it isn't up.
+                    self.settling = settling && !self.server().connected;
                 }
+                let by_itself = !self.sessions[index].stopping && !active;
+                self.ui.rail_kept |= by_itself && self.sessions.len() == 2;
                 self.sessions.remove(index);
+                self.disconnect_prompt.take_if(|asked| *asked == id);
+                self.muted_by_key.retain(|other| *other != id);
+                self.deafened_by_key.retain(|other| *other != id);
                 // Nothing is left to read there. Its notifications still go when you're back.
                 for missed in &mut self.missed {
                     if missed.session == id {
@@ -8641,11 +9493,12 @@ impl App {
                         self.alerts.recover(Source::Audio);
                     }
                     self.ptt.store(false, Ordering::Release);
-                    self.transmitting = false;
                     self.level = 0.0;
                     self.audio_buffer_bytes = 0;
                     self.loopback = false;
                     self.resume = None;
+                    self.settling = false;
+                    self.ui.rail_kept = false;
                     self.home.status = "Disconnected".into();
                     if self.closing {
                         return Task::Exit;
@@ -8657,10 +9510,10 @@ impl App {
             self.send_to(id, client::Command::WatchStream(stream));
         }
         for sound in sounds_due {
-            self.play_sound(sound);
+            self.play_sound_from(id, sound);
         }
         if toast.is_some() {
-            self.background_attention(toast);
+            self.background_attention(Some(id), toast);
         }
         if let Some(toast) = poke_toast {
             if !self.window_focused {
@@ -8927,7 +9780,7 @@ impl App {
             .and_then(|member| monster::server_uid(&member.uid))
     }
 
-    /// The public key of the identity Flexspeak connects with, read on first use.
+    /// The public key of Flexspeak's own identity, read on first use.
     fn own_key(&mut self) -> Option<tsproto_types::crypto::EccKeyPubP256> {
         if self.own_key.is_none() {
             // Tests set it, rather than make an identity in this computer's own folder.
@@ -9020,14 +9873,16 @@ impl App {
         if self.chat_server.due(wanted, now) {
             tasks.push(self.ask_chat_server());
         }
-        let key = if wanted && self.chat_server.uid().is_some() {
+        let own = if wanted && self.chat_server.uid().is_some() {
             self.own_key()
         } else {
             None
         };
         let files = self.chat_server.files();
         for index in 0..self.sessions.len() {
-            let backend = self.backend_blocked(&self.sessions[index], key.as_ref());
+            let session = &self.sessions[index];
+            let key = session.identity.as_ref().or(own.as_ref());
+            let backend = self.backend_blocked(session, key);
             let blocked = self.share_blocked(&self.sessions[index], backend);
             let session = &mut self.sessions[index];
             session.files_ready = files && backend.is_none();
@@ -9775,9 +10630,13 @@ impl App {
         // background they sound and flash the taskbar. Other channel and server messages only
         // wait as unread.
         let for_you = entry.scope.is_private() || entry.mention;
+        if for_you && !active && self.window_focused {
+            // On another server it would wait unheard until you look there.
+            self.play_sound(sounds::Sound::PrivateMessage);
+        }
         if for_you && !self.window_focused {
             self.play_sound(sounds::Sound::PrivateMessage);
-            self.background_attention(None);
+            self.background_attention(Some(id), None);
             self.message_missed(id, &entry);
         }
         let Some(session) = self.session_mut(id) else {
@@ -9787,6 +10646,9 @@ impl App {
             return;
         }
         session.chat.mark_unread(&entry.scope);
+        if entry.mention && !active {
+            session.unseen_mentions = session.unseen_mentions.saturating_add(1);
+        }
         if active
             && !showing
             && options.popups
@@ -10234,7 +11096,7 @@ impl App {
         if !self.server().connected || self.server().stopping {
             "Inactive"
         } else if self.loopback {
-            match (self.transmission.mode, self.transmitting) {
+            match (self.transmission.mode, self.server().transmitting) {
                 (transmission::Mode::PushToTalk, false) => "Local test: hold push-to-talk",
                 (transmission::Mode::VoiceActivation, false) => "Local test: waiting for speech",
                 _ => "Local test only",
@@ -10243,10 +11105,10 @@ impl App {
             "Muted (deafened)"
         } else if self.server().muted {
             "Muted"
-        } else if !self.server().state.can_talk {
+        } else if self.server().state.silenced {
             "Blocked by server"
         } else {
-            match (self.transmission.mode, self.transmitting) {
+            match (self.transmission.mode, self.server().transmitting) {
                 (transmission::Mode::PushToTalk, false) => "Waiting for push-to-talk",
                 (transmission::Mode::VoiceActivation, false) => "Waiting for speech",
                 (transmission::Mode::Continuous, _) => "Unmuted",
@@ -10255,22 +11117,26 @@ impl App {
         }
     }
 
+    /// Whether anyone hears you, on any server: there is one microphone.
     fn microphone_icon(&self) -> Icon {
-        if self.server().connected
-            && !self.server().stopping
-            && (self.loopback
-                || (!self.server().muted
-                    && !self.server().deafened
-                    && self.server().state.can_talk))
-        {
+        let testing = self.loopback && self.server().connected && !self.server().stopping;
+        let heard = || !self.loopback && self.sessions.iter().any(ServerSession::hears_you);
+        if testing || heard() {
             Icon::Mic
         } else {
             Icon::MicOff
         }
     }
 
+    /// Whether you hear anyone, on any server.
     fn playback_icon(&self) -> Icon {
-        if self.server().deafened {
+        let servers = self.switchable();
+        let deafened = if servers.is_empty() {
+            self.server().deafened
+        } else {
+            servers.iter().all(|session| session.deafened)
+        };
+        if deafened {
             Icon::HeadphoneOff
         } else {
             Icon::Headphones
@@ -10314,13 +11180,7 @@ impl App {
             .map(|channel| channel.id)
     }
     fn own_id(&self) -> Option<u16> {
-        self.server()
-            .state
-            .channels
-            .iter()
-            .flat_map(|channel| &channel.members)
-            .find(|member| member.is_self)
-            .map(|member| member.id)
+        self.server().own_id()
     }
     /// Whether these clients can be moved: the server hasn't denied it for any of them.
     fn can_move(&self, ids: &[u16]) -> bool {
@@ -10547,6 +11407,262 @@ mod tests {
         let _ = app.update(Message::ServerAddress(address.into()));
         let _ = app.update(Message::ServerPassword(password.into()));
         let _ = app.update(Message::SubmitServer);
+    }
+
+    /// An app that keeps identities in its own folder, with a TeamSpeak export of each of these
+    /// to import.
+    fn with_exports(name: &str, exports: &[(&str, u8)]) -> (App, PathBuf, Vec<PathBuf>) {
+        let (mut app, root) = saved_fixture(name);
+        app.identities.folder = Some(root.join("identities"));
+        let files = exports
+            .iter()
+            .map(|(name, number)| {
+                let path = root.join(format!("{name}.ini"));
+                let key = identities::tests::scrambled(&identities::tests::made(*number, 0));
+                std::fs::write(&path, format!("id={name}\nidentity=\"{key}\"\n")).unwrap();
+                path
+            })
+            .collect();
+        (app, root, files)
+    }
+
+    /// Imports these files and waits for it.
+    fn import(app: &mut App, files: &[PathBuf]) {
+        let Task::Perform(work) = app.update(Message::IdentityFiles(files.to_vec())) else {
+            panic!("nothing is read")
+        };
+        assert!(app.identities.importing);
+        let done = work();
+        let shown = format!("{done:?}");
+        assert!(
+            !shown.contains("0V") && !shown.contains("MG"),
+            "no key: {shown}"
+        );
+        let _ = app.update(done);
+        assert!(!app.identities.importing);
+    }
+
+    #[test]
+    fn an_identity_is_imported_and_chosen_for_one_server_and_stays_with_it() {
+        let (mut app, root, files) =
+            with_exports("identity-choice", &[("Work", 1), ("Friends", 2)]);
+        add_server(&mut app, "Two", "two.example", "");
+        import(&mut app, &files);
+        assert_eq!(
+            app.identities.note,
+            Some(Ok("2 identities added.".to_owned()))
+        );
+        let ids: Vec<_> = app
+            .identities
+            .kept
+            .iter()
+            .map(|kept| (kept.name.clone(), kept.id.clone()))
+            .collect();
+        let work = &ids.iter().find(|(name, _)| name == "Work").unwrap().1;
+        // Nothing changes for a server until it is chosen there.
+        assert!(app.servers.iter().all(|server| server.identity.is_empty()));
+        let _ = app.update(Message::EditServer(1));
+        let _ = app.update(Message::ServerIdentity(work.clone()));
+        let _ = app.update(Message::SubmitServer);
+        assert_eq!(app.servers[1].identity, *work);
+        assert!(app.servers[0].identity.is_empty());
+        let saved = settings::load(app.settings_path.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.servers[1].identity, *work);
+        // It outlives another edit of the server, and what else saves the list.
+        let _ = app.update(Message::EditServer(1));
+        let _ = app.update(Message::ServerName("Renamed".into()));
+        let _ = app.update(Message::SubmitServer);
+        let _ = app.update(Message::ServerAutoConnect(1, true));
+        assert_eq!(app.servers[1].identity, *work);
+        // Importing them again finds nothing new.
+        import(&mut app, &files);
+        assert_eq!(
+            app.identities.note,
+            Some(Ok("Nothing new. 2 identities already here.".to_owned()))
+        );
+        // While a server uses it, it stays; the other goes on the second press.
+        let friends = ids.iter().find(|(name, _)| name == "Friends").unwrap();
+        for _ in 0..2 {
+            let _ = app.update(Message::RemoveIdentity(work.clone()));
+        }
+        assert_eq!(app.identities.kept.len(), 2);
+        let _ = app.update(Message::RemoveIdentity(friends.1.clone()));
+        assert_eq!(app.identities.kept.len(), 2, "the first press only asks");
+        let _ = app.update(Message::RemoveIdentity(friends.1.clone()));
+        assert_eq!(app.identities.kept.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn importing_while_adding_a_server_chooses_what_teamspeak_would_and_more_servers_follow() {
+        let (mut app, root, files) = with_exports("identity-adding", &[("Work", 1)]);
+        app.open_settings(SettingsPage::Server);
+        let _ = app.update(Message::EditServer(0));
+        import(&mut app, &files);
+        let work = app.identities.kept[0].id.clone();
+        assert_eq!(app.server_editor.as_ref().unwrap().identity, work);
+        let _ = app.update(Message::SubmitServer);
+        // Every server uses it now, so the next one starts with it too.
+        let _ = app.update(Message::AddServer);
+        assert_eq!(app.server_editor.as_ref().unwrap().identity, work);
+        // A choice made is not changed by another import.
+        let _ = app.update(Message::ServerIdentity(String::new()));
+        let _ = app.update(Message::ServerAddress("two.example".into()));
+        let _ = app.update(Message::SubmitServer);
+        assert!(app.servers[1].identity.is_empty());
+        let _ = app.update(Message::AddServer);
+        assert!(
+            app.server_editor.as_ref().unwrap().identity.is_empty(),
+            "they differ, so it starts with Flexspeak's own"
+        );
+        // A file that isn't one is named, and what is here stays.
+        let _ = app.update(Message::CancelServer);
+        let wrong = root.join("notes.txt");
+        std::fs::write(&wrong, "nothing").unwrap();
+        import(&mut app, &[wrong]);
+        assert_eq!(
+            app.identities.note,
+            Some(Err(
+                "notes.txt isn't an identity TeamSpeak exported.".to_owned()
+            ))
+        );
+        assert_eq!(app.identities.kept.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn setup_run_again_shows_and_changes_the_identity_of_the_server_it_is_about() {
+        let (mut app, root, files) = with_exports("identity-again", &[("Work", 1), ("Fun", 2)]);
+        import(&mut app, &files);
+        let [fun, work] = [0, 1].map(|n: usize| app.identities.kept[n].id.clone());
+        app.servers[0].identity = work.clone();
+        app.servers.push(settings::Server {
+            identity: fun.clone(),
+            ..settings::Server::new("two.example")
+        });
+        let _ = app.update(Message::RedoSetup);
+        app.onboarding = Some(onboarding::Step::Server);
+        assert_eq!(app.identity_in_setup(), work);
+        // An import offers its own only to a server that is new.
+        import(&mut app, &files[..1]);
+        assert_eq!(app.identity_in_setup(), work);
+        let _ = app.update(Message::Address("TWO.example".into()));
+        assert_eq!(app.identity_in_setup(), fun);
+        let first = app.servers[0].address.clone();
+        let _ = app.update(Message::Address(first));
+        let _ = app.update(Message::ServerIdentity(String::new()));
+        assert!(app.save_setup());
+        assert!(app.servers[0].identity.is_empty());
+        assert_eq!(app.servers[1].identity, fun, "the other keeps its own");
+        // Back on the step after saving, it is still what is shown.
+        assert!(app.identity_in_setup().is_empty());
+
+        // Chosen for the second server, it changes no other one, also when setup saves again.
+        let _ = app.update(Message::Address("TWO.example".into()));
+        let _ = app.update(Message::ServerIdentity(work.clone()));
+        let _ = app.update(Message::Password("secret".into()));
+        // What TeamSpeak brings along starts with the one TeamSpeak uses.
+        app.setup_usual = Some(fun.clone());
+        app.ts6 = Some(ts6_import::Imported {
+            servers: vec!["three.example".into(), "Two.Example".into()],
+            ..Default::default()
+        });
+        for _ in 0..2 {
+            assert!(app.save_setup());
+            let identities: Vec<_> = app.servers.iter().map(|s| s.identity.as_str()).collect();
+            assert_eq!(identities, ["", &work, &fun]);
+        }
+        assert_eq!(app.server_passwords["two.example"], "secret");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn edit_server_follows_its_server_when_another_computer_changes_the_list() {
+        let (mut app, root) = saved_fixture("editor-follows");
+        add_server(&mut app, "Two", "two.example", "");
+        let _ = app.update(Message::EditServer(1));
+        let mut next = app.saved.clone().unwrap();
+        next.servers.reverse();
+        app.apply_settings(next);
+        let _ = app.update(Message::ServerName("Second".into()));
+        let _ = app.update(Message::SubmitServer);
+        assert_eq!(app.servers.len(), 2);
+        assert_eq!(app.servers[0].name, "Second");
+        // Gone from the list, saving adds it again and changes no other.
+        let _ = app.update(Message::EditServer(0));
+        let mut next = app.saved.clone().unwrap();
+        next.servers.remove(0);
+        let left = next.servers.clone();
+        app.apply_settings(next);
+        let _ = app.update(Message::RemoveServer);
+        assert_eq!(app.servers, left);
+        let _ = app.update(Message::SubmitServer);
+        assert_eq!(app.servers.len(), 2);
+        assert_eq!(app.servers[0], left[0]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Going there as someone else would lose your groups and your name, or take someone's.
+    #[test]
+    fn a_server_whose_identity_is_gone_isnt_connected_to_as_someone_else() {
+        let (mut app, root, files) = with_exports("identity-gone", &[("Work", 1)]);
+        import(&mut app, &files);
+        let work = app.identities.kept[0].id.clone();
+        let _ = app.update(Message::EditServer(0));
+        let _ = app.update(Message::ServerIdentity(work.clone()));
+        let _ = app.update(Message::SubmitServer);
+        std::fs::remove_dir_all(root.join("identities")).unwrap();
+        let _ = app.update(Message::Connect(0));
+        assert!(app.sessions.is_empty(), "no connection starts");
+        let alert = app.alerts.current().unwrap();
+        assert_eq!(alert.source, Source::Connection);
+        assert!(alert.detail.contains("Choose another"), "{}", alert.detail);
+        // Choosing Flexspeak's own again clears the way, and the next try clears the alert.
+        assert_eq!(app.identities.name(&work).as_deref(), Some("Work"));
+        app.identities.kept.clear();
+        assert_eq!(app.identities.name(&work), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn setup_gives_the_servers_it_adds_the_identity_chosen_there() {
+        let (mut app, root) = setup_fixture("identity");
+        app.nickname = "Alex".into();
+        app.address = "one.example".into();
+        app.setup_identity = Some((None, "ab".repeat(20)));
+        app.ts6 = Some(ts6_import::Imported {
+            servers: vec!["two.example".into()],
+            ..Default::default()
+        });
+        assert!(app.save_setup());
+        assert_eq!(app.servers.len(), 2);
+        assert!(
+            app.servers
+                .iter()
+                .all(|server| server.identity == "ab".repeat(20))
+        );
+        // Run again later, it leaves those servers alone.
+        app.onboarding = Some(onboarding::Step::Server);
+        app.ts6 = None;
+        app.setup_identity = Some((None, "cd".repeat(20)));
+        app.address = "three.example".into();
+        assert!(app.save_setup());
+        let chosen: Vec<_> = app
+            .servers
+            .iter()
+            .map(|server| (server.address.as_str(), &server.identity[..2]))
+            .collect();
+        assert_eq!(
+            chosen,
+            [
+                ("three.example", "cd"),
+                ("one.example", "ab"),
+                ("two.example", "ab")
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -10844,25 +11960,799 @@ mod tests {
         (app, first, second)
     }
 
+    /// Muted on each of these, in turn.
+    fn muted(app: &App, ids: [hub::SessionId; 2]) -> [bool; 2] {
+        ids.map(|id| app.session(id).unwrap().muted)
+    }
+
+    fn deafened(app: &App, ids: [hub::SessionId; 2]) -> [bool; 2] {
+        ids.map(|id| app.session(id).unwrap().deafened)
+    }
+
+    fn shared(id: &str, publisher: u16) -> streaming::StreamInfo {
+        streaming::StreamInfo {
+            id: id.into(),
+            publisher,
+            name: "Screen".into(),
+            viewers: 0,
+            has_audio: true,
+            server_relayed: false,
+        }
+    }
+
+    fn streaming(app: &mut App, id: hub::SessionId, event: streaming::Event) {
+        let _ = app.update(Message::Backend(id, client::Event::Streaming(event)));
+    }
+
+    /// A watched stream's first picture, on its place of the stage.
+    fn playing(app: &mut App, id: hub::SessionId, slot: usize, stream: &streaming::StreamInfo) {
+        let surfaces = &app.session(id).unwrap().streaming.surfaces;
+        let generation = surfaces.get(slot).begin();
+        let event = streaming::Event::State {
+            generation,
+            slot,
+            stream: stream.clone(),
+            phase: streaming::Phase::Receiving,
+            detail: String::new(),
+        };
+        streaming(app, id, event);
+    }
+
+    /// The streams asked for since the last look.
+    fn asked_for(commands: &mut mpsc::Receiver<client::Command>) -> Vec<String> {
+        let sent = std::iter::from_fn(|| commands.try_recv().ok());
+        sent.filter_map(|command| match command {
+            client::Command::WatchStream(id) => Some(id),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// Two servers with people on the first, whose streams are `a`, `b` and `c`.
+    fn watching_two() -> (App, Connection, Connection, Vec<streaming::StreamInfo>) {
+        let (mut app, first, second) = two_servers();
+        let (mut other, _commands) = session_fixture();
+        app.session_mut(first.0).unwrap().state = std::mem::take(&mut other.server_mut().state);
+        // Mara runs a screen and a camera; only the screen is watched.
+        let streams = vec![shared("a", 2), shared("b", 3), shared("c", 2)];
+        streaming(
+            &mut app,
+            first.0,
+            streaming::Event::Catalog(streams.clone()),
+        );
+        for (slot, stream) in streams[..2].iter().enumerate() {
+            playing(&mut app, first.0, slot, stream);
+        }
+        (app, first, second, streams)
+    }
+
     #[test]
-    fn mute_deafen_and_shortcuts_act_on_the_active_server_only() {
-        let (mut app, (first, mut first_commands), (second, mut second_commands)) = two_servers();
-        let _ = app.update(Message::Shortcut(shortcuts::Action::Mute));
+    fn the_streams_you_watched_are_there_again_when_you_come_back() {
+        let (mut app, (first, mut to_first), (second, _b), streams) = watching_two();
+        let _ = app.update(Message::FocusStream("b".into()));
+        let _ = asked_for(&mut to_first);
+        let _ = app.update(Message::SwitchServer(second));
+        assert_eq!(app.session(first).unwrap().streaming.watched(), 0);
+        // Off screen nothing is watched: the picture would play to nobody.
+        let list = || streaming::Event::Catalog(streams.clone());
+        streaming(&mut app, first, list());
+        assert!(asked_for(&mut to_first).is_empty());
+
+        let _ = app.update(Message::SwitchServer(first));
+        app.played_sounds.clear();
+        // The list fills up over a moment.
+        streaming(&mut app, first, streaming::Event::Catalog(Vec::new()));
+        streaming(
+            &mut app,
+            first,
+            streaming::Event::Catalog(streams[..1].to_vec()),
+        );
+        assert_eq!(asked_for(&mut to_first), ["a"]);
+        playing(&mut app, first, 0, &streams[0]);
+        streaming(&mut app, first, list());
+        assert_eq!(asked_for(&mut to_first), ["b"], "not her camera");
+        playing(&mut app, first, 1, &streams[1]);
+        let view = &app.server().streaming;
+        assert_eq!(
+            view.stage().map(|watch| watch.stream.id.as_str()),
+            Some("b"),
+            "laid out as it was"
+        );
+        assert!(app.played_sounds.is_empty(), "nobody has just gone live");
+        streaming(&mut app, first, list());
+        assert!(asked_for(&mut to_first).is_empty(), "once");
+    }
+
+    #[test]
+    fn a_layout_made_while_streams_come_back_stays() {
+        let (mut app, (first, _a), (second, _b), streams) = watching_two();
+        let _ = app.update(Message::FocusStream("b".into()));
+        let _ = app.update(Message::SwitchServer(second));
+        let _ = app.update(Message::SwitchServer(first));
+        playing(&mut app, first, 0, &streams[0]);
+        let _ = app.update(Message::StreamLayout(None));
+        playing(&mut app, first, 1, &streams[1]);
+        assert!(app.server().streaming.stage().is_none(), "still the grid");
+    }
+
+    #[test]
+    fn a_stream_you_were_let_in_to_by_hand_isnt_asked_for_again() {
+        let (mut app, (first, mut to_first), (second, _b), streams) = watching_two();
+        app.server_mut().streaming.watching[0].comeback.by_hand = true;
+        let _ = app.update(Message::SwitchServer(second));
+        let _ = app.update(Message::SwitchServer(first));
+        let _ = asked_for(&mut to_first);
+        streaming(&mut app, first, streaming::Event::Catalog(streams));
+        assert_eq!(asked_for(&mut to_first), ["b"]);
+    }
+
+    #[test]
+    fn someone_always_watched_waits_until_you_are_on_their_server() {
+        let (mut app, (first, mut to_first), (second, _b), streams) = watching_two();
+        app.auto_watch.insert("uid-2".into());
+        let _ = app.update(Message::SwitchServer(second));
+        let session = app.session_mut(first).unwrap();
+        session.rewatch.clear();
+        session.streaming.catalog.clear();
+        let _ = asked_for(&mut to_first);
+        streaming(
+            &mut app,
+            first,
+            streaming::Event::Catalog(streams[..1].to_vec()),
+        );
+        assert!(asked_for(&mut to_first).is_empty());
+        assert!(app.alerts.current().is_none());
+        let _ = app.update(Message::SwitchServer(first));
+        streaming(&mut app, first, streaming::Event::Catalog(streams));
+        assert_eq!(asked_for(&mut to_first)[0], "a");
+    }
+
+    #[test]
+    fn after_a_dropped_connection_an_empty_list_doesnt_end_the_wait() {
+        let (mut app, (first, mut to_first), _second, streams) = watching_two();
+        let state = app.server().state.clone();
+        let lost = client::Event::Status(client::CONNECTION_LOST.into());
+        let _ = app.update(Message::Backend(first, lost));
+        let _ = app.update(Message::Backend(first, client::Event::Connected("".into())));
+        let _ = app.update(Message::Backend(first, client::Event::State(state)));
+        let _ = asked_for(&mut to_first);
+        streaming(&mut app, first, streaming::Event::Catalog(Vec::new()));
+        streaming(&mut app, first, streaming::Event::Catalog(streams.clone()));
+        let asked = asked_for(&mut to_first);
+        assert!(asked.contains(&"a".into()) && asked.contains(&"b".into()));
+        // Whoever isn't back in time is let go, and doesn't open by themselves later.
+        for person in ["uid-9", "uid-2"] {
+            app.server_mut().rewatch = vec![Again::Person(person.into())];
+            app.server_mut().rewatch_until = Some(Instant::now());
+            streaming(&mut app, first, streaming::Event::Catalog(streams.clone()));
+            assert!(app.server().rewatch.is_empty());
+            assert!(asked_for(&mut to_first).is_empty());
+        }
+    }
+
+    /// As the client sends it: each stream ends first, then the connection is said to be lost.
+    #[test]
+    fn a_dropped_connection_brings_the_streams_back_as_they_were_laid_out() {
+        let (mut app, (first, mut to_first), _second, streams) = watching_two();
+        let state = app.server().state.clone();
+        let _ = app.update(Message::FocusStream("a".into()));
+        let _ = app.update(Message::HideStream("b".into()));
+        // One stream has the screen as it happens. The hidden one is the last to end.
+        let _ = app.update(Message::StreamAlone("a".into()));
+        assert!(app.ui.fullscreen.is_some());
+        let view = &app.server().streaming;
+        let generations = [0, 1].map(|n| view.watching(&streams[n].id).unwrap().generation);
+        for (slot, generation) in generations.into_iter().enumerate() {
+            let stream = &streams[slot];
+            let ended = streaming::Event::State {
+                generation,
+                slot,
+                stream: stream.clone(),
+                phase: streaming::Phase::Stopped,
+                detail: "The server connection ended".into(),
+            };
+            streaming(&mut app, first, ended);
+        }
+        assert_eq!(app.server().streaming.watched(), 0);
+        let lost = client::Event::Status(client::CONNECTION_LOST.into());
+        let _ = app.update(Message::Backend(first, lost));
+        assert!(app.ui.fullscreen.is_none());
+        let _ = app.update(Message::Backend(first, client::Event::Connected("".into())));
+        let _ = app.update(Message::Backend(first, client::Event::State(state)));
+        let _ = asked_for(&mut to_first);
+        streaming(&mut app, first, streaming::Event::Catalog(streams.clone()));
+        let asked = asked_for(&mut to_first);
+        assert!(asked.contains(&"a".into()) && asked.contains(&"b".into()));
+        for (slot, stream) in streams[..2].iter().enumerate() {
+            playing(&mut app, first, slot, stream);
+        }
+        let view = &app.server().streaming;
+        assert_eq!(view.stage().unwrap().stream.id, "a", "large as before");
+        assert!(view.is_hidden("b") && !view.others_hidden);
+    }
+
+    #[test]
+    fn a_stream_put_away_shows_once_it_opens_by_itself() {
+        let (mut app, (first, mut to_first), _second, streams) = watching_two();
+        let _ = asked_for(&mut to_first);
+        let _ = app.update(Message::HideStream("c".into()));
+        assert!(app.server().streaming.is_hidden("c"));
+        // Mara, whose camera it is.
+        let _ = app.update(Message::ToggleAutoWatch(2));
+        assert_eq!(asked_for(&mut to_first), ["c"]);
+        assert!(!app.server().streaming.is_hidden("c"));
+        // It opens as well when the connection was lost while it was only on offer.
+        let _ = app.update(Message::HideStream("c".into()));
+        app.server_mut().lose_streams(None);
+        app.server_mut().streaming.reset();
+        let due = app.server_mut().watch_again(&streams, Instant::now());
+        assert!(due.contains(&"c".into()));
+        assert!(!app.server().streaming.is_hidden("c"));
+        // And when a try at it that failed is made again.
+        playing(&mut app, first, 1, &streams[1]);
+        let _ = app.update(Message::HideStream("c".into()));
+        let now = Instant::now();
+        let retry = WatchRetry {
+            tries: 1,
+            failed: now,
+            due: Some(now),
+        };
+        let session = app.server_mut();
+        session.streaming.settle();
+        session.streaming.catalog = streams.clone();
+        session.watch_retries.insert("c".into(), retry);
+        assert_eq!(app.due_watch_retries(now), [(first, "c".to_owned())]);
+        assert!(!app.server().streaming.is_hidden("c"));
+        // And when it is opened for being hers, as in a channel you come to.
+        playing(&mut app, first, 1, &streams[1]);
+        let _ = app.update(Message::HideStream("c".into()));
+        assert!(app.server().streaming.is_hidden("c"));
+        app.server_mut().rewatch.clear();
+        app.server_mut().streaming.settle();
+        app.server_mut().catalog_seen = false;
+        streaming(&mut app, first, streaming::Event::Catalog(streams));
+        assert!(asked_for(&mut to_first).contains(&"c".into()));
+        assert!(!app.server().streaming.is_hidden("c"));
+    }
+
+    #[test]
+    fn a_layout_isnt_kept_for_a_stream_that_wont_come_back() {
+        let (mut app, (first, _a), (second, _b), streams) = watching_two();
+        app.server_mut().streaming.watching[0].comeback.by_hand = true;
+        app.server_mut().streaming.watching[1].comeback.by_hand = true;
+        let _ = app.update(Message::FocusStream("b".into()));
+        let _ = app.update(Message::SwitchServer(second));
+        let _ = app.update(Message::SwitchServer(first));
+        assert!(!app.server().streaming.had_a_place("b"));
+        // Neither once the wait for the rest is over.
+        playing(&mut app, first, 1, &streams[1]);
+        app.server_mut().streaming.leave(|_| true);
+        assert!(app.server().streaming.had_a_place("b"));
+        app.server_mut().streaming.clear_picture();
+        let _ = app.update(Message::WatchStream("c".into()));
+        assert!(!app.server().streaming.had_a_place("b"));
+    }
+
+    /// Folded away, the others come back for a stream you ask for, which would otherwise join
+    /// them out of sight. In full screen as well, and once that is left.
+    #[test]
+    fn a_stream_you_ask_for_is_not_folded_away() {
+        let (mut app, (_, mut to_first), _second, _streams) = watching_two();
+        let _ = asked_for(&mut to_first);
+        let _ = app.update(Message::FocusStream("a".into()));
+        let _ = app.update(Message::HideOtherStreams(true));
+        let _ = app.update(Message::StreamAlone("a".into()));
+        assert!(app.server().streaming.others_hidden);
+        let _ = app.update(Message::WatchStream("c".into()));
+        assert!(!app.server().streaming.others_hidden);
+        let _ = app.update(Message::LeaveFullscreen);
+        assert!(!app.server().streaming.others_hidden);
+        assert_eq!(app.server().streaming.focused.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_hidden_stream_plays_on_and_comes_back() {
+        let (mut app, (first, mut to_first), _second, streams) = watching_two();
+        let _ = asked_for(&mut to_first);
+        app.ui.stream_hover = Some("b".into());
+        let _ = app.update(Message::HideStream("b".into()));
+        assert!(to_first.try_recv().is_err(), "the server isn't told");
+        assert!(app.ui.stream_hover.is_none(), "its bar went with it");
+        let view = &app.server().streaming;
+        assert_eq!((view.watched(), view.shown().count()), (2, 1));
+        // Watching one you had put away brings it back, as does the button over the streams.
+        let _ = app.update(Message::HideStream("c".into()));
+        assert!(app.server().streaming.is_hidden("c"));
+        let _ = app.update(Message::WatchStream("c".into()));
+        assert!(!app.server().streaming.is_hidden("c"));
+        let _ = app.update(Message::ShowStream(Some("b".into())));
+        assert_eq!(app.server().streaming.shown().count(), 2);
+        // Away and back, one that was hidden still is.
+        let _ = app.update(Message::HideStream("b".into()));
+        let second = app.sessions[1].id;
+        let _ = app.update(Message::SwitchServer(second));
+        let _ = app.update(Message::SwitchServer(first));
+        for (slot, stream) in streams[..2].iter().enumerate() {
+            playing(&mut app, first, slot, stream);
+        }
+        assert!(app.server().streaming.is_hidden("b"));
+        // With all of them hidden one by one, the tab over the last brings them back.
+        let _ = app.update(Message::HideStream("c".into()));
+        let _ = app.update(Message::ShowOthers);
+        assert!(
+            !["b", "c"]
+                .iter()
+                .any(|id| app.server().streaming.is_hidden(id))
+        );
+    }
+
+    #[test]
+    fn leaving_a_server_you_share_on_asks_about_that_one() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        streaming(
+            &mut app,
+            second,
+            streaming::Event::Publishing(streaming::publishing::Status {
+                key: 1,
+                active: true,
+                ..Default::default()
+            }),
+        );
+        let stopping = |app: &App, id| app.session(id).is_none_or(|session| session.stopping);
+        let _ = app.update(Message::StopServer(second));
+        assert_eq!(app.disconnect_prompt, Some(second));
+        assert!(!stopping(&app, second));
+        // Thrown out meanwhile, there is nothing left to ask, and the other isn't left instead.
+        let _ = app.update(Message::Backend(second, client::Event::Stopped(None)));
+        assert_eq!(app.disconnect_prompt, None);
+        let _ = app.update(Message::ConfirmDisconnect(true));
+        assert!(!stopping(&app, first));
+        let _ = app.update(Message::StopServer(first));
+        assert!(stopping(&app, first), "not live there, so at once");
+    }
+
+    #[test]
+    fn a_share_on_another_server_ends_from_its_own_menu() {
+        let (mut app, (first, mut to_first), (second, mut to_second)) = two_servers();
+        while to_first.try_recv().is_ok() || to_second.try_recv().is_ok() {}
+        let _ = app.update(Message::StopSharingOn(second));
         assert!(matches!(
-            first_commands.try_recv(),
+            to_second.try_recv(),
+            Ok(client::Command::StopSharing(None))
+        ));
+        assert!(to_first.try_recv().is_err());
+        assert_eq!(app.active, Some(first));
+    }
+
+    #[test]
+    fn a_line_for_you_on_another_server_sounds_and_waits_on_its_tile() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        app.window_focused = true;
+        let chat = &mut app.server_mut().chat;
+        let line = chat.add(
+            chat::Scope::Channel,
+            chat::Kind::Message,
+            false,
+            "Mara".into(),
+            "Lobby".into(),
+            "hey you",
+            "21:04".into(),
+        );
+        let line = line.clone();
+        let line = |mention| chat::Entry {
+            mention,
+            ..line.clone()
+        };
+        for (id, mention, sounds, waiting) in [
+            (second, false, 0, 0),
+            (second, true, 1, 1),
+            (first, true, 0, 1),
+        ] {
+            app.played_sounds.clear();
+            app.chat_arrived(id, line(mention));
+            assert_eq!(app.played_sounds.len(), sounds, "{id:?} {mention}");
+            assert_eq!(app.session(second).unwrap().unseen_mentions, waiting);
+        }
+        let _ = app.update(Message::SwitchServer(second));
+        assert_eq!(app.server().unseen_mentions, 0);
+    }
+
+    #[test]
+    fn the_server_you_are_deafened_on_is_quiet_about_who_comes_and_goes() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        let _ = app.update(Message::DeafenOn(second));
+        app.played_sounds.clear();
+        app.play_sound_from(second, sounds::Sound::PersonJoinedChannel);
+        assert!(app.played_sounds.is_empty());
+        app.play_sound_from(second, sounds::Sound::Poke);
+        app.play_sound_from(first, sounds::Sound::PersonJoinedChannel);
+        assert_eq!(app.played_sounds.len(), 2);
+    }
+
+    #[test]
+    fn a_server_that_connects_leaves_full_screen_alone() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        app.ui.fullscreen = Some(app.server().streaming.arrangement());
+        let session = app.session_mut(second).unwrap();
+        session.connected = false;
+        session.activate_on_connect = true;
+        let connected = || client::Event::Connected(String::new());
+        let _ = app.update(Message::Backend(second, connected()));
+        assert_eq!(app.active, Some(first));
+        assert!(app.ui.fullscreen.is_some());
+        // Nor does it come to the front later by itself.
+        app.ui.fullscreen = None;
+        let _ = app.update(Message::Backend(second, connected()));
+        assert_eq!(app.active, Some(first));
+    }
+
+    #[test]
+    fn at_launch_the_server_that_is_up_is_shown() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        let down = |app: &mut App| {
+            let session = app.session_mut(first).unwrap();
+            session.connected = false;
+            session.outage = Some(Outage {
+                cause: client::Cause::NoAnswer,
+                next_try: Instant::now(),
+            });
+        };
+        down(&mut app);
+        app.show_one_that_is_up();
+        assert_eq!(app.active, Some(first), "you chose it");
+        app.settling = true;
+        app.show_one_that_is_up();
+        assert_eq!(app.active, Some(second));
+        // Once: the first one coming up changes nothing, nor the second going.
+        assert!(!app.settling);
+        // Neither does one that got through first and drops hours later.
+        app.activate(Some(first));
+        app.settling = true;
+        let _ = app.update(Message::Backend(
+            first,
+            client::Event::Connected(String::new()),
+        ));
+        assert!(!app.settling);
+        down(&mut app);
+        app.show_one_that_is_up();
+        assert_eq!(app.active, Some(first));
+        // Nor one shown in place of a server that refused you.
+        app.settling = true;
+        let _ = app.update(Message::Backend(first, client::Event::Stopped(None)));
+        assert_eq!(app.active, Some(second));
+        assert!(!app.settling);
+    }
+
+    #[test]
+    fn an_update_brings_back_a_server_that_was_reconnecting() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        for (id, address) in [(first, "a.example"), (second, "b.example")] {
+            app.session_mut(id).unwrap().address = address.into();
+        }
+        let session = app.server_mut();
+        (session.connected, session.reconnecting) = (false, true);
+        let resume = app.resume_snapshot();
+        let servers: Vec<_> = resume.servers.iter().map(|s| s.address.as_str()).collect();
+        assert_eq!(servers, ["a.example", "b.example"]);
+        assert_eq!(resume.active.as_deref(), Some("a.example"));
+        app.session_mut(second).unwrap().stopping = true;
+        assert_eq!(app.resume_snapshot().servers.len(), 1);
+    }
+
+    #[test]
+    fn the_rail_stays_when_the_other_server_goes_by_itself() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        let _ = app.update(Message::Backend(second, client::Event::Stopped(None)));
+        assert!(app.ui.rail_kept);
+        let _ = app.update(Message::Backend(first, client::Event::Stopped(None)));
+        assert!(!app.ui.rail_kept);
+        let (mut app, _first, (second, _b)) = two_servers();
+        let _ = app.update(Message::StopServer(second));
+        let _ = app.update(Message::Backend(second, client::Event::Stopped(None)));
+        assert!(!app.ui.rail_kept, "you left it");
+    }
+
+    #[test]
+    fn a_servers_mark_switches_that_server_alone() {
+        let (mut app, (first, mut to_first), (second, mut to_second)) = two_servers();
+        let _ = app.update(Message::MuteOn(first));
+        assert!(matches!(
+            to_first.try_recv(),
             Ok(client::Command::Mute(false))
         ));
-        assert!(second_commands.try_recv().is_err());
-        assert!(!app.session(first).unwrap().muted);
-        assert!(app.session(second).unwrap().muted);
-        let _ = app.update(Message::SwitchServer(second));
-        assert!(app.server().muted, "each server keeps its own mute");
-        let _ = app.update(Message::Deafen);
+        assert!(to_second.try_recv().is_err());
+        assert_eq!(muted(&app, [first, second]), [false, true]);
+        // Off screen it does the same, and nothing moves.
+        let _ = app.update(Message::MuteOn(second));
         assert!(matches!(
-            second_commands.try_recv(),
-            Ok(client::Command::Deafen(true))
+            to_second.try_recv(),
+            Ok(client::Command::Mute(false))
         ));
-        assert!(!app.session(first).unwrap().deafened);
+        assert_eq!(muted(&app, [first, second]), [false, false]);
+        assert_eq!(app.active, Some(first));
+        let _ = app.update(Message::DeafenOn(second));
+        assert_eq!(deafened(&app, [first, second]), [false, true]);
+        let _ = app.update(Message::DeafenOn(first));
+        assert_eq!(deafened(&app, [first, second]), [true, true]);
+    }
+
+    #[test]
+    fn the_mute_key_mutes_everywhere_and_opens_only_what_it_muted() {
+        let (mut app, (first, _a), (second, mut to_second)) = two_servers();
+        let both = [first, second];
+        let key = |app: &mut App| {
+            let _ = app.update(Message::Shortcut(shortcuts::Action::Mute));
+        };
+        // Heard on a server that isn't on screen: the key reaches it all the same.
+        let _ = app.update(Message::MuteOn(second));
+        while to_second.try_recv().is_ok() {}
+        key(&mut app);
+        assert!(matches!(
+            to_second.try_recv(),
+            Ok(client::Command::Mute(true))
+        ));
+        assert_eq!(muted(&app, both), [true, true]);
+        key(&mut app);
+        assert_eq!(
+            muted(&app, both),
+            [true, false],
+            "the first was muted by hand"
+        );
+        let _ = app.update(Message::MuteOn(first));
+        app.played_sounds.clear();
+        key(&mut app);
+        assert_eq!(muted(&app, both), [true, true]);
+        assert_eq!(app.played_sounds, [sounds::Sound::MicOff], "one for both");
+        key(&mut app);
+        assert_eq!(muted(&app, both), [false, false]);
+        // Unmuted by hand after it: the key starts over from there.
+        key(&mut app);
+        let _ = app.update(Message::MuteOn(second));
+        key(&mut app);
+        key(&mut app);
+        assert_eq!(muted(&app, both), [true, false]);
+        // With nothing of its own to open, it opens the server on screen.
+        let _ = app.update(Message::MuteOn(second));
+        key(&mut app);
+        assert_eq!(muted(&app, both), [false, true]);
+        // Deafened there, you aren't heard, but you would be once you undeafen.
+        let _ = app.update(Message::DeafenOn(first));
+        key(&mut app);
+        assert_eq!(muted(&app, both), [true, true]);
+    }
+
+    #[test]
+    fn the_deafen_key_deafens_everywhere_and_undoes_only_that() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        let both = [first, second];
+        let key = |app: &mut App| {
+            let _ = app.update(Message::Shortcut(shortcuts::Action::Deafen));
+        };
+        key(&mut app);
+        assert_eq!(deafened(&app, both), [true, true]);
+        key(&mut app);
+        assert_eq!(deafened(&app, both), [false, false]);
+        let _ = app.update(Message::DeafenOn(first));
+        key(&mut app);
+        assert_eq!(deafened(&app, both), [true, true]);
+        key(&mut app);
+        assert_eq!(deafened(&app, both), [true, false], "that one by hand");
+    }
+
+    #[test]
+    fn a_server_that_comes_up_while_the_key_muted_you_stays_quiet_until_it_opens() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        let _ = app.update(Message::Mute);
+        let _ = app.update(Message::Mute);
+        let _ = app.update(Message::Deafen);
+        let session = app.session_mut(second).unwrap();
+        session.connected = false;
+        session.mic = Some(MicBack::default());
+        let _ = app.update(Message::Backend(
+            second,
+            client::Event::Connected(String::new()),
+        ));
+        assert_eq!(muted(&app, [first, second]), [true, true]);
+        assert_eq!(deafened(&app, [first, second]), [true, true]);
+        assert!(app.ui.mic_open.is_none());
+        let _ = app.update(Message::Deafen);
+        let _ = app.update(Message::Mute);
+        assert_eq!(deafened(&app, [first, second]), [false, false]);
+        assert_eq!(muted(&app, [first, second]), [false, false]);
+        // The key has nothing left to open where a server went.
+        let _ = app.update(Message::Mute);
+        for id in [first, second] {
+            let _ = app.update(Message::Backend(id, client::Event::Stopped(None)));
+        }
+        assert!(app.muted_by_key.is_empty() && app.deafened_by_key.is_empty());
+    }
+
+    #[test]
+    fn an_update_keeps_what_the_key_muted_and_a_server_that_never_got_through() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        for (id, address) in [(first, "a.example"), (second, "b.example")] {
+            app.session_mut(id).unwrap().address = address.into();
+            app.set_muted(id, false);
+        }
+        let _ = app.update(Message::Mute);
+        // One more waits for the network since sign-in, on its way to a channel.
+        let (waiting, _c) = connection(&mut app);
+        let session = app.session_mut(waiting).unwrap();
+        session.address = "c.example".into();
+        session.join_on_connect(9);
+        session.outage = Some(Outage {
+            cause: client::Cause::NoAnswer,
+            next_try: Instant::now(),
+        });
+        let saved = app.resume_snapshot().servers;
+        assert_eq!(saved.len(), 3);
+        assert!(saved[0].muted && saved[0].muted_by_key && !saved[0].untouched);
+        assert!(saved[2].untouched && saved[2].channel == Some(9));
+
+        let (mut back, (first, _a), (second, _b)) = two_servers();
+        for (id, saved) in [(first, &saved[0]), (second, &saved[1])] {
+            let session = back.session_mut(id).unwrap();
+            session.connected = false;
+            session.muted = true;
+            session.mic = MicBack::new(saved);
+        }
+        for id in [first, second] {
+            let _ = back.update(Message::Backend(
+                id,
+                client::Event::Connected(String::new()),
+            ));
+        }
+        assert_eq!(muted(&back, [first, second]), [true, true]);
+        let _ = back.update(Message::Mute);
+        assert_eq!(muted(&back, [first, second]), [false, false], "both again");
+        assert_eq!(MicBack::new(&saved[2]), None);
+    }
+
+    /// The key muted you everywhere, and that holds whichever server is back first.
+    #[test]
+    fn after_an_update_the_key_goes_on_for_servers_that_are_not_back_yet() {
+        let connected = || client::Event::Connected(String::new());
+        let start = |mic: MicBack| {
+            let (mut app, (first, a), (second, b)) = two_servers();
+            for id in [first, second] {
+                let session = app.session_mut(id).unwrap();
+                (session.connected, session.muted) = (false, true);
+            }
+            app.session_mut(first).unwrap().mic = Some(mic);
+            // This one was to come up with the microphone open.
+            app.session_mut(second).unwrap().mic = Some(MicBack::default());
+            let _ = app.update(Message::Backend(second, connected()));
+            (app, [first, second], (a, b))
+        };
+        let by_key = MicBack {
+            muted: true,
+            muted_by_key: true,
+            deafened: true,
+            deafened_by_key: true,
+        };
+        let (mut app, both, _kept) = start(by_key);
+        assert_eq!(muted(&app, both), [true, true]);
+        assert!(app.session(both[1]).unwrap().deafened);
+        let _ = app.update(Message::Backend(both[0], connected()));
+        let _ = app.update(Message::Deafen);
+        let _ = app.update(Message::Mute);
+        assert_eq!(deafened(&app, both), [false, false]);
+        assert_eq!(muted(&app, both), [false, false]);
+
+        // The key pressed before the other is back opens that one as well.
+        let (mut app, both, _kept) = start(by_key);
+        let _ = app.update(Message::Deafen);
+        let _ = app.update(Message::Mute);
+        let _ = app.update(Message::Backend(both[0], connected()));
+        assert_eq!(deafened(&app, both), [false, false]);
+        assert_eq!(muted(&app, both), [false, false]);
+
+        // One opened by hand leaves it muted.
+        let (mut app, both, _kept) = start(by_key);
+        let _ = app.update(Message::DeafenOn(both[1]));
+        let _ = app.update(Message::MuteOn(both[1]));
+        let _ = app.update(Message::Backend(both[0], connected()));
+        assert_eq!(deafened(&app, both), [true, false]);
+        assert_eq!(muted(&app, both), [true, false]);
+        assert!(app.muted_by_key.is_empty() && app.deafened_by_key.is_empty());
+
+        // What was muted by hand holds nobody else back.
+        let (app, both, _kept) = start(MicBack {
+            muted: true,
+            ..MicBack::default()
+        });
+        assert_eq!(muted(&app, both), [true, false]);
+    }
+
+    #[test]
+    fn a_default_channel_doesnt_keep_the_microphone_from_being_as_you_left_it() {
+        let (mut app, root) = saved_fixture("mic-default-channel");
+        app.mic_start = settings::MicStart::AsLeft;
+        app.address = "one.example".into();
+        let open = settings::MicLeft {
+            muted: false,
+            deafened: false,
+        };
+        let saved = app.saved.as_mut().unwrap();
+        saved.mic_left.insert("one.example".into(), open);
+        let (id, _commands) = connection(&mut app);
+        app.server_mut().join_on_connect(3);
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Connected(String::new()),
+        ));
+        assert!(!app.server().muted);
+        // Muted by an update that never let it hear you, it stays so the next time as well.
+        app.server_mut().connected = false;
+        app.server_mut().muted = true;
+        app.server_mut().mic = Some(MicBack {
+            muted: true,
+            ..MicBack::default()
+        });
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Connected(String::new()),
+        ));
+        assert!(app.saved.as_ref().unwrap().mic_left["one.example"].muted);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn talking_only_on_one_server_mutes_the_others() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        let both = [first, second];
+        let _ = app.update(Message::Mute);
+        let _ = app.update(Message::DeafenOn(second));
+        let _ = app.update(Message::TalkOnlyOn(second));
+        assert_eq!(muted(&app, both), [true, false]);
+        assert_eq!(deafened(&app, both), [false, false]);
+        assert_eq!(app.active, Some(first), "you stay where you are");
+    }
+
+    /// One still on its way, after an update or at sign-in, was to come up as it was left: open.
+    #[test]
+    fn talking_only_on_one_server_mutes_those_still_connecting() {
+        let open = settings::MicLeft {
+            muted: false,
+            deafened: false,
+        };
+        for mic in [Some(MicBack::default()), None] {
+            let (mut app, (first, _a), (second, _b)) = two_servers();
+            app.mic_start = settings::MicStart::AsLeft;
+            let mut saved = settings::Settings::default();
+            saved.mic_left.insert("a.example".into(), open);
+            app.saved = Some(saved);
+            let session = app.session_mut(first).unwrap();
+            session.address = "a.example".into();
+            (session.connected, session.muted, session.mic) = (false, true, mic);
+            let _ = app.update(Message::TalkOnlyOn(second));
+            let connected = client::Event::Connected(String::new());
+            let _ = app.update(Message::Backend(first, connected));
+            assert_eq!(muted(&app, [first, second]), [true, false]);
+        }
+    }
+
+    #[test]
+    fn servers_keep_the_saved_lists_order_and_the_last_one_shown_takes_over() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        let (third, _c) = connection(&mut app);
+        for (id, address) in [(first, "c.example"), (second, "a.example"), (third, "x")] {
+            app.session_mut(id).unwrap().address = address.into();
+        }
+        app.servers = ["a.example", "b.example", "c.example"]
+            .map(settings::Server::new)
+            .to_vec();
+        let order = |app: &App| -> Vec<_> { app.rail_sessions().map(|s| s.id).collect() };
+        assert_eq!(order(&app), [second, first, third]);
+        // The third was looked at last, but is still connecting.
+        for id in [second, third, first] {
+            let _ = app.update(Message::SwitchServer(id));
+        }
+        assert_eq!(app.next_active(first), Some(second));
+        app.session_mut(third).unwrap().connected = true;
+        assert_eq!(app.next_active(first), Some(third));
+        app.session_mut(third).unwrap().stopping = true;
+        assert_eq!(app.next_active(first), Some(second));
     }
 
     #[test]
@@ -11002,8 +12892,11 @@ mod tests {
         assert_eq!(app.session(second).unwrap().sent, 3);
         let _ = app.update(Message::Backend(first, meter(0.4)));
         assert_eq!(app.level, 0.4);
+        // Each server says for itself whether it hears you.
         let _ = app.update(Message::Backend(second, client::Event::Transmitting(true)));
-        assert!(!app.transmitting);
+        assert!(!app.server().transmitting);
+        let _ = app.update(Message::SwitchServer(second));
+        assert!(app.server().transmitting, "looking there changes nothing");
     }
 
     #[test]
@@ -11611,9 +13504,11 @@ mod tests {
             address: "ts.zirkumflex.io".into(),
             channel: Some(4),
             channel_password: "channel secret".into(),
-            muted: false,
-            deafened: true,
             ..resume::Server::default()
+        });
+        app.server_mut().mic = Some(MicBack {
+            deafened: true,
+            ..MicBack::default()
         });
         let _ = app.update(Message::Backend(
             id,
@@ -13012,6 +14907,7 @@ mod tests {
         use sounds::Sound::{PersonStreamStarted, PersonStreamStopped};
         let (mut app, _commands) = session_fixture();
         let id = app.active.unwrap();
+        app.server_mut().catalog_quiet = None;
         let stream = |publisher: u16| streaming::StreamInfo {
             id: format!("stream-{publisher}"),
             publisher,
@@ -13045,10 +14941,17 @@ mod tests {
             list(&mut app, vec![stream(1), stream(2)]),
             [PersonStreamStopped]
         );
+        // On a server you have just come to the list fills up over a moment, and nothing in it
+        // is new.
+        let _ = app.update(Message::SoundOn(PersonStreamStarted, true));
+        app.server_mut().catalog_quiet = Some(Instant::now() + ALREADY_LIVE);
+        let lines = app.server().log.len();
+        assert!(list(&mut app, vec![stream(2), stream(3)]).is_empty());
+        assert_eq!(app.server().log.len(), lines);
     }
 
     #[test]
-    fn the_tray_follows_the_server_on_screen() {
+    fn the_tray_says_whether_anyone_hears_you() {
         let mut app = App::with_devices(audio::Devices::default(), None);
         assert_eq!(
             app.tray_status().map(|status| status.state),
@@ -13085,6 +14988,55 @@ mod tests {
         let status = app.tray_status().unwrap();
         assert_eq!(status.state, tray::State::Deafened);
         assert!(status.muted && status.deafened);
+        assert_eq!(status.leaves, None);
+        // Another server hears you while the one on screen doesn't: that is what counts.
+        let shown = app.active;
+        let _other = connection(&mut app);
+        app.server_mut().connected = true;
+        app.server_mut().name = "Raid Night".into();
+        let other = app.server().id;
+        app.activate(shown);
+        app.server_mut().name = "Zirkumflex".into();
+        let status = app.tray_status().unwrap();
+        assert_eq!(status.state, tray::State::Muted, "deafened on one alone");
+        assert!(status.muted && !status.deafened);
+        assert_eq!(status.server, "Zirkumflex and Raid Night");
+        assert_eq!(status.leaves.as_deref(), Some("Zirkumflex"));
+        // The ticks say what a click does. With the other unmuted but deafened, it unmutes.
+        let (one, two) = (shown.unwrap(), other);
+        let set = |app: &mut App, id, muted, deafened| {
+            let session = app.session_mut(id).unwrap();
+            (session.muted, session.deafened) = (muted, deafened);
+        };
+        set(&mut app, one, true, false);
+        set(&mut app, two, false, true);
+        assert!(app.tray_status().unwrap().muted);
+        set(&mut app, two, false, false);
+        assert!(!app.tray_status().unwrap().muted);
+        // One on its way back counts too: a click mutes and deafens it.
+        set(&mut app, one, false, false);
+        set(&mut app, two, true, true);
+        app.server_mut().connected = false;
+        app.server_mut().reconnecting = true;
+        let status = app.tray_status().unwrap();
+        assert!(!status.muted && !status.deafened);
+        set(&mut app, one, true, false);
+        set(&mut app, two, true, false);
+        // The microphone test is no server, and nothing is deafened by it.
+        app.loopback = true;
+        assert!(!app.tray_status().unwrap().deafened);
+        app.loopback = false;
+        // Down for a moment, it is still the one Disconnect leaves.
+        assert_eq!(
+            app.tray_status().unwrap().leaves.as_deref(),
+            Some("Zirkumflex")
+        );
+        app.server_mut().connected = true;
+        app.session_mut(other).unwrap().muted = false;
+        let status = app.tray_status().unwrap();
+        assert_eq!(status.state, tray::State::Open);
+        assert_eq!(status.server, "Raid Night");
+        assert!(!status.muted);
         app.closing = true;
         assert!(
             app.tray_status().is_none(),
@@ -13807,6 +15759,12 @@ mod tests {
         assert_eq!(app.played_sounds, [sounds::Sound::Poke]);
     }
 
+    /// The servers the notice names whose people hear you.
+    fn said(app: &App) -> Vec<hub::SessionId> {
+        let on = app.ui.mic_open.as_ref();
+        on.map_or(Vec::new(), |on| on.servers.clone())
+    }
+
     #[test]
     fn the_microphone_starts_muted_or_as_you_left_it_and_an_open_one_is_said() {
         use settings::MicStart;
@@ -13846,7 +15804,7 @@ mod tests {
         ));
         assert_eq!(state(&app), (false, false));
         assert!(app.server().status.contains("starts on"));
-        assert_eq!(app.ui.mic_open.map(|(server, _)| server), Some(id));
+        assert_eq!(said(&app), [id]);
         assert!(app.shown_toasts.is_empty(), "the window says it");
         // The notice's button mutes, and the notice goes.
         let _ = app.update(Message::Mute);
@@ -13913,8 +15871,7 @@ mod tests {
         let _ = app.update(Message::MicOnNotice(false));
         for away in [false, true] {
             let (id, _commands) = connection(&mut app);
-            app.server_mut().join_on_connect(1);
-            app.server_mut().resume.as_mut().unwrap().muted = false;
+            app.server_mut().mic = Some(MicBack::default());
             if away {
                 app.hide_window();
             }
@@ -13922,7 +15879,7 @@ mod tests {
                 id,
                 client::Event::Connected(String::new()),
             ));
-            assert!(app.microphone_open());
+            assert!(app.microphone_open(id));
             assert!(app.ui.mic_open.is_none() && app.shown_toasts.is_empty());
             let _ = app.update(Message::Backend(id, client::Event::Stopped(None)));
         }
@@ -13938,7 +15895,7 @@ mod tests {
     }
 
     #[test]
-    fn a_microphone_that_came_on_out_of_sight_is_said_once_that_server_is_the_one_shown() {
+    fn a_microphone_that_comes_on_is_said_at_once_for_every_server_that_hears_you() {
         use settings::MicStart;
         let (mut app, root) = saved_fixture("mic-second");
         app.mic_start = MicStart::AsLeft;
@@ -13947,36 +15904,53 @@ mod tests {
             deafened: false,
         };
         let saved = app.saved.as_mut().unwrap();
-        saved.mic_left.insert("one.example".into(), open);
-        saved.mic_left.insert("two.example".into(), open);
-        app.address = "one.example".into();
-        let (one, _first) = connection(&mut app);
-        app.address = "two.example".into();
-        let (two, _second) = connection(&mut app);
-        app.activate(Some(one));
-        for id in [one, two] {
+        for address in ["one.example", "two.example"] {
+            saved.mic_left.insert(address.into(), open);
+        }
+        let mut ids = Vec::new();
+        let mut kept = Vec::new();
+        for address in ["one.example", "two.example", "three.example"] {
+            app.address = address.into();
+            let (id, commands) = connection(&mut app);
+            ids.push(id);
+            kept.push(commands);
+        }
+        app.activate(Some(ids[0]));
+        for id in &ids {
             let _ = app.update(Message::Backend(
-                id,
+                *id,
                 client::Event::Connected(String::new()),
             ));
         }
-        let said = |app: &App| app.ui.mic_open.map(|(server, _)| server);
-        assert_eq!(said(&app), Some(one));
+        assert_eq!(said(&app), ids[..2], "muted on the third");
 
-        // The first server goes, and people on the second hear you from then on.
+        // Its button mutes you on those, and on no other.
+        let _ = app.update(Message::MuteOn(ids[2]));
+        app.ui.mic_open = Some(ui::MicOpen {
+            servers: ids[..2].to_vec(),
+            until: Instant::now() + ui::MIC_NOTICE,
+        });
+        let _ = app.update(Message::MicNoticeMute);
+        let muted: Vec<_> = app.sessions.iter().map(|session| session.muted).collect();
+        assert_eq!(muted, [true, true, false]);
+        assert!(app.ui.mic_open.is_none());
+
+        // Out of sight it is said for a server off screen too, and going there is no news.
         app.hide_window();
         app.shown_toasts.clear();
-        let _ = app.update(Message::Backend(one, client::Event::Stopped(None)));
-        assert_eq!(app.active, Some(two));
-        assert!(app.microphone_open());
-        assert_eq!(said(&app), Some(two));
+        let _ = app.update(Message::Mute);
+        let _ = app.update(Message::MuteOn(ids[1]));
+        let _ = app.update(Message::Backend(ids[1], client::Event::Stopped(None)));
+        app.address = "two.example".into();
+        let (again, _commands) = connection(&mut app);
+        app.activate(Some(ids[0]));
+        let _ = app.update(Message::Backend(
+            again,
+            client::Event::Connected(String::new()),
+        ));
+        assert_eq!(said(&app), [again]);
         assert_eq!(app.shown_toasts, ["Your microphone is on"]);
-
-        // Said once: going there again is no news.
-        app.ui.mic_open = None;
-        app.activate(None);
-        app.activate(Some(two));
-        assert_eq!(said(&app), None);
+        app.activate(Some(again));
         assert_eq!(app.shown_toasts.len(), 1);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -14006,18 +15980,17 @@ mod tests {
         let synced = from_elsewhere(&app, transmission::Mode::PushToTalk);
         app.apply_synced(synced);
         let _ = app.update(Message::Mute);
-        assert!(!app.microphone_open());
+        assert!(!app.microphone_open(id));
         let synced = from_elsewhere(&app, transmission::Mode::Continuous);
         app.apply_synced(synced);
-        assert!(app.microphone_open());
-        assert_eq!(app.ui.mic_open.map(|(server, _)| server), Some(id));
+        assert!(app.microphone_open(id));
+        assert_eq!(said(&app), [id]);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn talking_while_muted_is_said_once_a_minute_and_not_to_whoever_just_muted() {
         let (mut app, _commands) = session_fixture();
-        app.server_mut().state.can_talk = true;
         assert!(app.server().muted);
         let start = Instant::now();
         let second = std::time::Duration::from_secs(1);
@@ -14052,6 +16025,18 @@ mod tests {
         assert!(app.ui.muted_talk.is_none());
         assert!(!talk(&mut app, later));
         let _ = app.update(Message::MutedNotice(true));
+        // Not where you couldn't talk if you did unmute.
+        app.server_mut().state.silenced = true;
+        assert!(!talk(&mut app, later));
+        app.server_mut().state.silenced = false;
+        // Heard on another server, you are talking to them.
+        let shown = app.active;
+        let (other, _commands) = connection(&mut app);
+        app.server_mut().connected = true;
+        app.activate(shown);
+        app.session_mut(other).unwrap().muted = false;
+        assert!(!talk(&mut app, later));
+        app.session_mut(other).unwrap().muted = true;
         assert!(talk(&mut app, later));
     }
 
@@ -15494,10 +17479,9 @@ mod tests {
         let (sender, _commands) = mpsc::channel(1);
         let id = live(&mut app, sender);
         app.server_mut().connected = true;
-        app.server_mut().state.can_talk = true;
         app.server_mut().muted = false;
         assert_eq!(app.microphone_status(), "Waiting for push-to-talk");
-        app.transmitting = true;
+        app.server_mut().transmitting = true;
         assert_eq!(app.microphone_status(), "Transmitting");
         let _ = app.update(Message::Backend(id, client::Event::Transmitting(false)));
         assert_eq!(app.microphone_status(), "Waiting for push-to-talk");
@@ -15522,10 +17506,11 @@ mod tests {
         assert_eq!(app.microphone_icon(), Icon::MicOff);
         assert_eq!(app.microphone_meter_level(), 0.0);
         app.server_mut().muted = false;
+        app.server_mut().state.silenced = true;
         assert_eq!(app.microphone_status(), "Blocked by server");
         assert_eq!(app.microphone_icon(), Icon::MicOff);
         assert_eq!(app.microphone_meter_level(), 0.0);
-        app.server_mut().state.can_talk = true;
+        app.server_mut().state.silenced = false;
         assert_eq!(app.microphone_status(), "Unmuted");
         assert_eq!(app.microphone_icon(), Icon::Mic);
         assert_eq!(app.microphone_meter_level(), 0.5);
@@ -16245,16 +18230,16 @@ mod tests {
         let (mut app, mut commands) = session_fixture();
         share_running(&mut app);
         let _ = app.update(Message::Stop);
-        assert!(app.disconnect_prompt);
+        assert!(app.disconnect_prompt.is_some());
         assert!(commands.try_recv().is_err());
         let _ = app.update(Message::ConfirmDisconnect(false));
-        assert!(!app.disconnect_prompt && !app.server().stopping);
+        assert!(app.disconnect_prompt.is_none() && !app.server().stopping);
         let _ = app.update(Message::Stop);
         let _ = app.update(Message::ConfirmDisconnect(true));
         assert!(app.server().stopping);
         let (mut app, mut commands) = session_fixture();
         let _ = app.update(Message::Stop);
-        assert!(!app.disconnect_prompt && app.server().stopping);
+        assert!(app.disconnect_prompt.is_none() && app.server().stopping);
         assert!(matches!(commands.try_recv(), Ok(client::Command::Stop)));
     }
 
@@ -16808,6 +18793,38 @@ mod shared_history_tests {
         let generation = app.chat_server.generation();
         let _ = app.update(Message::ChatServerAnswer(generation, Ok(None)));
         quiet(&mut app, id);
+    }
+
+    /// Which identity counts is the one you are on that server with, not Flexspeak's own.
+    #[test]
+    fn a_server_is_judged_by_the_identity_you_are_there_with() {
+        let (mut app, id) = sharing();
+        let own = identities::tests::made(1, 0).key().to_pub();
+        let work = identities::tests::made(2, 0).key().to_pub();
+        // The server shows your row by the SHA-256 of the key, as TeamSpeak 6 does, and the
+        // account has the uid TeamSpeak 3 would show.
+        let mut state = app.server().state.clone();
+        for member in state
+            .channels
+            .iter_mut()
+            .flat_map(|channel| &mut channel.members)
+            .filter(|member| member.is_self)
+        {
+            use sha2::Digest;
+            member.uid = client::uid_key(&sha2::Sha256::digest(work.to_ts().as_bytes()));
+        }
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        app.own_key = Some(Some(own.clone()));
+        app.monster.me.as_mut().unwrap().identities[0].uid = work.get_uid();
+        let _ = tick(&mut app, chat_share::RETRY);
+        assert!(!app.server().share.is_on(), "Flexspeak's own isn't linked");
+        app.server_mut().identity = Some(work);
+        let _ = tick(&mut app, chat_share::RETRY);
+        assert!(app.server().share.is_on());
+        // The other way round: only Flexspeak's own is linked.
+        app.monster.me.as_mut().unwrap().identities[0].uid = own.get_uid();
+        let _ = tick(&mut app, chat_share::RETRY);
+        assert!(!app.server().share.is_on());
     }
 
     #[test]

@@ -81,6 +81,12 @@ pub struct Server {
     pub channel_password: String,
     pub muted: bool,
     pub deafened: bool,
+    /// The mute or deafen key did that, on every server at once, and undoes it on all of them.
+    pub muted_by_key: bool,
+    pub deafened_by_key: bool,
+    /// It hadn't got through even once: `muted` and `deafened` say nothing, and the microphone
+    /// starts there as on any new connection.
+    pub untouched: bool,
     /// What you shared there, the oldest first. Empty with Settings > Updates > Share again
     /// after an update switched off.
     #[serde(deserialize_with = "readable", skip_serializing_if = "Vec::is_empty")]
@@ -111,6 +117,9 @@ pub struct Resume {
     pub servers: Vec<Server>,
     /// The address of the one that was active.
     pub active: Option<String>,
+    /// Your voice went to every server you were unmuted on. Builds before that sent it to the
+    /// active one alone, whatever the others said.
+    everywhere: bool,
     // Older builds wrote one server's fields straight on the file: still read, no longer written.
     #[serde(skip_serializing)]
     server_address: Option<String>,
@@ -137,11 +146,13 @@ impl Resume {
             page,
             servers,
             active,
+            everywhere: true,
             ..Self::default()
         }
     }
 
-    /// Moves a file from an older build, with its single server, onto the list.
+    /// Moves a file from an older build, with its single server, onto the list. A server that
+    /// build left unmuted out of sight never heard you, so it doesn't start to by itself.
     fn upgraded(mut self) -> Self {
         if self.servers.is_empty()
             && let Some(address) = self.server_address.take()
@@ -156,6 +167,11 @@ impl Resume {
                 deafened: self.deafened,
                 ..Server::default()
             });
+        }
+        if !self.everywhere {
+            for server in &mut self.servers {
+                server.muted |= self.active.as_ref() != Some(&server.address);
+            }
         }
         self
     }
@@ -212,9 +228,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = path(&dir.join("settings.json"));
         assert_eq!(path, dir.join("resume.json"));
-        let resume = Resume {
-            page: Page::Statistics,
-            servers: vec![
+        let resume = Resume::new(
+            Page::Statistics,
+            vec![
                 Server {
                     address: "one.example".into(),
                     password: "secret".into(),
@@ -231,9 +247,8 @@ mod tests {
                     ..Server::default()
                 },
             ],
-            active: Some("two.example".into()),
-            ..Resume::default()
-        };
+            Some("two.example".into()),
+        );
         let now = SystemTime::now();
         save(&path, &resume, now).unwrap();
         #[cfg(unix)]
@@ -260,6 +275,15 @@ mod tests {
             None,
             "from the future"
         );
+        // A build that sent your voice to the active server alone says nothing of the others.
+        let mut old = serde_json::to_value(&resume).unwrap();
+        old.as_object_mut().unwrap().remove("everywhere");
+        old["written_at"] = seconds(now).into();
+        old["servers"][1]["muted"] = false.into();
+        fs::write(&path, old.to_string()).unwrap();
+        let read = take(&path, now).unwrap();
+        let muted: Vec<_> = read.servers.iter().map(|server| server.muted).collect();
+        assert_eq!(muted, [true, false], "only the active one heard you");
         fs::write(&path, "{ not json").unwrap();
         assert_eq!(take(&path, now), None);
         fs::remove_dir_all(dir).unwrap();

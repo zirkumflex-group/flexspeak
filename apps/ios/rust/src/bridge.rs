@@ -129,6 +129,7 @@ fn start(
             address,
             nickname,
             password,
+            identity: None,
             channel,
             unattended: false,
             input: devices.input.context("This device has no microphone")?,
@@ -496,7 +497,7 @@ fn snapshot(state: &Snapshot) -> Value {
         "serverVersion": state.server_version,
         "channels": state.channels.iter().map(channel).collect::<Vec<_>>(),
         "current": state.current.as_ref().map(|channel| channel.id),
-        "canTalk": state.can_talk,
+        "canTalk": !state.silenced,
     })
 }
 

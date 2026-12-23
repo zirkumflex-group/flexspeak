@@ -126,6 +126,8 @@ pub struct Config {
     pub address: String,
     pub nickname: String,
     pub password: String,
+    /// Who to be there: an identity brought over from TeamSpeak, or `None` for Flexspeak's own.
+    pub identity: Option<Identity>,
     /// The channel to be placed in on arrival, with its password: the server puts you there
     /// instead of its default channel, or in that one when it can't.
     pub channel: Option<(u64, String)>,
@@ -495,7 +497,8 @@ pub struct Snapshot {
     pub server_version: String,
     pub channels: Vec<Channel>,
     pub current: Option<Channel>,
-    pub can_talk: bool,
+    /// The channel you are in asks for more talk power than you have, muted or not.
+    pub silenced: bool,
     pub server_groups: Vec<Group>,
     pub channel_groups: Vec<Group>,
 }
@@ -1039,7 +1042,7 @@ pub(crate) fn load_identity() -> Result<Identity> {
 }
 
 /// The saved form: the hash cash counter, `V`, and the key as TeamSpeak's base64 DER.
-fn encode_identity(identity: &Identity) -> String {
+pub(crate) fn encode_identity(identity: &Identity) -> String {
     format!("{}V{}", identity.counter(), identity.key().to_ts())
 }
 
@@ -1069,7 +1072,7 @@ fn parse_identity(saved: &str) -> Result<Identity> {
 /// Reads a saved identity whose private key lost its leading zero bytes. The key is
 /// libtomcrypt's DER `SEQUENCE { BIT STRING flags, INTEGER 32, INTEGER x, INTEGER y,
 /// INTEGER private }`, or TS3AudioBot's `{ BIT STRING, INTEGER 32, INTEGER private }`.
-fn recover_identity(saved: &str) -> Option<Identity> {
+pub(crate) fn recover_identity(saved: &str) -> Option<Identity> {
     use base64::prelude::*;
     let (counter, key) = saved.split_once('V')?;
     let counter = counter.parse().ok()?;
@@ -1325,7 +1328,7 @@ fn snapshot(connection: &Connection, hide_system: bool) -> Result<Snapshot> {
         server_version: state.server.version.clone(),
         channels,
         current,
-        can_talk: connection.can_send_audio(),
+        silenced: silenced(state),
         server_groups: sorted_groups(state.server_groups.values().filter_map(|group| {
             (group.group_type == GroupType::Regular).then_some((
                 group.sort_id,
@@ -1414,6 +1417,18 @@ fn group_packets(client: &tsclientlib::data::Client, edit: &GroupEdit) -> Vec<Ou
             ))
         });
     added.chain(removed).chain(channel).collect()
+}
+
+/// Whether the channel you are in doesn't let you talk, whatever your microphone is set to.
+fn silenced(state: &tsclientlib::data::Connection) -> bool {
+    let Some(me) = state.clients.get(&state.own_client) else {
+        return false;
+    };
+    let needed = state
+        .channels
+        .get(&me.channel)
+        .and_then(|channel| channel.needed_talk_power);
+    needed.is_some_and(|needed| !me.talk_power_granted && me.talk_power < needed)
 }
 
 fn channel_join_access(channel: &tsclientlib::data::Channel) -> JoinAccess {
@@ -1584,10 +1599,17 @@ pub enum Refusal {
     /// The server password was missing or wrong.
     Password,
     Full,
+    /// The server lets an identity connect only so often at the same time.
+    IdentityInUse,
     /// Kicked from the server.
     Kicked,
     Banned,
 }
+
+/// [`Refusal::IdentityInUse`] with an identity brought over from TeamSpeak.
+pub const IDENTITY_ELSEWHERE: &str = "This server has your identity connected already: in \
+     TeamSpeak, or from an earlier connection that hasn't ended there yet. Disconnect in \
+     TeamSpeak, or try again in half a minute.";
 
 impl Refusal {
     pub fn sentence(&self) -> &'static str {
@@ -1600,6 +1622,10 @@ impl Refusal {
             }
             Self::Password => "The server password is wrong.",
             Self::Full => "The server is full. Try again when someone leaves.",
+            Self::IdentityInUse => {
+                "This server has you connected already. An earlier connection may not have ended \
+                 there yet: try again in half a minute."
+            }
             Self::Kicked => "You were kicked from the server.",
             Self::Banned => "You are banned from this server.",
         }
@@ -1620,6 +1646,7 @@ impl Refusal {
             Error::InitserverTimeout => Self::TimedOut,
             Error::ConnectTs(TsError::ServerInvalidPassword) => Self::Password,
             Error::ConnectTs(TsError::ServerMaxclientsReached) => Self::Full,
+            Error::ConnectTs(TsError::ClientTooManyClonesConnected) => Self::IdentityInUse,
             Error::ConnectTs(TsError::ConnectFailedBanned | TsError::BanFlooding) => Self::Banned,
             other => {
                 let text = other.to_string().to_lowercase();
@@ -1681,9 +1708,13 @@ async fn run_connection(
         return Ok(());
     }
     let _ = events.try_send(Event::Status("Resolving server and connecting…".into()));
+    let identity = match config.identity {
+        Some(identity) => identity,
+        None => load_identity()?,
+    };
     let mut options = Connection::build(config.address)
         .name(config.nickname.clone())
-        .identity(load_identity()?)
+        .identity(identity)
         .password(config.password)
         .metadata(own_metadata())
         .keep_trying(config.unattended)
@@ -2282,7 +2313,7 @@ async fn run_connection(
                 Step::Media(generation, event) => streams.media_event(&mut connection, generation, event),
                 Step::Voice(None) => {}
                 Step::Voice(Some(voice)) => {
-                    let can_send = connected && controls.capture_allowed() && connection.can_send_audio() && audio.is_active();
+                    let can_send = connected && controls.capture_allowed() && connection.can_send_audio();
                     // Empty packets end an utterance when push-to-talk or voice activation closes.
                     if voice.data.is_empty() {
                         if connected {
@@ -2309,7 +2340,7 @@ async fn run_connection(
                             reported_trouble = Some(trouble);
                         }
                         streams.publisher.set_voice_output(audio.output());
-                        let can_send = connected && controls.capture_allowed() && connection.can_send_audio() && audio.is_active();
+                        let can_send = connected && controls.capture_allowed() && connection.can_send_audio();
                         audio.set_can_send(can_send);
                         audio.set_silent(controls.desired.deafened || !connected);
                         report_transmission(events, &mut reported_transmission, can_send && audio.transmitting());

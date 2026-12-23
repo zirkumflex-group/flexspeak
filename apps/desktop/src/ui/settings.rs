@@ -1077,6 +1077,17 @@ fn servers_section(s: &App, t: &Theme, k: &Kit) -> Section {
                         .truncate_fade(),
                 );
             }
+            if !server.identity.is_empty() {
+                let gone = || "Its identity isn't on this computer".to_owned();
+                let name = s.identities.name(&server.identity);
+                let here = name.is_some();
+                names = names.child(
+                    text(name.map_or_else(gone, |name| format!("Identity: {name}")))
+                        .font(ty::CAPTION)
+                        .color(if here { t.faint } else { t.fair })
+                        .truncate_fade(),
+                );
+            }
             let e = row()
                 .key(format!("saved-server-{index}"))
                 .w_full()
@@ -1085,7 +1096,7 @@ fn servers_section(s: &App, t: &Theme, k: &Kit) -> Section {
                 .py(8.0)
                 .gap(12.0)
                 .center_y()
-                .child(super::home::saved_tile(server.title()))
+                .child(super::home::saved_tile(s, server.title(), &server.address))
                 .child(names)
                 // First of the controls, so those of a server you are on, which has none,
                 // stand under the others' all the same.
@@ -1178,11 +1189,42 @@ fn identity_section(s: &App, t: &Theme, k: &Kit) -> Section {
     if let Some(error) = &s.nickname_error {
         control = control.child(super::widgets::error_text(t, error.clone()).key("nickname-error"));
     }
-    Section::boxed(
-        "identity",
-        "Identity",
-        "you profile",
-        vec![item(
+    let import = row()
+        .gap(size::GAP)
+        .child(
+            button(
+                t,
+                "import-identities",
+                if s.identities.importing {
+                    "Importing…"
+                } else {
+                    "Import From TeamSpeak"
+                },
+                Some(&icons::DOWNLOAD),
+                Variant::Secondary,
+                (!s.identities.importing && !s.identities.teamspeak.is_empty())
+                    .then_some(Message::ImportIdentities),
+            )
+            .help(if s.identities.teamspeak.is_empty() {
+                "TeamSpeak has no settings on this computer. Export your identity there and \
+                 import the file."
+            } else {
+                "Copies your identities. TeamSpeak keeps its own."
+            }),
+        )
+        .child(
+            button(
+                t,
+                "import-identity-file",
+                "From a File…",
+                None,
+                Variant::Secondary,
+                (!s.identities.importing).then_some(Message::PickIdentityFiles),
+            )
+            .help("A file TeamSpeak 3 exported in Tools, Identities"),
+        );
+    let mut rows = vec![
+        item(
             "Nickname",
             "nickname name username identity",
             form_row(
@@ -1191,7 +1233,177 @@ fn identity_section(s: &App, t: &Theme, k: &Kit) -> Section {
                 (!idle).then_some("Disconnect to change it."),
                 control,
             ),
-        )],
+        ),
+        item(
+            "TeamSpeak identities",
+            "teamspeak identities identity import export file ini groups permissions uid unique id key",
+            col()
+                .w_full()
+                .child(form_row(
+                    t,
+                    "TeamSpeak identities",
+                    Some(
+                        "A server knows you, and the groups it gave you, by your identity. Bring \
+                         yours over, then choose one for each server in Edit Server.",
+                    ),
+                    import,
+                ))
+                .children(
+                    identity_note(s, t)
+                        .map(|note| note.key("identities-note").px(size::CARD_PAD).pb(12.0)),
+                ),
+        ),
+    ];
+    let names = crate::identities::names(&s.identities.kept);
+    rows.extend(
+        s.identities
+            .kept
+            .iter()
+            .zip(names)
+            .map(|(kept, name)| identity_row(s, t, kept, name)),
+    );
+    Section::boxed("identity", "Identity", "you profile", rows)
+}
+
+/// How the last import or removal went.
+fn identity_note(s: &App, t: &Theme) -> Option<El> {
+    Some(match s.identities.note.as_ref()? {
+        Ok(done) => labelled(&icons::CHECK, done.clone(), t.good),
+        Err(problem) => super::widgets::error_text(t, problem.clone()),
+    })
+}
+
+/// One identity brought over from TeamSpeak: its name, level and uid, who it is used for, and
+/// the way to remove it.
+fn identity_row(s: &App, t: &Theme, kept: &crate::identities::Kept, name: String) -> Row {
+    let used = s.servers_with_identity(&kept.id);
+    let armed = s.identities.removing.as_ref() == Some(&kept.id);
+    let line = |words: String| text(words).font(ty::CAPTION).color(t.faint).truncate_fade();
+    let e = row()
+        .key(format!("identity-{}", kept.id))
+        .w_full()
+        .min_h(52.0)
+        .px(size::CARD_PAD)
+        .py(8.0)
+        .gap(12.0)
+        .center_y()
+        .child(icon(&icons::KEY_ROUND, 16.0).color(t.muted).a11y_hidden())
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(name.clone())
+                        .font(ty::BODY_STRONG)
+                        .color(t.text)
+                        .truncate_fade(),
+                )
+                .child(line(if used.is_empty() {
+                    format!("Security level {} · Not used yet", kept.level)
+                } else {
+                    format!("Security level {} · {}", kept.level, used.join(", "))
+                }))
+                .child(line(kept.uid.clone()).help("Unique ID on TeamSpeak 3 servers")),
+        )
+        .child(
+            button(
+                t,
+                &format!("remove-identity-{}", kept.id),
+                if armed {
+                    "Press Again to Remove"
+                } else {
+                    "Remove"
+                },
+                Some(&icons::TRASH),
+                if armed {
+                    Variant::Danger
+                } else {
+                    Variant::Ghost
+                },
+                used.is_empty()
+                    .then(|| Message::RemoveIdentity(kept.id.clone())),
+            )
+            .help(if used.is_empty() {
+                format!("Removes {name} from Flexspeak only")
+            } else {
+                "Choose another identity for its servers first".to_owned()
+            }),
+        );
+    item(&name, "teamspeak identity remove", e)
+}
+
+/// Said wherever an identity is chosen.
+pub(super) const IDENTITY_HELP: &str = "How the server recognizes you, and the groups it gave you.";
+
+/// Which identity to be on a server, for its dialog and for setup. Nothing while Flexspeak's own
+/// is the only one there is and no TeamSpeak is here to bring others from. The open list goes on
+/// top of `layer`, so a dialog adds its own part first.
+pub(super) fn identity_field(
+    s: &App,
+    t: &Theme,
+    k: &Kit,
+    chosen: &str,
+    enabled: bool,
+    width: f32,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    let kept = &s.identities.kept;
+    let control = if kept.is_empty() && chosen.is_empty() {
+        if s.identities.teamspeak.is_empty() {
+            return None;
+        }
+        row()
+            .w_full()
+            .gap(size::GAP)
+            .center_y()
+            .child(el().grow(1.0).min_w(0.0).children(
+                // Beside a label, the button leaves it no room.
+                (width > size::FORM_CONTROL).then(|| {
+                    text(crate::identities::OWN)
+                        .font(ty::BODY)
+                        .color(t.muted)
+                        .truncate()
+                }),
+            ))
+            .child(button(
+                t,
+                "dialog-import-identities",
+                if s.identities.importing {
+                    "Importing…"
+                } else {
+                    "Import From TeamSpeak"
+                },
+                Some(&icons::DOWNLOAD),
+                Variant::Secondary,
+                (enabled && !s.identities.importing).then_some(Message::ImportIdentities),
+            ))
+    } else {
+        let mut names = vec![crate::identities::OWN.to_owned()];
+        names.extend(crate::identities::names(kept));
+        let ids: Vec<String> = std::iter::once(String::new())
+            .chain(kept.iter().map(|kept| kept.id.clone()))
+            .collect();
+        super::widgets::picker(
+            k,
+            s,
+            "server-identity",
+            names,
+            s.identities.name(chosen).as_deref(),
+            "Not on this computer",
+            enabled,
+            width,
+            move |index| Message::ServerIdentity(ids[index].clone()),
+            layer,
+        )
+    };
+    Some(
+        col()
+            .key("identity-field")
+            .w(width)
+            .gap(6.0)
+            .child(control)
+            .children(identity_note(s, t).map(|note| note.key("identities-note"))),
     )
 }
 
@@ -1247,9 +1459,11 @@ fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             )
             .child(field)
     };
+    const DIALOG: f32 = 440.0;
+    const DIALOG_PAD: f32 = 16.0;
     let mut body = col()
         .w_full()
-        .px(16.0)
+        .px(DIALOG_PAD)
         .pb(16.0)
         .gap(14.0)
         .child(labelled_field(
@@ -1295,6 +1509,18 @@ fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             (!in_use).then_some(Message::ServerRemember as fn(bool) -> Message),
             "server-remember",
         ));
+    }
+    let mut list = Vec::new();
+    if let Some(field) = identity_field(
+        s,
+        t,
+        k,
+        &editor.identity,
+        !in_use,
+        DIALOG - 2.0 * DIALOG_PAD,
+        &mut list,
+    ) {
+        body = body.child(labelled_field("Identity", false, field).child(faint(t, IDENTITY_HELP)));
     }
     if let Some(error) = &editor.error {
         body = body.child(super::widgets::error_text(t, error.clone()));
@@ -1367,13 +1593,14 @@ fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     )
     .open(true)
     .fit()
-    .width(440.0)
+    .width(DIALOG)
     .on_close(|s: &mut App| {
         let _ = s.update(Message::CancelServer);
         s.sync_fields();
     })
     .child(body.child(buttons))
     .build(k, layer);
+    layer.append(&mut list);
 }
 
 /// Where the settings are kept, for editing them by hand.
