@@ -296,7 +296,10 @@ pub const SCENES: &[Scene] = &[
     ("sharing-preview", sharing_preview),
     ("sharing-preview-hover", sharing_preview_hover),
     ("sharing-screen-hover", sharing_screen_hover),
+    ("sharing-starting", sharing_starting),
     ("sharing-two", sharing_two),
+    ("sharing-two-request", sharing_two_request),
+    ("sharing-three", sharing_three),
     ("sharing-two-watching", sharing_two_watching),
     ("sharing-two-watching-hover", sharing_two_watching_hover),
     ("share-another", share_another),
@@ -315,6 +318,8 @@ pub const SCENES: &[Scene] = &[
     ("evening-talking", evening_talking),
     ("evening-game", evening_game),
     ("evening-share-open", evening_share_open),
+    ("evening-share-open-light", evening_share_open_light),
+    ("evening-share-another", evening_share_another),
     ("sharing-open", sharing_open),
     ("sharing-two-open", sharing_two_open),
     ("evening-log", evening_log),
@@ -4867,13 +4872,47 @@ fn sharing_screen_hover(s: &mut App) {
     s.ui.streams_hover = true;
 }
 
-/// Your screen and camera at once, each with its card; the camera's picture is on the stage.
+/// Your screen on its way: capture starts, and nobody can watch yet.
+fn sharing_starting(s: &mut App) {
+    evening(s);
+    let status = first_share(s);
+    status.live = false;
+    status.viewers.clear();
+}
+
+/// Your screen and camera at once, each on its line; the camera's picture is on the stage.
 fn sharing_two(s: &mut App) {
     connected(s);
     share_sources(s);
     s.server_mut().streaming.catalog.clear();
     add_share(s, screen_share(1));
     show_own(s, camera_share(2), 0);
+}
+
+/// Someone asks to watch the first of two: it shows under that one's line.
+fn sharing_two_request(s: &mut App) {
+    sharing_two(s);
+    first_share(s).requests = vec![(4, "Ines".into())];
+}
+
+/// As many as can run: two screens, which go by their full names, and the camera on its way.
+fn sharing_three(s: &mut App) {
+    use crate::streaming::publishing::{SourceKind, Status};
+    sharing_two(s);
+    first_share(s).source = "Main screen".into();
+    add_share(
+        s,
+        Status {
+            source: "Screen 2".into(),
+            kind: Some(SourceKind::Screen(Some(2))),
+            system_audio: false,
+            ..screen_share(3)
+        },
+    );
+    let shares = &mut s.server_mut().streaming.sharing.shares;
+    shares[1].live = false;
+    shares[1].preview = false;
+    shares[1].viewers.clear();
 }
 
 /// Two shares of yours beside a stream you watch: your camera sits in the grid with theirs.
@@ -5316,22 +5355,47 @@ fn evening_watching_light(s: &mut App) {
     s.appearance.scheme = settings::ColorScheme::Light;
 }
 
-/// Your share with who watches listed under its count, as the card stays once opened.
+/// Your share's name pressed: who watches it, and the way to its settings.
 fn evening_share_open(s: &mut App) {
     evening(s);
-    s.share_viewers_open = true;
+    let key = first_share(s).key;
+    s.ui.share_menu = Some(super::ShareMenu::Share(key));
 }
 
-/// Two shares with who watches listed, each under its own line.
+/// The + beside Live pressed: another screen and the camera, each a press from going live.
+fn evening_share_another(s: &mut App) {
+    use crate::streaming::publishing::{ShareSource, SourceKind};
+    evening(s);
+    first_share(s).kind = Some(SourceKind::Screen(Some(1)));
+    let source = |kind, name: &str| ShareSource {
+        kind,
+        name: name.into(),
+    };
+    s.ui.quick_sources = vec![source(SourceKind::Screen(Some(1)), "Main screen")];
+    s.server_mut().streaming.sharing.sources = vec![
+        source(SourceKind::Screen(Some(1)), "Main screen"),
+        source(SourceKind::Screen(Some(2)), "Screen 2"),
+        source(SourceKind::Window(7), "Code — flexspeak"),
+        source(SourceKind::Camera("desk".into()), "Camera · Logitech BRIO"),
+    ];
+    s.ui.share_menu = Some(super::ShareMenu::Another);
+}
+
+/// Two shares, and the second one's name pressed.
 fn sharing_two_open(s: &mut App) {
     sharing_two(s);
-    s.share_viewers_open = true;
+    s.ui.share_menu = Some(super::ShareMenu::Share(2));
 }
 
-/// A private share open on who watches, with someone asking to.
+/// A private share's name pressed, with someone asking to watch.
 fn sharing_open(s: &mut App) {
     sharing(s);
-    s.share_viewers_open = true;
+    s.ui.share_menu = Some(super::ShareMenu::Share(1));
+}
+
+fn evening_share_open_light(s: &mut App) {
+    evening_share_open(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// The same with a game running, so there are two ways to go live with one click.
@@ -6226,6 +6290,7 @@ fn update_check_failed(s: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ShareMenu;
     use super::super::home::{initials, tile_colour};
     use super::super::theme;
     use super::*;
@@ -6327,6 +6392,233 @@ mod tests {
             assert_eq!(places(&rt), before, "{button}");
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// What the client was asked to do since the last look.
+    fn asked(
+        commands: &mut tokio::sync::mpsc::Receiver<crate::client::Command>,
+    ) -> Vec<crate::client::Command> {
+        std::iter::from_fn(|| commands.try_recv().ok()).collect()
+    }
+
+    /// A menu of the live bar is as wide as the bar and a gap above it.
+    fn stands_on(menu: [f32; 4], bar: [f32; 4]) {
+        assert_eq!([menu[0], menu[2]], [bar[0], bar[2]]);
+        assert_eq!(menu[1] + menu[3] + super::super::theme::size::GAP, bar[1]);
+    }
+
+    #[test]
+    fn going_live_moves_nothing_and_a_second_share_keeps_the_columns() {
+        let mut rt = runtime(sharing_starting, (1180.0, 790.0));
+        settle(&mut rt);
+        let around = |rt: &Runtime<App>| {
+            ["mute", "disconnect", "log-line", "channel-scroll"].map(|key| rect(rt, key))
+        };
+        let controls = |rt: &Runtime<App>| {
+            ["share-preview-toggle", "share-audio-toggle", "stop-sharing"].map(|key| rect(rt, key))
+        };
+        let (bar, before, starting) = (rect(&rt, "live-bar"), around(&rt), controls(&rt));
+        let [mute, disconnect, ..] = before;
+        assert_eq!(bar[0], mute[0]);
+        assert_eq!(bar[0] + bar[2], disconnect[0] + disconnect[2]);
+        assert!(rt.find("share-another").is_none(), "nothing is live yet");
+
+        first_share(&mut rt.state).live = true;
+        rt.invalidate();
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "live-bar"), bar);
+        assert_eq!(around(&rt), before);
+        assert_eq!(controls(&rt), starting);
+        let plus = rect(&rt, "share-another");
+
+        // A second one grows the bar upwards: the + stays beside Live, and the last line's controls
+        // are where the only line's were.
+        add_share(&mut rt.state, camera_share(2));
+        rt.invalidate();
+        settle(&mut rt);
+        let grown = rect(&rt, "live-bar");
+        assert_eq!(grown[1] + grown[3], bar[1] + bar[3]);
+        assert_eq!(rect(&rt, "share-another")[0], plus[0]);
+        let stops: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("stop-sharing") && !e.exiting)
+            .map(|e| e.target)
+            .collect();
+        assert_eq!(stops.len(), 2);
+        assert_eq!(stops[0][0], starting[2][0]);
+        assert_eq!(stops[1], starting[2]);
+
+        // Without any, Share stands in the same place.
+        let sharing = &mut rt.state.server_mut().streaming.sharing;
+        sharing.shares.clear();
+        rt.invalidate();
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "share-bar"), bar);
+        assert_eq!(around(&rt), before);
+    }
+
+    #[test]
+    fn everything_about_a_running_share_is_one_press_and_its_menus_move_nothing() {
+        use crate::client::Command;
+        let mut rt = runtime(evening, (1180.0, 790.0));
+        let (sender, mut commands) = tokio::sync::mpsc::channel(8);
+        rt.state.server_mut().session = Some(sender);
+        settle(&mut rt);
+        let places = |rt: &Runtime<App>| {
+            [
+                "share-name",
+                "share-preview-toggle",
+                "share-audio-toggle",
+                "stop-sharing",
+                "share-another",
+                "mute",
+                "log-line",
+                "channel-scroll",
+            ]
+            .map(|key| rect(rt, key))
+        };
+        let before = places(&rt);
+        let bar = rect(&rt, "live-bar");
+
+        click(&mut rt, "share-preview-toggle");
+        assert!(matches!(
+            asked(&mut commands)[..],
+            [Command::PreviewSharing(Some(1), true)]
+        ));
+
+        click(&mut rt, "share-name");
+        assert_eq!(rt.state.ui.share_menu, Some(ShareMenu::Share(1)));
+        assert!(rt.find("viewer-2").is_some(), "who watches");
+        assert_eq!(places(&rt), before, "the menu stands over the sidebar");
+        stands_on(rect(&rt, "share-menu-1-menu"), bar);
+        click(&mut rt, "manage-share");
+        assert_eq!(rt.state.ui.share_menu, None);
+        assert_eq!(rt.state.server().streaming.sharing.editing, Some(1));
+        deliver(&mut rt, crate::Message::CloseShare);
+        settle(&mut rt);
+
+        click(&mut rt, "share-another");
+        assert_eq!(rt.state.ui.share_menu, Some(ShareMenu::Another));
+        assert_eq!(places(&rt), before);
+        stands_on(rect(&rt, "share-menu-another-menu"), bar);
+        click(&mut rt, "share-another");
+        assert_eq!(rt.state.ui.share_menu, None, "a second press closes it");
+        asked(&mut commands);
+        click(&mut rt, "stop-sharing");
+        assert!(matches!(
+            asked(&mut commands)[..],
+            [Command::StopSharing(Some(1))]
+        ));
+    }
+
+    #[test]
+    fn another_stream_starts_from_the_menu_or_leads_to_the_windows() {
+        use crate::client::Command;
+        use crate::streaming::publishing::{SourceGroup, SourceKind};
+        let mut rt = runtime(evening_share_another, (1180.0, 790.0));
+        let (sender, mut commands) = tokio::sync::mpsc::channel(8);
+        rt.state.server_mut().session = Some(sender);
+        settle(&mut rt);
+        click(&mut rt, "share-other-1");
+        assert_eq!(rt.state.ui.share_menu, None);
+        match &asked(&mut commands)[..] {
+            [Command::StartSharing(options)] => {
+                assert_eq!(options.source.kind, SourceKind::Camera("desk".into()));
+            }
+            other => panic!("Unexpected commands: {other:?}"),
+        }
+        click(&mut rt, "share-another");
+        click(&mut rt, "share-other-options");
+        assert!(rt.state.server().streaming.share_open);
+        assert_eq!(rt.state.ui.share_group, Some(SourceGroup::Window));
+        assert_eq!(rt.state.server().streaming.sharing.selected, None);
+    }
+
+    #[test]
+    fn the_menu_offers_what_is_free_and_names_it_shortly() {
+        use crate::streaming::publishing::{ShareSource, SourceKind};
+        let mut rt = runtime(evening_share_another, (1180.0, 790.0));
+        let names = |rt: &Runtime<App>| -> Vec<String> {
+            super::super::streams::other_sources(&rt.state)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        // Your main screen runs already, and windows are left to the dialog.
+        assert_eq!(names(&rt), ["Screen 2", "Camera"]);
+        // A game stands between them, and two cameras go by their names.
+        rt.state.ui.quick_sources.push(ShareSource {
+            kind: SourceKind::Window(9),
+            name: "Counter-Strike 2".into(),
+        });
+        let sharing = &mut rt.state.server_mut().streaming.sharing;
+        sharing.sources.push(ShareSource {
+            kind: SourceKind::Camera("lid".into()),
+            name: "Camera · Built-in".into(),
+        });
+        assert_eq!(
+            names(&rt),
+            ["Screen 2", "Counter-Strike 2", "Logitech BRIO", "Built-in"]
+        );
+    }
+
+    #[test]
+    fn two_shares_line_up_and_the_tree_marks_who_watches() {
+        let mut rt = runtime(sharing_two, (1180.0, 790.0));
+        settle(&mut rt);
+        assert!(rt.find("watches-you-2").is_some() && rt.find("watches-you-3").is_some());
+        assert!(rt.find("watches-you-1").is_none(), "not beside yourself");
+        let watches = |id| super::super::streams::watches_you(&rt.state, id);
+        assert_eq!(
+            watches(2).as_deref(),
+            Some("Watching your screen and camera")
+        );
+        assert_eq!(watches(3).as_deref(), Some("Connecting to your screen"));
+        assert_eq!(watches(4), None);
+        let of = |key: &str| -> Vec<[f32; 4]> {
+            rt.elements()
+                .into_iter()
+                .filter(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .map(|e| e.target)
+                .collect()
+        };
+        for key in ["share-preview-toggle", "stop-sharing"] {
+            let found = of(key);
+            assert_eq!(found.len(), 2, "{key}");
+            assert_eq!(found[0][0], found[1][0], "{key}");
+        }
+        // On its own the camera has nothing to line up with, so no gap stands for its sound.
+        let sharing = &mut rt.state.server_mut().streaming.sharing;
+        sharing.shares.retain(|share| share.key == 2);
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("share-audio-toggle").is_none());
+        let [eye, _, wide, _] = rect(&rt, "share-preview-toggle");
+        assert_eq!(eye + wide, rect(&rt, "stop-sharing")[0]);
+    }
+
+    #[test]
+    fn a_shares_menu_goes_with_its_line() {
+        let mut rt = runtime(sharing_two_open, (1180.0, 790.0));
+        settle(&mut rt);
+        assert!(rt.find("manage-share").is_some());
+        // The second line's menu covers neither line.
+        stands_on(rect(&rt, "share-menu-2-menu"), rect(&rt, "live-bar"));
+        let sharing = &mut rt.state.server_mut().streaming.sharing;
+        sharing.shares.retain(|share| share.key != 2);
+        crate::ui::streams::tick(&mut rt.state, Instant::now());
+        assert_eq!(rt.state.ui.share_menu, None);
+        // With as many shares as can run, there is no other to add.
+        rt.state.ui.share_menu = Some(ShareMenu::Another);
+        for key in 2..=crate::streaming::MAX_SHARES as u64 {
+            add_share(&mut rt.state, camera_share(key));
+        }
+        crate::ui::streams::tick(&mut rt.state, Instant::now());
+        assert_eq!(rt.state.ui.share_menu, None);
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("share-another").is_none());
     }
 
     #[test]
