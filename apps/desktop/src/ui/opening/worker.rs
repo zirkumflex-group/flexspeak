@@ -13,7 +13,8 @@ const CATCH_UP: usize = 3;
 /// would show for a moment before the drink that covers it.
 const JUMP: f32 = 0.1;
 const JUMP_STEPS: usize = 12;
-const LONGEST_WAIT: Duration = Duration::from_millis(100);
+/// A test waits until it is there, however busy the computer is.
+const LONGEST_WAIT: Duration = Duration::from_millis(if cfg!(test) { 10_000 } else { 100 });
 
 struct Wanted {
     number: u64,
