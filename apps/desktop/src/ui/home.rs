@@ -5,6 +5,7 @@ use std::time::Instant;
 use rune::{Cx, El, PointerPress, Transition, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, Menu, MenuItem, Placement, context_menu};
 
+use super::sections::Head;
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{
     Variant, blocked_microphone, button, card, divider, faint, heading, icon_button,
@@ -562,20 +563,14 @@ fn server_row(
     ready: bool,
 ) -> El {
     let mine = session.is_some();
-    let named = !server.name.trim().is_empty();
     let mut names = col().grow(1.0).min_w(0.0).gap(2.0).child(
         text(server.title().to_owned())
             .font(ty::BODY_STRONG)
             .color(t.text)
             .truncate_fade(),
     );
-    if named {
-        names = names.child(
-            text(server.address.clone())
-                .font(ty::SMALL)
-                .color(t.muted)
-                .truncate_fade(),
-        );
+    if let Some(known) = server.subtitle() {
+        names = names.child(text(known).font(ty::SMALL).color(t.muted).truncate_fade());
     }
     let (label, action) = if let Some(session) = session {
         (
@@ -644,15 +639,8 @@ fn server_row(
 
 /// The tile that leads a saved server's row, here and in Settings.
 pub(super) fn saved_tile(s: &App, title: &str, address: &str) -> El {
-    el().size(32.0, 32.0)
+    rail::face(s, title, address, 32.0, ty::SMALL_STRONG)
         .radius(radius::CONTROL)
-        .center()
-        .fill(rail::server_colour(s, address))
-        .child(
-            text(initials(title))
-                .font(ty::SMALL_STRONG)
-                .color(rune::Color::WHITE),
-        )
         .a11y_hidden()
 }
 
@@ -712,6 +700,9 @@ fn servers_menu(s: &App, key: &str, joined: bool) -> Menu {
         if unread > 0 && !active {
             item = item.badge(unread.min(99).to_string());
         }
+        if let Some(own) = session.also_called() {
+            item = item.description(own);
+        }
         menu = menu.item(pick(item, Message::SwitchServer(session.id)));
     }
     let saved: Vec<_> = s
@@ -733,8 +724,11 @@ fn servers_menu(s: &App, key: &str, joined: bool) -> Menu {
             .lead(rail::small_tile(s, &name, &server.address, size::LEAD).opacity(0.75))
             .shortcut("Connect")
             .disabled(busy);
-        // A named server's address is its tooltip: the row has room for the name only.
-        if !server.name.trim().is_empty() {
+        // Under a name you gave it, what it calls itself; its address is the tooltip.
+        if let Some(own) = server.also_called() {
+            item = item.description(own);
+        }
+        if server.title() != server.address {
             item = item.help(server.address.clone());
         }
         menu = menu.item(pick(item, Message::Connect(index)));
@@ -758,6 +752,17 @@ fn servers_menu(s: &App, key: &str, joined: bool) -> Menu {
                 .checked(all),
             Message::ToggleSubscribeAll,
         ));
+        let heads = s.server().sections(all).heads;
+        if !heads.is_empty() {
+            let shown = heads.values().all(|head| head.open);
+            menu = menu.item(pick(
+                MenuItem::new("Show Empty Channels")
+                    .icon(&icons::VOLUME)
+                    .key("servers-empty")
+                    .checked(shown),
+                Message::ShowEmptyChannels(!shown),
+            ));
+        }
     }
     menu
 }
@@ -830,9 +835,15 @@ fn server_name(s: &App, t: &Theme, k: &Kit, name: String) -> El {
         .key("server-switch")
         .role("button")
         .label(format!("{name}, servers"))
-        .help(match online(s) {
-            Some(online) => format!("{online} · switch server or connect to another"),
-            None => "Switch server or connect to another".to_owned(),
+        .help({
+            let switch = match online(s) {
+                Some(online) => format!("{online} · switch server or connect to another"),
+                None => "Switch server or connect to another".to_owned(),
+            };
+            match s.server().also_called() {
+                Some(own) => format!("{own}\n{switch}"),
+                None => switch,
+            }
         })
         .expanded(open)
         .shrink()
@@ -1386,22 +1397,29 @@ fn channel_tree(s: &App, t: &Theme) -> El {
     let mut hidden_below = None;
     let mut people_above = false;
     let channels = &s.server().state.channels;
+    let everyone = s.subscribe_all.load(std::sync::atomic::Ordering::Relaxed);
+    let sections = s.server().sections(everyone);
     for (index, channel) in channels.iter().enumerate() {
-        if hidden_below.is_some_and(|depth| channel.depth > depth) {
+        if hidden_below.is_some_and(|depth| channel.depth > depth)
+            || sections.hidden.contains(&index)
+        {
             continue;
         }
+        let head = sections.heads.get(&index).copied();
         // Only a channel with people or subchannels under it has anything to fold away.
         let foldable = !channel.members.is_empty()
             || channels
                 .get(index + 1)
                 .is_some_and(|next| next.depth > channel.depth);
         hidden_below = None;
-        let collapsed = s.server().collapsed_channels.contains(&channel.id);
+        // A spacer has nothing to unfold it with, so it never hides what is under it.
+        let spacer = channel.spacer();
+        let collapsed = spacer.is_none() && s.server().collapsed_channels.contains(&channel.id);
         if collapsed {
             hidden_below = Some(channel.depth);
         }
         let people = !collapsed && !channel.members.is_empty();
-        let spaced = index > 0 && (people || people_above || channel.spacer().is_some());
+        let spaced = index > 0 && (people || people_above || spacer.is_some());
         people_above = people;
         let current = s
             .server()
@@ -1442,7 +1460,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
             format!("channel-{}", channel.id),
             (
                 channel,
-                (collapsed, foldable, spaced),
+                (collapsed, foldable, spaced, head),
                 current,
                 member_versions,
                 t,
@@ -1455,13 +1473,35 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                 s.ui.drag.as_ref().and_then(|drag| drag.target),
             ),
             || {
-                let gap = if spaced { CHANNEL_GAP } else { 0.0 };
-                if let Some(spacer) = channel.spacer() {
-                    return spacer_row(t, channel.id, &spacer).mt(gap);
-                }
                 // Every row runs the tree's full width, so its highlight does too; only what it
                 // holds steps in.
                 let step = channel.depth.min(8) as f32 * CHANNEL_INDENT;
+                let node = col()
+                    .key(format!("channel-{}", channel.id))
+                    .w_full()
+                    .gap(2.0)
+                    .mt(if spaced { CHANNEL_GAP } else { 0.0 });
+                let members = people.then(|| {
+                    let mut members = col()
+                        .key("members")
+                        .w_full()
+                        .gap(2.0)
+                        .transition(Transition::opacity());
+                    for member in &channel.members {
+                        members = members.child(members::interactive(
+                            s,
+                            t,
+                            member,
+                            member_row(s, t, member, current, step + CHANNEL_INDENT),
+                        ));
+                    }
+                    members
+                });
+                if let Some(spacer) = &spacer {
+                    return node
+                        .child(spacer_row(t, channel, spacer, current, head))
+                        .children(members);
+                }
                 let hint = if current {
                     "Current channel"
                 } else {
@@ -1618,29 +1658,8 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                                 .child(chevron(t, collapsed)),
                         )
                 });
-                let mut node = col()
-                    .key(format!("channel-{}", channel.id))
-                    .w_full()
-                    .gap(2.0)
-                    .mt(gap)
-                    .child(el().w_full().child(name).children(disclosure));
-                if people {
-                    let mut members = col()
-                        .key("members")
-                        .w_full()
-                        .gap(2.0)
-                        .transition(Transition::opacity());
-                    for member in &channel.members {
-                        members = members.child(members::interactive(
-                            s,
-                            t,
-                            member,
-                            member_row(s, t, member, current, step + CHANNEL_INDENT),
-                        ));
-                    }
-                    node = node.child(members);
-                }
-                node
+                node.child(el().w_full().child(name).children(disclosure))
+                    .children(members)
             },
         );
         tree = tree.child(node);
@@ -1648,36 +1667,110 @@ fn channel_tree(s: &App, t: &Theme) -> El {
     tree
 }
 
-/// A spacer channel: a section label across the tree, with nothing to join or click.
-fn spacer_row(t: &Theme, id: u64, spacer: &client::Spacer) -> El {
+/// The room a closed section's count takes at the end of its label's row.
+const HEAD_COUNT: f32 = 22.0;
+
+/// A spacer channel's own row: a section label across the tree, not somewhere to join. Only its
+/// look differs from a channel's: a server can put people in one, such as a lobby everyone
+/// arrives in, so it is lit while you are there and stands out while anyone is. On a large
+/// server it opens and closes the section it heads (`sections`).
+fn spacer_row(
+    t: &Theme,
+    channel: &client::Channel,
+    spacer: &client::Spacer,
+    current: bool,
+    head: Option<Head>,
+) -> El {
+    let name = spacer.text.trim();
     let label = text(match spacer.align {
         // Enough copies to cross the widest sidebar; the row clips the rest.
         client::SpacerAlign::Repeat if !spacer.text.is_empty() => spacer
             .text
             .repeat(160 / spacer.text.chars().count().max(1) + 1),
-        _ => spacer.text.clone(),
+        // Many are named `[cspacer] Games`, and that space would push the label aside.
+        _ => name.to_owned(),
     })
     .font(ty::SMALL_STRONG)
-    .color(t.faint)
+    .color(if current {
+        t.accent
+    } else if !channel.members.is_empty() {
+        t.text
+    } else {
+        t.faint
+    })
     .min_w(0.0)
     .a11y_hidden();
-    let line = row()
+    let closed = head.filter(|head| !head.open);
+    let count = if closed.is_some() { HEAD_COUNT } else { 0.0 };
+    let centred = spacer.align == client::SpacerAlign::Center;
+    let mut help = vec![name.to_owned()];
+    if current {
+        help.push("Current channel".into());
+    }
+    if let Some(head) = head {
+        let channels = match head.quiet {
+            1 => "1 channel".to_owned(),
+            more => format!("{more} channels"),
+        };
+        help.push(if head.open {
+            format!("Hide {channels} with nobody to see in them")
+        } else {
+            format!("Show {channels} more, with nobody to see in them")
+        });
+    }
+    help.retain(|line| !line.is_empty());
+    let mut line = row()
         .key("name")
         .w_full()
         .h(size::TREE_ROW)
-        // On the column of the channels' glyphs.
-        .pl(FOLD)
-        .pr(ROW_END)
+        // On the column of the channels' glyphs. A centred label keeps its middle beside a count.
+        .pl(FOLD + if centred { count } else { 0.0 })
+        .pr(ROW_END + count)
         .center_y()
-        .label(spacer.text.clone())
-        .help(spacer.text.clone());
-    let line = match spacer.align {
+        .radius(radius::ROW)
+        .motion(motion::QUICK)
+        .label(name.to_owned())
+        .help(help.join("\n"));
+    if current {
+        line = line.fill(t.accent.alpha(0.11));
+    }
+    line = match spacer.align {
         client::SpacerAlign::Left => line.child(label.truncate_fade()),
         client::SpacerAlign::Center => line.justify_center().child(label.truncate_fade()),
         client::SpacerAlign::Right => line.justify_end().child(label.truncate_fade()),
         client::SpacerAlign::Repeat => line.child(label.truncate_fade_width(0.0).grow(1.0)),
     };
-    col().key(format!("channel-{id}")).w_full().child(line)
+    let Some(head) = head else {
+        return line;
+    };
+    line.role("button")
+        .expanded(head.open)
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.wash(0.05))
+        .press(t.wash(0.09))
+        .on_press(send(Message::ToggleSection(channel.id)))
+        .child(
+            el().absolute(0.0, 0.0)
+                .size(FOLD, size::TREE_ROW)
+                .center()
+                .child(chevron(t, !head.open)),
+        )
+        .children(closed.map(|head| {
+            row()
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h(size::TREE_ROW)
+                .pr(ROW_END)
+                .justify_end()
+                .center_y()
+                .a11y_hidden()
+                .child(
+                    text(format!("+{}", head.quiet))
+                        .font(ty::NUMERIC)
+                        .color(t.faint),
+                )
+        }))
 }
 
 /// Right-clicking a channel: join it, fold it, or make it the one you join on connecting.

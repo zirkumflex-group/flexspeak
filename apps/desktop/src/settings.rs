@@ -121,6 +121,10 @@ pub struct Settings {
     /// The channels folded away in the tree, by server address, as they were left.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub collapsed_channels: BTreeMap<String, BTreeSet<u64>>,
+    /// The sections of a large server's tree that show their empty channels too, by server
+    /// address and the spacer that heads each.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub open_sections: BTreeMap<String, BTreeSet<u64>>,
     /// Settings > Chat. Saved straight away when changed.
     #[serde(skip_serializing_if = "Chat::is_default")]
     pub chat: Chat,
@@ -389,6 +393,13 @@ pub struct Server {
     /// Stays on this computer, as the identity does.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub identity: String,
+    /// What the server called itself when you were last on it, to know it by while you aren't.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub own_name: String,
+    /// The picture chosen for it: a file in this computer's `crate::server_icons` folder. Empty
+    /// for the one Flexspeak knows it by, or its initials.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub icon: String,
 }
 
 /// A saved server's channel to join on connecting: the server's ID for it, and the name it
@@ -420,17 +431,38 @@ impl Server {
             password: String::new(),
             default_channel: None,
             identity: String::new(),
+            own_name: String::new(),
+            icon: String::new(),
         }
     }
 
-    /// The name, or the address for a server without one.
+    /// The name you gave it, else what it calls itself, else its address.
     pub fn title(&self) -> &str {
-        if self.name.trim().is_empty() {
-            &self.address
-        } else {
-            &self.name
+        [&self.name, &self.own_name]
+            .into_iter()
+            .map(|name| name.trim())
+            .find(|name| !name.is_empty())
+            .unwrap_or(&self.address)
+    }
+
+    /// What it calls itself, where the name you gave it hides that.
+    pub fn also_called(&self) -> Option<&str> {
+        also_called(&self.name, &self.own_name)
+    }
+
+    /// The line under its title: what else it is known by, down to its address.
+    pub fn subtitle(&self) -> Option<String> {
+        match self.also_called() {
+            Some(own) => Some(format!("{own} · {}", self.address)),
+            None => (self.title() != self.address).then(|| self.address.clone()),
         }
     }
+}
+
+/// The name a server has for itself, unless the one given to it is empty or the same.
+pub fn also_called<'a>(given: &str, own: &'a str) -> Option<&'a str> {
+    let (given, own) = (given.trim(), own.trim());
+    (!given.is_empty() && !own.is_empty() && !given.eq_ignore_ascii_case(own)).then_some(own)
 }
 
 /// Whether the window follows the system's light or dark appearance or keeps one.
@@ -800,9 +832,9 @@ impl Synced {
 
     /// Puts what travelled onto this computer's settings. A field that is missing, or would
     /// make the settings invalid, keeps this computer's value. A server already saved here
-    /// keeps its remembered password and the identity chosen for it. One whose address changed
-    /// keeps the identity, by its name or as the only one that differs at its place in the list,
-    /// but not the password: that never goes to another address.
+    /// keeps its remembered password, and the identity and picture chosen for it. One whose
+    /// address changed keeps those two, by its name or as the only one that differs at its place
+    /// in the list, but not the password: that never goes to another address.
     /// A new one starts with the identity every server here uses, as one added here does.
     pub fn apply(self, settings: &mut Settings) {
         if let Some(servers) = self.servers.filter(|servers| {
@@ -849,6 +881,9 @@ impl Synced {
                 .map(|(server, (same, was))| {
                     let password = same.map(|n| here[n].password.clone()).unwrap_or_default();
                     let identity = was.map_or_else(|| usual.clone(), |n| here[n].identity.clone());
+                    let icon = was.map(|n| here[n].icon.clone()).unwrap_or_default();
+                    // What another address calls itself isn't known yet.
+                    let own_name = same.map(|n| here[n].own_name.clone()).unwrap_or_default();
                     Server {
                         password,
                         name: server.name,
@@ -856,6 +891,8 @@ impl Synced {
                         auto_connect: server.auto_connect,
                         default_channel: server.default_channel,
                         identity,
+                        own_name,
+                        icon,
                     }
                 })
                 .collect();
@@ -981,6 +1018,7 @@ impl Default for Settings {
             sidebar_width: None,
             chat_height: None,
             collapsed_channels: BTreeMap::new(),
+            open_sections: BTreeMap::new(),
             auto_download_updates: true,
             share_after_update: true,
             appearance: Appearance::default(),
@@ -1260,6 +1298,7 @@ mod tests {
             "log_pane": {"height": 200, "collapsed": true},
             "chat_height": 400,
             "collapsed_channels": {"voice.example": [1, 2]},
+            "open_sections": {"voice.example": [3]},
             "chat": {
                 "layout": "feed", "hidden": true, "popups": false, "popups_private_only": true,
                 "hide_while_watching": true, "tab_bar": "grouped", "history": false,
@@ -1605,6 +1644,8 @@ mod tests {
                         name: "Raid night".into(),
                     }),
                     identity: "ab".repeat(20),
+                    own_name: "The Friends' Place".into(),
+                    icon: "ab12.png".into(),
                 },
                 Server::new("other.example:9988"),
             ],
@@ -1725,6 +1766,8 @@ mod tests {
             name: name.into(),
             password: "sealed".into(),
             identity: identity.into(),
+            own_name: address.into(),
+            icon: format!("{identity}.png"),
             ..Server::new(address)
         };
         let mut here = Settings {
@@ -1755,6 +1798,13 @@ mod tests {
             .map(|server| (server.identity.as_str(), server.password.as_str()))
             .collect();
         assert_eq!(kept, [("ab", ""), ("", ""), ("cd", "sealed")]);
+        // So does its picture; what it calls itself was the old address's own.
+        let looks: Vec<_> = here
+            .servers
+            .iter()
+            .map(|server| (server.icon.as_str(), server.own_name.as_str()))
+            .collect();
+        assert_eq!(looks, [("ab.png", ""), ("", ""), ("cd.png", "ts.example")]);
 
         // Without a name, it is the one that differs where it stood.
         let list = || vec![server("", "a.example", "ab"), server("", "b.example", "cd")];
@@ -1808,6 +1858,7 @@ mod tests {
             },
             share_viewers_open: true,
             collapsed_channels: BTreeMap::from([("voice.example".into(), BTreeSet::from([4]))]),
+            open_sections: BTreeMap::from([("voice.example".into(), BTreeSet::from([5]))]),
             streaming: Streaming {
                 hardware_av1: true,
                 fast_capture: false,
@@ -1829,6 +1880,9 @@ mod tests {
             "log_pane",
             "share_viewers",
             "collapsed",
+            "open_sections",
+            "own_name",
+            "icon",
             "streaming",
             "skip_install",
             "monster",
@@ -1852,6 +1906,7 @@ mod tests {
         assert_eq!(here.log_pane, before.log_pane);
         assert!(here.share_viewers_open);
         assert_eq!(here.collapsed_channels, before.collapsed_channels);
+        assert_eq!(here.open_sections, before.open_sections);
         assert_eq!(here.streaming, before.streaming);
         assert!(here.skip_install_prompt);
         assert_eq!(here.backend_session, before.backend_session);

@@ -240,6 +240,7 @@ pub const SCENES: &[Scene] = &[
     ("server-add", server_add),
     ("server-add-connect", server_add_connect),
     ("server-edit", server_edit),
+    ("server-edit-connected", server_edit_connected),
     ("server-edit-remove", server_edit_remove),
     ("server-edit-identity", server_edit_identity),
     ("server-edit-identities", server_edit_identities),
@@ -305,6 +306,11 @@ pub const SCENES: &[Scene] = &[
     ("share-quick-streams", share_quick_streams),
     ("channel-tree", channel_tree),
     ("channel-tree-spacers", channel_tree_spacers),
+    ("channel-tree-spacer-lobby", channel_tree_spacer_lobby),
+    ("channel-tree-large", channel_tree_large),
+    ("channel-tree-large-open", channel_tree_large_open),
+    ("channel-tree-large-light", channel_tree_large_light),
+    ("channel-tree-large-menu", channel_tree_large_menu),
     ("channel-tree-mic-deactivated", channel_tree_mic_deactivated),
     (
         "channel-tree-mic-deactivated-light",
@@ -4250,6 +4256,23 @@ fn server_edit(s: &mut App) {
     s.sync_fields();
 }
 
+/// Edit Server for one you are on, with a name of your own over the one it has: how it looks here
+/// can change, the rest waits until you leave.
+fn server_edit_connected(s: &mut App) {
+    channel_tree_large(s);
+    s.servers = vec![
+        settings::Server::new("ts.zirkumflex.io"),
+        settings::Server {
+            name: "Roleplay".into(),
+            own_name: "LiveYourLife".into(),
+            icon: "ab.png".into(),
+            ..settings::Server::new("ts.lyl.gg")
+        },
+    ];
+    let _ = s.update(crate::Message::EditServer(1));
+    s.sync_fields();
+}
+
 /// Three identities brought over from TeamSpeak, the first server connecting with one of them.
 fn identities(s: &mut App) {
     let kept = |id: &str, name: &str, uid: &str, level| crate::identities::Kept {
@@ -4904,6 +4927,136 @@ fn channel_tree_spacers(s: &mut App) {
     channels.insert(6, spacer(103, "[lspacer0]Quiet rooms"));
     channels.push(spacer(104, "[spacer0]"));
     channels.push(spacer(105, "[rspacer]AFK"));
+}
+
+/// A server whose entrance is a spacer: everyone arrives in it, you too, and it lists its people
+/// under its label as any channel does. A second one has people without you.
+fn channel_tree_spacer_lobby(s: &mut App) {
+    channel_tree(s);
+    let server = s.server_mut();
+    let channels = &mut server.state.channels;
+    channels[0].name = "[cspacer38] Entrance hall".into();
+    channels[5].name = "[cspacer]Away".into();
+    server.state.current = Some(channels[0].clone());
+    let rule = |id| client::Channel {
+        id,
+        name: format!("[*spacer{id}]─"),
+        members_visible: true,
+        ..client::Channel::default()
+    };
+    channels.insert(1, rule(101));
+    channels.insert(0, rule(102));
+}
+
+/// A big community server beside your own: some sixty channels in sections, a handful with people
+/// in them. Each section leaves out the rest and says how many.
+fn channel_tree_large(s: &mut App) {
+    connected(s);
+    s.server_mut().muted = false;
+    let id = add_session(s, "", "ts.lyl.gg");
+    let mut next = 1;
+    let mut channels: Vec<client::Channel> = Vec::new();
+    let mut add = |name: String, visible: bool, people: &[&str]| {
+        let members = people
+            .iter()
+            .enumerate()
+            .map(|(place, name)| client::Member {
+                can_move: Some(false),
+                ..member(
+                    next * 10 + place as u16,
+                    name,
+                    *name == "Jan",
+                    *name == "Kofi",
+                )
+            });
+        channels.push(client::Channel {
+            id: u64::from(next),
+            name,
+            members: members.collect(),
+            members_visible: visible,
+            join_access: client::JoinAccess::Allowed,
+            ..client::Channel::default()
+        });
+        next += 1;
+    };
+    add("[*spacer1]─".into(), true, &[]);
+    add("[cspacer2] Entrance hall".into(), true, &["Jan"]);
+    add("[*spacer3]─".into(), true, &[]);
+    add("[cspacer4]Team offices".into(), true, &[]);
+    for name in [
+        "Management",
+        "Administration",
+        "Developers",
+        "Artists",
+        "Moderation",
+        "Mapping",
+        "Meeting (please knock)",
+        "Support briefing",
+    ] {
+        add(name.into(), false, &[]);
+    }
+    add("[cspacer5]Lounges".into(), true, &[]);
+    for number in 1..=7 {
+        let people: &[&str] = match number {
+            2 => &["Mara", "Theo", "Noor"],
+            5 => &["Kofi"],
+            _ => &[],
+        };
+        add(format!("Lounge {number}"), true, people);
+    }
+    add("[*spacer6]─".into(), true, &[]);
+    add("[cspacer7]Support".into(), true, &[]);
+    for number in 1..=10 {
+        add(format!("Support desk {number}"), true, &[]);
+    }
+    add("[cspacer8]Waiting for support".into(), true, &[]);
+    add("[cspacer9]Daily from 12 to 24".into(), true, &[]);
+    for name in ["Projects", "Accounts", "Bans", "Refunds", "Questions"] {
+        let people: &[&str] = if name == "Bans" { &["Ines"] } else { &[] };
+        add(format!("Waiting room – {name}"), true, people);
+    }
+    add("[cspacer10]Factions".into(), true, &[]);
+    for number in 1..=16 {
+        add(format!("Faction {number}"), true, &[]);
+    }
+    let session = s.session_mut(id).expect("just added");
+    session.connected = true;
+    session.muted = true;
+    session.state = client::Snapshot {
+        server: "LiveYourLife".into(),
+        server_version: "6.0.0".into(),
+        current: channels.get(1).cloned(),
+        channels,
+        ..client::Snapshot::default()
+    };
+    let _ = s.update(crate::Message::SwitchServer(id));
+}
+
+/// The same with the lounges opened.
+fn channel_tree_large_open(s: &mut App) {
+    channel_tree_large(s);
+    let _ = s.update(crate::Message::ToggleSection(13));
+}
+
+fn channel_tree_large_light(s: &mut App) {
+    channel_tree_large_open(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// The servers' menu there: both servers with their pictures, a saved one you named yourself, and
+/// the switch for every section at once.
+fn channel_tree_large_menu(s: &mut App) {
+    channel_tree_large(s);
+    s.servers = vec![
+        settings::Server::new("ts.zirkumflex.io"),
+        settings::Server::new("ts.lyl.gg"),
+        settings::Server {
+            name: "Friday Squad".into(),
+            own_name: "The Friday Night Raiders".into(),
+            ..settings::Server::new("voice.friday.gg:9988")
+        },
+    ];
+    s.ui.servers_menu = Some(super::ServersMenu::Name);
 }
 
 /// Right-clicking a channel you can join: Join, and fold it away.
@@ -8341,6 +8494,70 @@ mod tests {
         }
         settle(&mut rt);
         assert_eq!(rt.state.server().expected_channel, None);
+    }
+
+    /// TeamSpeak can put people in a spacer, and they were missing from the tree there, you
+    /// among them.
+    #[test]
+    fn people_in_a_spacer_are_listed_under_it() {
+        let mut rt = runtime(channel_tree_spacer_lobby, (900.0, 790.0));
+        // From before the channel was made a spacer: nothing on the row could unfold it.
+        rt.state.server_mut().collapsed_channels.insert(1);
+        rt.invalidate();
+        settle(&mut rt);
+        let (_, label) = rt.find("channel-1/name").expect("the spacer");
+        let (_, next) = rt.find("channel-101/name").expect("the spacer after it");
+        for id in [1, 2, 3] {
+            let (_, y) = rt
+                .find(&format!("channel-1/members/member-{id}"))
+                .expect("everyone in it");
+            assert!(label < y && y < next, "member {id} at {y}");
+        }
+        assert!(rt.find("channel-6/members/member-6").is_some());
+        right_click(&mut rt, "member-1");
+        assert_eq!(rt.state.ui.member_menu.map(|(open, _)| open), Some(1));
+    }
+
+    #[test]
+    fn a_large_servers_label_shows_its_empty_channels_on_a_click() {
+        let mut rt = runtime(channel_tree_large, (900.0, 790.0));
+        settle(&mut rt);
+        // The lounges: those with people show, the others wait behind the label.
+        for (channel, shown) in [(14, false), (15, true), (16, false), (18, true)] {
+            let found = rt.find(&format!("channel-{channel}/name")).is_some();
+            assert_eq!(found, shown, "channel {channel}");
+        }
+        assert!(rt.find("channel-2/members/member-20").is_some(), "you");
+        click(&mut rt, "channel-13/name");
+        assert!(rt.find("channel-14/name").is_some());
+        assert_eq!(rt.state.server().expected_channel, None, "it joins nothing");
+        assert!(
+            rt.find("channel-5/name").is_none(),
+            "the others stay closed"
+        );
+        click(&mut rt, "channel-13/name");
+        assert!(rt.find("channel-14/name").is_none());
+
+        // All of them at once, from the servers' menu.
+        let _ = rt.state.update(crate::Message::ShowEmptyChannels(true));
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("channel-5/name").is_some() && rt.find("channel-14/name").is_some());
+        // That holds for a channel that empties later, too.
+        for channel in &mut rt.state.server_mut().state.channels {
+            channel.members.retain(|member| member.is_self);
+        }
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("channel-15/name").is_some());
+        // Seeing only your own channel's people, nothing says which are empty: none is left out.
+        let _ = rt.state.update(crate::Message::ShowEmptyChannels(false));
+        rt.state
+            .subscribe_all
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("channel-5/name").is_some());
     }
 
     /// Ticking groups keeps the menu open, so several can be picked in a row.

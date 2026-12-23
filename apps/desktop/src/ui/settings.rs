@@ -38,6 +38,15 @@ struct Row {
     group: Option<crate::sounds::Group>,
     /// The key a result opens at, when that isn't this row.
     at: Option<String>,
+    /// What tells the row apart in its section, where its title may be another's too.
+    id: Option<String>,
+}
+
+impl Row {
+    /// Its key in the section keyed `section`.
+    fn key(&self, section: &str) -> String {
+        row_key(section, self.id.as_ref().unwrap_or(&self.title))
+    }
 }
 
 fn item(title: impl Into<String>, terms: impl Into<String>, el: El) -> Row {
@@ -47,6 +56,7 @@ fn item(title: impl Into<String>, terms: impl Into<String>, el: El) -> Row {
         el: Some(el),
         group: None,
         at: None,
+        id: None,
     }
 }
 
@@ -58,6 +68,7 @@ fn found_at(title: impl Into<String>, at: impl Into<String>) -> Row {
         el: None,
         group: None,
         at: Some(at.into()),
+        id: None,
     }
 }
 
@@ -162,10 +173,7 @@ impl Section {
                 rows.push(Hit {
                     page,
                     rank: rank(&row.title, &row.terms, query),
-                    key: row
-                        .at
-                        .clone()
-                        .unwrap_or_else(|| row_key(self.key, &row.title)),
+                    key: row.at.clone().unwrap_or_else(|| row.key(self.key)),
                     title: row.title.clone(),
                     group: row.group,
                 });
@@ -200,11 +208,7 @@ impl Section {
                 .motion(motion::READING)
                 .child(e)
         };
-        let keys: Vec<String> = self
-            .rows
-            .iter()
-            .map(|row| row_key(self.key, &row.title))
-            .collect();
+        let keys: Vec<String> = self.rows.iter().map(|row| row.key(self.key)).collect();
         let rows: Vec<El> = self
             .rows
             .into_iter()
@@ -1058,13 +1062,8 @@ fn servers_section(s: &App, t: &Theme, k: &Kit) -> Section {
                         )
                     })),
             );
-            if !server.name.trim().is_empty() {
-                names = names.child(
-                    text(server.address.clone())
-                        .font(ty::CAPTION)
-                        .color(t.faint)
-                        .truncate_fade(),
-                );
+            if let Some(known) = server.subtitle() {
+                names = names.child(text(known).font(ty::CAPTION).color(t.faint).truncate_fade());
             }
             if let Some(channel) = &server.default_channel {
                 names = names.child(
@@ -1140,14 +1139,19 @@ fn servers_section(s: &App, t: &Theme, k: &Kit) -> Section {
                     Variant::Secondary,
                     Some(Message::EditServer(index)),
                 ));
-            item(
-                server.title(),
-                format!(
-                    "server {} {} auto connect launch startup password default channel",
-                    server.name, server.address
-                ),
-                e,
-            )
+            Row {
+                // Two servers can call themselves the same.
+                id: Some(server.address.clone()),
+                ..item(
+                    server.title(),
+                    format!(
+                        "server {} {} {} auto connect launch startup password default channel \
+                         icon picture",
+                        server.name, server.own_name, server.address
+                    ),
+                    e,
+                )
+            }
         })
         .collect();
     rows.push(found_at("Add server", title_key("servers")));
@@ -1456,6 +1460,60 @@ fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             )
             .child(field)
     };
+    // What the server calls itself, as long as the address is still that server's.
+    let key = crate::onboarding::address_key;
+    let own = editing
+        .and_then(|index| s.servers.get(index))
+        .filter(|server| key(&server.address) == key(&editor.address))
+        .map_or("", |server| server.own_name.as_str());
+    let picture = editor.picture.as_ref().map(|tile| tile.pixels.clone());
+    let picture = picture.or_else(|| s.server_icons.of(&editor.icon, &editor.address));
+    let chosen = editor.picture.is_some() || !editor.icon.is_empty();
+    let called = [&editor.name, own, &editor.address];
+    let called = called.into_iter().find(|name| !name.trim().is_empty());
+    let mut looks = row()
+        .w_full()
+        .gap(size::GAP)
+        .center_y()
+        .child(
+            super::rail::face_of(
+                s,
+                picture,
+                called.unwrap_or_default(),
+                &editor.address,
+                40.0,
+                ty::BODY_STRONG,
+            )
+            .key("server-icon")
+            .radius(20.0)
+            .mr(4.0)
+            .a11y_hidden(),
+        )
+        .child(button(
+            t,
+            "pick-server-icon",
+            if editor.reading {
+                "Opening…"
+            } else {
+                "Choose Picture…"
+            },
+            None,
+            Variant::Secondary,
+            (!editor.reading).then_some(Message::PickServerIcon),
+        ));
+    if chosen || editor.reading {
+        looks = looks.child(
+            button(
+                t,
+                "clear-server-icon",
+                "Remove",
+                None,
+                Variant::Ghost,
+                Some(Message::ClearServerIcon),
+            )
+            .help("Back to the usual icon"),
+        );
+    }
     const DIALOG: f32 = 440.0;
     const DIALOG_PAD: f32 = 16.0;
     let mut body = col()
@@ -1475,18 +1533,29 @@ fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 Some(Message::SubmitServer),
             ),
         ))
-        .child(labelled_field(
-            "Name",
-            true,
-            field(
-                k,
-                &s.ui.server_name,
-                |s| &mut s.ui.server_name,
-                "Shown instead of the address",
-                (!in_use).then_some(Message::ServerName as fn(String) -> Message),
-                Some(Message::SubmitServer),
+        .child(
+            labelled_field(
+                "Name",
+                true,
+                field(
+                    k,
+                    &s.ui.server_name,
+                    |s| &mut s.ui.server_name,
+                    if own.is_empty() {
+                        "The server's own name"
+                    } else {
+                        own
+                    },
+                    Some(Message::ServerName as fn(String) -> Message),
+                    Some(Message::SubmitServer),
+                ),
+            )
+            .children(
+                crate::settings::also_called(&editor.name, own)
+                    .map(|own| faint(t, format!("Leave it empty to show “{own}”"))),
             ),
-        ))
+        )
+        .child(labelled_field("Icon", true, looks))
         .child(labelled_field(
             "Password",
             true,
@@ -1524,7 +1593,7 @@ fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     } else if in_use {
         body = body.child(super::widgets::muted(
             t,
-            "Disconnect from this server to edit or remove it.",
+            "Disconnect from this server to change the rest or remove it.",
         ));
     }
     let mut buttons = row().w_full().gap(size::GAP).center_y().pt(4.0);
@@ -1576,7 +1645,7 @@ fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 },
                 None,
                 Variant::Primary,
-                (!in_use).then_some(Message::SubmitServer),
+                (!editor.reading).then_some(Message::SubmitServer),
             )
             .default_button(),
         );

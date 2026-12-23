@@ -449,21 +449,41 @@ pub enum SpacerAlign {
 }
 
 /// A spacer channel's look: a top-level channel named `[cspacer]Games`, `[lspacer0]Text`,
-/// `[rspacer]Text`, `[*spacer1]─` or `[spacer0]` is a section divider, not a room.
+/// `[rspacer]Text`, `[*spacer1]─` or `[spacer0]` is a section divider. It is still a channel to
+/// the server, which can put people in one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Spacer {
+pub struct Spacer<'a> {
     pub align: SpacerAlign,
-    pub text: String,
+    pub text: &'a str,
 }
 
 impl Channel {
-    /// The divider this channel draws instead of a joinable row, as TeamSpeak reads it: only
-    /// top-level channels are spacers.
-    pub fn spacer(&self) -> Option<Spacer> {
-        if self.parent != 0 {
+    /// The divider this channel draws instead of a joinable row.
+    pub fn spacer(&self) -> Option<Spacer<'_>> {
+        Spacer::read(&self.name, self.parent)
+    }
+
+    /// The name to call it by.
+    pub fn title(&self) -> &str {
+        channel_title(&self.name, self.parent)
+    }
+}
+
+/// The name to call a channel by: a spacer's without the tag that makes it one.
+fn channel_title(name: &str, parent: u64) -> &str {
+    Spacer::read(name, parent)
+        .map(|spacer| spacer.text.trim())
+        .filter(|text| !text.is_empty())
+        .unwrap_or(name)
+}
+
+impl<'a> Spacer<'a> {
+    /// Reads a channel's name as TeamSpeak does: only top-level channels are spacers.
+    fn read(name: &'a str, parent: u64) -> Option<Self> {
+        if parent != 0 {
             return None;
         }
-        let (tag, text) = self.name.strip_prefix('[')?.split_once(']')?;
+        let (tag, text) = name.strip_prefix('[')?.split_once(']')?;
         let (align, rest) = match tag.chars().next()? {
             'c' | 'C' => (SpacerAlign::Center, &tag[1..]),
             'l' | 'L' => (SpacerAlign::Left, &tag[1..]),
@@ -479,10 +499,7 @@ impl Channel {
         if !counter.chars().all(|c| c.is_ascii_alphanumeric()) {
             return None;
         }
-        Some(Spacer {
-            align,
-            text: text.to_owned(),
-        })
+        Some(Self { align, text })
     }
 }
 
@@ -669,7 +686,9 @@ fn activity(state: &tsclientlib::data::Connection, change: &BookEvent) -> Option
         state
             .channels
             .get(&id)
-            .map_or_else(String::new, |c: &tsclientlib::data::Channel| clean(&c.name))
+            .map_or_else(String::new, |c: &tsclientlib::data::Channel| {
+                clean(channel_title(&c.name, c.parent.0))
+            })
     };
     let yours = state
         .clients
@@ -2801,7 +2820,7 @@ mod tests {
                 ..Channel::default()
             }
             .spacer()
-            .map(|spacer| (spacer.align, spacer.text))
+            .map(|spacer| (spacer.align, spacer.text.to_owned()))
         };
         assert_eq!(
             spacer("[cspacer]━━ Games ━━", 0),
@@ -2828,6 +2847,16 @@ mod tests {
             Some((SpacerAlign::Center, "Loud".into()))
         );
         // A subchannel keeps its name, as do names that only look a little like one.
+        // It is called by its words, and by its whole name when it has none.
+        assert_eq!(
+            channel_title("[cspacer38] Entrance hall", 0),
+            "Entrance hall"
+        );
+        assert_eq!(
+            channel_title("[cspacer38] Entrance hall", 4),
+            "[cspacer38] Entrance hall"
+        );
+        assert_eq!(channel_title("[spacer0]", 0), "[spacer0]");
         assert_eq!(spacer("[cspacer]Games", 4), None);
         assert_eq!(spacer("[clan] Raid", 0), None);
         assert_eq!(spacer("[spacer-x]Text", 0), None);

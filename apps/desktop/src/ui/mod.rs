@@ -21,6 +21,7 @@ mod onboarding;
 mod opening;
 mod rail;
 mod scenes;
+pub mod sections;
 mod settings;
 mod statistics;
 mod streams;
@@ -224,6 +225,8 @@ pub enum Task {
     PickFiles,
     /// The same, for identities TeamSpeak exported.
     PickIdentityFiles,
+    /// The same, for a server's picture. The number says which choice the answer belongs to.
+    PickServerIcon(u64),
     /// The system's save dialog for a file sent in chat, offering its name; the answer comes
     /// back as `Message::ChatDownloadTo`.
     SaveChatFile {
@@ -902,6 +905,25 @@ fn execute(s: &mut App, tx: &mut Tx, task: Task) {
                 Ok(None) => {}
                 Err(error) => {
                     s.identities.note = Some(Err(format!("The file picker didn't open: {error}")));
+                }
+            });
+        }
+        Task::PickServerIcon(pick) => {
+            let options = rune::FileDialogOptions {
+                title: "Choose Picture".into(),
+                filters: vec![(
+                    "Pictures".into(),
+                    ["png", "jpg", "jpeg", "webp", "gif", "bmp"]
+                        .map(String::from)
+                        .into(),
+                )],
+                ..Default::default()
+            };
+            tx.open_file(options, move |s: &mut App, picked, tx| match picked {
+                Ok(path) => dispatch(s, tx, Message::ServerIconFile(pick, path)),
+                Err(error) => {
+                    let error = format!("The file picker didn't open: {error}");
+                    dispatch(s, tx, Message::ServerIconRead(pick, Err(error)));
                 }
             });
         }
