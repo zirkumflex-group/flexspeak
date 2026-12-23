@@ -312,6 +312,8 @@ pub struct UiState {
     pub user_volume: Option<UserVolumeTarget>,
     /// The servers' menu is open, and what it hangs from.
     pub servers_menu: Option<ServersMenu>,
+    /// The menu open at your shares in the sidebar, and what it belongs to.
+    pub share_menu: Option<ShareMenu>,
     pub address: TextEdit,
     pub nickname: TextEdit,
     pub password: TextEdit,
@@ -468,6 +470,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             servers_menu: None,
+            share_menu: None,
             address: TextEdit::new(""),
             nickname: TextEdit::new(""),
             password: TextEdit::new("").secure(),
@@ -563,6 +566,15 @@ pub enum StreamMenu {
     Stream(String),
     /// One you could watch, by its id: a right-click on its box.
     Offer(String),
+}
+
+/// What a menu of the live bar in the sidebar belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareMenu {
+    /// One running share, by its key: who watches it, and its settings.
+    Share(u64),
+    /// The + beside Live: what else can go live with one press.
+    Another,
 }
 
 /// A stream's bar held up for a moment: as its menu closes, until the pointer is known to be

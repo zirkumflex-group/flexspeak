@@ -33,7 +33,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
     let sidebar = cx
         .layout_size("sidebar")
         .map_or(window - size::HEADER, |size| size[1]);
-    // Your voice's controls grow with a share, its viewers and requests.
+    // Your voice's controls grow with a second share and with requests to watch.
     let voice = cx.layout_size("voice-panel").map_or(VOICE, |size| size[1]);
     let room = sidebar - voice - size::DOCK_HEADER - SPLITTER;
     // The channels keep a few rows, and in a window too small for all of it the voice controls

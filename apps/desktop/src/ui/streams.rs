@@ -8,18 +8,22 @@
 //! right-click on a stream has all of that where the pointer is.
 //! Going live is one click in the sidebar or on the empty stage; [`share_dialog`] has everything
 //! else. You can run several shares at once, such as a screen and a camera, each with its own
-//! card in the sidebar, and see each one's own picture on the stage beside the streams you watch.
+//! line in the sidebar's live bar, and see each one's own picture on the stage beside the streams
+//! you watch.
 
-use rune::{Color, Cx, Drag, El, Phase, SurfaceFit, Transition, Tx, col, el, icon, row, text};
+use rune::{
+    Align, Color, Cx, Drag, El, Phase, Side, SurfaceFit, Transition, Tx, col, el, icon, row, text,
+};
 use rune_kit::{Dialog, Kit, Menu, MenuItem, Placement, Switch, context_menu};
 
+use super::home::VOICE_BUTTON;
 use super::theme::{Theme, motion, radius, shadow, size, ty};
 use super::widgets::{
     Range, Variant, button, choice, choice_of_words, choice_with_help, divider, faint, flush_end,
-    icon_button, icon_button_with, lead, lit_dot, meter, muted, picker, pulse, scroll_page, slider,
+    icon_button, icon_button_with, lit_dot, meter, muted, picker, pulse, scroll_page, slider,
     slider_with_home, struck, switch_line, vertical_divider,
 };
-use super::{BarHold, StreamMenu, TileClick, TileDrag, chat, dispatch, icons, theme};
+use super::{BarHold, ShareMenu, StreamMenu, TileClick, TileDrag, chat, dispatch, icons, theme};
 use crate::streaming::{
     self, Strip, Watching, health, publishing,
     publishing::{
@@ -165,8 +169,8 @@ fn close_menu(s: &mut App) {
 }
 
 /// What time does to the overlays, with every poll: they step aside once the pointer rests on
-/// the picture, and the menu of a stream that ended goes with it. Whether anything changed, and
-/// when to come back.
+/// the picture, and the menu of a stream or a share that ended goes with it. Whether anything
+/// changed, and when to come back.
 pub fn tick(s: &mut App, now: std::time::Instant) -> (bool, Option<std::time::Instant>) {
     let mut changed = false;
     if s.ui
@@ -176,6 +180,10 @@ pub fn tick(s: &mut App, now: std::time::Instant) -> (bool, Option<std::time::In
     {
         s.ui.stream_menu = None;
         s.ui.stream_menu_at = None;
+        changed = true;
+    }
+    if s.ui.share_menu.is_some_and(|menu| !has_share_menu(s, menu)) {
+        s.ui.share_menu = None;
         changed = true;
     }
     if s.ui.bar_hold.as_ref().is_some_and(|hold| now >= hold.until) {
@@ -1265,77 +1273,421 @@ fn share_summary_text(status: &Status) -> String {
     }
 }
 
-/// One of your shares while it runs, for the voice panel: one line on the sidebar's grid, with
-/// the `live` dot in the mark column, what it sends where words start, then how many watch, its
-/// sound and preview, and Stop at the trailing edge. The count opens who watches and the stream
-/// settings and your preview under it; `open` is kept in settings. Requests to watch always show.
-pub fn share_card(t: &Theme, status: &Status, open: bool, only: bool) -> El {
-    let key = status.key;
-    // The only share needs no name; of several, each says what it sends.
-    let name = match (only, status.live) {
-        (true, true) => "Live".to_owned(),
-        (true, false) => "Starting".to_owned(),
-        _ => share_name(status),
-    };
-    // The buttons sit edge to edge, since each has its own padding, so the name keeps its room.
-    let line = row()
+/// Your shares while they run, for the voice panel. The bar stands where Share stood, as large and
+/// in the same box, only lit in `live`: going live moves nothing, and what is live stands apart
+/// from the log over it and the voice buttons under it. Its first line says Live, with the + that
+/// shares another beside it. The only share has its controls at the end of that line; several have
+/// a line each under it, by name, with the controls in the same columns.
+pub fn live_bar(s: &App, t: &Theme, k: &Kit) -> El {
+    let shares = &s.server().streaming.sharing.shares;
+    let live = shares.iter().any(|share| share.live);
+    let mark = |live: bool| if live { lit_dot(t.live) } else { pulse(t.live) };
+    let word = text(if live { "Live" } else { "Starting" })
+        .font(ty::BODY_STRONG)
+        .color(t.text);
+    let first = row().w_full().h(VOICE_BUTTON).px(LIVE_INSET).center_y();
+    let bar = col()
+        .key("live-bar")
         .w_full()
+        .radius(radius::CONTROL)
+        .fill(t.live.alpha(0.10));
+    if let [share] = shares.as_slice() {
+        let name = live_words(Some(mark(live)), word.a11y_hidden());
+        let line = first
+            .child(share_name_button(s, t, k, share, name))
+            .children(share_another(s, t, k))
+            .child(el().grow(1.0))
+            .child(share_controls(t, share, false));
+        return bar.child(share_lines(t, share, line));
+    }
+    let mut bar = bar.pb(LIVE_INSET).child(
+        first
+            .child(live_words(Some(mark(live)), word))
+            .children(share_another(s, t, k)),
+    );
+    for share in shares {
+        let name = text(line_name(share, shares))
+            .font(ty::BODY)
+            .color(if share.live { t.text } else { t.muted })
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate_fade()
+            .a11y_hidden();
+        // The first line's dot goes for all of them, except one that is still on its way.
+        let mark = (live && !share.live).then(|| mark(false));
+        let name = live_words(mark, name).w_full().min_w(0.0);
+        let line = row()
+            .w_full()
+            .px(LIVE_INSET)
+            .center_y()
+            .child(share_name_button(s, t, k, share, name).grow(1.0).min_w(0.0))
+            .child(share_controls(t, share, true));
+        bar = bar.child(share_lines(t, share, line));
+    }
+    bar
+}
+
+/// What the live bar keeps clear around whatever is pressed in it.
+const LIVE_INSET: f32 = (VOICE_BUTTON - size::CONTROL) / 2.0;
+
+/// How a line of the live bar starts: a mark, if it has one, as far from the bar's edge as from the
+/// words, which stand under the channels' names.
+fn live_words(mark: Option<El>, words: El) -> El {
+    row()
         .h(size::CONTROL)
+        .pr(6.0)
+        .gap(size::LEAD_GAP)
         .center_y()
-        // The dot says live and Stop is the one red control, so nothing else here is red.
         .child(
-            lead(if status.live {
-                lit_dot(t.live)
-            } else {
-                pulse(t.live)
-            })
-            .mr(size::LEAD_GAP),
+            row()
+                .w(size::LEAD - LIVE_INSET)
+                .justify_end()
+                .children(mark),
         )
-        .child(
-            text(name)
-                .font(ty::BODY_STRONG)
-                .color(t.text)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate_fade()
-                .help(
-                    [share_name(status), share_summary_text(status)]
-                        .into_iter()
-                        .chain((!status.detail.is_empty()).then(|| status.detail.clone()))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                ),
-        )
-        .child(viewer_count(t, status, open))
-        // A camera without sound keeps the toggle's place, so two shares line up.
-        .child(sound_toggle(t, status).unwrap_or_else(|| el().w(size::ICON_BUTTON)))
-        .child(el().w(4.0))
-        .child(icon_button(
-            t,
-            "stop-sharing",
-            &icons::STOP,
-            "Stop sharing this",
-            Variant::Danger,
-            Some(Message::StopSharing(Some(key))),
-        ));
-    let mut tile = col()
-        .key(format!("sharing-status-{key}"))
+        .child(words)
+}
+
+/// A share's own line, and under it who asks to watch.
+fn share_lines(t: &Theme, status: &Status, line: El) -> El {
+    let mut lines = col()
+        .key(format!("sharing-status-{}", status.key))
         .w_full()
         .transition(Transition::opacity())
         .child(line);
-    if open {
-        tile = tile
-            .child(viewer_list(t, status))
-            .child(share_settings_row(t, status));
-    }
     for (id, name) in &status.requests {
-        tile = tile.child(
+        lines = lines.child(
             request_row(t, status, *id, name)
                 .pl(size::LEAD + size::LEAD_GAP)
-                .pt(8.0),
+                .pr(size::LEAD_GAP)
+                .pt(2.0)
+                .pb(size::LEAD_GAP),
         );
     }
-    tile
+    lines
+}
+
+/// What you use on a share while it runs, each one press: whether you see it yourself, whether its
+/// sound goes along, and Stop at the edge. The dot is the only strong red at rest: Stop turns red
+/// under the pointer, as Disconnect does. Among several shares, a camera without sound keeps the
+/// speaker's place empty, so they line up.
+fn share_controls(t: &Theme, status: &Status, several: bool) -> El {
+    let stop = icon(&icons::STOP, 16.0).color(t.muted).a11y_hidden();
+    let sound = sound_toggle(t, status, Variant::Lit)
+        .or_else(|| several.then(|| el().w(size::ICON_BUTTON)));
+    row()
+        .center_y()
+        .child(preview_toggle(t, status))
+        .children(sound)
+        .child(icon_button_with(
+            t,
+            "stop-sharing",
+            stop,
+            "Stop sharing this",
+            Variant::Leave,
+            Some(Message::StopSharing(Some(status.key))),
+        ))
+}
+
+/// What a share's line calls it when several run: what it sends, in one word unless two would read
+/// the same.
+fn line_name(status: &Status, shares: &[Status]) -> String {
+    let word = |share: &Status| {
+        share
+            .kind
+            .as_ref()
+            .map_or(SourceGroup::Screen, SourceGroup::of)
+            .label()
+    };
+    let same = shares
+        .iter()
+        .filter(|share| word(share) == word(status))
+        .count();
+    if same > 1 {
+        share_name(status)
+    } else {
+        word(status).to_owned()
+    }
+}
+
+/// The start of a share's line, which opens who watches and the way to the stream settings. The
+/// tooltip has the source's full name and who watches.
+fn share_name_button(s: &App, t: &Theme, k: &Kit, status: &Status, name: El) -> El {
+    let of = ShareMenu::Share(status.key);
+    let mut help = vec![share_name(status)];
+    if status.live {
+        help.push(viewers_text(status));
+    }
+    if !status.detail.is_empty() {
+        help.push(status.detail.clone());
+    }
+    let open = s.ui.share_menu == Some(of);
+    let button = name
+        .key("share-name")
+        .role("button")
+        .label(format!(
+            "{}, {}: who watches, and the stream settings",
+            share_title(status),
+            share_viewers_text(status)
+        ))
+        .help(help.join("\n"))
+        .expanded(open)
+        .radius(radius::ROW)
+        .fill(if open {
+            t.wash(0.07)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(t.wash(0.05))
+        .press(t.wash(0.09))
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
+        .cursor(rune::Cursor::Pointer)
+        .on_press(super::send(Message::ShareMenu((!open).then_some(of))));
+    share_menu_trigger(s, k, of, button)
+}
+
+/// The + beside Live, as long as another share can join: what else could go live, a press away. It
+/// is needed far less than what runs, so its words are in the tooltip and over its menu.
+fn share_another(s: &App, t: &Theme, k: &Kit) -> Option<El> {
+    let of = ShareMenu::Another;
+    if !has_share_menu(s, of) {
+        return None;
+    }
+    let open = s.ui.share_menu == Some(of);
+    let mut button = icon_button_with(
+        t,
+        "share-another",
+        icon(&icons::PLUS, 14.0).color(t.muted).a11y_hidden(),
+        "Also share another screen, a window or your camera",
+        Variant::Ghost,
+        Some(Message::ShareMenu((!open).then_some(of))),
+    )
+    .expanded(open);
+    if open {
+        button = button.fill(t.wash(0.07));
+    }
+    Some(share_menu_trigger(s, k, of, button))
+}
+
+/// The key a share's menu and what it hangs from have in common.
+fn share_menu_key(of: ShareMenu) -> String {
+    match of {
+        ShareMenu::Share(key) => format!("share-menu-{key}"),
+        ShareMenu::Another => "share-menu-another".to_owned(),
+    }
+}
+
+fn share_menu_trigger(s: &App, k: &Kit, of: ShareMenu, button: El) -> El {
+    Menu::new(share_menu_key(of))
+        .open(s.ui.share_menu == Some(of))
+        .trigger(button)
+        .build_trigger(k)
+}
+
+/// Whether what a menu hangs from is still there. The + comes once something is live, where the
+/// longer Starting stood.
+fn has_share_menu(s: &App, of: ShareMenu) -> bool {
+    let sharing = &s.server().streaming.sharing;
+    match of {
+        ShareMenu::Share(key) => sharing.share(key).is_some(),
+        ShareMenu::Another => sharing.shares.iter().any(|share| share.live) && !sharing.full(),
+    }
+}
+
+/// What can join the shares that run with one press, and what its row says: the screens, a game
+/// you are playing, and the cameras. Other windows are too many for a menu, so those are chosen
+/// in the share dialog.
+pub(super) fn other_sources(s: &App) -> Vec<(String, &ShareSource)> {
+    let sharing = &s.server().streaming.sharing;
+    let mut found: Vec<&ShareSource> = Vec::new();
+    let known = sharing
+        .sources
+        .iter()
+        .filter(|source| !matches!(source.kind, SourceKind::Window(_)));
+    for source in s.ui.quick_sources.iter().chain(known) {
+        if !sharing.in_use(source) && !found.iter().any(|other| other.kind == source.kind) {
+            found.push(source);
+        }
+    }
+    found.sort_by_key(|source| {
+        SourceGroup::ALL
+            .iter()
+            .position(|group| *group == SourceGroup::of(&source.kind))
+    });
+    let cameras = found
+        .iter()
+        .filter(|source| source.kind.is_camera())
+        .count();
+    found
+        .into_iter()
+        .map(|source| {
+            let name = match &source.kind {
+                // The system's own picker comes up and asks which.
+                SourceKind::Screen(None) => format!("{}…", source.name),
+                SourceKind::Camera(_) if cameras == 1 => "Camera".to_owned(),
+                SourceKind::Camera(_) => source
+                    .name
+                    .strip_prefix("Camera · ")
+                    .unwrap_or(&source.name)
+                    .to_owned(),
+                _ => source.name.clone(),
+            };
+            (name, source)
+        })
+        .collect()
+}
+
+/// The menu that is open at your shares. Whichever line it belongs to, it stands on the live bar
+/// and is as wide: opening one moves neither the log nor the channels, and covers none of what you
+/// share.
+pub fn share_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+    let Some(of) = s.ui.share_menu.filter(|of| has_share_menu(s, *of)) else {
+        return;
+    };
+    let pick = |item: MenuItem, messages: Vec<Message>| {
+        item.on_select_tx(move |s: &mut App, tx: &mut Tx| {
+            s.ui.share_menu = None;
+            for message in &messages {
+                dispatch(s, tx, message.clone());
+            }
+        })
+    };
+    let sharing = &s.server().streaming.sharing;
+    let mut menu = Menu::new(share_menu_key(of))
+        .open(true)
+        .placement(Placement::TopStart)
+        .min_width(size::SIDEBAR - 2.0 * size::EDGE)
+        .max_width(300.0)
+        .on_close(|s: &mut App| s.ui.share_menu = None);
+    match of {
+        ShareMenu::Share(key) => {
+            let Some(status) = sharing.share(key) else {
+                return;
+            };
+            menu = menu.label("Your stream").group_label("Watching");
+            if status.viewers.is_empty() {
+                menu = menu.custom(viewer_row(t, None));
+            }
+            for viewer in &status.viewers {
+                menu = menu.custom(viewer_row(t, Some(viewer)));
+            }
+            menu = menu.separator().item(pick(
+                MenuItem::new("Stream Settings…")
+                    .key("manage-share")
+                    .help("Performance or Quality, sound, and who may watch"),
+                vec![Message::OpenShare(Some(key))],
+            ));
+        }
+        ShareMenu::Another => {
+            menu = menu.label("Share another").group_label("Also share");
+            let found = other_sources(s);
+            let who = match s.quick_access() {
+                Access::Public => "Public: anyone in the channel can watch.",
+                Access::Private => "Private, as what you share now: people ask to watch.",
+            };
+            if found.is_empty() {
+                menu = menu.custom(
+                    row().h(size::CONTROL).px(MENU_INSET).center_y().child(
+                        text(if sharing.loading {
+                            "Looking for screens and cameras…"
+                        } else {
+                            "No other screen or camera"
+                        })
+                        .font(ty::BODY)
+                        .color(t.faint),
+                    ),
+                );
+            }
+            for (index, (name, source)) in found.into_iter().enumerate() {
+                menu = menu.item(pick(
+                    MenuItem::new(name)
+                        .key(format!("share-other-{index}"))
+                        .help(format!("Go live with {}. {who}", source.name)),
+                    vec![Message::QuickShare(source.clone())],
+                ));
+            }
+            // Where the system's picker chooses windows, the dialog lists none.
+            let windows = cfg!(windows)
+                || sharing
+                    .sources
+                    .iter()
+                    .any(|source| matches!(source.kind, SourceKind::Window(_)));
+            let (name, messages) = if windows {
+                (
+                    "A Window…",
+                    vec![
+                        Message::OpenShare(None),
+                        Message::ShareGroup(SourceGroup::Window),
+                    ],
+                )
+            } else {
+                ("Share Options…", vec![Message::OpenShare(None)])
+            };
+            menu = menu.separator().item(pick(
+                MenuItem::new(name)
+                    .key("share-other-options")
+                    .help("Choose the window, the quality and who may watch"),
+                messages,
+            ));
+        }
+    }
+    menu.build_overlay(k, layer);
+    if let Some(menu) = layer.pop() {
+        layer.push(menu.anchored_fit("live-bar", Side::Top, Align::Start, size::GAP));
+    }
+}
+
+/// How far a menu's words stand from its edge.
+const MENU_INSET: f32 = 12.0;
+
+/// One person watching your share, in its menu: a `good` dot once their picture connects, `fair`
+/// until then. `None` says that nobody does.
+fn viewer_row(t: &Theme, viewer: Option<&(u16, String, bool)>) -> El {
+    let line = row().h(size::CONTROL).px(MENU_INSET).gap(8.0).center_y();
+    let Some((id, name, ready)) = viewer else {
+        return line.child(text("No one yet").font(ty::BODY).color(t.faint));
+    };
+    line.key(format!("viewer-{id}"))
+        .child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(if *ready { t.good } else { t.fair })
+                .a11y_hidden(),
+        )
+        .child(
+            text(name.clone())
+                .font(ty::BODY)
+                .color(t.text)
+                .truncate_fade()
+                .min_w(0.0),
+        )
+        .children((!ready).then(|| text("connecting").font(ty::SMALL).color(t.faint)))
+}
+
+/// What someone in your channel watches of yours, for the mark on their row in the tree: "Watching
+/// your screen and camera".
+pub fn watches_you(s: &App, id: u16) -> Option<String> {
+    let mut ready = false;
+    let mut kinds: Vec<&str> = Vec::new();
+    for share in &s.server().streaming.sharing.shares {
+        if let Some((_, _, connected)) = share.viewers.iter().find(|viewer| viewer.0 == id) {
+            ready |= connected;
+            if !kinds.contains(&share_kind(share)) {
+                kinds.push(share_kind(share));
+            }
+        }
+    }
+    let (last, rest) = kinds.split_last()?;
+    let what = if rest.is_empty() {
+        (*last).to_owned()
+    } else {
+        format!("{} and {last}", rest.join(", "))
+    };
+    Some(if ready {
+        format!("Watching your {what}")
+    } else {
+        format!("Connecting to your {what}")
+    })
 }
 
 /// What a share sends, by name: the source as the system names it, or its kind.
@@ -1348,188 +1700,28 @@ fn share_name(status: &Status) -> String {
 }
 
 /// Who watches, by name while that fits: "Mara watching", "Mara and Ines watching", "3
-/// watching". Private shares say so, since then people have to ask.
-fn share_viewers_text(status: &Status) -> String {
+/// watching".
+fn viewers_text(status: &Status) -> String {
     let names: Vec<&str> = status
         .viewers
         .iter()
         .map(|(_, name, _)| name.as_str())
         .collect();
-    let watching = match names.as_slice() {
+    match names.as_slice() {
         [] => "No one watching yet".to_owned(),
         [one] => format!("{one} watching"),
         [one, two] => format!("{one} and {two} watching"),
         more => format!("{} watching", more.len()),
-    };
+    }
+}
+
+/// Who watches. Private shares say so, since then people have to ask.
+fn share_viewers_text(status: &Status) -> String {
+    let watching = viewers_text(status);
     match status.access {
         Access::Private => format!("{watching} · Private"),
         Access::Public => watching,
     }
-}
-
-/// How many watch, as a glyph and a figure; a click lists who, and the stream settings.
-fn viewer_count(t: &Theme, status: &Status, open: bool) -> El {
-    let count = status.viewers.len();
-    let help = format!(
-        "{} · {}",
-        share_viewers_text(status),
-        if open {
-            "hide who"
-        } else {
-            "show who, and the stream settings"
-        }
-    );
-    let ink = if count == 0 { t.faint } else { t.muted };
-    row()
-        .key("share-viewers")
-        .role("button")
-        .label(help.clone())
-        .help(help)
-        .expanded(open)
-        .h(size::CONTROL)
-        .px(4.0)
-        .gap(3.0)
-        .center_y()
-        .radius(radius::CONTROL)
-        .hover(t.wash(0.06))
-        .press(t.wash(0.10))
-        .focusable(true)
-        .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
-        .cursor(rune::Cursor::Pointer)
-        .on_press(|s: &mut App, tx: &mut Tx| dispatch(s, tx, Message::ToggleShareViewers))
-        .child(icon(&icons::USER, 13.0).color(ink).a11y_hidden())
-        .child(
-            text(count.to_string())
-                .font(ty::NUMERIC)
-                .color(if count == 0 { t.faint } else { t.text })
-                .a11y_hidden(),
-        )
-        .child(
-            icon(&icons::CHEVRON_DOWN, 10.0)
-                .color(t.faint)
-                .rotate(if open { std::f32::consts::PI } else { 0.0 })
-                .motion(motion::QUICK)
-                .a11y_hidden(),
-        )
-}
-
-/// Who watches, one name a line on the sidebar's grid: a `good` dot once their picture
-/// connects, `fair` until then.
-fn viewer_list(t: &Theme, status: &Status) -> El {
-    let mut list = col().w_full().pt(2.0);
-    if status.viewers.is_empty() {
-        return list.child(
-            row()
-                .h(22.0)
-                .pl(size::LEAD + size::LEAD_GAP)
-                .center_y()
-                .child(faint(t, "No one watching yet")),
-        );
-    }
-    for (id, name, ready) in &status.viewers {
-        let help = if *ready {
-            format!("{name} is watching")
-        } else {
-            format!("{name} is connecting")
-        };
-        list = list.child(
-            row()
-                .key(format!("viewer-{id}"))
-                .w_full()
-                .h(22.0)
-                .gap(size::LEAD_GAP)
-                .center_y()
-                .help(help.clone())
-                .label(help)
-                .child(lead(
-                    el().size(6.0, 6.0)
-                        .radius(3.0)
-                        .fill(if *ready { t.good } else { t.fair })
-                        .a11y_hidden(),
-                ))
-                .child(
-                    text(name.clone())
-                        .font(ty::SMALL)
-                        .color(t.text)
-                        .truncate_fade()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .a11y_hidden(),
-                ),
-        );
-    }
-    list
-}
-
-/// Under who watches: the stream settings as a row on the sidebar's grid, and whether you see
-/// your own picture on the stage.
-fn share_settings_row(t: &Theme, status: &Status) -> El {
-    let help = "Stream settings: Performance or Quality, audio, and who watches";
-    row()
-        .w_full()
-        .gap(2.0)
-        .center_y()
-        .child(
-            row()
-                .key("manage-share")
-                .role("button")
-                .label(help)
-                .help(help)
-                .grow(1.0)
-                .min_w(0.0)
-                .h(size::CONTROL)
-                .gap(size::LEAD_GAP)
-                .center_y()
-                .radius(radius::ROW)
-                .hover(t.wash(0.05))
-                .press(t.wash(0.09))
-                .focusable(true)
-                .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
-                .cursor(rune::Cursor::Pointer)
-                .on_press(super::send(Message::OpenShare(Some(status.key))))
-                .child(lead(
-                    icon(&icons::SETTINGS, 14.0).color(t.muted).a11y_hidden(),
-                ))
-                .child(
-                    text("Stream Settings")
-                        .font(ty::SMALL)
-                        .color(t.muted)
-                        .truncate_fade()
-                        .min_w(0.0)
-                        .a11y_hidden(),
-                ),
-        )
-        .child(preview_toggle(t, status))
-}
-
-/// Under the open list: another share beside the ones that run, on the sidebar's grid.
-pub fn share_another(t: &Theme) -> El {
-    let help = "Share a camera beside your screen, or another screen or window, at the same time";
-    row()
-        .key("share-another")
-        .role("button")
-        .label(help)
-        .help(help)
-        .w_full()
-        .h(size::CONTROL)
-        .gap(size::LEAD_GAP)
-        .center_y()
-        .radius(radius::ROW)
-        .hover(t.wash(0.05))
-        .press(t.wash(0.09))
-        .focusable(true)
-        .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
-        .cursor(rune::Cursor::Pointer)
-        .on_press(super::send(Message::OpenShare(None)))
-        .child(lead(icon(&icons::PLUS, 14.0).color(t.muted).a11y_hidden()))
-        .child(
-            text("Share Another…")
-                .font(ty::SMALL)
-                .color(t.muted)
-                .truncate_fade()
-                .min_w(0.0)
-                .a11y_hidden(),
-        )
 }
 
 /// Whether you see the share's own picture on the stage. The eye stays an eye and lights while
@@ -1545,14 +1737,16 @@ fn preview_toggle(t: &Theme, status: &Status) -> El {
         } else {
             "See what you share on the stage. Only you see it"
         },
-        if on { Variant::Active } else { Variant::Ghost },
+        if on { Variant::Lit } else { Variant::Ghost },
         Some(Message::PreviewShare(Some(status.key), !on)),
     )
 }
 
-/// Whether your share sends system audio, lit while it does; a press turns it on or off
-/// without stopping the share. A camera rarely sends any, so its toggle shows once it does.
-fn sound_toggle(t: &Theme, status: &Status) -> Option<El> {
+/// Whether your share sends system audio, lit while it does and crossed out while it doesn't, as
+/// on the Share button before; a press turns it on or off without stopping the share. A camera
+/// rarely sends any, so its toggle shows once it does. `lit` is how it looks while on: on the live
+/// bar its ink says so, on a stream's bar its box.
+fn sound_toggle(t: &Theme, status: &Status, lit: Variant) -> Option<El> {
     let on = status.system_audio;
     if status.kind.as_ref().is_some_and(SourceKind::is_camera) && !on {
         return None;
@@ -1567,9 +1761,13 @@ fn sound_toggle(t: &Theme, status: &Status) -> Option<El> {
     Some(icon_button(
         t,
         "share-audio-toggle",
-        &icons::VOLUME_2,
+        if on {
+            &icons::VOLUME_2
+        } else {
+            &icons::VOLUME_OFF
+        },
         help,
-        if on { Variant::Active } else { Variant::Ghost },
+        if on { lit } else { Variant::Ghost },
         Some(Message::ShareSystemAudio(status.key, !on)),
     ))
 }
@@ -2978,7 +3176,7 @@ fn volume_group(
 fn share_group(t: &Theme, share: &Status) -> El {
     let count = share.viewers.len();
     let help = share_viewers_text(share);
-    let sound = sound_toggle(t, share);
+    let sound = sound_toggle(t, share, Variant::Active);
     bar_group(t)
         .key("own-share")
         .child(

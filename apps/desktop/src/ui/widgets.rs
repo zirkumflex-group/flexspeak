@@ -19,6 +19,9 @@ pub enum Variant {
     Floating,
     /// A toggled-on control (a selected page).
     Active,
+    /// A toggled-on [`Variant::Ghost`] on the sidebar's live bar: its ink says so, with no box on
+    /// the bar's own.
+    Lit,
     /// What you press at the sidebar's foot: flat on the frame, with no edges of its own.
     Quiet,
     /// Ending the call: a [`Variant::Quiet`] that turns red under the pointer, so at rest the
@@ -69,6 +72,14 @@ fn skin(t: &Theme, v: Variant) -> Skin {
             top: Color::TRANSPARENT,
             bottom: Color::TRANSPARENT,
             ink: t.muted,
+            hover: t.wash(0.06),
+            press: t.wash(0.10),
+        },
+        Variant::Lit => Skin {
+            fill: Color::TRANSPARENT,
+            top: Color::TRANSPARENT,
+            bottom: Color::TRANSPARENT,
+            ink: t.accent,
             hover: t.wash(0.06),
             press: t.wash(0.10),
         },

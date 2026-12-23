@@ -211,8 +211,6 @@ struct App {
     /// How tall the sidebar's log stands and whether it is folded; saved when a resize ends or
     /// it opens or folds, not held until the Settings page saves.
     log_pane: settings::LogPane,
-    /// Whether your share's card lists who watches; saved when toggled.
-    share_viewers_open: bool,
     /// How tall the chat stands over the stage's corner, in points, once dragged; saved when
     /// a resize ends.
     chat_height: Option<u16>,
@@ -1562,8 +1560,6 @@ enum Message {
     ChatOpen(bool),
     /// A resize of the chat ended: keep its height.
     SaveChatHeight,
-    /// Lists who watches your shares under their count, or folds the list away.
-    ToggleShareViewers,
     SharePreview(
         streaming::publishing::ShareSource,
         Option<streaming::publishing::Still>,
@@ -1757,6 +1753,8 @@ enum Message {
     ToggleStreamStats,
     /// Opens a ⋯ menu on the stage, or closes the one that is open.
     StreamMore(Option<ui::StreamMenu>),
+    /// Opens a menu of the live bar in the sidebar, or closes the one that is open.
+    ShareMenu(Option<ui::ShareMenu>),
     /// The share dialog for one running share, or with `None` for starting another.
     OpenShare(Option<u64>),
     CloseShare,
@@ -1967,7 +1965,6 @@ impl App {
             subscribe_all: Arc::new(AtomicBool::new(true)),
             hide_system_clients: Arc::new(AtomicBool::new(true)),
             log_pane: settings::LogPane::default(),
-            share_viewers_open: false,
             chat_height: None,
             appearance: settings::Appearance::default(),
             user_audio: BTreeMap::new(),
@@ -2300,6 +2297,7 @@ impl App {
         self.ui.drag = None;
         self.ui.tile_drag = None;
         self.ui.servers_menu = None;
+        self.ui.share_menu = None;
         let new = self.server_mut();
         apply_stream_view(&mut new.streaming, view);
         new.streaming.others_hidden = others_hidden;
@@ -2607,6 +2605,18 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Who may watch a share started with one press: anyone in the channel, unless a share that
+    /// runs already asks first. A second one is never more open than the first.
+    fn quick_access(&self) -> streaming::publishing::Access {
+        use streaming::publishing::Access;
+        let shares = &self.server().streaming.sharing.shares;
+        if shares.iter().any(|share| share.access == Access::Private) {
+            Access::Private
+        } else {
+            Access::Public
+        }
+    }
+
     /// Keeps what this share used for the next one, on every server.
     fn start_share(
         &mut self,
@@ -2618,7 +2628,6 @@ impl App {
         if !self.server().connected
             || sharing.full()
             || sharing.in_use(&source)
-            || sharing.loading
             || self.loopback
             || self.server().stopping
             || self.tab != Tab::Home
@@ -3709,7 +3718,6 @@ impl App {
         self.keybinds = saved.keybinds.clone();
         self.keybind_draft = saved.keybinds;
         self.log_pane = saved.log_pane;
-        self.share_viewers_open = saved.share_viewers_open;
         self.chat_height = saved.chat_height;
         self.updater.auto_download = saved.auto_download_updates;
         self.appearance = saved.appearance;
@@ -3774,7 +3782,10 @@ impl App {
             output_device_name: self.output.as_ref().map(|device| device.name.clone()),
             footer_hidden: self.saved.as_ref().is_some_and(|saved| saved.footer_hidden),
             log_pane: self.log_pane,
-            share_viewers_open: self.share_viewers_open,
+            share_viewers_open: self
+                .saved
+                .as_ref()
+                .is_some_and(|saved| saved.share_viewers_open),
             sidebar_width: self.saved.as_ref().and_then(|saved| saved.sidebar_width),
             chat_height: self.chat_height,
             collapsed_channels: self
@@ -3902,15 +3913,6 @@ impl App {
                 }
             },
             "The folded channels apply for now but were not saved",
-        );
-    }
-
-    /// Lists who watches your shares, or folds the list back to the count, and stores that.
-    fn set_share_viewers_open(&mut self, open: bool) {
-        self.share_viewers_open = open;
-        self.save_preference(
-            |saved| saved.share_viewers_open = open,
-            "Who watches your share shows for now but the choice was not saved",
         );
     }
 
@@ -5579,6 +5581,17 @@ impl App {
                 self.ui.stream_menu = menu;
                 self.ui.stream_menu_at = None;
             }
+            Message::ShareMenu(menu) => {
+                self.ui.share_menu = menu;
+                // Cameras, screens and games come and go, so each opening looks again. What was
+                // found before shows meanwhile.
+                if menu == Some(ui::ShareMenu::Another) {
+                    return Task::batch([
+                        self.update(Message::RefreshShareSources),
+                        self.update(Message::RefreshQuickSources),
+                    ]);
+                }
+            }
             Message::ToggleStreamStats => {
                 self.server_mut().streaming.show_stats = !self.server().streaming.show_stats;
                 self.save_stream_view();
@@ -5745,7 +5758,11 @@ impl App {
                         {
                             self.server_mut().streaming.sharing.selected = None;
                         }
-                        if self.server().streaming.sharing.selected.is_none() {
+                        // Opened to choose a window, the dialog waits for you to pick one.
+                        if self.server().streaming.sharing.selected.is_none()
+                            && self.ui.share_group
+                                != Some(streaming::publishing::SourceGroup::Window)
+                        {
                             self.server_mut().streaming.sharing.selected =
                                 streaming::publishing::default_source(
                                     &sources,
@@ -5800,21 +5817,24 @@ impl App {
                 self.configure_share();
             }
             Message::StartSharing => {
-                if let Some(source) = self.server().streaming.sharing.selected.clone() {
-                    let access = self.server().streaming.sharing.access;
+                let sharing = &self.server().streaming.sharing;
+                // While the list is looked up again, what is chosen may be about to go.
+                if let Some(source) = sharing.selected.clone().filter(|_| !sharing.loading) {
+                    let access = sharing.access;
                     return self.start_share(source, access, true);
                 }
             }
             Message::ShareSound(on) => self.remember_share_sound(on),
-            // Always public, and it leaves the dialog's choices as they were.
+            // Public unless a share that runs is private, and it leaves the dialog's choices as
+            // they were.
             Message::QuickShare(source) => {
                 self.leave_collection();
                 // The dialog may have left the sound off for a camera, so the choice you made
-                // counts; one share sending it is enough.
-                let sound = self.share_defaults.audio;
+                // counts; one share sending it is enough, and a camera starts without.
+                let sound = self.share_defaults.audio && !source.kind.is_camera();
                 let sharing = &mut self.server_mut().streaming.sharing;
                 sharing.audio = sound && !sharing.shares.iter().any(|share| share.system_audio);
-                return self.start_share(source, streaming::publishing::Access::Public, false);
+                return self.start_share(source, self.quick_access(), false);
             }
             Message::RefreshQuickSources => {
                 let session = self.server();
@@ -5826,7 +5846,9 @@ impl App {
                     && self.tab == Tab::Home
                     && streaming::AVAILABLE
                     && session.state.server_version.starts_with("6.")
-                    && !session.streaming.sharing.active()
+                    // While you share, only the menu of the live bar's + offers what this finds.
+                    && (!session.streaming.sharing.active()
+                        || self.ui.share_menu == Some(ui::ShareMenu::Another))
                     && !self.ui.quick_checking
                     && allowed
                 {
@@ -6795,9 +6817,6 @@ impl App {
                     |saved| saved.chat_height = height,
                     "The chat's height applies for now but was not saved",
                 );
-            }
-            Message::ToggleShareViewers => {
-                self.set_share_viewers_open(!self.share_viewers_open);
             }
             Message::PreviewSound(sound) => self.preview_sound(sound),
             Message::SoundCues(on) => {
@@ -10240,6 +10259,8 @@ mod tests {
             footer_hidden: true,
             // And from one whose sidebar could be dragged.
             sidebar_width: Some(280),
+            // And from one whose share listed who watches under it.
+            share_viewers_open: true,
             ..Default::default()
         };
         settings::save(&path, &saved).unwrap();
@@ -10259,31 +10280,12 @@ mod tests {
         );
         assert!(stored.footer_hidden, "older versions keep theirs");
         assert_eq!(stored.sidebar_width, Some(280));
+        assert!(stored.share_viewers_open);
         let _ = app.update(Message::ChatOpen(false));
         let (mut restarted, _) = setup_fixture("log-chat-restart");
         restarted.load_settings(path.clone());
         assert!(restarted.chat_options.hidden && !restarted.log_pane.collapsed);
         assert_eq!(restarted.chat_height, Some(321));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn who_watches_your_share_stays_open_across_a_restart() {
-        let (mut app, root) = setup_fixture("share-viewers");
-        let path = root.join("settings.json");
-        settings::save(&path, &settings::Settings::default()).unwrap();
-        app.load_settings(path.clone());
-        assert!(
-            !app.share_viewers_open,
-            "a share starts with its count alone"
-        );
-        let _ = app.update(Message::ToggleShareViewers);
-        assert!(settings::load(&path).unwrap().unwrap().share_viewers_open);
-        let (mut restarted, _) = setup_fixture("share-viewers-restart");
-        restarted.load_settings(path.clone());
-        assert!(restarted.share_viewers_open);
-        let _ = restarted.update(Message::ToggleShareViewers);
-        assert!(!settings::load(&path).unwrap().unwrap().share_viewers_open);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -11479,6 +11481,47 @@ mod tests {
         assert_eq!(app.server().streaming.sharing.access, Access::Private);
         assert!(app.server().streaming.sharing.selected.is_none());
         assert_eq!(app.share_defaults, defaults);
+    }
+
+    #[test]
+    fn a_camera_joins_your_screen_without_its_sound_while_the_list_still_loads() {
+        use streaming::publishing::{Access, ShareSource, SourceKind, Status};
+        let (mut app, mut commands) = moderation_app();
+        app.devices.output = Some(audio::DeviceChoice {
+            id: "speakers".into(),
+            name: "Speakers".into(),
+        });
+        app.share_defaults.audio = true;
+        // Your screen runs with its sound switched off, so nothing else sends any.
+        app.server_mut()
+            .streaming
+            .update(streaming::Event::Publishing(Status {
+                key: 1,
+                active: true,
+                live: true,
+                kind: Some(SourceKind::Screen(Some(0))),
+                access: Access::Private,
+                ..Default::default()
+            }));
+        let camera = ShareSource {
+            kind: SourceKind::Camera("desk".into()),
+            name: "Camera · Desk".into(),
+        };
+        // Opening the menu looks for cameras again; one it already knows can be pressed.
+        app.server_mut().streaming.sharing.loading = true;
+        let _ = app.update(Message::QuickShare(camera.clone()));
+        match commands.try_recv().unwrap() {
+            client::Command::StartSharing(options) => {
+                assert_eq!(options.source, camera);
+                assert!(options.audio.is_none(), "a camera starts without sound");
+                assert_eq!(options.access, Access::Private, "as your screen is");
+            }
+            other => panic!("Unexpected command: {other:?}"),
+        }
+        // The dialog's own button still waits for the list.
+        app.server_mut().streaming.sharing.selected = Some(camera);
+        let _ = app.update(Message::StartSharing);
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]

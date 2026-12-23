@@ -1122,6 +1122,7 @@ fn connecting_pane(s: &App, t: &Theme) -> El {
 fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
     members::menu(s, t, k, layer);
     channel_menu(s, k, layer);
+    streams::share_menu(s, t, k, layer);
     members::ghost(s, t, layer);
     let log = log::view(s, cx, t, k);
     pane(t)
@@ -1136,7 +1137,7 @@ fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -
         )))
         .children(selection_bar(s, t))
         .child(log)
-        .child(voice_controls(s, t))
+        .child(voice_controls(s, t, k))
 }
 
 /// The line between the sidebar and the stage.
@@ -1197,7 +1198,7 @@ fn selection_bar(s: &App, t: &Theme) -> Option<El> {
 
 /// What is yours, at the very foot of the sidebar: going live or what you share, your
 /// microphone, your sound and the way out, then your microphone's level.
-fn voice_controls(s: &App, t: &Theme) -> El {
+fn voice_controls(s: &App, t: &Theme, k: &Kit) -> El {
     let enabled = s.server().connected && !s.loopback && !s.server().stopping;
     // Deafening keeps the microphone off, but the mute button still changes your own mute,
     // which is what you get back once you undeafen. The icon shows what is sent: nothing.
@@ -1266,17 +1267,8 @@ fn voice_controls(s: &App, t: &Theme) -> El {
         .pb(size::EDGE)
         .gap(8.0)
         .children(divider_over(s, t));
-    let sharing = &s.server().streaming.sharing;
-    for share in &sharing.shares {
-        panel = panel.child(streams::share_card(
-            t,
-            share,
-            s.share_viewers_open,
-            sharing.shares.len() == 1,
-        ));
-    }
-    if s.share_viewers_open && sharing.active() && !sharing.full() {
-        panel = panel.child(streams::share_another(t).mt(-6.0));
+    if s.server().streaming.sharing.active() {
+        panel = panel.child(streams::live_bar(s, t, k));
     }
     panel.children(share_row(s, t)).child(controls).child(meter(
         t,
@@ -1341,7 +1333,7 @@ fn with_key(mut help: String, key: &str) -> String {
 /// Going live, always over the voice buttons: your main screen with one click, whether its sound
 /// goes along, and the dialog that chooses everything about a share. The three are one control,
 /// since the two small ones say how the large one goes live. A game you are playing gets a line
-/// of its own. Once you share, your share's card stands here instead. Plain until then; the live
+/// of its own. Once you share, the live bar takes this one's place. Plain until then; the live
 /// colour belongs to streams that are running.
 fn share_row(s: &App, t: &Theme) -> Option<El> {
     if !streams::can_share(s) || s.server().streaming.sharing.active() {
@@ -1429,7 +1421,7 @@ fn share_row(s: &App, t: &Theme) -> Option<El> {
 }
 
 /// The height of what you press at the sidebar's foot, a little taller than the rest.
-const VOICE_BUTTON: f32 = 34.0;
+pub(super) const VOICE_BUTTON: f32 = 34.0;
 
 /// One thing to go live with, as wide as it can be.
 fn share_button(
@@ -1947,6 +1939,15 @@ fn member_row(s: &App, t: &Theme, member: &client::Member, current: bool, step: 
     if let Some((lit, colour)) = signal {
         let help = format!("{} connection\n{detail}", health.label());
         entry = entry.child(signal_bars(t, lit, colour).help(help.clone()).label(help));
+    }
+    // Who watches you is marked where their names already are, so no list has to unfold for it.
+    if let Some(help) = streams::watches_you(s, member.id) {
+        entry = entry.child(
+            el().key(format!("watches-you-{}", member.id))
+                .help(help.clone())
+                .label(help)
+                .child(icon(&icons::EYE, 13.0).color(t.faint)),
+        );
     }
     if s.is_streaming(member) {
         entry = entry.child(

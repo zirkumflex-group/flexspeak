@@ -100,8 +100,8 @@ pub struct Settings {
     /// The server log's height at the sidebar's foot, and whether it is folded away.
     #[serde(skip_serializing_if = "LogPane::is_default")]
     pub log_pane: LogPane,
-    /// Your share in the sidebar lists who watches under its count, as it was left; it starts
-    /// with the count alone.
+    /// Whether your share in the sidebar listed who watches under it, in the versions where that
+    /// unfolded. Kept as read, as `footer_hidden` is.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub share_viewers_open: bool,
     /// The sidebar's width, in the versions where it could be dragged. Kept as read, as
