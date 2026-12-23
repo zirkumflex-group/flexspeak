@@ -13,6 +13,7 @@ use super::widgets::{
     slider_with_home, with_figure,
 };
 use crate::client::Moderation;
+use crate::hub::SessionId;
 use crate::monster::{FLAVOURS, Flavour};
 use crate::{App, Message, ModerationDraft, Poke, ServerPasswordPrompt};
 
@@ -251,7 +252,7 @@ fn close_prompt(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
 }
 
 /// Disconnect while you share live: leaving ends the stream for everyone watching it.
-fn disconnect_prompt(t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+fn disconnect_prompt(s: &App, id: SessionId, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let body = col()
         .w_full()
         .px(16.0)
@@ -289,11 +290,16 @@ fn disconnect_prompt(t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                     .default_button(),
                 ),
         );
-    Dialog::new("disconnect-prompt", "Stop sharing and disconnect?")
+    let several = s.rail_sessions().count() > 1;
+    let title = match s.session(id).filter(|_| several) {
+        Some(session) => format!("Stop sharing and leave {}?", session.title()),
+        None => "Stop sharing and disconnect?".to_owned(),
+    };
+    Dialog::new("disconnect-prompt", title)
         .open(true)
         .fit()
         .width(420.0)
-        .on_close(|s: &mut App| s.disconnect_prompt = false)
+        .on_close(|s: &mut App| s.disconnect_prompt = None)
         .child(body)
         .build(k, layer);
 }
@@ -771,8 +777,8 @@ pub fn build(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         close_prompt(s, t, k, layer);
         return;
     }
-    if s.disconnect_prompt {
-        disconnect_prompt(t, k, layer);
+    if let Some(id) = s.disconnect_prompt {
+        disconnect_prompt(s, id, t, k, layer);
         return;
     }
     if let Some(flavour) = s

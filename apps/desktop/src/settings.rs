@@ -385,6 +385,10 @@ pub struct Server {
     /// The channel to join on connecting, instead of the one the server puts you in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_channel: Option<DefaultChannel>,
+    /// The id of the identity to connect with (`crate::identities`); empty for Flexspeak's own.
+    /// Stays on this computer, as the identity does.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub identity: String,
 }
 
 /// A saved server's channel to join on connecting: the server's ID for it, and the name it
@@ -396,6 +400,17 @@ pub struct DefaultChannel {
     pub name: String,
 }
 
+/// The identity a server that is added starts with: the one every other uses, or Flexspeak's
+/// own.
+pub fn usual_identity(servers: &[Server]) -> String {
+    match servers {
+        [first, rest @ ..] if rest.iter().all(|other| other.identity == first.identity) => {
+            first.identity.clone()
+        }
+        _ => String::new(),
+    }
+}
+
 impl Server {
     pub fn new(address: impl Into<String>) -> Self {
         Self {
@@ -404,6 +419,7 @@ impl Server {
             auto_connect: false,
             password: String::new(),
             default_channel: None,
+            identity: String::new(),
         }
     }
 
@@ -784,7 +800,10 @@ impl Synced {
 
     /// Puts what travelled onto this computer's settings. A field that is missing, or would
     /// make the settings invalid, keeps this computer's value. A server already saved here
-    /// keeps its remembered password.
+    /// keeps its remembered password and the identity chosen for it. One whose address changed
+    /// keeps the identity, by its name or as the only one that differs at its place in the list,
+    /// but not the password: that never goes to another address.
+    /// A new one starts with the identity every server here uses, as one added here does.
     pub fn apply(self, settings: &mut Settings) {
         if let Some(servers) = self.servers.filter(|servers| {
             !servers.is_empty()
@@ -792,23 +811,52 @@ impl Synced {
                     .iter()
                     .all(|server| !server.address.trim().is_empty())
         }) {
-            let passwords: BTreeMap<String, String> = settings
-                .servers
+            use crate::onboarding::address_key as key;
+            let usual = usual_identity(&settings.servers);
+            let here = std::mem::take(&mut settings.servers);
+            let same: Vec<_> = servers
                 .iter()
-                .filter(|server| !server.password.is_empty())
-                .map(|server| (server.address.trim().to_owned(), server.password.clone()))
+                .map(|server| {
+                    let address = key(&server.address);
+                    here.iter().position(|here| key(&here.address) == address)
+                })
                 .collect();
+            let mut was = same.clone();
+            let left = |was: &[Option<usize>]| -> Vec<usize> {
+                let places = 0..here.len();
+                places.filter(|n| !was.contains(&Some(*n))).collect()
+            };
+            for (place, server) in servers.iter().enumerate() {
+                let name = server.name.trim();
+                if was[place].is_none() && !name.is_empty() {
+                    let named = |n: &usize| here[*n].name.trim() == name;
+                    was[place] = left(&was).into_iter().find(named);
+                }
+            }
+            let new = |was: &[Option<usize>]| -> Vec<usize> {
+                let places = 0..was.len();
+                places.filter(|place| was[*place].is_none()).collect()
+            };
+            if let ([old], [new]) = (&left(&was)[..], &new(&was)[..])
+                && old == new
+                && (here[*old].name.trim().is_empty() || servers[*new].name.trim().is_empty())
+            {
+                was[*new] = Some(*old);
+            }
             settings.servers = servers
                 .into_iter()
-                .map(|server| Server {
-                    password: passwords
-                        .get(server.address.trim())
-                        .cloned()
-                        .unwrap_or_default(),
-                    name: server.name,
-                    address: server.address,
-                    auto_connect: server.auto_connect,
-                    default_channel: server.default_channel,
+                .zip(same.into_iter().zip(was))
+                .map(|(server, (same, was))| {
+                    let password = same.map(|n| here[n].password.clone()).unwrap_or_default();
+                    let identity = was.map_or_else(|| usual.clone(), |n| here[n].identity.clone());
+                    Server {
+                        password,
+                        name: server.name,
+                        address: server.address,
+                        auto_connect: server.auto_connect,
+                        default_channel: server.default_channel,
+                        identity,
+                    }
                 })
                 .collect();
         }
@@ -1556,6 +1604,7 @@ mod tests {
                         id: 7,
                         name: "Raid night".into(),
                     }),
+                    identity: "ab".repeat(20),
                 },
                 Server::new("other.example:9988"),
             ],
@@ -1629,10 +1678,16 @@ mod tests {
         let text = serde_json::to_string(&Synced::from_settings(&from)).unwrap();
         assert!(!text.contains("password"), "{text}");
         assert!(!text.contains("sealed-secret"), "{text}");
+        // Neither does the identity chosen for a server: it is a file on this computer.
+        assert!(
+            !text.contains("identity") && !text.contains("abab"),
+            "{text}"
+        );
         // This computer remembers a password for voice.example; the fetched list keeps it.
         let mut here = Settings {
             servers: vec![Server {
                 password: "kept-here".into(),
+                identity: "cd".repeat(20),
                 ..Server::new(" voice.example ")
             }],
             ..Settings::default()
@@ -1654,8 +1709,76 @@ mod tests {
         };
         fetched.apply(&mut here);
         assert_eq!(here.servers[0].password, "kept-here");
+        assert_eq!(here.servers[0].identity, "cd".repeat(20));
+        assert_eq!(
+            here.servers[1].identity,
+            "cd".repeat(20),
+            "as one added here"
+        );
         assert_eq!(here.servers[0].name, "Renamed");
         assert_eq!(here.servers[1].password, "");
+    }
+
+    #[test]
+    fn a_server_whose_address_was_changed_elsewhere_keeps_its_identity_but_no_password() {
+        let server = |name: &str, address: &str, identity: &str| Server {
+            name: name.into(),
+            password: "sealed".into(),
+            identity: identity.into(),
+            ..Server::new(address)
+        };
+        let mut here = Settings {
+            servers: vec![
+                server("Guild", "old.example", "ab"),
+                server("", "ts.example", "cd"),
+                server("Gone", "gone.example", "ef"),
+            ],
+            ..Settings::default()
+        };
+        let there = |name: &str, address: &str| SyncedServer {
+            name: name.into(),
+            address: address.into(),
+            ..SyncedServer::default()
+        };
+        let fetched = Synced {
+            servers: Some(vec![
+                there("Guild", "new.example"),
+                there("Added", "added.example"),
+                there("Named", "TS.example:9987"),
+            ]),
+            ..Synced::default()
+        };
+        fetched.apply(&mut here);
+        let kept: Vec<_> = here
+            .servers
+            .iter()
+            .map(|server| (server.identity.as_str(), server.password.as_str()))
+            .collect();
+        assert_eq!(kept, [("ab", ""), ("", ""), ("cd", "sealed")]);
+
+        // Without a name, it is the one that differs where it stood.
+        let list = || vec![server("", "a.example", "ab"), server("", "b.example", "cd")];
+        for (addresses, identities) in [
+            (&["moved.example", "b.example"][..], &["ab", "cd"][..]),
+            (
+                &["a.example", "b.example", "added.example"],
+                &["ab", "cd", ""],
+            ),
+            (&["b.example", "added.example"], &["cd", ""]),
+        ] {
+            let mut here = Settings {
+                servers: list(),
+                ..Settings::default()
+            };
+            let servers = addresses.iter().map(|address| there("", address)).collect();
+            let fetched = Synced {
+                servers: Some(servers),
+                ..Synced::default()
+            };
+            fetched.apply(&mut here);
+            let kept: Vec<_> = here.servers.iter().map(|s| s.identity.as_str()).collect();
+            assert_eq!(kept, identities, "{addresses:?}");
+        }
     }
 
     #[test]

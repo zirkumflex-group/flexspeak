@@ -87,6 +87,11 @@ pub fn nickname_problem(nickname: &str) -> Option<&'static str> {
 /// TeamSpeak's usual voice port, left off saved addresses.
 const DEFAULT_PORT: u16 = 9987;
 
+/// What two spellings of one server's address have in common, to compare them by.
+pub fn address_key(address: &str) -> String {
+    normalize_address(address).unwrap_or_else(|_| address.trim().to_lowercase())
+}
+
 /// A server address as it is saved: trimmed, without a `ts3server://` link around it, the host
 /// in lower case and the default port left off, so the same server is always written the same.
 pub fn normalize_address(address: &str) -> Result<String, &'static str> {

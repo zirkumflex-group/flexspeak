@@ -1,4 +1,4 @@
-use crate::audio::FRAME;
+use crate::audio::{FRAME, Spoken};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -83,16 +83,16 @@ pub struct PacketBoundary {
     pending_end: bool,
 }
 impl PacketBoundary {
-    pub fn begin(&mut self, packets: &mut Vec<Vec<u8>>) -> bool {
-        self.flush(packets);
-        !std::mem::replace(&mut self.active, true)
+    pub fn begin(&mut self, spoken: &mut Vec<Spoken>) {
+        self.flush(spoken);
+        self.active = true;
     }
     pub fn end(&mut self) {
         self.pending_end |= std::mem::replace(&mut self.active, false);
     }
-    pub fn flush(&mut self, packets: &mut Vec<Vec<u8>>) {
+    pub fn flush(&mut self, spoken: &mut Vec<Spoken>) {
         if std::mem::take(&mut self.pending_end) {
-            packets.push(Vec::new());
+            spoken.push(Spoken::End);
         }
     }
 }
@@ -399,18 +399,19 @@ mod tests {
     #[test]
     fn utterance_markers_survive_resets_and_multiple_transitions_in_one_tick() {
         let mut boundary = PacketBoundary::default();
-        let mut packets = Vec::new();
-        assert!(boundary.begin(&mut packets));
-        packets.push(vec![1]);
-        assert!(!boundary.begin(&mut packets));
+        let mut spoken = Vec::new();
+        let frame = |value| Spoken::Frame(Box::new([value; FRAME]));
+        boundary.begin(&mut spoken);
+        spoken.push(frame(0.1));
+        boundary.begin(&mut spoken);
         boundary.end();
         boundary.end();
-        assert!(boundary.begin(&mut packets));
-        packets.push(vec![2]);
+        boundary.begin(&mut spoken);
+        spoken.push(frame(0.2));
         boundary.end();
-        boundary.flush(&mut packets);
-        boundary.flush(&mut packets);
-        assert_eq!(packets, vec![vec![1], vec![], vec![2], vec![]]);
+        boundary.flush(&mut spoken);
+        boundary.flush(&mut spoken);
+        assert_eq!(spoken, [frame(0.1), Spoken::End, frame(0.2), Spoken::End]);
     }
 
     #[test]

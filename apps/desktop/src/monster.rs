@@ -25,6 +25,8 @@ pub use flexspeak_api::monster::{
     CARDS, FLAVOURS, Flavour, Ranking, Rarity, Standing, draw, flavour_by_id, flavour_or_other,
     from_hash,
 };
+#[allow(unused_imports)] // The iPhone app has only its own identity.
+pub use online::TEAMSPEAK_SOURCE;
 pub use online::{Action, Answer, Effect, OWN_SOURCE, Visit, built_in_server};
 
 // Named, so the iOS library, which takes this file in by path, finds them too.
@@ -949,8 +951,7 @@ pub enum PasskeyStep {
     SignIn,
 }
 
-/// A TeamSpeak identity found on this computer: Flexspeak's own, or one an installed TeamSpeak
-/// client keeps.
+/// A TeamSpeak identity on this computer: Flexspeak's own, or one brought over from TeamSpeak.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundIdentity {
     /// The app it was found in.
@@ -999,8 +1000,15 @@ pub struct Tracker {
     pub gate_problem: Option<String>,
     /// Which passkey poll is the current one; Cancel moves it on, so a late answer is dropped.
     poll: u64,
-    /// Flexspeak's own TeamSpeak identity, offered at the last sign-in step.
-    pub own_identity: Option<FoundIdentity>,
+    /// The identities on this computer, offered at the last sign-in step.
+    pub found: Vec<FoundIdentity>,
+    /// Link All goes on to the next one when one is linked.
+    linking_all: bool,
+    /// The uid of the one on its way, and those the server refused since Link All was pressed.
+    linking: String,
+    refused: Vec<String>,
+    /// The Identity step was opened from the page, not by signing in.
+    pub identities_asked: bool,
     /// The cans `monster.sqlite` holds, offered to the server once after signing in.
     pub local: Vec<Can>,
     local_read: bool,

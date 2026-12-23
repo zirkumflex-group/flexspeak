@@ -329,7 +329,7 @@ impl Page {
                     uid: identity.key().to_pub().get_uid(),
                     linked: false,
                 });
-                self.tracker.found(found);
+                self.tracker.found(found.into_iter().collect());
             }
             Effect::Me => drop(tokio::spawn(async move {
                 reply(Answer::Me(server.me().await));
@@ -350,7 +350,7 @@ impl Page {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
                 reply(Answer::Polled(generation, server.login_poll(&ticket).await));
             })),
-            Effect::Link => drop(tokio::spawn(async move {
+            Effect::Link(uid) => drop(tokio::spawn(async move {
                 let result = match client::load_identity() {
                     Ok(identity) => server.link_identity(&identity, monster::OWN_SOURCE).await,
                     Err(error) => Err(api::Problem {
@@ -359,7 +359,7 @@ impl Page {
                         tries_left: None,
                     }),
                 };
-                reply(Answer::Linked(result));
+                reply(Answer::Linked(uid, result));
             })),
             Effect::Cans => drop(tokio::spawn(async move {
                 reply(Answer::Cans(server.cans().await));

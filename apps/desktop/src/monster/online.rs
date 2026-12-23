@@ -7,8 +7,11 @@ use super::{
 };
 use api::{Problem, problem};
 
-/// The app the identity offered at the last step comes from.
+/// The app an identity offered at the last step comes from: Flexspeak's own, or one brought
+/// over.
 pub const OWN_SOURCE: &str = "Flexspeak";
+#[allow(dead_code)] // The iPhone app has only its own.
+pub const TEAMSPEAK_SOURCE: &str = "TeamSpeak";
 
 /// Something for `main` to do: a call to the server, or keeping what one gave.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,7 +20,7 @@ pub enum Effect {
     Keep(Option<String>),
     /// Open this page in the system browser.
     Browse(String),
-    /// Look up Flexspeak's own identity and hand it to `Tracker::found`.
+    /// Look up the identities on this computer and hand them to `Tracker::found`.
     FindIdentity,
     Me,
     LoginStart(String),
@@ -31,8 +34,8 @@ pub enum Effect {
         ticket: String,
         generation: u64,
     },
-    /// Link Flexspeak's own identity: challenge, signature, link.
-    Link,
+    /// Link the identity with this uid: challenge, signature, link.
+    Link(String),
     Cans,
     Add(api::AddCan),
     Import(api::Import),
@@ -52,7 +55,8 @@ pub enum Answer {
     LoginFinished(Result<api::LoginFinished, Problem>),
     Ticket(Result<api::Ticket, Problem>),
     Polled(u64, Result<api::Polled, Problem>),
-    Linked(Result<api::Me, Problem>),
+    /// How linking the identity with this uid went.
+    Linked(String, Result<api::Me, Problem>),
     Cans(Result<api::Cans, Problem>),
     Added(Result<api::Can, Problem>),
     Imported(Result<api::Imported, Problem>),
@@ -75,6 +79,8 @@ pub enum Action {
     /// Link the identity at this place in the Identity step's list.
     Link(usize),
     LinkAll,
+    /// Open the Identity step again, for an identity that came after signing in.
+    Identities,
     /// Leave the Identity step for the page, linked or not.
     Enter,
     SignOut,
@@ -171,6 +177,8 @@ impl Tracker {
         self.me = None;
         self.busy = false;
         self.gate_problem = None;
+        self.linking_all = false;
+        self.identities_asked = false;
         self.poll += 1;
         self.loading = false;
         self.adding = false;
@@ -320,34 +328,39 @@ impl Tracker {
                 Vec::new()
             }
             Action::Link(n) => match &self.gate {
-                Some(Gate::Identity(found))
-                    if !self.busy
-                        && found
-                            .get(n)
-                            .is_some_and(|identity| identity.source == OWN_SOURCE) =>
-                {
+                Some(Gate::Identity(found)) if !self.busy && n < found.len() => {
+                    let uid = found[n].uid.clone();
                     self.busy = true;
                     self.gate_problem = None;
                     self.identity_untouched = false;
-                    vec![Effect::Link]
+                    self.linking.clone_from(&uid);
+                    vec![Effect::Link(uid)]
                 }
                 _ => Vec::new(),
             },
             Action::LinkAll => {
-                // Flexspeak's own is the only identity found so far, so linking all links it.
-                let own = match &self.gate {
-                    Some(Gate::Identity(found)) => found
-                        .iter()
-                        .position(|identity| identity.source == OWN_SOURCE && !identity.linked),
-                    _ => None,
-                };
-                own.map_or_else(Vec::new, |n| self.act(Action::Link(n)))
+                if self.busy {
+                    return Vec::new();
+                }
+                self.linking_all = true;
+                self.refused.clear();
+                self.gate_problem = None;
+                self.link_next()
+            }
+            Action::Identities => {
+                if self.session.is_none() || self.me.is_none() || self.gate.is_some() {
+                    return Vec::new();
+                }
+                self.gate = Some(Gate::Identity(Vec::new()));
+                self.gate_problem = None;
+                self.identity_untouched = false;
+                self.identities_asked = true;
+                self.refresh_identities();
+                vec![Effect::FindIdentity]
             }
             Action::Enter => {
                 if matches!(self.gate, Some(Gate::Identity(_))) {
-                    self.gate = None;
-                    self.busy = false;
-                    self.gate_problem = None;
+                    self.leave_identities();
                 }
                 Vec::new()
             }
@@ -360,6 +373,48 @@ impl Tracker {
                 effects
             }
         }
+    }
+
+    fn leave_identities(&mut self) {
+        self.gate = None;
+        self.busy = false;
+        self.gate_problem = None;
+        self.linking_all = false;
+        self.identities_asked = false;
+    }
+
+    /// Links the next one not linked yet, while linking all. What the server said about one it
+    /// refused stays to be read.
+    fn link_next(&mut self) -> Vec<Effect> {
+        let next = match &self.gate {
+            Some(Gate::Identity(found)) if self.linking_all => found
+                .iter()
+                .position(|identity| !identity.linked && !self.refused.contains(&identity.uid)),
+            _ => None,
+        };
+        self.linking_all = next.is_some();
+        let problem = self.gate_problem.take();
+        let effects = next.map_or_else(Vec::new, |n| self.act(Action::Link(n)));
+        self.gate_problem = problem;
+        effects
+    }
+
+    /// Notes that the server refused the identity on its way, and goes on with the others.
+    fn link_refused(&mut self, problem: &str) -> Vec<Effect> {
+        let name = match &self.gate {
+            Some(Gate::Identity(found)) => found
+                .iter()
+                .find(|identity| identity.uid == self.linking)
+                .map_or("", |identity| identity.name.as_str()),
+            _ => "",
+        };
+        let refused = format!("{name}: {problem}");
+        self.gate_problem = Some(match self.gate_problem.take() {
+            Some(before) => format!("{before}\n{refused}"),
+            None => refused,
+        });
+        self.refused.push(self.linking.clone());
+        self.link_next()
     }
 
     fn wait_for_passkey(&mut self, ticket: String, step: PasskeyStep) -> Vec<Effect> {
@@ -393,12 +448,14 @@ impl Tracker {
         self.me = Some(me);
         self.gate = Some(Gate::Identity(Vec::new()));
         self.identity_untouched = true;
+        self.identities_asked = false;
+        self.linking_all = false;
         self.refresh_identities();
         self.cans.clear();
         self.cans_known = false;
         self.loading = true;
         let mut effects = vec![Effect::Keep(Some(session))];
-        if self.own_identity.is_none() {
+        if self.found.is_empty() {
             effects.push(Effect::FindIdentity);
         }
         effects.push(if import {
@@ -420,9 +477,9 @@ impl Tracker {
         effects
     }
 
-    /// Flexspeak's own identity, looked up for the Identity step.
-    pub fn found(&mut self, identity: Option<FoundIdentity>) {
-        self.own_identity = identity;
+    /// The identities on this computer, looked up for the Identity step, Flexspeak's own first.
+    pub fn found(&mut self, identities: Vec<FoundIdentity>) {
+        self.found = identities;
         self.refresh_identities();
     }
 
@@ -433,7 +490,7 @@ impl Tracker {
         let Some(Gate::Identity(found)) = &mut self.gate else {
             return;
         };
-        *found = self.own_identity.iter().cloned().collect();
+        *found = self.found.clone();
         let linked = self.me.as_ref().map_or(&[][..], |me| &me.identities[..]);
         for identity in found.iter_mut() {
             identity.linked = linked.iter().any(|link| link.uid == identity.uid);
@@ -441,9 +498,7 @@ impl Tracker {
         let all_linked = !found.is_empty() && found.iter().all(|identity| identity.linked);
         if self.identity_untouched && all_linked {
             self.identity_untouched = false;
-            self.gate = None;
-            self.busy = false;
-            self.gate_problem = None;
+            self.leave_identities();
         }
     }
 
@@ -622,19 +677,38 @@ impl Tracker {
                     }
                 }
             }
-            Answer::Linked(result) => {
-                if !self.busy || !signed {
+            Answer::Linked(uid, result) => {
+                if !signed {
                     return Vec::new();
                 }
-                self.busy = false;
+                // Done may have been pressed meanwhile, and another one be on its way since. The
+                // account has the identity then all the same; what went wrong isn't said any
+                // more.
+                let waiting = self.busy && self.linking == uid;
+                if waiting {
+                    self.busy = false;
+                }
                 match result {
                     Ok(me) => {
-                        self.me = Some(me);
+                        let account = |me: &api::Me| me.id;
+                        if self.me.as_ref().map(account) == Some(me.id) {
+                            self.me = Some(me);
+                        }
                         self.refresh_identities();
-                        Vec::new()
+                        if waiting {
+                            self.link_next()
+                        } else {
+                            Vec::new()
+                        }
                     }
                     Err(problem) if signed_out(&problem) => self.ended(),
+                    Err(_) if !waiting => Vec::new(),
+                    // Of several, one that is another account's doesn't keep the rest back.
+                    Err(problem) if self.linking_all && problem.error == problem::TAKEN => {
+                        self.link_refused(&problem.message)
+                    }
                     Err(problem) => {
+                        self.linking_all = false;
                         self.gate_problem = Some(problem.message);
                         Vec::new()
                     }
@@ -1023,7 +1097,7 @@ mod tests {
     #[test]
     fn a_right_code_without_passkeys_signs_in_and_offers_the_identity() {
         let mut t = online();
-        t.found(Some(own()));
+        t.found(vec![own()]);
         at_code(&mut t);
         t.act(Action::CheckCode("123456".into()));
         let effects = t.answer(Answer::LoginFinished(Ok(api::LoginFinished::SignedIn {
@@ -1033,14 +1107,14 @@ mod tests {
         assert_eq!(effects, [Effect::Keep(Some("s1".into())), Effect::Cans]);
         assert_eq!(t.session.as_deref(), Some("s1"));
         assert_eq!(t.gate, Some(Gate::Identity(vec![own()])));
-        assert_eq!(t.act(Action::Link(0)), [Effect::Link]);
+        assert_eq!(t.act(Action::Link(0)), [Effect::Link(UID.into())]);
         let mut linked = me();
         linked.identities.push(api::LinkedIdentity {
             uid: UID.into(),
             source: OWN_SOURCE.into(),
             linked_at: 5,
         });
-        t.answer(Answer::Linked(Ok(linked)));
+        t.answer(Answer::Linked(UID.into(), Ok(linked)));
         let Some(Gate::Identity(found)) = &t.gate else {
             panic!("{:?}", t.gate)
         };
@@ -1060,7 +1134,7 @@ mod tests {
         });
         // Found before the sign-in ends.
         let mut t = online();
-        t.found(Some(own()));
+        t.found(vec![own()]);
         at_code(&mut t);
         t.act(Action::CheckCode("123456".into()));
         t.answer(Answer::LoginFinished(Ok(api::LoginFinished::SignedIn {
@@ -1077,8 +1151,113 @@ mod tests {
             me: linked,
         })));
         assert_eq!(t.gate, Some(Gate::Identity(Vec::new())));
-        t.found(Some(own()));
+        t.found(vec![own()]);
         assert_eq!(t.gate, None);
+    }
+
+    /// With identities brought over from TeamSpeak there are several, each linked by itself or
+    /// all in turn. The step opens again later, for one that came after signing in.
+    #[test]
+    fn several_identities_are_linked_in_turn_and_the_step_opens_again() {
+        let brought = |uid: &str| FoundIdentity {
+            source: TEAMSPEAK_SOURCE,
+            name: "Work".into(),
+            uid: uid.into(),
+            linked: false,
+        };
+        // The account with these linked, the last of them just now.
+        let with = |uids: &[&str]| {
+            let mut me = me();
+            for uid in uids {
+                me.identities.push(api::LinkedIdentity {
+                    uid: (*uid).into(),
+                    source: OWN_SOURCE.into(),
+                    linked_at: 5,
+                });
+            }
+            Answer::Linked(uids.last().unwrap().to_string(), Ok(me))
+        };
+        let mut t = online();
+        t.found(vec![own(), brought("b"), brought("c")]);
+        at_code(&mut t);
+        t.act(Action::CheckCode("123456".into()));
+        t.answer(Answer::LoginFinished(Ok(api::LoginFinished::SignedIn {
+            session: "s1".into(),
+            me: me(),
+        })));
+        assert_eq!(t.act(Action::Link(1)), [Effect::Link("b".into())]);
+        assert!(t.act(Action::LinkAll).is_empty(), "one at a time");
+        assert!(
+            t.answer(with(&["b"])).is_empty(),
+            "the press meanwhile did nothing"
+        );
+        assert_eq!(t.act(Action::LinkAll), [Effect::Link(UID.into())]);
+        assert_eq!(t.answer(with(&["b", UID])), [Effect::Link("c".into())]);
+        // One that is another account's is named and passed over, the rest still go.
+        let taken = |uid: &str| {
+            let problem = Problem {
+                error: problem::TAKEN.into(),
+                message: "taken".into(),
+                tries_left: None,
+            };
+            Answer::Linked(uid.into(), Err(problem))
+        };
+        assert!(t.answer(taken("c")).is_empty());
+        assert_eq!(t.gate_problem.as_deref(), Some("Work: taken"));
+        t.found(vec![own(), brought("a"), brought("b"), brought("c")]);
+        assert_eq!(t.act(Action::LinkAll), [Effect::Link("a".into())]);
+        assert_eq!(t.gate_problem, None);
+        assert_eq!(t.answer(taken("a")), [Effect::Link("c".into())]);
+        assert_eq!(t.gate_problem.as_deref(), Some("Work: taken"));
+        // Any other failure ends the round.
+        let failed = |uid: &str| {
+            let problem = Problem {
+                error: problem::INVALID.into(),
+                message: "no".into(),
+                tries_left: None,
+            };
+            Answer::Linked(uid.into(), Err(problem))
+        };
+        t.answer(failed("c"));
+        assert_eq!(t.gate_problem.as_deref(), Some("no"));
+        t.found(vec![own(), brought("b"), brought("c")]);
+        assert_eq!(t.act(Action::LinkAll), [Effect::Link("c".into())]);
+        assert!(t.answer(with(&["b", UID, "c"])).is_empty());
+        assert!(t.gate.is_some(), "stays until left, having been used");
+        t.act(Action::Enter);
+
+        assert!(!t.identities_asked);
+        assert_eq!(t.act(Action::Identities), [Effect::FindIdentity]);
+        assert!(t.identities_asked);
+        t.found(vec![own(), brought("d")]);
+        let Some(Gate::Identity(found)) = &t.gate else {
+            panic!("{:?}", t.gate)
+        };
+        assert!(found[0].linked && !found[1].linked);
+        // Done while it is on its way: the account has it all the same.
+        assert_eq!(t.act(Action::Link(1)), [Effect::Link("d".into())]);
+        t.act(Action::Enter);
+        assert!(t.answer(with(&["b", UID, "c", "d"])).is_empty());
+        let linked = &t.me.as_ref().unwrap().identities;
+        assert!(linked.iter().any(|identity| identity.uid == "d"));
+        assert!(t.gate_problem.is_none() && t.gate.is_none());
+        // What went wrong with one left that way isn't said of the next one.
+        t.act(Action::Identities);
+        t.found(vec![brought("e"), brought("f")]);
+        t.act(Action::Link(0));
+        t.act(Action::Enter);
+        t.act(Action::Identities);
+        assert_eq!(t.act(Action::Link(1)), [Effect::Link("f".into())]);
+        assert!(t.answer(failed("e")).is_empty());
+        assert!(t.gate_problem.is_none() && t.busy, "f is still on its way");
+        t.answer(failed("f"));
+        assert!(t.gate_problem.is_some() && !t.busy);
+        t.act(Action::Enter);
+        assert!(t.gate.is_none() && !t.identities_asked);
+        // Signed out there is nothing to link to.
+        t.act(Action::SignOut);
+        assert!(t.act(Action::Identities).is_empty());
+        assert_eq!(t.gate, Some(Gate::Email));
     }
 
     #[test]
@@ -1092,7 +1271,7 @@ mod tests {
         })));
         assert!(effects.contains(&Effect::FindIdentity));
         assert_eq!(t.gate, Some(Gate::Identity(Vec::new())));
-        t.found(Some(own()));
+        t.found(vec![own()]);
         assert_eq!(t.gate, Some(Gate::Identity(vec![own()])));
         // Skip stays possible.
         t.act(Action::Enter);

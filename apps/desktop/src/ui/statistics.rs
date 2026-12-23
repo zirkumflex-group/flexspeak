@@ -111,7 +111,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
 fn readings(
     t: &Theme,
     key: &str,
-    title: &'static str,
+    title: impl Into<String>,
     about: &'static str,
     rows: Vec<(&'static str, String)>,
 ) -> El {
@@ -193,7 +193,12 @@ fn usage_view(s: &App, cx: &mut Cx<App>, t: &Theme) -> El {
                 .child(readings(
                     t,
                     "connection-readings",
-                    "Connection",
+                    // This page has no rail to say which.
+                    if s.rail_sessions().count() > 1 {
+                        format!("Connection · {}", s.server().title())
+                    } else {
+                        "Connection".to_owned()
+                    },
                     "As TeamSpeak estimates it. A dash means the server doesn't say.",
                     vec![
                         ("Upload", rate(network.upload_per_second)),

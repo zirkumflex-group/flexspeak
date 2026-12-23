@@ -1,8 +1,10 @@
 //! One set of audio devices shared by every server connection.
 //!
 //! Each server keeps its own decoders behind a [`Link`]. The hub sums everything you haven't
-//! deafened into the one playback device and captures your microphone only for the active
-//! server. It opens with the first connection and closes with the last.
+//! deafened into the one playback device. Your microphone goes to every server you are unmuted
+//! on, whichever is on screen, each through an encoder of its own; the sound of the streams you
+//! watch belongs to the server on screen. It opens with the first connection and closes with
+//! the last.
 //!
 //! Losing a device never ends a connection. The hub plays through the system's default device
 //! while a chosen one is unplugged and goes back to it once it returns; with nothing usable at
@@ -10,7 +12,7 @@
 //! outcome from [`Link::trouble`].
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     panic::AssertUnwindSafe,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -25,7 +27,7 @@ use tokio::sync::mpsc;
 use tsclientlib::{ClientId, audio::AudioHandler};
 use tsproto_packets::packets::{AudioData, CodecType, InAudioBuf};
 
-use crate::audio::{AudioEngine, Chime, DeviceChoice, PlaybackVolume};
+use crate::audio::{AudioEngine, Chime, DeviceChoice, PlaybackVolume, Spoken, VoiceEncoder};
 use crate::leveler::Leveler;
 use crate::profiler::{self, Category};
 use crate::streaming::Surfaces;
@@ -45,6 +47,11 @@ const BACKOFF_MAX: Duration = Duration::from_secs(15);
 const CALM: Duration = Duration::from_secs(60);
 /// How long the devices stay open after the last server has gone, for a sound still playing.
 const LAST_SOUND: Duration = Duration::from_secs(4);
+/// How old what you said may be when it leaves the microphone's pipeline: 100 ms that the voice
+/// gate keeps from before it opened, some 70 ms in the noise suppression, and what the device had
+/// waiting. A server you unmute while others hear you gets nothing until this has passed. Within
+/// this long of the microphone opening, nothing older is left in there.
+const HINDSIGHT: Duration = Duration::from_millis(200);
 /// What the device still holds once the last sample has been handed to it.
 const SOUND_TAIL: Duration = Duration::from_millis(60);
 
@@ -212,6 +219,28 @@ impl Talker {
     }
 }
 
+/// Your voice on its way to one server.
+struct Speech {
+    encoder: VoiceEncoder,
+    /// The codec and quality the encoder was last given.
+    applied: Option<(CodecType, u8)>,
+    /// Since when you are heard there, with nothing said before then.
+    open: Option<Instant>,
+    /// The server is still owed the empty packet that ends an utterance, as its queue was full.
+    owed: bool,
+}
+
+impl Speech {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            encoder: VoiceEncoder::new()?,
+            applied: None,
+            open: None,
+            owed: false,
+        })
+    }
+}
+
 /// One server's end of the hub.
 struct Line {
     id: u64,
@@ -226,10 +255,109 @@ struct Line {
     codec: Mutex<(CodecType, u8)>,
     /// How much of your voice this server says it is losing, in percent, while it says so.
     loss: Mutex<Option<f32>>,
+    /// Only the hub's thread uses it.
+    speech: Mutex<Speech>,
     voice: mpsc::Sender<Voice>,
 }
 
 impl Line {
+    /// Sets the encoder up for the channel you are in there and for what gets lost on the way.
+    fn adapt(&self, now: Instant) {
+        let codec = *lock(&self.codec);
+        let loss = *lock(&self.loss);
+        let mut speech = lock(&self.speech);
+        if speech.applied != Some(codec) {
+            speech.applied = Some(codec);
+            match speech.encoder.set_codec(codec.0, codec.1) {
+                Ok(ended) => {
+                    tracing::info!(server = self.id, codec = ?codec.0, quality = codec.1, "voice codec");
+                    if ended {
+                        self.deliver(&mut speech, Vec::new());
+                    }
+                }
+                // The devices are fine, whatever the encoder says: opening them again would
+                // only silence everyone for a moment. The last codec that worked stays.
+                Err(error) => {
+                    tracing::warn!(server = self.id, %error, codec = ?codec.0, quality = codec.1, "Voice codec refused");
+                }
+            }
+        }
+        let before = speech.encoder.recovering;
+        if let Err(error) = speech.encoder.set_loss(loss, now) {
+            tracing::debug!(server = self.id, %error, "Voice recovery data refused");
+        }
+        let on = speech.encoder.recovering;
+        if on != before {
+            tracing::info!(server = self.id, on, "voice recovery data");
+        }
+    }
+
+    /// Follows whether you are heard here, which it returns. `capturing` says since when the
+    /// microphone has been sending elsewhere: unless it opened just now, as when you unmute on
+    /// several servers at once, what comes out of it next was said before you unmuted here.
+    fn follow(&self, capturing: Option<Instant>, now: Instant) -> bool {
+        let can_send = self.can_send.load(Ordering::Acquire);
+        let mut speech = lock(&self.speech);
+        if !can_send {
+            speech.open = None;
+            self.finish(&mut speech);
+        } else if speech.open.is_none() {
+            let since = capturing.map_or(Duration::ZERO, |since| now.duration_since(since));
+            let mid_speech = since >= HINDSIGHT;
+            speech.open = Some(if mid_speech { now + HINDSIGHT } else { now });
+        }
+        can_send
+    }
+
+    /// Sends what you said, if you are heard here.
+    fn say(&self, spoken: &Spoken, now: Instant) {
+        let mut speech = lock(&self.speech);
+        match spoken {
+            Spoken::Frame(frame) if speech.open.is_some_and(|open| open <= now) => {
+                match speech.encoder.encode(frame) {
+                    Ok(data) => self.deliver(&mut speech, data),
+                    Err(error) => {
+                        tracing::debug!(server = self.id, %error, "Dropped outgoing voice");
+                    }
+                }
+            }
+            Spoken::Frame(_) => {}
+            Spoken::End => self.finish(&mut speech),
+        }
+    }
+
+    /// Ends the utterance under way, if there is one, so nobody hears you as still talking.
+    fn finish(&self, speech: &mut Speech) {
+        if speech.encoder.end() {
+            self.deliver(speech, Vec::new());
+        }
+    }
+
+    /// Queues a frame for the server. Voice may be dropped under load; the packet ending an
+    /// utterance never is, or everyone there would hear you as still talking.
+    fn deliver(&self, speech: &mut Speech, data: Vec<u8>) {
+        if !self.settle(speech) {
+            return;
+        }
+        let codec = speech.encoder.codec;
+        let end = data.is_empty();
+        if self.voice.try_send(Voice { codec, data }).is_err() && end {
+            speech.owed = true;
+        }
+    }
+
+    /// Sends the end of an utterance the server is owed. False while its queue is still full.
+    fn settle(&self, speech: &mut Speech) -> bool {
+        if speech.owed {
+            let end = Voice {
+                codec: speech.encoder.codec,
+                data: Vec::new(),
+            };
+            speech.owed = self.voice.try_send(end).is_err() && !self.voice.is_closed();
+        }
+        !speech.owed
+    }
+
     fn hear(
         &self,
         id: ClientId,
@@ -270,7 +398,7 @@ struct Device {
     users: usize,
 }
 
-/// Which server is active, and the devices while any server is connected.
+/// Which server is on screen, and the devices while any server is connected.
 #[derive(Default)]
 pub struct AudioHub {
     active: AtomicU64,
@@ -292,7 +420,8 @@ pub struct AudioHub {
 }
 
 impl AudioHub {
-    /// Sends the microphone to this server, or to none.
+    /// Which server the window shows, if any: the one whose streams are heard. Your microphone
+    /// goes to every server you are unmuted on, whatever this says.
     pub fn set_active(&self, id: Option<SessionId>) {
         self.active
             .store(id.map_or(0, |id| id.0), Ordering::Release);
@@ -314,7 +443,7 @@ impl AudioHub {
         }
     }
 
-    /// Whether to listen for you talking while you are muted, on the server on screen.
+    /// Whether to listen for you talking while no server hears you.
     pub fn listen_while_muted(&self, on: bool) {
         self.listen_muted.store(on, Ordering::Release);
     }
@@ -386,8 +515,8 @@ impl AudioHub {
             *device = Some(Device::open(self.clone(), open)?);
         }
         let device = device.as_mut().expect("just opened");
+        let (line, voice) = Line::new(id, self.known.clone())?;
         device.users += 1;
-        let (line, voice) = Line::new(id, self.known.clone());
         lock(&device.shared.lines).push(line.clone());
         Ok(Link {
             hub: self.clone(),
@@ -416,9 +545,12 @@ impl AudioHub {
 }
 
 impl Line {
-    fn new(id: SessionId, known: Arc<Mutex<KnownLevels>>) -> (Arc<Self>, mpsc::Receiver<Voice>) {
+    fn new(
+        id: SessionId,
+        known: Arc<Mutex<KnownLevels>>,
+    ) -> Result<(Arc<Self>, mpsc::Receiver<Voice>)> {
         let (voice, receiver) = mpsc::channel(VOICE_BACKLOG);
-        (
+        Ok((
             Arc::new(Self {
                 id: id.0,
                 incoming: Mutex::new(AudioHandler::new()),
@@ -428,10 +560,11 @@ impl Line {
                 can_send: AtomicBool::new(false),
                 codec: Mutex::new((CodecType::OpusVoice, 7)),
                 loss: Mutex::default(),
+                speech: Mutex::new(Speech::new()?),
                 voice,
             }),
             receiver,
-        )
+        ))
     }
 }
 
@@ -551,10 +684,6 @@ impl Link {
         &self.description
     }
 
-    pub fn is_active(&self) -> bool {
-        self.hub.active() == self.line.id
-    }
-
     /// What's wrong with the devices right now, if anything. Every server shares this.
     pub fn trouble(&self) -> Option<Trouble> {
         lock(&self.shared.trouble).clone()
@@ -562,7 +691,7 @@ impl Link {
 
     /// Where voices play now, or last did while no device works.
     pub fn output(&self) -> Option<DeviceChoice> {
-        self.shared.output.lock().unwrap().clone()
+        lock(&self.shared.output).clone()
     }
 
     pub fn set_can_send(&self, can_send: bool) {
@@ -573,14 +702,14 @@ impl Link {
         self.line.silent.store(silent, Ordering::Release);
     }
 
-    /// The codec to encode with while this server is active.
+    /// The codec to send your voice with on this server.
     pub fn set_codec(&self, codec: CodecType, quality: u8) {
         *lock(&self.line.codec) = (codec, quality);
     }
 
     /// The outgoing loss the server reports, in percent, or `None` when it hasn't lately.
     pub fn set_loss(&self, percent: Option<f32>) {
-        *self.line.loss.lock().unwrap() = percent;
+        *lock(&self.line.loss) = percent;
     }
 
     pub fn receive(&self, packet: InAudioBuf, playback: Playback) {
@@ -604,9 +733,10 @@ impl Link {
         f32::from_bits(self.shared.level.load(Ordering::Relaxed))
     }
 
-    /// Whether your microphone is currently open for this server.
+    /// Whether this server hears you right now.
     pub fn transmitting(&self) -> bool {
-        self.is_active() && self.shared.transmitting.load(Ordering::Relaxed)
+        self.line.can_send.load(Ordering::Acquire)
+            && self.shared.transmitting.load(Ordering::Relaxed)
     }
 
     pub fn buffer_bytes(&self) -> usize {
@@ -636,20 +766,16 @@ struct Core {
     backoff: Duration,
     /// It panicked with no devices open: nothing runs until the next attempt.
     paused: bool,
-    /// The codec the last engine encoded with, for packets owed while there is none.
-    codec: CodecType,
     shared: Arc<Shared>,
     hub: Arc<AudioHub>,
     ptt: Arc<AtomicBool>,
     ptt_gate: crate::transmission::PttGate,
     transmission: crate::transmission::Settings,
     surfaces: Arc<Surfaces>,
-    /// The server the microphone last went to.
-    routed: u64,
-    /// The codec the encoder is set up for.
-    applied: Option<(CodecType, u8)>,
-    /// Servers still owed the empty packet that ends an utterance, because their queue was full.
-    owed: HashSet<u64>,
+    /// The servers you were heard on at the last tick, for the log.
+    routed: Vec<u64>,
+    /// Since when the microphone has been open, if it was at the last tick.
+    capturing: Option<Instant>,
     levels: crate::voice_levels::VoiceLevels,
 }
 
@@ -671,16 +797,14 @@ impl Core {
             opened_at: now,
             backoff: RETRY,
             paused: false,
-            codec: CodecType::OpusVoice,
             shared,
             hub,
             ptt: open.ptt.clone(),
             ptt_gate: crate::transmission::PttGate::default(),
             transmission: open.transmission,
             surfaces: open.surfaces.clone(),
-            routed: 0,
-            applied: None,
-            owed: HashSet::new(),
+            routed: Vec::new(),
+            capturing: None,
             levels: Default::default(),
         }
     }
@@ -844,7 +968,7 @@ impl Core {
                 self.engine = Some(engine);
                 self.opened_at = now;
                 self.next_attempt = now + RETRY;
-                self.shared.output.lock().unwrap().clone_from(&output);
+                lock(&self.shared.output).clone_from(&output);
                 self.set_trouble(stand_in_notice(
                     &self.open,
                     input.as_ref().expect("opened"),
@@ -925,17 +1049,13 @@ impl Core {
         self.reopen(now);
     }
 
-    /// Drops the devices. The server you were talking to is owed the packet that ends an
-    /// utterance, so nobody hears you as still talking.
+    /// Drops the devices, and ends what you were saying on every server that heard it.
     fn close(&mut self) {
-        if let Some(engine) = self.engine.take() {
-            self.codec = engine.codec;
+        self.engine = None;
+        self.capturing = None;
+        for line in lock(&self.shared.lines).iter() {
+            line.finish(&mut lock(&line.speech));
         }
-        if self.routed != 0 {
-            self.owed.insert(self.routed);
-        }
-        self.routed = 0;
-        self.applied = None;
     }
 
     /// While no device works: voices are dropped rather than queued, and nothing is sent.
@@ -944,8 +1064,8 @@ impl Core {
         let lines = lock(&shared.lines);
         for line in lines.iter() {
             *lock(&line.incoming) = AudioHandler::new();
+            line.settle(&mut lock(&line.speech));
         }
-        self.settle_owed(&lines);
         lock(&shared.sounds).clear();
         shared.level.store(0.0_f32.to_bits(), Ordering::Relaxed);
         shared.transmitting.store(false, Ordering::Relaxed);
@@ -959,42 +1079,26 @@ impl Core {
     fn tick(&mut self, now: Instant) -> Result<()> {
         let shared = self.shared.clone();
         let lines = lock(&shared.lines);
-        let find = |id: u64| lines.iter().find(|line| line.id == id);
-        let active = find(self.hub.active());
-        let routed = active.map_or(0, |line| line.id);
-        if self.routed != routed {
-            tracing::info!(from = self.routed, to = routed, "voice routed");
-            let closing = self.engine().end_utterance()?;
-            if let Some(line) = find(self.routed) {
-                for data in closing {
-                    self.deliver(line, data);
-                }
-            }
-            self.routed = routed;
-            self.applied = None;
-        }
-        if let Some(line) = active {
-            let codec = *lock(&line.codec);
-            if self.applied != Some(codec) {
-                // The devices are fine, whatever the encoder says: opening them again would
-                // only silence everyone for a moment. The last codec that worked stays.
-                if let Err(error) = self.engine().set_codec(codec.0, codec.1) {
-                    tracing::warn!(%error, codec = ?codec.0, quality = codec.1, "Voice codec refused");
-                }
-                self.applied = Some(codec);
-            }
-            let loss = *line.loss.lock().unwrap();
-            if let Err(error) = self.engine().set_loss(loss, now) {
-                tracing::debug!(%error, "Voice recovery data refused");
+        let active = self.hub.active();
+        let active = lines.iter().find(|line| line.id == active);
+        let mut routed = Vec::new();
+        for line in lines.iter() {
+            line.adapt(now);
+            if line.follow(self.capturing, now) {
+                routed.push(line.id);
             }
         }
-        let can_send = active.is_some_and(|line| line.can_send.load(Ordering::Acquire));
         let capture = self.ptt_gate.allows(
-            can_send,
+            !routed.is_empty(),
             self.ptt.load(Ordering::Acquire),
             now,
             self.transmission,
         );
+        if self.routed != routed {
+            tracing::info!(servers = ?routed, "voice routed");
+            self.routed = routed;
+        }
+        self.capturing = capture.then(|| self.capturing.unwrap_or(now));
         self.engine().set_capture(capture)?;
         // With push-to-talk, what is said without the key was never meant for anybody here.
         let listen = self.hub.listen_muted.load(Ordering::Acquire)
@@ -1017,7 +1121,7 @@ impl Core {
         engine.levels.on = crate::voice_levels::on();
         let metered = engine.levels.on;
         let lowers = surfaces.lower();
-        let packets = engine.tick(false, |stereo| {
+        let spoken = engine.tick(false, |stereo| {
             let mut talking = false;
             for line in lines
                 .iter()
@@ -1079,67 +1183,22 @@ impl Core {
             queued = queued.max(incoming.queued_packets());
         }
         crate::audio::count_voice(heard, queued);
-        if let Some(line) = active {
-            for data in packets {
-                self.deliver(line, data);
+        for line in lines.iter() {
+            for spoken in &spoken {
+                line.say(spoken, now);
             }
+            line.settle(&mut lock(&line.speech));
         }
-        self.settle_owed(&lines);
         shared
             .level
             .store(self.engine().level().to_bits(), Ordering::Relaxed);
         shared
             .transmitting
-            .store(can_send && self.engine().transmitting(), Ordering::Relaxed);
+            .store(self.engine().transmitting(), Ordering::Relaxed);
         shared
             .buffer_bytes
             .store(self.engine().buffer_bytes(), Ordering::Relaxed);
         Ok(())
-    }
-
-    /// Queues a frame for its server. Voice may be dropped under load; the packet ending an
-    /// utterance never is, or everyone there would hear you as still talking.
-    fn deliver(&mut self, line: &Line, data: Vec<u8>) {
-        let codec = self
-            .engine
-            .as_ref()
-            .map_or(self.codec, |engine| engine.codec);
-        if self.owed.contains(&line.id) {
-            let delivered = line
-                .voice
-                .try_send(Voice {
-                    codec,
-                    data: Vec::new(),
-                })
-                .is_ok();
-            if !delivered && !line.voice.is_closed() {
-                return;
-            }
-            self.owed.remove(&line.id);
-        }
-        let end = data.is_empty();
-        if line.voice.try_send(Voice { codec, data }).is_err() && end {
-            self.owed.insert(line.id);
-        }
-    }
-
-    fn settle_owed(&mut self, lines: &[Arc<Line>]) {
-        let codec = self
-            .engine
-            .as_ref()
-            .map_or(self.codec, |engine| engine.codec);
-        self.owed.retain(|id| {
-            let Some(line) = lines.iter().find(|line| line.id == *id) else {
-                return false;
-            };
-            line.voice
-                .try_send(Voice {
-                    codec,
-                    data: Vec::new(),
-                })
-                .is_err()
-                && !line.voice.is_closed()
-        });
     }
 }
 
@@ -1212,7 +1271,7 @@ mod tests {
 
     impl Rig {
         fn line(&self, id: u64) -> (Arc<Line>, mpsc::Receiver<Voice>) {
-            let (line, voice) = Line::new(SessionId(id), self.hub.known.clone());
+            let (line, voice) = Line::new(SessionId(id), self.hub.known.clone()).unwrap();
             line.silent.store(false, Ordering::Release);
             line.can_send.store(true, Ordering::Release);
             self.shared.lines.lock().unwrap().push(line.clone());
@@ -1225,12 +1284,16 @@ mod tests {
 
         /// One frame of microphone audio arriving, then the hub working through it.
         fn speak(&mut self) {
+            self.speak_at(Instant::now());
+        }
+
+        fn speak_at(&mut self, now: Instant) {
             for sample in 0..FRAME {
                 let at = sample as f32 / RATE as f32;
                 let value = (at * 440.0 * std::f32::consts::TAU).sin() * 0.3;
                 self.core.engine().push_mic(value);
             }
-            self.tick();
+            self.core.tick(now).unwrap();
         }
 
         /// How much was played over this many ticks, with the device draining between them.
@@ -1327,95 +1390,151 @@ mod tests {
         sendable::<Mutex<AudioHandler>>();
     }
 
-    #[test]
-    fn the_microphone_goes_only_to_the_active_server() {
-        let mut rig = rig(crate::transmission::Settings::default());
-        let (_a, mut a) = rig.line(1);
-        let (_b, mut b) = rig.line(2);
-        rig.hub.set_active(Some(SessionId(1)));
-        rig.tick();
-        rig.speak();
-        rig.speak();
-        let to_a = drain(&mut a);
-        assert!(to_a.iter().any(|packet| !packet.is_empty()), "{to_a:?}");
-        assert!(drain(&mut b).is_empty(), "nothing reaches the other server");
-        // No active server, no microphone at all.
-        rig.hub.set_active(None);
-        rig.tick();
-        drain(&mut a);
-        rig.speak();
-        assert!(drain(&mut a).is_empty() && drain(&mut b).is_empty());
+    fn voice_in(packets: &[Vec<u8>]) -> bool {
+        packets.iter().any(|packet| !packet.is_empty())
     }
 
     #[test]
-    fn a_muted_active_server_sends_nothing_even_with_others_able_to() {
+    fn everyone_you_are_unmuted_for_hears_you_whichever_server_is_on_screen() {
+        let mut rig = rig(crate::transmission::Settings::default());
+        let (_a, mut a) = rig.line(1);
+        let (_b, mut b) = rig.line(2);
+        let (muted, mut c) = rig.line(3);
+        muted.can_send.store(false, Ordering::Release);
+        // The one on screen may be the one you are muted on, and there may be none.
+        for shown in [Some(SessionId(1)), Some(SessionId(3)), None] {
+            rig.hub.set_active(shown);
+            rig.speak();
+            rig.speak();
+            let (to_a, to_b) = (drain(&mut a), drain(&mut b));
+            assert!(voice_in(&to_a) && voice_in(&to_b), "{shown:?}");
+            assert_eq!(to_a, to_b, "nothing was interrupted by looking elsewhere");
+            assert!(to_a.iter().all(|packet| !packet.is_empty()));
+            assert!(drain(&mut c).is_empty(), "you are muted there");
+        }
+    }
+
+    #[test]
+    fn muting_one_server_mid_speech_ends_it_there_and_nowhere_else() {
         let mut rig = rig(crate::transmission::Settings::default());
         let (line_a, mut a) = rig.line(1);
         let (_b, mut b) = rig.line(2);
-        rig.hub.set_active(Some(SessionId(1)));
-        line_a.can_send.store(false, Ordering::Release);
-        rig.tick();
         rig.speak();
-        assert!(drain(&mut a).is_empty() && drain(&mut b).is_empty());
+        rig.speak();
+        drain(&mut a);
+        drain(&mut b);
+        line_a.can_send.store(false, Ordering::Release);
+        rig.speak();
+        rig.speak();
+        assert_eq!(drain(&mut a), [Vec::<u8>::new()]);
+        let to_b = drain(&mut b);
+        assert!(voice_in(&to_b) && to_b.iter().all(|packet| !packet.is_empty()));
     }
 
     #[test]
-    fn switching_mid_speech_ends_the_utterance_on_the_old_server_and_starts_fresh_on_the_new() {
+    fn a_server_unmuted_mid_speech_hears_nothing_said_before() {
         let mut rig = rig(crate::transmission::Settings::default());
         let (_a, mut a) = rig.line(1);
-        let (_b, mut b) = rig.line(2);
-        rig.hub.set_active(Some(SessionId(1)));
-        rig.tick();
-        rig.speak();
-        rig.speak();
-        assert!(drain(&mut a).iter().all(|packet| !packet.is_empty()));
+        let (line_b, mut b) = rig.line(2);
+        line_b.can_send.store(false, Ordering::Release);
+        let start = Instant::now() + HINDSIGHT;
+        rig.speak_at(start - HINDSIGHT);
+        rig.speak_at(start - TICK);
+        line_b.can_send.store(true, Ordering::Release);
+        drain(&mut a);
+        for at in [Duration::ZERO, HINDSIGHT / 2, HINDSIGHT - TICK] {
+            rig.speak_at(start + at);
+            assert!(voice_in(&drain(&mut a)));
+            assert!(drain(&mut b).is_empty(), "{at:?}");
+        }
+        rig.speak_at(start + HINDSIGHT);
+        assert!(voice_in(&drain(&mut b)));
+        // Changing over at once is no different: the microphone never closed in between.
+        line_b.can_send.store(false, Ordering::Release);
+        rig.speak_at(start + HINDSIGHT);
+        drain(&mut b);
+        _a.can_send.store(false, Ordering::Release);
+        line_b.can_send.store(true, Ordering::Release);
+        rig.speak_at(start + HINDSIGHT);
+        assert!(drain(&mut b).is_empty());
+        // With everyone muted in between it did, and nothing is left from before.
+        line_b.can_send.store(false, Ordering::Release);
+        rig.speak_at(start + HINDSIGHT);
+        line_b.can_send.store(true, Ordering::Release);
+        rig.speak_at(start + HINDSIGHT);
+        rig.speak_at(start + HINDSIGHT);
+        assert!(voice_in(&drain(&mut b)));
+    }
+
+    #[test]
+    fn servers_unmuted_together_hear_you_from_the_first_word() {
+        let mut rig = rig(crate::transmission::Settings::default());
+        let (line_a, mut a) = rig.line(1);
+        let (line_b, mut b) = rig.line(2);
+        line_a.can_send.store(false, Ordering::Release);
+        line_b.can_send.store(false, Ordering::Release);
+        let start = Instant::now();
+        rig.speak_at(start);
+        // The second server's own thread gets to the same key press a little later.
+        line_a.can_send.store(true, Ordering::Release);
+        rig.speak_at(start + TICK);
+        line_b.can_send.store(true, Ordering::Release);
+        for tick in 2..5 {
+            rig.speak_at(start + tick * TICK);
+        }
+        assert!(voice_in(&drain(&mut a)));
+        assert!(voice_in(&drain(&mut b)), "not held back");
+    }
+
+    #[test]
+    fn a_server_that_hears_you_says_so_and_a_muted_one_does_not() {
+        let mut rig = rig(crate::transmission::Settings::default());
+        let link = |rig: &Rig, line: &Arc<Line>, voice| Link {
+            hub: rig.hub.clone(),
+            shared: rig.shared.clone(),
+            line: line.clone(),
+            voice,
+            description: String::new(),
+        };
+        let (a, voice_a) = rig.line(1);
+        let (b, voice_b) = rig.line(2);
+        let (a, b) = (link(&rig, &a, voice_a), link(&rig, &b, voice_b));
+        b.set_can_send(false);
         rig.hub.set_active(Some(SessionId(2)));
-        rig.tick();
-        assert_eq!(
-            drain(&mut a),
-            [Vec::<u8>::new()],
-            "the end goes to the old server"
-        );
-        assert!(
-            drain(&mut b).is_empty(),
-            "speech before the switch stays behind"
-        );
         rig.speak();
         rig.speak();
-        assert!(drain(&mut a).is_empty());
-        let to_b = drain(&mut b);
-        assert!(to_b.iter().any(|packet| !packet.is_empty()), "{to_b:?}");
-        assert!(to_b.iter().all(|packet| !packet.is_empty()), "{to_b:?}");
+        assert!(a.transmitting() && !b.transmitting());
+        b.set_can_send(true);
+        a.set_can_send(false);
+        rig.speak();
+        assert!(!a.transmitting() && b.transmitting());
     }
 
     #[test]
     fn the_end_of_an_utterance_waits_for_a_full_queue() {
         let mut rig = rig(crate::transmission::Settings::default());
-        let (_a, mut a) = rig.line(1);
-        let (_b, _other) = rig.line(2);
-        rig.hub.set_active(Some(SessionId(1)));
-        rig.tick();
+        let (line, mut a) = rig.line(1);
+        let (_b, mut b) = rig.line(2);
         rig.speak();
         rig.speak();
-        for _ in 0..VOICE_BACKLOG {
-            if _a
-                .voice
-                .try_send(Voice {
-                    codec: CodecType::OpusVoice,
-                    data: vec![1],
-                })
-                .is_err()
-            {
-                break;
-            }
-        }
-        rig.hub.set_active(Some(SessionId(2)));
+        // A connection that has stalled.
+        while line
+            .voice
+            .try_send(Voice {
+                codec: CodecType::OpusVoice,
+                data: vec![1],
+            })
+            .is_ok()
+        {}
+        line.can_send.store(false, Ordering::Release);
         rig.tick();
-        assert!(rig.core.owed.contains(&1));
+        assert!(lock(&line.speech).owed);
         drain(&mut a);
-        rig.tick();
-        assert!(rig.core.owed.is_empty());
+        drain(&mut b);
+        rig.speak();
+        assert!(!lock(&line.speech).owed);
         assert_eq!(drain(&mut a), [Vec::<u8>::new()]);
+        assert!(voice_in(&drain(&mut b)), "the other server never noticed");
     }
 
     #[test]
@@ -1437,29 +1556,25 @@ mod tests {
             assert!(
                 sent.iter()
                     .all(|voice| voice.data.is_empty() || voice.codec == codec),
-                "{:?}",
-                rig.core.engine().codec
+                "{sent:?}"
             );
         }
         // A codec the encoder refuses leaves the last one in use.
         *line.codec.lock().unwrap() = (CodecType::SpeexWideband, 7);
         rig.speak();
-        assert_eq!(rig.core.engine().codec, CodecType::OpusVoice);
+        assert_eq!(lock(&line.speech).encoder.codec, CodecType::OpusVoice);
         assert!(drain(&mut voice).iter().any(|packet| !packet.is_empty()));
     }
 
     #[test]
-    fn packets_lost_on_the_way_to_the_active_server_turn_recovery_data_on() {
+    fn packets_lost_on_the_way_to_a_server_turn_recovery_data_on_there() {
         let mut rig = rig(crate::transmission::Settings::default());
         let (a, _va) = rig.line(1);
         let (b, _vb) = rig.line(2);
-        rig.hub.set_active(Some(SessionId(1)));
-        *b.loss.lock().unwrap() = Some(8.0);
+        *lock(&b.loss) = Some(8.0);
         rig.tick();
-        assert!(!rig.core.engine().recovering, "you don't speak there");
-        *a.loss.lock().unwrap() = Some(8.0);
-        rig.tick();
-        assert!(rig.core.engine().recovering);
+        let recovering = |line: &Line| lock(&line.speech).encoder.recovering;
+        assert!(!recovering(&a) && recovering(&b));
     }
 
     #[test]
@@ -1859,7 +1974,7 @@ mod tests {
     }
 
     #[test]
-    fn push_to_talk_opens_only_for_the_active_server_while_the_key_is_held() {
+    fn push_to_talk_opens_every_unmuted_server_while_the_key_is_held() {
         let mut rig = rig(crate::transmission::Settings {
             mode: crate::transmission::Mode::PushToTalk,
             ptt_release_ms: 0,
@@ -1867,8 +1982,9 @@ mod tests {
         });
         let (_a, mut a) = rig.line(1);
         let (_b, mut b) = rig.line(2);
+        let (muted, mut c) = rig.line(3);
+        muted.can_send.store(false, Ordering::Release);
         rig.hub.set_active(Some(SessionId(2)));
-        rig.tick();
         rig.speak();
         assert!(
             drain(&mut a).is_empty() && drain(&mut b).is_empty(),
@@ -1878,29 +1994,39 @@ mod tests {
         rig.tick();
         rig.speak();
         rig.speak();
-        assert!(
-            !drain(&mut b).is_empty(),
-            "held: the active server hears you"
-        );
-        assert!(drain(&mut a).is_empty());
+        assert!(voice_in(&drain(&mut a)) && voice_in(&drain(&mut b)));
+        rig.core.ptt.store(false, Ordering::Release);
+        rig.tick();
+        rig.speak();
+        // The end, and nothing more.
+        assert_eq!(drain(&mut a), [Vec::<u8>::new()]);
+        assert_eq!(drain(&mut b), [Vec::<u8>::new()]);
+        assert!(drain(&mut c).is_empty());
     }
 
     #[test]
-    fn a_new_server_comes_up_with_the_codec_of_its_channel() {
+    fn each_server_gets_the_codec_of_its_own_channel() {
         let mut rig = rig(crate::transmission::Settings::default());
-        let (a, _va) = rig.line(1);
-        let (b, _vb) = rig.line(2);
-        *a.codec.lock().unwrap() = (CodecType::OpusMusic, 10);
-        *b.codec.lock().unwrap() = (CodecType::OpusVoice, 3);
-        rig.hub.set_active(Some(SessionId(1)));
-        rig.tick();
-        assert_eq!(rig.core.engine().codec, CodecType::OpusMusic);
-        // A background server's codec is not applied until it's active.
-        *b.codec.lock().unwrap() = (CodecType::OpusVoice, 4);
-        rig.tick();
-        assert_eq!(rig.core.engine().codec, CodecType::OpusMusic);
-        rig.hub.set_active(Some(SessionId(2)));
-        rig.tick();
-        assert_eq!(rig.core.engine().codec, CodecType::OpusVoice);
+        let (a, mut va) = rig.line(1);
+        let (b, mut vb) = rig.line(2);
+        *lock(&a.codec) = (CodecType::OpusMusic, 10);
+        *lock(&b.codec) = (CodecType::OpusVoice, 3);
+        rig.speak();
+        rig.speak();
+        let sent = |voice: &mut mpsc::Receiver<Voice>| -> Vec<Voice> {
+            std::iter::from_fn(|| voice.try_recv().ok()).collect()
+        };
+        let (to_a, to_b) = (sent(&mut va), sent(&mut vb));
+        assert!(!to_a.is_empty() && to_a.len() == to_b.len());
+        assert!(to_a.iter().all(|v| v.codec == CodecType::OpusMusic));
+        assert!(to_b.iter().all(|v| v.codec == CodecType::OpusVoice));
+        let size = |sent: &[Voice]| sent.iter().map(|v| v.data.len()).sum::<usize>();
+        assert!(size(&to_a) > size(&to_b), "the higher quality costs more");
+        // You move to a voice channel on one: only what you say there is cut in two.
+        *lock(&a.codec) = (CodecType::OpusVoice, 7);
+        rig.speak();
+        let (to_a, to_b) = (sent(&mut va), sent(&mut vb));
+        assert!(to_a[0].data.is_empty() && to_a.len() > 1);
+        assert!(to_b.iter().all(|v| !v.data.is_empty()));
     }
 }

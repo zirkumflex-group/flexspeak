@@ -19,8 +19,8 @@ use rune::{
 };
 use rune_kit::{Kit, MenuItem, TextInput, context_menu};
 
-use super::home::tile_colour;
 use super::members::thousands;
+use super::rail::person_colour;
 use super::theme::{Theme, motion, radius, shadow, size, ty};
 use super::widgets::{Variant, button, divider, icon_button, meter};
 use super::{ChatToast, dispatch, file_card, icons, notices, send};
@@ -81,7 +81,7 @@ fn avatar(name: &str, size: f32) -> El {
     el().size(size, size)
         .radius(size / 2.0)
         .center()
-        .fill(tile_colour(name))
+        .fill(person_colour(name))
         .child(
             text(chat::initial(name))
                 .font(TextStyle::new((size * 0.42).round(), 650.0))
@@ -2093,17 +2093,7 @@ const EDGE: f32 = 7.0;
 /// What the chat has on the stage's corner: the panel while it is open, otherwise the message
 /// that just arrived. Its place is over the stage, whose contents never move for it.
 pub fn corner(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
-    let (stage_w, stage_h) = cx.layout_size("main-pane").map_or_else(
-        || {
-            let (width, height) = s.window_size;
-            if super::streams::fullscreen(s) {
-                (width, height)
-            } else {
-                (width - size::SIDEBAR, height - size::HEADER)
-            }
-        },
-        |[width, height]| (width, height),
-    );
+    let (stage_w, stage_h) = stage_size(s, cx);
     let wide = width(stage_w);
     if s.chat_options.hidden {
         // The collection has no button of its own: one shows there while something waits.
@@ -2113,13 +2103,7 @@ pub fn corner(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>
                 .flatten()
         });
     }
-    let most = (stage_h - super::streams::chat_top(s)).max(0.0);
-    let tall = s
-        .chat_height
-        .map_or((stage_h * 0.46).clamp(300.0, 560.0), f32::from)
-        .max(LEAST)
-        .min(most)
-        .round();
+    let (tall, most) = height(s, stage_h);
     Some(
         panel(s, t, k, layer)
             .pin(None, None, Some(0.0), Some(0.0))
@@ -2139,6 +2123,39 @@ pub fn corner(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>
             )
             .child(resizer(s, t, tall, most)),
     )
+}
+
+/// How tall the open chat stands on a stage `stage` tall, and the most it could.
+fn height(s: &App, stage: f32) -> (f32, f32) {
+    let most = (stage - super::streams::chat_top(s)).max(0.0);
+    let tall = s
+        .chat_height
+        .map_or((stage * 0.46).clamp(300.0, 560.0), f32::from)
+        .max(LEAST)
+        .min(most)
+        .round();
+    (tall, most)
+}
+
+/// The stage's size, as last laid out.
+fn stage_size(s: &App, cx: &mut Cx<App>) -> (f32, f32) {
+    cx.layout_size("main-pane").map_or_else(
+        || {
+            let (width, height) = s.window_size;
+            if super::streams::fullscreen(s) {
+                (width, height)
+            } else {
+                (width - size::SIDEBAR, height - size::HEADER)
+            }
+        },
+        |[width, height]| (width, height),
+    )
+}
+
+/// The top left corner of the open chat on the stage, whose bottom right corner it fills.
+pub fn place(s: &App, cx: &mut Cx<App>) -> Option<(f32, f32)> {
+    let (across, up) = stage_size(s, cx);
+    (!s.chat_options.hidden).then(|| (across - width(across), up - height(s, up).0))
 }
 
 /// What the open chat takes off the right of a stage `stage` wide, for something about `content`

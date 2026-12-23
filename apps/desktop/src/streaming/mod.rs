@@ -33,7 +33,7 @@ pub use publish_media::sources as share_sources;
 pub use publish_media::still as share_still;
 
 pub(crate) use rtc::Output as MediaEvent;
-pub use session::{Session, ended_as_expected, publisher_said_no};
+pub use session::{Session, connection_ended, ended_as_expected, publisher_said_no};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -307,9 +307,15 @@ pub struct View {
     /// with the small ones leaves the grid as it was.
     grid_order: Vec<String>,
     pub strip: Strip,
-    /// The other streams are tucked away so the one on the stage fills the pane; a tab at its
-    /// foot brings them back.
+    /// The other streams are folded away so the one on the stage fills the pane; the handle at
+    /// the edge they went to brings them back.
     pub others_hidden: bool,
+    /// Streams put away one at a time, by ID, watched or on offer. One you watch plays on; the
+    /// ones still showing share its room.
+    hidden: Vec<String>,
+    /// How the stage was before you went to another server, for as long as its streams are on
+    /// their way back.
+    back_to: Option<Arrangement>,
     /// Codec, resolution and transport details over each picture.
     pub show_stats: bool,
     /// The share dialog is open.
@@ -342,6 +348,8 @@ impl Default for View {
             grid_order: Vec::new(),
             strip: Strip::default(),
             others_hidden: false,
+            hidden: Vec::new(),
+            back_to: None,
             show_stats: false,
             share_open: false,
             volumes: std::collections::HashMap::new(),
@@ -438,9 +446,38 @@ impl View {
     pub fn stage(&self) -> Option<&Watching> {
         match &self.focused {
             Some(id) => self.watching(id),
-            None if self.watching.len() == 1 => self.watching.first(),
-            None => None,
+            None => {
+                let mut shown = self.shown();
+                shown.next().filter(|_| shown.next().is_none())
+            }
         }
+    }
+    /// The watched streams that aren't put away, in the order they are shown.
+    pub fn shown(&self) -> impl Iterator<Item = &Watching> {
+        self.watching
+            .iter()
+            .filter(|watch| !self.is_hidden(&watch.stream.id))
+    }
+    /// Whether this stream, watched or on offer, is put away. While none you watch would show,
+    /// none is: the stage is never empty with something to see.
+    pub fn is_hidden(&self, id: &str) -> bool {
+        let put_away = |id: &str| self.hidden.iter().any(|hidden| hidden == id);
+        put_away(id) && !self.watching.iter().all(|w| put_away(&w.stream.id))
+    }
+    /// Puts one small stream away. The large one stays: it is what the others stand around.
+    pub fn hide(&mut self, id: &str) {
+        let large = self.stage().is_some_and(|large| large.stream.id == id);
+        if !large && !self.hidden.iter().any(|hidden| hidden == id) {
+            self.hidden.push(id.to_owned());
+        }
+    }
+    /// Brings a stream back that was put away.
+    pub fn unhide(&mut self, id: &str) {
+        self.hidden.retain(|hidden| hidden != id);
+    }
+    /// Brings back every stream that was put away.
+    pub fn unhide_all(&mut self) {
+        self.hidden.clear();
     }
     /// Makes a watched stream the large one. From the grid the others line up around it; with
     /// one large already, the two trade places, so nothing else on the stage moves and the same
@@ -449,6 +486,7 @@ impl View {
         if self.watching(id).is_none() || self.focused.as_deref() == Some(id) {
             return;
         }
+        self.unhide(id);
         self.grid = false;
         match self.focused.clone() {
             Some(large) => self.swap(&large, id),
@@ -464,14 +502,20 @@ impl View {
         let last = self.last_focused.as_deref();
         let id = last
             .and_then(|id| self.watching(id))
-            .or_else(|| self.watches().next())
-            .or_else(|| self.watching.first())
+            .filter(|watch| !self.is_hidden(&watch.stream.id))
+            .or_else(|| self.first())
             .map(|watch| watch.stream.id.clone());
         if let Some(id) = id {
             self.focus(&id);
         }
     }
-    /// Back to the grid, with every stream showing and where it was before one was made large.
+    /// The first stream you watch that shows, or your own picture if there is no other.
+    fn first(&self) -> Option<&Watching> {
+        let theirs = self.shown().find(|watch| watch.own.is_none());
+        theirs.or_else(|| self.shown().next())
+    }
+    /// Back to the grid, with every stream where it was before one was made large. One you put
+    /// away stays away.
     pub fn show_grid(&mut self) {
         self.focused = None;
         self.grid = true;
@@ -483,6 +527,18 @@ impl View {
     /// doesn't change the layout. The others come back, since it was this stream they were
     /// hidden for. A stream left alone needs no focus to fill the stage.
     fn keep_one_large(&mut self) {
+        // Those put away are out for good once they are all that is left, not only until the
+        // next one joins.
+        let hidden = |watch: &Watching| self.hidden.contains(&watch.stream.id);
+        if self.watching.iter().all(hidden) {
+            let watching = &self.watching;
+            self.hidden
+                .retain(|id| watching.iter().all(|watch| watch.stream.id != *id));
+        }
+        // The only one you watched, large with no focus of its own.
+        if self.watching.is_empty() {
+            self.others_hidden = false;
+        }
         let Some(id) = self.focused.take() else {
             return;
         };
@@ -492,8 +548,7 @@ impl View {
         }
         self.others_hidden = false;
         if self.watching.len() > 1 {
-            let next = self.watches().next().or_else(|| self.watching.first());
-            self.focused = next.map(|watch| watch.stream.id.clone());
+            self.focused = self.first().map(|watch| watch.stream.id.clone());
         } else {
             self.grid_order.clear();
         }
@@ -505,8 +560,7 @@ impl View {
         if self.grid || self.focused.is_some() || self.watching.len() < 2 {
             return;
         }
-        let large = self.watches().next().or_else(|| self.watching.first());
-        if let Some(id) = large.map(|watch| watch.stream.id.clone()) {
+        if let Some(id) = self.first().map(|watch| watch.stream.id.clone()) {
             self.focus(&id);
         }
         // Hidden before it joined, so the new one would be too.
@@ -547,6 +601,46 @@ impl View {
         }
         // One had the stage to itself then, and others have joined since.
         self.start_small();
+    }
+    /// Keeps the layout for when this server is on screen again and its streams are back:
+    /// those that `comes_back` says are watched again by themselves.
+    pub fn leave(&mut self, comes_back: impl Fn(&Watching) -> bool) {
+        let gone: Vec<_> = self.watches().filter(|watch| !comes_back(watch)).collect();
+        if self.watched() > gone.len() && self.back_to.is_none() {
+            let gone: Vec<_> = gone.iter().map(|watch| watch.stream.id.clone()).collect();
+            let mut layout = self.arrangement();
+            layout.order.retain(|id| !gone.contains(id));
+            self.back_to = Some(layout);
+        }
+    }
+    /// Whether a stream was on the stage as you left it, and is to go back to its place there.
+    pub fn had_a_place(&self, id: &str) -> bool {
+        let back = self.back_to.as_ref();
+        back.is_some_and(|back| back.order.iter().any(|other| other == id))
+    }
+    /// You asked for a stream while the others are folded away: they come back, or it would
+    /// join them out of sight.
+    pub fn unfold(&mut self) {
+        self.others_hidden = false;
+        if let Some(back) = &mut self.back_to {
+            back.others_hidden = false;
+        }
+    }
+    /// The layout from before you went to another server no longer counts: you made a new one,
+    /// or whoever is missing isn't coming back.
+    pub fn settle(&mut self) {
+        self.back_to = None;
+    }
+    /// A stream is back after you went to another server: the stage is laid out as it was, as
+    /// far as its streams are there.
+    fn come_back(&mut self) {
+        let Some(back) = self.back_to.clone() else {
+            return;
+        };
+        if back.order.iter().all(|id| self.watching(id).is_some()) {
+            self.back_to = None;
+        }
+        self.arrange(back);
     }
     /// Trades two watched streams' places. If one was on the stage, the other takes it.
     pub fn swap(&mut self, from: &str, to: &str) {
@@ -812,6 +906,7 @@ impl View {
                     None => {
                         self.watching.push(entry);
                         self.start_small();
+                        self.come_back();
                     }
                 }
                 let surface = self.surfaces.get(slot);
@@ -1755,6 +1850,42 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_put_away_never_leaves_the_stage_empty() {
+        let shown = |view: &View| -> Vec<String> {
+            view.shown().map(|watch| watch.stream.id.clone()).collect()
+        };
+        let mut view = View::default();
+        for (slot, id) in ["a", "b", "c"].into_iter().enumerate() {
+            receiving(&mut view, id, slot);
+        }
+        view.focus("a");
+        view.hide("a");
+        assert_eq!(shown(&view), ["a", "b", "c"], "the large one stays");
+        view.hide("b");
+        assert_eq!(shown(&view), ["a", "c"]);
+        // In the grid too, until one is left, which has the stage to itself.
+        view.show_grid();
+        assert_eq!(shown(&view), ["a", "c"]);
+        view.hide("c");
+        assert_eq!(view.stage().map(|w| w.stream.id.as_str()), Some("a"));
+        view.hide("a");
+        assert_eq!(shown(&view), ["a"]);
+        // The last one showing ends: the others come out, and stay out when one joins.
+        view.forget("a");
+        assert_eq!(shown(&view), ["b", "c"]);
+        receiving(&mut view, "d", 0);
+        assert_eq!(shown(&view), ["b", "c", "d"]);
+        // With one large and one away, its end makes the one that shows large.
+        view.focus("b");
+        view.hide("c");
+        view.forget("b");
+        assert_eq!(view.stage().map(|w| w.stream.id.as_str()), Some("d"));
+        // Making one large that is away shows it.
+        view.focus("c");
+        assert!(!view.is_hidden("c"));
+    }
+
+    #[test]
     fn a_watch_that_broke_off_keeps_its_place_but_not_its_surface() {
         let mut view = View::default();
         let first = receiving(&mut view, "a", 0);
@@ -2036,6 +2167,20 @@ mod tests {
         receiving(&mut view, "d", 0);
         receiving(&mut view, "e", 1);
         assert_eq!(large(&view).as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn the_only_stream_ending_takes_the_fold_with_it() {
+        let mut view = View::default();
+        receiving(&mut view, "a", 0);
+        assert_eq!(view.focused, None, "large without being made so");
+        view.others_hidden = true;
+        view.forget("a");
+        receiving(&mut view, "b", 0);
+        assert!(
+            !view.others_hidden,
+            "nothing was folded away around this one"
+        );
     }
 
     #[test]

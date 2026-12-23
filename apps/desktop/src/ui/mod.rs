@@ -19,6 +19,7 @@ pub mod monster;
 pub mod notices;
 mod onboarding;
 mod opening;
+mod rail;
 mod scenes;
 mod settings;
 mod statistics;
@@ -37,7 +38,7 @@ use tokio::sync::mpsc;
 use crate::{App, Message, Tab, client, shortcuts, usage};
 
 pub use chat::SHOWN as CHAT_LINES;
-pub use streams::fullscreen_allowed;
+pub use streams::{fullscreen_allowed, others};
 pub use theme::Theme;
 
 /// A [`Task::Stream`] job: interim messages go to the callback, the result is the last one.
@@ -186,6 +187,14 @@ pub struct ChatToast {
     pub until: Instant,
 }
 
+/// The notice that people hear you, put up as you connected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicOpen {
+    /// The servers whose people do.
+    pub servers: Vec<crate::hub::SessionId>,
+    pub until: Instant,
+}
+
 /// How long a notice about your microphone stays.
 pub const MIC_NOTICE: Duration = Duration::from_secs(8);
 /// The notice that you're muted comes at most this often,
@@ -213,6 +222,8 @@ pub enum Task {
     Focus(Field),
     /// The system's file picker, for files to send in chat.
     PickFiles,
+    /// The same, for identities TeamSpeak exported.
+    PickIdentityFiles,
     /// The system's save dialog for a file sent in chat, offering its name; the answer comes
     /// back as `Message::ChatDownloadTo`.
     SaveChatFile {
@@ -389,8 +400,10 @@ pub struct UiState {
     pub chat_toast: Option<ChatToast>,
     /// The pointer is over the new message, which keeps it up.
     pub chat_toast_hover: bool,
-    /// The notice that your microphone came on with this server, and when it goes.
-    pub mic_open: Option<(crate::hub::SessionId, Instant)>,
+    /// The notice that your microphone came on with a server.
+    pub mic_open: Option<MicOpen>,
+    /// The rail stays although one server is left, since the other went by itself.
+    pub rail_kept: bool,
     /// The notice that you're muted, put up because you talked, and when it goes.
     pub muted_talk: Option<Instant>,
     /// Until then you may talk while muted without being told.
@@ -441,6 +454,9 @@ pub struct UiState {
     pub stream_hover: Option<String>,
     /// The last click on a stream, which the next one may make a double-click.
     pub tile_click: Option<TileClick>,
+    /// When the handle brought the small streams back, and where on the stage it was pressed,
+    /// for as long as a double-click takes.
+    pub streams_unfolded: Option<(Instant, (f32, f32))>,
     /// The streams fill the screen: `Some` holds how the stage was arranged before, to put it
     /// back after.
     pub fullscreen: Option<crate::streaming::Arrangement>,
@@ -526,10 +542,12 @@ impl Default for UiState {
             chat_back: false,
             chat_strip: ChatStrip::default(),
             chat_opened: None,
+            streams_unfolded: None,
             chat_before: None,
             chat_toast: None,
             chat_toast_hover: false,
             mic_open: None,
+            rail_kept: false,
             muted_talk: None,
             muted_talk_after: None,
             connection_card: HoverList::at_once(),
@@ -590,6 +608,8 @@ pub enum StreamMenu {
     Stream(String),
     /// One you could watch, by its id: a right-click on its box.
     Offer(String),
+    /// Those you put away one by one: the button that counts them.
+    Hidden,
 }
 
 /// What a menu of the live bar in the sidebar belongs to.
@@ -803,7 +823,7 @@ fn sync_fullscreen(s: &mut App, tx: &mut Tx) {
     }
 }
 
-/// Keeps the notification-area icon in step with the server on screen. Cheap when nothing
+/// Keeps the notification-area icon in step with the servers. Cheap when nothing
 /// changed: the icon is redrawn only when its state does.
 fn sync_tray(s: &App) {
     let handle = s.handle.clone();
@@ -857,6 +877,19 @@ fn execute(s: &mut App, tx: &mut Tx, task: Task) {
                         format!("The file picker didn't open: {error}"),
                     ),
                 ),
+            });
+        }
+        Task::PickIdentityFiles => {
+            let options = rune::FileDialogOptions {
+                title: "Import Identities".into(),
+                ..Default::default()
+            };
+            tx.open_files(options, |s: &mut App, picked, tx| match picked {
+                Ok(Some(paths)) => dispatch(s, tx, Message::IdentityFiles(paths)),
+                Ok(None) => {}
+                Err(error) => {
+                    s.identities.note = Some(Err(format!("The file picker didn't open: {error}")));
+                }
             });
         }
         Task::SaveChatFile { token, name } => {
@@ -1029,8 +1062,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         // The quick-share buttons are checked again at once; they weren't while it was away.
         s.ui.next_quick_check = now;
         // It says so for as long as if you had been there.
-        if let Some((_, until)) = &mut s.ui.mic_open {
-            *until = now + MIC_NOTICE;
+        if let Some(open) = &mut s.ui.mic_open {
+            open.until = now + MIC_NOTICE;
         }
     }
     if unseen {
@@ -1100,8 +1133,10 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if !std::mem::replace(&mut s.monster_warmed, true) && !snapping() {
         dispatch(s, tx, Message::MonsterWarm);
     }
-    // Once, at launch. A restart for an update already returns to where you were.
+    // Once, at launch. A restart for an update already returns to where you were, and a run that
+    // only draws into files has no business on a server.
     if !std::mem::replace(&mut s.auto_connect_checked, true)
+        && !headless()
         && !s.resume_started
         && s.onboarding.is_none()
     {
@@ -1142,7 +1177,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if !unseen {
-        changed |= s.ui.mic_open.take_if(|(_, until)| now >= *until).is_some();
+        changed |= s.ui.mic_open.take_if(|open| now >= open.until).is_some();
         changed |= s.ui.muted_talk.take_if(|until| now >= *until).is_some();
     }
     for list in &mut s.ui.chat_lists {
@@ -1197,7 +1232,7 @@ fn on_close(s: &mut App, tx: &mut Tx) {
 fn on_key_capture(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     let talks = cfg!(windows)
         && s.transmission.mode == crate::transmission::Mode::PushToTalk
-        && s.server().connected
+        && s.sessions.iter().any(|session| session.connected)
         && s.key_capture.is_none()
         && !tx.text_focused()
         && s.keybinds.talks(key, tx.physical_key());
@@ -1229,6 +1264,17 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     {
         let size = step_interface_size(s.interface_size, step);
         dispatch(s, tx, Message::InterfaceSize(size));
+        return true;
+    }
+    // Ctrl and a number shows the server on that place of the rail, in full screen too.
+    if s.onboarding.is_none()
+        && s.settings_page.is_none()
+        && let Some(server) = (0..rail::KEYS)
+            .find(|place| key.is_command(char::from(b'1' + *place as u8)))
+            .and_then(|place| rail::at(s, place))
+    {
+        dispatch(s, tx, Message::SwitchServer(server));
+        tx.scroll_into_view_in("rail-scroll", format!("rail-{}", server.0));
         return true;
     }
     // ⌘, opens Settings, as in every Mac app.

@@ -404,8 +404,6 @@ pub struct Processor {
     /// still processed then, as WebRTC's own send path does, so echo cancellation keeps seeing
     /// both directions and has nothing to catch up on when the microphone opens.
     output_muted: bool,
-    /// Blocks still to throw away, because the stages hold sound from before a `clear`.
-    skip: usize,
     /// The stages in order: the high pass, echo cancellation and standard suppression, then
     /// strong suppression, then gain. Echo cancellation sees the unaltered microphone, and the
     /// gain what is left of the noise, which it won't raise a voice against.
@@ -418,10 +416,6 @@ pub struct Processor {
 }
 
 impl Processor {
-    /// Blocks after which nothing of an earlier sound is left in the stages: RNNoise looks back
-    /// 46 ms, for a voice's pitch, and WebRTC's stages in front of it hold some 20 ms.
-    const HELD: usize = 7;
-
     #[cfg(test)]
     pub fn new(settings: Settings) -> Result<Self> {
         Self::starting_at(settings, Gains::UNKNOWN)
@@ -448,7 +442,6 @@ impl Processor {
             reference: None,
             waiting: Some(Instant::now()),
             output_muted: false,
-            skip: 0,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             front: front
                 .then(|| {
@@ -501,13 +494,6 @@ impl Processor {
         self.captured_at = None;
         self.waiting = Some(Instant::now());
         self.realign();
-    }
-
-    /// Clears, and throws away what the stages still hold of the sound before as it comes out:
-    /// nothing said until now is heard from here on.
-    pub fn forget(&mut self) {
-        self.clear();
-        self.skip = Self::HELD;
     }
 
     /// Lets echo cancellation find its timing again, after audio went missing on either side,
@@ -647,10 +633,6 @@ impl Processor {
                     if !self.output_muted {
                         self.gained.add(&before, &block);
                     }
-                }
-                if self.skip > 0 {
-                    self.skip -= 1;
-                    continue;
                 }
                 if let Some(taps) = taps.as_deref_mut() {
                     taps.sent.add(&block);
@@ -1102,43 +1084,6 @@ mod tests {
         assert_eq!(later.start("mic"), 17.0);
         assert_eq!(later.start("headset"), 0.0);
         assert_eq!(later.unsaved(), None);
-    }
-
-    #[test]
-    fn another_server_hears_nothing_said_before_and_the_gain_stays() -> Result<()> {
-        for (gain, suppression, echo) in [
-            (true, Suppression::Strong, true),
-            (true, Suppression::Strong, false),
-            (true, Suppression::Standard, true),
-            (false, Suppression::Standard, false),
-            (false, Suppression::Strong, false),
-        ] {
-            if !AVAILABLE && (gain || echo || !suppression.available()) {
-                continue;
-            }
-            let settings = Settings {
-                automatic_gain: gain,
-                echo_cancellation: echo,
-                ..Settings::default()
-            }
-            .with_suppression(suppression);
-            let mut processor = Processor::new(settings)?;
-            processor.waiting = None;
-            // Up to the middle of a syllable, and part of a block more.
-            let input = voice(510);
-            run(&mut processor, &input[..SAMPLES * 505 + 123])?;
-            let settled = processor.settled_gain();
-            processor.forget();
-            processor.waiting = None;
-            let after = run(&mut processor, &[0.0; SAMPLES * 30])?;
-            assert_eq!(after.len(), SAMPLES * (30 - Processor::HELD));
-            let loudest = after
-                .iter()
-                .fold(0.0_f32, |loudest, x| loudest.max(x.abs()));
-            assert!(loudest < 3e-4, "{loudest} is left of it with {settings:?}");
-            assert_eq!(processor.settled_gain(), settled);
-        }
-        Ok(())
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]

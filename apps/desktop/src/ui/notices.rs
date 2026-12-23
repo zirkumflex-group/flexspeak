@@ -153,10 +153,17 @@ pub fn top(
 
 /// You connected with the microphone on. In the red of what is live, since people hear you.
 fn microphone_on(s: &App, t: &Theme) -> Option<El> {
-    s.ui.mic_open
-        .filter(|(id, _)| s.active == Some(*id) && s.microphone_open())?;
+    let servers = &s.ui.mic_open.as_ref()?.servers;
+    let servers = servers.iter().filter(|id| s.microphone_open(**id));
+    let names: Vec<_> = servers
+        .filter_map(|id| s.session(*id))
+        .map(|session| session.title())
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
     let title = "Your microphone is on";
-    let detail = format!("People on {} can hear you.", s.server().title());
+    let detail = format!("People on {} can hear you.", crate::listed(&names));
     Some(
         card(t, "notice-mic-on", title)
             .child(top(
@@ -187,7 +194,7 @@ fn microphone_on(s: &App, t: &Theme) -> Option<El> {
                         "Mute",
                         Some(&icons::MIC_OFF),
                         Variant::Primary,
-                        Some(Message::Mute),
+                        Some(Message::MicNoticeMute),
                     )),
             ),
     )
@@ -195,8 +202,7 @@ fn microphone_on(s: &App, t: &Theme) -> Option<El> {
 
 /// You talked while muted.
 fn muted_talk(s: &App, t: &Theme) -> Option<El> {
-    s.ui.muted_talk
-        .filter(|_| s.live() && s.server().muted && !s.server().deafened)?;
+    s.ui.muted_talk.filter(|_| !s.mute_key().1)?;
     let title = "You're muted";
     Some(
         card(t, "notice-muted-talk", title)
