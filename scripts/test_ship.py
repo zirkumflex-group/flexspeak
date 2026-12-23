@@ -35,15 +35,15 @@ class PublishTests(unittest.TestCase):
     def test_every_change_says_what_it_publishes(self):
         self.assertIn("Nothing", ship.consequences(["docs/shipping.md"])[0])
         contract = " ".join(ship.consequences(["packages/api/src/lib.rs"]))
-        for part in ("App release", "Backend image", "iPhone app"):
+        for part in ("App release", "Backend image"):
             self.assertIn(part, contract)
 
-    def test_the_iphone_build_runs_for_every_source_it_shares(self):
-        library = (release.ROOT / "apps/ios/rust/src/lib.rs").read_text(encoding="utf-8")
-        shared = re.findall(r'#\[path = "../../../desktop/(src/[^"]+)"\]', library)
-        self.assertGreater(len(shared), 10)
-        for source in shared:
-            self.assertTrue(ship.triggers("ios.yml", [f"apps/desktop/{source}"]), source)
+    def test_the_iphone_build_runs_only_for_the_iphone_app(self):
+        for path in ("apps/ios/project.yml", "apps/ios/rust/src/lib.rs", ".github/workflows/ios.yml"):
+            self.assertTrue(ship.triggers("ios.yml", [path]), path)
+        for path in ("apps/desktop/src/client.rs", "packages/api/src/lib.rs", "vendor/tsclientlib/src/lib.rs",
+                     "Cargo.lock", "apps/ios/HANDOFF.md"):
+            self.assertFalse(ship.triggers("ios.yml", [path]), path)
         workflow = (ship.WORKFLOWS / "ios.yml").read_text(encoding="utf-8")
         lists = re.findall(r"    paths:\n((?:      .+\n)+)", workflow)
         self.assertEqual(len(lists), 2)

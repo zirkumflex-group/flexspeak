@@ -1,63 +1,21 @@
 name: iOS
 
-# The iPhone app (apps/ios). It compiles the desktop app's session sources, so a change to one of
-# those runs this too; a new source shared with it goes on both lists (scripts/test_ship.py
-# checks). Not a required check: macOS runners can queue for minutes, and the app isn't
-# released. Red here means the iPhone app needs a follow-up, not that a merge has to wait.
+# The iPhone app (apps/ios). It runs only when the app's own files change: Mac runners are scarce.
+# The app also compiles the desktop app's session sources, and a change to those doesn't start
+# this, so the next iPhone change may have to catch up with them first. To look sooner, run it by
+# hand from the Actions tab. Not a required check: the app isn't released.
 on:
   pull_request:
     paths:
       - apps/ios/**
+      - '!apps/ios/**.md'
       - .github/workflows/ios.yml
-      # What the app compiles from elsewhere (apps/ios/rust/src/lib.rs and its Cargo.toml).
-      - apps/desktop/src/alerts.rs
-      - apps/desktop/src/audio.rs
-      - apps/desktop/src/audio_processing.rs
-      - apps/desktop/src/backend_api.rs
-      - apps/desktop/src/chat.rs
-      - apps/desktop/src/client.rs
-      - apps/desktop/src/command_flow.rs
-      - apps/desktop/src/connection_charts.rs
-      - apps/desktop/src/hub.rs
-      - apps/desktop/src/leveler.rs
-      - apps/desktop/src/memory.rs
-      - apps/desktop/src/monster.rs
-      - apps/desktop/src/monster/**
-      - apps/desktop/src/network.rs
-      - apps/desktop/src/profiler.rs
-      - apps/desktop/src/streaming/**
-      - apps/desktop/src/transmission.rs
-      - apps/desktop/src/usage.rs
-      - apps/desktop/src/voice_levels.rs
-      - packages/api/**
-      - vendor/**
   push:
     branches: [main]
     paths:
       - apps/ios/**
+      - '!apps/ios/**.md'
       - .github/workflows/ios.yml
-      # What the app compiles from elsewhere (apps/ios/rust/src/lib.rs and its Cargo.toml).
-      - apps/desktop/src/alerts.rs
-      - apps/desktop/src/audio.rs
-      - apps/desktop/src/audio_processing.rs
-      - apps/desktop/src/backend_api.rs
-      - apps/desktop/src/chat.rs
-      - apps/desktop/src/client.rs
-      - apps/desktop/src/command_flow.rs
-      - apps/desktop/src/connection_charts.rs
-      - apps/desktop/src/hub.rs
-      - apps/desktop/src/leveler.rs
-      - apps/desktop/src/memory.rs
-      - apps/desktop/src/monster.rs
-      - apps/desktop/src/monster/**
-      - apps/desktop/src/network.rs
-      - apps/desktop/src/profiler.rs
-      - apps/desktop/src/streaming/**
-      - apps/desktop/src/transmission.rs
-      - apps/desktop/src/usage.rs
-      - apps/desktop/src/voice_levels.rs
-      - packages/api/**
-      - vendor/**
   workflow_dispatch:
 
 permissions:
