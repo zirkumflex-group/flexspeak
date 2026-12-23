@@ -1073,6 +1073,14 @@ fn servers_section(s: &App, t: &Theme, k: &Kit) -> Section {
                         .truncate_fade(),
                 );
             }
+            if let Some(nickname) = server.own_nickname() {
+                names = names.child(
+                    text(format!("Nickname: {nickname}"))
+                        .font(ty::CAPTION)
+                        .color(t.faint)
+                        .truncate_fade(),
+                );
+            }
             if !server.identity.is_empty() {
                 let gone = || "Its identity isn't on this computer".to_owned();
                 let name = s.identities.name(&server.identity);
@@ -1146,7 +1154,7 @@ fn servers_section(s: &App, t: &Theme, k: &Kit) -> Section {
                     server.title(),
                     format!(
                         "server {} {} {} auto connect launch startup password default channel \
-                         icon picture",
+                         icon picture nickname",
                         server.name, server.own_name, server.address
                     ),
                     e,
@@ -1190,6 +1198,17 @@ fn identity_section(s: &App, t: &Theme, k: &Kit) -> Section {
     if let Some(error) = &s.nickname_error {
         control = control.child(super::widgets::error_text(t, error.clone()).key("nickname-error"));
     }
+    // Changing it here does nothing on a server that has one of its own.
+    let own: Vec<_> = s
+        .servers
+        .iter()
+        .filter(|server| server.own_nickname().is_some())
+        .collect();
+    let elsewhere = match own[..] {
+        [] => None,
+        [server] => Some(format!("{} has its own.", server.title())),
+        _ => Some(format!("{} servers have their own.", own.len())),
+    };
     let import = row()
         .gap(size::GAP)
         .child(
@@ -1231,7 +1250,11 @@ fn identity_section(s: &App, t: &Theme, k: &Kit) -> Section {
             form_row(
                 t,
                 "Nickname",
-                (!idle).then_some("Disconnect to change it."),
+                if idle {
+                    elsewhere.as_deref()
+                } else {
+                    Some("Disconnect to change it.")
+                },
                 control,
             ),
         ),
@@ -1471,6 +1494,8 @@ fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let chosen = editor.picture.is_some() || !editor.icon.is_empty();
     let called = [&editor.name, own, &editor.address];
     let called = called.into_iter().find(|name| !name.trim().is_empty());
+    // Its picture leads its name, as in every list: the two are how the server looks here, and
+    // what you are called on it is the field after them.
     let mut looks = row()
         .w_full()
         .gap(size::GAP)
@@ -1481,13 +1506,28 @@ fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 picture,
                 called.unwrap_or_default(),
                 &editor.address,
-                40.0,
-                ty::BODY_STRONG,
+                size::CONTROL,
+                ty::SMALL_STRONG,
             )
             .key("server-icon")
-            .radius(20.0)
-            .mr(4.0)
+            .radius(radius::CONTROL)
             .a11y_hidden(),
+        )
+        .child(
+            field(
+                k,
+                &s.ui.server_name,
+                |s| &mut s.ui.server_name,
+                if own.is_empty() {
+                    "The server's own name"
+                } else {
+                    own
+                },
+                Some(Message::ServerName as fn(String) -> Message),
+                Some(Message::SubmitServer),
+            )
+            .grow(1.0)
+            .min_w(0.0),
         )
         .child(button(
             t,
@@ -1495,24 +1535,21 @@ fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             if editor.reading {
                 "Opening…"
             } else {
-                "Choose Picture…"
+                "Choose Icon…"
             },
             None,
             Variant::Secondary,
             (!editor.reading).then_some(Message::PickServerIcon),
         ));
     if chosen || editor.reading {
-        looks = looks.child(
-            button(
-                t,
-                "clear-server-icon",
-                "Remove",
-                None,
-                Variant::Ghost,
-                Some(Message::ClearServerIcon),
-            )
-            .help("Back to the usual icon"),
-        );
+        looks = looks.child(icon_button(
+            t,
+            "clear-server-icon",
+            &icons::CLOSE,
+            "Back to the usual icon",
+            Variant::Ghost,
+            Some(Message::ClearServerIcon),
+        ));
     }
     const DIALOG: f32 = 440.0;
     const DIALOG_PAD: f32 = 16.0;
@@ -1534,28 +1571,24 @@ fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             ),
         ))
         .child(
-            labelled_field(
-                "Name",
-                true,
-                field(
-                    k,
-                    &s.ui.server_name,
-                    |s| &mut s.ui.server_name,
-                    if own.is_empty() {
-                        "The server's own name"
-                    } else {
-                        own
-                    },
-                    Some(Message::ServerName as fn(String) -> Message),
-                    Some(Message::SubmitServer),
-                ),
-            )
-            .children(
+            labelled_field("Server name", true, looks).children(
                 crate::settings::also_called(&editor.name, own)
                     .map(|own| faint(t, format!("Leave it empty to show “{own}”"))),
             ),
         )
-        .child(labelled_field("Icon", true, looks))
+        .child(labelled_field(
+            "Your nickname",
+            true,
+            field(
+                k,
+                &s.ui.server_nickname,
+                |s| &mut s.ui.server_nickname,
+                // The one you have there while this is empty.
+                s.nickname.trim(),
+                (!in_use).then_some(Message::ServerNickname as fn(String) -> Message),
+                Some(Message::SubmitServer),
+            ),
+        ))
         .child(labelled_field(
             "Password",
             true,

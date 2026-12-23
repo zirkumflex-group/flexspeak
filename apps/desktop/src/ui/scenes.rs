@@ -244,6 +244,9 @@ pub const SCENES: &[Scene] = &[
     ("server-edit-remove", server_edit_remove),
     ("server-edit-identity", server_edit_identity),
     ("server-edit-identities", server_edit_identities),
+    ("server-edit-nickname", server_edit_nickname),
+    ("settings-server-nickname", settings_server_nickname),
+    ("home-server-nickname", home_server_nickname),
     ("server-add-import", server_add_import),
     ("settings-identities", settings_identities),
     ("settings-identities-light", settings_identities_light),
@@ -310,6 +313,7 @@ pub const SCENES: &[Scene] = &[
     ("channel-tree-large", channel_tree_large),
     ("channel-tree-large-open", channel_tree_large_open),
     ("channel-tree-large-light", channel_tree_large_light),
+    ("channel-tree-large-narrowed", channel_tree_large_narrowed),
     ("channel-tree-large-menu", channel_tree_large_menu),
     ("channel-tree-mic-deactivated", channel_tree_mic_deactivated),
     (
@@ -4298,6 +4302,26 @@ fn server_edit_identity(s: &mut App) {
     s.sync_fields();
 }
 
+/// Edit Server for one where you go by another name than usual.
+fn server_edit_nickname(s: &mut App) {
+    server_edit_identity(s);
+    let _ = s.update(crate::Message::ServerNickname("Jan Petersen".into()));
+    s.sync_fields();
+}
+
+/// The saved servers in Settings, one with a nickname and an identity of its own.
+fn settings_server_nickname(s: &mut App) {
+    settings_page(s);
+    identities(s);
+    s.servers[0].nickname = "Jan Petersen".into();
+}
+
+/// The same server on the home screen, whose heading says who you are on the others.
+fn home_server_nickname(s: &mut App) {
+    home(s);
+    s.servers[1].nickname = "Jan Petersen".into();
+}
+
 /// The same with the list open.
 fn server_edit_identities(s: &mut App) {
     server_edit_identity(s);
@@ -4948,14 +4972,16 @@ fn channel_tree_spacer_lobby(s: &mut App) {
     channels.insert(0, rule(102));
 }
 
-/// A big community server beside your own: some sixty channels in sections, a handful with people
-/// in them. Each section leaves out the rest and says how many.
+/// A big community server beside your own: over a hundred channels under labels, parted by lines
+/// and empty spacers, and a handful with people in them. The offices, the police and the VIPs are
+/// closed to you.
 fn channel_tree_large(s: &mut App) {
     connected(s);
     s.server_mut().muted = false;
     let id = add_session(s, "", "ts.lyl.gg");
     let mut next = 1;
     let mut channels: Vec<client::Channel> = Vec::new();
+    let mut label = 0;
     let mut add = |name: String, visible: bool, people: &[&str]| {
         let members = people
             .iter()
@@ -4969,12 +4995,23 @@ fn channel_tree_large(s: &mut App) {
                     *name == "Kofi",
                 )
             });
+        // Everything under a label is in it.
+        let spacer = name.starts_with('[') && name.contains("spacer");
+        if spacer {
+            label = u64::from(next);
+        }
         channels.push(client::Channel {
             id: u64::from(next),
             name,
+            parent: if spacer { 0 } else { label },
+            depth: usize::from(!spacer),
             members: members.collect(),
             members_visible: visible,
-            join_access: client::JoinAccess::Allowed,
+            join_access: if visible {
+                client::JoinAccess::Allowed
+            } else {
+                client::JoinAccess::Denied
+            },
             ..client::Channel::default()
         });
         next += 1;
@@ -5019,6 +5056,40 @@ fn channel_tree_large(s: &mut App) {
     for number in 1..=16 {
         add(format!("Faction {number}"), true, &[]);
     }
+    add("[spacer11]".into(), true, &[]);
+    add("[cspacer12]Diplomacy".into(), true, &[]);
+    for (number, seats) in [(1, 2), (2, 2), (3, 4)] {
+        let people: &[&str] = if number == 1 { &["Lena"] } else { &[] };
+        add(format!("Talk {number} - [{seats} seats]"), true, people);
+    }
+    add("[*spacer13]_".into(), true, &[]);
+    add("[cspacer14]Rules".into(), true, &[]);
+    add("[*spacer15]- ".into(), true, &[]);
+    add("[cspacer16]Events".into(), true, &[]);
+    for name in ["Stage", "Backstage", "Quiz night", "Cinema"] {
+        add(name.into(), true, &[]);
+    }
+    for number in 1..=4 {
+        add(format!("Team {number}"), true, &[]);
+    }
+    add("[*spacer17]_".into(), true, &[]);
+    add("[cspacer18]━━ VIP ━━".into(), true, &[]);
+    for number in 1..=4 {
+        add(format!("VIP {number}"), false, &[]);
+    }
+    add("[cspacer19]Streamers".into(), true, &[]);
+    for name in ["Live", "Recording", "Break"] {
+        add(name.into(), true, &[]);
+    }
+    add("[*spacer20]_".into(), true, &[]);
+    add("[cspacer21]Police command".into(), true, &[]);
+    for number in 1..=13 {
+        add(format!("Patrol {number:02}"), false, &[]);
+    }
+    add("[cspacer22]Police liaison".into(), true, &[]);
+    for number in 1..=5 {
+        add(format!("Interview {number}"), true, &[]);
+    }
     let session = s.session_mut(id).expect("just added");
     session.connected = true;
     session.muted = true;
@@ -5032,10 +5103,19 @@ fn channel_tree_large(s: &mut App) {
     let _ = s.update(crate::Message::SwitchServer(id));
 }
 
-/// The same with the lounges opened.
+/// The same with the offices opened, which you can't join, and the lounges closed.
 fn channel_tree_large_open(s: &mut App) {
     channel_tree_large(s);
+    let _ = s.update(crate::Message::ToggleSection(4));
     let _ = s.update(crate::Message::ToggleSection(13));
+}
+
+/// A large server where you see only your own channel's people: nothing is folded away, since
+/// nothing says which of the others are empty.
+fn channel_tree_large_narrowed(s: &mut App) {
+    channel_tree_large(s);
+    s.subscribe_all
+        .store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn channel_tree_large_light(s: &mut App) {
@@ -8518,38 +8598,61 @@ mod tests {
         assert_eq!(rt.state.ui.member_menu.map(|(open, _)| open), Some(1));
     }
 
+    /// The empty channels you can join are there from the start, a run of them as numbers, and
+    /// one click on any joins it. Those you can't join wait behind their label.
     #[test]
-    fn a_large_servers_label_shows_its_empty_channels_on_a_click() {
-        let mut rt = runtime(channel_tree_large, (900.0, 790.0));
+    fn a_large_servers_empty_channels_are_a_click_from_joined() {
+        let mut rt = runtime(channel_tree_large, (900.0, 1390.0));
         settle(&mut rt);
-        // The lounges: those with people show, the others wait behind the label.
-        for (channel, shown) in [(14, false), (15, true), (16, false), (18, true)] {
-            let found = rt.find(&format!("channel-{channel}/name")).is_some();
-            assert_eq!(found, shown, "channel {channel}");
-        }
+        let there = |rt: &Runtime<App>, id: u64| rt.find(&format!("channel-{id}/name")).is_some();
+        // Lounges 1 to 4, the second with people in it.
+        assert!((14..18).all(|lounge| there(&rt, lounge)));
         assert!(rt.find("channel-2/members/member-20").is_some(), "you");
-        click(&mut rt, "channel-13/name");
-        assert!(rt.find("channel-14/name").is_some());
-        assert_eq!(rt.state.server().expected_channel, None, "it joins nothing");
-        assert!(
-            rt.find("channel-5/name").is_none(),
-            "the others stay closed"
-        );
-        click(&mut rt, "channel-13/name");
-        assert!(rt.find("channel-14/name").is_none());
-
-        // All of them at once, from the servers' menu.
-        let _ = rt.state.update(crate::Message::ShowEmptyChannels(true));
+        assert!(there(&rt, 4) && !there(&rt, 5), "the offices are closed");
+        // Lounges 1 and 3 are numbers on one line, under the room with people.
+        let at = |rt: &Runtime<App>, id: u64| rt.find(&format!("channel-{id}/name")).unwrap();
+        let (one, three, two) = (at(&rt, 14), at(&rt, 16), at(&rt, 15));
+        assert!(one.1 == three.1 && one.0 < three.0 && two.1 < one.1);
+        right_click(&mut rt, "channel-16/name");
+        assert_eq!(rt.state.ui.channel_menu.map(|(id, _)| id), Some(16));
+        rt.state.ui.channel_menu = None;
         rt.invalidate();
         settle(&mut rt);
-        assert!(rt.find("channel-5/name").is_some() && rt.find("channel-14/name").is_some());
+        click(&mut rt, "channel-16/name");
+        assert_eq!(rt.state.server().expected_channel, Some(16));
+    }
+
+    #[test]
+    fn a_large_servers_label_opens_and_closes_its_section() {
+        let mut rt = runtime(channel_tree_large, (900.0, 1390.0));
+        settle(&mut rt);
+        let there = |rt: &Runtime<App>, id: u64| rt.find(&format!("channel-{id}/name")).is_some();
+        click(&mut rt, "channel-13/name");
+        assert!(!there(&rt, 14) && there(&rt, 15), "people always show");
+        assert!(there(&rt, 22), "the others stay open");
+        assert_eq!(rt.state.server().expected_channel, None, "it joins nothing");
+        click(&mut rt, "channel-13/name");
+        assert!(there(&rt, 14));
+        click(&mut rt, "channel-4/name");
+        assert!(there(&rt, 5), "also those you can't join");
+
+        // All of them at once, from the servers' menu.
+        let _ = rt.state.update(crate::Message::ShowEmptyChannels(false));
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(!there(&rt, 5) && !there(&rt, 14));
         // That holds for a channel that empties later, too.
         for channel in &mut rt.state.server_mut().state.channels {
             channel.members.retain(|member| member.is_self);
         }
         rt.invalidate();
         settle(&mut rt);
-        assert!(rt.find("channel-15/name").is_some());
+        assert!(!there(&rt, 15));
+        // Back to how it starts: the offices, which you can't join, stay closed.
+        let _ = rt.state.update(crate::Message::ShowEmptyChannels(true));
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(there(&rt, 14) && !there(&rt, 5));
         // Seeing only your own channel's people, nothing says which are empty: none is left out.
         let _ = rt.state.update(crate::Message::ShowEmptyChannels(false));
         rt.state
@@ -8963,6 +9066,32 @@ mod tests {
         click(&mut rt, "submit-server");
         assert_eq!(rt.state.servers[0].identity, "b".repeat(40));
         assert!(rt.state.servers[1].identity.is_empty());
+    }
+
+    /// The dialog tells the server's name from yours, and keeps each where it belongs.
+    #[test]
+    fn a_server_gets_a_nickname_of_its_own_in_its_dialog() {
+        let mut rt = runtime(server_edit, (760.0, 560.0));
+        settle(&mut rt);
+        assert_eq!(rt.state.ui.server_name.text, "Friday Squad");
+        assert_eq!(rt.state.ui.server_nickname.text, "");
+        let _ = rt.state.update(crate::Message::ServerNickname("Jo".into()));
+        rt.state.sync_fields();
+        rt.invalidate();
+        settle(&mut rt);
+        click(&mut rt, "submit-server");
+        assert!(rt.state.server_editor.is_some(), "too short for a server");
+        let _ = rt
+            .state
+            .update(crate::Message::ServerNickname(" Jan P ".into()));
+        rt.invalidate();
+        settle(&mut rt);
+        click(&mut rt, "submit-server");
+        assert!(rt.state.server_editor.is_none());
+        let server = &rt.state.servers[1];
+        assert_eq!(server.own_nickname(), Some("Jan P"));
+        assert_eq!(server.name, "Friday Squad");
+        assert_eq!(rt.state.nickname, "Jan", "the others keep the usual one");
     }
 
     /// An identity a saved server connects with can't be removed from under it.

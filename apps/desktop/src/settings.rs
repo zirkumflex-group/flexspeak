@@ -121,10 +121,13 @@ pub struct Settings {
     /// The channels folded away in the tree, by server address, as they were left.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub collapsed_channels: BTreeMap<String, BTreeSet<u64>>,
-    /// The sections of a large server's tree that show their empty channels too, by server
-    /// address and the spacer that heads each.
+    /// The sections of a large server's tree opened by hand, so they show their empty channels
+    /// too, by server address and the spacer that heads each.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub open_sections: BTreeMap<String, BTreeSet<u64>>,
+    /// Those closed by hand. The rest are as `crate::ui::sections` has them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub closed_sections: BTreeMap<String, BTreeSet<u64>>,
     /// Settings > Chat. Saved straight away when changed.
     #[serde(skip_serializing_if = "Chat::is_default")]
     pub chat: Chat,
@@ -393,6 +396,9 @@ pub struct Server {
     /// Stays on this computer, as the identity does.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub identity: String,
+    /// What you are called there; empty for the nickname you have everywhere.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub nickname: String,
     /// What the server called itself when you were last on it, to know it by while you aren't.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub own_name: String,
@@ -431,9 +437,15 @@ impl Server {
             password: String::new(),
             default_channel: None,
             identity: String::new(),
+            nickname: String::new(),
             own_name: String::new(),
             icon: String::new(),
         }
+    }
+
+    /// The nickname that is this server's alone, if it has one.
+    pub fn own_nickname(&self) -> Option<&str> {
+        Some(self.nickname.trim()).filter(|nickname| !nickname.is_empty())
     }
 
     /// The name you gave it, else what it calls itself, else its address.
@@ -765,6 +777,10 @@ pub struct SyncedServer {
     pub auto_connect: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_channel: Option<DefaultChannel>,
+    /// Your nickname there, empty for the usual one. `None` is a version of the app that doesn't
+    /// know of it, which says nothing about the one a computer has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
 }
 
 /// Reads a value that may be from another version of the app: one that doesn't fit is
@@ -793,6 +809,7 @@ impl Synced {
                         address: server.address.clone(),
                         auto_connect: server.auto_connect,
                         default_channel: server.default_channel.clone(),
+                        nickname: Some(server.nickname.clone()),
                     })
                     .collect(),
             ),
@@ -882,6 +899,15 @@ impl Synced {
                     let password = same.map(|n| here[n].password.clone()).unwrap_or_default();
                     let identity = was.map_or_else(|| usual.clone(), |n| here[n].identity.clone());
                     let icon = was.map(|n| here[n].icon.clone()).unwrap_or_default();
+                    let nickname = server
+                        .nickname
+                        .map(|nickname| nickname.trim().to_owned())
+                        .filter(|nickname| {
+                            nickname.is_empty()
+                                || crate::onboarding::nickname_problem(nickname).is_none()
+                        })
+                        .or_else(|| was.map(|n| here[n].nickname.clone()))
+                        .unwrap_or_default();
                     // What another address calls itself isn't known yet.
                     let own_name = same.map(|n| here[n].own_name.clone()).unwrap_or_default();
                     Server {
@@ -891,6 +917,7 @@ impl Synced {
                         auto_connect: server.auto_connect,
                         default_channel: server.default_channel,
                         identity,
+                        nickname,
                         own_name,
                         icon,
                     }
@@ -1019,6 +1046,7 @@ impl Default for Settings {
             chat_height: None,
             collapsed_channels: BTreeMap::new(),
             open_sections: BTreeMap::new(),
+            closed_sections: BTreeMap::new(),
             auto_download_updates: true,
             share_after_update: true,
             appearance: Appearance::default(),
@@ -1299,6 +1327,7 @@ mod tests {
             "chat_height": 400,
             "collapsed_channels": {"voice.example": [1, 2]},
             "open_sections": {"voice.example": [3]},
+            "closed_sections": {"voice.example": [5]},
             "chat": {
                 "layout": "feed", "hidden": true, "popups": false, "popups_private_only": true,
                 "hide_while_watching": true, "tab_bar": "grouped", "history": false,
@@ -1644,6 +1673,7 @@ mod tests {
                         name: "Raid night".into(),
                     }),
                     identity: "ab".repeat(20),
+                    nickname: "Sammy".into(),
                     own_name: "The Friends' Place".into(),
                     icon: "ab12.png".into(),
                 },
@@ -1710,6 +1740,7 @@ mod tests {
         assert_eq!(onto.servers.len(), 2);
         assert!(onto.servers[0].auto_connect);
         assert_eq!(onto.servers[0].name, "Friends");
+        assert_eq!(onto.servers[0].nickname, "Sammy");
         assert!(Synced::read(&json).matches(&onto));
     }
 
@@ -1740,6 +1771,7 @@ mod tests {
                     address: "voice.example".into(),
                     auto_connect: false,
                     default_channel: None,
+                    nickname: None,
                 },
                 SyncedServer {
                     address: "new.example".into(),
@@ -1758,6 +1790,34 @@ mod tests {
         );
         assert_eq!(here.servers[0].name, "Renamed");
         assert_eq!(here.servers[1].password, "");
+    }
+
+    /// A version of the app from before nicknames for one server sends its list without them.
+    #[test]
+    fn a_servers_nickname_travels_and_an_older_version_doesnt_clear_it() {
+        let nickname_after = |sent: Option<&str>| {
+            let mut here = Settings {
+                servers: vec![Server {
+                    nickname: "Sammy".into(),
+                    ..Server::new("voice.example")
+                }],
+                ..Settings::default()
+            };
+            let fetched = Synced {
+                servers: Some(vec![SyncedServer {
+                    address: "voice.example".into(),
+                    nickname: sent.map(str::to_owned),
+                    ..SyncedServer::default()
+                }]),
+                ..Synced::default()
+            };
+            fetched.apply(&mut here);
+            here.servers.remove(0).nickname
+        };
+        assert_eq!(nickname_after(Some(" Robin ")), "Robin");
+        assert_eq!(nickname_after(Some("")), "", "back to the usual one");
+        assert_eq!(nickname_after(None), "Sammy");
+        assert_eq!(nickname_after(Some("x")), "Sammy", "no server takes it");
     }
 
     #[test]
@@ -1859,6 +1919,7 @@ mod tests {
             share_viewers_open: true,
             collapsed_channels: BTreeMap::from([("voice.example".into(), BTreeSet::from([4]))]),
             open_sections: BTreeMap::from([("voice.example".into(), BTreeSet::from([5]))]),
+            closed_sections: BTreeMap::from([("voice.example".into(), BTreeSet::from([6]))]),
             streaming: Streaming {
                 hardware_av1: true,
                 fast_capture: false,
@@ -1881,6 +1942,7 @@ mod tests {
             "share_viewers",
             "collapsed",
             "open_sections",
+            "closed_sections",
             "own_name",
             "icon",
             "streaming",
@@ -1907,6 +1969,7 @@ mod tests {
         assert!(here.share_viewers_open);
         assert_eq!(here.collapsed_channels, before.collapsed_channels);
         assert_eq!(here.open_sections, before.open_sections);
+        assert_eq!(here.closed_sections, before.closed_sections);
         assert_eq!(here.streaming, before.streaming);
         assert!(here.skip_install_prompt);
         assert_eq!(here.backend_session, before.backend_session);
