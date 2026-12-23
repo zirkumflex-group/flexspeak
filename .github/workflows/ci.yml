@@ -139,10 +139,10 @@ jobs:
           GIT_HTTP_LOW_SPEED_LIMIT: '1000'
           GIT_HTTP_LOW_SPEED_TIME: '60'
         run: cargo fetch --locked
-      - working-directory: ${{ env.DEV_DRIVE_WORKSPACE || github.workspace }}
-        run: cargo clippy --locked -p flexspeak -p flexspeak-api --all-targets -- -D warnings
-      - working-directory: ${{ env.DEV_DRIVE_WORKSPACE || github.workspace }}
-        run: cargo test --locked -p flexspeak -p flexspeak-api
+      # `cargo test`, and Clippy as soon as the tests are built and only run.
+      - name: Tests and Clippy
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE || github.workspace }}
+        run: python scripts/ship.py app
 
   # The one status check main requires: its name stays the same whichever platforms are on.
   passed:

@@ -1,7 +1,11 @@
 import contextlib
 import io
 import json
+from pathlib import Path
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -92,7 +96,54 @@ class CheckTests(unittest.TestCase):
         for name, _, commands in heavy:
             workflow = (ship.WORKFLOWS / workflows[name]).read_text(encoding="utf-8")
             for command in commands:
+                command = ["python" if part == sys.executable else part for part in command]
                 self.assertIn(f"run: {' '.join(command)}\n", workflow)
+
+
+class AppTests(unittest.TestCase):
+    """Clippy runs beside the tests, and neither hides the other's failure."""
+
+    def run_app(self, tests, clippy):
+        """Runs Python code in place of the two commands. Gives what was printed and how it ended."""
+        python = [sys.executable, "-c"]
+        code = f"import ship; ship.APP_TEST = {[*python, tests]!r}; ship.APP_LINT = {[*python, clippy]!r}; ship.app(None)"
+        done = subprocess.run([*python, code], cwd=ship.ROOT / "scripts", capture_output=True, text=True, timeout=60)
+        return done.stdout, done.stderr.strip(), done.returncode
+
+    def test_clippy_starts_when_the_tests_run_and_not_before(self):
+        with tempfile.TemporaryDirectory() as directory:
+            built, linted = (Path(directory, name).as_posix() for name in ("built", "linted"))
+            printed, _, code = self.run_app(
+                f"""if 1:
+                import pathlib, time
+                print("   Compiling flexspeak", flush=True)
+                time.sleep(0.5)
+                pathlib.Path({built!r}).touch()
+                print("\x1b[1m     Running\x1b[0m unittests src/main.rs", flush=True)
+                while not pathlib.Path({linted!r}).exists(): time.sleep(0.02)
+                print("test result: ok")""",
+                f"""if 1:
+                import pathlib
+                assert pathlib.Path({built!r}).exists(), "too early"
+                pathlib.Path({linted!r}).touch()
+                print("no warnings")""")
+        self.assertEqual(code, 0, printed)
+        self.assertLess(printed.index("test result: ok"), printed.index("no warnings"))
+
+    def test_either_failing_fails_and_both_are_shown(self):
+        fine, broken = "print('Running unittests; fine')", "print('broken'); raise SystemExit(101)"
+        for tests, clippy, said in ((broken, fine, "The tests failed."), (fine, broken, "Clippy failed."),
+                                    (broken, broken, "Clippy and The tests failed.")):
+            printed, error, code = self.run_app(tests, clippy)
+            self.assertEqual((error, code), (said, 1))
+            self.assertIn("broken", printed)
+            self.assertEqual("fine" in printed, fine in (tests, clippy))
+
+    def test_a_clippy_that_passed_leaves_the_failed_test_in_sight(self):
+        printed, _, code = self.run_app("print('Running unittests; a test broke'); raise SystemExit(101)",
+                                        "print('Checking a crate\\n' * 600 + 'Finished')")
+        self.assertEqual(code, 1)
+        self.assertEqual(printed.split("\n")[-5:], ["Running unittests; a test broke", "", "Clippy:", "Finished", ""])
 
 
 class PassedAlreadyTests(unittest.TestCase):

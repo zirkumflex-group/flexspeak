@@ -6,8 +6,8 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use super::fluid::Vec3;
 use super::walkout::{STEP, Walkout};
+use flexspeak_fluid::Vec3;
 
 /// How far ahead of the frame the drink is worked out, so that a slow step isn't seen.
 const AHEAD: f32 = 3.0 * STEP;

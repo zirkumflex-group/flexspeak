@@ -660,14 +660,13 @@ mod tests {
     fn every_line_is_heard_and_sounds_unlike_the_others() {
         let level =
             |part: &[f32]| (part.iter().map(|s| s * s).sum::<f32>() / part.len() as f32).sqrt();
-        for flavour in LINES {
-            let own = sound(flavour, Rarity::Rare, false);
+        let sounds = LINES.map(|flavour| (flavour, sound(flavour, Rarity::Rare, false)));
+        for (flavour, own) in &sounds {
             let poured = level(&own[..ms(COLOUR_MS)]);
             assert!(poured > 0.004, "{flavour} pours silently: {poured}");
             let burst = ms(Beat::Burst.begins(Rarity::Rare));
             assert!(level(&own[burst..burst + ms(200)]) > poured, "{flavour}");
-            for other in LINES.into_iter().filter(|other| *other != flavour) {
-                let other = sound(other, Rarity::Rare, false);
+            for (_, other) in sounds.iter().filter(|(other, _)| other != flavour) {
                 assert!(own[..ms(COLOUR_MS)] != other[..ms(COLOUR_MS)]);
             }
         }

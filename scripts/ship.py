@@ -30,6 +30,10 @@ APP = ("apps/desktop/", "packages/api/", "vendor/", ".cargo/", "Cargo.toml", "Ca
 BACKEND = ("packages/backend/", "packages/api/", ".cargo/", "rust-toolchain.toml")
 MIRROR = ("infra/mirror/", ".cargo/", "rust-toolchain.toml")
 
+CRATES = ["--locked", "-p", "flexspeak", "-p", "flexspeak-api", "-p", "flexspeak-fluid"]
+APP_LINT = ["cargo", "clippy", *CRATES, "--all-targets", "--", "-D", "warnings"]
+APP_TEST = ["cargo", "test", *CRATES]
+
 
 def output(*args, **kwargs):
     done = subprocess.run([str(arg) for arg in args], cwd=ROOT, capture_output=True,
@@ -124,9 +128,7 @@ def checks(files):
     if touches(files, (*APP, "apps/ios/rust/")):
         quick.append(("format", ".", [["cargo", "fmt", "--check"]]))
     if touches(files, APP):
-        crates = ["--locked", "-p", "flexspeak", "-p", "flexspeak-api"]
-        heavy.append(("app", ".", [["cargo", "clippy", *crates, "--all-targets", "--", "-D", "warnings"],
-                                   ["cargo", "test", *crates]]))
+        heavy.append(("app", ".", [[sys.executable, "scripts/ship.py", "app"]]))
     for name, parts, folder, scope in (("backend", BACKEND, "packages/backend", ["--all"]),
                                        ("mirror", MIRROR, "infra/mirror", [])):
         if touches(files, parts) and not (name == "mirror" and os.name == "nt"):  # Linux only; CI has it
@@ -134,6 +136,32 @@ def checks(files):
             heavy.append((name, folder, [["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"],
                                          ["cargo", "test", "--locked"]]))
     return quick, heavy
+
+
+def app(_options):
+    """The app's tests, with Clippy beside them (ci.yml). Cargo compiles for one command at a time
+    in a folder, so Clippy starts once the tests are built and run, and Cargo is free again: before
+    that, one would only wait for the other. Both run to the end, whatever the other says. A Clippy
+    that found nothing gets one line, so that failed tests stay at the end, where `check` looks."""
+    with tempfile.TemporaryFile() as report:
+        def lint():
+            return subprocess.Popen(APP_LINT, cwd=ROOT, stdout=report, stderr=subprocess.STDOUT)
+
+        clippy = None
+        tests = subprocess.Popen(APP_TEST, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        for line in tests.stdout:
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+            if clippy is None and re.search(rb"Running\b.*\bunittests\b", line):
+                clippy = lint()
+        clippy = clippy or lint()  # the tests didn't compile
+        failed = [name for name, process in (("Clippy", clippy), ("The tests", tests)) if process.wait()]
+        report.seek(0)
+        said = report.read().splitlines(keepends=True)
+        sys.stdout.buffer.write(b"\nClippy:\n" + b"".join(said if clippy.returncode else said[-1:]))
+        sys.stdout.buffer.flush()
+    if failed:
+        sys.exit(f"{' and '.join(failed)} failed.")
 
 
 def run_check(check):
@@ -355,6 +383,7 @@ def main():
 
     command("check", check, "Run CI's checks for the parts this branch changes.").add_argument(
         "--again", action="store_true", help="also when these files already passed")
+    command("app", app, "Run the app's tests, with Clippy beside them (CI, and part of check).")
     command("plan", plan, "Say what merging this branch, or a pull request, publishes.").add_argument(
         "number", nargs="?")
     pictures = command("shots", shots, "Upload screenshots and print the description's section for them.")

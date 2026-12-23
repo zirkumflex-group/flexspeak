@@ -9,12 +9,12 @@ use std::f32::consts::{PI, TAU};
 use rune_fx::rgb;
 
 use super::super::monster::cards::LARGE_CARD;
-use super::fluid::{Dice, Fluid, Particle, Place, State, Vec3, swirl};
 use super::forming::{card_points, give_places, lies, pull, run};
 use super::letters::{Letters, lay_out};
 use super::pours::Pouring;
 use crate::monster::clues::{COLOUR_MS, Pour, drop_lands, hoops};
 use crate::monster::{self, Beat, FLAVOURS, Rarity, Reveal};
+use flexspeak_fluid::{Dice, Fluid, Particle, Place, State, Vec3, swirl};
 
 /// Points a millimetre takes at the depth of the card: the can is a little smaller than life.
 pub const POINTS_PER_MM: f32 = 1.733;
@@ -223,7 +223,7 @@ impl Walkout {
             first: reveal.first,
             pouring: Pouring::new(Pour::of(flavour.line), drink, half),
             fluid: Fluid::default(),
-            dice: Dice::new(),
+            dice: Dice::default(),
             time,
             coloured: seconds(COLOUR_MS),
             hoops: hoops(rarity).iter().map(|ms| seconds(*ms)).collect(),

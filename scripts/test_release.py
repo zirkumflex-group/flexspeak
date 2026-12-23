@@ -6,8 +6,10 @@ import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
+import zipfile
 
 import release
+import ship
 
 
 class ChangelogTests(unittest.TestCase):
@@ -137,6 +139,21 @@ class HomebrewReleaseTests(unittest.TestCase):
         for line in sums:
             digest, name = line.split("  ")
             self.assertEqual(digest, release.sha256(self.root / name))
+
+
+    def test_the_programs_own_files_come_out_of_the_windows_package(self):
+        with patch.object(release, "OUTPUT", self.root):
+            release.unpack()  # Windows is off
+            self.assertFalse((self.root / "Flexspeak-windows-x64.exe").exists())
+            with zipfile.ZipFile(self.root / "Flexspeak-windows-x64.zip", "w") as archive:
+                for name in ("Flexspeak.exe", "README.md", "THIRD-PARTY-LICENSES.txt"):
+                    archive.writestr(name, f"this is {name}")
+            release.unpack()
+        self.assertEqual((self.root / "Flexspeak-windows-x64.exe").read_text(), "this is Flexspeak.exe")
+        self.assertEqual((self.root / "THIRD-PARTY-LICENSES.txt").read_text(), "this is THIRD-PARTY-LICENSES.txt")
+        self.assertFalse((self.root / "README.md").exists())
+        workflow = (release.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertLess(workflow.index("release.py unpack\n"), workflow.index("release.py checksums\n"))
 
 
 class NotesTests(unittest.TestCase):
@@ -367,7 +384,7 @@ class InAppUpdaterContractTests(unittest.TestCase):
     def test_updater_reads_the_tag_the_workflow_creates(self):
         workflow = (release.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertIn('tag="v${version}-build.${GITHUB_RUN_NUMBER}"', workflow)
-        self.assertIn('gh release edit "$tag" --draft=false --latest="$latest"', workflow)
+        self.assertIn('-f tag_name="$tag" -F draft=false -f make_latest="$latest"', workflow)
 
     def test_publishing_takes_turns_and_never_goes_backwards(self):
         workflow = (release.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -398,8 +415,8 @@ class InAppUpdaterContractTests(unittest.TestCase):
         self.assertIn("runs-on: ${{ needs.platforms.outputs.test-os }}\n", test)
         self.assertIn("shared-key: ${{ needs.platforms.outputs.test-cache }}\n", test)
         self.assertIn("save-if: false\n", test)
-        # The checks' command, so the self-hosted runner reuses the checks' build directory.
-        self.assertIn("run: cargo test --locked -p flexspeak -p flexspeak-api\n", test)
+        # The checks' command (ship.py app), so the self-hosted runner reuses their build directory.
+        self.assertIn(f"run: {' '.join(ship.APP_TEST)}\n", test)
         directory = "run: ./.github/runner/build-directory.ps1 checks\n"
         self.assertIn(directory, test)
         # rust-cache keys on Cargo's environment and the workspace: the cache is only found
@@ -415,7 +432,7 @@ class InAppUpdaterContractTests(unittest.TestCase):
             self.assertIn(setup, check)
             self.assertIn(setup, test)
         self.assertIn("shared-key: ${{ matrix.cache }}\n", check)
-        self.assertIn("run: cargo test --locked -p flexspeak -p flexspeak-api\n", check)
+        self.assertIn("run: python scripts/ship.py app\n", check)
         self.assertIn(directory, check)
         # Both workflows build their matrix from the switch file.
         self.assertIn("matrix: ${{ fromJSON(needs.platforms.outputs.matrix) }}\n", check)

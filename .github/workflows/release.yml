@@ -145,7 +145,7 @@ jobs:
           GIT_HTTP_LOW_SPEED_TIME: '60'
         run: cargo fetch --locked
       - working-directory: ${{ env.DEV_DRIVE_WORKSPACE || github.workspace }}
-        run: cargo test --locked -p flexspeak -p flexspeak-api
+        run: cargo test --locked -p flexspeak -p flexspeak-api -p flexspeak-fluid
 
   # Builds run alongside the tests, when there are any; nothing publishes unless both pass.
   build:
@@ -287,32 +287,77 @@ jobs:
         shell: bash
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("apps/desktop/Cargo.toml", "rb"))["package"]["version"])')
-          tag="v${version}-build.${GITHUB_RUN_NUMBER}"
+          export tag="v${version}-build.${GITHUB_RUN_NUMBER}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          python3 scripts/release.py unpack
           python3 scripts/release.py checksums
-          if gh release view "$tag" --json isDraft > "$RUNNER_TEMP/release-state.json" 2>/dev/null; then
-            if python3 -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["isDraft"])' "$RUNNER_TEMP/release-state.json"; then
-              gh release upload "$tag" dist/releases/* --clobber
-            else
-              # Published assets are immutable, including on workflow reruns.
-              gh release download "$tag" --dir dist/releases --clobber
-            fi
-          else
+          files=(dist/releases/*)
+          # GitHub sometimes answers with an error, or lets an upload hang for minutes, so a call
+          # gets two minutes and three tries. What a failed one printed is dropped: gh puts
+          # GitHub's error where the answer would be.
+          attempt() {
+            local answer
+            answer=$(timeout 120 "$@") && { [[ -z "$answer" ]] || echo "$answer"; return 0; }
+            echo "::warning::$1 $2 $3 failed with exit code $? (124: no answer in two minutes)" >&2
+            return 1
+          }
+          # Only for what can be done twice.
+          retry() {
+            local pause
+            for pause in 5 10 0; do
+              if attempt "$@"; then return 0; fi
+              sleep "$pause"
+            done
+            return 1
+          }
+          # Every release with this tag, drafts too: whether it is a draft, its number of files
+          # and its id. `gh release view` says "not found" for an error as well, and taking that
+          # for "none" would end in a second release or in files replaced in a published one.
+          releases() {
+            retry gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[]
+              | select(.tag_name == env.tag)
+              | "\(.draft) \(.assets | map(select(.state == "uploaded")) | length) \(.id)"'
+          }
+          found=$(releases)
+          if [[ "$found" == *false* ]]; then
+            echo "$tag is already published and stays as it is."
+            exit 0
+          fi
+          if [[ -z "$found" ]]; then
             git log -1 --format=%B "$GITHUB_SHA" > "$RUNNER_TEMP/commit.txt"
             python3 scripts/release.py notes "$RUNNER_TEMP/commit.txt" "$RUNNER_TEMP/notes.md" "$GITHUB_RUN_NUMBER"
-            gh release create "$tag" dist/releases/* --draft --target "$GITHUB_SHA" \
-              --title "Flexspeak ${version} — build ${GITHUB_RUN_NUMBER}" \
-              --notes-file "$RUNNER_TEMP/notes.md"
+            for pause in 5 10 0; do
+              if attempt gh release create "$tag" --draft --target "$GITHUB_SHA" \
+                --title "Flexspeak ${version} — build ${GITHUB_RUN_NUMBER}" \
+                --notes-file "$RUNNER_TEMP/notes.md"; then break; fi
+              sleep "$pause"
+              # The release can be there although GitHub answered with an error.
+              found=$(releases)
+              if [[ -n "$found" ]]; then break; fi
+            done
+          fi
+          retry gh release upload "$tag" "${files[@]}" --clobber
+          # Published by its id, and only with every file in it: after an error there can be two
+          # drafts for the tag, one of them empty.
+          for pause in 5 10 20 0; do
+            id=$(releases | awk -v files="${#files[@]}" '$1 == "true" && $2 == files { id = $3 } END { print id }')
+            if [[ -n "$id" ]]; then break; fi
+            sleep "$pause"
+          done
+          if [[ -z "$id" ]]; then
+            echo "::error::No draft of $tag has all ${#files[@]} files."
+            exit 1
           fi
           # Latest as soon as every package is up, so in-app updates never wait for the
-          # Homebrew step below. A rerun of an older build never moves the mark back.
+          # Homebrew step below. An older build that publishes late never moves the mark back.
+          # Without an answer it stops here: taking that for "no newer one" would move it back too.
           latest=true
-          current=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+          current=$(retry gh release view --json tagName --jq .tagName)
           if [[ "$current" =~ -build\.([0-9]+)$ ]] && (( BASH_REMATCH[1] > GITHUB_RUN_NUMBER )); then
             latest=false
           fi
-          gh release edit "$tag" --draft=false --latest="$latest"
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$RUNNER_TEMP/release.json"
+          retry gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" --silent \
+            -f tag_name="$tag" -F draft=false -f make_latest="$latest"
       # The mirror copies the release and tells every open app (infra/mirror/README.md). It also
       # looks by itself every two minutes, so a failure here only costs that.
       - name: Tell the update mirror
@@ -339,6 +384,7 @@ jobs:
             echo "A newer Homebrew build is already published."
             exit 0
           fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > "$RUNNER_TEMP/release.json"
           python3 scripts/release.py cask "$RUNNER_TEMP/release.json" homebrew-tap/Casks/flexspeak.rb
           cp docs/releases.md homebrew-tap/README.md
           printf '%s\n' "$GITHUB_RUN_NUMBER" > homebrew-tap/.release-run

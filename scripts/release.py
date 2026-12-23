@@ -375,11 +375,9 @@ def build():
         run(executable, "--help")
         check_opus(executable)
         shutil.copy2(executable, stage / "Flexspeak.exe")
-        shutil.copy2(executable, OUTPUT / "Flexspeak-windows-x64.exe")
         with zipfile.ZipFile(OUTPUT / "Flexspeak-windows-x64.zip", "w", zipfile.ZIP_DEFLATED) as archive:
             for path in sorted(stage.iterdir()):
                 archive.write(path, path.name)
-        shutil.copy2(stage / "THIRD-PARTY-LICENSES.txt", OUTPUT)
     elif sys.platform == "darwin":
         app = stage / "Flexspeak.app"
         shutil.copytree(ROOT / "dist/Flexspeak.app", app)
@@ -474,6 +472,17 @@ def platform_outputs(everything=False, hosted=False, builds=False):
     }
 
 
+def unpack():
+    """Takes the files a release also has by themselves out of the Windows package. The build hands
+    over only the package: the program beside it would triple what goes up to GitHub and back."""
+    package = OUTPUT / "Flexspeak-windows-x64.zip"
+    if package.exists():  # it doesn't while Windows is off
+        with zipfile.ZipFile(package) as archive:
+            for name, alone in (("Flexspeak.exe", "Flexspeak-windows-x64.exe"),
+                                ("THIRD-PARTY-LICENSES.txt", "THIRD-PARTY-LICENSES.txt")):
+                (OUTPUT / alone).write_bytes(archive.read(name))
+
+
 def checksums():
     required = {"THIRD-PARTY-LICENSES.txt"}
     for name in enabled_platforms():
@@ -491,6 +500,8 @@ if __name__ == "__main__":
         build()
     elif sys.argv[1:] == ["fetch"]:
         fetch()
+    elif sys.argv[1:] == ["unpack"]:
+        unpack()
     elif sys.argv[1:] == ["checksums"]:
         checksums()
     elif sys.argv[1:2] == ["platforms"] and sys.argv[2:] in ([], ["--all"], ["--hosted"], ["--builds"]):
@@ -503,5 +514,5 @@ if __name__ == "__main__":
     elif len(sys.argv) == 4 and sys.argv[1] == "cask":
         cask(json.loads(Path(sys.argv[2]).read_text(encoding="utf-8")), Path(sys.argv[3]))
     else:
-        sys.exit("Usage: release.py build | fetch | checksums | platforms [--all | --hosted | --builds]"
+        sys.exit("Usage: release.py build | fetch | unpack | checksums | platforms [--all | --hosted | --builds]"
                  " | notes COMMIT OUTPUT [BUILD] | cask RELEASE_JSON OUTPUT_RB")
