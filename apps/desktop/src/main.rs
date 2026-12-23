@@ -51,12 +51,15 @@ mod system_appearance;
 mod themes;
 mod transmission;
 mod tray;
+mod ts3_import;
 mod ts6_import;
 mod ui;
 mod updater;
 mod usage;
 mod voice_levels;
 mod voice_memory;
+mod whisper;
+mod whisper_app;
 mod window_icon;
 mod window_place;
 
@@ -208,6 +211,14 @@ struct App {
     taken_shortcuts: Vec<shortcuts::Binding>,
     keybinds: shortcuts::Keybinds,
     keybind_draft: shortcuts::Keybinds,
+    /// Settings > Whisper as saved; changes apply and save straight away.
+    whisper: whisper::Settings,
+    /// What the servers and the audio thread read about whispering without a message.
+    whisper_shared: Arc<whisper::Shared>,
+    whisper_editor: Option<whisper_app::Editor>,
+    whisper_import: Option<whisper_app::Import>,
+    whispering: Option<whisper_app::Whispering>,
+    last_whisper: Option<whisper_app::Whisperer>,
     /// The shortcut being recorded, if Change was pressed.
     key_capture: Option<KeyCapture>,
     /// TeamSpeak 6's settings file, if setup found one to offer.
@@ -571,6 +582,8 @@ struct ServerSession {
     expanded_client: Option<u16>,
     /// Clients heard right now, including yourself while you transmit.
     talking: BTreeSet<u16>,
+    /// Who whispers to you there right now.
+    whisperers: BTreeSet<u16>,
     /// Your microphone is open here just now: on, and by the key or your voice if it needs one.
     transmitting: bool,
     /// Who just opened a Monster card, shown on their row for a few seconds.
@@ -760,6 +773,7 @@ impl ServerSession {
             files_ready: false,
             expanded_client: None,
             talking: BTreeSet::new(),
+            whisperers: BTreeSet::new(),
             unboxed: BTreeMap::new(),
             client_usage: BTreeMap::new(),
             member_stats: BTreeMap::new(),
@@ -1149,6 +1163,7 @@ enum SettingsPage {
     Audio,
     Sounds,
     Shortcuts,
+    Whisper,
     Permissions,
     General,
     Updates,
@@ -1156,7 +1171,7 @@ enum SettingsPage {
 }
 
 impl SettingsPage {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Server,
         Self::Appearance,
         Self::Chat,
@@ -1164,6 +1179,7 @@ impl SettingsPage {
         Self::Audio,
         Self::Sounds,
         Self::Shortcuts,
+        Self::Whisper,
         Self::Permissions,
         Self::General,
         Self::Updates,
@@ -1179,6 +1195,7 @@ impl SettingsPage {
             Self::Audio => "Audio",
             Self::Sounds => "Sounds",
             Self::Shortcuts => "Shortcuts",
+            Self::Whisper => "Whisper",
             Self::Permissions => "Permissions",
             Self::General => "General",
             Self::Updates => "Updates",
@@ -1289,6 +1306,9 @@ fn trace_event(id: hub::SessionId, event: &client::Event) {
         ),
         Event::Recovered(source) => {
             tracing::info!(target: "flexspeak::connection", session, ?source, "recovered")
+        }
+        Event::Whispers { from, .. } => {
+            tracing::debug!(target: "flexspeak::whisper", session, from = from.len(), "whispers to you")
         }
         Event::Limited => {
             tracing::warn!(target: "flexspeak::connection", session, "server is slowing requests")
@@ -1934,6 +1954,7 @@ enum Message {
     DropTs6Server(String),
     /// Starts listening for the next key press as this shortcut.
     RecordShortcut(shortcuts::Binding),
+    Whisper(whisper_app::Msg),
     CancelRecording,
     Recorded(shortcuts::Recorded),
     ReloadSettings,
@@ -2415,11 +2436,12 @@ impl App {
             Err(error) => app.alerts.raise(Source::SettingsLoad, format!("{error:#}")),
         }
         app.omarchy = omarchy::poll(&app.theme_library);
-        let (mut shortcuts, events) = shortcuts::Shortcuts::new(app.ptt.clone());
+        let (mut shortcuts, events) =
+            shortcuts::Shortcuts::new(app.ptt.clone(), app.whisper_shared.clone());
         let _ = shortcuts.set_ptt_used(app.transmission.mode == transmission::Mode::PushToTalk);
         if app.onboarding.is_none() {
             app.shortcut_error = shortcuts
-                .configure(&app.keybinds)
+                .configure(&app.keybinds, &app.whisper)
                 .err()
                 .map(|error| format!("{error:#}"));
             if shortcuts::supported()
@@ -2512,6 +2534,12 @@ impl App {
             taken_shortcuts: Vec::new(),
             keybinds: shortcuts::Keybinds::default(),
             keybind_draft: shortcuts::Keybinds::default(),
+            whisper: whisper::Settings::default(),
+            whisper_shared: Arc::default(),
+            whisper_editor: None,
+            whisper_import: None,
+            whispering: None,
+            last_whisper: None,
             key_capture: None,
             ts6_path: None,
             ts6: None,
@@ -2916,6 +2944,7 @@ impl App {
         self.ui.member_stats = false;
         self.ui.channel_menu = None;
         self.ui.move_menu = false;
+        self.ui.whisper_menu = false;
         self.ui.groups_menu = None;
         self.ui.drag = None;
         self.ui.tile_drag = None;
@@ -2986,6 +3015,7 @@ impl App {
         };
         let leaving = session.connected && !session.stopping;
         session.streaming.sharing.stop_capture(None);
+        self.whisper_server_gone(id);
         // While the output is still open: it closes with the last server.
         if leaving && !self.loopback && !self.closing {
             self.play_sound(sounds::Sound::Disconnected);
@@ -4758,7 +4788,8 @@ impl App {
         }
         self.ui.key_capture.focused = false;
         let keys = self.keybinds.clone();
-        if let Err(error) = self.configure_shortcuts(&keys) {
+        let whisper = self.whisper.clone();
+        if let Err(error) = self.configure_shortcuts(&keys, &whisper) {
             self.alerts.raise(Source::Shortcuts, format!("{error:#}"));
         }
     }
@@ -5442,6 +5473,8 @@ impl App {
         self.transmission = saved.transmission;
         self.keybinds = saved.keybinds.clone();
         self.keybind_draft = saved.keybinds;
+        self.whisper_shared.configure(&saved.whisper);
+        self.whisper = saved.whisper;
         self.log_pane = saved.log_pane;
         self.chat_height = saved.chat_height;
         self.updater.auto_download = saved.auto_download_updates;
@@ -5510,6 +5543,7 @@ impl App {
                 toggle_deafen: self.keybind_draft.toggle_deafen.trim().into(),
                 push_to_talk: self.keybind_draft.push_to_talk.trim().into(),
             },
+            whisper: self.whisper.clone(),
             input_device_id: self.input.as_ref().map(|device| device.id.clone()),
             output_device_id: self.output.as_ref().map(|device| device.id.clone()),
             input_device_name: self.input.as_ref().map(|device| device.name.clone()),
@@ -6435,7 +6469,7 @@ impl App {
                 .raise(Source::SettingsSave, format!("{error:#}"));
             return false;
         }
-        if let Err(error) = self.configure_shortcuts(&saved.keybinds) {
+        if let Err(error) = self.configure_shortcuts(&saved.keybinds, &saved.whisper) {
             self.alerts.raise(Source::Shortcuts, format!("{error:#}"));
             return false;
         }
@@ -6466,7 +6500,11 @@ impl App {
             toggle_deafen: self.keybind_draft.toggle_deafen.trim().into(),
             push_to_talk: self.keybind_draft.push_to_talk.trim().into(),
         };
-        if let Err(error) = keys.parse().and_then(|_| self.configure_shortcuts(&keys)) {
+        let whisper = self.whisper.clone();
+        if let Err(error) = keys
+            .parse_with(&whisper)
+            .and_then(|_| self.configure_shortcuts(&keys, &whisper))
+        {
             self.alerts.raise(Source::Shortcuts, format!("{error:#}"));
             return;
         }
@@ -6477,7 +6515,11 @@ impl App {
         );
     }
 
-    fn configure_shortcuts(&mut self, keys: &shortcuts::Keybinds) -> anyhow::Result<()> {
+    fn configure_shortcuts(
+        &mut self,
+        keys: &shortcuts::Keybinds,
+        whisper: &whisper::Settings,
+    ) -> anyhow::Result<()> {
         if !shortcuts::supported() {
             self.shortcut_error =
                 Some("Global shortcuts need X11; native Wayland is not supported.".into());
@@ -6485,7 +6527,7 @@ impl App {
         if let Some(shortcuts) = &mut self.shortcuts
             && shortcuts::supported()
         {
-            if let Err(error) = shortcuts.configure(keys) {
+            if let Err(error) = shortcuts.configure(keys, whisper) {
                 if !shortcuts.is_active() {
                     self.shortcut_error = Some(format!("{error:#}"));
                 }
@@ -6529,7 +6571,10 @@ impl App {
         let one = taken.len() == 1;
         let shortcuts: Vec<String> = taken
             .iter()
-            .map(|binding| keys.get(*binding).trim().to_owned())
+            .map(|binding| match binding {
+                shortcuts::Binding::Whisper(_) => self.whisper_key(*binding).trim().to_owned(),
+                _ => keys.get(*binding).trim().to_owned(),
+            })
             .collect();
         let actions: Vec<String> = taken
             .iter()
@@ -6538,6 +6583,8 @@ impl App {
                     shortcuts::Binding::Mute => "mute",
                     shortcuts::Binding::Deafen => "deafen",
                     shortcuts::Binding::PushToTalk => "push-to-talk",
+                    shortcuts::Binding::Whisper(whisper::Key::List(_)) => "whisper list",
+                    shortcuts::Binding::Whisper(whisper::Key::Reply) => "whisper back",
                 }
                 .to_owned()
             })
@@ -6642,6 +6689,7 @@ impl App {
             audio_processing: self.audio_processing,
             transmission: self.transmission,
             ptt: self.ptt.clone(),
+            whisper: self.whisper_shared.clone(),
             channel_health_visible: self.channel_health_visible.clone(),
             subscribe_all: self.subscribe_all.clone(),
             hide_system_clients: self.hide_system_clients.clone(),
@@ -6874,6 +6922,7 @@ impl App {
                 shortcuts::Action::Mute => self.toggle_mute_everywhere(),
                 shortcuts::Action::Deafen => self.toggle_deafen_everywhere(),
                 shortcuts::Action::PushToTalk(_) => {}
+                shortcuts::Action::Whisper(key, pressed) => self.whisper_shortcut(key, pressed),
             },
             Message::PlaybackVolume(percent) => {
                 self.playback_volume.set_percent(percent);
@@ -6905,6 +6954,8 @@ impl App {
                 }
             }
             Message::RecordShortcut(binding) => {
+                // The keys are handed back meanwhile, so one held now would never be let go.
+                self.stop_whisper();
                 if self.key_capture.is_none()
                     && let Some(shortcuts) = &mut self.shortcuts
                 {
@@ -6918,6 +6969,7 @@ impl App {
                 self.settings_message = None;
             }
             Message::CancelRecording => self.end_recording(),
+            Message::Whisper(msg) => return self.update_whisper(msg),
             Message::Recorded(recorded) => {
                 let Some(capture) = &mut self.key_capture else {
                     return Task::none();
@@ -6933,8 +6985,12 @@ impl App {
                     shortcuts::Recorded::Clear => String::new(),
                     shortcuts::Recorded::Shortcut(shortcut) => shortcut,
                 };
+                if matches!(binding, shortcuts::Binding::Whisper(_)) {
+                    self.whisper_recorded(binding, shortcut);
+                    return Task::none();
+                }
                 let next = self.keybind_draft.with(binding, shortcut);
-                if let Err(error) = next.parse() {
+                if let Err(error) = next.parse_with(&self.whisper) {
                     capture.error = Some(format!("{error:#}"));
                     return Task::none();
                 }
@@ -6954,16 +7010,18 @@ impl App {
                         writer.settle(settings_writer::FINISH_LIMIT);
                     }
                     match settings::load(&path) {
-                        Ok(Some(saved)) => match self.configure_shortcuts(&saved.keybinds) {
-                            Ok(()) => {
-                                self.apply_settings(saved);
-                                self.alerts.recover(Source::SettingsLoad);
-                                self.settings_message = Some("Settings reloaded".into());
+                        Ok(Some(saved)) => {
+                            match self.configure_shortcuts(&saved.keybinds, &saved.whisper) {
+                                Ok(()) => {
+                                    self.apply_settings(saved);
+                                    self.alerts.recover(Source::SettingsLoad);
+                                    self.settings_message = Some("Settings reloaded".into());
+                                }
+                                Err(error) => {
+                                    self.alerts.raise(Source::Shortcuts, format!("{error:#}"))
+                                }
                             }
-                            Err(error) => {
-                                self.alerts.raise(Source::Shortcuts, format!("{error:#}"))
-                            }
-                        },
+                        }
                         Ok(None) => self.begin_setup(),
                         Err(error) => self
                             .alerts
@@ -9483,6 +9541,7 @@ impl App {
                 }
             }
             client::Event::Talking(talking) => session.talking = talking,
+            client::Event::Whispers { from, last } => self.whispered(id, from, last),
             client::Event::PermissionDenied => {
                 sounds_due.push(sounds::Sound::InsufficientPermissions);
             }
@@ -9862,6 +9921,7 @@ impl App {
                 let by_itself = !self.sessions[index].stopping && !active;
                 self.ui.rail_kept |= by_itself && self.sessions.len() == 2;
                 self.sessions.remove(index);
+                self.whisper_server_gone(id);
                 self.disconnect_prompt.take_if(|asked| *asked == id);
                 self.muted_by_key.retain(|other| *other != id);
                 self.deafened_by_key.retain(|other| *other != id);
@@ -15660,6 +15720,155 @@ mod tests {
         let lines = app.server().log.len();
         assert!(list(&mut app, vec![stream(2), stream(3)]).is_empty());
         assert_eq!(app.server().log.len(), lines);
+    }
+
+    /// Someone in a channel of its own on that server.
+    fn person(app: &mut App, server: hub::SessionId, id: u16, uid: &str) {
+        let channels = &mut app.session_mut(server).unwrap().state.channels;
+        channels.push(client::Channel {
+            id: u64::from(id),
+            members: vec![client::Member {
+                id,
+                uid: uid.into(),
+                name: uid.to_uppercase(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+
+    fn whisper_key(app: &mut App, key: whisper::Key, pressed: bool) {
+        let _ = app.update(Message::Shortcut(shortcuts::Action::Whisper(key, pressed)));
+    }
+
+    fn whisper_target(app: &App) -> Option<(u64, whisper::Target)> {
+        let going = app.whisper_shared.going()?;
+        Some((going.server, (*going.target).clone()))
+    }
+
+    #[test]
+    fn a_whisper_key_holds_or_toggles_and_finds_its_server_wherever_you_look() {
+        use whisper::{Key, List, Target};
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        app.session_mut(first).unwrap().address = "one.example".into();
+        app.session_mut(second).unwrap().address = "two.example".into();
+        let list = |name: &str, server: &str, toggle| List {
+            server: server.into(),
+            toggle,
+            ..List::new(name.into(), name.into())
+        };
+        let held = list("held", "", false);
+        let toggled = list("toggled", "two.example", true);
+        let elsewhere = list("elsewhere", "three.example", false);
+        app.whisper.lists = vec![held.clone(), toggled.clone(), elsewhere];
+
+        // The press starts it and the release ends it.
+        whisper_key(&mut app, Key::List(0), true);
+        assert_eq!(whisper_target(&app), Some((first.0, Target::List(held))));
+        whisper_key(&mut app, Key::List(0), true);
+        whisper_key(&mut app, Key::List(0), false);
+        assert_eq!(whisper_target(&app), None);
+        assert!(app.whispering.is_none());
+
+        // One press starts this one, for a server that isn't on screen, and the next ends it.
+        // Looking at another server meanwhile changes nothing.
+        let going = Some((second.0, Target::List(toggled)));
+        whisper_key(&mut app, Key::List(1), true);
+        whisper_key(&mut app, Key::List(1), false);
+        assert_eq!(whisper_target(&app), going);
+        let _ = app.update(Message::SwitchServer(second));
+        let _ = app.update(Message::SwitchServer(first));
+        assert_eq!(whisper_target(&app), going);
+        whisper_key(&mut app, Key::List(1), true);
+        assert_eq!(whisper_target(&app), None);
+
+        // You aren't on that server: the key still keeps what you say from the channel.
+        whisper_key(&mut app, Key::List(2), true);
+        assert_eq!(whisper_target(&app), Some((0, Target::Nobody)));
+        let status = app.whisper_status().unwrap();
+        assert!(!status.reaches && status.detail.contains("three.example"));
+        whisper_key(&mut app, Key::List(2), false);
+
+        // The server goes while you whisper there: nobody hears the rest, least of all here.
+        whisper_key(&mut app, Key::List(1), true);
+        app.whisper_server_gone(second);
+        assert_eq!(whisper_target(&app), Some((0, Target::Nobody)));
+        assert!(app.whisper_status().unwrap().detail.contains("Second"));
+        app.whisper_server_gone(first);
+        assert!(whisper_target(&app).is_some(), "it wasn't there any more");
+        let _ = app.update(Message::Whisper(whisper_app::Msg::Stop));
+        assert_eq!(whisper_target(&app), None);
+    }
+
+    #[test]
+    fn whispering_back_stays_with_whoever_it_was_when_you_pressed_the_key() {
+        use whisper::{Key, Target};
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        person(&mut app, first, 3, "mara");
+        person(&mut app, second, 3, "theo");
+        let to = |server: hub::SessionId, uid: &str| {
+            let uid = uid.to_owned();
+            Some((server.0, Target::Person { id: 3, uid }))
+        };
+        let whispers = |app: &mut App, server, from: &[u16], last| {
+            let from = from.iter().copied().collect();
+            app.whispered(server, from, last);
+        };
+        whisper_key(&mut app, Key::Reply, true);
+        assert_eq!(whisper_target(&app), Some((0, Target::Nobody)));
+        whisper_key(&mut app, Key::Reply, false);
+
+        whispers(&mut app, first, &[3], Some(3));
+        whispers(&mut app, first, &[], Some(3));
+        whisper_key(&mut app, Key::Reply, true);
+        assert_eq!(
+            whisper_target(&app),
+            to(first, "mara"),
+            "after they stopped"
+        );
+        // Someone else whispers while you answer.
+        whispers(&mut app, second, &[3], Some(3));
+        whisper_key(&mut app, Key::Reply, true);
+        assert_eq!(whisper_target(&app), to(first, "mara"));
+        whisper_key(&mut app, Key::Reply, false);
+        whisper_key(&mut app, Key::Reply, true);
+        assert_eq!(whisper_target(&app), to(second, "theo"));
+        whisper_key(&mut app, Key::Reply, false);
+
+        // Letting go of a key you didn't start it with doesn't end what you started by hand.
+        let _ = app.update(Message::Whisper(whisper_app::Msg::To(3)));
+        whisper_key(&mut app, Key::Reply, false);
+        assert_eq!(whisper_target(&app), to(first, "mara"));
+    }
+
+    #[test]
+    fn going_to_a_group_and_back_keeps_the_people_on_the_list() {
+        use whisper::{Entry, GroupKind, Whom};
+        let mut app = App::with_devices(audio::Devices::default(), None);
+        let kind = |app: &mut App, kind| {
+            let _ = app.update(Message::Whisper(whisper_app::Msg::GroupKind(kind)));
+        };
+        let _ = app.update(Message::Whisper(whisper_app::Msg::NewWith {
+            uid: "mara".into(),
+            name: "Mara".into(),
+        }));
+        let to = |app: &App| app.whisper_editor.as_ref().unwrap().list.to.clone();
+        let people = to(&app);
+        assert!(matches!(&people, Whom::Listed(all) if matches!(all[..], [Entry::Client { .. }])));
+        for next in [
+            Some(GroupKind::ChannelCommanders),
+            Some(GroupKind::ServerGroup),
+        ] {
+            kind(&mut app, next);
+            assert!(matches!(to(&app), Whom::Group(group) if Some(group.kind) == next));
+        }
+        // No group is chosen, as no server is connected to choose one from.
+        let _ = app.update(Message::Whisper(whisper_app::Msg::Save));
+        assert!(app.whisper_editor.as_ref().unwrap().error.is_some());
+        kind(&mut app, None);
+        assert_eq!(to(&app), people);
+        kind(&mut app, None);
+        assert_eq!(to(&app), people);
     }
 
     #[test]

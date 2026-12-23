@@ -31,6 +31,7 @@ use crate::audio::{AudioEngine, Chime, DeviceChoice, PlaybackVolume, Spoken, Voi
 use crate::leveler::Leveler;
 use crate::profiler::{self, Category};
 use crate::streaming::Surfaces;
+use crate::whisper::{Going, Target};
 
 /// Half a second of 20 ms frames, so a stalled connection drops audio rather than grows memory.
 const VOICE_BACKLOG: usize = 25;
@@ -79,6 +80,9 @@ pub struct SessionId(pub u64);
 pub struct Voice {
     pub codec: CodecType,
     pub data: Vec<u8>,
+    /// Whom it is whispered to; `None` for your channel. The connection sends it there or
+    /// nowhere.
+    pub to: Option<Arc<Target>>,
 }
 
 /// What the first connection opens the devices with. Later connections share them; a change in
@@ -91,6 +95,8 @@ pub struct Open {
     pub processing: crate::audio_processing::Settings,
     pub transmission: crate::transmission::Settings,
     pub ptt: Arc<AtomicBool>,
+    /// The whisper going on. It opens the microphone like push-to-talk.
+    pub whisper: Arc<crate::whisper::Shared>,
     pub surfaces: Arc<Surfaces>,
 }
 
@@ -226,8 +232,11 @@ struct Speech {
     applied: Option<(CodecType, u8)>,
     /// Since when you are heard there, with nothing said before then.
     open: Option<Instant>,
-    /// The server is still owed the empty packet that ends an utterance, as its queue was full.
-    owed: bool,
+    /// Whom you are whispering to there; `None` while you talk to your channel.
+    to: Option<Arc<Target>>,
+    /// The empty packet that ends an utterance, while the server is still owed it, as its queue
+    /// was full.
+    owed: Option<Voice>,
 }
 
 impl Speech {
@@ -236,7 +245,8 @@ impl Speech {
             encoder: VoiceEncoder::new()?,
             applied: None,
             open: None,
-            owed: false,
+            to: None,
+            owed: None,
         })
     }
 }
@@ -252,6 +262,10 @@ struct Line {
     /// Deafened or not connected: its voices are not played.
     silent: AtomicBool,
     can_send: AtomicBool,
+    /// Whether a whisper gets out: a channel you may not talk in doesn't keep it in.
+    can_whisper: AtomicBool,
+    /// Whether what you say goes to this server, as of the last tick.
+    heard: AtomicBool,
     codec: Mutex<(CodecType, u8)>,
     /// How much of your voice this server says it is losing, in percent, while it says so.
     loss: Mutex<Option<f32>>,
@@ -292,13 +306,30 @@ impl Line {
         }
     }
 
-    /// Follows whether you are heard here, which it returns. `capturing` says since when the
-    /// microphone has been sending elsewhere: unless it opened just now, as when you unmute on
-    /// several servers at once, what comes out of it next was said before you unmuted here.
-    fn follow(&self, capturing: Option<Instant>, now: Instant) -> bool {
-        let can_send = self.can_send.load(Ordering::Acquire);
+    /// Follows whether you are heard here, which it returns, and whether by your channel or by
+    /// those you whisper to. `capturing` says since when the microphone has been sending
+    /// elsewhere: unless it opened just now, as when you unmute on several servers at once, what
+    /// comes out of it next was said before you unmuted here.
+    fn follow(&self, route: &Route, capturing: Option<Instant>, now: Instant) -> bool {
+        let (heard, to) = match &route.now {
+            None => (self.can_send.load(Ordering::Acquire), None),
+            // Whispering, you are heard by them alone.
+            Some(going) if going.server == self.id => (
+                self.can_whisper.load(Ordering::Acquire) && *going.target != Target::Nobody,
+                Some(&going.target),
+            ),
+            Some(_) => (false, None),
+        };
         let mut speech = lock(&self.speech);
-        if !can_send {
+        if speech.to.as_ref() != to {
+            self.finish(&mut speech);
+            // The last of what was meant for the others isn't for these.
+            if speech.to.is_some() && to.is_some() {
+                speech.open = None;
+            }
+            speech.to = to.cloned();
+        }
+        if !heard {
             speech.open = None;
             self.finish(&mut speech);
         } else if speech.open.is_none() {
@@ -306,7 +337,8 @@ impl Line {
             let mid_speech = since >= HINDSIGHT;
             speech.open = Some(if mid_speech { now + HINDSIGHT } else { now });
         }
-        can_send
+        self.heard.store(heard, Ordering::Release);
+        heard
     }
 
     /// Sends what you said, if you are heard here.
@@ -339,23 +371,26 @@ impl Line {
         if !self.settle(speech) {
             return;
         }
-        let codec = speech.encoder.codec;
-        let end = data.is_empty();
-        if self.voice.try_send(Voice { codec, data }).is_err() && end {
-            speech.owed = true;
+        let voice = Voice {
+            codec: speech.encoder.codec,
+            data,
+            to: speech.to.clone(),
+        };
+        if let Err(refused) = self.voice.try_send(voice) {
+            let voice = refused.into_inner();
+            speech.owed = voice.data.is_empty().then_some(voice);
         }
     }
 
     /// Sends the end of an utterance the server is owed. False while its queue is still full.
     fn settle(&self, speech: &mut Speech) -> bool {
-        if speech.owed {
-            let end = Voice {
-                codec: speech.encoder.codec,
-                data: Vec::new(),
-            };
-            speech.owed = self.voice.try_send(end).is_err() && !self.voice.is_closed();
+        if let Some(end) = speech.owed.take()
+            && let Err(refused) = self.voice.try_send(end)
+            && !self.voice.is_closed()
+        {
+            speech.owed = Some(refused.into_inner());
         }
-        !speech.owed
+        speech.owed.is_none()
     }
 
     fn hear(
@@ -558,6 +593,8 @@ impl Line {
                 known,
                 silent: AtomicBool::new(true),
                 can_send: AtomicBool::new(false),
+                can_whisper: AtomicBool::new(false),
+                heard: AtomicBool::new(false),
                 codec: Mutex::new((CodecType::OpusVoice, 7)),
                 loss: Mutex::default(),
                 speech: Mutex::new(Speech::new()?),
@@ -694,8 +731,10 @@ impl Link {
         lock(&self.shared.output).clone()
     }
 
-    pub fn set_can_send(&self, can_send: bool) {
-        self.line.can_send.store(can_send, Ordering::Release);
+    /// Whether your channel here may hear you, and whether those you whisper to may.
+    pub fn set_can_send(&self, channel: bool, whisper: bool) {
+        self.line.can_send.store(channel, Ordering::Release);
+        self.line.can_whisper.store(whisper, Ordering::Release);
     }
 
     pub fn set_silent(&self, silent: bool) {
@@ -733,10 +772,9 @@ impl Link {
         f32::from_bits(self.shared.level.load(Ordering::Relaxed))
     }
 
-    /// Whether this server hears you right now.
+    /// Whether someone on this server hears you right now.
     pub fn transmitting(&self) -> bool {
-        self.line.can_send.load(Ordering::Acquire)
-            && self.shared.transmitting.load(Ordering::Relaxed)
+        self.line.heard.load(Ordering::Acquire) && self.shared.transmitting.load(Ordering::Relaxed)
     }
 
     pub fn buffer_bytes(&self) -> usize {
@@ -751,6 +789,47 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         self.hub.detach(&self.line);
+    }
+}
+
+/// Where your voice goes: to the channels that hear you, or to one whisper and nowhere else.
+#[derive(Default)]
+struct Route {
+    /// The whisper what you say goes to.
+    now: Option<Going>,
+    /// When it is over, once it has been let go.
+    until: Option<Instant>,
+}
+
+impl Route {
+    /// Follows the whisper asked for. Returns whether one ended just now.
+    ///
+    /// Starting one turns your voice away from the channels at once. Letting go leaves what is
+    /// still in the pipeline, or said while push-to-talk stays open a moment longer, to those it
+    /// was said to: handed to the channel, the end of every whisper would be heard by everyone.
+    fn follow(
+        &mut self,
+        wanted: Option<Going>,
+        capturing: bool,
+        tail: Duration,
+        now: Instant,
+    ) -> bool {
+        if wanted.is_some() {
+            self.until = None;
+            if self.now != wanted {
+                self.now = wanted;
+            }
+            return false;
+        }
+        if self.now.is_none() {
+            return false;
+        }
+        let until = *self.until.get_or_insert(now + tail.max(HINDSIGHT));
+        if capturing && now < until {
+            return false;
+        }
+        *self = Self::default();
+        true
     }
 }
 
@@ -769,6 +848,8 @@ struct Core {
     shared: Arc<Shared>,
     hub: Arc<AudioHub>,
     ptt: Arc<AtomicBool>,
+    whisper: Arc<crate::whisper::Shared>,
+    route: Route,
     ptt_gate: crate::transmission::PttGate,
     transmission: crate::transmission::Settings,
     surfaces: Arc<Surfaces>,
@@ -800,6 +881,8 @@ impl Core {
             shared,
             hub,
             ptt: open.ptt.clone(),
+            whisper: open.whisper.clone(),
+            route: Route::default(),
             ptt_gate: crate::transmission::PttGate::default(),
             transmission: open.transmission,
             surfaces: open.surfaces.clone(),
@@ -1082,28 +1165,44 @@ impl Core {
         let active = self.hub.active();
         let active = lines.iter().find(|line| line.id == active);
         let mut routed = Vec::new();
+        let ptt = self.ptt.load(Ordering::Acquire);
+        let wanted = self.whisper.going();
+        let whispering = wanted.is_some();
+        // With the push-to-talk key held as well, there is no tail: the channel is next.
+        let push_to_talk = self.transmission.mode == crate::transmission::Mode::PushToTalk;
+        let tail = if push_to_talk && !ptt {
+            Duration::from_millis(self.transmission.ptt_release_ms.into())
+        } else {
+            Duration::ZERO
+        };
+        let ended = self
+            .route
+            .follow(wanted, self.capturing.is_some(), tail, now);
+        // By then nothing is left in the pipeline that was said to those you whispered to.
+        let capturing = self.capturing.filter(|_| !ended);
         for line in lines.iter() {
             line.adapt(now);
-            if line.follow(self.capturing, now) {
+            if line.follow(&self.route, capturing, now) {
                 routed.push(line.id);
             }
         }
         let capture = self.ptt_gate.allows(
             !routed.is_empty(),
-            self.ptt.load(Ordering::Acquire),
+            ptt || whispering,
             now,
             self.transmission,
         );
         if self.routed != routed {
-            tracing::info!(servers = ?routed, "voice routed");
+            tracing::info!(servers = ?routed, whisper = self.route.now.is_some(), "voice routed");
             self.routed = routed;
         }
         self.capturing = capture.then(|| self.capturing.unwrap_or(now));
         self.engine().set_capture(capture)?;
         // With push-to-talk, what is said without the key was never meant for anybody here.
         let listen = self.hub.listen_muted.load(Ordering::Acquire)
-            && (self.transmission.mode != crate::transmission::Mode::PushToTalk
-                || self.ptt.load(Ordering::Acquire));
+            && (!push_to_talk || ptt || whispering)
+            // The window says so itself while a whisper reaches nobody.
+            && self.route.now.as_ref().is_none_or(|going| *going.target != Target::Nobody);
         self.engine().listen_while_muted(listen);
         self.surfaces
             .set_audio_enabled(active.is_some_and(|line| !line.silent.load(Ordering::Acquire)));
@@ -1221,6 +1320,7 @@ mod tests {
             processing: crate::audio_processing::Settings::default(),
             transmission: crate::transmission::Settings::default(),
             ptt: Arc::new(AtomicBool::new(false)),
+            whisper: Default::default(),
             surfaces: Arc::new(Surfaces::default()),
         };
         assert_eq!(stand_in_notice(&open, &mic, &headset), None);
@@ -1262,6 +1362,7 @@ mod tests {
             processing: crate::audio_processing::Settings::default(),
             transmission,
             ptt: Arc::new(AtomicBool::new(false)),
+            whisper: Default::default(),
             surfaces: Arc::new(Surfaces::default()),
         };
         let engine = AudioEngine::without_devices(transmission).unwrap();
@@ -1274,6 +1375,7 @@ mod tests {
             let (line, voice) = Line::new(SessionId(id), self.hub.known.clone()).unwrap();
             line.silent.store(false, Ordering::Release);
             line.can_send.store(true, Ordering::Release);
+            line.can_whisper.store(true, Ordering::Release);
             self.shared.lines.lock().unwrap().push(line.clone());
             (line, voice)
         }
@@ -1499,13 +1601,13 @@ mod tests {
         let (a, voice_a) = rig.line(1);
         let (b, voice_b) = rig.line(2);
         let (a, b) = (link(&rig, &a, voice_a), link(&rig, &b, voice_b));
-        b.set_can_send(false);
+        b.set_can_send(false, false);
         rig.hub.set_active(Some(SessionId(2)));
         rig.speak();
         rig.speak();
         assert!(a.transmitting() && !b.transmitting());
-        b.set_can_send(true);
-        a.set_can_send(false);
+        b.set_can_send(true, true);
+        a.set_can_send(false, false);
         rig.speak();
         assert!(!a.transmitting() && b.transmitting());
     }
@@ -1523,16 +1625,17 @@ mod tests {
             .try_send(Voice {
                 codec: CodecType::OpusVoice,
                 data: vec![1],
+                to: None,
             })
             .is_ok()
         {}
         line.can_send.store(false, Ordering::Release);
         rig.tick();
-        assert!(lock(&line.speech).owed);
+        assert!(lock(&line.speech).owed.is_some());
         drain(&mut a);
         drain(&mut b);
         rig.speak();
-        assert!(!lock(&line.speech).owed);
+        assert!(lock(&line.speech).owed.is_none());
         assert_eq!(drain(&mut a), [Vec::<u8>::new()]);
         assert!(voice_in(&drain(&mut b)), "the other server never noticed");
     }
@@ -2002,6 +2105,154 @@ mod tests {
         assert_eq!(drain(&mut a), [Vec::<u8>::new()]);
         assert_eq!(drain(&mut b), [Vec::<u8>::new()]);
         assert!(drain(&mut c).is_empty());
+    }
+
+    fn whisper(server: u64, name: &str) -> Option<Going> {
+        let target = Target::Person {
+            id: 7,
+            uid: name.into(),
+        };
+        Some(Going {
+            server,
+            target: Arc::new(target),
+        })
+    }
+
+    /// What arrived: for whom, or `None` for the channel, and whether it is voice or an end.
+    fn arrived(voice: &mut mpsc::Receiver<Voice>) -> Vec<(Option<String>, bool)> {
+        let mut all: Vec<_> = std::iter::from_fn(|| voice.try_recv().ok())
+            .map(|voice| {
+                let to = voice.to.map(|to| match &*to {
+                    Target::Person { uid, .. } => uid.clone(),
+                    other => format!("{other:?}"),
+                });
+                (to, !voice.data.is_empty())
+            })
+            .collect();
+        all.dedup();
+        all
+    }
+
+    fn to(name: &str) -> Option<String> {
+        Some(name.into())
+    }
+
+    #[test]
+    fn a_whisper_reaches_them_alone_down_to_its_last_word() {
+        let mut rig = rig(crate::transmission::Settings::default());
+        let (_a, mut a) = rig.line(1);
+        let (_b, mut b) = rig.line(2);
+        let start = Instant::now();
+        rig.speak_at(start);
+        rig.speak_at(start);
+        arrived(&mut a);
+        arrived(&mut b);
+        rig.core.whisper.set(whisper(1, "mara"), None);
+        rig.speak_at(start);
+        rig.speak_at(start);
+        assert_eq!(arrived(&mut a), [(None, false), (to("mara"), true)]);
+        // The other server, where you are unmuted too, hears that you stopped and no more.
+        assert_eq!(arrived(&mut b), [(None, false)]);
+        // Let go: what is still on its way was said to them.
+        rig.core.whisper.set(None, None);
+        for at in [Duration::ZERO, HINDSIGHT / 2, HINDSIGHT - TICK] {
+            rig.speak_at(start + at);
+            assert_eq!(arrived(&mut a), [(to("mara"), true)], "{at:?}");
+            assert_eq!(arrived(&mut b), []);
+        }
+        rig.speak_at(start + HINDSIGHT);
+        rig.speak_at(start + HINDSIGHT);
+        assert_eq!(arrived(&mut a), [(to("mara"), false), (None, true)]);
+        assert_eq!(arrived(&mut b), [(None, true)]);
+    }
+
+    #[test]
+    fn a_whisper_opens_push_to_talk_and_its_tail_stays_with_them() {
+        let release = 2 * HINDSIGHT;
+        let mut rig = rig(crate::transmission::Settings {
+            mode: crate::transmission::Mode::PushToTalk,
+            ptt_release_ms: release.as_millis() as u16,
+            ..Default::default()
+        });
+        let (_a, mut a) = rig.line(1);
+        let start = Instant::now();
+        rig.speak_at(start);
+        assert_eq!(arrived(&mut a), [], "no key is held");
+        rig.core.whisper.set(whisper(1, "mara"), None);
+        rig.core.tick(start).unwrap();
+        rig.speak_at(start);
+        rig.speak_at(start);
+        assert_eq!(arrived(&mut a), [(to("mara"), true)]);
+        rig.core.whisper.set(None, None);
+        rig.speak_at(start + TICK);
+        rig.speak_at(start + release);
+        rig.speak_at(start + release + 2 * TICK);
+        rig.speak_at(start + release + 3 * TICK);
+        assert_eq!(
+            arrived(&mut a),
+            [(to("mara"), true), (to("mara"), false)],
+            "the channel hears none of it"
+        );
+    }
+
+    #[test]
+    fn a_whisper_nobody_can_get_is_said_to_nobody() {
+        let mut rig = rig(crate::transmission::Settings::default());
+        let (_a, mut a) = rig.line(1);
+        let (_b, mut b) = rig.line(2);
+        let start = Instant::now();
+        rig.speak_at(start);
+        rig.speak_at(start);
+        arrived(&mut a);
+        arrived(&mut b);
+        for server in [0, 1] {
+            let target = Arc::new(Target::Nobody);
+            rig.core.whisper.set(Some(Going { server, target }), None);
+            for tick in 0..5 {
+                rig.speak_at(start + tick * TICK);
+            }
+            let (to_a, to_b) = (arrived(&mut a), arrived(&mut b));
+            assert!(to_a.iter().chain(&to_b).all(|(_, voice)| !voice));
+        }
+    }
+
+    #[test]
+    fn from_one_whisper_to_the_next_the_last_words_go_to_neither() {
+        let mut rig = rig(crate::transmission::Settings::default());
+        let (_a, mut a) = rig.line(1);
+        let start = Instant::now();
+        rig.speak_at(start);
+        rig.core.whisper.set(whisper(1, "mara"), None);
+        let later = start + HINDSIGHT;
+        rig.speak_at(later);
+        rig.speak_at(later);
+        arrived(&mut a);
+        rig.core.whisper.set(whisper(1, "theo"), None);
+        rig.speak_at(later);
+        rig.speak_at(later + HINDSIGHT - TICK);
+        assert_eq!(arrived(&mut a), [(to("mara"), false)]);
+        rig.speak_at(later + HINDSIGHT);
+        assert_eq!(arrived(&mut a), [(to("theo"), true)]);
+    }
+
+    #[test]
+    fn a_channel_that_keeps_you_quiet_doesnt_keep_a_whisper_in() {
+        let mut rig = rig(crate::transmission::Settings::default());
+        let (line, mut a) = rig.line(1);
+        line.can_send.store(false, Ordering::Release);
+        rig.speak();
+        rig.speak();
+        assert_eq!(arrived(&mut a), []);
+        rig.core.whisper.set(whisper(1, "mara"), None);
+        rig.speak();
+        rig.speak();
+        rig.speak();
+        assert_eq!(arrived(&mut a), [(to("mara"), true)]);
+        // Muted, it does.
+        line.can_whisper.store(false, Ordering::Release);
+        rig.speak();
+        rig.speak();
+        assert_eq!(arrived(&mut a), [(to("mara"), false)]);
     }
 
     #[test]

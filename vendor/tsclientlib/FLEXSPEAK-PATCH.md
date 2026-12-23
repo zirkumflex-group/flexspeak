@@ -37,6 +37,8 @@ Local changes:
   filled in. `AudioHandler` also counts packets for each talker.
 - `src/audio/decoder.rs` calls the Opus decoder directly, so it can set the complexity that
   turns on neural concealment. The `audiopus-unstable` feature is gone with audiopus's decoder.
+- `Connection::send_audio` no longer warns about a whisper sent without the talk power for the
+  channel: it doesn't need any, and the warning came with every packet.
 - Keep the stable upstream formatting options and allow five pre-existing Clippy
   lint categories only in this vendored crate; application lints remain strict.
 
