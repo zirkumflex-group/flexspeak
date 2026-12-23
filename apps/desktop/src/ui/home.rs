@@ -16,6 +16,7 @@ use super::{
     ServersMenu, chat, connection, dispatch, icons, log, members, monster, rail, send, statistics,
     streams,
 };
+use crate::whisper_app::Msg;
 use crate::{App, Message, Tab, client, usage};
 
 pub fn normal(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -984,7 +985,7 @@ fn connecting_pane(s: &App, t: &Theme) -> El {
 /// what is yours: your share and your voice.
 fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
     members::menu(s, t, k, layer);
-    channel_menu(s, k, layer);
+    channel_menu(s, t, k, layer);
     streams::share_menu(s, t, k, layer);
     members::ghost(s, t, layer);
     let log = log::view(s, cx, t, k);
@@ -1109,7 +1110,8 @@ fn voice_controls(s: &App, t: &Theme, k: &Kit) -> El {
         .pt(10.0)
         .pb(size::EDGE)
         .gap(8.0)
-        .children(divider_over(s, t));
+        .children(divider_over(s, t))
+        .children(whisper_bar(s, t));
     if s.server().streaming.sharing.active() {
         panel = panel.child(streams::live_bar(s, t, k));
     }
@@ -1117,6 +1119,63 @@ fn voice_controls(s: &App, t: &Theme, k: &Kit) -> El {
         .children(share_row(s, t))
         .child(controls)
         .child(live_meter(t, "mic-level", s.microphone_meter(), t.good))
+}
+
+/// Over your controls while you whisper: to whom, and who hears it. Laid out as the live bar is,
+/// in `private`; in `fair` once nobody hears you, since what you say then goes nowhere at all.
+fn whisper_bar(s: &App, t: &Theme) -> Option<El> {
+    let status = s.whisper_status()?;
+    let ink = if status.reaches { t.private } else { t.fair };
+    let words = col()
+        .key("whisper-words")
+        .grow(1.0)
+        .min_w(0.0)
+        .py(6.0)
+        .gap(1.0)
+        .child(
+            text(status.name.clone())
+                .font(ty::BODY_STRONG)
+                .color(t.text)
+                .truncate_fade()
+                .a11y_hidden(),
+        )
+        // Who hears you is worth a second line; the end of a long name isn't.
+        .child(
+            text(status.detail.clone())
+                .font(ty::CAPTION)
+                .color(if status.reaches { t.muted } else { t.fair })
+                .wrap()
+                .a11y_hidden(),
+        );
+    let mut bar = row()
+        .key("whisper-bar")
+        .w_full()
+        .pr(3.0)
+        .center_y()
+        .radius(radius::CONTROL)
+        .fill(ink.alpha(if t.dark { 0.14 } else { 0.10 }))
+        .motion(motion::QUICK)
+        .live_region(rune::LiveRegion::Polite)
+        .label(format!("Whispering to {}. {}", status.name, status.detail))
+        .child(
+            // The words start where the channels' names do.
+            el().w(size::LEAD + size::LEAD_GAP)
+                .center()
+                .child(icon(&icons::WHISPER, 15.0).color(ink).a11y_hidden()),
+        )
+        .child(words);
+    // One you hold a key for ends as you let go, so there is nothing to press.
+    if s.whispering.as_ref().is_some_and(|w| !w.held) {
+        bar = bar.child(icon_button_with(
+            t,
+            "stop-whisper",
+            icon(&icons::STOP, 16.0).color(t.muted).a11y_hidden(),
+            "Stop whispering",
+            Variant::Leave,
+            Some(Message::Whisper(Msg::Stop)),
+        ));
+    }
+    Some(bar)
 }
 
 /// The hairline over your controls, while the log stands open above them.
@@ -1412,6 +1471,9 @@ fn channel_tree(s: &App, t: &Theme) -> El {
     let mut tree = col().key("channels").w_full().gap(2.0);
     let channels = &s.server().state.channels;
     let everyone = s.subscribe_all.load(std::sync::atomic::Ordering::Relaxed);
+    // Who a whisper going on reaches, and who is whispering to you.
+    let reach = s.whisper_reach().unwrap_or_default();
+    let whispering = s.whispering_here();
     for line in s.server().tree(everyone).lines {
         let (index, look, level, gap) = match line {
             Line::Channel {
@@ -1426,11 +1488,21 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                 step,
                 gap,
             } => {
-                tree = tree.child(channel_run(s, t, &name, &numbers, step, gap));
+                tree = tree.child(channel_run(s, t, &name, &numbers, step, gap, &reach.0));
                 continue;
             }
         };
         let channel = &channels[index];
+        let among = |ids: &dyn Fn(u16) -> bool| -> Vec<u16> {
+            let ids = channel.members.iter().map(|m| m.id).filter(|id| ids(*id));
+            ids.collect()
+        };
+        let whisper = Whisper {
+            channel: reach.0.contains(&channel.id),
+            hearing: among(&|id| reach.1.contains(&id)),
+            to_you: among(&|id| s.server().whisperers.contains(&id)),
+            yours: whispering && channel.members.iter().any(|member| member.is_self),
+        };
         // Only a channel with people or subchannels under it has anything to fold away.
         let foldable = !channel.members.is_empty()
             || channels
@@ -1490,7 +1562,10 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                 s.loopback,
                 s.server().deafened,
                 (s.loopback || s.server().hears_you(), s.blocked_here()),
-                s.ui.drag.as_ref().and_then(|drag| drag.target),
+                (
+                    s.ui.drag.as_ref().and_then(|drag| drag.target),
+                    whisper.clone(),
+                ),
             ),
             || {
                 // Every row runs the tree's full width, so its highlight does too; only what it
@@ -1512,7 +1587,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                             s,
                             t,
                             member,
-                            member_row(s, t, member, current, step + CHANNEL_INDENT),
+                            member_row(s, t, member, current, step + CHANNEL_INDENT, &whisper),
                         ));
                     }
                     members
@@ -1520,12 +1595,12 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                 match (look, &spacer) {
                     (Look::Spacer, Some(spacer)) => {
                         return node
-                            .child(spacer_row(t, channel, spacer, current))
+                            .child(spacer_row(t, channel, spacer, current, whisper.channel))
                             .children(members);
                     }
                     (Look::Heading(head), _) => {
                         return node
-                            .child(heading_row(t, channel, current, head))
+                            .child(heading_row(t, channel, current, head, whisper.channel))
                             .children(members);
                     }
                     _ => {}
@@ -1624,6 +1699,17 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                             .label(format!("{count} {people}")),
                     );
                 }
+                // The people's own marks are folded away with them.
+                if whisper.channel || (collapsed && !whisper.hearing.is_empty()) {
+                    name = name.child(whisper_mark(t, &icons::EAR, "Hears your whisper"));
+                }
+                if collapsed && !whisper.to_you.is_empty() {
+                    name = name.child(whisper_mark(
+                        t,
+                        &icons::WHISPER,
+                        "Someone here whispers to you",
+                    ));
+                }
                 let dropping =
                     s.ui.drag
                         .as_ref()
@@ -1632,6 +1718,8 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                     name = name
                         .fill(t.accent.alpha(0.24))
                         .border(1.0, t.accent.alpha(0.6));
+                } else if whisper.channel {
+                    name = name.fill(t.private.alpha(0.14));
                 } else if current {
                     name = name.fill(t.accent.alpha(0.11));
                 }
@@ -1724,6 +1812,7 @@ fn channel_run(
     numbers: &[(usize, String)],
     level: usize,
     gap: Gap,
+    whispered_to: &[u64],
 ) -> El {
     let session = s.server();
     let channels = &session.state.channels;
@@ -1774,11 +1863,13 @@ fn channel_run(
             _ if channel.has_password => "Click to join · a password will be requested",
             _ => "Click to join · right-click for options",
         };
+        let hears = whispered_to.contains(&id);
+        let heard = if hears { "\nHears your whisper" } else { "" };
         let mut cell = el()
             .key("name")
             .role("button")
             .label(channel.name.clone())
-            .help(format!("{}\n{hint}", channel.name))
+            .help(format!("{}{heard}\n{hint}", channel.name))
             .size(cell_width, QUIET_ROW)
             .center()
             .radius(radius::ROW)
@@ -1797,6 +1888,8 @@ fn channel_run(
             cell = cell
                 .fill(t.accent.alpha(0.24))
                 .border(1.0, t.accent.alpha(0.6));
+        } else if hears {
+            cell = cell.fill(t.private.alpha(0.14));
         }
         if joinable {
             cell = cell
@@ -1851,7 +1944,13 @@ fn unseen(t: &Theme) -> El {
 /// A label of a large server's tree: the words alone, level with the log's own heading. It opens
 /// and closes the section under it (`sections`). The chevron shows while that is closed, and
 /// otherwise under the pointer.
-fn heading_row(t: &Theme, channel: &client::Channel, current: bool, head: Option<Head>) -> El {
+fn heading_row(
+    t: &Theme,
+    channel: &client::Channel,
+    current: bool,
+    head: Option<Head>,
+    whispered_to: bool,
+) -> El {
     let name = plain(channel.title());
     let ink = if current {
         t.accent
@@ -1863,6 +1962,9 @@ fn heading_row(t: &Theme, channel: &client::Channel, current: bool, head: Option
     let mut help = vec![name.to_owned()];
     if current {
         help.push("Current channel".into());
+    }
+    if whispered_to {
+        help.push("Hears your whisper".into());
     }
     if let Some(head) = head {
         let channels = match head.quiet {
@@ -1897,7 +1999,9 @@ fn heading_row(t: &Theme, channel: &client::Channel, current: bool, head: Option
                 .min_w(0.0)
                 .a11y_hidden(),
         );
-    if current {
+    if whispered_to {
+        line = line.fill(t.private.alpha(0.14));
+    } else if current {
         line = line.fill(t.accent.alpha(0.11));
     }
     let Some(head) = head else {
@@ -1935,7 +2039,13 @@ fn plain(label: &str) -> &str {
 /// A spacer channel's own row: a section label across the tree, not somewhere to join. Only its
 /// look differs from a channel's: a server can put people in one, such as a lobby everyone
 /// arrives in, so it is lit while you are there and stands out while anyone is.
-fn spacer_row(t: &Theme, channel: &client::Channel, spacer: &client::Spacer, current: bool) -> El {
+fn spacer_row(
+    t: &Theme,
+    channel: &client::Channel,
+    spacer: &client::Spacer,
+    current: bool,
+    whispered_to: bool,
+) -> El {
     let name = spacer.text.trim();
     let label = text(match spacer.align {
         // Enough copies to cross the widest sidebar; the row clips the rest.
@@ -1959,6 +2069,9 @@ fn spacer_row(t: &Theme, channel: &client::Channel, spacer: &client::Spacer, cur
     if current {
         help.push("Current channel".into());
     }
+    if whispered_to {
+        help.push("Hears your whisper".into());
+    }
     help.retain(|line| !line.is_empty());
     let mut line = row()
         .key("name")
@@ -1972,7 +2085,9 @@ fn spacer_row(t: &Theme, channel: &client::Channel, spacer: &client::Spacer, cur
         .motion(motion::QUICK)
         .label(name.to_owned())
         .help(help.join("\n"));
-    if current {
+    if whispered_to {
+        line = line.fill(t.private.alpha(0.14));
+    } else if current {
         line = line.fill(t.accent.alpha(0.11));
     }
     match spacer.align {
@@ -1984,7 +2099,7 @@ fn spacer_row(t: &Theme, channel: &client::Channel, spacer: &client::Spacer, cur
 }
 
 /// Right-clicking a channel: join it, fold it, or make it the one you join on connecting.
-fn channel_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
+fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let Some((id, point)) = s.ui.channel_menu else {
         return;
     };
@@ -2033,6 +2148,20 @@ fn channel_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
                     dispatch(s, tx, Message::ToggleChannel(id));
                 }),
         );
+    // Your own channel hears you anyway.
+    if !current {
+        menu = menu.item(
+            MenuItem::new("Whisper to Channel")
+                .key("channel-whisper")
+                .lead(icon(&icons::WHISPER, 14.0).color(t.muted))
+                .help("Only the people in it hear you, until you stop")
+                .disabled(!s.live())
+                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                    s.ui.channel_menu = None;
+                    dispatch(s, tx, Message::Whisper(Msg::ToChannel(id)));
+                }),
+        );
+    }
     // Streams are announced by themselves; this is for the rare one that went unnoticed.
     if current {
         menu = menu.item(
@@ -2061,7 +2190,14 @@ fn channel_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
 const LEVEL_LINE: f32 = 13.0;
 
 /// One person, `step` in from where a channel's row starts.
-fn member_row(s: &App, t: &Theme, member: &client::Member, current: bool, step: f32) -> El {
+fn member_row(
+    s: &App,
+    t: &Theme,
+    member: &client::Member,
+    current: bool,
+    step: f32,
+    whisper: &Whisper,
+) -> El {
     let blocked = member.is_self && s.blocked_here();
     let quiet = member.is_self && !s.loopback && !s.server().hears_you();
     let sound_muted = member.sound_muted || (member.is_self && s.server().deafened);
@@ -2127,6 +2263,15 @@ fn member_row(s: &App, t: &Theme, member: &client::Member, current: bool, step: 
         glow = Some(monster::unboxed_glow(t, member.id, &lit.card, level));
         entry = entry.child(monster::unboxed_chip(t, &lit.card));
     }
+    // Whispers are what you need to know this second, so they stand right after the name.
+    if whisper.to_you.contains(&member.id) {
+        entry = entry.child(whisper_mark(t, &icons::WHISPER, "Whispers to you"));
+    } else if member.is_self && whisper.yours {
+        entry = entry.child(whisper_mark(t, &icons::WHISPER, "You're whispering"));
+    }
+    if whisper.hearing.contains(&member.id) {
+        entry = entry.child(whisper_mark(t, &icons::EAR, "Hears your whisper"));
+    }
     // Connection health only earns a place on the row when something is wrong; your own is
     // also in the title bar.
     let (health, detail) = s.member_health(member, current);
@@ -2189,6 +2334,26 @@ fn member_row(s: &App, t: &Theme, member: &client::Member, current: bool, step: 
         .children(glow)
         .child(entry)
         .children(level)
+}
+
+/// What the whispers going on mean for one channel's row and its people.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Whisper {
+    /// The channel itself is whispered to, with whoever is in it.
+    channel: bool,
+    /// Its people who hear your whisper.
+    hearing: Vec<u16>,
+    /// Its people who whisper to you.
+    to_you: Vec<u16>,
+    /// You are in it, whispering.
+    yours: bool,
+}
+
+/// A whisper's mark at the end of a row, in the colour of what is private.
+fn whisper_mark(t: &Theme, glyph: &'static rune::Icon, help: &'static str) -> El {
+    el().help(help)
+        .label(help)
+        .child(icon(glyph, 14.0).color(t.private))
 }
 
 /// Private messages from this person you haven't read.

@@ -165,7 +165,7 @@ fn display_name(account: &[u8]) -> Option<String> {
 }
 
 /// A server bookmark's address, with `:port` when it isn't the default, and its name if it has one.
-fn server_address(item: &[u8]) -> Option<(String, Option<String>)> {
+pub(crate) fn server_address(item: &[u8]) -> Option<(String, Option<String>)> {
     let top = fields(item)?;
     let bookmark = top.iter().find_map(|(number, field)| match field {
         Field::Bytes(bookmark) if *number == SERVER_BOOKMARK => Some(*bookmark),

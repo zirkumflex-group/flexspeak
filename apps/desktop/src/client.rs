@@ -30,7 +30,7 @@ use tsclientlib::{
     messages::c2s,
     prelude::*,
 };
-use tsproto_packets::packets::{AudioData, CodecType, InAudioBuf, OutAudio, OutCommand};
+use tsproto_packets::packets::{AudioData, CodecType, InAudioBuf, OutCommand, OutPacket};
 use tsproto_types::crypto::EccKeyPrivP256;
 
 /// One person's playback on this computer.
@@ -123,6 +123,7 @@ pub struct Config {
     pub audio_processing: crate::audio_processing::Settings,
     pub transmission: crate::transmission::Settings,
     pub ptt: Arc<AtomicBool>,
+    pub whisper: Arc<crate::whisper::Shared>,
     pub address: String,
     pub nickname: String,
     pub password: String,
@@ -531,6 +532,140 @@ impl Snapshot {
 /// A quiet gap longer than this makes the next whisper a new one.
 const WHISPER_GAP: Duration = Duration::from_secs(3);
 
+/// The server's channels and people as a whisper needs them.
+fn whisper_nodes(
+    state: &tsclientlib::data::Connection,
+) -> (
+    Vec<crate::whisper::ChannelNode>,
+    Vec<crate::whisper::ClientNode>,
+) {
+    let channels = state.channels.values();
+    let channels = channels.map(|channel| crate::whisper::ChannelNode {
+        id: channel.id.0,
+        parent: channel.parent.0,
+        name: channel.name.clone(),
+    });
+    let clients = state.clients.values();
+    let clients = clients.map(|client| crate::whisper::ClientNode {
+        id: client.id.0,
+        uid: client
+            .uid
+            .as_ref()
+            .map_or_else(String::new, |uid| uid_key(&uid.0)),
+        channel: client.channel.0,
+        // The server works out who is in a group.
+        ..Default::default()
+    });
+    (channels.collect(), clients.collect())
+}
+
+/// The IDs a whisper goes to on this server as it is now.
+fn resolve_whisper(
+    state: &tsclientlib::data::Connection,
+    target: &crate::whisper::Target,
+) -> crate::whisper::Resolved {
+    let (channels, clients) = whisper_nodes(state);
+    crate::whisper::resolve(target, &channels, &clients, state.own_client.0)
+}
+
+/// Whether the server takes a whisper from you. Unlike your voice, it gets out of a channel you
+/// may not talk in; the server checks the permission for it alone.
+fn can_whisper(state: &tsclientlib::data::Connection) -> bool {
+    state.clients.get(&state.own_client).is_some_and(|own| {
+        !own.input_muted
+            && own.input_hardware_enabled
+            && !own.output_muted
+            && own.output_hardware_enabled
+            && own.away_message.is_none()
+    })
+}
+
+/// Where your voice goes on this connection.
+#[derive(Default)]
+struct Outgoing {
+    /// The whisper last sent, with its IDs until the tree may have changed.
+    whisper: Option<(Arc<crate::whisper::Target>, crate::whisper::Resolved)>,
+    /// Whom the utterance under way goes to: your channel (`None`), or a whisper. `None` too
+    /// while there is none.
+    under_way: Option<Option<crate::whisper::Resolved>>,
+}
+
+impl Outgoing {
+    fn tree_changed(&mut self) {
+        self.whisper = None;
+    }
+
+    /// The packets for one frame. One ends the utterance for those who no longer hear it, and
+    /// there is none for a whisper nobody here gets: it never goes to the channel instead.
+    fn packets(
+        &mut self,
+        voice: &hub::Voice,
+        resolve: impl Fn(&crate::whisper::Target) -> crate::whisper::Resolved,
+    ) -> Vec<OutPacket> {
+        let packet = |to: Option<&crate::whisper::Resolved>, data: &[u8]| {
+            crate::whisper::voice_packet(to, voice.codec, data)
+        };
+        if voice.data.is_empty() {
+            let to = self.under_way.take();
+            return to.map(|to| packet(to.as_ref(), &[])).into_iter().collect();
+        }
+        let to = voice.to.as_ref().map(|target| {
+            if self
+                .whisper
+                .as_ref()
+                .is_none_or(|(known, _)| known != target)
+            {
+                self.whisper = Some((target.clone(), resolve(target)));
+            }
+            self.whisper.as_ref().expect("just resolved").1.clone()
+        });
+        let mut packets = Vec::new();
+        if self.under_way.as_ref().is_some_and(|before| *before != to) {
+            let before = self.under_way.take().expect("just seen");
+            packets.push(packet(before.as_ref(), &[]));
+        }
+        if to.as_ref().is_none_or(|to| !to.is_empty()) {
+            packets.push(packet(to.as_ref(), &voice.data));
+            self.under_way = Some(to);
+        }
+        packets
+    }
+}
+
+/// Who whispers to you, and who did last.
+#[derive(Default)]
+struct Whisperers {
+    heard: BTreeMap<u16, Instant>,
+    last: Option<u16>,
+    reported: (BTreeSet<u16>, Option<u16>),
+}
+
+impl Whisperers {
+    /// Someone counts as whispering through a pause this long.
+    const HOLD: Duration = Duration::from_secs(1);
+    /// A shorter gap than this is one of the network's, inside what they say.
+    const TURN: Duration = Duration::from_millis(300);
+
+    fn packet(&mut self, id: u16, now: Instant) {
+        let before = self.heard.insert(id, now);
+        if before.is_none_or(|at| now.saturating_duration_since(at) >= Self::TURN) {
+            self.last = Some(id);
+        }
+    }
+
+    /// Hands both to `send` when they differ from what was last delivered.
+    fn report(&mut self, now: Instant, send: impl FnOnce(BTreeSet<u16>, Option<u16>) -> bool) {
+        self.heard
+            .retain(|_, at| now.saturating_duration_since(*at) < Self::HOLD);
+        let current: BTreeSet<u16> = self.heard.keys().copied().collect();
+        if (&current, &self.last) != (&self.reported.0, &self.reported.1)
+            && send(current.clone(), self.last)
+        {
+            self.reported = (current, self.last);
+        }
+    }
+}
+
 /// What the status says when the connection dropped and is being re-established.
 pub const CONNECTION_LOST: &str = "Connection lost. Reconnecting…";
 
@@ -823,6 +958,11 @@ fn activity(state: &tsclientlib::data::Connection, change: &BookEvent) -> Option
 pub enum Event {
     /// People arriving, moving and leaving since the last update.
     Activity(Vec<Activity>),
+    /// Who is whispering to you now, and who was the last to start.
+    Whispers {
+        from: BTreeSet<u16>,
+        last: Option<u16>,
+    },
     Status(String),
     /// The connection dropped and comes back by itself: the next attempt starts in `wait` (with
     /// none, one is being made now), and `cause` says why it isn't back yet. Sent after the
@@ -1736,6 +1876,7 @@ async fn run_connection(
                 processing: config.audio_processing.for_session(false),
                 transmission: config.transmission,
                 ptt: config.ptt.clone(),
+                whisper: config.whisper.clone(),
                 surfaces: config.video_surfaces.clone(),
             },
         )
@@ -1816,6 +1957,8 @@ async fn run_connection(
         let mut server_info_enabled = true;
         let mut last_voice = None;
         let mut last_whisper: Option<Instant> = None;
+        let mut whisperers = Whisperers::default();
+        let mut outgoing = Outgoing::default();
         let mut speakers = Speakers::default();
         // What this server last told the app about the shared devices; `None` until it has.
         let mut reported_trouble: Option<Option<hub::Trouble>> = None;
@@ -1849,7 +1992,7 @@ async fn run_connection(
                 subscription = None;
                 subscribed = None;
                 connected = false;
-                audio.set_can_send(false);
+                audio.set_can_send(false, false);
                 audio.set_silent(true);
                 audio.clear_playback();
                 server_usage = None;
@@ -1862,6 +2005,8 @@ async fn run_connection(
                 pending_rename = None;
                 last_voice = None;
                 speakers.clear();
+                whisperers.heard.clear();
+                outgoing = Outgoing::default();
                 let network = traffic.reset_transport(Instant::now());
                 let _ = events.try_send(Event::Usage { network, connection: ConnectionUsage::default() });
                 let _ = events.try_send(Event::Status(CONNECTION_LOST.into()));
@@ -1890,7 +2035,7 @@ async fn run_connection(
                 // server says so.
                 Step::Command(Some(Command::Mute(value))) => {
                     controls.desired.muted = value;
-                    if value { audio.set_can_send(false); }
+                    if value { audio.set_can_send(false, false); }
                     controls.changed(&mut flow.borrow_mut(), Instant::now());
                     let _ = events.try_send(Event::Controls { confirmed: controls.confirmed, pending: controls.pending.is_some() || controls.confirmed != Some(controls.desired) });
                 },
@@ -1898,7 +2043,7 @@ async fn run_connection(
                     controls.desired.deafened = value;
                     audio.set_silent(value || !connected);
                     audio.clear_playback();
-                    audio.set_can_send(false);
+                    audio.set_can_send(false, false);
                     controls.changed(&mut flow.borrow_mut(), Instant::now());
                     let _ = events.try_send(Event::Controls { confirmed: controls.confirmed, pending: controls.pending.is_some() || controls.confirmed != Some(controls.desired) });
                 },
@@ -2075,6 +2220,7 @@ async fn run_connection(
                 },
                 Step::Network(Some(Ok(event))) => match event {
                     StreamItem::BookEvents(changes) => {
+                        outgoing.tree_changed();
                         // The first batch is everyone already here, not people arriving.
                         let first_batch = !connected;
                         if !connected {
@@ -2191,6 +2337,11 @@ async fn run_connection(
                     },
                     StreamItem::Audio(packet) => {
                         received += 1;
+                        let whisper = matches!(packet.data().data(), AudioData::S2CWhisper { .. });
+                        // Whispers turned off in Settings are dropped unheard, with no cue.
+                        if whisper && !config.whisper.accept.load(Ordering::Acquire) {
+                            continue;
+                        }
                         if let AudioData::S2CWhisper { from, data, .. } = packet.data().data()
                             && !data.is_empty()
                             && !controls.desired.deafened
@@ -2202,12 +2353,17 @@ async fn run_connection(
                                 let _ = events.try_send(Event::Activity(vec![Activity { kind: ActivityKind::Whispered, name, channel: String::new(), is_self: false, entered_yours: true, left_yours: false }]));
                             }
                             last_whisper = Some(now);
+                            whisperers.packet(*from, now);
+                            config.whisper.hear(now);
                         }
                         if let AudioData::S2C { from, data, .. } | AudioData::S2CWhisper { from, data, .. } = packet.data().data() {
                             speakers.packet(*from, data.is_empty(), Instant::now());
                         }
                         if !controls.desired.deafened && connection.can_receive_audio() {
-                            let playback = sender_playback(&connection, &config.listening, &packet);
+                            let mut playback = sender_playback(&connection, &config.listening, &packet);
+                            if !whisper {
+                                playback.gain *= config.whisper.others(Instant::now());
+                            }
                             audio.receive(packet, playback);
                         }
                     },
@@ -2353,20 +2509,23 @@ async fn run_connection(
                 Step::Media(generation, event) => streams.media_event(&mut connection, generation, event),
                 Step::Voice(None) => {}
                 Step::Voice(Some(voice)) => {
-                    let can_send = connected && controls.capture_allowed() && connection.can_send_audio();
+                    if !connected { continue; }
+                    let state = connection.get_state()?;
+                    let can_send = controls.capture_allowed() && if voice.to.is_some() { can_whisper(state) } else { connection.can_send_audio() };
                     // Empty packets end an utterance when push-to-talk or voice activation closes.
-                    if voice.data.is_empty() {
-                        if connected {
-                            connection.send_audio(OutAudio::new(&AudioData::C2S { id: 0, codec: voice.codec, data: &voice.data }))?;
-                        }
-                    } else if can_send {
+                    let packets = if can_send || voice.data.is_empty() { outgoing.packets(&voice, |target| resolve_whisper(state, target)) } else { Vec::new() };
+                    if packets.is_empty() { continue; }
+                    let own = state.own_client.0;
+                    if !voice.data.is_empty() {
                         if audio.level().sqrt() > crate::audio::SPEAKING_METER {
-                            speakers.packet(connection.get_state()?.own_client.0, false, Instant::now());
+                            speakers.packet(own, false, Instant::now());
                         }
-                        let _trace = profiler::scope(Category::Network, "network.send_voice");
-                        connection.send_audio(OutAudio::new(&AudioData::C2S { id: 0, codec: voice.codec, data: &voice.data }))?;
                         sent += 1;
                         last_voice = Some(Instant::now());
+                    }
+                    let _trace = profiler::scope(Category::Network, "network.send_voice");
+                    for packet in packets {
+                        connection.send_audio(packet)?;
                     }
                 },
                 Step::Tick => {
@@ -2381,11 +2540,13 @@ async fn run_connection(
                         }
                         streams.publisher.set_voice_output(audio.output());
                         let can_send = connected && controls.capture_allowed() && connection.can_send_audio();
-                        audio.set_can_send(can_send);
+                        let can_whisper = connected && controls.capture_allowed() && connection.get_state().is_ok_and(can_whisper);
+                        audio.set_can_send(can_send, can_whisper);
                         audio.set_silent(controls.desired.deafened || !connected);
-                        report_transmission(events, &mut reported_transmission, can_send && audio.transmitting());
+                        report_transmission(events, &mut reported_transmission, (can_send || can_whisper) && audio.transmitting());
                         let now = Instant::now();
                         speakers.report(now, |talking| events.try_send(Event::Talking(talking)).is_ok());
+                        whisperers.report(now, |from, last| events.try_send(Event::Whispers { from, last }).is_ok());
                         let expired = flow.borrow_mut().expired(now);
                         for (ticket, operation) in expired {
                             if controls.unanswered(ticket) {
@@ -2715,6 +2876,83 @@ mod tests {
             Cause::of_loss(tsclientlib::TemporaryDisconnectReason::Serverstop),
             Cause::ServerStopped
         );
+    }
+
+    #[test]
+    fn a_frame_goes_to_whom_it_was_said_to_or_nowhere() {
+        use crate::whisper::{Resolved, Target};
+        use tsproto_packets::packets::PacketType;
+        let person = |id: u16| {
+            let uid = id.to_string();
+            Some(Arc::new(Target::Person { id, uid }))
+        };
+        let voice = |to: &Option<Arc<Target>>, data: &[u8]| hub::Voice {
+            codec: CodecType::OpusVoice,
+            data: data.to_vec(),
+            to: to.clone(),
+        };
+        // Client 9 is on the list but not on the server.
+        let resolve = |target: &Target| match target {
+            Target::Person { id, .. } if *id != 9 => Resolved::Listed {
+                channels: Vec::new(),
+                clients: vec![*id],
+            },
+            _ => Resolved::default(),
+        };
+        // To whom each packet goes, and how much of your voice is in it.
+        let sent = |packets: Vec<OutPacket>| -> Vec<(Option<u8>, usize)> {
+            let read = |packet: &OutPacket| {
+                let content = packet.content();
+                match packet.header().packet_type() {
+                    PacketType::Voice => (None, content.len() - 3),
+                    _ => (Some(content[6]), content.len() - 7),
+                }
+            };
+            packets.iter().map(read).collect()
+        };
+        let mut outgoing = Outgoing::default();
+        let mut say = |to: &Option<Arc<Target>>, data: &[u8]| {
+            sent(outgoing.packets(&voice(to, data), resolve))
+        };
+        let (mara, away) = (person(3), person(9));
+        assert_eq!(say(&None, &[1, 2]), [(None, 2)]);
+        // The channel hears that you stopped, and nothing of the whisper.
+        assert_eq!(say(&mara, &[1]), [(None, 0), (Some(3), 1)]);
+        assert_eq!(say(&mara, &[1]), [(Some(3), 1)]);
+        assert_eq!(say(&away, &[1]), [(Some(3), 0)]);
+        assert_eq!(say(&away, &[1]), []);
+        assert_eq!(say(&away, &[]), []);
+        assert_eq!(say(&mara, &[1]), [(Some(3), 1)]);
+        assert_eq!(say(&mara, &[]), [(Some(3), 0)]);
+        assert_eq!(say(&None, &[]), [], "nothing was under way");
+    }
+
+    #[test]
+    fn two_whisperers_are_told_once_and_the_last_to_start_is_the_one_to_answer() {
+        let mut whisperers = Whisperers::default();
+        let start = Instant::now();
+        let told = |whisperers: &mut Whisperers, now| {
+            let mut told = None;
+            whisperers.report(now, |from, last| {
+                told = Some((from.into_iter().collect::<Vec<_>>(), last));
+                true
+            });
+            told
+        };
+        let mut now = start;
+        whisperers.packet(1, now);
+        assert_eq!(told(&mut whisperers, now), Some((vec![1], Some(1))));
+        whisperers.packet(2, now);
+        assert_eq!(told(&mut whisperers, now), Some((vec![1, 2], Some(2))));
+        // Both go on: packet by packet nothing changes.
+        for _ in 0..20 {
+            now += Duration::from_millis(20);
+            whisperers.packet(1, now);
+            whisperers.packet(2, now);
+            assert_eq!(told(&mut whisperers, now), None);
+        }
+        now += Whisperers::HOLD;
+        assert_eq!(told(&mut whisperers, now), Some((vec![], Some(2))));
     }
 
     #[test]
@@ -3099,6 +3337,231 @@ mod tests {
                 .filter(|channel| channel.join_access == JoinAccess::Unknown)
                 .count()
         );
+        Ok(())
+    }
+
+    /// Drives every connection for a while. Returns how much of `from`'s voice each one got, as
+    /// their channel's and whispered.
+    async fn heard_by(
+        connections: &mut [Connection],
+        from: u16,
+        time: Duration,
+    ) -> Result<Vec<(usize, usize)>> {
+        let listening = connections.iter_mut().map(|connection| async move {
+            let mut heard = (0, 0);
+            let until = tokio::time::Instant::now() + time;
+            loop {
+                let mut events = connection.events();
+                let Ok(event) = tokio::time::timeout_at(until, events.next()).await else {
+                    return Ok(heard);
+                };
+                let event = event.context("Disconnected")??;
+                let StreamItem::Audio(packet) = event else {
+                    continue;
+                };
+                match packet.data().data() {
+                    AudioData::S2C {
+                        from: who, data, ..
+                    } if *who == from => {
+                        heard.0 += usize::from(!data.is_empty());
+                    }
+                    AudioData::S2CWhisper {
+                        from: who, data, ..
+                    } if *who == from => {
+                        heard.1 += usize::from(!data.is_empty());
+                    }
+                    _ => {}
+                }
+            }
+        });
+        futures::future::join_all(listening)
+            .await
+            .into_iter()
+            .collect()
+    }
+
+    /// Needs the channels Lobby > Raid night and AFK, and makes no sound anywhere.
+    #[tokio::test]
+    #[ignore = "Explicit network-only QA; set NATIVE_VOICE_TEST_SERVER to a server of your own"]
+    async fn a_server_brings_whispers_to_whom_the_app_says_and_to_nobody_else() -> Result<()> {
+        use crate::whisper::{self, Entry, Group, GroupKind, List, Resolved, Scope, Target, Whom};
+        /// What it is, who speaks, to whom, and who gets it unless the app has to say.
+        type Case = (String, usize, Option<Target>, Option<Vec<usize>>);
+        let address = std::env::var("NATIVE_VOICE_TEST_SERVER")?;
+        // One after another, slowly: a server bans an address that connects too often.
+        let settle = Duration::from_secs(6);
+        let mut connections = Vec::new();
+        let mut rooms = Vec::new();
+        // You and a neighbour in the lobby, two in the raid below it, and one who is away.
+        for (name, room) in [
+            ("You", 0),
+            ("Neighbour", 0),
+            ("Mara", 1),
+            ("Theo", 1),
+            ("Away", 2),
+        ] {
+            let mut build = Connection::build(address.clone())
+                .name(format!("Whisper {name}"))
+                .identity(Identity::create());
+            if let Some(room) = rooms.get(room) {
+                build = build.channel_id(ChannelId(*room));
+            }
+            connections.push(build.connect()?);
+            heard_by(&mut connections, 0, settle).await?;
+            if rooms.is_empty() {
+                let channels = &connections[0].get_state()?.channels;
+                for name in ["Lobby", "Raid night", "AFK"] {
+                    let channel = channels.values().find(|channel| channel.name == name);
+                    rooms.push(channel.with_context(|| format!("no {name}"))?.id.0);
+                }
+                let state = connections[0].get_state()?;
+                state
+                    .server
+                    .set_subscribed(true)
+                    .send(&mut connections[0])?;
+            }
+        }
+        for connection in &mut connections {
+            let subscribe = connection.get_state()?.server.set_subscribed(true);
+            subscribe.send(connection)?;
+        }
+        heard_by(&mut connections, 0, settle).await?;
+
+        let ids: Vec<u16> = connections
+            .iter()
+            .map(|connection| Ok(connection.get_state()?.own_client.0))
+            .collect::<Result<_>>()?;
+        let uid = |connections: &[Connection], who: usize| -> Result<String> {
+            let state = connections[0].get_state()?;
+            let client = state.clients.get(&ClientId(ids[who])).context("not seen")?;
+            Ok(uid_key(&client.uid.as_ref().context("no identity")?.0))
+        };
+        let listed = |entries: Vec<Entry>| {
+            Target::List(List {
+                to: Whom::Listed(entries),
+                ..List::new("live".into(), "Live".into())
+            })
+        };
+        let channel = |path: &str, subchannels| Entry::Channel {
+            path: path.into(),
+            subchannels,
+        };
+        let mara = uid(&connections, 2)?;
+        let mut cases: Vec<Case> = vec![
+            ("your channel".into(), 0, None, Some(vec![1])),
+            (
+                "one person".into(),
+                0,
+                Some(Target::Person {
+                    id: ids[2],
+                    uid: mara.clone(),
+                }),
+                Some(vec![2]),
+            ),
+            (
+                "a person and a channel".into(),
+                0,
+                Some(listed(vec![
+                    Entry::Client {
+                        uid: mara,
+                        name: String::new(),
+                    },
+                    channel("AFK", false),
+                ])),
+                Some(vec![2, 4]),
+            ),
+            (
+                "a channel and those below".into(),
+                4,
+                Some(listed(vec![channel("Lobby", true)])),
+                Some(vec![0, 1, 2, 3]),
+            ),
+            (
+                "nobody".into(),
+                0,
+                Some(listed(vec![channel("Gone", false)])),
+                Some(vec![]),
+            ),
+        ];
+        for sender in [0, 2] {
+            for scope in Scope::ALL {
+                let group = Group {
+                    kind: GroupKind::Everyone,
+                    id: 0,
+                    scope,
+                };
+                let target = Target::List(List {
+                    to: Whom::Group(group),
+                    ..List::new("live".into(), "Live".into())
+                });
+                cases.push((format!("everyone, {scope:?}"), sender, Some(target), None));
+            }
+        }
+        let mut wrong = Vec::new();
+        for (name, sender, target, expected) in cases {
+            let mut outgoing = Outgoing::default();
+            let state = connections[sender].get_state()?;
+            // What the app's window says about who hears it.
+            let expected = expected.unwrap_or_else(|| {
+                let (channels, clients) = whisper_nodes(state);
+                let own = state.own_client.0;
+                let to = whisper::resolve(target.as_ref().unwrap(), &channels, &clients, own);
+                let hearers = whisper::hearers(&to, &channels, &clients, own).unwrap();
+                (0..ids.len())
+                    .filter(|who| hearers.contains(&ids[*who]))
+                    .collect()
+            });
+            let to = target.map(Arc::new);
+            let mut packets = Vec::new();
+            for data in [&[1u8, 2, 3][..]; 5].into_iter().chain([&[][..]]) {
+                let voice = hub::Voice {
+                    codec: CodecType::OpusVoice,
+                    data: data.to_vec(),
+                    to: to.clone(),
+                };
+                packets.extend(outgoing.packets(&voice, |target| resolve_whisper(state, target)));
+            }
+            for packet in packets {
+                connections[sender].send_audio(packet)?;
+            }
+            let heard = heard_by(&mut connections, ids[sender], Duration::from_millis(600)).await?;
+            let whispered = to.is_some();
+            let got: Vec<usize> = (0..ids.len()).filter(|who| heard[*who] != (0, 0)).collect();
+            let as_said = heard.iter().all(|(voice, whisper)| {
+                if whispered {
+                    *voice == 0
+                } else {
+                    *whisper == 0
+                }
+            });
+            println!("from {sender}, {name}: heard by {got:?}, expected {expected:?}");
+            if got != expected || !as_said {
+                wrong.push(name);
+            }
+        }
+        // The longest one the app sends: only channels, the last of them real. TeamSpeak 6 took
+        // 100 as well (6.0.0-beta14), so the limit is TeamSpeak 3's.
+        let mut channels: Vec<u64> = (1..whisper::MOST_TARGETS as u64)
+            .map(|n| 5000 + n)
+            .collect();
+        channels.push(rooms[1]);
+        let to = Resolved::Listed {
+            channels,
+            clients: Vec::new(),
+        };
+        connections[0].send_audio(whisper::voice_packet(
+            Some(&to),
+            CodecType::OpusVoice,
+            &[7; 160],
+        ))?;
+        let heard = heard_by(&mut connections, ids[0], Duration::from_millis(600)).await?;
+        if heard[2].1 != 1 {
+            wrong.push("the longest".into());
+        }
+        for connection in &mut connections {
+            close(connection).await;
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
         Ok(())
     }
 
