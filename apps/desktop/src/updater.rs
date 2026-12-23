@@ -2415,8 +2415,13 @@ mod tests {
         format!("http://{address}/flexspeak/live")
     }
 
+    /// With time for an answer however busy the computer is.
     fn heard(url: &str) -> Result<Option<Build>, String> {
-        block_on(listen(url, RUNNING, Duration::from_millis(500), || ()))
+        heard_within(url, Duration::from_secs(20))
+    }
+
+    fn heard_within(url: &str, silence: Duration) -> Result<Option<Build>, String> {
+        block_on(listen(url, RUNNING, silence, || ()))
     }
 
     #[test]
@@ -2440,7 +2445,8 @@ mod tests {
         let url = live_mirror(vec![vec![":\n\n"], vec![babble]]);
         assert_eq!(heard(&url), Ok(None), "it ended the connection");
         assert!(heard(&url).unwrap_err().contains("other than releases"));
-        assert!(heard(&url).is_err(), "nothing came in time");
+        let silent = heard_within(&url, Duration::from_millis(500));
+        assert!(silent.is_err(), "nothing came in time");
     }
 
     /// Against a running mirror: `FLEXSPEAK_LIVE_TEST` is the address its apps listen on.

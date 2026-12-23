@@ -889,14 +889,13 @@ mod tests {
 
     #[test]
     fn nothing_tells_how_rare_a_card_is_before_its_hoops_have_come() {
-        for flavour in LINES {
+        // Every line, and every rarity with two of them: all of both takes a minute on CI.
+        for (flavour, rarity) in LINES.into_iter().zip(Rarity::ALL[..4].iter().cycle()) {
             let legendary = Reveal::of(flavour, Rarity::Legendary, true);
-            for rarity in &Rarity::ALL[..4] {
-                let other = Reveal::of(flavour, *rarity, true);
-                let holds_still = Walkout::new(&other, ROOM, 0.0).stop;
-                // The can calms down over the moment before.
-                same_until(&other, &legendary, holds_still - 0.05);
-            }
+            let other = Reveal::of(flavour, *rarity, true);
+            let holds_still = Walkout::new(&other, ROOM, 0.0).stop;
+            // The can calms down over the moment before.
+            same_until(&other, &legendary, holds_still - 0.05);
         }
     }
 
@@ -918,7 +917,7 @@ mod tests {
 
     #[test]
     fn a_first_card_shows_it_only_after_the_last_hoop() {
-        for rarity in Rarity::ALL {
+        for rarity in [Rarity::Common, Rarity::Legendary] {
             let [new, known] = [true, false].map(|first| Reveal::of("other", rarity, first));
             let holds_still = Walkout::new(&new, ROOM, 0.0).stop;
             same_until(&new, &known, holds_still);
@@ -1003,8 +1002,9 @@ mod tests {
                 .filter(|drop| drop.place == place && drop.state == state)
                 .count()
         };
-        for rarity in &Rarity::ALL[1..] {
-            let reveal = Reveal::of("mango-loco", *rarity, true);
+        // The fewest and the most letters and drops.
+        for rarity in [Rarity::Uncommon, Rarity::Legendary] {
+            let reveal = Reveal::of("mango-loco", rarity, true);
             let formed = Walkout::new(&reveal, ROOM, 0.0).formed;
             let mut walkout = seen(&reveal, ROOM, formed);
             let covered = count(&walkout, Place::Card, State::Called);

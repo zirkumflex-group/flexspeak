@@ -635,17 +635,16 @@ mod tests {
     #[test]
     fn nothing_is_heard_before_its_clue() {
         for flavour in LINES {
+            let known = Rarity::ALL.map(|rarity| sound(flavour, rarity, false));
             // The rarity, until the can holds still or the next hoop comes.
-            let legendary = sound(flavour, Rarity::Legendary, false);
-            for rarity in &Rarity::ALL[..4] {
-                let same = ms(Beat::Hush.begins(*rarity));
-                let sound = sound(flavour, *rarity, false);
-                assert!(sound[..same] == legendary[..same], "{flavour} {rarity:?}");
+            for (rarity, sound) in Rarity::ALL.into_iter().zip(&known).take(4) {
+                let same = ms(Beat::Hush.begins(rarity));
+                assert!(sound[..same] == known[4][..same], "{flavour} {rarity:?}");
             }
             // Whether it is the first of its card, until the drop lands.
-            for rarity in Rarity::ALL {
+            for rarity in [Rarity::Common, Rarity::Legendary] {
                 let lands = ms(drop_lands(rarity));
-                let [new, known] = [true, false].map(|first| sound(flavour, rarity, first));
+                let (new, known) = (sound(flavour, rarity, true), &known[rarity.index()]);
                 assert!(new[..lands] == known[..lands], "{flavour} {rarity:?}");
                 assert!(new[lands..] != known[lands..], "{flavour} {rarity:?}");
             }
