@@ -221,8 +221,8 @@ mod tests {
     fn a_window_that_is_gone_or_hidden_is_told_from_one_that_shows() {
         use super::super::WindowState;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, SW_SHOWMINNOACTIVE, ShowWindow, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+            CreateWindowExW, DestroyWindow, GetDesktopWindow, IsWindowVisible, SW_SHOWMINNOACTIVE,
+            ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
         };
         assert_eq!(super::window_state(0), WindowState::Closed);
         let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
@@ -245,7 +245,14 @@ mod tests {
             );
             assert!(!window.is_null());
             let state = || super::window_state(window as usize as u64);
-            assert_eq!(state(), WindowState::Shown);
+            // CI's runner is a service. Its session has no screen, and no window ever shows there.
+            let screen = IsWindowVisible(GetDesktopWindow()) != 0;
+            let open = if screen {
+                WindowState::Shown
+            } else {
+                WindowState::Hidden
+            };
+            assert_eq!(state(), open);
             ShowWindow(window, SW_SHOWMINNOACTIVE);
             assert_eq!(state(), WindowState::Hidden);
             DestroyWindow(window);
