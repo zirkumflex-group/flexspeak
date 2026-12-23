@@ -9,8 +9,8 @@ const STIFFNESS: f32 = 2600.0;
 const NEAR_STIFFNESS: f32 = 5200.0;
 const VISCOSITY: f32 = 0.06;
 const DRAG: f32 = 0.6;
-/// The most a particle is moved by its neighbours in one step, along each axis.
-const FARTHEST: f32 = 4.0;
+/// The fastest a free particle gets along each axis, however hard the others push it.
+const FASTEST: f32 = 1200.0;
 /// The most neighbours a particle is weighed against, and pushed by.
 const NEIGHBOURS: usize = 96;
 
@@ -153,6 +153,10 @@ impl Fluid {
         for (particle, before) in self.particles.iter_mut().zip(&self.before) {
             collide(particle);
             for (axis, was) in before.iter().enumerate() {
+                if particle.state == State::Free {
+                    let far = FASTEST * dt;
+                    particle.at[axis] = particle.at[axis].clamp(was - far, was + far);
+                }
                 particle.velocity[axis] = (particle.at[axis] - was) / dt;
             }
         }
@@ -258,9 +262,7 @@ impl Grid {
         }
         for (n, particle) in self.order.iter().enumerate() {
             let particle = &mut particles[*particle as usize];
-            for (at, to) in particle.at.iter_mut().zip(&self.at) {
-                *at += (to[n] - *at).clamp(-FARTHEST, FARTHEST);
-            }
+            particle.at = [0, 1, 2].map(|axis| self.at[axis][n]);
         }
     }
 }
@@ -300,7 +302,7 @@ mod tests {
         assert!(loose[200] < 60.0, "{}", loose[200]);
         let squeezed = after_a_second(3.0);
         assert!(squeezed[200] > 20.0, "{}", squeezed[200]);
-        let farthest = FARTHEST * STEPS as f32 * 3.0_f32.sqrt();
+        let farthest = FASTEST * 3.0_f32.sqrt();
         assert!(squeezed[399] < farthest, "{}", squeezed[399]);
     }
 
