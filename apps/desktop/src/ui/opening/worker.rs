@@ -1,54 +1,52 @@
-//! Works the drink out on a thread of its own, a step ahead of the frame that shows it: a full
-//! can takes several milliseconds a step, which the frame has better uses for.
+//! Works the drink out on a thread of its own, ahead of the frames that show it: a full can takes
+//! several milliseconds a step, which a frame has better uses for. The frames never wait for it.
+//! They come at the screen's rate and the steps at their own, so each frame shows the drink on
+//! its way from one step to the next.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
 
 use super::fluid::Vec3;
-use super::shake::{STEP, Shake};
+use super::walkout::{STEP, Walkout};
 
+/// How far ahead of the frame the drink is worked out, so that a slow step isn't seen.
+const AHEAD: f32 = 3.0 * STEP;
 /// The most steps worked out for one frame.
-const CATCH_UP: usize = 3;
-/// A frame this far on from the last is a skip or a hitch. It waits for its drink, or the card
-/// would show for a moment before the drink that covers it.
+const CATCH_UP: usize = 6;
+/// A frame this far on from the last is a skip or a hitch.
 const JUMP: f32 = 0.1;
 const JUMP_STEPS: usize = 12;
-/// A test waits until it is there, however busy the computer is.
-const LONGEST_WAIT: Duration = Duration::from_millis(if cfg!(test) { 10_000 } else { 100 });
 
 struct Wanted {
-    number: u64,
     at: f32,
     steps: usize,
 }
 
 struct Drop {
+    was: (Vec3, f32),
     at: Vec3,
     velocity: Vec3,
     size: f32,
     colour: Vec3,
 }
 
-/// The drink at one moment.
-#[derive(Default)]
+/// The drink after one step.
 struct Drink {
-    /// Which of the frames' wants this answers.
-    number: u64,
     time: f32,
     drops: Vec<Drop>,
 }
 
 impl Drink {
-    fn of(shake: &Shake, number: u64) -> Self {
-        let drops = shake.fluid.particles.iter().map(|drop| Drop {
+    fn of(walkout: &Walkout) -> Self {
+        let drops = walkout.fluid.particles.iter().map(|drop| Drop {
+            was: drop.was,
             at: drop.at,
             velocity: drop.velocity,
             size: drop.size,
-            colour: shake.drop_colour(drop),
+            colour: drop.colour,
         });
         Self {
-            number,
-            time: shake.time,
+            time: walkout.time,
             drops: drops.collect(),
         }
     }
@@ -59,13 +57,13 @@ pub struct Worker {
     /// drink then, and the card shows all the same.
     wants: Option<Sender<Wanted>>,
     made: Receiver<Drink>,
-    number: u64,
     last: Option<f32>,
-    drink: Drink,
+    /// The one on show, and the ones that come after it.
+    drinks: VecDeque<Drink>,
 }
 
 impl Worker {
-    pub fn new(mut shake: Shake) -> Self {
+    pub fn new(mut walkout: Walkout) -> Self {
         let (wants, wanted) = channel::<Wanted>();
         let (make, made) = channel();
         let work = move || {
@@ -77,10 +75,10 @@ impl Worker {
                         ..later
                     };
                 }
-                shake.advance(want.at, want.steps);
-                if make.send(Drink::of(&shake, want.number)).is_err() {
-                    return;
-                }
+                // Once nobody takes them any more, the next `recv` fails too.
+                walkout.advance(want.at, want.steps, |walkout| {
+                    let _ = make.send(Drink::of(walkout));
+                });
             }
         };
         let spawned = std::thread::Builder::new()
@@ -92,74 +90,144 @@ impl Worker {
         Self {
             wants: spawned.is_ok().then_some(wants),
             made,
-            number: 0,
             last: None,
-            drink: Drink::default(),
+            drinks: VecDeque::new(),
         }
     }
 
-    /// Asks for the drink at `t` and takes what is done. `exact` waits for just that moment,
-    /// however many steps it takes: a picture of one has had no frames before it.
-    pub fn advance(&mut self, t: f32, exact: bool) {
-        let Some(wants) = &self.wants else { return };
+    /// Asks for the drink up to a little after `t` and takes what is done. `walkout` is the same
+    /// opening without its drink.
+    pub fn advance(&mut self, t: f32, walkout: &mut Walkout) {
         let jumped = self.last.is_none_or(|last| (t - last).abs() > JUMP);
-        self.last = Some(t);
-        self.number += 1;
-        let (at, steps) = match (exact, jumped) {
-            (true, _) => (t, usize::MAX),
-            (false, true) => (t, JUMP_STEPS),
-            (false, false) => (t + STEP, CATCH_UP),
-        };
-        let number = self.number;
-        if wants.send(Wanted { number, at, steps }).is_err() {
+        if self.last == Some(t) {
             return;
         }
-        while let Ok(drink) = self.made.try_recv() {
-            self.drink = drink;
+        self.last = Some(t);
+        let steps = if jumped { JUMP_STEPS } else { CATCH_UP };
+        self.want(t + AHEAD, steps);
+        for drink in self.made.try_iter() {
+            // After a skip there may still be some from before it.
+            if self.drinks.back().is_none_or(|had| had.time < drink.time) {
+                self.drinks.push_back(drink);
+            }
         }
-        while (exact || jumped) && self.drink.number < number {
-            let drink = if exact {
-                self.made.recv().ok()
-            } else {
-                self.made.recv_timeout(LONGEST_WAIT).ok()
-            };
-            let Some(drink) = drink else { return };
-            self.drink = drink;
+        self.drop_past(t);
+        let formed = walkout.formed;
+        let late = |drink: &Drink| drink.time < (t - JUMP).min(formed);
+        if t >= formed && self.drinks.back().is_none_or(late) {
+            // The card shows at once and the drink has to cover it. That much is known without
+            // working anything out.
+            walkout.skip();
+            self.drinks.clear();
+            self.drinks.push_back(Drink::of(walkout));
         }
     }
 
-    /// Every drop at `t`, a little on or back from the last step: where it is, its size and its
-    /// colour, as the shader takes them.
-    pub fn drops(&self, t: f32) -> Vec<[f32; 8]> {
-        let ahead = (t - self.drink.time).clamp(-STEP, STEP);
-        let drops = self.drink.drops.iter().map(|drop| {
-            let [x, y, z] = [0, 1, 2].map(|n| drop.at[n] + drop.velocity[n] * ahead);
+    /// The same for a picture of just this moment, which had no frames before it: waits for its
+    /// drink, however many steps that takes.
+    pub fn wait_for(&mut self, t: f32) {
+        self.want(t + STEP, usize::MAX);
+        let there = |drink: &Drink| drink.time + STEP * 0.01 >= t;
+        while self.wants.is_some() && !self.drinks.back().is_some_and(there) {
+            let Ok(drink) = self.made.recv() else { break };
+            self.drinks.push_back(drink);
+            self.drop_past(t);
+        }
+        self.drop_past(t);
+    }
+
+    fn want(&self, at: f32, steps: usize) {
+        if let Some(wants) = &self.wants {
+            // A thread that is gone has said why.
+            let _ = wants.send(Wanted { at, steps });
+        }
+    }
+
+    /// Lets go of what comes before `t`, but for the last one if nothing comes after it yet.
+    fn drop_past(&mut self, t: f32) {
+        while self.drinks.len() > 1 && self.drinks[0].time < t {
+            self.drinks.pop_front();
+        }
+    }
+
+    /// Writes every drop as it is at `t` over `out`: where it is, its size and its colour, as
+    /// the shader takes them. Returns how many there are.
+    pub fn write(&self, t: f32, out: &mut Vec<u8>) -> usize {
+        out.clear();
+        let Some(drink) = self.drinks.front() else {
+            return 0;
+        };
+        // From the step before to this one, or on from this one if the next isn't there yet.
+        let back = ((drink.time - t) / STEP).clamp(0.0, 1.0);
+        let ahead = (t - drink.time).clamp(0.0, STEP);
+        for drop in &drink.drops {
+            let (was, size) = drop.was;
+            let [x, y, z] = [0, 1, 2]
+                .map(|n| drop.at[n] + (was[n] - drop.at[n]) * back + drop.velocity[n] * ahead);
+            let size = drop.size + (size - drop.size) * back;
             let [r, g, b] = drop.colour;
-            [x, y, z, drop.size, r, g, b, 0.0]
-        });
-        drops.collect()
+            for value in [x, y, z, size, r, g, b, 0.0] {
+                out.extend_from_slice(&value.to_ne_bytes());
+            }
+        }
+        drink.drops.len()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::monster::{Beat, Rarity};
+    use crate::monster::{Beat, Rarity, Reveal};
 
-    const PALETTE: [u32; 4] = [0x0b120a, 0x7ddc1f, 0xd4ff5c, 0x2b7a0b];
+    fn walkout() -> Walkout {
+        let reveal = Reveal::of("mango-loco", Rarity::Rare, false);
+        Walkout::new(&reveal, 1232.0, 0.0)
+    }
+
+    fn count(worker: &Worker, t: f32) -> usize {
+        worker.write(t, &mut Vec::new())
+    }
 
     #[test]
-    fn a_picture_and_a_skip_have_their_drink_at_once() {
+    fn a_picture_has_its_drink_and_a_skip_has_the_card_covered_at_once() {
         let formed = Beat::Card.begins(Rarity::Rare) as f32 / 1000.0;
-        let shake = || Shake::new(Rarity::Rare, PALETTE, 1232.0, 0.0);
-        let mut picture = Worker::new(shake());
-        picture.advance(formed - 0.6, true);
-        assert!(picture.drops(formed - 0.6).len() > 1000);
+        let mut picture = Worker::new(walkout());
+        picture.wait_for(formed - 0.6);
+        assert!(count(&picture, formed - 0.6) > 1000);
 
-        let mut skipped = Worker::new(shake());
-        skipped.advance(0.5, false);
-        assert!(skipped.drops(0.5).len() < 100, "only water yet");
-        skipped.advance(formed + 0.01, false);
-        assert!(skipped.drops(formed + 0.01).len() > 1000);
+        // Without a moment's wait, whatever the thread is at.
+        let mut skipped = Worker::new(walkout());
+        let mut still = walkout();
+        skipped.advance(0.5, &mut still);
+        skipped.advance(formed + 0.01, &mut still);
+        assert!(count(&skipped, formed + 0.01) > 3000);
+        // And it stays covered while the thread catches up.
+        for n in 1..20 {
+            let t = formed + 0.01 + n as f32 / 144.0;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            skipped.advance(t, &mut still);
+            assert!(count(&skipped, t) > 3000, "{t}");
+        }
+    }
+
+    #[test]
+    fn between_two_steps_the_drink_is_shown_on_its_way() {
+        let mut worker = Worker::new(walkout());
+        // A fountain of one drop's height at each of ten moments within a step.
+        let mut heights = Vec::new();
+        for n in 0..10 {
+            let t = 0.5 + n as f32 / 10.0 * STEP;
+            worker.wait_for(t);
+            let mut out = Vec::new();
+            worker.write(t, &mut out);
+            let at: [u8; 4] = out[..4].try_into().unwrap();
+            heights.push(f32::from_ne_bytes(at));
+        }
+        let moved: Vec<f32> = heights.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(moved.iter().all(|by| *by != 0.0), "{moved:?}");
+        let (least, most) = moved.iter().fold((f32::MAX, 0.0_f32), |(l, m), by| {
+            (l.min(by.abs()), m.max(by.abs()))
+        });
+        assert!(most < least * 3.0, "it moves evenly: {moved:?}");
     }
 }

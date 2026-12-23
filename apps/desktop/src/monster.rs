@@ -28,6 +28,8 @@ pub use flexspeak_api::monster::{
 pub use online::{Action, Answer, Effect, OWN_SOURCE, Visit, built_in_server};
 
 // Named, so the iOS library, which takes this file in by path, finds them too.
+#[path = "monster/clues.rs"]
+pub mod clues;
 #[path = "monster/facts.rs"]
 pub mod facts;
 #[path = "monster/online.rs"]
@@ -796,37 +798,32 @@ pub fn best(cans: &[Can]) -> Option<&Can> {
     cans.iter().max_by_key(|can| can.rarity())
 }
 
-/// One beat of a can being opened. The opening is one motion: the can shakes by itself, holds
-/// still, bursts, and what was in it forms the card.
+/// One beat of a can being opened. The can walks out of the dark by itself and tells what it is
+/// clue by clue (`clues`), opens, and what was in it forms the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Beat {
-    /// The can comes up and shakes. Its light climbs a step at each of `rungs`.
-    Shake,
-    /// It leans toward you and strains.
+    /// The can stands in the dark without its print and comes closer, a step at each hoop.
+    Clues,
+    /// It holds still. The first of its card has a drop fall on its lid.
     Hush,
-    /// The mouth gives, the drink shoots out, and gathers into the shape of the card.
+    /// It opens and shows its print, and its drink rises and gathers into the shape of the card.
     Burst,
     /// The drink runs off the card, which shows what it is, with its rarity in liquid letters.
     Card,
 }
 
-/// Everything below is in milliseconds, for a Common to a Legendary: a rarer card shakes for
-/// longer, and there is more in its can.
-const HUSH_MS: [u32; 5] = [120, 260, 300, 380, 480];
+/// Everything below is in milliseconds, for a Common to a Legendary. `STILL_MS` is how long
+/// after its last hoop a can holds still: before one more would have come, so nobody is kept
+/// hoping for it.
+const STILL_MS: u32 = 280;
+const HUSH_MS: [u32; 5] = [230, 440, 480, 540, 640];
 /// How long after the mouth gives the drink starts to gather, and how long it takes to form the
 /// card from then on.
-const GATHER_MS: [u32; 5] = [420, 700, 800, 850, 920];
-const FORM_MS: [u32; 5] = [420, 550, 580, 600, 620];
-const CARD_MS: [u32; 5] = [1200, 2550, 2550, 2650, 2850];
-/// When the light climbs to each rarity above Common, from the start of the shaking.
-const RUNGS_MS: [u32; 4] = [980, 1500, 2000, 2520];
+const GATHER_MS: [u32; 5] = [250, 520, 580, 660, 760];
+const FORM_MS: [u32; 5] = [250, 560, 560, 600, 620];
+const CARD_MS: [u32; 5] = [1200, 2500, 2500, 2600, 2850];
 /// How long before the card is over its letters let go and run down.
 pub const DRIP_MS: u32 = 550;
-
-/// When the light in the can climbs a rarity, up to the card's own and never past it.
-pub fn rungs(rarity: Rarity) -> &'static [u32] {
-    &RUNGS_MS[..rarity.index()]
-}
 
 /// How long after the mouth gives the drink starts to gather.
 pub fn gather_ms(rarity: Rarity) -> u32 {
@@ -834,7 +831,7 @@ pub fn gather_ms(rarity: Rarity) -> u32 {
 }
 
 impl Beat {
-    pub const ALL: [Self; 4] = [Self::Shake, Self::Hush, Self::Burst, Self::Card];
+    pub const ALL: [Self; 4] = [Self::Clues, Self::Hush, Self::Burst, Self::Card];
 
     /// Whether the card shows what it is.
     pub fn face_up(self) -> bool {
@@ -850,8 +847,7 @@ impl Beat {
     pub fn millis(self, rarity: Rarity) -> u32 {
         let n = rarity.index();
         match self {
-            // A little past the last rung, so its light is seen before the can holds still.
-            Self::Shake => rungs(rarity).last().map_or(RUNGS_MS[0], |last| last + 220),
+            Self::Clues => clues::hoops(rarity)[n] + STILL_MS,
             Self::Hush => HUSH_MS[n],
             Self::Burst => GATHER_MS[n] + FORM_MS[n],
             Self::Card => CARD_MS[n],
@@ -876,6 +872,9 @@ pub struct Reveal {
     pub rarity: Rarity,
     /// It has been opened before and is only shown once more, so there is nothing to give away.
     pub again: bool,
+    /// Its flavour's place in `FLAVOURS`, and whether it was the first of its card.
+    pub flavour: usize,
+    pub first: bool,
     pub beat: Beat,
     /// When the beat ends on the window's clock, in seconds; `None` until that clock has seen
     /// it begin.
@@ -883,6 +882,21 @@ pub struct Reveal {
 }
 
 impl Reveal {
+    /// One at its start, for a test.
+    #[cfg(test)]
+    pub fn of(flavour: &str, rarity: Rarity, first: bool) -> Self {
+        Self {
+            id: 1,
+            identity: "can-1".into(),
+            rarity,
+            again: false,
+            flavour: flavour_by_id(flavour).expect("a flavour").0,
+            first,
+            beat: Beat::Clues,
+            due: None,
+        }
+    }
+
     /// How far the opening is at `clock` on the window's clock, in seconds from its start as it
     /// runs when nobody skips.
     pub fn at(&self, clock: f64) -> f32 {
@@ -1162,13 +1176,20 @@ impl Tracker {
         linked && (same_uid(&ts3, member_uid) || ts6.eq_ignore_ascii_case(member_uid))
     }
 
-    /// Starts opening a saved card. `again` is for one you have seen already.
-    pub fn start_reveal(&mut self, identity: String, again: bool) -> Option<&Reveal> {
-        let rarity = self
+    /// Whether no can before this one was the same card.
+    pub fn first_of_card(&self, can: &Can) -> bool {
+        let same = |other: &Can| other.flavour == can.flavour && other.rarity == can.rarity;
+        !self
             .cans
             .iter()
-            .find(|can| can.identity() == identity)?
-            .rarity();
+            .any(|other| other.id < can.id && same(other))
+    }
+
+    /// Starts opening a saved card. `again` is for one you have seen already.
+    pub fn start_reveal(&mut self, identity: String, again: bool) -> Option<&Reveal> {
+        let can = self.cans.iter().find(|can| can.identity() == identity)?;
+        let (rarity, flavour) = (can.rarity(), can.flavour_index());
+        let first = self.first_of_card(can);
         self.reveals += 1;
         self.selected = Some(identity.clone());
         Some(self.reveal.insert(Reveal {
@@ -1176,7 +1197,9 @@ impl Tracker {
             identity,
             rarity,
             again,
-            beat: Beat::Shake,
+            flavour,
+            first,
+            beat: Beat::Clues,
             due: None,
         }))
     }
@@ -1189,11 +1212,28 @@ impl Tracker {
         Some(*reveal.due.get_or_insert(clock + lasts))
     }
 
+    /// Has what is being opened stand at its first moment until `clock`, for a preview.
+    #[cfg_attr(not(any(test, feature = "tooling")), allow(dead_code))]
+    pub fn hold_reveal(&mut self, clock: f64) {
+        if let Some(reveal) = &mut self.reveal {
+            let lasts = f64::from(reveal.beat.millis(reveal.rarity)) / 1000.0;
+            reveal.due = Some(clock + lasts);
+        }
+    }
+
     /// Moves the card being opened on by one beat, and returns that beat. `None` once it is
     /// over, and nothing is being opened any more.
     pub fn advance_reveal(&mut self) -> Option<Beat> {
-        let next = self.reveal.as_ref()?.beat.next();
-        self.reveal_at(next)
+        let reveal = self.reveal.as_ref()?;
+        let (next, due) = (reveal.beat.next(), reveal.due);
+        let beat = self.reveal_at(next)?;
+        // It began when the last one was due, not with the frame that came a little after that,
+        // or the opening would stand still for a moment at every beat and fall behind its sound.
+        if let Some(reveal) = &mut self.reveal {
+            let lasts = f64::from(beat.millis(reveal.rarity)) / 1000.0;
+            reveal.due = due.map(|due| due + lasts);
+        }
+        Some(beat)
     }
 
     /// Cuts the wait short: straight to the card, and from there to the end. Returns the beat it is at now, as `advance_reveal` does.
@@ -1224,16 +1264,19 @@ impl Tracker {
         })
     }
 
-    /// The card not shown yet, whose rarity nothing on the page may give away yet.
+    /// The card of an opening that isn't over, whose rarity nothing around its stage may give
+    /// away. The page changes once the cabinet closes in around the card again: its figures
+    /// going up are worth a look of their own, and building it anew would take a frame from the
+    /// moment the card shows.
     pub fn hidden_can(&self) -> Option<&str> {
         self.reveal
             .as_ref()
-            .filter(|reveal| !reveal.beat.face_up() && !reveal.again)
+            .filter(|reveal| !reveal.again)
             .map(|reveal| reveal.identity.as_str())
     }
 
-    /// The cans the page counts: all but one whose card isn't shown yet, which a figure going
-    /// up would give away.
+    /// The cans the page counts: all but one that is still being opened, which a figure going up
+    /// would give away.
     pub fn counted(&self) -> Cow<'_, [Can]> {
         let Some(hidden) = self.hidden_can() else {
             return Cow::Borrowed(&self.cans);
@@ -1431,24 +1474,36 @@ mod tests {
     #[test]
     fn a_rarer_card_takes_longer_to_open_and_none_keeps_you_long() {
         for pair in Rarity::ALL.windows(2) {
-            for beat in [Beat::Shake, Beat::Hush, Beat::Burst] {
+            for beat in [Beat::Clues, Beat::Hush, Beat::Burst] {
                 assert!(beat.millis(pair[0]) < beat.millis(pair[1]), "{pair:?}");
             }
         }
         let shown = |rarity| Beat::Card.begins(rarity);
         assert!(shown(Rarity::Common) < 2000, "most cans are Common");
-        assert!(shown(Rarity::Legendary) < 5000);
+        assert!(shown(Rarity::Legendary) < 5500);
     }
 
     #[test]
-    fn the_light_climbs_only_to_the_cards_own_rarity_while_the_can_shakes() {
-        for rarity in Rarity::ALL {
-            let rungs = rungs(rarity);
-            assert_eq!(rungs.len(), rarity.index());
-            assert!(rungs.windows(2).all(|pair| pair[1] - pair[0] > 334));
-            let shaking = Beat::Shake.millis(rarity);
-            assert!(rungs.iter().all(|at| *at < shaking));
+    fn only_the_first_of_its_card_is_new() {
+        let mut t = Tracker::default();
+        for n in 0..3 {
+            t.add(n % 2, 100 + n as i64);
         }
+        for (n, rarity) in [Rarity::Rare, Rarity::Rare, Rarity::Rare]
+            .into_iter()
+            .enumerate()
+        {
+            t.cans[n].rarity = rarity;
+        }
+        let first = |t: &mut Tracker, n: usize| {
+            let identity = t.cans[n].identity();
+            t.start_reveal(identity, false).unwrap().first
+        };
+        assert!(first(&mut t, 0));
+        assert!(first(&mut t, 1), "another flavour");
+        assert!(!first(&mut t, 2), "the same card again");
+        t.cans[2].rarity = Rarity::Mythic;
+        assert!(first(&mut t, 2), "a rarity it never had");
     }
 
     #[test]
@@ -1456,10 +1511,10 @@ mod tests {
         let up: Vec<Beat> = Beat::ALL.into_iter().filter(|b| b.face_up()).collect();
         assert_eq!(up, [Beat::Card]);
         assert_eq!(Beat::Card.next(), None);
-        assert_eq!(Beat::Shake.begins(Rarity::Common), 0);
+        assert_eq!(Beat::Clues.begins(Rarity::Common), 0);
         assert_eq!(
             Beat::Burst.begins(Rarity::Common),
-            Beat::Shake.millis(Rarity::Common) + Beat::Hush.millis(Rarity::Common)
+            Beat::Clues.millis(Rarity::Common) + Beat::Hush.millis(Rarity::Common)
         );
     }
 
@@ -1486,17 +1541,17 @@ mod tests {
         let identity = t.cans[0].identity();
         assert_eq!(t.reveal_due(5.0), None, "nothing is being opened");
         assert!(t.start_reveal(identity.clone(), false).is_some());
-        let mut clock = 5.0;
+        let (mut clock, mut begun) = (5.0, 5.0);
         let mut seen = vec![t.reveal.as_ref().unwrap().beat];
         loop {
             let beat = *seen.last().unwrap();
-            let hidden = (!beat.face_up()).then_some(identity.as_str());
-            assert_eq!(t.hidden_can(), hidden, "{beat:?}");
+            assert_eq!(t.hidden_can(), Some(identity.as_str()), "{beat:?}");
             let due = t.reveal_due(clock).unwrap();
             let rarity = t.cans[0].rarity();
-            assert_eq!(due, clock + f64::from(beat.millis(rarity)) / 1000.0);
+            assert_eq!(due, begun + f64::from(beat.millis(rarity)) / 1000.0);
             assert_eq!(t.reveal_due(clock + 0.1), Some(due), "its time runs once");
-            clock = due;
+            // The frame that moves it on comes a little late, and the next beat doesn't.
+            (clock, begun) = (due + 0.004, due);
             match t.advance_reveal() {
                 Some(next) => seen.push(next),
                 None => break,
@@ -1504,6 +1559,7 @@ mod tests {
         }
         assert_eq!(seen, Beat::ALL, "the card is opened once, not twice");
         assert!(t.reveal.is_none(), "it finishes on its own");
+        assert_eq!(t.hidden_can(), None);
     }
 
     #[test]
@@ -1511,7 +1567,7 @@ mod tests {
         let mut t = Tracker::default();
         t.add(0, 1);
         let identity = t.cans[0].identity();
-        for beat in [Beat::Shake, Beat::Hush, Beat::Burst] {
+        for beat in [Beat::Clues, Beat::Hush, Beat::Burst] {
             t.start_reveal(identity.clone(), false);
             while t.reveal.as_ref().unwrap().beat < beat {
                 t.advance_reveal();

@@ -370,10 +370,19 @@ pub fn tile(
                 .a11y_hidden(),
         );
     }
-    face = face.child(card(can, w, look, reduced));
-    if count > 1 {
-        face = face.child(count_badge(count, w));
-    }
+    // There are dozens of them, and most stay as they are when the page is built again.
+    let version = (
+        (can.id, can.flavour.as_str(), can.rarity.index(), can.seed),
+        (count, w.to_bits(), look, reduced),
+    );
+    face = face.child(rune::memo(format!("face-{key}"), version, || {
+        let card = card(can, w, look, reduced);
+        if count > 1 {
+            card.child(count_badge(count, w))
+        } else {
+            card
+        }
+    }));
     let label = match count {
         0 | 1 => card_label(can),
         n => format!("{} {}, {n} cards", can.rarity().name(), can.flavour().name),

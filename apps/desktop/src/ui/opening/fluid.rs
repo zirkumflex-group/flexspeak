@@ -28,11 +28,17 @@ pub enum Place {
 pub enum State {
     /// Part of the liquid: the only ones that feel each other.
     Free,
-    /// Water shaken off the outside of the can.
+    /// Part of a pattern that isn't held together by itself, led along its own way.
+    Led,
+    /// In a hoop around the can.
+    Hooped,
+    /// Part of the drop that falls on the lid.
+    Tear,
+    /// Splashed off the lid by that.
     Water,
     /// On its way to its place in the card or a letter, or there.
     Called,
-    /// Run off the card.
+    /// Flung off the can, or run off the card.
     Loose,
     /// Fallen out of its letter.
     Dripping,
@@ -41,17 +47,20 @@ pub enum State {
 #[derive(Debug, Clone, Copy)]
 pub struct Particle {
     pub at: Vec3,
+    /// Where it was a whole step ago, and its size then.
+    pub was: (Vec3, f32),
     pub velocity: Vec3,
     /// Its size, 1 for a drop of the jet.
     pub size: f32,
-    /// How far its colour has climbed from the drink's own, a rarity a step.
-    pub heat: f32,
     pub age: f32,
     /// A share of its own, 0 to 1, so particles don't act in step.
     pub seed: f32,
     pub state: State,
     pub place: Place,
     pub target: Vec3,
+    pub colour: Vec3,
+    /// The flavour's colour, for when it gets it.
+    pub own: Vec3,
     /// How long after the drink gathers it sets out, and the size it has in its place.
     pub delay: f32,
     pub settled: f32,
@@ -114,20 +123,31 @@ fn index([x, y, z]: [i32; 3]) -> usize {
 }
 
 impl Fluid {
-    pub fn add(&mut self, at: Vec3, velocity: Vec3, size: f32, seed: f32, state: State) {
+    pub fn add(
+        &mut self,
+        at: Vec3,
+        velocity: Vec3,
+        size: f32,
+        seed: f32,
+        state: State,
+    ) -> &mut Particle {
         self.particles.push(Particle {
             at,
+            was: (at, size),
             velocity,
             size,
-            heat: 0.0,
             age: 0.0,
             seed,
             state,
             place: Place::None,
             target: [0.0; 3],
+            colour: [0.0; 3],
+            own: [0.0; 3],
             delay: 0.0,
             settled: size,
         });
+        let last = self.particles.len() - 1;
+        &mut self.particles[last]
     }
 
     /// Moves everything on by `dt`: `force` changes a particle's velocity, and `collide` moves

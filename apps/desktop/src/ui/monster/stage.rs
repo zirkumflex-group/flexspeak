@@ -1,6 +1,6 @@
 //! The cabinet the large card stands in, which is also where a can is opened. The cabinet widens
-//! over the page's top row, a can comes up in it, shakes and bursts, what was in it forms the
-//! card, and the cabinet closes in around that again. `monster::Beat` names the steps, and
+//! over the page's top row, a can walks out of the dark in it and opens, what was in it forms
+//! the card, and the cabinet closes in around that again. `monster::Beat` names the steps, and
 //! `opening` draws the can and its drink.
 //!
 //! Every part has a key, and the card at rest is the element that was opened: a part that
@@ -15,7 +15,7 @@ use super::super::widgets::{Variant, icon_button};
 use super::super::{icons, send};
 use super::cards::{CARD_RATIO, LARGE_CARD, cabinet, card, card_label, slot};
 use super::words::{moment, ordinal};
-use crate::monster::{Beat, Can, Rarity, Reveal};
+use crate::monster::{Beat, Can, Rarity, Reveal, clues};
 use crate::{App, Message};
 
 /// The cabinet around one card at rest, and the room between it and what is beside it.
@@ -116,7 +116,7 @@ fn stage(
     let beat = reveal.map(|reveal| reveal.beat);
     band = band.child(floor("stage-floor").child(shown(can, reveal, reduced)));
     if beat.is_none_or(Beat::face_up) {
-        band = band.child(caption(s, can));
+        band = band.child(caption(s, can, reveal));
     }
     let Some(beat) = beat else {
         return frame.child(band).child(replay(t, can));
@@ -223,9 +223,15 @@ fn skip_hint(beat: Beat) -> El {
         )
 }
 
-/// What the card on show is to you, under it: whether it was new, and when you drank it.
-fn caption(s: &App, can: &Can) -> El {
-    let (line, detail) = about(&s.monster.cans, can, true);
+/// What the card on show is to you, under it: whether it was new, and when you drank it. As it
+/// comes out of its can it says instead what the clues before it meant, so that you know them
+/// the next time.
+fn caption(s: &App, can: &Can, reveal: Option<&Reveal>) -> El {
+    let (line, about) = about(&s.monster.cans, can, true);
+    let (key, detail) = match reveal {
+        Some(reveal) => ("stage-clues", clues::told(reveal)),
+        None => ("stage-about", about),
+    };
     col()
         .key(format!("stage-caption-{}", can.identity()))
         .absolute(0.0, FLOOR - 12.0)
@@ -238,6 +244,7 @@ fn caption(s: &App, can: &Can) -> El {
         .child(text(line).font(ty::HEADING).color(Color::WHITE).truncate())
         .child(
             text(detail)
+                .key(key)
                 .font(ty::SMALL)
                 .color(Color::WHITE.alpha(0.6))
                 .truncate(),

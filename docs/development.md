@@ -53,7 +53,7 @@ A scene shows the switches and output device of the settings it loads. For a bef
 In `apps/desktop/src/`:
 
 - `main.rs`: the command line, the app state and its messages.
-- `ui/`: the Rune interface, one file per view (`home.rs` for the title bar and the sidebar, `streams.rs` for the stage, `log.rs` for the server log at the sidebar's foot, `connection.rs` for the title bar's connection reading, `chat.rs` for the chat over the stage's corner, `settings.rs`, `statistics.rs`, `onboarding.rs`, …; `monster.rs` for the Monster page, with a file per part of it in `monster/`; `opening.rs` for the can being shaken open, with its liquid in `opening/`), with tokens in `theme.rs`, shared building blocks in `widgets.rs` and preview scenes in `scenes.rs`. See the [design system](design-system.md).
+- `ui/`: the Rune interface, one file per view (`home.rs` for the title bar and the sidebar, `streams.rs` for the stage, `log.rs` for the server log at the sidebar's foot, `connection.rs` for the title bar's connection reading, `chat.rs` for the chat over the stage's corner, `settings.rs`, `statistics.rs`, `onboarding.rs`, …; `monster.rs` for the Monster page, with a file per part of it in `monster/`; `opening.rs` for a can being opened, with its choreography and its liquid in `opening/`), with tokens in `theme.rs`, shared building blocks in `widgets.rs` and preview scenes in `scenes.rs`. See the [design system](design-system.md).
 - `client.rs`: the connection worker for one server, channel state, identity storage and the muted network probe.
 - `network.rs`, `pacing.rs`: noticing a new network or a wake from sleep and marking voice packets for the Wi-Fi's voice class (Windows); how fast a file sent in chat may go up beside a call.
 - `hub.rs`, `audio.rs`, `audio_processing.rs`, `transmission.rs`, `native_audio.rs`: shared audio devices, callback queues, Opus, resampling and playback, WebRTC processing and the transmission gate. `apps/desktop/native/audio.cpp` is the C interface to WebRTC's audio processing.
@@ -66,7 +66,7 @@ In `apps/desktop/src/`:
 - `chat.rs`, `chat_store.rs`, `chat_share.rs`, `chat_files.rs`, `folder_zip.rs`, `chat_preview.rs`: the conversations, their file on this computer, the channel history shared through the backend, the files sent in chat by way of Zirkumflex Files, the zipping of folders sent there (its `times_a_folder` test measures it), and the previews and downloads of files sent to you (drawn by `ui/file_card.rs`).
 - `diagnostics.rs`, `memory_log.rs`: the log file.
 - `updater.rs`, `install.rs`, `changelog.rs`, `resume.rs`: in-app updates and self-install (see [releases](releases.md)).
-- `monster.rs`, `monster/`, `backend_api.rs`: the Monster can collection, what its page makes of the cans (`monster/facts.rs`) and the calls to the backend. The iPhone app compiles `monster.rs` too.
+- `monster.rs`, `monster/`, `backend_api.rs`: the Monster can collection, what its page makes of the cans (`monster/facts.rs`), what an opening tells before the card shows (`monster/clues.rs`) and the calls to the backend. The iPhone app compiles `monster.rs` too.
 
 Audio callbacks only convert and copy samples through bounded queues; encoding, decoding and resampling run on the session worker. The UI receives session updates through a bounded event channel.
 

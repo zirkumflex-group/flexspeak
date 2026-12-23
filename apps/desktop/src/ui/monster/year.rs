@@ -18,7 +18,7 @@ use crate::monster::{self, Board, FLAVOURS, Flavour, Rarity, Section, facts};
 use crate::{App, Message};
 
 /// What the colour of a day says.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Shading {
     /// How many cans it had.
     #[default]
@@ -208,22 +208,34 @@ fn grid(
             Some((month, run)) if month.month() == monday.month() => *run += 1,
             _ => months.push((monday, 1)),
         }
-        let mut column = col().gap(CELL_GAP);
-        for offset in 0..7 {
-            let date = monday + Duration::days(offset);
-            column = column.child(if date > today {
-                el().size(cell, cell).a11y_hidden()
-            } else if began.is_none_or(|began| date < began) {
-                // Before your first can there is nothing to say about a day.
-                el().size(cell, cell)
-                    .radius((cell * 0.2).round())
-                    .fill(t.wash(0.035))
-                    .a11y_hidden()
-            } else {
-                square(t, cell, date, today, by_day, (shading, ink), lit)
-            });
-        }
-        columns = columns.child(column);
+        // Hundreds of days, of which most stay as they are when the page is built again.
+        let had: Vec<_> = by_day
+            .range(monday..monday + Duration::days(7))
+            .map(|(date, cans)| {
+                let what = |can: &&crate::monster::Can| (can.flavour_index(), can.rarity().index());
+                (*date, cans.iter().map(what).collect::<Vec<_>>())
+            })
+            .collect();
+        let looks = (t, cell.to_bits(), shading, ink, lit);
+        let version = (had, looks, today, began);
+        columns = columns.child(rune::memo(format!("week-{monday}"), version, || {
+            let mut column = col().gap(CELL_GAP);
+            for offset in 0..7 {
+                let date = monday + Duration::days(offset);
+                column = column.child(if date > today {
+                    el().size(cell, cell).a11y_hidden()
+                } else if began.is_none_or(|began| date < began) {
+                    // Before your first can there is nothing to say about a day.
+                    el().size(cell, cell)
+                        .radius((cell * 0.2).round())
+                        .fill(t.wash(0.035))
+                        .a11y_hidden()
+                } else {
+                    square(t, cell, date, today, by_day, (shading, ink), lit)
+                });
+            }
+            column
+        }));
     }
 
     let mut month_row = row().pl(WEEKDAYS).h(16.0).a11y_hidden();

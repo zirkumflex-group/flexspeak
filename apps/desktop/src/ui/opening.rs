@@ -1,11 +1,14 @@
-//! A can being opened: it shakes by itself, bursts, and its drink forms the card and spells out
-//! how rare it is. `shake` works out what happens, `fluid` moves the drink, and this draws it,
-//! in two slots of the view: the light in the cabinet, which lies behind the card, and the can
-//! with its drink, which lies over it.
+//! A can being opened: it walks out of the dark, tells what it is clue by clue, and its drink
+//! forms the card and spells out how rare it is. `walkout` works out what happens, `pours` how
+//! the liquid moves before that, `forming` what it forms, `fluid` moves it, and this draws it, in
+//! two slots of the view: the light in the cabinet, which lies behind the card, and the can with
+//! its drink, which lies over it.
 
 mod fluid;
+mod forming;
 mod letters;
-mod shake;
+mod pours;
+mod walkout;
 mod worker;
 
 use rune::compose::{DeviceKey, Frame};
@@ -13,8 +16,8 @@ use rune::gpu::{self, util::DeviceExt};
 use rune::render::{EffectSite, Instance};
 
 use crate::App;
-use crate::monster::{FLAVOURS, Rarity};
-use shake::{EYE, POINTS_PER_MM, Shake};
+use crate::monster::Rarity;
+use walkout::{EYE, POINTS_PER_MM, Walkout};
 use worker::Worker;
 
 /// The light in the cabinet, and the can with its drink.
@@ -76,6 +79,8 @@ const CAN_DEPTH: gpu::TextureFormat = gpu::TextureFormat::R16Float;
 const SCENE_SIZE: usize = 21 * 16;
 const PLACED_SIZE: usize = 5 * 16;
 const DROP_SIZE: u64 = 32;
+/// The buffer holds the most an opening ever has, so that it isn't made anew in the middle of one.
+const MOST_DROPS: u64 = 8192;
 
 fn bytes(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
     values.into_iter().flat_map(f32::to_ne_bytes).collect()
@@ -113,12 +118,21 @@ impl Region {
     }
 }
 
-/// The two rectangles' overlap, as left, top, width and height; nothing if they don't.
-fn overlap(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
-    let (left, top) = (a[0].max(b[0]), a[1].max(b[1]));
-    let right = (a[0] + a[2]).min(b[0] + b[2]);
-    let bottom = (a[1] + a[3]).min(b[1] + b[3]);
-    (right - left >= 2.0 && bottom - top >= 2.0).then_some([left, top, right - left, bottom - top])
+/// Whether two rectangles, as left, top, width and height, have more than an edge in common.
+fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+    [0, 1].into_iter().all(|axis| {
+        let ends = (a[axis] + a[axis + 2]).min(b[axis] + b[axis + 2]);
+        ends - a[axis].max(b[axis]) >= 2.0
+    })
+}
+
+/// The cabinet as it is once it has opened up to `wide`. It is drawn whole from the start and
+/// wherever it is scrolled to: textures of another size for every frame it moves in would make
+/// it stutter.
+fn whole_cabinet([left, top, width, height]: [f32; 4], wide: f32) -> [f32; 4] {
+    const STEP: f32 = 64.0;
+    let high = (height / STEP).ceil() * STEP;
+    [left.floor(), top.floor(), wide.max(width).ceil(), high]
 }
 
 struct Pipelines {
@@ -480,12 +494,15 @@ fn texture_view(
 /// The opening's shaders and pipelines, built ahead of time on another thread (`warm`).
 pub struct Warm(Gpu);
 
-/// Builds what drawing an opening takes on `device`, with a pipeline for each of `formats`.
-pub fn warm(device: &gpu::Device, formats: &[gpu::TextureFormat]) -> Warm {
+/// Builds what drawing an opening takes on `device`, with a pipeline for each of `formats`, and
+/// draws a few pixels with all of it: some drivers finish a pipeline only when it is first used,
+/// which would be the first frame of an opening.
+pub fn warm(device: &gpu::Device, queue: &gpu::Queue, formats: &[gpu::TextureFormat]) -> Warm {
     let mut gpu = Gpu::new(device);
     for &format in formats {
         gpu.add_format(device, format);
     }
+    gpu.try_out(device, queue);
     Warm(gpu)
 }
 
@@ -494,10 +511,15 @@ struct Showing {
     /// The reveal's id, and the room its cabinet has: another of either starts it anew.
     of: (u64, u32),
     /// Where the can and the light are; the drink is the worker's.
-    shake: Shake,
+    walkout: Walkout,
     worker: Worker,
-    canvas: Option<Canvas>,
+    /// For the drink within the cabinet, and for what spills over the page; and which of them
+    /// this frame is drawn on.
+    canvases: [Option<Canvas>; 2],
+    spilt: bool,
     drops: Option<(gpu::Buffer, u64)>,
+    /// The drops of this frame, on their way into that.
+    written: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -514,7 +536,7 @@ impl Openings {
         self.gpu = None;
         self.drawn = false;
         if let Some(showing) = &mut self.showing {
-            showing.canvas = None;
+            showing.canvases = [None, None];
             showing.drops = None;
         }
     }
@@ -539,30 +561,32 @@ impl Openings {
                 .find(|slot| slot.mark == mark)
                 .map(|slot| (slot.rect, slot.scale, slot.data))
         };
-        let seen = f.rt.state.monster.reveal.as_ref().and_then(|reveal| {
-            let can = f.rt.state.monster.cans.iter();
-            let flavour = can
-                .filter(|can| can.identity() == reveal.identity)
-                .find_map(|can| FLAVOURS.get(can.flavour_index()))?;
-            let (light, drink) = (slot(LIGHT)?, slot(DRINK)?);
-            let at = reveal.at(f.rt.t);
-            Some((reveal.id, reveal.rarity, flavour.palette, at, light, drink))
-        });
-        let Some((id, rarity, palette, t, (cabinet, scale, data), (over, ..))) = seen else {
+        let seen =
+            f.rt.state
+                .monster
+                .reveal
+                .as_ref()
+                .and_then(|reveal| Some((reveal, slot(LIGHT)?, slot(DRINK)?)));
+        let Some((reveal, (cabinet, scale, data), (over, ..))) = seen else {
             // Its textures take some tens of megabytes.
             self.showing = None;
             return false;
         };
         let [from_top, by, radius, room] = data;
-        let of = (id, room as u32);
+        // On the clock that times its beats. `rt.t`, which motion runs on, falls behind that
+        // whenever a frame comes late.
+        let (rarity, t) = (reveal.rarity, reveal.at(f.rt.clock));
+        let of = (reveal.id, room as u32);
         if self.showing.as_ref().is_none_or(|showing| showing.of != of) {
-            let canvas = self.showing.take().and_then(|showing| showing.canvas);
+            let canvases = self.showing.take().map(|showing| showing.canvases);
             self.showing = Some(Showing {
                 of,
-                shake: Shake::new(rarity, palette, room, t),
-                worker: Worker::new(Shake::new(rarity, palette, room, t)),
-                canvas,
+                walkout: Walkout::new(reveal, room, t),
+                worker: Worker::new(Walkout::new(reveal, room, t)),
+                canvases: canvases.unwrap_or_default(),
+                spilt: false,
                 drops: None,
+                written: Vec::new(),
             });
         }
         let key = f.device_key();
@@ -572,15 +596,22 @@ impl Openings {
         let Some(showing) = &mut self.showing else {
             return false;
         };
-        showing.worker.advance(t, super::headless());
+        if super::headless() {
+            showing.worker.wait_for(t);
+        } else {
+            showing.worker.advance(t, &mut showing.walkout);
+        }
 
-        // The cabinet can be scrolled partly out of the page.
-        let reach = if spills(rarity) { over } else { cabinet };
-        let Some(rect) = overlap(reach, over) else {
+        // The cabinet can be scrolled out of the page.
+        if !overlaps(cabinet, over) {
             return true;
-        };
+        }
         let sharpness = POINTS_PER_MM * scale;
-        let region = Region::new(rect.map(f32::floor), sharpness);
+        let within = Region::new(whole_cabinet(cabinet, room * scale), sharpness);
+        let beyond = Region::new(over.map(f32::floor), sharpness);
+        // A larger region is drawn coarser, so from the start it would tell which one spills.
+        let spilt = spills(rarity) && showing.walkout.opened(t);
+        let region = if spilt { beyond } else { within };
         let [left, top, width, height] = cabinet;
         let card = if from_top > 0.5 {
             top + by * scale
@@ -592,7 +623,7 @@ impl Openings {
             return true;
         };
         let scene = scene(
-            &showing.shake,
+            &showing.walkout,
             t,
             &region,
             middle,
@@ -600,11 +631,20 @@ impl Openings {
         );
         f.queue.write_buffer(&gpu.scene, 0, &bytes(scene.values));
         let count = showing.upload(f.device, f.queue, t);
-        let size = (region.field, region.lit);
-        if showing.canvas.as_ref().is_none_or(|had| had.size != size) {
-            showing.canvas = Some(gpu.canvas(f.device, region.field, region.lit));
+        let missing = |canvas: &Option<Canvas>, region: &Region| {
+            let size = (region.field, region.lit);
+            canvas.as_ref().is_none_or(|had| had.size != size)
+        };
+        let [first, second] = &mut showing.canvases;
+        let canvas = if spilt { &mut *second } else { &mut *first };
+        if missing(canvas, &region) {
+            *canvas = Some(gpu.canvas(f.device, region.field, region.lit));
+        } else if spills(rarity) && missing(second, &beyond) {
+            // Made while there is time, and not by the frame it opens in.
+            *second = Some(gpu.canvas(f.device, beyond.field, beyond.lit));
         }
-        if let (Some(canvas), Some((drops, _))) = (&showing.canvas, &showing.drops) {
+        showing.spilt = spilt;
+        if let (Some(canvas), Some((drops, _))) = (showing.canvas(), &showing.drops) {
             gpu.paint(f.encoder, canvas, drops, count, scene.can);
             self.drawn = true;
         }
@@ -627,7 +667,7 @@ impl Openings {
             return;
         };
         gpu.add_format(device, site.format);
-        let Some(canvas) = self.showing.as_ref().and_then(|s| s.canvas.as_ref()) else {
+        let Some(canvas) = self.showing.as_ref().and_then(Showing::canvas) else {
             return;
         };
         let Some((_, shown)) = gpu.shown.iter().find(|(f, _)| *f == site.format) else {
@@ -644,14 +684,7 @@ impl Openings {
             ),
             usage: gpu::BufferUsages::UNIFORM,
         });
-        let group = device.create_bind_group(&gpu::BindGroupDescriptor {
-            label: Some("opening slot"),
-            layout: &gpu.placed_layout,
-            entries: &[gpu::BindGroupEntry {
-                binding: 0,
-                resource: placed.as_entire_binding(),
-            }],
-        });
+        let group = gpu.placed(device, &placed);
         pass.set_pipeline(&shown[usize::from(mark == DRINK)]);
         pass.set_bind_group(0, &gpu.scene_group, &[]);
         pass.set_bind_group(1, &canvas.read_picture, &[]);
@@ -693,13 +726,13 @@ struct Scene {
 /// The shader's `Scene` at the moment `t`. `middle` is where the card's middle is in the window;
 /// the cabinet comes with its corners' radius and the pixels a point takes.
 fn scene(
-    shake: &Shake,
+    walkout: &Walkout,
     t: f32,
     region: &Region,
     middle: [f32; 2],
     (cabinet, radius, scale): ([f32; 4], f32, f32),
 ) -> Scene {
-    let (can, light) = (shake.can(t), shake.light(t));
+    let (can, light) = (walkout.can(t), walkout.light(t));
     let sharpness = POINTS_PER_MM * scale;
     let middle = [
         middle[0] + light.kick[0] * scale,
@@ -715,8 +748,8 @@ fn scene(
     let can_pixels = (half * 2.0 * can_scale).floor();
     let source = place(light.from);
     let vec3 = |[x, y, z]: [f32; 3], w: f32| [x, y, z, w];
-    // Until the can bursts, light on the page would tell which one spills.
-    let kept_in = !spills(shake.rarity) || !shake.burst(t);
+    // Until the can opens, light on the page would tell which one spills.
+    let kept_in = !spills(walkout.rarity) || !walkout.opened(t);
     let values = [
         region.rect,
         [middle[0], middle[1], sharpness, EYE],
@@ -741,9 +774,9 @@ fn scene(
         vec3(can.turn[2], 0.0),
         [can.lift, can.depth, can.spin, can.bulge],
         vec3(can.print[0], can.wet),
-        vec3(can.print[1], 0.0),
-        vec3(can.print[2], 0.0),
-        vec3(can.print[3], 0.0),
+        vec3(can.print[1], can.dark),
+        vec3(can.print[2], place([0.0, light.floor])[1]),
+        vec3(can.print[3], light.mirror),
         vec3(light.drink, 0.0),
         vec3(light.rim, 0.0),
         [r, g, b, light.fog],
@@ -761,13 +794,15 @@ fn scene(
 }
 
 impl Showing {
+    fn canvas(&self) -> Option<&Canvas> {
+        self.canvases[usize::from(self.spilt)].as_ref()
+    }
+
     /// Hands the drops over as they are at `t`. Returns how many there are.
     fn upload(&mut self, device: &gpu::Device, queue: &gpu::Queue, t: f32) -> u32 {
-        let drops = self.worker.drops(t);
-        let count = drops.len() as u64;
-        let data = bytes(drops.into_iter().flatten());
+        let count = self.worker.write(t, &mut self.written) as u64;
         if self.drops.as_ref().is_none_or(|(_, room)| *room < count) {
-            let room = count.next_power_of_two().max(1024);
+            let room = count.next_power_of_two().max(MOST_DROPS);
             let buffer = device.create_buffer(&gpu::BufferDescriptor {
                 label: Some("opening drops"),
                 size: room * DROP_SIZE,
@@ -777,13 +812,58 @@ impl Showing {
             self.drops = Some((buffer, room));
         }
         if let Some((buffer, _)) = self.drops.as_ref().filter(|_| count > 0) {
-            queue.write_buffer(buffer, 0, &data);
+            queue.write_buffer(buffer, 0, &self.written);
         }
         count as u32
     }
 }
 
 impl Gpu {
+    /// Draws one small picture of nothing, with every pipeline.
+    fn try_out(&self, device: &gpu::Device, queue: &gpu::Queue) {
+        let buffer = |label, size: u64, usage| {
+            device.create_buffer(&gpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let drop = buffer("opening try", DROP_SIZE, gpu::BufferUsages::VERTEX);
+        let canvas = self.canvas(device, [16; 2], [48; 2]);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        self.paint(&mut encoder, &canvas, &drop, 1, 1);
+        let placed = buffer(
+            "opening slot",
+            PLACED_SIZE as u64,
+            gpu::BufferUsages::UNIFORM,
+        );
+        let placed = self.placed(device, &placed);
+        for (format, shown) in &self.shown {
+            let target = texture_view(device, [4; 2], *format);
+            let mut pass = self.pass(&mut encoder, &[&target]);
+            for pipeline in shown {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(1, &canvas.read_picture, &[]);
+                pass.set_bind_group(2, &placed, &[]);
+                pass.draw(0..4, 0..1);
+            }
+        }
+        queue.submit([encoder.finish()]);
+    }
+
+    /// Binds a slot's `Placed`.
+    fn placed(&self, device: &gpu::Device, placed: &gpu::Buffer) -> gpu::BindGroup {
+        device.create_bind_group(&gpu::BindGroupDescriptor {
+            label: Some("opening slot"),
+            layout: &self.placed_layout,
+            entries: &[gpu::BindGroupEntry {
+                binding: 0,
+                resource: placed.as_entire_binding(),
+            }],
+        })
+    }
+
     /// Draws the drops, their surface, the can, the lit picture and its bloom.
     fn paint(
         &self,
@@ -906,19 +986,38 @@ mod tests {
     #[test]
     fn what_is_scrolled_away_is_not_drawn() {
         let page = [0.0, 100.0, 1000.0, 800.0];
-        let part = overlap([100.0, 0.0, 400.0, 420.0], page);
-        assert_eq!(part, Some([100.0, 100.0, 400.0, 320.0]));
-        assert_eq!(overlap([100.0, -500.0, 400.0, 420.0], page), None);
+        assert!(overlaps([100.0, 0.0, 400.0, 420.0], page));
+        assert!(!overlaps([100.0, -500.0, 400.0, 420.0], page));
+        assert!(!overlaps([100.0, -320.0, 400.0, 420.0], page));
+    }
+
+    #[test]
+    fn the_cabinet_keeps_its_textures_while_it_opens_up_and_scrolls() {
+        let of = |rect| {
+            let region = Region::new(whole_cabinet(rect, 1232.0), POINTS_PER_MM);
+            (region.field, region.lit)
+        };
+        let whole = of([24.0, 280.0, 1232.0, 426.0]);
+        for width in 300..1232 {
+            assert_eq!(of([24.0, 280.4, width as f32 + 0.3, 425.7]), whole);
+        }
+        for top in -400..800 {
+            assert_eq!(of([24.0, top as f32 + 0.6, 1232.0, 426.0]), whole);
+        }
     }
 
     #[test]
     fn the_scene_fills_what_the_shader_reads() {
         for rarity in Rarity::ALL {
-            let shake = Shake::new(rarity, FLAVOURS[0].palette, 1232.0, 0.0);
+            let walkout = Walkout::new(
+                &crate::monster::Reveal::of("original", rarity, true),
+                1232.0,
+                0.0,
+            );
             let region = Region::new([0.0, 0.0, 1232.0, 420.0], POINTS_PER_MM);
             for t in [0.0, 1.0, 2.0, 4.0, 8.0] {
                 let cabinet = (region.rect, 10.0, 1.0);
-                let scene = scene(&shake, t, &region, [616.0, 191.0], cabinet);
+                let scene = scene(&walkout, t, &region, [616.0, 191.0], cabinet);
                 assert_eq!(scene.values.len() * 4, SCENE_SIZE);
                 assert!(scene.values.iter().all(|v| v.is_finite()));
                 assert!(scene.can as f32 <= CAN_PIXELS);
