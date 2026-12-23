@@ -511,6 +511,8 @@ struct ServerSession {
     id: hub::SessionId,
     /// The name it's saved under, if it has one.
     name: String,
+    /// The nickname you connected with.
+    nickname: String,
     address: String,
     password: String,
     session: Option<mpsc::Sender<client::Command>>,
@@ -526,8 +528,10 @@ struct ServerSession {
     received: u64,
     state: client::Snapshot,
     collapsed_channels: HashSet<u64>,
-    /// The spacers of a large server whose sections show their empty channels too.
+    /// The labels of a large server's tree whose sections were opened or closed by hand
+    /// (`ui::sections`).
     open_sections: HashSet<u64>,
+    closed_sections: HashSet<u64>,
     /// What the server called itself last time, until it says so again.
     known_as: String,
     /// Members picked with ⌘/Ctrl-click, to move several at once.
@@ -721,6 +725,7 @@ impl ServerSession {
             reshare: None,
             id,
             name,
+            nickname: String::new(),
             address,
             password,
             session: None,
@@ -737,6 +742,7 @@ impl ServerSession {
             state: client::Snapshot::default(),
             collapsed_channels: HashSet::new(),
             open_sections: HashSet::new(),
+            closed_sections: HashSet::new(),
             known_as: String::new(),
             selected_members: BTreeSet::new(),
             poke: None,
@@ -794,18 +800,29 @@ impl ServerSession {
         settings::also_called(&self.name, &self.state.server)
     }
 
-    /// The sections of a large server's tree. None while you see only your own channel's people:
-    /// then nothing says which of the others are empty.
-    fn sections(&self, everyone: bool) -> ui::sections::Sections {
-        if !everyone {
-            return ui::sections::Sections::default();
-        }
+    /// What the channel tree shows. Not `everyone` while you see only your own channel's people.
+    fn tree(&self, everyone: bool) -> ui::sections::Tree {
         ui::sections::of(
             &self.state.channels,
             self.state.current.as_ref().map(|channel| channel.id),
-            &self.collapsed_channels,
-            &self.open_sections,
+            ui::sections::Set {
+                folded: &self.collapsed_channels,
+                open: &self.open_sections,
+                closed: &self.closed_sections,
+            },
+            everyone,
         )
+    }
+
+    /// Keeps the section under this label of a large server's tree open or closed.
+    fn set_section(&mut self, label: u64, open: bool) {
+        let (to, from) = if open {
+            (&mut self.open_sections, &mut self.closed_sections)
+        } else {
+            (&mut self.closed_sections, &mut self.open_sections)
+        };
+        from.remove(&label);
+        to.insert(label);
     }
 
     /// Notes what you watch, to watch it again once you are back from another server, laid out
@@ -1088,6 +1105,8 @@ struct ServerEditor {
     remember: bool,
     /// The id of the identity to connect with; empty for Flexspeak's own.
     identity: String,
+    /// What you are called there; empty for your usual nickname.
+    nickname: String,
     /// The picture it has, as saved; empty for the usual one.
     icon: String,
     /// One chosen in this dialog, to be saved with it.
@@ -1191,6 +1210,7 @@ fn trace_message(message: &Message) {
             | Message::Password(_)
             | Message::ChannelPassword(_)
             | Message::ServerName(_)
+            | Message::ServerNickname(_)
             | Message::ServerAddress(_)
             | Message::ServerPassword(_)
             | Message::PromptPassword(_)
@@ -1951,6 +1971,8 @@ enum Message {
     /// Sets the channel the server on screen joins on connecting, or clears it.
     DefaultChannel(Option<u64>),
     ServerName(String),
+    /// Your nickname on the server in Add/Edit Server; empty for the usual one.
+    ServerNickname(String),
     ServerAddress(String),
     ServerPassword(String),
     /// Add/Edit Server's Remember Password.
@@ -4824,6 +4846,8 @@ impl App {
             .any(|(i, server)| Some(i) != editor.index && same(server))
         {
             Some("This server is already in the list.")
+        } else if used.is_none() && !editor.nickname.trim().is_empty() {
+            onboarding::nickname_problem(&editor.nickname)
         } else {
             None
         };
@@ -4869,6 +4893,7 @@ impl App {
                 password,
                 default_channel: there.and_then(|server| server.default_channel.clone()),
                 identity: editor.identity,
+                nickname: editor.nickname.trim().to_owned(),
                 own_name: there.map_or_else(String::new, |server| server.own_name.clone()),
                 icon,
             }
@@ -4960,6 +4985,11 @@ impl App {
     /// Flexspeak's own.
     fn usual_identity(&self) -> String {
         settings::usual_identity(&self.servers)
+    }
+
+    /// What you are called on this server: its own nickname for you, or the usual one.
+    fn nickname_on<'a>(&'a self, server: &'a settings::Server) -> &'a str {
+        server.own_nickname().unwrap_or(self.nickname.trim())
     }
 
     /// The saved server with this address, however it is spelled.
@@ -5502,6 +5532,11 @@ impl App {
                 .as_ref()
                 .map(|saved| saved.open_sections.clone())
                 .unwrap_or_default(),
+            closed_sections: self
+                .saved
+                .as_ref()
+                .map(|saved| saved.closed_sections.clone())
+                .unwrap_or_default(),
             auto_download_updates: self.updater.auto_download,
             appearance: self.appearance.clone(),
             custom_themes: self.custom_themes.clone(),
@@ -5626,8 +5661,8 @@ impl App {
         }
     }
 
-    /// Stores which channels this server's tree folds away and which of its sections are open,
-    /// for the next time you connect.
+    /// Stores which channels this server's tree folds away and which of its sections you opened
+    /// or closed, for the next time you connect.
     fn save_tree(&mut self) {
         if self.loopback {
             return;
@@ -5641,6 +5676,7 @@ impl App {
         };
         let folded = still(&server.collapsed_channels);
         let open = still(&server.open_sections);
+        let closed = still(&server.closed_sections);
         let as_saved = |sets: &BTreeMap<String, BTreeSet<u64>>, now: &BTreeSet<u64>| {
             sets.get(&address).map_or(now.is_empty(), |set| set == now)
         };
@@ -5648,6 +5684,7 @@ impl App {
             || self.saved.as_ref().is_some_and(|saved| {
                 as_saved(&saved.collapsed_channels, &folded)
                     && as_saved(&saved.open_sections, &open)
+                    && as_saved(&saved.closed_sections, &closed)
             })
         {
             return;
@@ -5657,6 +5694,7 @@ impl App {
                 for (sets, now) in [
                     (&mut saved.collapsed_channels, folded),
                     (&mut saved.open_sections, open),
+                    (&mut saved.closed_sections, closed),
                 ] {
                     if now.is_empty() {
                         sets.remove(&address);
@@ -6557,15 +6595,18 @@ impl App {
             );
             return Task::none();
         };
-        if !loopback && (self.address.trim().is_empty() || self.nickname.trim().is_empty()) {
-            self.raise_active(Source::Connection, "Enter a server address and nickname.");
-            return Task::none();
-        }
         let address = self.address.trim().to_owned();
         let saved = self
             .servers
             .iter()
             .find(|server| server.address.trim() == address);
+        let nickname = saved
+            .map_or(self.nickname.trim(), |server| self.nickname_on(server))
+            .to_owned();
+        if !loopback && (address.is_empty() || nickname.is_empty()) {
+            self.raise_active(Source::Connection, "Enter a server address and nickname.");
+            return Task::none();
+        }
         let name = saved.map(|server| server.name.clone()).unwrap_or_default();
         let known_as = saved.map(|server| server.own_name.clone());
         // Never another in its place: to the server you would be someone else.
@@ -6607,7 +6648,7 @@ impl App {
             streaming_visible: visible.clone(),
             video_surfaces: surfaces.clone(),
             address: address.clone(),
-            nickname: self.nickname.trim().into(),
+            nickname: nickname.clone(),
             password: self.password.clone(),
             identity,
             channel: if loopback {
@@ -6638,6 +6679,7 @@ impl App {
                     ServerSession::new(id, name, address, self.password.clone(), surfaces, visible);
                 session.session = Some(sender);
                 session.known_as = known_as.unwrap_or_default();
+                session.nickname = nickname;
                 session.identity = key;
                 session.controls_pending = !loopback;
                 session.status = if loopback {
@@ -7982,7 +8024,6 @@ impl App {
                 self.process_usage = self.process_monitor.sample();
                 let now = Instant::now();
                 self.voice_memory.tick(&self.hub, now);
-                let nickname = self.nickname.trim().to_owned();
                 for session in &mut self.sessions {
                     if session.connected {
                         session.connection_history.advance(now);
@@ -7995,10 +8036,10 @@ impl App {
                                 .members
                                 .iter()
                                 .find(|member| member.is_self)
-                                .map_or(nickname.as_str(), |member| member.name.as_str()),
+                                .map_or(session.nickname.as_str(), |member| member.name.as_str()),
                             channel.title(),
                         ),
-                        None => (nickname.as_str(), ""),
+                        None => (session.nickname.as_str(), ""),
                     };
                     let (own, channel) = (own.to_owned(), channel.to_owned());
                     session.chat.overdue(now, &own, &channel);
@@ -8197,6 +8238,7 @@ impl App {
                             .unwrap_or_default(),
                         remember: !server.password.is_empty(),
                         identity: server.identity.clone(),
+                        nickname: server.nickname.clone(),
                         icon: server.icon.clone(),
                         ..ServerEditor::default()
                     });
@@ -8205,6 +8247,12 @@ impl App {
             Message::ServerName(value) => {
                 if let Some(editor) = &mut self.server_editor {
                     editor.name = value;
+                }
+            }
+            Message::ServerNickname(value) => {
+                if let Some(editor) = &mut self.server_editor {
+                    editor.nickname = value;
+                    editor.error = None;
                 }
             }
             Message::ServerAddress(value) => {
@@ -8930,19 +8978,21 @@ impl App {
                 self.save_tree();
             }
             Message::ToggleSection(id) => {
-                if !self.server_mut().open_sections.remove(&id) {
-                    self.server_mut().open_sections.insert(id);
+                let session = self.server_mut();
+                if let Some(head) = session.tree(true).heads.get(&id) {
+                    session.set_section(id, !head.open);
+                    self.save_tree();
                 }
-                self.save_tree();
             }
             Message::ShowEmptyChannels(on) => {
                 let session = self.server_mut();
-                for label in session.sections(true).labels {
-                    let label = session.state.channels[label].id;
+                for label in session.tree(true).labels {
                     if on {
-                        session.open_sections.insert(label);
+                        // Open as they are by themselves: one you can't join a channel of
+                        // stays as it is.
+                        session.closed_sections.remove(&label);
                     } else {
-                        session.open_sections.remove(&label);
+                        session.set_section(label, false);
                     }
                 }
                 self.save_tree();
@@ -9215,6 +9265,13 @@ impl App {
                     .and_then(|saved| saved.open_sections.get(session.address.trim()))
                 {
                     session.open_sections = open.iter().copied().collect();
+                }
+                if let Some(closed) = self
+                    .saved
+                    .as_ref()
+                    .and_then(|saved| saved.closed_sections.get(session.address.trim()))
+                {
+                    session.closed_sections = closed.iter().copied().collect();
                 }
                 let take_over = std::mem::take(&mut session.activate_on_connect);
                 // A new session starts muted; restore the microphone as it was, before a
@@ -12353,6 +12410,58 @@ mod tests {
         settings.servers[0].name = "Ours".into();
         app.apply_settings(settings);
         assert_eq!(app.session(id).unwrap().title(), "Ours");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_nickname_of_its_own_is_checked_saved_and_used_on_that_server_alone() {
+        let (mut app, root) = saved_fixture("server-nickname");
+        add_server(&mut app, "Two", "two.example", "");
+        let set = |app: &mut App, nickname: &str| {
+            let _ = app.update(Message::EditServer(1));
+            let _ = app.update(Message::ServerNickname(nickname.into()));
+            let _ = app.update(Message::SubmitServer);
+        };
+        set(&mut app, "Al");
+        let error = app
+            .server_editor
+            .as_ref()
+            .and_then(|open| open.error.clone());
+        assert_eq!(
+            error.as_deref(),
+            Some("A nickname needs at least 3 characters.")
+        );
+        set(&mut app, " Alexander ");
+        assert!(app.server_editor.is_none());
+        let called = |app: &App| {
+            let servers = app.servers.iter();
+            servers
+                .map(|server| app.nickname_on(server).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(called(&app), ["Alex", "Alexander"]);
+        let path = app.settings_path.clone().unwrap();
+        let stored = settings::load(&path).unwrap().unwrap();
+        assert_eq!(stored.servers[1].nickname, "Alexander");
+        assert_eq!(
+            (stored.nickname.as_str(), app.nickname.as_str()),
+            ("Alex", "Alex")
+        );
+
+        // While you are on it, it stays as you came in; how the server looks can still change.
+        app.address = "two.example".into();
+        let (_id, _commands) = connection(&mut app);
+        let _ = app.update(Message::EditServer(1));
+        let _ = app.update(Message::ServerNickname("Other".into()));
+        let _ = app.update(Message::ServerName("Renamed".into()));
+        let _ = app.update(Message::SubmitServer);
+        assert_eq!(app.servers[1].name, "Renamed");
+        assert_eq!(app.servers[1].nickname, "Alexander");
+        app.sessions.clear();
+        app.active = None;
+        // Emptied, it is the usual one again.
+        set(&mut app, "  ");
+        assert_eq!(called(&app), ["Alex", "Alex"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 

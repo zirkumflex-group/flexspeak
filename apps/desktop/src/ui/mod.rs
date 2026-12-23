@@ -371,6 +371,7 @@ pub struct UiState {
     /// The switches under the caffeine chart are unfolded.
     pub caffeine_options: bool,
     pub server_name: TextEdit,
+    pub server_nickname: TextEdit,
     pub server_address: TextEdit,
     pub server_password: TextEdit,
     /// The password prompt a server's refusal opens.
@@ -536,6 +537,7 @@ impl Default for UiState {
             caffeine_hover: None,
             caffeine_options: false,
             server_name: TextEdit::new(""),
+            server_nickname: TextEdit::new(""),
             server_address: TextEdit::new(""),
             server_password: TextEdit::new("").secure(),
             prompt_password: TextEdit::new("").secure(),
@@ -704,6 +706,7 @@ impl App {
         mirror(&mut self.ui.chat_search, &chat_query);
         let editor = self.server_editor.clone().unwrap_or_default();
         mirror(&mut self.ui.server_name, &editor.name);
+        mirror(&mut self.ui.server_nickname, &editor.nickname);
         mirror(&mut self.ui.server_address, &editor.address);
         mirror(&mut self.ui.server_password, &editor.password);
         let prompt = self
