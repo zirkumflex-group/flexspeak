@@ -87,6 +87,11 @@ const TOAST_GAP: std::time::Duration = std::time::Duration::from_secs(10);
 /// Why system audio stayed off on a running share.
 const NO_SYSTEM_AUDIO_DEVICE: &str =
     "No output device was found to take it from. Your share carries on without sound.";
+/// How long after an update's restart your shares may still go live again. Later you may be
+/// doing something else, and don't expect your screen to be seen.
+const RESHARE_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60);
+/// How long after one look for the sources to share again the next one waits.
+const RESHARE_LOOK: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -293,6 +298,10 @@ struct App {
     mic_start: settings::MicStart,
     /// A notice says so when you talk while muted.
     muted_notice: bool,
+    /// A notice says that your microphone is on when a server connects with it open.
+    mic_on_notice: bool,
+    /// What you share as an update restarts the app goes live again afterwards.
+    share_after_update: bool,
     /// `custom_themes` as written in the settings file.
     custom_themes: Vec<serde_json::Value>,
     theme_library: themes::Library,
@@ -310,6 +319,12 @@ struct App {
     devices: audio::Devices,
     /// Reads the device list again; tests swap in a fixed one.
     list_devices: fn() -> anyhow::Result<audio::Devices>,
+    /// Whether a window can be captured now; a stand-in in tests.
+    window_state: fn(u64) -> streaming::WindowState,
+    /// The monitor at a screen's place in the list; a stand-in in tests.
+    monitor: fn(u64) -> Option<String>,
+    /// Whether the system lets the screen be recorded; a stand-in in tests.
+    screen_allowed: fn() -> bool,
     input: Option<audio::DeviceChoice>,
     output: Option<audio::DeviceChoice>,
     /// Saved servers. Adding, editing or removing one saves the list straight away.
@@ -543,6 +558,76 @@ struct ServerSession {
     /// Until when `resume` waits for its channel: the server sends the channel list in parts,
     /// and can place you in the lobby before the rest of the list has arrived.
     resume_until: Option<Instant>,
+    /// What you shared here before an update's restart, until it is live again or given up on.
+    reshare: Option<Reshare>,
+}
+
+/// Shares to take up again after an update's restart, once back in the channel they ran in.
+/// Starting or stopping a share by hand, leaving the channel and switching the setting off all
+/// end it: from then on only you put something on air.
+#[derive(Debug)]
+struct Reshare {
+    channel: u64,
+    /// Whether you have been back in it: from then on, going to another one ends it.
+    reached: bool,
+    shares: Vec<resume::Share>,
+    /// When to look for them next, and whether a look is under way.
+    look: Instant,
+    looking: bool,
+    /// When they are given up on. By the clock on the wall, which goes on while the computer
+    /// sleeps: a lid opened again hours later must not put anything on air.
+    until: SystemTime,
+    /// What is to be said of the ones that can't come back.
+    gone: Vec<&'static str>,
+    /// What you were told, of those and of the ones waited for.
+    said: String,
+}
+
+impl Reshare {
+    fn new(saved: &resume::Server, restarted: SystemTime) -> Option<Self> {
+        Some(Self {
+            channel: saved.channel?,
+            reached: false,
+            shares: Some(saved.shares.clone()).filter(|shares| !shares.is_empty())?,
+            look: Instant::now(),
+            looking: false,
+            until: restarted + RESHARE_WAIT,
+            gone: Vec::new(),
+            said: String::new(),
+        })
+    }
+}
+
+/// What one look for the sources to share again found.
+#[derive(Debug, Clone)]
+struct Shareable {
+    sources: Vec<streaming::publishing::ShareSource>,
+    /// The outputs there now, if one of the shares had sound.
+    outputs: Vec<audio::DeviceChoice>,
+}
+
+/// What can be shared again: the share dialog's list and, on a Mac, the quick share's, which
+/// has the game's window. The dialog's has the system's picker there instead of windows.
+fn what_can_be_shared(sound: bool) -> Result<Shareable, String> {
+    let mut sources = streaming::share_sources().map_err(|error| error.to_string())?;
+    // Asked for without leave, macOS puts its own question up.
+    if cfg!(target_os = "macos") && screen_allowed() {
+        sources.extend(streaming::quick_share_sources().map_err(|error| error.to_string())?);
+    }
+    let mut outputs = Vec::new();
+    if sound {
+        match audio::devices() {
+            Ok(devices) => outputs = devices.outputs,
+            Err(error) => tracing::warn!("Could not read the audio devices: {error:#}"),
+        }
+    }
+    Ok(Shareable { sources, outputs })
+}
+
+/// Whether the system lets the screen be recorded; only macOS asks for leave.
+fn screen_allowed() -> bool {
+    !cfg!(target_os = "macos")
+        || permissions::status(permissions::Kind::Screen) == permissions::Status::Granted
 }
 
 impl ServerSession {
@@ -566,6 +651,7 @@ impl ServerSession {
             rewatch: Vec::new(),
             watch_retries: HashMap::new(),
             resume_until: None,
+            reshare: None,
             id,
             name,
             address,
@@ -665,6 +751,14 @@ impl ServerSession {
             && self.state.channels.iter().any(|channel| {
                 channel.id == id && channel.join_access.can_request() && channel.spacer().is_none()
             })
+    }
+
+    /// Connected to a TeamSpeak 6 server and in `channel`, where a share can go live.
+    fn can_share_in(&self, channel: u64) -> bool {
+        self.connected
+            && !self.stopping
+            && self.state.server_version.starts_with("6.")
+            && self.state.current.as_ref().map(|current| current.id) == Some(channel)
     }
 
     /// `can_request_join` for a channel of this server already in hand, as the tree has for
@@ -1657,6 +1751,11 @@ enum Message {
     MicStart(settings::MicStart),
     /// Settings: say so when you talk while muted. The notice's own Don't Show Again too.
     MutedNotice(bool),
+    /// Settings: say so when a server connects with the microphone on. The notice's own Don't
+    /// Show Again too.
+    MicOnNotice(bool),
+    /// Settings: what you share as an update restarts the app goes live again afterwards.
+    ShareAfterUpdate(bool),
     /// Closes the notice that your microphone is on, or that it is muted.
     MicNoticeClose,
     /// Settings: start with Windows, and whether in the tray.
@@ -1865,6 +1964,8 @@ enum Message {
     QuickShare(streaming::publishing::ShareSource),
     RefreshQuickSources,
     QuickSources(Result<Vec<streaming::publishing::ShareSource>, String>),
+    /// What can be shared now, for the shares to take up again on this server after an update.
+    ShareAgain(hub::SessionId, Result<Shareable, String>),
     /// Stops one share, or with `None` every one.
     StopSharing(Option<u64>),
     DecideViewer(u64, u16, bool),
@@ -2110,6 +2211,8 @@ impl App {
             message_notices: true,
             mic_start: settings::MicStart::default(),
             muted_notice: true,
+            mic_on_notice: true,
+            share_after_update: true,
             custom_themes: Vec::new(),
             theme_library: themes::Library::new(&[]),
             omarchy: None,
@@ -2122,6 +2225,9 @@ impl App {
             input: devices.input.clone(),
             output: devices.output.clone(),
             devices,
+            window_state: streaming::window_state,
+            monitor: streaming::monitor,
+            screen_allowed,
             list_devices: if cfg!(test) {
                 || Ok(audio::Devices::default())
             } else {
@@ -2944,35 +3050,301 @@ impl App {
             self.share_defaults.quality_for(subject)
         };
         let kind = source.kind.clone();
-        let settings::Streaming {
-            fast_capture,
-            hardware_av1,
-        } = self.stream_options;
-        if self.command(client::Command::StartSharing(
-            streaming::publishing::Options {
-                source,
-                audio,
-                voice_output: self.output.clone(),
-                quality,
-                access,
-                // Windows only: elsewhere it isn't asked for, so the dialog doesn't report it.
-                fast_capture: fast_capture && cfg!(windows),
-                hardware_av1: hardware_av1 && cfg!(windows),
-            },
-        )) {
+        let options = self.share_options(source, audio, quality, access);
+        if self.command(client::Command::StartSharing(options)) {
+            if let Some(id) = self.active {
+                self.end_reshare(id);
+                self.alerts.begin_in(id.0, Source::StreamResume);
+            }
             self.server_mut().streaming.share_open = false;
             self.server_mut().streaming.sharing.previews.clear();
             if dialog {
                 self.remember_share();
             }
-            if subject == streaming::publishing::Subject::Game
-                && !self.ui.shared_games.contains(&kind)
-            {
-                self.ui.shared_games.push(kind);
+            if subject == streaming::publishing::Subject::Game {
+                self.shared_game(kind);
             }
             self.ui.open = None;
         }
         Task::none()
+    }
+
+    fn share_options(
+        &self,
+        source: streaming::publishing::ShareSource,
+        audio: Option<audio::DeviceChoice>,
+        quality: streaming::publishing::Quality,
+        access: streaming::publishing::Access,
+    ) -> streaming::publishing::Options {
+        let settings::Streaming {
+            fast_capture,
+            hardware_av1,
+        } = self.stream_options;
+        streaming::publishing::Options {
+            source,
+            audio,
+            voice_output: self.output.clone(),
+            quality,
+            access,
+            // Windows only: elsewhere it isn't asked for, so the dialog doesn't report it.
+            fast_capture: fast_capture && cfg!(windows),
+            hardware_av1: hardware_av1 && cfg!(windows),
+        }
+    }
+
+    /// Keeps that this window is a game, for the quality it is shared with.
+    fn shared_game(&mut self, kind: streaming::publishing::SourceKind) {
+        if !self.ui.shared_games.contains(&kind) {
+            self.ui.shared_games.push(kind);
+        }
+    }
+
+    /// What this server shares now, for the restart of an update.
+    fn shares_to_resume(&self, session: &ServerSession) -> Vec<resume::Share> {
+        use streaming::publishing::{ShareSource, SourceKind, Subject};
+        session
+            .streaming
+            .sharing
+            .shares
+            .iter()
+            // One you stopped a moment ago says so before it has ended.
+            .filter(|share| {
+                share.active && !share.stop.as_ref().is_some_and(|stop| stop.stopped())
+            })
+            .filter_map(|share| {
+                // On a Mac the system's picker asks what to share each time, and the main
+                // screen is whichever is the main one by then.
+                let kind = share.kind.clone().filter(|kind| {
+                    !matches!(kind, SourceKind::Screen(id) if id.is_none() || cfg!(target_os = "macos"))
+                })?;
+                let monitor = match kind {
+                    SourceKind::Screen(Some(screen)) => (self.monitor)(screen),
+                    _ => None,
+                };
+                Some(resume::Share {
+                    monitor,
+                    game: self.share_subject(Some(&kind)) == Subject::Game,
+                    source: ShareSource {
+                        kind,
+                        name: share.source.clone(),
+                    },
+                    access: share.access,
+                    quality: share.quality,
+                    sound: share.output.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Whether something you share now goes live again after an update's restart.
+    fn shares_go_on(&self) -> bool {
+        self.share_after_update
+            && self
+                .sessions
+                .iter()
+                .any(|session| !self.shares_to_resume(session).is_empty())
+    }
+
+    /// Once a second: looks for what ran before an update's restart, on each server that is back
+    /// in the channel it ran in. What is there comes back as `Message::ShareAgain`.
+    fn share_again(&mut self, now: Instant) -> Vec<Task> {
+        let ids: Vec<_> = self.sessions.iter().map(|session| session.id).collect();
+        ids.into_iter()
+            .filter_map(|id| self.look_for_shares(id, now))
+            .collect()
+    }
+
+    fn look_for_shares(&mut self, id: hub::SessionId, now: Instant) -> Option<Task> {
+        let window_state = self.window_state;
+        let session = self.session_mut(id)?;
+        let can_share = |reshare: &Reshare| session.can_share_in(reshare.channel);
+        let there = session.reshare.as_ref().is_some_and(can_share);
+        let reshare = session.reshare.as_mut()?;
+        if SystemTime::now() >= reshare.until {
+            tracing::info!(
+                target: "flexspeak::stream",
+                session = id.0,
+                shares = reshare.shares.len(),
+                "gave up on sharing again after the update"
+            );
+            let told = !reshare.said.is_empty();
+            let mut gone = std::mem::take(&mut reshare.gone);
+            self.end_reshare(id);
+            if told {
+                gone.push(
+                    "The window you shared before the update didn't come back in time. Share it \
+                     again to go live.",
+                );
+                self.raise_for(id, Source::StreamResume, gone.join(" "));
+            }
+            return None;
+        }
+        if !there || reshare.looking || now < reshare.look {
+            return None;
+        }
+        // Listing what can be shared starts the graphics card up each time, so while windows are
+        // waited for it is only done once one of them shows, or has closed.
+        let away = |share: &resume::Share| match share.source.kind {
+            streaming::publishing::SourceKind::Window(window) => {
+                window_state(window) == streaming::WindowState::Hidden
+            }
+            _ => false,
+        };
+        if !reshare.said.is_empty() && reshare.shares.iter().all(away) {
+            return None;
+        }
+        reshare.looking = true;
+        let sound = reshare.shares.iter().any(|share| share.sound.is_some());
+        Some(Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || what_can_be_shared(sound))
+                    .await
+                    .map_err(|error| error.to_string())?
+            },
+            move |found| Message::ShareAgain(id, found),
+        ))
+    }
+
+    /// Takes the shares from before the update up again, each as it ran, with what can be shared
+    /// now, and says which isn't there. A window that is minimized is waited for: a full-screen
+    /// game minimizes itself as you leave it to press Restart.
+    fn shares_found(&mut self, id: hub::SessionId, found: Result<Shareable, String>) {
+        use streaming::{WindowState, publishing::SourceKind};
+        let (window_state, monitor) = (self.window_state, self.monitor);
+        // Without one, it ended while the sources were being listed.
+        let Some(session) = self.session_mut(id) else {
+            return;
+        };
+        let Some(mut reshare) = session.reshare.take() else {
+            return;
+        };
+        if !session.can_share_in(reshare.channel) || SystemTime::now() >= reshare.until {
+            // The connection dropped, and once it is back, so may the shares be. Or the list took
+            // too long, and the next look gives up on them.
+            reshare.looking = false;
+            session.reshare = Some(reshare);
+            return;
+        }
+        let now = match found {
+            Ok(now) => now,
+            Err(error) => {
+                self.raise_for(id, Source::StreamResume, error);
+                return;
+            }
+        };
+        let (found, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut reshare.shares)
+            .into_iter()
+            .partition(|share| share.find(&now.sources, monitor).is_some());
+        tracing::info!(
+            target: "flexspeak::stream",
+            session = id.0,
+            found = found.len(),
+            gone = gone.len(),
+            "sharing again after the update"
+        );
+        for share in found {
+            self.share_as_before(id, reshare.channel, share, &now);
+        }
+        let mut waiting = None;
+        for share in gone {
+            let (detail, waits) = match share.source.kind {
+                SourceKind::Screen(_) => (
+                    "The screen you shared before the update isn't connected any more.",
+                    false,
+                ),
+                SourceKind::Camera(_) => (
+                    "The camera you shared before the update isn't connected any more.",
+                    false,
+                ),
+                SourceKind::Window(_) if !(self.screen_allowed)() => (
+                    "macOS doesn't let the updated Flexspeak record your screen yet. Allow it \
+                     under Settings → Permissions, then share again.",
+                    false,
+                ),
+                SourceKind::Window(window) if window_state(window) == WindowState::Closed => {
+                    ("The window you shared before the update was closed.", false)
+                }
+                SourceKind::Window(_) => (
+                    "The window you shared before the update is minimized or hidden. Bring it \
+                     back within two minutes and it goes live again.",
+                    true,
+                ),
+            };
+            if waits {
+                waiting = Some(detail);
+                reshare.shares.push(share);
+            } else if !reshare.gone.contains(&detail) {
+                reshare.gone.push(detail);
+            }
+        }
+        let said: Vec<_> = reshare.gone.iter().copied().chain(waiting).collect();
+        let said = said.join(" ");
+        if said != reshare.said {
+            self.alerts.begin_in(id.0, Source::StreamResume);
+            if !said.is_empty() {
+                self.raise_for(id, Source::StreamResume, &said);
+            }
+        }
+        reshare.said = said;
+        reshare.look = Instant::now() + RESHARE_LOOK;
+        reshare.looking = false;
+        if let Some(session) = self.session_mut(id).filter(|_| !reshare.shares.is_empty()) {
+            session.reshare = Some(reshare);
+        }
+    }
+
+    fn share_as_before(
+        &mut self,
+        id: hub::SessionId,
+        channel: u64,
+        share: resume::Share,
+        now: &Shareable,
+    ) {
+        let Some(source) = share.find(&now.sources, self.monitor).cloned() else {
+            return;
+        };
+        let mut audio = None;
+        if let Some(asked) = share.sound {
+            audio = audio::find_choice(&now.outputs, &asked.id, None).cloned();
+            match &audio {
+                // Where its settings, opened while it runs, take the sound from.
+                Some(output) if self.devices.output.as_ref() != Some(output) => {
+                    if let Some(session) = self.session_mut(id) {
+                        session.streaming.sharing.audio_device = Some(output.clone());
+                    }
+                }
+                Some(_) => {}
+                // Never another one's: what that plays wasn't on air.
+                None => self.raise_for(
+                    id,
+                    Source::StreamAudio,
+                    "The output your share took its sound from isn't there any more. The share \
+                     carries on without sound.",
+                ),
+            }
+        }
+        if share.game {
+            self.shared_game(source.kind.clone());
+        }
+        let options = self.share_options(source, audio, share.quality, share.access);
+        self.send_to(id, client::Command::ResumeSharing(channel, options));
+    }
+
+    /// Stops waiting to share again on this server, and takes the notice about it away.
+    fn end_reshare(&mut self, id: hub::SessionId) {
+        if let Some(session) = self.session_mut(id)
+            && session.reshare.take().is_some()
+        {
+            self.alerts.begin_in(id.0, Source::StreamResume);
+        }
+    }
+
+    /// [`Self::end_reshare`] on every server.
+    fn end_reshares(&mut self) {
+        let ids: Vec<_> = self.sessions.iter().map(|session| session.id).collect();
+        for id in ids {
+            self.end_reshare(id);
+        }
     }
 
     /// Sends the dialog's audio and quality to the running share it shows, if it shows one.
@@ -3471,6 +3843,9 @@ impl App {
     /// Says that people hear you on the server you came to: on the window, and in a system
     /// notification while that is out of sight, as when Flexspeak starts with Windows.
     fn microphone_came_on(&mut self, id: hub::SessionId) {
+        if !self.mic_on_notice {
+            return;
+        }
         self.ui.mic_open = Some((id, Instant::now() + ui::MIC_NOTICE));
         if self.window_hidden || self.ui.unseen {
             let server = self.server().title().to_owned();
@@ -3549,6 +3924,7 @@ impl App {
                     interface_size = saved.interface_size,
                     close_button = ?saved.close_button,
                     auto_download_updates = saved.auto_download_updates,
+                    share_after_update = saved.share_after_update,
                     "settings loaded"
                 );
                 forget_session = self.retire_typed_server(&mut saved);
@@ -4164,6 +4540,11 @@ impl App {
         self.message_notices = saved.message_notices;
         self.mic_start = saved.mic_start;
         self.muted_notice = saved.muted_notice;
+        self.mic_on_notice = saved.mic_on_notice;
+        self.share_after_update = saved.share_after_update;
+        if !self.share_after_update {
+            self.end_reshares();
+        }
         self.caffeine = saved.caffeine;
         // A weight from a hand-edited file is kept inside what the page offers.
         self.caffeine_weight = saved.caffeine_weight_kg.map(|kg| {
@@ -4243,6 +4624,8 @@ impl App {
                 .map(|saved| saved.mic_left.clone())
                 .unwrap_or_default(),
             muted_notice: self.muted_notice,
+            mic_on_notice: self.mic_on_notice,
+            share_after_update: self.share_after_update,
             caffeine: self.caffeine,
             caffeine_weight_kg: self.caffeine_weight,
             skip_install_prompt: self.never_install
@@ -4900,6 +5283,11 @@ impl App {
             .filter(|session| session.connected && !self.loopback && !session.stopping)
             .map(|session| {
                 let channel = session.state.current.as_ref().map(|channel| channel.id);
+                let shares = if self.share_after_update {
+                    self.shares_to_resume(session)
+                } else {
+                    Vec::new()
+                };
                 resume::Server {
                     address: session.address.clone(),
                     password: session.password.clone(),
@@ -4912,6 +5300,7 @@ impl App {
                         .unwrap_or_default(),
                     muted: session.muted,
                     deafened: session.deafened,
+                    shares,
                 }
             })
             .collect();
@@ -4941,6 +5330,7 @@ impl App {
         if resume.page == resume::Page::Settings {
             self.open_settings(SettingsPage::Updates);
         }
+        let restarted = resume.restarted();
         let active = resume.active.as_deref().map(str::trim).map(str::to_owned);
         for saved in resume.servers {
             // Only a saved server is reconnected, with the password it was joined with.
@@ -4969,6 +5359,7 @@ impl App {
                 && let Some(session) = self.session_mut(id)
             {
                 session.activate_on_connect = false;
+                session.reshare = Reshare::new(&saved, restarted);
                 session.resume = Some(saved);
             }
         }
@@ -6356,10 +6747,6 @@ impl App {
             }
             Message::RefreshQuickSources => {
                 let session = self.server();
-                let allowed = matches!(
-                    permissions::status(permissions::Kind::Screen),
-                    permissions::Status::Granted | permissions::Status::NotRequired
-                );
                 if self.live()
                     && self.tab == Tab::Home
                     && streaming::AVAILABLE
@@ -6368,7 +6755,7 @@ impl App {
                     && (!session.streaming.sharing.active()
                         || self.ui.share_menu == Some(ui::ShareMenu::Another))
                     && !self.ui.quick_checking
-                    && allowed
+                    && screen_allowed()
                 {
                     self.ui.quick_checking = true;
                     return Task::perform(
@@ -6387,7 +6774,11 @@ impl App {
                 self.ui.quick_checking = false;
                 self.ui.quick_sources = result.unwrap_or_default();
             }
+            Message::ShareAgain(id, found) => self.shares_found(id, found),
             Message::StopSharing(key) => {
+                if let Some(id) = self.active {
+                    self.end_reshare(id);
+                }
                 self.server().streaming.sharing.stop_capture(key);
                 self.command(client::Command::StopSharing(key));
             }
@@ -6601,16 +6992,17 @@ impl App {
                         quality.loss_in.control,
                     ],
                 );
-                let sync = self.with_settings_sync(|sync, ctx| sync.tick(now, ctx));
-                let share = self.chat_share_tick(now);
+                let mut tasks = self.share_again(now);
+                tasks.push(self.with_settings_sync(|sync, ctx| sync.tick(now, ctx)));
+                tasks.push(self.chat_share_tick(now));
                 if self
                     .recording
                     .as_ref()
                     .is_some_and(|r| r.started.elapsed() >= profiler::MAX_DURATION)
                 {
-                    return Task::batch([sync, share, self.stop_trace()]);
+                    tasks.push(self.stop_trace());
                 }
-                return Task::batch([sync, share]);
+                return Task::batch(tasks);
             }
             Message::Address(value) => {
                 if self.idle() {
@@ -7473,6 +7865,24 @@ impl App {
                     "The notice choice applies for now but was not saved",
                 );
             }
+            Message::MicOnNotice(on) => {
+                self.mic_on_notice = on;
+                self.ui.mic_open = None;
+                self.save_preference(
+                    |saved| saved.mic_on_notice = on,
+                    "The notice choice applies for now but was not saved",
+                );
+            }
+            Message::ShareAfterUpdate(on) => {
+                self.share_after_update = on;
+                if !on {
+                    self.end_reshares();
+                }
+                self.save_preference(
+                    |saved| saved.share_after_update = on,
+                    "The choice applies for now but was not saved",
+                );
+            }
             Message::MicNoticeClose => {
                 self.ui.mic_open = None;
                 self.ui.muted_talk = None;
@@ -7710,6 +8120,21 @@ impl App {
                 let channel_changed = session.state.current.as_ref().map(|channel| channel.id)
                     != state.current.as_ref().map(|channel| channel.id);
                 sounds_due.extend(channel_sound(session, &state));
+                // Sharing ends as you leave a channel, and so does waiting to share there. A
+                // connection that has just come back doesn't say yet which one you are in.
+                if let Some(channel) = &state.current
+                    && session
+                        .reshare
+                        .take_if(|reshare| {
+                            let there = channel.id == reshare.channel;
+                            let left = reshare.reached && !there;
+                            reshare.reached |= there;
+                            left
+                        })
+                        .is_some()
+                {
+                    self.alerts.begin_in(id.0, Source::StreamResume);
+                }
                 if channel_changed {
                     session.catalog_seen = false;
                     session.client_usage.clear();
@@ -11170,6 +11595,7 @@ mod tests {
                 channel_password: "channel secret".into(),
                 muted: false,
                 deafened: true,
+                ..resume::Server::default()
             }],
             None,
         ));
@@ -11230,6 +11656,496 @@ mod tests {
             app.server().channel_secret,
             Some((4, "channel secret".into()))
         );
+    }
+
+    /// A share as it runs, for what an update's restart records of it.
+    fn running_share(
+        kind: streaming::publishing::SourceKind,
+        name: &str,
+    ) -> streaming::publishing::Status {
+        streaming::publishing::Status {
+            key: 1,
+            active: true,
+            live: true,
+            source: name.into(),
+            kind: Some(kind),
+            access: streaming::publishing::Access::Public,
+            ..streaming::publishing::Status::default()
+        }
+    }
+
+    #[test]
+    fn an_update_records_what_you_share_and_with_the_setting_off_nothing_of_it() {
+        use streaming::publishing::{Access, Preset, Quality, SourceKind};
+        let mut app = App::with_devices(audio::Devices::default(), None);
+        let (_, _commands) = connection(&mut app);
+        app.server_mut().connected = true;
+        app.server_mut().state.current = Some(client::Channel {
+            id: 4,
+            ..client::Channel::default()
+        });
+        assert!(!app.shares_go_on());
+        let own = Quality {
+            video_kbps: 7000,
+            ..Preset::Smooth.quality()
+        };
+        app.ui.shared_games = vec![SourceKind::Window(7)];
+        let headset = audio::DeviceChoice {
+            id: "headset".into(),
+            name: "Headset".into(),
+        };
+        app.monitor = |place| Some(format!("monitor {place}"));
+        let sharing = &mut app.server_mut().streaming.sharing;
+        // Picked in the dialog for the next share: what runs keeps its own.
+        sharing.audio_device = Some(audio::DeviceChoice {
+            id: "speakers".into(),
+            name: "Speakers".into(),
+        });
+        sharing.shares = vec![
+            running_share(SourceKind::Screen(Some(0)), "Main screen"),
+            streaming::publishing::Status {
+                access: Access::Private,
+                quality: own,
+                // Its output went away, but its sound is still asked for.
+                output: Some(headset.clone()),
+                sound_lost: true,
+                ..running_share(SourceKind::Window(7), "Game")
+            },
+            // Being stopped as the update's restart comes.
+            streaming::publishing::Status {
+                stop: Some(streaming::stopped_share()),
+                ..running_share(SourceKind::Window(9), "Chat")
+            },
+            // Ended, or picked in the Mac's own picker: neither can start by itself.
+            streaming::publishing::Status {
+                active: false,
+                ..running_share(SourceKind::Window(8), "Notes")
+            },
+            running_share(SourceKind::Screen(None), "Screen or window"),
+        ];
+        assert!(app.shares_go_on());
+        let saved = app.resume_snapshot().servers.remove(0);
+        // On a Mac the main screen may be another one by then.
+        let screens = if cfg!(target_os = "macos") { 0 } else { 1 };
+        assert_eq!(saved.shares.len(), screens + 1);
+        for screen in &saved.shares[..screens] {
+            assert_eq!(screen.source.kind, SourceKind::Screen(Some(0)));
+            assert_eq!(screen.source.name, "Main screen");
+            assert_eq!(screen.monitor.as_deref(), Some("monitor 0"));
+            assert_eq!((&screen.sound, screen.game), (&None, false));
+            assert_eq!(screen.access, Access::Public);
+        }
+        let game = &saved.shares[screens];
+        assert_eq!((&game.sound, game.game), (&Some(headset), true));
+        assert_eq!(game.monitor, None);
+        assert_eq!((game.access, game.quality), (Access::Private, own));
+
+        let _ = app.update(Message::ShareAfterUpdate(false));
+        assert!(!app.shares_go_on());
+        let saved = app.resume_snapshot().servers.remove(0);
+        assert!(saved.shares.is_empty());
+        assert_eq!(saved.channel, Some(4), "you still go back to the channel");
+    }
+
+    fn output(id: &str) -> audio::DeviceChoice {
+        audio::DeviceChoice {
+            id: id.into(),
+            name: id.into(),
+        }
+    }
+
+    fn shared_source(
+        kind: streaming::publishing::SourceKind,
+        name: &str,
+    ) -> streaming::publishing::ShareSource {
+        streaming::publishing::ShareSource {
+            kind,
+            name: name.into(),
+        }
+    }
+
+    /// Back on a server after an update's restart, with what was shared there. The server isn't
+    /// the one on screen.
+    struct Back {
+        app: App,
+        id: hub::SessionId,
+        commands: mpsc::Receiver<client::Command>,
+        _other: mpsc::Receiver<client::Command>,
+        /// The outputs there now.
+        outputs: Vec<audio::DeviceChoice>,
+        screen: streaming::publishing::ShareSource,
+        second: streaming::publishing::ShareSource,
+        game: streaming::publishing::ShareSource,
+        notes: streaming::publishing::ShareSource,
+    }
+
+    impl Back {
+        fn quality() -> streaming::publishing::Quality {
+            streaming::publishing::Quality {
+                video_kbps: 7000,
+                ..streaming::publishing::Preset::Quality.quality()
+            }
+        }
+
+        /// In the channel of the shares, `(source, output of its sound)`: 0 is the main screen,
+        /// 1 the second one, 7 a game and 8 the notes.
+        fn with(shares: &[(u64, Option<&str>)]) -> Self {
+            let mut back = Self::in_the_lobby(shares);
+            back.enter(4);
+            back
+        }
+
+        fn in_the_lobby(shares: &[(u64, Option<&str>)]) -> Self {
+            use streaming::publishing::SourceKind::{Screen, Window};
+            let screen = shared_source(Screen(Some(0)), "Main screen");
+            let second = shared_source(Screen(Some(1)), "Screen 2");
+            let game = shared_source(Window(7), "Game");
+            let notes = shared_source(Window(8), "Notes");
+            let mut app = App::with_devices(audio::Devices::default(), None);
+            // As at launch: what is there by the time a share goes live counts.
+            app.devices.output = Some(output("speakers"));
+            app.devices.outputs = vec![output("speakers"), output("headset")];
+            app.window_state = |_| streaming::WindowState::Hidden;
+            app.monitor = |place| Some(format!("monitor {place}"));
+            app.screen_allowed = || true;
+            let (id, commands) = connection(&mut app);
+            let saved = resume::Server {
+                channel: Some(4),
+                shares: shares
+                    .iter()
+                    .map(|(source, sound)| resume::Share {
+                        source: match source {
+                            0 => &screen,
+                            1 => &second,
+                            7 => &game,
+                            _ => &notes,
+                        }
+                        .clone(),
+                        monitor: (*source < 2).then(|| format!("monitor {source}")),
+                        access: streaming::publishing::Access::Private,
+                        quality: Self::quality(),
+                        sound: sound.map(output),
+                        game: *source == 7,
+                    })
+                    .collect(),
+                ..resume::Server::default()
+            };
+            app.server_mut().reshare = Reshare::new(&saved, SystemTime::now());
+            app.server_mut().connected = true;
+            let (_, other) = connection(&mut app);
+            let mut back = Self {
+                app,
+                id,
+                commands,
+                _other: other,
+                outputs: vec![output("speakers"), output("headset")],
+                screen,
+                second,
+                game,
+                notes,
+            };
+            back.enter(1);
+            back
+        }
+
+        fn enter(&mut self, channel: u64) {
+            let room = |id| client::Channel {
+                id,
+                join_access: client::JoinAccess::Allowed,
+                ..client::Channel::default()
+            };
+            let state = client::Snapshot {
+                server_version: "6.0.0".into(),
+                channels: vec![room(1), room(4)],
+                current: Some(room(channel)),
+                ..client::Snapshot::default()
+            };
+            let _ = self
+                .app
+                .update(Message::Backend(self.id, client::Event::State(state)));
+        }
+
+        fn session(&mut self) -> &mut ServerSession {
+            self.app.session_mut(self.id).unwrap()
+        }
+
+        fn waits(&mut self) -> bool {
+            self.session().reshare.is_some()
+        }
+
+        /// Whether the sources are looked through, this long from now.
+        fn looks(&mut self, later: std::time::Duration) -> bool {
+            !self.app.share_again(Instant::now() + later).is_empty()
+        }
+
+        /// What can be shared, as a look brings it back.
+        fn find(&mut self, found: &[&streaming::publishing::ShareSource]) {
+            let found = Shareable {
+                sources: found.iter().map(|source| (*source).clone()).collect(),
+                outputs: self.outputs.clone(),
+            };
+            let _ = self.app.update(Message::ShareAgain(self.id, Ok(found)));
+        }
+
+        /// What was put on air since the last call.
+        fn started(&mut self) -> Vec<streaming::publishing::Options> {
+            let mut started = Vec::new();
+            while let Ok(command) = self.commands.try_recv() {
+                match command {
+                    client::Command::ResumeSharing(4, options) => started.push(options),
+                    client::Command::ResumeSharing(..) => panic!("another channel"),
+                    client::Command::StartSharing(_) => panic!("not a share of your own"),
+                    _ => {}
+                }
+            }
+            started
+        }
+
+        fn notice(&self, source: Source) -> Option<&str> {
+            self.app
+                .alerts
+                .visible()
+                .iter()
+                .find(|alert| alert.source == source)
+                .map(|alert| alert.detail.as_str())
+        }
+
+        fn told(&self) -> Option<&str> {
+            self.notice(Source::StreamResume)
+        }
+    }
+
+    const NOW: std::time::Duration = std::time::Duration::ZERO;
+
+    #[test]
+    fn after_an_update_what_you_shared_goes_live_again_as_it_was_and_only_there() {
+        // Nothing is looked for in another channel, or before the server says what it is.
+        let mut back =
+            Back::in_the_lobby(&[(0, None), (7, Some("headset")), (8, Some("speakers"))]);
+        assert!(!back.looks(NOW) && back.waits());
+        back.enter(4);
+        back.session().state.server_version.clear();
+        assert!(!back.looks(NOW));
+        back.enter(4);
+        assert!(back.looks(NOW));
+        assert!(
+            !back.looks(NOW) && !back.looks(RESHARE_LOOK),
+            "one at a time"
+        );
+        let (screen, game, notes) = (back.screen.clone(), back.game.clone(), back.notes.clone());
+        let second = back.second.clone();
+        back.find(&[&second, &screen, &game, &notes]);
+        let started = back.started();
+        let sources: Vec<_> = started.iter().map(|share| share.source.clone()).collect();
+        assert_eq!(sources, [screen, game.clone(), notes]);
+        // Each takes its sound from where it did.
+        let sound: Vec<_> = started.iter().map(|share| share.audio.clone()).collect();
+        assert_eq!(
+            sound,
+            [None, Some(output("headset")), Some(output("speakers"))]
+        );
+        for share in &started {
+            assert_eq!(share.quality, Back::quality());
+            assert_eq!(share.access, streaming::publishing::Access::Private);
+        }
+        assert_eq!(back.app.ui.shared_games, [game.kind]);
+        assert!(!back.waits() && back.told().is_none());
+        assert!(
+            back.app.share_defaults == Default::default(),
+            "the next one's own stay"
+        );
+    }
+
+    #[test]
+    fn a_screen_that_is_gone_after_an_update_is_said_and_never_replaced() {
+        let mut back = Back::with(&[(0, None)]);
+        let (screen, second) = (back.screen.clone(), back.second.clone());
+        back.find(&[&second]);
+        assert!(back.started().is_empty() && !back.waits());
+        assert!(back.told().unwrap().contains("screen"));
+
+        // Another monitor has its place in the list, and its name.
+        let mut back = Back::with(&[(0, None), (1, None)]);
+        back.app.monitor = |place| Some(format!("monitor {}", place + 1));
+        back.find(&[&screen]);
+        assert!(back.started().is_empty() && !back.waits());
+
+        // The notice about one outlasts another one going live.
+        let mut back = Back::with(&[(0, None), (1, None)]);
+        back.find(&[&screen]);
+        assert_eq!(back.started().len(), 1);
+        let live = client::Event::Recovered(Source::StreamPublish);
+        let _ = back.app.update(Message::Backend(back.id, live));
+        assert!(back.told().unwrap().contains("screen"));
+    }
+
+    #[test]
+    fn a_minimized_window_is_waited_for_after_an_update_and_a_closed_one_is_not() {
+        let mut back = Back::with(&[(7, None)]);
+        let game = back.game.clone();
+        back.find(&[]);
+        assert!(back.told().unwrap().contains("minimized") && back.waits());
+        // While it is hidden nothing is listed, which would cost more than asking for it.
+        assert!(!back.looks(NOW) && !back.looks(RESHARE_LOOK));
+        back.app.window_state = |_| streaming::WindowState::Shown;
+        assert!(!back.looks(NOW), "a moment after the last look");
+        assert!(back.looks(RESHARE_LOOK));
+        // Said once, however often it is looked for.
+        back.find(&[]);
+        assert_eq!(back.app.alerts.visible()[0].reports, 1);
+        back.find(&[&game]);
+        assert_eq!(back.started().len(), 1);
+        assert!(back.told().is_none() && !back.waits());
+
+        // Closed, in the meantime or from the start, it can't come back.
+        for waited in [false, true] {
+            let mut back = Back::with(&[(7, None)]);
+            if waited {
+                back.find(&[]);
+            }
+            back.app.window_state = |_| streaming::WindowState::Closed;
+            assert!(back.looks(RESHARE_LOOK));
+            back.find(&[]);
+            assert!(back.told().unwrap().contains("closed") && !back.waits());
+        }
+
+        // What is said of one that can't come back stays as the other one does, or doesn't.
+        for (returns, closed) in [(true, false), (false, false), (false, true)] {
+            let mut back = Back::with(&[(0, None), (7, None)]);
+            back.find(&[]);
+            assert!(back.told().unwrap().contains("screen"));
+            assert!(back.told().unwrap().contains("minimized"));
+            if closed {
+                back.app.window_state = |_| streaming::WindowState::Closed;
+                back.find(&[]);
+                assert!(back.told().unwrap().contains("closed"));
+            } else if returns {
+                back.find(&[&game]);
+                assert_eq!(back.started().len(), 1);
+            } else {
+                back.session().reshare.as_mut().unwrap().until = SystemTime::now();
+                assert!(!back.looks(NOW));
+                assert!(back.told().unwrap().contains("didn't come back"));
+            }
+            assert!(back.told().unwrap().contains("screen") && !back.waits());
+            assert!(!back.told().unwrap().contains("minimized"));
+        }
+
+        // Too late, it is given up on, and what was promised isn't any more.
+        let mut back = Back::with(&[(7, None)]);
+        back.find(&[]);
+        back.app.window_state = |_| streaming::WindowState::Shown;
+        assert!(back.looks(RESHARE_LOOK));
+        back.session().reshare.as_mut().unwrap().until = SystemTime::now();
+        back.find(&[&game]);
+        assert!(back.started().is_empty(), "the list came too late");
+        assert!(!back.looks(NOW) && !back.waits());
+        assert!(back.told().unwrap().contains("didn't come back"));
+        assert!(back.started().is_empty());
+
+        // The two minutes run from the restart, not from when the app is open again.
+        let saved = resume::Server {
+            channel: Some(4),
+            shares: vec![resume::Share {
+                source: game.clone(),
+                monitor: None,
+                access: streaming::publishing::Access::Public,
+                quality: Back::quality(),
+                sound: None,
+                game: true,
+            }],
+            ..resume::Server::default()
+        };
+        back.session().reshare = Reshare::new(&saved, SystemTime::now() - RESHARE_WAIT);
+        assert!(!back.looks(NOW) && !back.waits());
+    }
+
+    #[test]
+    fn what_you_do_yourself_ends_sharing_again_after_an_update() {
+        // Each while a window is waited for, and while the sources are being listed.
+        type End = fn(&mut Back);
+        let ends: [(&str, End); 5] = [
+            ("another channel", |back| back.enter(1)),
+            ("the setting", |back| {
+                let _ = back.app.update(Message::ShareAfterUpdate(false));
+            }),
+            ("the setting, synced from another computer", |back| {
+                let mut saved = back.app.edited_settings();
+                saved.share_after_update = false;
+                back.app.apply_settings(saved);
+            }),
+            ("a share stopped", |back| {
+                back.app.activate(Some(back.id));
+                let _ = back.app.update(Message::StopSharing(Some(1)));
+            }),
+            ("a share of your own", |back| {
+                back.app.activate(Some(back.id));
+                let screen = back.screen.clone();
+                let public = streaming::publishing::Access::Public;
+                let _ = back.app.start_share(screen, public, false);
+                let own = std::iter::from_fn(|| back.commands.try_recv().ok())
+                    .any(|command| matches!(command, client::Command::StartSharing(_)));
+                assert!(own);
+            }),
+        ];
+        for (what, end) in ends {
+            for listing in [false, true] {
+                let mut back = Back::with(&[(7, None)]);
+                let game = back.game.clone();
+                back.find(&[]);
+                back.app.window_state = |_| streaming::WindowState::Shown;
+                if listing {
+                    assert!(back.looks(RESHARE_LOOK));
+                }
+                assert!(back.waits() && back.told().is_some());
+                end(&mut back);
+                assert!(!back.waits() && back.told().is_none(), "{what}");
+                assert!(!back.looks(RESHARE_LOOK), "{what}");
+                if listing {
+                    back.find(&[&game]);
+                }
+                assert!(back.started().is_empty() && !back.waits(), "{what}");
+            }
+        }
+        // A connection that drops for a moment doesn't.
+        let mut back = Back::with(&[(0, None)]);
+        let screen = back.screen.clone();
+        assert!(back.looks(NOW));
+        back.session().connected = false;
+        back.find(&[&screen]);
+        assert!(back.started().is_empty() && back.waits());
+        // Back again, the server says little by little where you are.
+        back.session().connected = true;
+        let nowhere = client::Event::State(client::Snapshot::default());
+        let _ = back.app.update(Message::Backend(back.id, nowhere.clone()));
+        assert!(back.waits() && !back.looks(NOW));
+        back.enter(4);
+        assert!(back.looks(NOW));
+        back.find(&[&screen]);
+        assert_eq!(back.started().len(), 1);
+        // Unless it puts you in another channel.
+        let mut back = Back::with(&[(0, None)]);
+        let _ = back.app.update(Message::Backend(back.id, nowhere));
+        back.enter(1);
+        assert!(!back.waits());
+    }
+
+    #[test]
+    fn a_share_without_its_output_after_an_update_goes_on_silent_and_says_so() {
+        let mut back = Back::with(&[(0, Some("headset"))]);
+        // Another one by the same name isn't it.
+        back.outputs = vec![
+            output("speakers"),
+            audio::DeviceChoice {
+                name: "headset".into(),
+                ..output("other")
+            },
+        ];
+        let screen = back.screen.clone();
+        back.find(&[&screen]);
+        assert_eq!(back.started()[0].audio, None, "never another one's");
+        let told = back.notice(Source::StreamAudio).unwrap();
+        assert!(told.contains("without sound"));
     }
 
     #[test]
@@ -12987,6 +13903,38 @@ mod tests {
             })
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn with_its_notice_off_an_open_microphone_is_not_said() {
+        let (mut app, root) = saved_fixture("mic-on-notice");
+        app.address = "one.example".into();
+        app.mic_start = settings::MicStart::AsLeft;
+        let _ = app.update(Message::MicOnNotice(false));
+        for away in [false, true] {
+            let (id, _commands) = connection(&mut app);
+            app.server_mut().join_on_connect(1);
+            app.server_mut().resume.as_mut().unwrap().muted = false;
+            if away {
+                app.hide_window();
+            }
+            let _ = app.update(Message::Backend(
+                id,
+                client::Event::Connected(String::new()),
+            ));
+            assert!(app.microphone_open());
+            assert!(app.ui.mic_open.is_none() && app.shown_toasts.is_empty());
+            let _ = app.update(Message::Backend(id, client::Event::Stopped(None)));
+        }
+        // It stays off after a restart, and Settings turns it on again.
+        let path = app.settings_path.clone().unwrap();
+        assert!(!settings::load(&path).unwrap().unwrap().mic_on_notice);
+        let (mut restarted, _) = setup_fixture("mic-on-notice-restart");
+        restarted.load_settings(path.clone());
+        assert!(!restarted.mic_on_notice && !restarted.edited_settings().mic_on_notice);
+        let _ = restarted.update(Message::MicOnNotice(true));
+        assert!(settings::load(&path).unwrap().unwrap().mic_on_notice);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

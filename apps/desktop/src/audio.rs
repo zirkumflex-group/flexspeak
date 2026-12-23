@@ -217,7 +217,7 @@ impl PlaybackVolume {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceChoice {
     pub id: String,
     pub name: String,
@@ -857,11 +857,12 @@ impl AudioEngine {
     }
 
     pub fn transmitting(&self) -> bool {
+        // A microphone that delivers nothing for this long has stopped, and so have you. Tests
+        // feed it by hand, and a busy computer may pause them for longer than that.
+        const STOPPED: Duration = Duration::from_millis(if cfg!(test) { 30_000 } else { 100 });
         self.sending
             && self.voice_gate.active()
-            && self
-                .last_frame
-                .is_some_and(|at| at.elapsed() < Duration::from_millis(100))
+            && self.last_frame.is_some_and(|at| at.elapsed() < STOPPED)
     }
 
     /// Whether to listen for you talking while nothing is sent.

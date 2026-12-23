@@ -1,5 +1,6 @@
 //! Where the app was when Restart installed an update: the relaunched build reads it once and
-//! reconnects to the same servers and channels with the same microphone state and page.
+//! reconnects to the same servers and channels with the same microphone state and page, and
+//! shares there again what you were sharing.
 //!
 //! The file sits beside `settings.json`, readable only by its owner, and holds the sessions'
 //! server and channel passwords so a protected server or channel needs no re-entry. It's deleted
@@ -15,6 +16,11 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::{
+    audio::DeviceChoice,
+    streaming::publishing::{Access, Quality, ShareSource, SourceKind},
+};
+
 pub const MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -23,6 +29,46 @@ pub enum Page {
     Home,
     Statistics,
     Settings,
+}
+
+/// A share to take up again in the channel it ran in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Share {
+    pub source: ShareSource,
+    /// The monitor a screen was on, as the system names it ([`crate::streaming::monitor`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
+    pub access: Access,
+    pub quality: Quality,
+    /// The output this computer's sound was taken from; without one it ran silent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<DeviceChoice>,
+    /// Whether it showed a game, whose quality is kept apart from other windows'.
+    #[serde(default)]
+    pub game: bool,
+}
+
+impl Share {
+    /// What it showed, if that is still there. A window or camera is known by its id, which
+    /// outlives a restart of the app. A screen's is only its place in the list, which another
+    /// one can take when one is unplugged, so its monitor has to be the same as well, by what
+    /// `monitor` says of the place: nothing is ever shown that wasn't before.
+    pub fn find<'a>(
+        &self,
+        sources: &'a [ShareSource],
+        monitor: impl Fn(u64) -> Option<String>,
+    ) -> Option<&'a ShareSource> {
+        sources.iter().find(|source| {
+            source.kind == self.source.kind
+                && match source.kind {
+                    SourceKind::Screen(Some(screen)) => {
+                        self.monitor.is_some() && monitor(screen) == self.monitor
+                    }
+                    SourceKind::Screen(None) => false,
+                    SourceKind::Window(_) | SourceKind::Camera(_) => true,
+                }
+        })
+    }
 }
 
 /// One server to reconnect to.
@@ -35,6 +81,24 @@ pub struct Server {
     pub channel_password: String,
     pub muted: bool,
     pub deafened: bool,
+    /// What you shared there, the oldest first. Empty with Settings > Updates > Share again
+    /// after an update switched off.
+    #[serde(deserialize_with = "readable", skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<Share>,
+}
+
+/// The shares that can be read. The build before the update wrote them, and one it knew more or
+/// less about must not cost you the way back to your servers.
+fn readable<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Share>, D::Error> {
+    let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(values
+        .into_iter()
+        .filter_map(|value| {
+            serde_json::from_value(value)
+                .map_err(|error| tracing::warn!("A share can't be taken up again: {error}"))
+                .ok()
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -63,6 +127,11 @@ pub struct Resume {
 }
 
 impl Resume {
+    /// When Restart was pressed.
+    pub fn restarted(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(self.written_at)
+    }
+
     pub fn new(page: Page, servers: Vec<Server>, active: Option<String>) -> Self {
         Self {
             page,
@@ -85,6 +154,7 @@ impl Resume {
                 channel_password: std::mem::take(&mut self.channel_password),
                 muted: self.muted,
                 deafened: self.deafened,
+                ..Server::default()
             });
         }
         self
@@ -227,9 +297,84 @@ mod tests {
                 channel_password: "lock".into(),
                 muted: false,
                 deafened: true,
+                ..Server::default()
             }]
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_share_finds_the_same_source_again_and_never_another_one() {
+        let source = |kind, name: &str| ShareSource {
+            kind,
+            name: name.into(),
+        };
+        let desk = |place: u64| (place < 2).then(|| format!("monitor {place}"));
+        let share = |source: &ShareSource| Share {
+            source: source.clone(),
+            monitor: match source.kind {
+                SourceKind::Screen(Some(place)) => desk(place),
+                _ => None,
+            },
+            access: Access::Public,
+            quality: Quality::default(),
+            sound: None,
+            game: false,
+        };
+        let screen = source(SourceKind::Screen(Some(0)), "Main screen");
+        let second = source(SourceKind::Screen(Some(1)), "Screen 2");
+        let notes = source(SourceKind::Window(7), "Notes");
+        let camera = source(SourceKind::Camera("desk".into()), "Camera · Desk");
+        let all = [
+            screen.clone(),
+            second.clone(),
+            notes.clone(),
+            camera.clone(),
+        ];
+        for one in &all {
+            assert_eq!(share(one).find(&all, desk), Some(one));
+        }
+        // A window's title follows what it shows; it is the same window.
+        let renamed = [source(SourceKind::Window(7), "Notes, edited")];
+        assert_eq!(share(&notes).find(&renamed, desk), Some(&renamed[0]));
+        // So is a screen that is the main one now.
+        let main = [source(SourceKind::Screen(Some(1)), "Main screen")];
+        assert_eq!(share(&second).find(&main, desk), Some(&main[0]));
+        assert_eq!(share(&screen).find(&main, desk), None);
+        assert_eq!(share(&camera).find(&main, desk), None);
+        // With the main screen unplugged, the other one has its place and its name.
+        let left = [screen.clone()];
+        assert_eq!(share(&screen).find(&left, |_| desk(1)), None);
+        assert_eq!(share(&screen).find(&left, |_| None), None);
+        // One whose monitor couldn't be told is never taken for another.
+        let unknown = Share {
+            monitor: None,
+            ..share(&screen)
+        };
+        assert_eq!(unknown.find(&left, |_| None), None);
+
+        // It reads back from the file as it was written.
+        let loud = Share {
+            sound: Some(DeviceChoice {
+                id: "speakers".into(),
+                name: "Speakers".into(),
+            }),
+            ..share(&notes)
+        };
+        let server = Server {
+            shares: vec![share(&screen), loud, share(&camera)],
+            ..Server::default()
+        };
+        let text = serde_json::to_string(&server).unwrap();
+        assert_eq!(serde_json::from_str::<Server>(&text).unwrap(), server);
+        let none = serde_json::to_string(&Server::default()).unwrap();
+        assert!(!none.contains("share"), "{none}");
+
+        // One that can't be read is left out, and the rest still counts.
+        let mut value = serde_json::to_value(&server).unwrap();
+        value["shares"][0]["quality"]["later"] = true.into();
+        let read: Server = serde_json::from_value(value).unwrap();
+        assert_eq!(read.shares, server.shares[1..]);
     }
 
     #[test]

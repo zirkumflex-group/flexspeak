@@ -168,14 +168,28 @@ fn microphone_on(s: &App, t: &Theme) -> Option<El> {
                 "notice-mic-on-close",
                 Some(Message::MicNoticeClose),
             ))
-            .child(row().w_full().justify_end().child(button(
-                t,
-                "notice-mic-on-mute",
-                "Mute",
-                Some(&icons::MIC_OFF),
-                Variant::Primary,
-                Some(Message::Mute),
-            ))),
+            .child(
+                row()
+                    .w_full()
+                    .gap(size::GAP)
+                    .justify_end()
+                    .child(button(
+                        t,
+                        "notice-mic-on-never",
+                        "Don't Show Again",
+                        None,
+                        Variant::Ghost,
+                        Some(Message::MicOnNotice(false)),
+                    ))
+                    .child(button(
+                        t,
+                        "notice-mic-on-mute",
+                        "Mute",
+                        Some(&icons::MIC_OFF),
+                        Variant::Primary,
+                        Some(Message::Mute),
+                    )),
+            ),
     )
 }
 
@@ -285,6 +299,7 @@ pub fn glyph(source: Source) -> &'static Icon {
         | Source::StreamEnded
         | Source::StreamFrame
         | Source::StreamPublish
+        | Source::StreamResume
         | Source::StreamCapture => &icons::SCREEN_SHARE,
         Source::StreamAudio => &icons::VOLUME_OFF,
         Source::Install => &icons::DOWNLOAD,

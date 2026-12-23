@@ -21,7 +21,11 @@ mod signals;
 mod sync;
 #[cfg(target_os = "windows")]
 mod wgc;
+#[cfg(target_os = "windows")]
+pub use games::window_state;
 pub use publish_media::Live as LiveShare;
+#[cfg(target_os = "windows")]
+pub use publish_media::monitor;
 pub use publish_media::quick_sources as quick_share_sources;
 #[cfg(target_os = "macos")]
 pub use publish_media::request_system_audio_access;
@@ -43,6 +47,38 @@ pub const AVAILABLE: bool = cfg!(any(
 ));
 pub const MAX_SDP_BYTES: usize = 64 * 1024;
 pub const MAX_CANDIDATES: usize = 256;
+
+/// The handle of a share that was told to stop.
+#[cfg(test)]
+pub fn stopped_share() -> publish_media::Stop {
+    let (worker, ..) = publish_media::test_worker();
+    worker.stop.stop();
+    worker.stop.clone()
+}
+
+/// What a window you shared is up to, for sharing it again after an update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub enum WindowState {
+    Closed,
+    /// Open, but minimized or on another desktop, so it can't be captured.
+    Hidden,
+    Shown,
+}
+
+/// Elsewhere no screen is shared again: a Mac's main one is whichever is the main one then.
+#[cfg(not(target_os = "windows"))]
+#[cfg_attr(target_os = "ios", allow(dead_code))]
+pub fn monitor(_: u64) -> Option<String> {
+    None
+}
+
+/// Only Windows can say cheaply; elsewhere the list of sources has to.
+#[cfg(not(target_os = "windows"))]
+#[cfg_attr(target_os = "ios", allow(dead_code))]
+pub fn window_state(_: u64) -> WindowState {
+    WindowState::Shown
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamInfo {

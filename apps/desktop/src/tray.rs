@@ -401,6 +401,7 @@ mod native {
 mod native {
     use std::{
         cell::RefCell,
+        sync::Arc,
         time::{Duration, Instant},
     };
 
@@ -495,7 +496,7 @@ mod native {
             let quit = MenuItem::with_id("quit", "Quit Flexspeak", true, None);
             menu.append_items(&[&mute, &deafen, &disconnect, &separator, &show, &quit])
                 .map_err(|error| error.to_string())?;
-            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
                 let action = match event.id.0.as_str() {
                     "mute" => Action::Mute,
                     "deafen" => Action::Deafen,
@@ -505,7 +506,7 @@ mod native {
                     _ => return,
                 };
                 actions(action);
-            }));
+            })));
             let mut builder = TrayIconBuilder::new()
                 .with_id("flexspeak")
                 .with_tooltip(status.tooltip())

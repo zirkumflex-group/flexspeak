@@ -146,6 +146,9 @@ pub enum Command {
     RefreshStreams,
     WatchStream(String),
     StartSharing(streaming::publishing::Options),
+    /// Takes up a share that ran in this channel before an update's restart. Unlike a new one it
+    /// may start on a server that isn't the one on screen, where it ran as well.
+    ResumeSharing(u64, streaming::publishing::Options),
     /// Changes system audio and quality of the running share.
     /// Changes one share's system audio and quality while it runs.
     ConfigureSharing(u64, streaming::LiveShare),
@@ -1841,6 +1844,10 @@ async fn run_connection(
                     let state = connection.get_state()?;
                     // These only queue a packet: nothing the tree shows can have changed yet.
                     let tree_unchanged = matches!(command, Command::Chat(..) | Command::Poke(..) | Command::RequestGroups | Command::MemberStats(_) | Command::Retune(_));
+                    let resumed_in = match &command {
+                        Command::ResumeSharing(channel, _) => Some(*channel),
+                        _ => None,
+                    };
                     match command {
                         // Handled above, whether connected or not.
                         Command::Mute(_) | Command::Deafen(_) | Command::Reconnect => {},
@@ -1955,9 +1962,16 @@ async fn run_connection(
                                 stats_requests.insert(ClientId(id), asked);
                             }
                         },
-                        Command::StartSharing(options) => {
+                        Command::StartSharing(options) | Command::ResumeSharing(_, options) => {
                             streams.sync(&mut connection);
-                            let result = if !connected || !streams.foreground() {
+                            let state = connection.get_state()?;
+                            let channel = state.clients.get(&state.own_client).map(|own| own.channel.0);
+                            // Moved since the window last heard: nothing goes live elsewhere.
+                            if resumed_in.is_some() && resumed_in != channel {
+                                tracing::info!(target: "flexspeak::stream", "not sharing again: the channel changed");
+                                continue;
+                            }
+                            let result = if !connected || !(resumed_in.is_some() || streams.foreground()) {
                                 Err(anyhow::anyhow!("Open your connected server view to share"))
                             } else if !connection.get_state()?.server.version.starts_with("6.") {
                                 Err(anyhow::anyhow!("Sharing requires a TeamSpeak 6 server"))

@@ -35,6 +35,8 @@ pub enum Source {
     StreamEnded,
     StreamFrame,
     StreamPublish,
+    /// Something you shared before an update's restart isn't live again.
+    StreamResume,
     /// Fast capture gave up during a share, which carries on with the standard capture.
     StreamCapture,
     /// System audio couldn't be turned on for a running share, which carries on without it.
@@ -84,6 +86,7 @@ impl Source {
                 | Self::StreamEnded
                 | Self::StreamFrame
                 | Self::StreamPublish
+                | Self::StreamResume
                 | Self::StreamCapture
                 | Self::StreamAudio
         )
@@ -102,6 +105,7 @@ impl Source {
                 | Self::SettingsSave
                 | Self::Shortcuts
                 | Self::StreamPublish
+                | Self::StreamResume
                 | Self::Install
         )
     }
@@ -136,6 +140,7 @@ impl Source {
             Self::StreamEnded => "Stream ended",
             Self::StreamFrame => "Video frame dropped",
             Self::StreamPublish => "Screen sharing stopped",
+            Self::StreamResume => "Not shared again",
             Self::StreamCapture => "Sharing with standard capture",
             Self::StreamAudio => "System audio not shared",
             Self::Poke => "Poke not sent",
