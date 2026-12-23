@@ -321,6 +321,8 @@ jobs:
           found=$(releases)
           if [[ "$found" == *false* ]]; then
             echo "$tag is already published and stays as it is."
+            # A full rerun has built the packages again, and the Homebrew step needs the published ones.
+            retry gh release download "$tag" --dir dist/releases --clobber
             exit 0
           fi
           if [[ -z "$found" ]]; then
