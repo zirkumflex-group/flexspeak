@@ -22,7 +22,8 @@ Look at what you built: render each state you changed with `cargo run --release 
 
 ## Working on the maintainer's PC
 
-- In a worktree under `.claude/worktrees` or `~/.t3/worktrees`, set `CARGO_TARGET_DIR` to a short path of its own, such as `C:\fs-<branch>`: libwebrtc's headers pass Windows' 260-character limit there, and webrtc-sys fails with missing absl headers.
+- Test builds, clones and other scratch folders outside the checkout go into `~/.fs-builds/<name>`, never directly on `C:\`: Claude Code refuses to delete a folder that sits there. Delete yours when the work is done, with a plain `rm -rf ~/.fs-builds/<name>`.
+- In a worktree under `.claude/worktrees` or `~/.t3/worktrees`, set `CARGO_TARGET_DIR` to such a folder, with a name of at most 16 characters: libwebrtc's headers pass Windows' 260-character limit there otherwise, and webrtc-sys fails with missing absl headers.
 - A running Flexspeak locks `target/release/flexspeak.exe`; rename the file to build without closing the app.
 - The user's own client is usually running, and Flexspeak is single-instance. Ask before closing it. Restart it through the desktop's shell (ShellExecute on the desktop window's `Shell.Application`), because anything started from an agent's shell dies when the agent's session ends.
 - A test that plays sound on the real speakers stays at or below 2% of full scale and under 1 s; say beforehand that it will play.

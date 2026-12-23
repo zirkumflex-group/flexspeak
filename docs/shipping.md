@@ -48,7 +48,7 @@ python scripts/ship.py follow <number>
 
 waits for the merge, then for the release, and prints the published build with its notes. It takes about five minutes from opening the pull request, so run it in the background. A change is shipped when its build is the latest release, not when it is merged. If the release run fails, nobody has the change: read the log, and rerun the failed job or ship the fix.
 
-Then bring the checkout back: `git switch main && git pull --ff-only`, and delete the branch (`git branch -D`, since a squash merge doesn't count as merged) and its worktree, if it had one.
+Then bring the checkout back: `git switch main && git pull --ff-only`, and delete the branch (`git branch -D`, since a squash merge doesn't count as merged) and its worktree and build folder (`~/.fs-builds/<name>`), if it had them.
 
 A new backend image, or a change to the update mirror, is not live after the merge. Someone deploys those on the server by hand.
 
