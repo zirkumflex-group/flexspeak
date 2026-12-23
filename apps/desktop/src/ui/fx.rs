@@ -14,13 +14,12 @@ use rune::gpu;
 use rune::render::{EffectPhase, EffectSite, KIND_EFFECT};
 use rune_fx::{
     AuroraParams, ElectricParams, FireParams, FireStyle, Fx, FxBlend, FxFrame, FxLayer, FxOptions,
-    FxRenderer, FxSlot, GlowParams, GlowStyle, GrainParams, MeshGradientParams, MetaballParams,
-    PlasticParams, PulseParams, PulseStyle, Shape, ShimmerParams, SparkleParams, Stops,
-    SwirlParams, VoronoiParams, WaveParams, rgb,
+    FxRenderer, FxSlot, GrainParams, MeshGradientParams, MetaballParams, PlasticParams, Shape,
+    ShimmerParams, SparkleParams, Stops, SwirlParams, VoronoiParams, WaveParams, rgb,
 };
 
 use crate::App;
-use crate::monster::{Beat, FLAVOURS, Rarity};
+use crate::monster::{FLAVOURS, Rarity};
 
 /// The first mark of the Monster card layers; see `CardFx`.
 const CARD_MARKS: u32 = 16;
@@ -40,19 +39,10 @@ pub enum CardFx {
     Electric,
     /// The card's plastic frame, in its rarity's colour.
     Frame,
-    /// The face-down card a reveal starts from.
-    Back,
-    RevealGlow,
-    RevealSparkles,
-    RevealElectric,
-    RevealFire,
-    /// The shower of stars as its can is cracked open, and the ring that spreads from it.
-    Burst,
-    Ripple,
 }
 
 impl CardFx {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 8] = [
         Self::Fire,
         Self::Art,
         Self::Aurora,
@@ -61,13 +51,6 @@ impl CardFx {
         Self::Sparkles,
         Self::Electric,
         Self::Frame,
-        Self::Back,
-        Self::RevealGlow,
-        Self::RevealSparkles,
-        Self::RevealElectric,
-        Self::RevealFire,
-        Self::Burst,
-        Self::Ripple,
     ];
 
     fn mark(self) -> u32 {
@@ -128,125 +111,9 @@ fn frame(rarity: Rarity, k: f32) -> Fx {
     )
 }
 
-/// A layer of a card being opened. `level` is how lit it is, 1 at full and lower in the hush.
-fn reveal_layer(part: CardFx, rarity: Rarity, level: f32, shape: Shape, k: f32) -> Option<Fx> {
-    let color = rgb(rarity.color());
-    let hot = rgb(0xfff4dc);
-    Some(match part {
-        CardFx::Back => Fx::fill(MeshGradientParams::graphite()),
-        CardFx::RevealGlow => Fx::glow(GlowParams {
-            style: if rarity >= Rarity::Mythic {
-                GlowStyle::Aura
-            } else {
-                GlowStyle::Soft
-            },
-            color,
-            core: hot,
-            third: color,
-            radius: 20.0 * k,
-            intensity: level
-                * match rarity {
-                    Rarity::Common | Rarity::Uncommon => 0.5,
-                    Rarity::Rare => 0.8,
-                    Rarity::Mythic => 1.3,
-                    Rarity::Legendary => 1.6,
-                },
-            aura_speed: 0.3,
-            ..Default::default()
-        }),
-        CardFx::RevealSparkles => Fx::sparkles(SparkleParams {
-            color,
-            count: if rarity == Rarity::Legendary { 16 } else { 6 },
-            life: 1.2,
-            size: 9.0 * k,
-            margin: 6.0 * k,
-            ..Default::default()
-        }),
-        CardFx::RevealElectric => Fx::electric(ElectricParams {
-            color,
-            core: hot,
-            cool: color,
-            amplitude: if rarity == Rarity::Legendary {
-                4.0
-            } else {
-                1.6
-            } * k,
-            glow: 4.0 * k,
-            occlusion: 0.0,
-            intensity: level,
-            ..ElectricParams::charged()
-        }),
-        CardFx::RevealFire => Fx::fire(FireParams {
-            style: FireStyle::Border,
-            low: rgb(0x8a3a05),
-            mid: color,
-            hot,
-            height: 26.0 * k * level,
-            scale: 13.0 * k,
-            speed: 2.4,
-            intensity: level,
-            embers: 18,
-            ember_rise: 44.0 * k,
-            sides: 0.6,
-            ..Default::default()
-        }),
-        CardFx::Burst => Fx::sparkles(SparkleParams {
-            color,
-            count: match rarity {
-                Rarity::Legendary => 64,
-                Rarity::Mythic => 36,
-                Rarity::Rare => 24,
-                Rarity::Uncommon => 14,
-                Rarity::Common => 8,
-            },
-            life: 1.0,
-            size: 12.0 * k,
-            margin: 14.0 * k,
-            burst: Some(0.0),
-            ..Default::default()
-        }),
-        CardFx::Ripple => Fx::pulse(PulseParams {
-            style: PulseStyle::Ripple {
-                at: [
-                    shape.rect.x + shape.rect.w / 2.0,
-                    shape.rect.y + shape.rect.h / 2.0,
-                ],
-            },
-            color,
-            core: hot,
-            reach: 240.0 * k,
-            width: 3.0,
-            duration: 0.5,
-            ..Default::default()
-        }),
-        _ => return None,
-    })
-}
-
-fn card_layer(
-    mark: u32,
-    data: [f32; 4],
-    shape: Shape,
-    time: f32,
-    since_hit: f32,
-) -> Option<FxLayer> {
+fn card_layer(mark: u32, data: [f32; 4], shape: Shape, time: f32) -> Option<FxLayer> {
     let part = CardFx::from_mark(mark)?;
     let k = shape.rect.w / CARD_WIDTH;
-    if let Some(fx) = reveal_layer(
-        part,
-        *Rarity::ALL.get(data[1] as usize)?,
-        data[2] / 100.0,
-        shape,
-        k,
-    ) {
-        // A burst and a ripple run once, from the moment the can is cracked open.
-        let at = if matches!(part, CardFx::Burst | CardFx::Ripple) {
-            since_hit
-        } else {
-            time
-        };
-        return Some(fx.on(shape).seed(7).reduced(data[3] > 0.5).at(at));
-    }
     let [base, main, high, second] = FLAVOURS.get(data[0] as usize)?.palette;
     let rarity = *Rarity::ALL.get(data[1] as usize)?;
     let seed = data[2] as u32;
@@ -342,14 +209,6 @@ fn card_layer(
             }
         }
         CardFx::Frame => frame(rarity, k),
-        // Drawn by `reveal_layer` above.
-        CardFx::Back
-        | CardFx::RevealGlow
-        | CardFx::RevealSparkles
-        | CardFx::RevealElectric
-        | CardFx::RevealFire
-        | CardFx::Burst
-        | CardFx::Ripple => return None,
     };
     Some(
         fx.on(shape)
@@ -420,6 +279,7 @@ fn new_renderer(device: &gpu::Device, format: gpu::TextureFormat) -> FxRenderer 
 /// A part of what cards take to draw.
 enum Built {
     Cans(Box<super::can3d::Warm>),
+    Opening(Box<super::opening::Warm>),
     Cards(Box<FxRenderer>),
 }
 
@@ -431,7 +291,7 @@ struct Warming {
     thread: JoinHandle<()>,
 }
 
-/// Builds the cans' pipelines, then every card shader, for targets of `format`, and hands over
+/// Builds the cans' pipelines, the opening's, then every card shader, for targets of `format`, and hands over
 /// each as soon as it's done. The cans come first: they take an eighth of the time, and most of
 /// the Monster page is cans. All of it is done on another thread from the window's first frame,
 /// because it takes 3 s on a Windows PC and 300 to 400 ms on a MacBook. Isolated layers draw
@@ -447,6 +307,10 @@ fn build_ahead(
     let cans = super::can3d::warm(device, &[format, layer]);
     if built.send(Built::Cans(Box::new(cans))).is_err() {
         // The device is being let go.
+        return;
+    }
+    let opening = super::opening::warm(device, &[format, layer]);
+    if built.send(Built::Opening(Box::new(opening))).is_err() {
         return;
     }
     let mut fx = new_renderer(device, format);
@@ -465,18 +329,21 @@ fn build_ahead(
 /// compete with launch. A card shown sooner starts them at once.
 const WARM_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Whether this frame shows a card layer or a can.
+/// Whether this frame shows a card layer, a can or an opening.
 fn cards_shown(f: &Frame<'_, App>) -> bool {
     f.rt.instances.iter().enumerate().any(|(n, instance)| {
         let kind = f.rt.marks.get(n).copied().unwrap_or(0) & 0xff;
         instance.params[1] == KIND_EFFECT
-            && (kind == super::can3d::CAN || CardFx::from_mark(kind).is_some())
+            && (kind == super::can3d::CAN
+                || super::opening::is_mark(kind)
+                || CardFx::from_mark(kind).is_some())
     })
 }
 
 /// What this frame can draw of the cards.
 struct Ready {
     cans: bool,
+    opening: bool,
     cards: bool,
     /// Whether it shows some that aren't built yet, so another frame has to follow.
     waiting: bool,
@@ -486,6 +353,7 @@ struct Ready {
 pub struct Effects {
     videos: super::video::Videos,
     cans: super::can3d::Cans,
+    openings: super::opening::Openings,
     renderer: Option<(DeviceKey, Box<FxRenderer>)>,
     /// The card shaders being built ahead on another thread, for the device in `warmed_for`.
     warming: Option<Warming>,
@@ -493,9 +361,6 @@ pub struct Effects {
     warmed_for: Option<DeviceKey>,
     /// Whether a layer drawn last frame moves on its own, so the window keeps drawing.
     moving: bool,
-    /// The card whose can was last cracked open, and when, for effects that run once from
-    /// that moment.
-    cracked: Option<(u64, f32)>,
 }
 
 impl Effects {
@@ -538,6 +403,7 @@ impl Effects {
         let Some(warming) = &self.warming else {
             return Ready {
                 cans: true,
+                opening: true,
                 cards: true,
                 waiting: false,
             };
@@ -556,6 +422,7 @@ impl Effects {
             };
             match part {
                 Ok(Built::Cans(cans)) => self.cans.adopt(key, *cans),
+                Ok(Built::Opening(opening)) => self.openings.adopt(key, *opening),
                 Ok(Built::Cards(fx)) => self.renderer = Some((key, fx)),
                 Err(TryRecvError::Empty) => break false,
                 Err(TryRecvError::Disconnected) => break true,
@@ -569,11 +436,13 @@ impl Effects {
         }
         // Whatever failed to build ahead is built by the frame that draws it.
         let cans = finished || self.cans.built_for(key);
+        let opening = finished || self.openings.built_for(key);
         let cards = finished || self.renderer.as_ref().is_some_and(|(k, _)| *k == key);
         Ready {
             cans,
+            opening,
             cards,
-            waiting: shown && !(cans && cards),
+            waiting: shown && !(cans && opening && cards),
         }
     }
 }
@@ -590,6 +459,7 @@ impl Compositor<App> for Effects {
     fn release_gpu(&mut self) {
         self.videos.release_gpu();
         self.cans.release_gpu();
+        self.openings.release_gpu();
         self.renderer = None;
         // The thread building shaders ahead holds the device too, and so does what it handed
         // over. Hung up on, it builds no further part; the one it's at is waited for.
@@ -618,16 +488,11 @@ impl Compositor<App> for Effects {
                 moving: false,
             }
         };
+        // Built late, it comes in where the can already is.
+        let opening = ready.opening && self.openings.prepare(f);
         let key = f.device_key();
         let (device, queue, size) = (f.device, f.queue, f.size);
         let time = f.rt.t as f32;
-        let hit = f.rt.state.monster.reveal.as_ref();
-        if let Some(reveal) = hit.filter(|reveal| reveal.beat == Beat::Crack)
-            && self.cracked.is_none_or(|(id, _)| id != reveal.id)
-        {
-            self.cracked = Some((reveal.id, time));
-        }
-        let since_hit = self.cracked.map_or(0.0, |(_, cracked)| time - cracked);
         let mut at = Vec::new();
         let mut layers = Vec::new();
         let mut slots = Vec::new();
@@ -639,13 +504,9 @@ impl Compositor<App> for Effects {
             let scale = instance.params[3];
             let [x, y, w, h] = instance.rect.map(|v| v / scale);
             let radius = instance.radii.iter().fold(0.0f32, |r, v| r.max(v.abs())) / scale;
-            let Some(layer) = card_layer(
-                kind,
-                instance.uv,
-                Shape::rounded(x, y, w, h, radius),
-                time,
-                since_hit,
-            ) else {
+            let Some(layer) =
+                card_layer(kind, instance.uv, Shape::rounded(x, y, w, h, radius), time)
+            else {
                 continue;
             };
             at.push(n as u32);
@@ -657,8 +518,9 @@ impl Compositor<App> for Effects {
                     .blend(layer_blend(kind)),
             );
         }
-        self.moving = ready.waiting || cans.moving || layers.iter().any(FxLayer::is_animating);
-        if layers.is_empty() && !video_visible && !cans.visible {
+        self.moving =
+            ready.waiting || cans.moving || opening || layers.iter().any(FxLayer::is_animating);
+        if layers.is_empty() && !video_visible && !cans.visible && !opening {
             f.draw_ui();
             return;
         }
@@ -696,6 +558,7 @@ impl Compositor<App> for Effects {
                     if ready.cans {
                         self.cans.draw(key, device, pass, site);
                     }
+                    self.openings.draw(key, device, pass, site);
                 }
                 let Some(k) = at.iter().position(|n| *n == site.index) else {
                     return;
@@ -719,7 +582,7 @@ mod tests {
             for rarity in Rarity::ALL {
                 for part in CardFx::ALL {
                     let data = [flavour as f32, rarity.index() as f32, 65535.0, 0.0];
-                    assert!(card_layer(part.mark(), data, shape, 0.0, 0.0).is_some());
+                    assert!(card_layer(part.mark(), data, shape, 0.0).is_some());
                 }
             }
         }
@@ -729,8 +592,8 @@ mod tests {
     fn a_mark_outside_the_card_range_draws_nothing() {
         let shape = Shape::rounded(0.0, 0.0, 10.0, 10.0, 1.0);
         let data = [0.0; 4];
-        assert!(card_layer(CARD_MARKS - 1, data, shape, 0.0, 0.0).is_none());
-        assert!(card_layer(CARD_MARKS + CardFx::ALL.len() as u32, data, shape, 0.0, 0.0).is_none());
+        assert!(card_layer(CARD_MARKS - 1, data, shape, 0.0).is_none());
+        assert!(card_layer(CARD_MARKS + CardFx::ALL.len() as u32, data, shape, 0.0).is_none());
     }
 
     #[test]
@@ -748,13 +611,9 @@ mod tests {
     fn reduced_motion_stills_every_card_layer() {
         let shape = Shape::rounded(0.0, 0.0, 150.0, 210.0, 11.0);
         for rarity in Rarity::ALL {
-            // Bursts and ripples run once, and the view leaves them out under Reduce Motion.
-            for part in CardFx::ALL
-                .into_iter()
-                .filter(|part| !matches!(part, CardFx::Burst | CardFx::Ripple))
-            {
+            for part in CardFx::ALL {
                 let data = [0.0, rarity.index() as f32, 7.0, 1.0];
-                let layer = card_layer(part.mark(), data, shape, 3.0, 0.5).unwrap();
+                let layer = card_layer(part.mark(), data, shape, 3.0).unwrap();
                 assert!(!layer.is_animating(), "{part:?} at {rarity:?}");
             }
         }

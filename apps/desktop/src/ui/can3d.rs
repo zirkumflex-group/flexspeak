@@ -4,7 +4,7 @@
 //! first traces every can's cells into a small texture, and drawing a can only looks them up.
 //!
 //! A can's pose is worked out here each frame: its idle turn, the lean a hovering pointer gives
-//! it, where a drag has spun the large one, and the tab levering open when a card is revealed.
+//! it, and where a drag has spun the large one. The can that is opened is `opening`'s.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -16,49 +16,36 @@ use rune::{Drag, Phase};
 use rune_fx::rgb;
 
 use crate::App;
-use crate::monster::{self, FLAVOURS, Rarity};
+use crate::monster::{FLAVOURS, Rarity};
 
 pub const CAN: u32 = 3;
+
+/// The can's cross-section and its print, for every shader that draws one.
+pub const CAN_SHAPE_WGSL: &str = include_str!("can_shape.wgsl");
 
 /// The narrowest box a can fits in whichever way it turns, as a share of its height.
 pub const WIDTH_RATIO: f32 = 0.52;
 
 /// What a can's fourth data slot can say about it, added together.
 pub const REDUCED: u32 = 1;
-/// The large can: a drag spins it, and it opens when its card is revealed.
+/// The large can: a drag spins it.
 pub const SHOWCASE: u32 = 2;
-const MYSTERY: u32 = 4;
 /// The pointer is over its card.
 pub const HOVERED: u32 = 8;
 
 /// A can. `art` is the flavour's place in `FLAVOURS`, and `seed` keeps cans out of step.
 pub fn can(art: usize, rarity: Rarity, seed: u16, look: u32) -> rune::El {
-    slot([
+    let data = [
         art as f32,
         rarity.index() as f32,
         f32::from(seed),
         look as f32,
-    ])
-}
-
-/// The shader fades a can by its own opacity. Left to Rune, every faded can would be drawn into
-/// a layer of its own first, and a cooler has dozens of them in the dark.
-fn slot(data: [f32; 4]) -> rune::El {
+    ];
+    // The shader fades a can by its own opacity. Left to Rune, every faded can would be drawn
+    // into a layer of its own first, and a cooler has dozens of them in the dark.
     rune::effect(CAN)
         .effect_data(data)
         .effect_applies_opacity(true)
-}
-
-/// The unprinted can on a card's back, before it's known what it is. It trembles harder with
-/// each rarity the reveal has climbed past, and `level` stills it for the hush.
-pub fn mystery(rung: Option<Rarity>, level: f32, reduced: bool) -> rune::El {
-    let pressure = rung.map_or(0.0, |rung| rung.index() as f32);
-    slot([
-        0.0,
-        pressure,
-        level * 100.0,
-        (MYSTERY | if reduced { REDUCED } else { 0 }) as f32,
-    ])
 }
 
 /// The camera's pitch when nothing is happening: slightly above the can.
@@ -154,41 +141,6 @@ impl Spin {
     }
 }
 
-fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
-    let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// How long a can takes to open and stand back up, in seconds.
-const OPENING_SECONDS: f32 = 1.85;
-/// How long into that its mouth gives, which is the moment `Beat::Crack` stands for.
-const MOUTH_GIVES: f32 = 0.28;
-
-/// A can being opened, `since` seconds after it started to tip: it leans toward you with its
-/// mouth forward, the tab levers up and pushes the mouth in, the tab is pressed back down, and
-/// the can stands up again, sealed as it's kept.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Opening {
-    /// How far the can has turned to face you and tipped, 0 to 1.
-    face: f32,
-    /// The tab's angle, in radians.
-    lift: f32,
-    /// How far the mouth is pushed in, in millimetres.
-    depth: f32,
-}
-
-fn opening(since: f32) -> Opening {
-    let sealing = 1.0 - smoothstep(1.55, 1.8, since);
-    Opening {
-        face: smoothstep(0.0, 0.22, since) * (1.0 - smoothstep(1.05, 1.55, since)),
-        lift: 1.05
-            * smoothstep(0.12, 0.34, since)
-            * (1.0 - 0.88 * smoothstep(0.42, 0.6, since))
-            * sealing,
-        depth: 13.0 * smoothstep(0.26, 0.4, since) * sealing,
-    }
-}
-
 /// How a can is posed at a moment: its turn and its lean, in radians. Plain cans sway on the
 /// spot; from Rare up they turn all the way round.
 fn pose(rarity: Rarity, seed: f32, time: f32) -> (f32, f32) {
@@ -205,9 +157,6 @@ fn pose(rarity: Rarity, seed: f32, time: f32) -> (f32, f32) {
 struct Now {
     time: f32,
     spin: Spin,
-    /// Seconds since the can on the card being opened started to tip; below nothing while its
-    /// card is still turning.
-    since_tip: Option<f32>,
 }
 
 /// How the pointer has stirred one can.
@@ -227,9 +176,6 @@ struct Placed {
     roll: f32,
     pitch: f32,
     zoom: f32,
-    lift: f32,
-    depth: f32,
-    bare: bool,
 }
 
 fn placed(data: [f32; 4], hover: Hover, now: &Now) -> Placed {
@@ -243,22 +189,12 @@ fn placed(data: [f32; 4], hover: Hover, now: &Now) -> Placed {
         roll: 0.0,
         pitch: REST_PITCH,
         zoom: 1.0,
-        lift: 0.0,
-        depth: 0.0,
-        bare: look & MYSTERY != 0,
     };
     if look & SHOWCASE != 0 {
         at.spin += now.spin.yaw;
         at.pitch += now.spin.pitch;
     }
     if look & REDUCED != 0 {
-        return at;
-    }
-    if look & MYSTERY != 0 {
-        let (pressure, level) = (data[1], data[2] / 100.0);
-        at.spin = (now.time * 0.9).sin() * 0.25;
-        at.roll =
-            (now.time * 1.7).sin() * 0.03 + (now.time * 41.0).sin() * 0.007 * pressure * level;
         return at;
     }
     if look & SHOWCASE == 0 {
@@ -272,17 +208,6 @@ fn placed(data: [f32; 4], hover: Hover, now: &Now) -> Placed {
     let (spin, roll) = pose(rarity, data[2], now.spin.clock);
     at.spin = spin + now.spin.yaw;
     at.roll = roll;
-    if let Some(since) = now.since_tip.filter(|since| *since < OPENING_SECONDS) {
-        let open = opening(since);
-        // The nearest turn that puts the mouth at the front.
-        let front = (at.spin / std::f32::consts::TAU).round() * std::f32::consts::TAU;
-        at.spin += (front - at.spin) * open.face;
-        at.pitch += (REST_PITCH + 0.72 - at.pitch) * open.face;
-        at.roll *= 1.0 - open.face;
-        at.zoom += 0.1 * open.face;
-        at.lift = open.lift;
-        at.depth = open.depth;
-    }
     at
 }
 
@@ -291,7 +216,7 @@ fn hover_key(data: [f32; 4]) -> u64 {
     (data[0] as u64) << 40
         | (data[1] as u64) << 32
         | (data[2] as u64) << 8
-        | u64::from(data[3] as u32 & (SHOWCASE | MYSTERY))
+        | u64::from(data[3] as u32 & SHOWCASE)
 }
 
 /// The bytes of a can's `Can` uniform.
@@ -352,8 +277,9 @@ impl Gpu {
             label: Some("can"),
             source: gpu::ShaderSource::Wgsl(
                 format!(
-                    "{}\n{}",
+                    "{}\n{}\n{}",
                     rune::render::CLIP_WGSL,
+                    CAN_SHAPE_WGSL,
                     include_str!("can3d.wgsl")
                 )
                 .into(),
@@ -477,8 +403,6 @@ pub struct Cans {
     now: Now,
     last_time: Option<f32>,
     hovers: HashMap<u64, Hover>,
-    /// The reveal whose card last turned face up, and when.
-    turned: Option<(u64, f32)>,
     /// This frame's cans, in painter order.
     slots: Vec<Slot>,
     /// What this frame wrote to the uniform slots.
@@ -523,12 +447,6 @@ impl Cans {
             .last_time
             .map_or(0.0, |last| (time - last).clamp(0.0, 0.1));
         self.last_time = Some(time);
-        let face_up = f.rt.state.monster.reveal.as_ref();
-        if let Some(reveal) = face_up.filter(|reveal| reveal.beat.face_up())
-            && self.turned.is_none_or(|(id, _)| id != reveal.id)
-        {
-            self.turned = Some((reveal.id, time));
-        }
         let mut seen = Seen {
             visible: false,
             moving: false,
@@ -562,15 +480,7 @@ impl Cans {
         if seen.moving {
             spin.advance(dt);
         }
-        self.now = Now {
-            time,
-            spin: *spin,
-            // So the mouth gives just as `Beat::Crack` comes, with its light and its sound.
-            since_tip: self.turned.map(|(_, turned)| {
-                let cracks = (monster::TURN_MS + monster::TAB_MS) as f32 / 1000.0;
-                time - turned - cracks + MOUTH_GIVES
-            }),
-        };
+        self.now = Now { time, spin: *spin };
         if seen.visible {
             self.trace(f);
         } else {
@@ -641,8 +551,6 @@ impl Cans {
                 .copied()
                 .unwrap_or_default();
             let at = placed(data, hover, &self.now);
-            // The can on a card's back has no rarity yet; its second slot is how hard it shakes.
-            let finish = if at.bare { 0.0 } else { data[1] };
             let start = self.bytes.len();
             for v in instance.rect.into_iter().chain(instance.clip) {
                 self.bytes.extend(v.to_ne_bytes());
@@ -664,17 +572,17 @@ impl Cans {
             for v in [
                 at.spin,
                 at.roll,
-                finish,
+                data[1],
                 f32::from(srgb_blend),
                 instance.fill[3],
                 at.pitch,
-                at.lift,
-                at.depth,
                 at.zoom,
-                f32::from(u8::from(at.bare)),
+                0.0,
                 // Cell (0, 0), past the margin.
                 (region[0] + 1) as f32,
                 (region[1] + 1) as f32,
+                0.0,
+                0.0,
             ] {
                 self.bytes.extend(v.to_ne_bytes());
             }
@@ -910,7 +818,6 @@ mod tests {
         let at = |time| {
             let now = Now {
                 time,
-                since_tip: Some(0.4),
                 ..Now::default()
             };
             placed(
@@ -920,79 +827,6 @@ mod tests {
             )
         };
         assert_eq!(at(1.0), at(99.0));
-        assert_eq!(at(1.0).lift, 0.0, "and doesn't play the opening");
-    }
-
-    #[test]
-    fn a_can_opens_tab_first_then_seals_and_stands_back_up() {
-        let start = opening(0.0);
-        assert_eq!((start.face, start.lift, start.depth), (0.0, 0.0, 0.0));
-
-        let levered = opening(0.36);
-        assert!(levered.face > 0.99, "tipped toward you");
-        assert!(levered.lift > 0.9, "the tab is up");
-        assert!(opening(0.2).depth == 0.0, "before the mouth gives");
-
-        assert!(opening(MOUTH_GIVES).depth < 1.0, "it is just giving");
-        assert!(opening(MOUTH_GIVES + 0.1).depth > 8.0);
-        let open = opening(0.8);
-        assert!(open.depth > 12.9, "the mouth is pushed in");
-        assert!(open.lift < 0.2, "and the tab is pressed back down");
-
-        let done = opening(OPENING_SECONDS);
-        assert_eq!((done.face, done.lift, done.depth), (0.0, 0.0, 0.0));
-    }
-
-    #[test]
-    fn only_the_large_can_opens_when_a_card_turns() {
-        let now = Now {
-            time: 5.0,
-            since_tip: Some(0.5),
-            ..Now::default()
-        };
-        let large = placed(data(Rarity::Rare, SHOWCASE), Hover::default(), &now);
-        assert!(large.depth > 0.0 && large.pitch > REST_PITCH + 0.5);
-        let small = placed(data(Rarity::Rare, 0), Hover::default(), &now);
-        assert_eq!(
-            (small.depth, small.lift, small.pitch),
-            (0.0, 0.0, REST_PITCH)
-        );
-    }
-
-    #[test]
-    fn an_opening_can_turns_its_mouth_to_the_front() {
-        let now = Now {
-            time: 0.0,
-            spin: Spin {
-                clock: 3.0,
-                ..Spin::default()
-            },
-            since_tip: Some(0.5),
-        };
-        let at = placed(data(Rarity::Rare, SHOWCASE), Hover::default(), &now);
-        let turns = at.spin / std::f32::consts::TAU;
-        assert!((turns - turns.round()).abs() < 0.001);
-    }
-
-    #[test]
-    fn the_can_on_a_cards_back_is_bare_and_shakes_only_once_it_has_climbed() {
-        let roll = |pressure: f32, level: f32| {
-            let now = Now {
-                time: 0.5,
-                ..Now::default()
-            };
-            placed(
-                [0.0, pressure, level * 100.0, MYSTERY as f32],
-                Hover::default(),
-                &now,
-            )
-            .roll
-        };
-        let calm = roll(0.0, 1.0);
-        assert_ne!(roll(4.0, 1.0), calm, "a Legendary's back trembles");
-        assert_eq!(roll(4.0, 0.0), calm, "and holds still for the hush");
-        let now = Now::default();
-        assert!(placed([0.0, 4.0, 100.0, MYSTERY as f32], Hover::default(), &now).bare);
     }
 
     #[test]

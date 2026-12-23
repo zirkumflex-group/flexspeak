@@ -204,7 +204,14 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
                 .children(sections),
         );
     // Keyed by section, so each one opens at its top.
-    scroll_page(k, &format!("monster-scroll-{key}"), content)
+    let page = scroll_page(k, &format!("monster-scroll-{key}"), content);
+    col()
+        .key("monster-view")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .child(page)
+        .children(stage::drink(s, reduced))
 }
 
 /// What everything on the page is inside, whose width layout decides.
@@ -227,7 +234,7 @@ fn overview(
     today: NaiveDate,
     reduced: bool,
 ) -> Vec<El> {
-    // A card still face down isn't counted anywhere yet: the figures go up as it turns over.
+    // A card that isn't out of its can yet isn't counted anywhere: the figures go up as it shows.
     let cans = s.monster.counted();
     let board = Board::new(&cans, today, |at| local_date(at).unwrap_or(today));
     let mut by_day: ByDay = BTreeMap::new();

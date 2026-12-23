@@ -11,7 +11,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 
 use crate::audio::{DeviceChoice, RATE, Voice, soft_note};
-use crate::monster::{Beat, Rarity, TURN_MS};
+use crate::monster::{self, Beat, Rarity};
 
 /// The loudest the mix may get, well under a voice call's level.
 const PEAK: f32 = 0.28;
@@ -20,6 +20,22 @@ const FADE_SECONDS: f32 = 0.03;
 
 fn frequency(midi: u8) -> f32 {
     440.0 * 2_f32.powf((f32::from(midi) - 69.0) / 12.0)
+}
+
+/// White noise that is the same every time.
+struct Noise(u32);
+
+impl Noise {
+    /// -1 to 1.
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.0 >> 8) as f32 / 8_388_608.0 - 1.0
+    }
+
+    /// 0 to 1.
+    fn share(&mut self) -> f32 {
+        self.next().abs()
+    }
 }
 
 /// One buffer the score is laid down on.
@@ -47,27 +63,62 @@ impl Mix {
         }
     }
 
-    /// Rising filtered noise, ending in a quick fade.
-    fn riser(&mut self, from_ms: usize, to_ms: usize, gain: f32) {
-        let length = (to_ms - from_ms) * RATE / 1000;
-        let mut random = 22_222_u32;
-        let mut low = 0.0_f32;
+    /// Air or water rushing: noise around a pitch. `sound` gives its pitch in Hz and its
+    /// loudness for a moment, as seconds and as a share of the whole.
+    fn rush(&mut self, at_ms: usize, length_ms: usize, sound: impl Fn(f32, f32) -> (f32, f32)) {
+        let length = length_ms * RATE / 1000;
+        let mut noise = Noise(22_222 + at_ms as u32);
+        let (mut low, mut band) = (0.0_f32, 0.0_f32);
+        let samples: Vec<f32> = (0..length)
+            .map(|i| {
+                let (pitch, gain) = sound(i as f32 / RATE as f32, i as f32 / length as f32);
+                // A state variable filter, wide open enough to stay calm.
+                let f = 2.0 * (std::f32::consts::PI * pitch.min(6000.0) / RATE as f32).sin();
+                low += f * band;
+                band += f * (noise.next() - low - 0.6 * band);
+                band * gain
+            })
+            .collect();
+        self.lay(at_ms, &samples);
+    }
+
+    /// A drop falling into water: a blip that slides up.
+    fn drop(&mut self, at_ms: usize, pitch: f32, gain: f32) {
+        let length = 70 * RATE / 1000;
+        let mut phase = 0.0_f32;
         let samples: Vec<f32> = (0..length)
             .map(|i| {
                 let progress = i as f32 / length as f32;
-                let cutoff = 400.0 * (3000.0_f32 / 400.0).powf(progress);
-                let coefficient = 1.0 - (-std::f32::consts::TAU * cutoff / RATE as f32).exp();
-                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let white = (random >> 8) as f32 / 8_388_608.0 - 1.0;
-                low += (white - low) * coefficient;
-                let fade = ((length - i) as f32 / (RATE as f32 * 0.03)).min(1.0);
-                low * gain * progress * fade
+                let slid = pitch * (1.0 + 1.6 * progress * progress);
+                phase += std::f32::consts::TAU * slid / RATE as f32;
+                let attack = (i as f32 / RATE as f32 / 0.002).min(1.0);
+                phase.sin() * gain * attack * (-progress * 4.0).exp()
             })
             .collect();
-        self.lay(from_ms, &samples);
+        self.lay(at_ms, &samples);
     }
 
-    /// A falling sine, the weight under the Legendary's turn.
+    /// `count` drops over a stretch of time, most of them early on.
+    fn patter(&mut self, from_ms: usize, over_ms: usize, count: usize, gain: f32) {
+        let mut noise = Noise(9_001 + from_ms as u32);
+        for _ in 0..count {
+            let when = noise.share() * noise.share() * over_ms as f32;
+            let pitch = 500.0 + 1500.0 * noise.share();
+            let loud = gain * (0.3 + 0.7 * noise.share());
+            self.drop(from_ms + when as usize, pitch, loud);
+        }
+    }
+
+    /// The drink thrown against one side of the can.
+    fn slosh(&mut self, at_ms: usize, gain: f32) {
+        self.rush(at_ms, 165, |_, progress| {
+            let swell = (std::f32::consts::PI * progress).sin();
+            (500.0 + 1500.0 * swell, gain * swell.powf(1.5))
+        });
+        self.patter(at_ms + 30, 90, 3, gain * 0.4);
+    }
+
+    /// A falling sine, the weight under a burst.
     fn thud(&mut self, at_ms: usize, gain: f32) {
         let length = 180 * RATE / 1000;
         let mut phase = 0.0_f32;
@@ -81,19 +132,19 @@ impl Mix {
         self.lay(at_ms, &samples);
     }
 
-    /// A can cracking open: the tab's snap, then gas hissing out.
-    fn crack(&mut self, at_ms: usize, gain: f32) {
-        let length = 340 * RATE / 1000;
-        let mut random = 77_777_u32;
+    /// A can cracking open: the tab's snap, then gas hissing out for as long as it lasts.
+    fn crack(&mut self, at_ms: usize, hiss_ms: usize, gain: f32) {
+        let length = hiss_ms * RATE / 1000;
+        let fading = hiss_ms as f32 / 4000.0;
+        let mut noise = Noise(77_777);
         let mut low = 0.0_f32;
         let samples: Vec<f32> = (0..length)
             .map(|i| {
                 let t = i as f32 / RATE as f32;
-                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let white = (random >> 8) as f32 / 8_388_608.0 - 1.0;
+                let white = noise.next();
                 // What's left above a low-pass is the hiss.
                 low += (white - low) * 0.35;
-                let hiss = (white - low) * (-t / 0.085).exp() * (t / 0.004).min(1.0);
+                let hiss = (white - low) * (-t / fading).exp() * (t / 0.004).min(1.0);
                 let snap = white * (-t / 0.004).exp() * 1.6;
                 (hiss + snap) * gain
             })
@@ -101,38 +152,14 @@ impl Mix {
         self.lay(at_ms, &samples);
     }
 
-    /// The card turning over: a breath of air that swells and is gone.
-    fn swish(&mut self, at_ms: usize, length_ms: usize, gain: f32) {
-        let length = length_ms * RATE / 1000;
-        let mut random = 31_415_u32;
-        let mut low = 0.0_f32;
-        let samples: Vec<f32> = (0..length)
-            .map(|i| {
-                let progress = i as f32 / length as f32;
-                let swell = (std::f32::consts::PI * progress).sin();
-                let cutoff = 500.0 + 1900.0 * swell;
-                let coefficient = 1.0 - (-std::f32::consts::TAU * cutoff / RATE as f32).exp();
-                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let white = (random >> 8) as f32 / 8_388_608.0 - 1.0;
-                low += (white - low) * coefficient;
-                low * gain * swell * swell
-            })
-            .collect();
-        self.lay(at_ms, &samples);
-    }
-
-    /// The reel's tick as a can passes the marker: a short knock with a little click on top.
-    fn tick(&mut self, at_ms: usize, gain: f32) {
-        let length = 30 * RATE / 1000;
-        let mut random = 4_242_u32;
-        let samples: Vec<f32> = (0..length)
+    /// The tab's click on its way up.
+    fn click(&mut self, at_ms: usize, gain: f32) {
+        let mut noise = Noise(4_242);
+        let samples: Vec<f32> = (0..30 * RATE / 1000)
             .map(|i| {
                 let t = i as f32 / RATE as f32;
-                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let white = (random >> 8) as f32 / 8_388_608.0 - 1.0;
                 let knock = (std::f32::consts::TAU * 1900.0 * t).sin() * (-t / 0.008).exp();
-                let click = white * (-t / 0.0015).exp() * 0.5;
-                (knock + click) * gain
+                (knock + noise.next() * (-t / 0.0015).exp() * 0.5) * gain
             })
             .collect();
         self.lay(at_ms, &samples);
@@ -151,9 +178,12 @@ impl Mix {
 }
 
 /// How long before the mouth gives the tab clicks on its way up.
-const TAB_CLICK_MS: usize = 130;
+const TAB_CLICK_MS: usize = 110;
+/// The can is thrown to the other side this often while it shakes, from this moment on.
+const SLOSH_EVERY_MS: usize = 164;
+const SLOSH_FROM_MS: usize = 440;
 
-/// What a card of each rarity pays out with, from the moment its can is cracked open. A rarer
+/// What a card of each rarity pays out with, from the moment it shows. A rarer
 /// card plays the figure of the one below it on brighter voices, and longer.
 fn payoff(mix: &mut Mix, at: usize, rarity: Rarity, gain: f32) {
     match rarity {
@@ -175,46 +205,60 @@ fn payoff(mix: &mut Mix, at: usize, rarity: Rarity, gain: f32) {
     }
 }
 
-/// The card's own sound, from the reel's stop on. It follows the beats: the stop, a rise that
-/// swells for the rarer cards, the turn, and the can cracked open.
+/// The sound of an opening from its start. It follows the beats: the drink sloshing as the can
+/// shakes, a bell at each rarity its light climbs to, the crack and the splash, a rush as the
+/// drink gathers, and the card's own figure as it shows.
 pub fn render(rarity: Rarity) -> Vec<f32> {
-    let begins = |beat: Beat| beat.after(Beat::Land, rarity) as usize;
-    let (rise, turn, crack) = (begins(Beat::Rise), begins(Beat::Turn), begins(Beat::Crack));
+    let begins = |beat: Beat| beat.begins(rarity) as usize;
+    let (hush, burst, card) = (begins(Beat::Hush), begins(Beat::Burst), begins(Beat::Card));
+    let n = rarity.index();
+    let size = [0.35, 0.5, 0.65, 0.85, 1.0][n];
     let mut mix = Mix::default();
-    // The reel comes to rest, and the card it stopped on lights up in its colour.
-    mix.thud(0, 0.12);
-    mix.note(0, Voice::Wood, 60, 0.0, 0.14);
-    match rarity {
-        Rarity::Common => {}
-        Rarity::Uncommon => mix.note(60, Voice::Glass, 79, 0.0, 0.07),
-        Rarity::Rare => {
-            mix.run(60, Voice::Glass, &[79, 84], 110, 0.08);
-            mix.riser(rise, turn, 0.03);
-        }
-        Rarity::Mythic => {
-            mix.run(60, Voice::Glass, &[79, 84, 88], 110, 0.08);
-            mix.note(rise, Voice::Hum, 48, 0.0, 0.10);
-            mix.riser(rise, turn, 0.05);
-        }
-        Rarity::Legendary => {
-            mix.run(60, Voice::Bell, &[79, 84, 88, 91], 110, 0.09);
-            mix.note(rise, Voice::Hum, 36, 12.0, 0.12);
-            mix.riser(rise, turn, 0.07);
-        }
+    for (shake, at) in (SLOSH_FROM_MS..hush).step_by(SLOSH_EVERY_MS).enumerate() {
+        mix.slosh(at, 0.09 + 0.007 * shake as f32);
     }
-    mix.swish(turn, TURN_MS as usize, 0.10);
-    mix.tick(crack - TAB_CLICK_MS, 0.05);
-    mix.crack(crack, 0.09);
-    payoff(&mut mix, crack, rarity, 1.0);
-    mix.finish()
-}
-
-/// The reel spinning: a tick at each of `ticks`, in milliseconds from its start.
-pub fn reel(ticks: &[u32]) -> Vec<f32> {
-    let mut mix = Mix::default();
-    for at in ticks {
-        mix.tick(*at as usize, 0.06);
+    for (rung, at) in monster::rungs(rarity).iter().enumerate() {
+        mix.note(
+            *at as usize,
+            Voice::Glass,
+            [79, 84, 88, 91][rung],
+            0.0,
+            0.09,
+        );
+        mix.thud(*at as usize, 0.09 + 0.02 * rung as f32);
     }
+    if rarity > Rarity::Common {
+        mix.rush(hush, burst - hush, |_, progress| {
+            (900.0 + 4500.0 * progress, 0.05 * progress)
+        });
+    }
+    mix.click(burst - TAB_CLICK_MS, 0.05);
+    mix.crack(burst, (400.0 + 900.0 * size) as usize, 0.09);
+    mix.thud(burst, 0.10 + 0.14 * size);
+    mix.rush(burst, (450.0 + 700.0 * size) as usize, |t, progress| {
+        let left = 1.0 - progress;
+        (
+            3200.0 - 2500.0 * progress,
+            0.20 * size * (t / 0.01).min(1.0) * left * left,
+        )
+    });
+    let splashed = (300.0 + 900.0 * size) as usize;
+    mix.patter(burst + 100, splashed, (90.0 * size) as usize, 0.035);
+    if rarity > Rarity::Common {
+        // It gathers into the card, and runs off it.
+        let gather = burst + monster::gather_ms(rarity) as usize;
+        mix.rush(gather, card - gather, |_, progress| {
+            let end = 1.0 - progress.powi(12);
+            (
+                300.0 + 3200.0 * progress * progress,
+                0.10 * progress * progress * end,
+            )
+        });
+        mix.patter(card, 500, 24, 0.03);
+        let drip = card + (Beat::Card.millis(rarity) - monster::DRIP_MS) as usize;
+        mix.patter(drip, 450, 18, 0.03);
+    }
+    payoff(&mut mix, card, rarity, 1.0);
     mix.finish()
 }
 
@@ -222,7 +266,7 @@ pub fn reel(ticks: &[u32]) -> Vec<f32> {
 /// animations off. The can cracks, then the card pays out as in the reveal, but quieter.
 pub fn chime(rarity: Rarity) -> Vec<f32> {
     let mut mix = Mix::default();
-    mix.crack(0, 0.07);
+    mix.crack(0, 340, 0.07);
     payoff(&mut mix, 60, rarity, 0.85);
     let mut samples = mix.finish();
     for sample in &mut samples {
@@ -260,7 +304,7 @@ pub fn play(
 /// The rest of a card's sound from this beat on, for an opening that skipped to it. What was
 /// already ringing there comes in over a few milliseconds instead of with a click.
 fn from_beat(mut score: Vec<f32>, rarity: Rarity, from: Beat) -> Vec<f32> {
-    let gone = from.after(Beat::Land, rarity) as usize * RATE / 1000;
+    let gone = from.begins(rarity) as usize * RATE / 1000;
     score.drain(..gone.min(score.len()));
     let fade = RATE / 200;
     if gone > 0 {
@@ -269,11 +313,6 @@ fn from_beat(mut score: Vec<f32>, rarity: Rarity, from: Beat) -> Vec<f32> {
         }
     }
     score
-}
-
-/// Starts the [`reel`]'s ticks.
-pub fn play_reel(ticks: &[u32], output: Option<DeviceChoice>, volume_percent: u8) -> Playing {
-    play_score(reel(ticks), output, volume_percent)
 }
 
 /// Starts a card's [`chime`].
@@ -441,36 +480,40 @@ mod tests {
         }
         for rarity in Rarity::ALL {
             let seconds = render(rarity).len() as f32 / RATE as f32;
-            let cracked = Beat::Crack.after(Beat::Land, rarity) as f32 / 1000.0;
+            let shows = Beat::Card.begins(rarity) as f32 / 1000.0;
             assert!(
-                seconds > cracked + 0.3 && seconds < cracked + 4.0,
+                seconds > shows + 0.3 && seconds < shows + 4.0,
                 "{rarity:?} rings for {seconds} s"
             );
         }
     }
 
     #[test]
-    fn a_skip_plays_the_rest_of_the_sound_from_the_turn() {
+    fn a_skip_plays_the_rest_of_the_sound_from_the_card() {
         for rarity in Rarity::ALL {
             let whole = render(rarity);
-            let rest = from_beat(whole.clone(), rarity, Beat::Turn);
-            let skipped = Beat::Turn.after(Beat::Land, rarity) as usize * RATE / 1000;
+            let rest = from_beat(whole.clone(), rarity, Beat::Card);
+            let skipped = Beat::Card.begins(rarity) as usize * RATE / 1000;
             assert_eq!(rest.len(), whole.len() - skipped);
             assert_eq!(rest[0], 0.0, "it starts without a click");
             assert_eq!(rest.last(), whole.last());
-            assert_eq!(from_beat(whole.clone(), rarity, Beat::Land), whole);
+            assert_eq!(from_beat(whole.clone(), rarity, Beat::Shake), whole);
         }
     }
 
     #[test]
-    fn the_reel_ticks_quietly_and_ends_with_its_spin() {
-        let reel = crate::monster::Reel::new(Rarity::Rare, 3);
-        let spin = crate::monster::REEL_SPIN.as_millis() as f32;
-        let ticks: Vec<u32> = reel.ticks().iter().map(|at| (at * spin) as u32).collect();
-        let samples = super::reel(&ticks);
-        let loudest = samples.iter().fold(0.0_f32, |max, s| max.max(s.abs()));
-        assert!(loudest > 0.01 && loudest <= PEAK + f32::EPSILON);
-        assert!(samples.len() as f32 / RATE as f32 <= spin / 1000.0 + 0.1);
+    fn the_can_sloshes_while_it_shakes_and_the_burst_is_louder() {
+        for rarity in Rarity::ALL {
+            let samples = render(rarity);
+            let level = |from: u32, to: u32| {
+                let part = &samples[from as usize * RATE / 1000..to as usize * RATE / 1000];
+                (part.iter().map(|s| s * s).sum::<f32>() / part.len() as f32).sqrt()
+            };
+            let burst = Beat::Burst.begins(rarity);
+            let shaking = level(450, Beat::Hush.begins(rarity));
+            assert!(shaking > 0.001, "{rarity:?} shakes silently");
+            assert!(level(burst, burst + 200) > shaking, "{rarity:?}");
+        }
     }
 
     #[test]

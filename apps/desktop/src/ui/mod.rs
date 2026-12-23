@@ -18,6 +18,7 @@ mod modals;
 pub mod monster;
 pub mod notices;
 mod onboarding;
+mod opening;
 mod scenes;
 mod settings;
 mod statistics;
