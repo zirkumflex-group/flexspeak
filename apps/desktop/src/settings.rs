@@ -31,6 +31,9 @@ pub struct Settings {
     /// (`crate::leveler::STREAMS`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub even_out_streams: bool,
+    /// Turns every watched stream down while someone talks (`crate::streaming::duck`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lower_streams: bool,
     pub audio_processing: crate::audio_processing::Settings,
     pub transmission: crate::transmission::Settings,
     pub keybinds: Keybinds,
@@ -117,6 +120,21 @@ pub struct Settings {
     /// Settings > Chat. Saved straight away when changed.
     #[serde(skip_serializing_if = "Chat::is_default")]
     pub chat: Chat,
+    /// Settings > Chat: while the window is out of sight, a notification says who wrote to you.
+    /// Beside `chat` rather than in it, so a version of the app without it keeps the rest of
+    /// what travels there.
+    #[serde(skip_serializing_if = "is_true")]
+    pub message_notices: bool,
+    /// Settings > Audio: whether the microphone comes on by itself on connecting.
+    #[serde(skip_serializing_if = "MicStart::is_default")]
+    pub mic_start: MicStart,
+    /// How the microphone and the sound were left on each server, by its address, for
+    /// `MicStart::AsLeft`. Noted only while that is chosen, and kept on this computer.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub mic_left: BTreeMap<String, MicLeft>,
+    /// Settings > Audio: a notice says that you're muted when you talk all the same.
+    #[serde(skip_serializing_if = "is_true")]
+    pub muted_notice: bool,
     /// The switches under the Monster page's caffeine chart. Saved straight away when changed.
     #[serde(skip_serializing_if = "Caffeine::is_default")]
     pub caffeine: Caffeine,
@@ -188,6 +206,40 @@ impl CloseButton {
     }
 }
 
+/// How the microphone starts on a server you connect to (Settings > Audio).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum MicStart {
+    /// Muted, whatever it was before: nobody hears you until you say so.
+    #[default]
+    Muted,
+    /// As it was when you were last on that server, and muted where you never were.
+    AsLeft,
+}
+
+impl MicStart {
+    pub const ALL: [Self; 2] = [Self::Muted, Self::AsLeft];
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Muted => "Start Muted",
+            Self::AsLeft => "As I Left It",
+        }
+    }
+}
+
+/// How the microphone and the sound were left on a server.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MicLeft {
+    pub muted: bool,
+    pub deafened: bool,
+}
+
 /// The window's outer position and inner size in physical pixels, and whether it was maximized.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
@@ -241,7 +293,8 @@ impl Caffeine {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Streaming {
-    /// Offer AV1 from the NVIDIA hardware encoder before VP8.
+    /// Offer AV1 from the NVIDIA hardware encoder before VP8. On unless turned off; a computer
+    /// without one sends VP8.
     pub hardware_av1: bool,
     /// Capture that never waits for the GPU (`streaming/wgc.rs`). On unless turned off; a
     /// share it cannot serve uses the standard capture.
@@ -251,7 +304,7 @@ pub struct Streaming {
 impl Default for Streaming {
     fn default() -> Self {
         Self {
-            hardware_av1: false,
+            hardware_av1: true,
             fast_capture: true,
         }
     }
@@ -530,6 +583,24 @@ pub struct Synced {
         deserialize_with = "lenient",
         skip_serializing_if = "Option::is_none"
     )]
+    pub message_notices: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mic_start: Option<MicStart>,
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub muted_notice: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sound_cues: Option<bool>,
     #[serde(
         default,
@@ -549,6 +620,12 @@ pub struct Synced {
         skip_serializing_if = "Option::is_none"
     )]
     pub even_out_streams: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub lower_streams: Option<bool>,
     #[serde(
         default,
         deserialize_with = "lenient",
@@ -657,10 +734,14 @@ impl Synced {
             appearance: Some(settings.appearance.clone()),
             custom_themes: Some(settings.custom_themes.clone()),
             chat: Some(settings.chat),
+            message_notices: Some(settings.message_notices),
+            mic_start: Some(settings.mic_start),
+            muted_notice: Some(settings.muted_notice),
             sound_cues: Some(settings.sound_cues),
             hide_system_clients: Some(settings.hide_system_clients),
             even_out_voices: Some(settings.even_out_voices),
             even_out_streams: Some(settings.even_out_streams),
+            lower_streams: Some(settings.lower_streams),
             sounds: Some(settings.sounds.clone()),
             share: Some(settings.share),
             stream_view: Some(settings.stream_view),
@@ -737,6 +818,15 @@ impl Synced {
                 ..chat
             };
         }
+        if let Some(on) = self.message_notices {
+            settings.message_notices = on;
+        }
+        if let Some(start) = self.mic_start {
+            settings.mic_start = start;
+        }
+        if let Some(on) = self.muted_notice {
+            settings.muted_notice = on;
+        }
         if let Some(on) = self.sound_cues {
             settings.sound_cues = on;
         }
@@ -748,6 +838,9 @@ impl Synced {
         }
         if let Some(on) = self.even_out_streams {
             settings.even_out_streams = on;
+        }
+        if let Some(on) = self.lower_streams {
+            settings.lower_streams = on;
         }
         if let Some(sounds) = self.sounds {
             settings.sounds = sounds;
@@ -798,6 +891,7 @@ impl Default for Settings {
             playback_volume_percent: 100,
             even_out_voices: false,
             even_out_streams: false,
+            lower_streams: false,
             audio_processing: crate::audio_processing::Settings::default(),
             transmission: crate::transmission::Settings::default(),
             keybinds: Keybinds::default(),
@@ -828,6 +922,10 @@ impl Default for Settings {
             close_button: CloseButton::default(),
             window: None,
             chat: Chat::default(),
+            message_notices: true,
+            mic_start: MicStart::default(),
+            mic_left: BTreeMap::new(),
+            muted_notice: true,
             caffeine: Caffeine::default(),
             caffeine_weight_kg: None,
             retired_server: None,
@@ -982,6 +1080,133 @@ mod tests {
     }
 
     #[test]
+    fn older_files_start_muted_and_are_told_of_messages_and_how_a_microphone_was_left_stays_here() {
+        let old: Settings = serde_json::from_str(r#"{"nickname":"Sam"}"#).unwrap();
+        assert_eq!(old.mic_start, MicStart::Muted);
+        assert!(old.message_notices && old.muted_notice && old.mic_left.is_empty());
+        let untouched = serde_json::to_string(&old).unwrap();
+        for field in ["message_notices", "mic_start", "mic_left", "muted_notice"] {
+            assert!(!untouched.contains(field), "{field}: {untouched}");
+        }
+
+        let left = MicLeft {
+            muted: false,
+            deafened: true,
+        };
+        let changed = Settings {
+            message_notices: false,
+            mic_start: MicStart::AsLeft,
+            mic_left: BTreeMap::from([("voice.example".into(), left)]),
+            muted_notice: false,
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&changed).unwrap();
+        assert!(text.contains(r#""mic_start":"as_left""#), "{text}");
+        assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), changed);
+
+        let travelling = Synced::from_settings(&changed);
+        assert!(
+            !serde_json::to_string(&travelling)
+                .unwrap()
+                .contains("mic_left")
+        );
+        let mut onto = Settings::default();
+        travelling.apply(&mut onto);
+        assert!(!onto.message_notices && !onto.muted_notice);
+        assert_eq!(onto.mic_start, MicStart::AsLeft);
+        assert!(onto.mic_left.is_empty());
+    }
+
+    /// A file as builds before December 2026 wrote it, with something chosen in every group.
+    #[test]
+    fn a_full_file_from_an_older_build_keeps_every_choice() -> Result<()> {
+        let old = serde_json::json!({
+            "servers": [
+                {"address": "voice.example", "name": "Friends", "auto_connect": true},
+                {"address": "other.example"}
+            ],
+            "nickname": "Alex",
+            "playback_volume_percent": 80,
+            "even_out_voices": true,
+            "even_out_streams": true,
+            "audio_processing": {
+                "noise_suppression": true,
+                "suppression_level": "very_high",
+                "automatic_gain": true,
+                "echo_cancellation": true,
+                "typing_suppression": false
+            },
+            "transmission": {
+                "mode": "push_to_talk", "ptt_release_ms": 300, "voice_threshold_db": -35
+            },
+            "keybinds": {
+                "toggle_mute": "F8", "toggle_deafen": "", "push_to_talk": "CapsLock"
+            },
+            "input_device_id": "in", "output_device_id": "out",
+            "input_device_name": "Microphone", "output_device_name": "Speakers",
+            "auto_download_updates": false,
+            "appearance": {
+                "scheme": "dark", "light_theme": "grove", "dark_theme": "ember",
+                "disable_animations": true, "hide_tray_icon": true
+            },
+            "user_audio": {"uid=": {"volume_percent": 150, "even_out": false}},
+            "stream_volumes": {"uid=": 60},
+            "stream_muted": ["uid="],
+            "auto_watch": ["uid="],
+            "sound_cues": false,
+            "hide_system_clients": false,
+            "share": {
+                "quality": {
+                    "resolution": "p1440", "frame_rate": 60, "video_kbps": 9000,
+                    "audio_kbps": 128, "struggle": "smoothness"
+                },
+                "access": "public",
+                "audio": false
+            },
+            "streaming": {"hardware_av1": false, "fast_capture": false},
+            "stream_view": {"beside": true, "details": true, "hide_unjoined": true},
+            "skip_install_prompt": true,
+            "close_button": "hide_to_tray",
+            "window": {"x": 10, "y": 20, "width": 900, "height": 700, "maximized": true},
+            "log_pane": {"height": 200, "collapsed": true},
+            "chat_height": 400,
+            "collapsed_channels": {"voice.example": [1, 2]},
+            "chat": {
+                "layout": "feed", "hidden": true, "popups": false, "popups_private_only": true,
+                "hide_while_watching": true, "tab_bar": "grouped", "history": false,
+                "shared_history": false
+            },
+            "caffeine": {"low_notice": false},
+            "caffeine_weight_kg": 70,
+            "backend_session": "sealed",
+            "settings_sync_version": 12,
+            "debug_logging": true,
+            "interface_size": 110
+        });
+        let root = std::env::temp_dir().join(format!("flexspeak-old-file-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let path = root.join("settings.json");
+        fs::write(&path, serde_json::to_vec(&old)?)?;
+        let read = load(&path)?.context("the file is there")?;
+        save(&path, &read)?;
+        assert_eq!(load(&path)?.as_ref(), Some(&read));
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        for (key, value) in old.as_object().unwrap() {
+            match value.as_object() {
+                // A group may have learned new choices, which are written beside the old ones.
+                Some(group) => {
+                    for (name, value) in group {
+                        assert_eq!(&written[key][name], value, "{key}.{name}");
+                    }
+                }
+                None => assert_eq!(&written[key], value, "{key}"),
+            }
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn a_body_weight_is_saved_here_and_never_travels_with_the_account() {
         let weighed = Settings {
             caffeine_weight_kg: Some(82),
@@ -1028,23 +1253,52 @@ mod tests {
     fn streaming_options_round_trip_and_stay_out_of_the_file_when_untouched() {
         let untouched = serde_json::to_string(&Settings::default()).unwrap();
         assert!(!untouched.contains("streaming"), "{untouched}");
-        // Fast capture is on until someone turns it off.
-        assert!(Streaming::default().fast_capture && !Streaming::default().hardware_av1);
-        let settings = Settings {
-            streaming: Streaming {
+        // Both are on until someone turns them off, and off is kept by name.
+        assert!(Streaming::default().fast_capture && Streaming::default().hardware_av1);
+        for streaming in [
+            Streaming {
                 hardware_av1: true,
                 fast_capture: false,
             },
-            ..Settings::default()
-        };
-        let json = serde_json::to_string(&settings).unwrap();
-        assert!(json.contains("\"hardware_av1\":true"), "{json}");
-        assert!(json.contains("\"fast_capture\":false"), "{json}");
-        let back: Settings = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.streaming, settings.streaming);
-        // A file from before the default changed that only names the other option.
+            Streaming {
+                hardware_av1: false,
+                fast_capture: true,
+            },
+        ] {
+            let settings = Settings {
+                streaming,
+                ..Settings::default()
+            };
+            let json = serde_json::to_string(&settings).unwrap();
+            let off = if streaming.fast_capture {
+                "\"hardware_av1\":false"
+            } else {
+                "\"fast_capture\":false"
+            };
+            assert!(json.contains(off), "{json}");
+            let back: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.streaming, streaming);
+        }
+        // A file from before a default changed that only names the other option.
         let older: Streaming = serde_json::from_str(r#"{"hardware_av1":true}"#).unwrap();
         assert!(older.fast_capture);
+        // Turning fast capture off always wrote AV1 beside it, which was off then and stays so.
+        let older: Streaming =
+            serde_json::from_str(r#"{"hardware_av1":false,"fast_capture":false}"#).unwrap();
+        assert!(!older.hardware_av1);
+    }
+
+    /// Older builds refuse a file with a field they don't know.
+    #[test]
+    fn lowering_streams_is_only_written_when_switched_on() {
+        let untouched = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!untouched.contains("lower_streams"), "{untouched}");
+        let on = Settings {
+            lower_streams: true,
+            ..Settings::default()
+        };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert!(back.lower_streams);
     }
 
     #[test]
@@ -1147,6 +1401,38 @@ mod tests {
             old_processing.audio_processing.suppression_level,
             crate::audio_processing::SuppressionLevel::Moderate
         );
+        // One noise suppression choice, in the two fields older versions read and write.
+        let both = serde_json::to_value(settings.audio_processing)?;
+        assert_eq!(both["noise_suppression"], true);
+        assert_eq!(both["typing_suppression"], true);
+        assert_eq!(
+            both.as_object().unwrap().len(),
+            5,
+            "older versions refuse any other"
+        );
+        let suppression = |json: &str| -> Result<_> {
+            Ok(serde_json::from_str::<Settings>(json)?
+                .audio_processing
+                .suppression())
+        };
+        use crate::audio_processing::Suppression;
+        for (json, choice) in [
+            (r#"{}"#, Suppression::Off),
+            (
+                r#"{"audio_processing":{"noise_suppression":true}}"#,
+                Suppression::Standard,
+            ),
+            (
+                r#"{"audio_processing":{"typing_suppression":true}}"#,
+                Suppression::Strong,
+            ),
+            (
+                r#"{"audio_processing":{"noise_suppression":true,"typing_suppression":true}}"#,
+                Suppression::Strong,
+            ),
+        ] {
+            assert_eq!(suppression(json)?, choice, "{json}");
+        }
         let invalid: Settings = serde_json::from_str(r#"{"transmission":{"ptt_release_ms":501}}"#)?;
         assert!(invalid.validate().is_err());
         assert_eq!(
@@ -1254,6 +1540,7 @@ mod tests {
             hide_system_clients: false,
             even_out_voices: true,
             even_out_streams: true,
+            lower_streams: true,
             user_audio: BTreeMap::from([(
                 "uid-1".into(),
                 UserAudio {
@@ -1285,6 +1572,7 @@ mod tests {
         assert!(!onto.hide_system_clients);
         assert!(onto.even_out_voices);
         assert!(onto.even_out_streams);
+        assert!(onto.lower_streams);
         assert_eq!(onto.user_audio, from.user_audio);
         assert_eq!(onto.stream_volumes, from.stream_volumes);
         assert_eq!(onto.stream_muted, from.stream_muted);

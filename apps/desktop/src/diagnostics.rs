@@ -230,6 +230,7 @@ fn session_start(debug_logging: bool) {
         os = sysinfo::System::long_os_version().unwrap_or_default(),
         kernel = sysinfo::System::kernel_long_version().unwrap_or_default(),
         arch = std::env::consts::ARCH,
+        opus = audiopus::version(),
         cpu,
         cores,
         memory_mb,

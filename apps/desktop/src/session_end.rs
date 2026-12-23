@@ -24,6 +24,7 @@ pub fn install() {
         report(info);
         if std::thread::current().name() == Some("main") {
             client::stop_all(CRASH_LIMIT);
+            crate::settings_writer::finish();
         }
     }));
     #[cfg(windows)]
@@ -98,6 +99,7 @@ mod windows {
                 if wparam != 0 {
                     crate::diagnostics::ending_because("Windows is signing out or shutting down");
                     super::client::stop_all(super::SESSION_END_LIMIT);
+                    crate::settings_writer::finish();
                     // Windows may end the process any time after this returns.
                     crate::diagnostics::session_end();
                 }

@@ -11,8 +11,8 @@
 //! by the slot its picture is in, without packets: "0 -14.2/-3.0 x0.50 auto-8.8".
 //!
 //! Your own microphone is measured too, while it is not muted: in three bands at three points
-//! (as captured, after WebRTC's processing, as sent), with echo cancellation's own figures and
-//! what it let through in each band (`echo_gain`). A voice that sounds muffled or weak then
+//! (as captured, with echo and noise taken out, as sent), with echo cancellation's own figures
+//! and what it let through in each band (`echo_gain`). A voice that sounds muffled or weak then
 //! shows which stage took it away.
 
 use std::{
@@ -181,9 +181,9 @@ impl fmt::Display for Bands {
 pub struct MicTaps {
     /// As captured, resampled to 48 kHz.
     pub captured: BandMeter,
-    /// After WebRTC's echo cancellation, noise suppression and gain.
+    /// After echo cancellation and noise suppression.
     pub processed: BandMeter,
-    /// After typing suppression: what the voice gate and encoder get.
+    /// After automatic gain: what the voice gate and encoder get.
     pub sent: BandMeter,
 }
 

@@ -21,6 +21,7 @@
 	clippy::let_underscore_future
 )]
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::convert::TryInto;
@@ -37,14 +38,14 @@ use futures::prelude::*;
 use rand::RngExt;
 use thiserror::Error;
 use time::OffsetDateTime;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::oneshot;
 use tracing::{debug, info, info_span, warn, Instrument, Span};
 use ts_bookkeeping::messages::c2s;
 use ts_bookkeeping::messages::OutMessageTrait;
 use tsproto::client;
-use tsproto::connection::StreamItem as ProtoStreamItem;
+use tsproto::connection::{Socket, StreamItem as ProtoStreamItem};
 use tsproto::resend::ResenderState;
 use tsproto_packets::commands::{CommandItem, CommandParser};
 #[cfg(feature = "audio")]
@@ -141,6 +142,40 @@ pub enum Error {
 	ServerUidMismatch(UidBuf),
 }
 
+/// Gives a new socket and the server's address to the app, which may mark the socket's packets
+/// for the network. What it returns is dropped right before the socket closes.
+pub type SocketHook = fn(&UdpSocket, SocketAddr) -> Option<Box<dyn Any + Send + Sync>>;
+
+/// The socket of one connection, with what [`ConnectOptions::on_socket`] returned for it.
+struct HookedSocket {
+	// Declared first, so it is dropped first.
+	_hooked: Option<Box<dyn Any + Send + Sync>>,
+	socket: UdpSocket,
+}
+
+impl Socket for HookedSocket {
+	fn poll_recv_from(
+		&self,
+		cx: &mut Context,
+		buf: &mut ReadBuf,
+	) -> Poll<std::io::Result<SocketAddr>> {
+		self.socket.poll_recv_from(cx, buf)
+	}
+
+	fn poll_send_to(
+		&self,
+		cx: &mut Context,
+		buf: &[u8],
+		target: SocketAddr,
+	) -> Poll<std::io::Result<usize>> {
+		self.socket.poll_send_to(cx, buf, target)
+	}
+
+	fn local_addr(&self) -> std::io::Result<SocketAddr> {
+		self.socket.local_addr()
+	}
+}
+
 /// The reason for a temporary disconnect.
 #[derive(Clone, Copy, Debug)]
 pub enum TemporaryDisconnectReason {
@@ -173,9 +208,9 @@ fn temporary_disconnect(error: &client::Error) -> Option<TemporaryDisconnectReas
 }
 
 /// How long each reconnect attempt waits before sending its first packet. Later attempts keep
-/// the last delay: a server that stays down is asked less and less often, and once a minute
-/// from about three minutes on, so a long outage costs a few packets a minute.
-const RECONNECT_DELAYS: [Duration; 11] = [
+/// the last delay: a server that stays down is asked a few times a minute with a handful of
+/// small packets, and one that is back is not left waiting for long.
+const RECONNECT_DELAYS: [Duration; 7] = [
 	Duration::from_secs(1),
 	Duration::from_secs(2),
 	Duration::from_secs(5),
@@ -183,15 +218,19 @@ const RECONNECT_DELAYS: [Duration; 11] = [
 	Duration::from_secs(10),
 	Duration::from_secs(10),
 	Duration::from_secs(15),
-	Duration::from_secs(20),
-	Duration::from_secs(30),
-	Duration::from_secs(45),
-	Duration::from_secs(60),
 ];
 
-/// Where the delays start for a server that stopped answering or shut down: a restart takes a
-/// few seconds, and asking sooner only adds packets.
+/// Where the delays start for a server that said it shuts down: a restart takes a few seconds,
+/// and asking sooner only adds packets.
 const SERVER_DOWN_STEP: usize = 3;
+
+/// How long the address the server had last time gets for itself once the lookup finds another
+/// one. A server that is still there answers well within that.
+const KNOWN_ADDRESS_GRACE: Duration = Duration::from_millis(1500);
+
+/// [`Connection::reconnect`] leaves an attempt alone that started less than this ago: the answer
+/// to it is likely on its way.
+const YOUNG_ATTEMPT: Duration = Duration::from_secs(1);
 
 /// A connection that held this long counts as back: when it drops again, the delays start over
 /// instead of going on from where the last reconnect got through.
@@ -207,13 +246,28 @@ fn reconnect_wait(step: usize) -> Duration {
 	reconnect_delay(step).mul_f64(1.0 + rand::rng().random_range(0.0..0.25))
 }
 
+/// How long the first attempt after `reason` waits. One that was asked for doesn't.
+fn first_wait(reason: TemporaryDisconnectReason, step: usize) -> Duration {
+	match reason {
+		TemporaryDisconnectReason::Requested => Duration::ZERO,
+		_ => reconnect_wait(step),
+	}
+}
+
+/// Whether asking for a reconnect replaces the attempt whose first packet leaves, or left, at
+/// `first_packet`.
+fn can_start_over(first_packet: Instant, now: Instant) -> bool {
+	first_packet > now || now.duration_since(first_packet) >= YOUNG_ATTEMPT
+}
+
 fn next_reconnect_step(step: usize) -> usize {
 	(step + 1).min(RECONNECT_DELAYS.len() - 1)
 }
 
 /// Where the reconnect delays start. When our own network refused packets, the server is most
-/// likely fine and a new socket works at once. When the server stopped answering or shut down,
-/// trying again right away only adds packets.
+/// likely fine and a new socket works at once. A timeout means half a minute without an answer,
+/// which was time enough for the server or the network to come back. When the server just shut
+/// down, trying again right away only adds packets.
 ///
 /// `previous` is the step the last reconnect got through at, when the connection it made lasted
 /// less than [`STABLE_CONNECTION`]: a server that keeps falling over is asked less often each
@@ -221,10 +275,8 @@ fn next_reconnect_step(step: usize) -> usize {
 fn first_reconnect_step(reason: TemporaryDisconnectReason, previous: Option<usize>) -> usize {
 	let start = match reason {
 		TemporaryDisconnectReason::Requested => return 0,
-		TemporaryDisconnectReason::Network(_) => 0,
-		TemporaryDisconnectReason::Timeout(_) | TemporaryDisconnectReason::Serverstop => {
-			SERVER_DOWN_STEP
-		}
+		TemporaryDisconnectReason::Network(_) | TemporaryDisconnectReason::Timeout(_) => 0,
+		TemporaryDisconnectReason::Serverstop => SERVER_DOWN_STEP,
 	};
 	previous.map_or(start, |step| start.max(next_reconnect_step(step)))
 }
@@ -246,8 +298,121 @@ fn retry_reconnect(error: &Error) -> bool {
 		| Error::IdentityCreate(_)
 		| Error::IdentityLevel(_)
 		| Error::IdentityLevelCorrupted { .. }
-		| Error::IdentityLevelIncreaseFailedThread => false,
+		| Error::IdentityLevelIncreaseFailedThread
+		// The address is no address. A name that isn't found is a failed connect instead.
+		| Error::ResolveAddress(_) => false,
 		_ => true,
+	}
+}
+
+/// Whether the server itself refused us, for a reason that asking again won't change. A dropped
+/// connection had been welcome before, so it asks again all the same; a first one gives up.
+fn turned_away(error: &Error) -> bool {
+	match error {
+		Error::ConnectTs(error) => !matches!(
+			error,
+			TsError::ServerIsBooting
+				| TsError::ServerIsNotRunning
+				| TsError::ServerIsShuttingDown
+				| TsError::ServerDeploymentActive
+				| TsError::AccountingNotStarted
+				| TsError::ServerMaxclientsReached
+				// The connection from before a crash can still be there for half a minute.
+				| TsError::ClientTooManyClonesConnected
+		),
+		Error::ConnectFailed { errors, .. } => errors.iter().any(turned_away),
+		_ => false,
+	}
+}
+
+/// Tries the addresses of a server one after another until `attempt` gets through to it.
+///
+/// `known` is the address the server had when the connection was lost. It is tried at once,
+/// while the lookup runs, so a slow or dead name server holds up nothing. `attempt` is told so,
+/// and must make sure that the same server answers there (`true`).
+async fn try_addresses<T, F: Future<Output = Result<T>>>(
+	address: String,
+	known: Option<SocketAddr>,
+	resolved: impl Stream<Item = std::result::Result<SocketAddr, resolver::Error>>,
+	attempt: impl Fn(SocketAddr, bool) -> F,
+) -> Result<T> {
+	pin_utils::pin_mut!(resolved);
+	let mut resolved = resolved.fuse();
+	let mut errors = Vec::new();
+	// What the lookup found while the known address was tried
+	let mut found = VecDeque::new();
+	let mut tried = None;
+
+	if let Some(known) = known {
+		let attempt = attempt(known, true);
+		pin_utils::pin_mut!(attempt);
+		let mut grace = None;
+		loop {
+			let grace_over = async {
+				match grace {
+					Some(until) => tokio::time::sleep_until(until).await,
+					None => future::pending().await,
+				}
+			};
+			tokio::select! {
+				biased;
+				res = &mut attempt => {
+					match res {
+						Ok(res) => return Ok(res),
+						Err(e @ Error::IdentityLevel(_)) | Err(e @ Error::ConnectTs(_)) => {
+							return Err(e);
+						}
+						// Another server lives there now, or this one was set up again. The
+						// lookup decides, and may well return the same address.
+						Err(error @ Error::ServerUidMismatch(_)) => {
+							info!(%error, "Not the same server at the last address");
+						}
+						Err(error) => {
+							info!(%error, "Connecting to the last address failed");
+							tried = Some(known);
+							errors.push(error);
+						}
+					}
+					break;
+				}
+				res = resolved.next(), if !resolved.is_done() => {
+					if let Some(addr) = res {
+						found.push_back(addr.map_err(|e| Error::ResolveAddress(Box::new(e)))?);
+						if found[0] != known && grace.is_none() {
+							grace = Some(tokio::time::Instant::now() + KNOWN_ADDRESS_GRACE);
+						}
+					}
+				}
+				_ = grace_over => {
+					info!("No answer from the last address, trying the one the lookup found");
+					break;
+				}
+			}
+		}
+	}
+
+	loop {
+		let addr = match found.pop_front() {
+			Some(addr) => addr,
+			None => match resolved.next().await {
+				Some(addr) => addr.map_err(|e| Error::ResolveAddress(Box::new(e)))?,
+				None => return Err(Error::ConnectFailed { address, errors }),
+			},
+		};
+		if tried == Some(addr) {
+			continue;
+		}
+		match attempt(addr, false).await {
+			Ok(res) => return Ok(res),
+			Err(e @ Error::IdentityLevel(_)) | Err(e @ Error::ConnectTs(_)) => {
+				// Either increase identity level or the server refused us
+				return Err(e);
+			}
+			Err(error) => {
+				info!(%error, "Connecting failed, trying next address");
+				errors.push(error);
+			}
+		}
 	}
 }
 
@@ -408,8 +573,10 @@ pub struct Connection {
 	/// When the connection that is up was made, and the reconnect step it got through at
 	/// (`None` for the first connect).
 	connected: Option<(Instant, Option<usize>)>,
-	/// When the reconnect that is waiting sends its first packet.
+	/// When the reconnect that is waiting sends its first packet, or the one under way did.
 	retry_at: Option<Instant>,
+	/// Where the server was when we last connected, and its identity.
+	known: Option<(SocketAddr, UidBuf)>,
 }
 
 struct ConnectedConnection {
@@ -430,7 +597,8 @@ enum ConnectionState {
 	/// The future that resolves to a connection, and the reconnect step if this is a reconnect.
 	///
 	/// With `None`, the connection aborts on error. With `Some(step)`, a failed attempt is tried
-	/// again after the next delay in [`RECONNECT_DELAYS`].
+	/// again after the next delay in [`RECONNECT_DELAYS`]. A first connect has a step as well
+	/// with [`ConnectOptions::keep_trying`].
 	Connecting(
 		future::BoxFuture<'static, Result<(client::Client, data::Connection)>>,
 		Option<usize>,
@@ -542,6 +710,8 @@ impl Connection {
 			log_commands: false,
 			log_packets: false,
 			log_udp_packets: false,
+			keep_trying: false,
+			on_socket: None,
 		}
 	}
 
@@ -595,9 +765,10 @@ impl Connection {
 	}
 
 	/// Connect to a server after `delay`: a reconnect waits, so it does not spam packets while the
-	/// internet or the server is down.
+	/// internet or the server is down. `known` is where the server was before.
 	async fn connect(
 		options: ConnectOptions,
+		known: Option<(SocketAddr, UidBuf)>,
 		delay: Duration,
 	) -> Result<(client::Client, data::Connection)> {
 		if !delay.is_zero() {
@@ -608,43 +779,36 @@ impl Connection {
 			ServerAddress::SocketAddr(a) => stream::once(future::ok(*a)).left_stream(),
 			ServerAddress::Other(s) => resolver::resolve(s.into()).right_stream(),
 		};
-		pin_utils::pin_mut!(resolved);
-		let mut resolved: Pin<_> = resolved;
-
-		let mut errors = Vec::new();
-		while let Some(addr) = resolved.next().await {
-			let addr = addr.map_err(|e| Error::ResolveAddress(Box::new(e)))?;
-			match Self::connect_to(&options, addr).await {
-				Ok(res) => return Ok(res),
-				Err(e @ Error::IdentityLevel(_)) | Err(e @ Error::ConnectTs(_)) => {
-					// Either increase identity level or the server refused us
-					return Err(e);
-				}
-				Err(error) => {
-					info!(%error, "Connecting failed, trying next address");
-					errors.push(error);
-				}
-			}
-		}
-		Err(Error::ConnectFailed { address: options.address.to_string(), errors })
+		let (known, uid) = match (&options.address, known) {
+			// There is nothing to look up.
+			(ServerAddress::SocketAddr(_), _) | (_, None) => (None, None),
+			(_, Some((addr, uid))) => (Some(addr), Some(uid)),
+		};
+		try_addresses(options.address.to_string(), known, resolved, |addr, known| {
+			Self::connect_to(&options, addr, uid.as_ref().filter(|_| known))
+		})
+		.await
 	}
 
+	/// `known` is the identity the server at this address must have, besides the one that
+	/// [`ConnectOptions::server`] asks for.
 	async fn connect_to(
 		options: &ConnectOptions,
 		addr: SocketAddr,
+		known: Option<&UidBuf>,
 	) -> Result<(client::Client, data::Connection)> {
 		let counter = options.identity.as_ref().unwrap().counter();
-		let socket = Box::new(
-			UdpSocket::bind(options.local_address.unwrap_or_else(|| {
-				if addr.is_ipv4() {
-					"0.0.0.0:0".parse().unwrap()
-				} else {
-					"[::]:0".parse().unwrap()
-				}
-			}))
-			.await
-			.map_err(Error::Io)?,
-		);
+		let socket = UdpSocket::bind(options.local_address.unwrap_or_else(|| {
+			if addr.is_ipv4() {
+				"0.0.0.0:0".parse().unwrap()
+			} else {
+				"[::]:0".parse().unwrap()
+			}
+		}))
+		.await
+		.map_err(Error::Io)?;
+		let _hooked = options.on_socket.and_then(|hook| hook(&socket, addr));
+		let socket = Box::new(HookedSocket { _hooked, socket });
 		let mut client =
 			client::Client::new(addr, socket, options.identity.as_ref().unwrap().key().clone());
 
@@ -660,7 +824,7 @@ impl Connection {
 		debug!(address = %addr, "Connecting");
 		client.connect().await.map_err(Error::Connect)?;
 
-		if let Some(server_uid) = &options.server {
+		for server_uid in options.server.iter().chain(known) {
 			let params = if let Some(r) = &client.params {
 				r
 			} else {
@@ -810,7 +974,7 @@ impl Connection {
 
 	/// Makes the attempt of reconnect step `step`, after `delay`.
 	fn schedule_reconnect(&mut self, step: usize, delay: Duration) {
-		let fut = Self::connect(self.options.clone(), delay);
+		let fut = Self::connect(self.options.clone(), self.known.clone(), delay);
 		self.state = ConnectionState::Connecting(Box::pin(fut.in_current_span()), Some(step));
 		self.retry_at = Some(Instant::now() + delay);
 	}
@@ -830,7 +994,7 @@ impl Connection {
 			.filter(|(at, _)| at.elapsed() < STABLE_CONNECTION)
 			.and_then(|(_, step)| step);
 		let step = first_reconnect_step(reason, previous);
-		let delay = reconnect_wait(step);
+		let delay = first_wait(reason, step);
 		self.schedule_reconnect(step, delay);
 		lost_items(&mut self.stream_items, reason, delay, could_send, could_receive);
 		delay
@@ -1112,7 +1276,8 @@ impl Connection {
 	/// Yields [`StreamItem::DisconnectedTemporarily`] with
 	/// [`TemporaryDisconnectReason::Requested`]. While a reconnect waits for its next attempt,
 	/// makes that attempt now instead and yields a [`StreamItem::NextReconnect`] with no delay.
-	/// Does nothing otherwise: during a first connect, or while an attempt is under way.
+	/// An attempt that is under way starts over the same way, unless it only just began.
+	/// Does nothing during a first connect without [`ConnectOptions::keep_trying`].
 	pub fn reconnect(&mut self) {
 		match &mut self.state {
 			ConnectionState::Connected { con, book } => {
@@ -1132,10 +1297,10 @@ impl Connection {
 				info!(retry_in = ?delay, "Reconnecting on request");
 			}
 			ConnectionState::Connecting(_, Some(step))
-				if self.retry_at.is_some_and(|at| at > Instant::now()) =>
+				if self.retry_at.is_none_or(|at| can_start_over(at, Instant::now())) =>
 			{
 				let step = *step;
-				info!("Reconnecting now instead of after the wait");
+				info!("Reconnecting now instead of waiting on");
 				self.schedule_reconnect(step, Duration::ZERO);
 				self.stream_items.push_back(Ok(StreamItem::NextReconnect {
 					delay: Duration::ZERO,
@@ -1258,9 +1423,26 @@ impl Connection {
 		}
 	}
 
-	/// How long ago the server last sent anything. It answers a ping every second, so a few
+	/// Where the server is, or was when we last connected.
+	pub fn get_server_address(&self) -> Option<SocketAddr> {
+		self.known.as_ref().map(|(addr, _)| *addr)
+	}
+
+	/// We entered `channel` with this password: use it when we come back there after a lost
+	/// connection. It is forgotten when we leave the channel.
+	pub fn remember_channel_password<S: Into<Cow<'static, str>>>(
+		&mut self,
+		channel: ChannelId,
+		password: S,
+	) {
+		self.options.channel = Some(format!("/{}", channel.0).into());
+		self.options.channel_password = Some(password.into());
+	}
+
+	/// How long ago the server last answered something. It answers a ping every second, so a few
 	/// seconds of silence mean packets are not getting through, well before the connection
-	/// times out.
+	/// times out. Voice and events it sends in the meantime don't count: they can still arrive
+	/// while nothing of ours does.
 	///
 	/// # Error
 	/// Returns an error if currently not connected.
@@ -1376,7 +1558,7 @@ impl Connection {
 				}
 				Poll::Ready(Err(e)) => {
 					if let Some(step) = *reconnect {
-						if retry_reconnect(&e) {
+						if retry_reconnect(&e) && (self.known.is_some() || !turned_away(&e)) {
 							let next = next_reconnect_step(step);
 							let delay = reconnect_wait(next);
 							// A warning, as the drop was, so the app's log has the server's own
@@ -1395,6 +1577,9 @@ impl Connection {
 				Poll::Ready(Ok((client, book))) => {
 					self.connected = Some((Instant::now(), *reconnect));
 					self.retry_at = None;
+					self.known = client.params.as_ref().map(|params| {
+						(client.address, UidBuf(params.public_key.get_uid_no_base64()))
+					});
 					let con = ConnectedConnection {
 						client,
 						cur_return_code: 0,
@@ -1431,7 +1616,8 @@ impl Connection {
 					Poll::Ready(Ok(identity)) => {
 						let reconnect = *reconnect;
 						self.options.identity = Some(identity);
-						let fut = Self::connect(self.options.clone(), Duration::ZERO);
+						let fut =
+							Self::connect(self.options.clone(), self.known.clone(), Duration::ZERO);
 						self.state =
 							ConnectionState::Connecting(Box::pin(fut.in_current_span()), reconnect);
 						Poll::Ready(Some(Ok(StreamItem::IdentityLevelIncreased)))
@@ -1899,7 +2085,7 @@ impl ConnectedConnection {
 			// Save channel switches in options
 			for msg in msg.iter() {
 				if msg.client_id == book.own_client && msg.target_channel_id.0 != 0 {
-					options.channel = Some(format!("/{}", msg.target_channel_id.0).into());
+					options.move_to(msg.target_channel_id);
 					break;
 				}
 			}
@@ -2019,9 +2205,20 @@ pub struct ConnectOptions {
 	log_commands: bool,
 	log_packets: bool,
 	log_udp_packets: bool,
+	keep_trying: bool,
+	on_socket: Option<SocketHook>,
 }
 
 impl ConnectOptions {
+	/// We are in this channel now. The password belonged to the one we came from.
+	fn move_to(&mut self, channel: ChannelId) {
+		let channel = format!("/{}", channel.0);
+		if self.channel.as_deref() != Some(channel.as_str()) {
+			self.channel_password = None;
+		}
+		self.channel = Some(channel.into());
+	}
+
 	/// Start creating the configuration of a new connection.
 	///
 	/// # Arguments
@@ -2085,15 +2282,17 @@ impl ConnectOptions {
 		}));
 
 		// Try all addresses
-		let fut = Connection::connect(self.clone(), Duration::ZERO);
+		let fut = Connection::connect(self.clone(), None, Duration::ZERO);
+		let step = self.keep_trying.then_some(0);
 
 		Ok(Connection {
-			state: ConnectionState::Connecting(Box::pin(fut.in_current_span()), None),
+			state: ConnectionState::Connecting(Box::pin(fut.in_current_span()), step),
 			span: span.exit(),
 			options: self,
 			stream_items,
 			connected: None,
-			retry_at: None,
+			retry_at: Some(Instant::now()),
+			known: None,
 		})
 	}
 
@@ -2326,6 +2525,25 @@ impl ConnectOptions {
 	#[inline]
 	pub fn log_udp_packets(mut self, log_udp_packets: bool) -> Self {
 		self.log_udp_packets = log_udp_packets;
+		self
+	}
+
+	/// Whether a first connect that fails is tried again like a reconnect, with the same waits
+	/// and a [`StreamItem::NextReconnect`] each time. A server that turns us away on purpose
+	/// still ends it.
+	///
+	/// # Default
+	/// `false`
+	#[inline]
+	pub fn keep_trying(mut self, keep_trying: bool) -> Self {
+		self.keep_trying = keep_trying;
+		self
+	}
+
+	/// Called with each new socket before anything is sent on it.
+	#[inline]
+	pub fn on_socket(mut self, hook: SocketHook) -> Self {
+		self.on_socket = Some(hook);
 		self
 	}
 

@@ -13,21 +13,28 @@ Problems show as notice cards stacked under the title bar (`apps/desktop/src/ui/
 
 ## Lost connections
 
-A connection that drops keeps its window: the last known channels and chat stay, dimmed, under one strip that says Connection lost, why (the server shut down, is restarting, isn't answering, is full; the network or the server's address is unreachable), and when it is tried next, with Try Now and Disconnect. The drop plays its sound once and adds one line to the server log; the attempts after it add no card, sound or line, and Reconnected says when one gets through. Mute and deafen changes made meanwhile apply once it's back.
+A connection that drops keeps its window: the last known channels and chat stay, dimmed, under one strip that says Connection lost, why (the server shut down, is restarting, isn't answering, is full; the network changed, or it or the server's address is unreachable), and when it is tried next, with Try Now and Disconnect. The drop plays its sound once and adds one line to the server log; the attempts after it add no card, sound or line, and Reconnected says when one gets through. Mute and deafen changes made meanwhile apply once it's back.
 
 The protocol library schedules the attempts on its own (`vendor/tsclientlib`, `RECONNECT_DELAYS`), for as long as it takes:
 
-- After a server shutdown or a server that stopped answering, the first try waits 10 s, then 10, 10, 15, 20, 30 and 45 s, then once a minute. After the network refused a packet it starts at 1 s.
+- The waits are 1, 2, 5, 10, 10, 10 and 15 s, then 15 s each time. A server that said it shuts down is given 10 s before the first try; after 30 s without an answer, or once the network refused a packet, it starts at 1 s.
 - Each wait is up to a quarter longer at random, so everyone a restart dropped doesn't come back in the same second.
 - A connection that drops again within a minute of coming back carries on up the ladder instead of starting over.
 - A server that answers it is starting, stopping or full is asked again later. A wrong password, a ban or a server whose identity changed ends it with the usual card, since asking again can't help.
-- Try Now skips the wait. Reconnect Now, in the Connection unstable band, drops a connection that has gone quiet and tries a new one after a second, with nothing to explain on the strip but "Reconnecting…".
+- Try Now skips the wait, or starts an attempt over that has been under way for a second. Reconnect Now, in the Connection unstable band, drops a connection that has gone quiet and tries a new one at once, with nothing to explain on the strip but "Reconnecting…".
+- An attempt tries the address the server had last time at once, while the name is looked up beside it, and checks that the same server answers there. The steps of the lookup run side by side and get 5 s each, so a name server that doesn't answer holds up nothing.
+- You come back to the channel you were in, one with a password included. The password is kept in memory for as long as you stay there, and never logged.
+- Until the server notices that the old connection is gone it puts a number behind your name. The client asks for the name itself again once it is free.
 
-Only a connection that was up retries indefinitely. A first connect that gets nowhere still gives up after 40 seconds with a card.
+A new network, a VPN going up or down, or the computer waking from sleep ends a connection without either side being told. `apps/desktop/src/network.rs` compares the address packets to the server leave from twice a second. When another one has held for half a second and the server has answered nothing for two, or two seconds after waking without an answer, the client connects anew instead of waiting out the 30 s. While it waits between attempts, a network that comes back starts the next one at once. "No answer" means just that: voice that still arrives doesn't count, only answers to what the client sends.
+
+Connecting by hand gives up after 40 seconds with a card. A server that connects by itself, at sign-in or after an update's restart, keeps trying like a dropped one, since the internet may not be up yet and nobody may be there to press Connect: its place says why it isn't there yet and when it is tried next, with Try Now and Cancel. A server that turns it away (a wrong password, a ban, an identity it doesn't take) still ends it.
 
 ## Audio buffer glitches
 
 CPAL's `ErrorKind::Xrun` reports a buffer underrun/overrun while the audio stream continues. On Windows, WASAPI emits it for a capture-buffer discontinuity. Input and output callbacks keep `Xrun` out of the fatal-error queue, so a glitch does not stop the voice session or local microphone test with **Audio unavailable**. Repeated glitches cannot fill that queue or crowd out a later device failure. Device removal, stream invalidation, permission errors and other failures still use the existing stop/error path. This prevents a recoverable glitch from disconnecting the session; it does not eliminate audio dropouts caused by device or scheduling delays. See [CPAL's error categories](https://docs.rs/cpal/0.18.2/cpal/enum.ErrorKind.html#variant.Xrun).
+
+A panic on the audio thread is treated like a lost device: every connection stays up, voices and streams start over, and the devices open again, at once after a minute of running well, otherwise after 1.5 s and then up to 15 s apart. The log has the panic (`flexspeak::crash`) and `Audio panicked; starting it over`.
 
 Screen-sharing capture and publishing errors use their own notice source. Stopping capture does not wait for a server acknowledgement. Publishing commands use the same scheduler; a late start notification after cancellation is taken down instead of restarting capture.
 
@@ -38,7 +45,7 @@ Screen-sharing capture and publishing errors use their own notice source. Stoppi
 - At most 64 queued/in-flight commands, with eight slots reserved for controls, joining and subscription. At most eight are in flight.
 - Initially at least 250 ms between control commands. Interactive commands precede stream signaling, which precedes optional statistics/discovery/publisher metadata.
 - Optional producers share one slot, send at most once per second, and wait for a quiet second after other commands. Existing per-client refresh intervals also apply.
-- Mute/deafen changes apply to local protection immediately after delivery to the audio worker. A 150 ms coalescing window combines rapid toggles into the latest desired state. Only one combined audio-state command is outstanding; unsent obsolete updates are cancelled.
+- Mute/deafen changes apply to local protection immediately after delivery to the audio worker. The first change goes to the server at once, ahead of the 250 ms pace; that is allowed once a second, so pressing the button over and over can't look like flooding. A change that follows within 150 ms waits until no more do, and only the latest desired state is sent. Only one combined audio-state command is outstanding; unsent obsolete updates are cancelled. One left unanswered for ten seconds is sent again.
 - The UI keeps local choices and acknowledged server state separate, showing pending/unconfirmed server updates when they differ. Unmuted microphone transmission requires acknowledgement of the current unmuted/undeafened state as well as the protocol's permission check. Muting is never delayed by the scheduler.
 - Acknowledgement tracking records only the operation kind. Raw commands, channel passwords, SDP and ICE data are not logged.
 

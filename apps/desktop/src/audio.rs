@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::audio_processing::{self, Processor, Timed, callback_time, sample_time};
+use crate::audio_processing::{self, Processed, Processor, Timed, callback_time, sample_time};
 use crate::profiler::{self, Category};
 use anyhow::{Context, Result, bail};
 use audiopus::{
@@ -42,15 +42,17 @@ struct Capture {
     discontinuity: Arc<Discontinuity>,
 }
 
-/// What cut the microphone audio. The device callbacks set it and the worker takes it, then
-/// drops what was queued and starts over.
+/// What cut the microphone audio, or the played audio echo cancellation compares it with. The
+/// device callbacks set it and the worker takes it.
 #[derive(Default)]
 struct Discontinuity(AtomicU8);
 
 impl Discontinuity {
-    /// The microphone queue was full: the worker hadn't taken its audio for a quarter second.
+    /// The microphone queue was full: the worker hadn't taken its audio for a quarter second,
+    /// which is too old to send by now. What is queued is dropped and the utterance ends.
     const PILED_UP: u8 = 1;
-    /// The system lost microphone audio before it reached the app (a capture xrun).
+    /// The system lost microphone audio before it reached the app (a capture xrun), usually
+    /// 10 ms. The utterance goes on across it, joined smoothly ([`Join`]).
     const MIC_GLITCH: u8 = 2;
     /// Playback ran dry or late in the system (a playback xrun), which puts echo cancellation
     /// out of step with the microphone.
@@ -444,6 +446,9 @@ pub struct AudioEngine {
     /// second while they keep coming.
     gaps: Gaps,
     gaps_logged: Option<Instant>,
+    /// The id of the microphone this runs on, and when its gain was last remembered.
+    microphone: String,
+    gain_noted: Option<Instant>,
     /// Catches a phone stopping the streams without saying so.
     #[cfg(target_os = "ios")]
     watchdog: Watchdog,
@@ -456,16 +461,24 @@ pub struct AudioEngine {
     input_at: Option<Instant>,
     input_rate: RateConverter,
     output_rate: RateConverter,
-    pcm: VecDeque<f32>,
+    pcm: Processed,
     monitor: VecDeque<f32>,
     /// Notification sounds still to play, mixed over voice even while deafened.
     chimes: Chimes,
     encoder: Encoder,
     pub codec: CodecType,
+    /// The channel's voice quality, 0 to 10.
+    quality: usize,
+    recovery: Recovery,
+    /// Whether the encoder is set to send recovery data.
+    pub recovering: bool,
     output_target: usize,
     pub description: String,
     /// Voice levels since the hub last read them.
     pub levels: crate::voice_levels::EngineLevels,
+    /// Listens for you talking while nothing is sent, while the window wants to know.
+    muted_talk: Option<crate::transmission::MutedTalk>,
+    talked: bool,
 }
 
 impl AudioEngine {
@@ -483,7 +496,8 @@ impl AudioEngine {
             config(&input_device, true).context("No usable microphone configuration")?;
         let output_config =
             config(&output_device, false).context("No usable playback configuration")?;
-        let processor = Processor::new(processing)?;
+        let gain_db = audio_processing::GAINS.start(&input.id);
+        let processor = Processor::starting_at(processing, gain_db)?;
         tracing::info!(
             input = input.name.as_str(),
             input_rate = input_config.sample_rate(),
@@ -494,6 +508,7 @@ impl AudioEngine {
             output_channels = output_config.channels(),
             output_format = ?output_config.sample_format(),
             ?processing,
+            gain_db = processing.automatic_gain.then_some(gain_db),
             ?transmission,
             "audio devices opening"
         );
@@ -574,6 +589,7 @@ impl AudioEngine {
         output_stream.play()?;
         input_stream.play()?;
         Self::assemble(
+            input.id.clone(),
             Some((input_stream, output_stream)),
             capture,
             playback,
@@ -595,6 +611,7 @@ impl AudioEngine {
     pub fn without_devices(transmission: crate::transmission::Settings) -> Result<Self> {
         let discontinuity = Arc::new(Discontinuity::default());
         Self::assemble(
+            String::new(),
             None,
             Arc::new(Capture {
                 samples: ArrayQueue::new(RATE / 4),
@@ -618,6 +635,7 @@ impl AudioEngine {
 
     #[allow(clippy::too_many_arguments)]
     fn assemble(
+        microphone: String,
         streams: Option<(Stream, Stream)>,
         capture: Arc<Capture>,
         playback: Arc<ArrayQueue<[f32; 2]>>,
@@ -649,6 +667,8 @@ impl AudioEngine {
             sending: false,
             gaps: Gaps::default(),
             gaps_logged: None,
+            microphone,
+            gain_noted: None,
             #[cfg(target_os = "ios")]
             watchdog: Watchdog::new(callbacks(), Instant::now()),
             ticked: None,
@@ -659,14 +679,19 @@ impl AudioEngine {
             input_at: None,
             input_rate,
             output_rate,
-            pcm: VecDeque::new(),
+            pcm: Processed::default(),
             monitor: VecDeque::new(),
             chimes: Chimes::default(),
             encoder,
             codec: CodecType::OpusVoice,
+            quality: 7,
+            recovery: Recovery::default(),
+            recovering: false,
             output_target,
             description,
             levels: Default::default(),
+            muted_talk: None,
+            talked: false,
         })
     }
 
@@ -694,7 +719,7 @@ impl AudioEngine {
         Ok(())
     }
 
-    /// Drops what was on its way to the encoder, so an utterance never spans a gap.
+    /// Ends the utterance and drops what was on its way to the encoder.
     fn reset_sending(&mut self) -> Result<()> {
         self.packet_boundary.end();
         self.pcm.clear();
@@ -704,17 +729,17 @@ impl AudioEngine {
         Ok(())
     }
 
-    /// Empties the microphone pipeline after a gap in the device audio. `fresh` also rebuilds
-    /// the processor, which takes long enough to make playback wait: only a change of server
-    /// needs that. A dropped device buffer keeps the one that has already adapted to the room.
-    fn reset_capture(&mut self, fresh: bool) -> Result<()> {
+    /// Empties the microphone pipeline: the worker fell too far behind it, or what comes now is
+    /// for another `listener`, who must hear nothing said before. The processor stays either
+    /// way, with what it has learned about the room and the voice.
+    fn reset_capture(&mut self, listener: bool) -> Result<()> {
         self.capture.clear(true);
         self.input_rate.reset();
         self.input_clock = ResampleClock::default();
         self.input_len = 0;
         self.input_at = None;
-        if fresh {
-            self.processor.reset()?;
+        if listener {
+            self.processor.forget();
         } else {
             self.processor.clear();
         }
@@ -737,16 +762,56 @@ impl AudioEngine {
                 "This prototype supports Opus channels only. Select an Opus Voice or Opus Music channel."
             ),
         };
-        self.encoder
-            .set_application(if codec == CodecType::OpusMusic {
-                Application::Audio
-            } else {
-                Application::Voip
-            })?;
+        let application = if codec == CodecType::OpusMusic {
+            Application::Audio
+        } else {
+            Application::Voip
+        };
+        if self.encoder.application()? != application {
+            // Opus takes another application only before its first frame, so what was being said
+            // ends here and goes on as a new utterance.
+            self.packet_boundary.end();
+            self.encoder.reset_state()?;
+            self.encoder.set_application(application)?;
+        }
         self.encoder.set_bitrate(Bitrate::BitsPerSecond(bitrate))?;
         self.codec = codec;
+        self.quality = quality;
         tracing::info!(?codec, quality, bitrate, "voice codec");
+        self.set_recovery()
+    }
+
+    /// Takes how much of your voice the server says it is losing, in percent, when it says so.
+    pub fn set_loss(&mut self, percent: Option<f32>, now: Instant) -> Result<()> {
+        self.recovery.update(percent, now);
+        self.set_recovery()
+    }
+
+    /// Turns the encoder's recovery data on or off, where the codec carries it at all.
+    fn set_recovery(&mut self) -> Result<()> {
+        let wanted = self.recovery.on
+            && self.codec == CodecType::OpusVoice
+            && self.quality >= Recovery::QUALITY;
+        if wanted != std::mem::replace(&mut self.recovering, wanted) {
+            self.encoder.set_inband_fec(wanted)?;
+            self.encoder
+                .set_packet_loss_perc(if wanted { Recovery::EXPECTED } else { 0 })?;
+            tracing::info!(on = wanted, "voice recovery data");
+        }
         Ok(())
+    }
+
+    /// Remembers every few seconds what automatic gain has settled at, for the next time this
+    /// microphone opens.
+    fn note_gain(&mut self, now: Instant) {
+        const EVERY: Duration = Duration::from_secs(5);
+        let noted = self.gain_noted.get_or_insert(now);
+        if now.saturating_duration_since(*noted) >= EVERY {
+            *noted = now;
+            if let Some(db) = self.processor.settled_gain() {
+                audio_processing::GAINS.note(&self.microphone, db);
+            }
+        }
     }
 
     /// Ends any utterance in progress and clears the microphone pipeline, so nothing spoken to
@@ -799,10 +864,23 @@ impl AudioEngine {
                 .is_some_and(|at| at.elapsed() < Duration::from_millis(100))
     }
 
+    /// Whether to listen for you talking while nothing is sent.
+    pub fn listen_while_muted(&mut self, on: bool) {
+        if on != self.muted_talk.is_some() {
+            self.muted_talk = on.then(Default::default);
+            self.talked = false;
+        }
+    }
+
+    /// Whether you talked with nothing being sent, since this was last asked.
+    pub fn talked_while_muted(&mut self) -> bool {
+        std::mem::take(&mut self.talked)
+    }
+
     pub fn buffer_bytes(&self) -> usize {
         self.capture.samples.capacity() * std::mem::size_of::<(u64, Timed<f32>)>()
             + self.playback.capacity() * std::mem::size_of::<[f32; 2]>()
-            + (self.pcm.capacity() + self.monitor.capacity()) * std::mem::size_of::<f32>()
+            + (self.pcm.samples.capacity() + self.monitor.capacity()) * std::mem::size_of::<f32>()
             + self.input_rate.buffer_bytes()
             + self.output_rate.buffer_bytes()
             + self.voice_gate.buffer_bytes()
@@ -844,12 +922,19 @@ impl AudioEngine {
                 playback_glitches = gaps.playback_glitches,
                 echo_piled_up = gaps.echo_piled_up,
                 away_ms = gaps.away.as_millis() as u64,
-                "Microphone audio had a gap; dropped what was queued and started over"
+                "Microphone audio had a gap"
             );
         }
-        if causes != 0 {
+        if causes & Discontinuity::PILED_UP != 0 {
             self.reset_capture(false)?;
+        } else if causes != 0
+            && let Some(reference) = &mut self.reference
+        {
+            // Echo cancellation finds the delay again by itself. The voice goes on.
+            reference.reset();
+            self.processor.realign();
         }
+        self.note_gain(now);
         if let Some(reference) = &mut self.reference {
             reference.process(&mut self.processor)?;
         }
@@ -879,6 +964,9 @@ impl AudioEngine {
                 delay,
             );
             self.input_len = 0;
+            if let Some(talk) = self.muted_talk.as_mut().filter(|_| !self.sending) {
+                self.talked |= talk.hear(&samples[0][..count]);
+            }
             let taps = (self.levels.on && self.sending).then_some(&mut self.levels.mic);
             self.processor
                 .capture(&samples[0][..count], at, &mut self.pcm, taps)?;
@@ -893,12 +981,8 @@ impl AudioEngine {
             // Processed and dropped: nothing is sent while muted.
             self.pcm.clear();
         }
-        while self.pcm.len() >= FRAME {
-            let mut frame = [0.0; FRAME];
-            for sample in &mut frame {
-                *sample = self.pcm.pop_front().unwrap_or_default();
-            }
-            self.voice_gate.process(frame)?;
+        while let Some((frame, speech)) = self.pcm.frame::<FRAME>() {
+            self.voice_gate.process(frame, speech)?;
             self.last_frame = Some(Instant::now());
             while let Some(frame) = self.voice_gate.pop() {
                 if self.levels.on {
@@ -957,6 +1041,13 @@ impl AudioEngine {
                 if self.levels.on {
                     self.levels.output.add(&stereo);
                 }
+                // Quieter than -40 dB, as an open microphone in a quiet room is, it wouldn't come
+                // back in through yours loud enough to matter.
+                if let Some(talk) = &mut self.muted_talk
+                    && stereo.iter().any(|sample| sample.abs() > 0.01)
+                {
+                    talk.others_heard();
+                }
             }
             for (i, frame) in stereo.as_chunks::<2>().0.iter().enumerate() {
                 self.output_rate.input[0][i] = frame[0];
@@ -983,6 +1074,41 @@ impl AudioEngine {
 
     pub fn drain_playback(&self) -> Vec<[f32; 2]> {
         std::iter::from_fn(|| self.playback.pop()).collect()
+    }
+}
+
+/// Whether your voice carries recovery data: with each packet a rougher copy of the one before,
+/// which a listener plays when that one was lost. It takes its share of the same bitrate, so it
+/// is on only while the server reports packets of yours missing.
+#[derive(Debug, Default)]
+struct Recovery {
+    on: bool,
+    /// Since when the loss has been back under `LOSS`.
+    clean_since: Option<Instant>,
+}
+
+impl Recovery {
+    /// The outgoing loss that turns it on, in percent.
+    const LOSS: f32 = 1.0;
+    const CLEAN: Duration = Duration::from_secs(60);
+    /// The loss Opus is told to expect, in percent. With less it leaves the copies out at most
+    /// of the bitrates TeamSpeak's qualities stand for.
+    const EXPECTED: u8 = 10;
+    /// Below this quality Opus has no room for the copies, or dulls the voice to make some.
+    const QUALITY: usize = 6;
+
+    fn update(&mut self, loss: Option<f32>, now: Instant) {
+        // Nothing reported changes nothing.
+        let Some(loss) = loss else { return };
+        if loss > Self::LOSS {
+            self.on = true;
+            self.clean_since = None;
+        } else if self.on {
+            let since = *self.clean_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= Self::CLEAN {
+                *self = Self::default();
+            }
+        }
     }
 }
 
@@ -1323,6 +1449,158 @@ pub(crate) fn report_stream_error(error: cpal::Error, errors: &ArrayQueue<String
     }
 }
 
+/// Folds the microphone's channels into one. An audio interface offers its two inputs as left
+/// and right, and with a microphone on one of them the average would halve the voice and add
+/// the other input's noise. So a channel that stays far below the loudest is left out.
+///
+/// It runs in the device's callback: nothing here allocates once it is made.
+struct Downmix {
+    channels: Vec<Channel>,
+    /// How far a channel's share moves per sample: all the way in 50 ms.
+    step: f32,
+    rate: f32,
+    /// Seconds of sound measured so far, up to `SETTLED`.
+    heard: f32,
+}
+
+struct Channel {
+    /// How much of it goes into the mix, and how much should.
+    share: f32,
+    target: f32,
+    /// Its energy in the callback under way.
+    energy: f32,
+    /// Its loudest recent moment, as average power.
+    loudest: f32,
+    live: bool,
+}
+
+impl Downmix {
+    /// Sound to hear before leaving a channel out, in seconds.
+    const SETTLED: f32 = 1.0;
+    /// Quieter than this (-50 dBFS) is a pause, which tells nothing about where the voice is.
+    const PAUSE: f32 = 1e-5;
+    /// A channel is left out 20 dB under the loudest and taken back at 15 dB.
+    const LEAVE: f32 = 0.01;
+    const RETURN: f32 = 0.03;
+    /// How long a loud moment counts, in seconds of sound: far longer than a pause in speech,
+    /// so hum on an unused input can't pass for the voice meanwhile.
+    const MEMORY: f32 = 10.0;
+
+    fn new(channels: usize, rate: u32) -> Self {
+        let share = 1.0 / channels as f32;
+        Self {
+            channels: (0..channels)
+                .map(|_| Channel {
+                    share,
+                    target: share,
+                    energy: 0.0,
+                    loudest: 0.0,
+                    live: true,
+                })
+                .collect(),
+            step: 1.0 / (rate as f32 * 0.05),
+            rate: rate as f32,
+            heard: 0.0,
+        }
+    }
+
+    fn mix(&mut self, frame: impl Iterator<Item = f32>) -> f32 {
+        let mut mono = 0.0;
+        for (channel, sample) in self.channels.iter_mut().zip(frame) {
+            mono += sample * channel.share;
+            channel.energy += sample * sample;
+            channel.share += (channel.target - channel.share).clamp(-self.step, self.step);
+        }
+        mono
+    }
+
+    /// Looks at the channels again after a callback of `frames`.
+    fn weigh(&mut self, frames: usize) {
+        if self.channels.len() < 2 || frames == 0 {
+            return;
+        }
+        let power = |channel: &Channel| channel.energy / frames as f32;
+        let sound = self.channels.iter().map(power).fold(0.0, f32::max) >= Self::PAUSE;
+        if sound {
+            let seconds = frames as f32 / self.rate;
+            let kept = (-seconds / Self::MEMORY).exp();
+            self.heard = (self.heard + seconds).min(Self::SETTLED);
+            for channel in &mut self.channels {
+                channel.loudest = power(channel).max(channel.loudest * kept);
+            }
+        }
+        for channel in &mut self.channels {
+            channel.energy = 0.0;
+        }
+        if !sound || self.heard < Self::SETTLED {
+            return;
+        }
+        let loudest = self.channels.iter().map(|c| c.loudest).fold(0.0, f32::max);
+        for channel in &mut self.channels {
+            let least = if channel.live {
+                Self::LEAVE
+            } else {
+                Self::RETURN
+            };
+            channel.live = channel.loudest >= loudest * least;
+        }
+        let live = self.channels.iter().filter(|channel| channel.live).count();
+        for channel in &mut self.channels {
+            channel.target = if channel.live { 1.0 / live as f32 } else { 0.0 };
+        }
+    }
+}
+
+/// Carries the microphone's sound across a hole in it. Cut straight to what comes after, the
+/// wave jumps, which clicks; so it goes on from where it was and slides over within 5 ms.
+struct Join {
+    last: f32,
+    offset: f32,
+    decay: f32,
+}
+
+impl Join {
+    fn new(rate: u32) -> Self {
+        Self {
+            last: 0.0,
+            offset: 0.0,
+            // Down 60 dB over those samples.
+            decay: 0.001_f32.powf(1.0 / (rate as f32 * 0.005)),
+        }
+    }
+
+    /// The next sample; `cut` when the system lost some before it.
+    fn next(&mut self, sample: f32, cut: bool) -> f32 {
+        let jump = self.last - sample;
+        // A device may hand over something that is no number, which must not stay.
+        if cut && jump.is_finite() {
+            self.offset = jump;
+        }
+        self.last = sample + self.offset;
+        self.offset *= self.decay;
+        if self.offset.abs() < 1e-6 {
+            self.offset = 0.0;
+        }
+        self.last
+    }
+}
+
+/// Raises a device callback's thread as the hub's own is, once, from inside the callback: CPAL
+/// leaves it at normal priority, where a busy computer holds it up. Not being allowed to
+/// changes nothing else.
+#[cfg(windows)]
+#[derive(Default)]
+struct Raised(bool);
+
+#[cfg(windows)]
+impl Raised {
+    fn once(&mut self) {
+        if !std::mem::replace(&mut self.0, true) {
+            crate::hub::prioritize_audio_thread();
+        }
+    }
+}
+
 fn make_input<T>(
     device: &Device,
     config: &SupportedStreamConfig,
@@ -1337,9 +1615,18 @@ where
     let channels = config.channels() as usize;
     let rate = config.sample_rate();
     let failure = capture.discontinuity.clone();
+    let mut downmix = Downmix::new(channels, rate);
+    let mut join = Join::new(rate);
+    // CPAL reports lost audio right before the buffer that follows it.
+    let lost = Arc::new(AtomicBool::new(false));
+    let cut = lost.clone();
+    #[cfg(windows)]
+    let mut raised = Raised::default();
     Ok(device.build_input_stream(
         config.config(),
         move |data: &[T], info| {
+            #[cfg(windows)]
+            raised.once();
             let _trace = profiler::scope(Category::AudioCallbacks, "audio.capture_callback");
             #[cfg(target_os = "ios")]
             CALLBACKS[0].fetch_add(1, Ordering::Relaxed);
@@ -1354,9 +1641,10 @@ where
                 None
             };
             let mut peak = 0.0_f32;
+            let mut cut = cut.swap(false, Ordering::Relaxed);
             for (index, frame) in data.chunks_exact(channels).enumerate() {
-                let mono =
-                    frame.iter().map(|&v| f32::from_sample(v)).sum::<f32>() / channels as f32;
+                let mono = downmix.mix(frame.iter().map(|&v| f32::from_sample(v)));
+                let mono = join.next(mono, std::mem::take(&mut cut));
                 peak = peak.max(mono.abs());
                 if capture
                     .samples
@@ -1373,6 +1661,7 @@ where
                     break;
                 }
             }
+            downmix.weigh(data.len() / channels);
             if capture.generation.load(Ordering::Acquire) == generation {
                 let level = if capture.sending.load(Ordering::Relaxed) {
                     peak
@@ -1384,6 +1673,7 @@ where
         },
         move |error| {
             if error.kind() == cpal::ErrorKind::Xrun {
+                lost.store(true, Ordering::Relaxed);
                 failure.set(Discontinuity::MIC_GLITCH);
             }
             report_stream_error(error, &errors);
@@ -1609,9 +1899,13 @@ where
     let mut flow = Flow::new(rate);
     // Smooth live volume changes over about 5 ms to avoid abrupt sample jumps.
     let gain_step = 1.0 / (config.sample_rate() as f32 * 0.005);
+    #[cfg(windows)]
+    let mut raised = Raised::default();
     Ok(device.build_output_stream(
         config.config(),
         move |data: &mut [T], info| {
+            #[cfg(windows)]
+            raised.once();
             let _trace = profiler::scope(Category::AudioCallbacks, "audio.playback_callback");
             let observed = reference.as_ref().map(|_| Instant::now());
             let gaps = flow.gaps;
@@ -2044,7 +2338,7 @@ mod tests {
         speak(&mut engine);
         assert!(engine.tick(false, |_| {})?.is_empty());
         assert!(engine.capture.samples.is_empty());
-        assert!(engine.pcm.is_empty());
+        assert!(engine.pcm.samples.is_empty());
         assert_eq!(engine.level(), 0.0);
         assert!(!engine.transmitting());
         assert_eq!(engine.levels.mic.captured.samples(), 0);
@@ -2085,6 +2379,209 @@ mod tests {
             assert!(engine.capture.samples.is_empty());
         }
         Ok(())
+    }
+
+    /// 100 ms of a tone into the microphone, and the packets it makes.
+    fn hum(engine: &mut AudioEngine) -> Result<Vec<Vec<u8>>> {
+        for i in 0..FRAME * 5 {
+            let at = i as f32 / RATE as f32;
+            engine.push_mic((at * 440.0 * std::f32::consts::TAU).sin() * 0.3);
+        }
+        engine.tick(false, |_| {})
+    }
+
+    #[test]
+    fn the_codec_changes_between_voice_and_music_while_you_speak() -> Result<()> {
+        let mut engine = AudioEngine::without_devices(crate::transmission::Settings::default())?;
+        engine.set_codec(CodecType::OpusVoice, 7)?;
+        engine.set_capture(true)?;
+        for codec in [CodecType::OpusMusic, CodecType::OpusVoice] {
+            let packets = hum(&mut engine)?;
+            assert!(packets.iter().any(|packet| !packet.is_empty()));
+            engine.set_codec(codec, 7)?;
+            assert_eq!(engine.codec, codec);
+            // What was being said ends, and goes on as a new utterance.
+            let packets = hum(&mut engine)?;
+            assert!(packets[0].is_empty(), "{packets:?}");
+            assert!(packets[1..].iter().all(|packet| !packet.is_empty()));
+        }
+        // Another quality of the same codec interrupts nothing.
+        engine.set_codec(CodecType::OpusVoice, 10)?;
+        let packets = hum(&mut engine)?;
+        assert!(packets.iter().all(|packet| !packet.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_data_goes_out_only_while_your_packets_get_lost() -> Result<()> {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut engine = AudioEngine::without_devices(crate::transmission::Settings::default())?;
+        engine.set_codec(CodecType::OpusVoice, 7)?;
+        let sent = |engine: &AudioEngine| {
+            let expected = engine.encoder.packet_loss_perc().unwrap();
+            assert_eq!(engine.encoder.inband_fec().unwrap(), expected > 0);
+            expected
+        };
+        for loss in [None, Some(0.0), Some(1.0)] {
+            engine.set_loss(loss, at(0))?;
+            assert_eq!(sent(&engine), 0);
+        }
+        engine.set_loss(Some(3.0), at(1))?;
+        assert_eq!(sent(&engine), 10);
+        // The figure going missing changes nothing, a clean minute does, and loss in between
+        // starts that minute over.
+        engine.set_loss(None, at(100))?;
+        engine.set_loss(Some(0.0), at(101))?;
+        engine.set_loss(Some(0.0), at(160))?;
+        assert_eq!(sent(&engine), 10);
+        engine.set_loss(Some(2.0), at(160))?;
+        engine.set_loss(Some(0.0), at(161))?;
+        engine.set_loss(Some(0.0), at(220))?;
+        assert_eq!(sent(&engine), 10);
+        // It would switch music to speech coding, and dull a low quality.
+        engine.set_codec(CodecType::OpusMusic, 7)?;
+        assert_eq!(sent(&engine), 0);
+        engine.set_codec(CodecType::OpusVoice, 5)?;
+        assert_eq!(sent(&engine), 0);
+        engine.set_codec(CodecType::OpusVoice, 6)?;
+        assert_eq!(sent(&engine), 10);
+        engine.set_loss(Some(0.0), at(221))?;
+        assert_eq!(sent(&engine), 0);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_lost_buffer_does_not_end_what_you_are_saying() -> Result<()> {
+        for echo_cancellation in [false, true] {
+            let mut engine =
+                AudioEngine::without_devices(crate::transmission::Settings::default())?;
+            engine.processor = Processor::new(audio_processing::Settings {
+                echo_cancellation,
+                automatic_gain: true,
+                ..audio_processing::Settings::default()
+            })?;
+            engine.reference = echo_cancellation
+                .then(|| Reference::new(RATE as u32))
+                .transpose()?;
+            engine.set_capture(true)?;
+            for at in [None, Some(Instant::now())] {
+                // With a time, echo cancellation is running; without, it still waits for that.
+                if let Some(reference) = engine.reference.as_ref().filter(|_| at.is_some()) {
+                    for _ in 0..RATE / 10 {
+                        let _ = reference.samples.push(Timed {
+                            value: [0.1; 2],
+                            at,
+                        });
+                    }
+                }
+                hum(&mut engine)?;
+            }
+            for (cause, ends) in [
+                (Discontinuity::MIC_GLITCH, false),
+                (Discontinuity::PLAYBACK_GLITCH, false),
+                (Discontinuity::ECHO_PILED_UP, false),
+                (Discontinuity::PILED_UP, true),
+            ] {
+                assert!(hum(&mut engine)?.iter().any(|packet| !packet.is_empty()));
+                engine.capture.discontinuity.set(cause);
+                let packets = hum(&mut engine)?;
+                assert_eq!(
+                    packets.iter().any(Vec::is_empty),
+                    ends,
+                    "echo {echo_cancellation}, cause {cause}: {packets:?}"
+                );
+                // What was queued is only dropped when it had piled up.
+                assert_eq!(packets.len() >= 5, !ends, "{packets:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_hole_in_the_microphone_audio_does_not_click() {
+        const CUT: usize = 1021;
+        let tone = |i: usize| (i as f32 / 48.0 * std::f32::consts::TAU).sin() * 0.5;
+        let mut join = Join::new(48_000);
+        // Half a turn is missing where the tone is at its peak.
+        let joined: Vec<f32> = (0..CUT)
+            .chain(CUT + 24..3000)
+            .scan(0, |before, i| {
+                let cut = i > *before + 1;
+                *before = i;
+                Some(join.next(tone(i), cut))
+            })
+            .collect();
+        let steepest = |samples: &[f32]| {
+            samples
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).abs())
+                .fold(0.0, f32::max)
+        };
+        assert!(
+            (tone(CUT + 24) - tone(CUT - 1)).abs() > 0.9,
+            "a jump without it"
+        );
+        assert!(steepest(&joined) < 0.1, "{}", steepest(&joined));
+        // Untouched before, and again 5 ms after.
+        assert_eq!(joined[..CUT], (0..CUT).map(tone).collect::<Vec<_>>());
+        assert!((joined[CUT + 240] - tone(CUT + 24 + 240)).abs() < 2e-3);
+        join.next(f32::NAN, false);
+        join.next(0.5, true);
+        assert_eq!(join.next(0.25, false), 0.25);
+    }
+
+    /// Plays two channels, each a steady level in dBFS, to a downmix in buffers of 10 ms and
+    /// returns how loud the last one of `seconds` came out.
+    fn mixed(downmix: &mut Downmix, seconds: f32, levels: [f32; 2]) -> f32 {
+        let [left, right] = levels.map(|db| 10.0_f32.powf(db / 20.0));
+        let mut last = 0.0;
+        for _ in 0..(seconds * 100.0) as usize {
+            for _ in 0..480 {
+                last = downmix.mix([left, right].into_iter());
+            }
+            downmix.weigh(480);
+        }
+        20.0 * last.log10()
+    }
+
+    #[test]
+    fn a_microphone_on_one_input_of_two_is_sent_at_its_own_level() {
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 0.2, "{a} dB, not {b}");
+        let mut downmix = Downmix::new(2, 48_000);
+        // Before anyone speaks both count, as far as anyone can tell.
+        near(mixed(&mut downmix, 5.0, [-70.0, -200.0]), -76.0);
+        near(mixed(&mut downmix, 0.5, [-20.0, -60.0]), -25.9);
+        // After a second of speech the other input is out, and it stays out in a pause, where
+        // its hum is the louder of the two.
+        near(mixed(&mut downmix, 1.0, [-20.0, -60.0]), -20.0);
+        near(mixed(&mut downmix, 5.0, [-80.0, -60.0]), -80.0);
+        near(mixed(&mut downmix, 0.1, [-20.0, -60.0]), -20.0);
+        // Someone on the second input counts again.
+        near(mixed(&mut downmix, 1.0, [-20.0, -20.0]), -20.0);
+        near(mixed(&mut downmix, 1.0, [-20.0, -30.0]), -23.6);
+
+        // A stereo microphone stays as it was, one voice nearer to one side.
+        let mut downmix = Downmix::new(2, 48_000);
+        near(mixed(&mut downmix, 3.0, [-20.0, -32.0]), -24.1);
+        // And the share moves without a step.
+        let mut downmix = Downmix::new(2, 48_000);
+        let mut before = 0.05;
+        for _ in 0..200 {
+            for _ in 0..480 {
+                let now = downmix.mix([0.1, 0.0].into_iter());
+                assert!((now - before).abs() < 1e-4);
+                before = now;
+            }
+            downmix.weigh(480);
+        }
+        assert!((before - 0.1).abs() < 1e-4);
+        // One channel is just that.
+        let mut single = Downmix::new(1, 48_000);
+        assert_eq!(single.mix([0.3].into_iter()), 0.3);
+        single.weigh(1);
+        assert_eq!(single.mix([0.3].into_iter()), 0.3);
     }
 
     #[test]
@@ -2209,7 +2706,7 @@ mod tests {
     #[test]
     fn microphone_gaps_are_logged_by_cause_at_most_once_a_second() -> Result<()> {
         let mut engine = AudioEngine::without_devices(crate::transmission::Settings::default())?;
-        // A gap a device callback reports is taken by the next tick, which starts over.
+        // A gap a device callback reports is taken by the next tick.
         engine.capture.discontinuity.set(Discontinuity::MIC_GLITCH);
         engine.tick(false, |_| {})?;
         assert_eq!(engine.capture.discontinuity.take(), 0);

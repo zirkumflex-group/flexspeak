@@ -240,6 +240,9 @@ class OpusBuildTests(unittest.TestCase):
             run.side_effect = lambda *args, **kwargs: (self.work / "install").mkdir(exist_ok=True)
             release.build_opus(env)
         self.assertEqual(env["OPUS_LIB_DIR"], str(self.work / "install"))
+        if run.called:
+            # The voice of someone whose packets get lost depends on it.
+            self.assertIn("-DOPUS_DEEP_PLC=ON", run.call_args_list[0].args)
         return run.call_count
 
     def test_cached_opus_build_is_reused_until_its_settings_change(self):
@@ -248,6 +251,14 @@ class OpusBuildTests(unittest.TestCase):
         stamp = self.work / "install/flexspeak-build.json"
         stamp.write_text(stamp.read_text(encoding="utf-8").replace(release.OPUS_VERSION, "0.0.0"), encoding="utf-8")
         self.assertEqual(self.build(), 3)
+
+    def test_a_program_with_another_opus_is_not_released(self):
+        program = self.work / "flexspeak"
+        program.write_bytes(b"\0libopus " + release.OPUS_VERSION.encode() + b"\0")
+        release.check_opus(program)
+        program.write_bytes(b"\0libopus unknown\0")
+        with self.assertRaisesRegex(ValueError, "Opus"):
+            release.check_opus(program)
 
 
 class PlatformSwitchTests(unittest.TestCase):

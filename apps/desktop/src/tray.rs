@@ -2,7 +2,8 @@
 //! one: a ring while your microphone is open that lights up while you talk, a struck
 //! microphone while muted and struck headphones while deafened. It follows the server on
 //! screen, the one your microphone goes to, and shows the app's badge when that one isn't
-//! connected. A click brings the window forward; the menu mutes, deafens, shows or quits.
+//! connected. A dot on it says that messages for you came in while the window was away, on
+//! whichever server. A click brings the window forward; the menu mutes, deafens, shows or quits.
 //!
 //! Windows uses Rune's own tray. macOS stays on the `tray-icon` crate: Rune's tray opens its
 //! menu on a secondary click there, where a menu bar item opens on any click. Linux has none
@@ -61,6 +62,8 @@ pub struct Status {
     pub server: String,
     pub muted: bool,
     pub deafened: bool,
+    /// Messages for you that came since the window was last in front.
+    pub unread: u32,
 }
 
 impl Status {
@@ -69,13 +72,24 @@ impl Status {
     }
 
     pub fn tooltip(&self) -> String {
+        let mut text = String::from("Flexspeak · ");
+        match self.unread {
+            0 => {}
+            1 => text.push_str("1 new message for you · "),
+            count => text.push_str(&format!("{} new messages for you · ", count.min(999))),
+        }
+        text.push_str(self.state.label());
         if self.connected() {
             // Windows keeps 127 characters of a tooltip.
-            let server: String = self.server.chars().take(80).collect();
-            format!("Flexspeak · {} · {server}", self.state.label())
-        } else {
-            "Flexspeak · Not connected".to_owned()
+            text.push_str(" · ");
+            text.extend(self.server.chars().take(60));
         }
+        text
+    }
+
+    /// The parts the icon shows.
+    fn icon(&self) -> (State, bool) {
+        (self.state, self.unread > 0)
     }
 }
 
@@ -89,11 +103,13 @@ pub enum Action {
 }
 
 /// Colours for the taskbar or menu bar behind the icon, not the app's theme: the default
-/// themes' status colours, the glyph as grey as the tree's.
+/// themes' status colours, the glyph as grey as the tree's, and the dot as private messages
+/// are in the chat.
 struct Ink {
     glyph: &'static str,
     good: &'static str,
     poor: &'static str,
+    unread: &'static str,
 }
 
 fn ink(dark: bool) -> Ink {
@@ -102,12 +118,14 @@ fn ink(dark: bool) -> Ink {
             glyph: "#c9c9cf",
             good: "#6fdc9a",
             poor: "#ff7a8a",
+            unread: "#d2a8ff",
         }
     } else {
         Ink {
             glyph: "#55555c",
             good: "#1c9354",
             poor: "#d43d55",
+            unread: "#8a3fd1",
         }
     }
 }
@@ -127,11 +145,19 @@ fn paint(icon: &rune::Icon, color: &str, weight: &str) -> String {
         )
 }
 
-/// The icon for `state` on a dark or light taskbar, as a 24 × 24 SVG.
-pub fn svg(state: State, dark: bool) -> String {
+/// The icon for `state` on a dark or light taskbar, as a 24 × 24 SVG, with a dot in the corner
+/// while something for you is `unread`.
+pub fn svg(state: State, dark: bool, unread: bool) -> String {
     let ink = ink(dark);
     let body = match state {
-        State::Offline => return include_str!("../assets/icon/flexspeak.svg").to_owned(),
+        State::Offline if !unread => {
+            return include_str!("../assets/icon/flexspeak.svg").to_owned();
+        }
+        // The badge is drawn 1024 units wide.
+        State::Offline => format!(
+            r#"<g transform="scale(0.0234375)">{}</g>"#,
+            include_str!("../assets/icon/flexspeak.svg")
+        ),
         State::Open => format!(
             r#"<circle cx="12" cy="12" r="6.6" fill="none" stroke="{}" stroke-width="2.6"/>"#,
             ink.glyph
@@ -148,17 +174,26 @@ pub fn svg(state: State, dark: bool) -> String {
                 + &paint(&icons::STRIKE, ink.poor, "2.9")
         }
     };
+    // The dot stands clear of the glyph, whatever colour the taskbar behind them is.
+    let body = if unread {
+        format!(
+            r#"<defs><mask id="clear" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24"><rect width="24" height="24" fill="white"/><circle cx="19" cy="5" r="6.3" fill="black"/></mask></defs><g mask="url(#clear)">{body}</g><circle cx="19" cy="5" r="4.7" fill="{}"/>"#,
+            ink.unread
+        )
+    } else {
+        body
+    };
     format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">{body}</svg>"#
     )
 }
 
 /// The icon as straight RGBA, `size` pixels square.
-pub fn pixels(state: State, dark: bool, size: u32) -> Vec<u8> {
+pub fn pixels((state, unread): (State, bool), dark: bool, size: u32) -> Vec<u8> {
     let size = size.max(1);
     let bytes = size as usize * size as usize * 4;
     let options = rune::SvgRasterOptions::new(size);
-    match rune::svg_rgba_with_options(svg(state, dark).as_bytes(), &options) {
+    match rune::svg_rgba_with_options(svg(state, dark, unread).as_bytes(), &options) {
         Ok((width, height, rgba)) if (width, height) == (size, size) => rgba,
         _ => vec![0; bytes],
     }
@@ -236,9 +271,9 @@ mod native {
         });
     }
 
-    fn icon(state: State, dark: bool) -> TrayIcon {
+    fn icon(shown: (State, bool), dark: bool) -> TrayIcon {
         let size = size();
-        TrayIcon::rgba(size, size, pixels(state, dark, size))
+        TrayIcon::rgba(size, size, pixels(shown, dark, size))
     }
 
     /// The notification area's icon size at the system's scale: 16 px at 100%, 32 at 200%.
@@ -318,7 +353,7 @@ mod native {
             actions: impl Fn(Action) + Send + Sync + 'static,
         ) -> Result<Self, String> {
             let dark = dark();
-            let spec = TraySpec::new("flexspeak", "Flexspeak", icon(status.state, dark))
+            let spec = TraySpec::new("flexspeak", "Flexspeak", icon(status.icon(), dark))
                 .tooltip(status.tooltip())
                 .menu(menu(&status));
             // Runs on the tray's own thread.
@@ -343,8 +378,8 @@ mod native {
                 self.checked_at = now;
                 dark = self::dark();
             }
-            if (status.state != self.shown.state || dark != self.dark)
-                && let Err(error) = self.tray.set_icon(icon(status.state, dark))
+            if (status.icon() != self.shown.icon() || dark != self.dark)
+                && let Err(error) = self.tray.set_icon(icon(status.icon(), dark))
             {
                 tracing::debug!("Tray icon not updated: {error}");
             }
@@ -418,9 +453,9 @@ mod native {
         });
     }
 
-    fn icon(state: State, dark: bool) -> Option<Icon> {
+    fn icon(shown: (State, bool), dark: bool) -> Option<Icon> {
         let size = size();
-        Icon::from_rgba(pixels(state, dark, size), size, size).ok()
+        Icon::from_rgba(pixels(shown, dark, size), size, size).ok()
     }
 
     /// The menu bar draws its icons 18 pt tall; two pixels a point for Retina screens.
@@ -476,7 +511,7 @@ mod native {
                 .with_tooltip(status.tooltip())
                 .with_menu(Box::new(menu))
                 .with_menu_on_left_click(true);
-            if let Some(icon) = icon(status.state, dark) {
+            if let Some(icon) = icon(status.icon(), dark) {
                 builder = builder.with_icon(icon);
             }
             let icon = builder.build().map_err(|error| error.to_string())?;
@@ -498,12 +533,12 @@ mod native {
                 self.checked_at = now;
                 dark = super::native::dark();
             }
-            if (status.state != self.shown.state || dark != self.dark)
-                && let Err(error) = self.icon.set_icon(icon(status.state, dark))
+            if (status.icon() != self.shown.icon() || dark != self.dark)
+                && let Err(error) = self.icon.set_icon(icon(status.icon(), dark))
             {
                 tracing::debug!("Tray icon not updated: {error}");
             }
-            if status.state != self.shown.state || status.server != self.shown.server {
+            if status.tooltip() != self.shown.tooltip() {
                 let _ = self.icon.set_tooltip(Some(status.tooltip()));
             }
             // A click ticks a check item by itself; set both to what's true every time.
@@ -525,9 +560,9 @@ mod tests {
     #[test]
     fn every_state_draws_something_opaque_at_tray_sizes() {
         for state in State::ALL {
-            for dark in [false, true] {
+            for (dark, unread) in [(false, false), (true, false), (false, true), (true, true)] {
                 for size in [16, 20, 24, 32, 36] {
-                    let rgba = pixels(state, dark, size);
+                    let rgba = pixels((state, unread), dark, size);
                     assert_eq!(rgba.len(), size as usize * size as usize * 4);
                     let opaque = rgba
                         .as_chunks::<4>()
@@ -543,7 +578,7 @@ mod tests {
 
     #[test]
     fn only_the_strike_is_red() {
-        let rgba = pixels(State::Muted, true, 32);
+        let rgba = pixels((State::Muted, false), true, 32);
         let red = rgba
             .as_chunks::<4>()
             .0
@@ -560,28 +595,54 @@ mod tests {
     }
 
     #[test]
+    fn a_dot_stands_in_the_corner_while_something_for_you_is_unread() {
+        let corner = |state, unread| {
+            let rgba = pixels((state, unread), true, 24);
+            let at = (5 * 24 + 18) * 4;
+            <[u8; 4]>::try_from(&rgba[at..at + 4]).unwrap()
+        };
+        for state in State::ALL {
+            let [r, g, b, a] = corner(state, true);
+            assert_eq!([r, g, b, a], [0xd2, 0xa8, 0xff, 0xff], "{state:?}");
+            assert_ne!(corner(state, false), [r, g, b, a], "{state:?}");
+        }
+    }
+
+    #[test]
     fn the_tooltip_names_the_state_and_server() {
-        let status = Status {
+        let mut status = Status {
             state: State::Muted,
             server: "ts.zirkumflex.io".into(),
             muted: true,
             deafened: false,
+            unread: 0,
         };
         assert_eq!(
             status.tooltip(),
             "Flexspeak · Microphone muted · ts.zirkumflex.io"
         );
+        status.unread = 1;
+        assert_eq!(
+            status.tooltip(),
+            "Flexspeak · 1 new message for you · Microphone muted · ts.zirkumflex.io"
+        );
+        status.unread = 5000;
+        status.server = "x".repeat(200);
+        assert!(status.tooltip().contains("999 new messages for you"));
+        assert!(status.tooltip().encode_utf16().count() <= 127);
         let offline = Status {
             state: State::Offline,
             server: String::new(),
             muted: true,
             deafened: false,
+            unread: 0,
         };
         assert_eq!(offline.tooltip(), "Flexspeak · Not connected");
     }
 
     /// `FLEXSPEAK_TRAY_SHEET=out.png cargo test tray_sheet -- --ignored` draws every state on
-    /// a light and a dark taskbar, at 16, 24 and 32 px and magnified, for a look at them.
+    /// a light and a dark taskbar, at 16, 24 and 32 px and magnified, without and with the
+    /// unread dot, for a look at them.
     #[test]
     #[ignore]
     fn tray_sheet() {
@@ -592,10 +653,12 @@ mod tests {
         let cell = 32 * zoom + 24;
         let columns = State::ALL.len() as u32;
         let band = cell + 48;
-        let mut sheet = RgbaImage::new(columns * cell + 24, 2 * band);
-        let icon =
-            |state, dark, size| RgbaImage::from_raw(size, size, pixels(state, dark, size)).unwrap();
-        for (row, dark) in [false, true].into_iter().enumerate() {
+        let rows = [(false, false), (false, true), (true, false), (true, true)];
+        let mut sheet = RgbaImage::new(columns * cell + 24, rows.len() as u32 * band);
+        for (row, (dark, unread)) in rows.into_iter().enumerate() {
+            let icon = |state, size| {
+                RgbaImage::from_raw(size, size, pixels((state, unread), dark, size)).unwrap()
+            };
             let bar = if dark {
                 Rgba([0x1c, 0x1c, 0x1c, 255])
             } else {
@@ -608,18 +671,14 @@ mod tests {
                 let left = 24 + column as u32 * cell;
                 let mut x = left;
                 for size in sizes {
-                    let icon = icon(state, dark, size);
+                    let icon = icon(state, size);
                     imageops::overlay(&mut sheet, &icon, x.into(), (top + 12).into());
                     x += size + 10;
                 }
                 // The 16 px icon magnified, pixel for pixel, as it lands at 100% scale.
                 let side = 16 * zoom * 2;
-                let large = imageops::resize(
-                    &icon(state, dark, 16),
-                    side,
-                    side,
-                    imageops::FilterType::Nearest,
-                );
+                let large =
+                    imageops::resize(&icon(state, 16), side, side, imageops::FilterType::Nearest);
                 imageops::overlay(&mut sheet, &large, left.into(), (top + 52).into());
             }
         }
@@ -635,6 +694,7 @@ mod tests {
             server: "ts.zirkumflex.io".into(),
             muted: true,
             deafened: false,
+            unread: 0,
         };
         let menu = native::menu(&status);
         assert!(matches!(
@@ -676,6 +736,7 @@ mod tests {
             server: "ts.zirkumflex.io".into(),
             muted: false,
             deafened: false,
+            unread: 0,
         };
         let actions: Vec<Action> = native::menu(&status)
             .into_iter()

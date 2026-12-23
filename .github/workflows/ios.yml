@@ -23,6 +23,7 @@ on:
       - apps/desktop/src/memory.rs
       - apps/desktop/src/monster.rs
       - apps/desktop/src/monster/**
+      - apps/desktop/src/network.rs
       - apps/desktop/src/profiler.rs
       - apps/desktop/src/streaming/**
       - apps/desktop/src/transmission.rs
@@ -49,6 +50,7 @@ on:
       - apps/desktop/src/memory.rs
       - apps/desktop/src/monster.rs
       - apps/desktop/src/monster/**
+      - apps/desktop/src/network.rs
       - apps/desktop/src/profiler.rs
       - apps/desktop/src/streaming/**
       - apps/desktop/src/transmission.rs

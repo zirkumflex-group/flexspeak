@@ -130,6 +130,7 @@ fn start(
             nickname,
             password,
             channel,
+            unattended: false,
             input: devices.input.context("This device has no microphone")?,
             output: devices.output.context("This device has no audio output")?,
         },

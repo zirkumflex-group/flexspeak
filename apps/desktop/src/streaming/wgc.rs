@@ -9,8 +9,8 @@
 //! - scales it to the share size and converts it to NV12 on the GPU (Direct3D 11's video
 //!   processor), so only about a fifth of the data comes back,
 //! - copies it into a small ring of CPU-readable textures and reads back only frames the GPU
-//!   has already finished. When none is finished yet the tick sends nothing new, and the
-//!   video source repeats the last picture. Nothing ever waits.
+//!   has already finished. While one is on its way the caller looks again every couple of
+//!   milliseconds, so it goes out as soon as it is there. Nothing ever waits.
 //!
 //! Frames reach WebRTC as NV12 when NVENC takes them, and as I420, exactly as from the
 //! standard capture, for VP8.
@@ -46,6 +46,7 @@ use windows::{
                 HMONITOR, MONITORINFO, MONITORINFOEXW,
             },
         },
+        System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
         System::WinRT::{
             Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
             Graphics::Capture::IGraphicsCaptureItemInterop,
@@ -63,8 +64,37 @@ const PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormali
 /// A queued readback that has not finished in this long means the GPU stopped working for
 /// us (for example after a driver reset).
 const STALLED: Duration = Duration::from_secs(2);
-/// Polls that must find a copy unfinished, over `STALLED`, before it counts as stalled.
+/// Looks that must find a copy unfinished, over `STALLED`, before it counts as stalled.
 const STALL_POLLS: u32 = 3;
+
+/// One captured picture and when Windows took it.
+pub struct Picture {
+    pub buffer: BoxVideoBuffer,
+    pub taken: Instant,
+}
+
+/// When Windows took a frame. It stamps frames in 100 ns on the clock that `Instant` reads too,
+/// which only gives the time since then.
+fn taken_at(stamp: TimeSpan) -> Instant {
+    let (mut count, mut frequency) = (0_i64, 0_i64);
+    let now = Instant::now();
+    // SAFETY: plain out values; neither call fails on a Windows this app runs on.
+    let read = unsafe {
+        QueryPerformanceCounter(&mut count).is_ok()
+            && QueryPerformanceFrequency(&mut frequency).is_ok()
+    };
+    if !read || frequency <= 0 {
+        return now;
+    }
+    let ticks = i128::from(count) * 10_000_000 / i128::from(frequency);
+    // A frame from the future, or a very old one, says nothing about when it was taken.
+    u64::try_from(ticks - i128::from(stamp.duration))
+        .ok()
+        .map(|age| Duration::from_nanos(age.saturating_mul(100)))
+        .filter(|age| *age < STALLED)
+        .and_then(|age| now.checked_sub(age))
+        .unwrap_or(now)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -100,8 +130,8 @@ fn crop(input: (u32, u32), max: (u32, u32)) -> (u32, u32) {
 
 struct Slot {
     staging: ID3D11Texture2D,
-    /// When its copy was queued; `None` while the slot is free.
-    queued_at: Option<Instant>,
+    /// When the picture its copy holds was taken; `None` while the slot is free.
+    holds: Option<Instant>,
     /// When a poll first found the copy unfinished, and how many polls have since. A driver
     /// may report a copy unfinished on its first try however long ago it was queued, so a
     /// stall counts from there, never across a pause before it.
@@ -120,8 +150,8 @@ struct Pipeline {
     processor: ID3D11VideoProcessor,
     target: ID3D11Texture2D,
     target_view: ID3D11VideoProcessorOutputView,
-    /// `target` holds a converted frame that is not yet queued for readback.
-    target_fresh: bool,
+    /// `target` holds a converted frame, taken then, that is not yet queued for readback.
+    target_taken: Option<Instant>,
     /// Input views for the pool's few textures, by texture.
     inputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
     slots: Vec<Slot>,
@@ -287,14 +317,30 @@ impl Capture {
     }
 
     /// Called once per video tick. Returns the newest frame the GPU has finished since the
-    /// last call, if any, and converts the newest captured frame for a later call. Never
-    /// waits for the GPU. Windows only sends frames when the picture changes, so the caller
-    /// sends its last frame again on ticks that return `None`.
-    pub fn poll(&mut self) -> Result<Option<BoxVideoBuffer>> {
+    /// last call, if any, and converts the newest captured frame. Never waits for the GPU.
+    /// Windows only sends frames when the picture changes, so the caller sends its last frame
+    /// again when this keeps returning `None`.
+    pub fn poll(&mut self) -> Result<Option<Picture>> {
         if self.closed.load(Ordering::Acquire) {
             bail!("Screen capture stopped. Check permission or select another window.");
         }
         self.step()
+    }
+
+    /// Whether a converted frame is on its way back from the GPU, so another [`Self::look`]
+    /// soon is worth it.
+    pub fn waiting(&self) -> bool {
+        !self.pipeline.queued.is_empty()
+    }
+
+    /// Between two ticks: the newest frame the GPU has finished meanwhile, if any.
+    pub fn look(&mut self) -> Result<Option<Picture>> {
+        let ready = self.collect()?;
+        // A frame that found every slot taken goes on its way now.
+        if ready.is_some() {
+            self.queue_readback();
+        }
+        Ok(ready)
     }
 
     /// The screen or window being captured is gone, which no other capture gets around.
@@ -302,7 +348,7 @@ impl Capture {
         self.closed.load(Ordering::Acquire)
     }
 
-    fn step(&mut self) -> Result<Option<BoxVideoBuffer>> {
+    fn step(&mut self) -> Result<Option<Picture>> {
         let ready = self.collect()?;
         self.submit()?;
         self.queue_readback();
@@ -311,7 +357,7 @@ impl Capture {
 
     /// Reads back the newest queued frame the GPU has finished; older finished ones are only
     /// released.
-    fn collect(&mut self) -> Result<Option<BoxVideoBuffer>> {
+    fn collect(&mut self) -> Result<Option<Picture>> {
         let pipeline = &mut self.pipeline;
         let mut finished: Vec<(usize, D3D11_MAPPED_SUBRESOURCE)> = Vec::new();
         while let Some(&index) = pipeline.queued.front() {
@@ -359,16 +405,20 @@ impl Capture {
         let mut newest = None;
         let last = finished.len().saturating_sub(1);
         for (position, (index, mapped)) in finished.into_iter().enumerate() {
+            let taken = pipeline.slots[index].holds.take();
             if position == last {
-                newest = Some(if self.nv12 {
+                let buffer = if self.nv12 {
                     nv12_frame(&mapped, width, height).map(|b| Box::new(b) as BoxVideoBuffer)
                 } else {
                     i420_frame(&mapped, width, height).map(|b| Box::new(b) as BoxVideoBuffer)
-                });
+                };
+                newest = Some(buffer.map(|buffer| Picture {
+                    buffer,
+                    taken: taken.unwrap_or_else(Instant::now),
+                }));
             }
             // SAFETY: mapped above; the frame copy has finished with the memory.
             unsafe { self.context.Unmap(&pipeline.slots[index].staging, 0) };
-            pipeline.slots[index].queued_at = None;
             pipeline.slots[index].busy = None;
         }
         newest.transpose()
@@ -508,7 +558,11 @@ impl Capture {
         // SAFETY: dropped exactly once, after the call that used it.
         unsafe { std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface) };
         blit.context("The GPU could not convert the captured frame")?;
-        pipeline.target_fresh = true;
+        pipeline.target_taken = Some(
+            frame
+                .SystemRelativeTime()
+                .map_or_else(|_| Instant::now(), taken_at),
+        );
         Ok(())
     }
 
@@ -516,10 +570,10 @@ impl Capture {
     /// still on the GPU it waits in `target` for a later tick rather than being dropped.
     fn queue_readback(&mut self) {
         let pipeline = &mut self.pipeline;
-        if !pipeline.target_fresh {
+        if pipeline.target_taken.is_none() {
             return;
         }
-        let Some(index) = (0..SLOTS).find(|&i| pipeline.slots[i].queued_at.is_none()) else {
+        let Some(index) = (0..SLOTS).find(|&i| pipeline.slots[i].holds.is_none()) else {
             self.skipped += 1;
             return;
         };
@@ -530,10 +584,9 @@ impl Capture {
             self.context.CopyResource(&slot.staging, &pipeline.target);
             self.context.Flush();
         }
-        slot.queued_at = Some(Instant::now());
+        slot.holds = pipeline.target_taken.take();
         slot.busy = None;
         pipeline.queued.push_back(index);
-        pipeline.target_fresh = false;
     }
 }
 
@@ -631,7 +684,7 @@ fn build_pipeline(
             device.CreateTexture2D(&desc, None, Some(&mut staging))?;
             slots.push(Slot {
                 staging: staging.context("No readback texture")?,
-                queued_at: None,
+                holds: None,
                 busy: None,
             });
         }
@@ -643,7 +696,7 @@ fn build_pipeline(
             processor,
             target,
             target_view,
-            target_fresh: false,
+            target_taken: None,
             inputs: Vec::new(),
             slots,
             queued: VecDeque::new(),
@@ -872,6 +925,70 @@ mod tests {
         assert_eq!(crop((2561, 1000), (1920, 1080)), (2561, 1000));
     }
 
+    #[test]
+    fn a_frame_was_taken_when_windows_says_unless_that_makes_no_sense() {
+        // The clock's reading and when it was read. The test may be held up between the two, so
+        // the first pair that fits counts.
+        let read = |ago_ms: i64| {
+            let (mut count, mut frequency) = (0_i64, 0_i64);
+            // SAFETY: plain out values.
+            unsafe {
+                QueryPerformanceCounter(&mut count).unwrap();
+                QueryPerformanceFrequency(&mut frequency).unwrap();
+            }
+            let now = Instant::now();
+            let clock = (i128::from(count) * 10_000_000 / i128::from(frequency)) as i64;
+            let duration = clock - ago_ms * 10_000;
+            (now, taken_at(TimeSpan { duration }))
+        };
+        assert!((0..100).any(|_| {
+            let (now, taken) = read(40);
+            let age = now.saturating_duration_since(taken);
+            age.abs_diff(Duration::from_millis(40)) < Duration::from_millis(1)
+        }));
+        // From the future, or from long ago: as if it were taken now.
+        for odd in [-5000, 3_600_000] {
+            let (now, taken) = read(odd);
+            assert!(taken >= now, "{odd}");
+        }
+    }
+
+    /// How old new pictures are when they come back, asked for once a tick or also in between.
+    #[test]
+    #[ignore = "Captures the real screen with the GPU"]
+    fn looking_between_ticks_brings_pictures_sooner() -> Result<()> {
+        const TICK: Duration = Duration::from_millis(33);
+        for between in [false, true] {
+            let mut capture = Capture::open(Target::Screen(primary()), (2560, 1440), TICK, false)?;
+            let start = Instant::now();
+            let mut ages = Vec::new();
+            let mut next = start;
+            while start.elapsed() < Duration::from_secs(4) {
+                let ticked = Instant::now() >= next;
+                let picture = if ticked {
+                    next += TICK;
+                    capture.poll()?
+                } else if between && capture.waiting() {
+                    capture.look()?
+                } else {
+                    None
+                };
+                if let Some(picture) = picture {
+                    ages.push(picture.taken.elapsed().as_secs_f64() * 1000.0);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            ages.sort_by(f64::total_cmp);
+            println!(
+                "looking between ticks {between}: {} pictures, {:.1} ms old in the middle, {:.1} at most",
+                ages.len(),
+                ages.get(ages.len() / 2).copied().unwrap_or_default(),
+                ages.last().copied().unwrap_or_default()
+            );
+        }
+        Ok(())
+    }
+
     /// Captures the primary screen for a few seconds and checks that frames come back without
     /// the capture ever blocking. Only new frames count: a still screen may give just one.
     #[test]
@@ -890,7 +1007,7 @@ mod tests {
         while start.elapsed() < Duration::from_secs(3) {
             let tick = std::time::Instant::now();
             if let Some(frame) = capture.poll()? {
-                size = Some((frame.width(), frame.height()));
+                size = Some((frame.buffer.width(), frame.buffer.height()));
                 frames += 1;
             }
             slowest = slowest.max(tick.elapsed());

@@ -2,7 +2,7 @@
 
 Date: **2026-11-01**. Research only; no implementation, builds, benchmarks or hardware capture performed. “Krips” is interpreted as **Krisp**.
 
-Implementation follow-up: WebRTC suppression, gain and experimental AEC were added later; see [current controls](controls-and-settings.md#audio-processing-options). The findings and proposals below record the research stage.
+Implementation follow-up: WebRTC suppression, gain and experimental AEC were added later, then RNNoise, and since December 2026 a new install starts with suppression and gain on; see [current controls](controls-and-settings.md#audio-processing-options). The findings and proposals below record the research stage.
 
 **Recommendation**
 
@@ -24,7 +24,7 @@ Treat embedded Krisp as a separate commercial evaluation, and its desktop app as
 - Immediately after input resampling, `tick()` splits into the local-monitor queue or the Opus PCM queue. Insert microphone processing **before this split** so the local test previews the selected suppression/gain settings. Resampler output counts must be accumulated into exact processing frames; do not assume every call produces exactly 480 samples. [audio.rs][audio].
 - Playback combines decoded voice **and received Surface stream audio**, resamples to the selected device, clamps samples, and queues stereo frames. `write_playback()` subsequently ramps app volume, downmixes for mono output, silences unused channels, converts sample format, and emits silence on underflow. Both CPAL callbacks currently discard their timing argument. [audio.rs][audio].
 - [client.rs](../apps/desktop/src/client.rs) runs voice work on `voice-session`, with a 10 ms tick. It transmits every encoded frame while connected and permitted to capture/send; there is no speech-detection transmission gate. Mute, deafen and server restrictions remain authoritative. The local test opens the audio engine without a server connection.
-- [settings.rs](../apps/desktop/src/settings.rs) has no processing fields; [main.rs](../apps/desktop/src/main.rs) has device, level, volume and local-test controls. [publish_media.rs](../apps/desktop/src/streaming/publish_media.rs) separately publishes stereo system audio through `NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 50)`. Those defaults disable its three processing flags. Do not route shared music/system audio through the new microphone denoiser/AGC. [Pinned AudioSourceOptions][source-options].
+- [settings.rs](../apps/desktop/src/settings.rs) has no processing fields; [main.rs](../apps/desktop/src/main.rs) has device, level, volume and local-test controls. [publish_media.rs](../apps/desktop/src/streaming/publish_media.rs) separately publishes stereo system audio through `NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 0)`. Those defaults disable its three processing flags. Do not route shared music/system audio through the new microphone denoiser/AGC. [Pinned AudioSourceOptions][source-options].
 
 **What the pinned WebRTC API actually permits**
 

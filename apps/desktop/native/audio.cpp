@@ -143,40 +143,61 @@ struct Processor {
     webrtc::scoped_refptr<webrtc::AudioProcessing> apm;
     std::shared_ptr<EchoEnergy> echo = std::make_shared<EchoEnergy>();
 };
-}
 
 // Fixed 48 kHz, 10 ms PCM frames keep lengths and layouts at the Rust boundary.
-extern "C" void* flex_apm_create(bool echo, bool gain, bool noise, int level) noexcept {
+// WebRTC would otherwise work at 32 kHz inside, which takes everything above 14 kHz off a voice.
+Processor* build(webrtc::AudioProcessing::Config config) {
+    auto processor = std::make_unique<Processor>();
+    webrtc::BuiltinAudioProcessingBuilder builder;
+    // With a factory the processor always cancels echo, so it gets one only when asked to.
+    if (config.echo_canceller.enabled) {
+        builder.SetEchoControlFactory(std::make_unique<MeasuredEchoFactory>(processor->echo));
+    }
+    processor->apm = builder.Build(webrtc::CreateEnvironment(std::make_unique<FieldTrials>()));
+    if (!processor->apm) return nullptr;
+    config.pipeline.maximum_internal_processing_rate = 48000;
+    processor->apm->ApplyConfig(config);
+    if (processor->apm->Initialize() != 0) return nullptr;
+    return processor.release();
+}
+}
+
+// What comes before RNNoise: the high pass, echo cancellation and WebRTC's own suppressor.
+extern "C" void* flex_apm_create(bool echo, bool noise, int level) noexcept {
     if (level < 0 || level > 3) return nullptr;
     try {
-        auto processor = std::make_unique<Processor>();
-        webrtc::BuiltinAudioProcessingBuilder builder;
-        // With a factory the processor always cancels echo, so it gets one only when asked to.
-        if (echo) builder.SetEchoControlFactory(std::make_unique<MeasuredEchoFactory>(processor->echo));
-        processor->apm = builder.Build(webrtc::CreateEnvironment(std::make_unique<FieldTrials>()));
-        if (!processor->apm) return nullptr;
         webrtc::AudioProcessing::Config config;
-        config.echo_canceller.enabled = echo;
-        config.gain_controller2.enabled = gain;
-        config.gain_controller2.adaptive_digital.enabled = gain;
         config.high_pass_filter.enabled = true;
+        config.echo_canceller.enabled = echo;
         config.noise_suppression.enabled = noise;
         config.noise_suppression.level = static_cast<webrtc::AudioProcessing::Config::NoiseSuppression::Level>(level);
-        processor->apm->ApplyConfig(config);
-        if (processor->apm->Initialize() != 0) return nullptr;
-        return processor.release();
+        return build(config);
+    } catch (...) { return nullptr; }
+}
+
+// Automatic gain, which goes last: it raises a voice only as far as the noise left beside it
+// allows. `high_pass` for a chain with nothing from `flex_apm_create` in it.
+extern "C" void* flex_apm_create_gain(bool high_pass, float initial_db) noexcept {
+    try {
+        webrtc::AudioProcessing::Config config;
+        config.high_pass_filter.enabled = high_pass;
+        config.gain_controller2.enabled = true;
+        config.gain_controller2.adaptive_digital.enabled = true;
+        config.gain_controller2.adaptive_digital.initial_gain_db = initial_db;
+        return build(config);
     } catch (...) { return nullptr; }
 }
 
 extern "C" void flex_apm_destroy(void* processor) noexcept { delete static_cast<Processor*>(processor); }
 
-extern "C" int flex_apm_capture(void* processor, int16_t* pcm, int delay_ms) noexcept {
+// Floats here, so a quiet voice isn't rounded to 16 bits before the gain raises it.
+extern "C" int flex_apm_capture(void* processor, float* pcm, int delay_ms) noexcept {
     if (!processor || !pcm) return -1;
     try {
         auto& apm = static_cast<Processor*>(processor)->apm;
         if (delay_ms >= 0 && apm->set_stream_delay_ms(delay_ms) != 0) return -1;
         const webrtc::StreamConfig format(48000, 1);
-        return apm->ProcessStream(pcm, format, format, pcm);
+        return apm->ProcessStream(&pcm, format, format, &pcm);
     } catch (...) { return -1; }
 }
 

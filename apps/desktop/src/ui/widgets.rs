@@ -413,26 +413,45 @@ pub fn health_dot(t: &Theme, health: Health, help: impl Into<String>) -> El {
     )
 }
 
-/// A level from 0 to 1. Readings arrive about ten times a second, so the bar steps to each one
-/// rather than springing: a spring would keep the window drawing for the whole call.
+/// A bar from 0 to 1.
 pub fn meter(t: &Theme, key: &str, level: f32, color: Color) -> El {
     let level = level.clamp(0.0, 1.0);
+    meter_track(t, key)
+        .range_value(f64::from(level), 0.0, 1.0)
+        .child(meter_fill(color).w_frac(level))
+}
+
+/// A [`meter`] that follows `level` by itself. Readings arrive about ten times a second, all
+/// through a call, so the bar moves without the window's view being built again, and it steps to
+/// each one rather than springing: a spring would keep the window drawing in between.
+pub fn live_meter(t: &Theme, key: &str, level: &rune::Live<f32>, color: Color) -> El {
+    meter_track(t, key)
+        .range_value(f64::from(level.get()), 0.0, 1.0)
+        .live_range_value(level)
+        .child(
+            meter_fill(color)
+                .w_full()
+                .origin(0.0, 0.5)
+                .live_w_frac(level),
+        )
+}
+
+fn meter_track(t: &Theme, key: &str) -> El {
     el().key(key.to_owned())
         .role("progressbar")
-        .range_value(f64::from(level), 0.0, 1.0)
         .w_full()
         .h(4.0)
         .radius(2.0)
         .fill(t.wash(0.08))
         .clip_rounded(2.0)
-        .child(
-            el().key("fill")
-                .h_full()
-                .w_frac(level)
-                .radius(3.0)
-                .fill(color)
-                .a11y_hidden(),
-        )
+}
+
+fn meter_fill(color: Color) -> El {
+    el().key("fill")
+        .h_full()
+        .radius(3.0)
+        .fill(color)
+        .a11y_hidden()
 }
 
 /// The values a [`slider`] covers. `step` snaps dragging; `key_step` is one arrow-key press.
