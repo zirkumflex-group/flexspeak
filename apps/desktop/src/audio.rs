@@ -877,6 +877,16 @@ impl AudioEngine {
         std::mem::take(&mut self.talked)
     }
 
+    /// How long the next block to be mixed takes to the ear: what is queued before it, half of
+    /// what the device takes at once, and the device itself.
+    pub fn output_delay(&self) -> Duration {
+        const HALF: Duration = Duration::from_millis(5);
+        // It has room for a quarter of a second.
+        let full = self.playback.len() as f64 / self.playback.capacity() as f64;
+        let queued = Duration::from_secs_f64(full / 4.0);
+        queued + HALF + Duration::from_micros(DEVICE_DELAY.load(Ordering::Relaxed).into())
+    }
+
     pub fn buffer_bytes(&self) -> usize {
         self.capture.samples.capacity() * std::mem::size_of::<(u64, Timed<f32>)>()
             + self.playback.capacity() * std::mem::size_of::<[f32; 2]>()
@@ -1752,6 +1762,10 @@ fn play_alone_now(
 /// the worker filling the queue fell behind the device.
 static PLAYBACK_GAPS: AtomicU64 = AtomicU64::new(0);
 
+/// How long the output device lately took from asking for sound to playing it, as far as the
+/// system knows, in microseconds. A headset's own radio isn't in it.
+static DEVICE_DELAY: AtomicU32 = AtomicU32::new(0);
+
 pub fn playback_gaps() -> u64 {
     PLAYBACK_GAPS.load(Ordering::Relaxed)
 }
@@ -1923,8 +1937,14 @@ where
                 volume.gain(),
                 gain_step,
             );
-            if count_gaps && flow.gaps != gaps {
-                PLAYBACK_GAPS.fetch_add(u64::from(flow.gaps - gaps), Ordering::Relaxed);
+            if count_gaps {
+                if flow.gaps != gaps {
+                    PLAYBACK_GAPS.fetch_add(u64::from(flow.gaps - gaps), Ordering::Relaxed);
+                }
+                let timestamp = info.timestamp();
+                let delay = timestamp.playback.duration_since(timestamp.callback);
+                let delay = u32::try_from(delay.as_micros()).unwrap_or(u32::MAX);
+                DEVICE_DELAY.store(delay, Ordering::Relaxed);
             }
             if let Some(reference) = &reference {
                 let timestamp = info.timestamp();

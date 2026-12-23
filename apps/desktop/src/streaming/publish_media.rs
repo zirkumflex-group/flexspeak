@@ -3416,6 +3416,245 @@ a=rtpmap:45 AV1/90000
             Ok(())
         }
 
+        /// How long a flash takes to the eye and its beep to the ear, in milliseconds, for each of
+        /// a row of them, and what the viewer's app thought of it then. `late` says how much longer than usual
+        /// packets take, by seconds since the start.
+        async fn flash_and_beep(
+            factory: &PeerConnectionFactory,
+            hardware_av1: bool,
+            seconds: f64,
+            late: impl Fn(f64) -> u64,
+        ) -> Result<(Vec<(f64, f64, crate::streaming::Sound)>, Vec<u64>)> {
+            /// How old a picture is when the capture hands it over.
+            const PICTURE_AGE: Duration = Duration::from_millis(13);
+            /// From the mix to the ear, as measured with a USB headset: 20 ms queued before the
+            /// device, which takes another 32. And from a new picture to the eye.
+            const TO_EAR: Duration = Duration::from_millis(52);
+            const TO_EYE: Duration = Duration::from_millis(20);
+            let audio = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 0);
+            let relay = Relay::new();
+            let weather = relay.weather.clone();
+            weather.delay_ms.store(15 + late(0.0), Ordering::Relaxed);
+            let quality = Quality::default();
+            let mut pair =
+                Pair::join(factory, &audio, quality, hardware_av1, true, Some(relay)).await?;
+            let done = Arc::new(AtomicBool::new(false));
+            let start = Instant::now();
+            let nap = || std::thread::sleep(Duration::from_micros(500));
+            let shown = {
+                let (video, done) = (pair.sender.video.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let dark = noise(320, 180, 0);
+                    let mut lit = I420Buffer::new(320, 180);
+                    let (y, u, v) = lit.data_mut();
+                    y.fill(235);
+                    u.fill(128);
+                    v.fill(128);
+                    let lit = Shared::new(Box::new(lit));
+                    // Ones on their way from the capture, by when they were taken.
+                    let mut taken = std::collections::VecDeque::new();
+                    let (mut pictures, mut blocks) = (0_u32, 0_u32);
+                    let mut flashes: Vec<Duration> = Vec::new();
+                    let mut last = start.elapsed();
+                    while !done.load(Ordering::Relaxed) {
+                        let now = start.elapsed();
+                        if now - last > Duration::from_millis(40) {
+                            println!("this computer stalled for {:?} at {now:?}", now - last);
+                        }
+                        last = now;
+                        if now >= Duration::from_secs(1) * pictures / 30 {
+                            pictures += 1;
+                            let due = Duration::from_millis(1000 + 1010 * flashes.len() as u64);
+                            if now >= due {
+                                flashes.push(now);
+                            }
+                            let on = flashes
+                                .last()
+                                .is_some_and(|at| now - *at < Duration::from_millis(120));
+                            taken.push_back((now, if on { lit.clone() } else { dark.clone() }));
+                        }
+                        if taken
+                            .front()
+                            .is_some_and(|(at, _)| now >= *at + PICTURE_AGE)
+                        {
+                            let (at, picture) = taken.pop_front().unwrap();
+                            let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, picture);
+                            frame.timestamp_us = at.as_micros() as i64;
+                            video.capture_frame(&frame);
+                        }
+                        // A block can only go out once all of it was heard.
+                        if now >= Duration::from_millis(10) * (blocks + 1) {
+                            let data = (0..480)
+                                .flat_map(|i| {
+                                    let at = f64::from(blocks) * 0.01 + f64::from(i) / 48000.0;
+                                    let since =
+                                        flashes.last().map_or(-1.0, |f| at - f.as_secs_f64());
+                                    let on = (0.0..0.06).contains(&since);
+                                    let wave = (since * 1500.0 * std::f64::consts::TAU).cos();
+                                    [if on { (wave * 16000.0) as i16 } else { 0 }; 2]
+                                })
+                                .collect();
+                            blocks += 1;
+                            futures::executor::block_on(audio.capture_frame(&block(data))).unwrap();
+                        }
+                        nap();
+                    }
+                    flashes
+                })
+            };
+            let seen = {
+                let (surface, done) = (pair.surface.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let (mut flashes, mut beeps) = (Vec::new(), Vec::new());
+                    let (mut sequence, mut was_lit) = (0, false);
+                    // How long each picture stayed, and since when the last one does.
+                    let (mut stays, mut last) = (Vec::new(), start.elapsed());
+                    let (mut blocks, mut quiet) = (0_u32, 0);
+                    while !done.load(Ordering::Relaxed) {
+                        let now = start.elapsed();
+                        if let Some((frame, picture)) = surface.picture()
+                            && frame.sequence != sequence
+                        {
+                            sequence = frame.sequence;
+                            stays.push((now - last).as_millis() as u64);
+                            last = now;
+                            let PlaneData::I420([(y, stride), ..]) = picture.planes() else {
+                                unreachable!()
+                            };
+                            let lit = y[(frame.height / 2) as usize * stride + 9] > 200;
+                            if lit && !was_lit {
+                                flashes.push(now + TO_EYE);
+                            }
+                            was_lit = lit;
+                        }
+                        if now >= Duration::from_millis(10) * (blocks + 1) {
+                            blocks += 1;
+                            let mut pcm = [0.0_f32; 960];
+                            surface.set_output_delay(TO_EAR);
+                            surface.mix_audio(&mut pcm, &mut |_, _| {});
+                            for (i, [left, _]) in pcm.as_chunks::<2>().0.iter().enumerate() {
+                                if left.abs() < 0.1 {
+                                    quiet += 1;
+                                    continue;
+                                }
+                                if quiet > 48 * 200 {
+                                    let into = Duration::from_micros(i as u64 * 125 / 6);
+                                    beeps.push(now + into + TO_EAR);
+                                }
+                                quiet = 0;
+                            }
+                        }
+                        nap();
+                    }
+                    (flashes, beeps, stays)
+                })
+            };
+            let mut told = Vec::new();
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            while start.elapsed().as_secs_f64() < seconds {
+                tick.tick().await;
+                pair.drain()?;
+                let at = start.elapsed().as_secs_f64();
+                weather.delay_ms.store(15 + late(at), Ordering::Relaxed);
+                told.push((at, pair.stats.sound));
+            }
+            done.store(true, Ordering::Relaxed);
+            let shown = shown.join().unwrap();
+            let (flashes, beeps, mut stays) = seen.join().unwrap();
+            let near = |all: &[Duration], at: Duration| {
+                let of = |t: &Duration| (*t).saturating_sub(at).as_secs_f64() * 1000.0;
+                all.iter()
+                    .filter(|t| **t > at)
+                    .map(of)
+                    .find(|ms| *ms < 1000.0)
+            };
+            stays.sort_unstable();
+            let apart = shown
+                .iter()
+                .filter_map(|at| {
+                    let (picture, sound) = (near(&flashes, *at)?, near(&beeps, *at)?);
+                    let said = told.iter().rfind(|(t, _)| *t < at.as_secs_f64() + 0.3)?.1;
+                    Some((picture, sound, said))
+                })
+                .collect();
+            Ok((apart, stays))
+        }
+
+        /// A flash is seen when its beep is heard, on a good line and on worse ones.
+        #[tokio::test]
+        #[ignore = "Native codec/UDP integration over simulated lines, about a minute; generated pixels and audio only"]
+        async fn a_flash_and_its_beep_come_out_together() -> Result<()> {
+            let dice = |at: f64, most: u64| {
+                let n = ((at * 100.0) as u32).wrapping_mul(2_654_435_761) >> 16;
+                u64::from(n) % (most + 1)
+            };
+            let lines = [
+                ("even line", 0),
+                ("up to 30 ms late", 30),
+                ("up to 80 ms late", 80),
+                ("0.4 s without a packet every 6 s", 400),
+                ("0.7 s without a packet once", 700),
+            ];
+            let runs = [false, true].into_iter().flat_map(|hardware_av1| {
+                lines.map(|(name, most)| async move {
+                    let factory = test_factory();
+                    let result = flash_and_beep(&factory, hardware_av1, 60.0, |at| match most {
+                        400 if at % 6.0 > 5.0 => {
+                            (400.0 - (at % 6.0 - 5.0) * 1000.0).max(0.0) as u64
+                        }
+                        700 if (15.0..15.7).contains(&at) => (15_700.0 - at * 1000.0) as u64,
+                        400 | 700 => 0,
+                        _ => dice(at, most),
+                    })
+                    .await?;
+                    Ok::<_, anyhow::Error>((hardware_av1, name, result))
+                })
+            });
+            let mut failed = Vec::new();
+            for run in futures::future::join_all(runs).await {
+                let (hardware_av1, name, (result, stays)) = run?;
+                println!(
+                    "{} pictures, half of them for up to {} ms, 99% up to {}, the longest {:?}",
+                    stays.len(),
+                    stays[stays.len() / 2],
+                    stays[stays.len() * 99 / 100],
+                    &stays[stays.len() - 4..]
+                );
+                println!(
+                    "AV1 {hardware_av1}, {name}: seen after, heard after, apart (as the app thinks; hold)"
+                );
+                for part in result.chunks(8) {
+                    let line: Vec<_> = part
+                        .iter()
+                        .map(|(picture, sound, said)| {
+                            format!(
+                                "{picture:.0} {sound:.0} {:+.0} ({}; {:.0})",
+                                sound - picture,
+                                said.behind_ms.map_or("?".into(), |ms| format!("{ms:+.0}")),
+                                said.hold_ms
+                            )
+                        })
+                        .collect();
+                    println!("  {}", line.join(" | "));
+                }
+                // The first flash comes before the first look at the sound's wait. After that,
+                // people notice sound that is some 45 ms early or 125 late.
+                let mut apart: Vec<_> = result.iter().skip(1).map(|r| r.1 - r.0).collect();
+                apart.sort_unstable_by(f64::total_cmp);
+                let half = apart.get(apart.len() / 2).copied().unwrap_or(f64::NAN);
+                let far = apart.iter().filter(|ms| ms.abs() > 45.0).count();
+                let all = apart.len();
+                println!("  half of them within {half:+.0} ms, {far} of {all} over 45 ms apart");
+                if all < 50 || half.abs() > 30.0 || far * 5 > all {
+                    failed.push(format!(
+                        "AV1 {hardware_av1}, {name}: {half:+.0} ms, {far} of {all}"
+                    ));
+                }
+            }
+            ensure!(failed.is_empty(), "sound and picture are apart: {failed:?}");
+            Ok(())
+        }
+
         /// What a share does with its pictures on each video tick, without a capture.
         struct Show {
             pair: Pair,

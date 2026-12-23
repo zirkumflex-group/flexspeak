@@ -36,12 +36,13 @@ strip = "none"
 
 [patch.crates-io]
 # webrtc-sys with the NVENC hardware encoders built on Windows, and libwebrtc with a switch that
-# lets a stream nobody sees rest, from zirkumflex-group/rust-sdks, branch
+# lets a stream nobody sees rest and with what keeps its picture with its sound
+# (streaming/sync.rs), from zirkumflex-group/rust-sdks, branch
 # flexspeak/windows-nvenc-0.4.2 (based on webrtc-sys v0.4.2).
-# The rev is also tagged flexspeak/webrtc-sys-v0.4.2-nvenc.1 there, so it stays fetchable.
-libwebrtc = { git = "https://github.com/zirkumflex-group/rust-sdks", rev = "28b948378643e13a17a0c3f1f04ab42356db42c4" }
-webrtc-sys = { git = "https://github.com/zirkumflex-group/rust-sdks", rev = "28b948378643e13a17a0c3f1f04ab42356db42c4" }
-webrtc-sys-build = { git = "https://github.com/zirkumflex-group/rust-sdks", rev = "28b948378643e13a17a0c3f1f04ab42356db42c4" }
+# The rev is also tagged flexspeak/webrtc-sys-v0.4.2-nvenc.2 there, so it stays fetchable.
+libwebrtc = { git = "https://github.com/zirkumflex-group/rust-sdks", rev = "2e6f3f81e94add3a84da3cd59cf1497d7decac9f" }
+webrtc-sys = { git = "https://github.com/zirkumflex-group/rust-sdks", rev = "2e6f3f81e94add3a84da3cd59cf1497d7decac9f" }
+webrtc-sys-build = { git = "https://github.com/zirkumflex-group/rust-sdks", rev = "2e6f3f81e94add3a84da3cd59cf1497d7decac9f" }
 # cpal 0.18.2 with one change: the macOS loopback tap leaves the app's own sound out, so
 # shared system audio does not echo the call back to viewers. Windows does the same in
 # apps/desktop/src/streaming/process_audio.rs.

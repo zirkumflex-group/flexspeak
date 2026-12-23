@@ -18,6 +18,7 @@ mod rtc;
 mod sdp;
 mod session;
 mod signals;
+mod sync;
 #[cfg(target_os = "windows")]
 mod wgc;
 pub use publish_media::Live as LiveShare;
@@ -144,6 +145,12 @@ pub struct Sound {
     pub concealed_ms: f64,
     /// How long sound lately waited in the receiver's own buffer.
     pub buffer_ms: f64,
+    /// How much later than the picture belonging to it the sound is heard, by the publisher's
+    /// clocks and what the output device says about itself; negative is earlier. `None` while
+    /// there is nothing to go by.
+    pub behind_ms: Option<f64>,
+    /// How long the picture is made to wait for the sound, 0 when it isn't (see [`sync`]).
+    pub hold_ms: f64,
     /// Times the app's queue ran dry, and times it had grown too long and skipped ahead.
     pub holes: u32,
     pub skips: u32,
@@ -889,6 +896,12 @@ impl Surfaces {
     pub fn lower(&self) -> bool {
         self.lower.load(Ordering::Relaxed)
     }
+    /// How long what is mixed now takes to the ear, for each block that is mixed.
+    pub fn set_output_delay(&self, delay: std::time::Duration) {
+        for surface in &self.slots {
+            surface.set_output_delay(delay);
+        }
+    }
     /// Says whether someone talks in this block of the mix, before [`Self::mix_audio`] adds the
     /// streams to it.
     pub fn voices(&self, stereo: &[f32], talking: bool) {
@@ -1048,6 +1061,8 @@ pub struct Surface {
     volume: Volume,
     /// What it is turned down by while someone talks, the same for every stream.
     lowered: Volume,
+    /// How long the mix takes from here to the ear, in microseconds, the same for every stream.
+    output_delay: std::sync::atomic::AtomicU32,
     /// This stream's sound is brought to one level with the others (`crate::leveler::STREAMS`).
     even_out: std::sync::atomic::AtomicBool,
     /// Set while no painter draws this stream: a new frame of the same shape then doesn't
@@ -1079,6 +1094,18 @@ impl Surface {
     }
     pub fn volume(&self) -> f32 {
         self.volume.get()
+    }
+    /// The queue before the sound card goes up and down by a whole block, so this is averaged
+    /// over about a second.
+    fn set_output_delay(&self, delay: std::time::Duration) {
+        let delay = u32::try_from(delay.as_micros()).unwrap_or(u32::MAX);
+        let last = self.output_delay.load(Ordering::Relaxed);
+        let next = if last.abs_diff(delay) > 50_000 {
+            delay
+        } else {
+            last.saturating_add_signed((delay as i32 - last as i32) / 100)
+        };
+        self.output_delay.store(next, Ordering::Relaxed);
     }
     /// Whether this stream's sound is evened out; switched off, its gain eases back to none.
     pub fn set_even_out(&self, on: bool) {
@@ -1298,13 +1325,23 @@ impl Surface {
     pub(crate) fn playout(&self) -> playout::Report {
         self.audio().playout.report()
     }
+    /// How long sound takes from the receiver to the ear, in milliseconds: this stream's queue,
+    /// then the way of the whole mix.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios"))]
+    pub(crate) fn to_ear_ms(&self) -> f64 {
+        f64::from(self.playout().queue_ms)
+            + f64::from(self.output_delay.load(Ordering::Relaxed)) / 1000.0
+    }
+    /// Queues sound for the mix. Whether there is any in it that somebody hears.
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios", test))]
-    pub fn publish_audio(&self, generation: u64, pcm: &[i16]) {
+    pub fn publish_audio(&self, generation: u64, pcm: &[i16]) -> bool {
         let mut audio = self.audio();
         if !audio.active || audio.generation != generation || audio.disabled {
-            return;
+            return false;
         }
         audio.playout.push(pcm);
+        // Under -66 dB is a silent stream's noise.
+        self.volume() > 0.0 && pcm.iter().any(|sample| sample.unsigned_abs() > 16)
     }
     /// Adds the next of this stream's audio at its volume and, while it is evened out, at the
     /// gain evening it out; that gain then rests back to none. Sound that was just stopped or
