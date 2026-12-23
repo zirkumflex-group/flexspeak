@@ -4028,7 +4028,7 @@ impl App {
         }))
     }
 
-    /// Starts opening a card on the reel, with its ticks. With animations off there is nothing
+    /// Starts opening a card, with its sound. With animations off there is nothing
     /// to watch: the card is just there, with a short sound, and this returns false.
     fn begin_reveal(&mut self, identity: String, again: bool) -> bool {
         let still = self.appearance.disable_animations || self.ui.reduced_motion;
@@ -4036,20 +4036,18 @@ impl App {
             return false;
         };
         self.ui.monster.show_stage = true;
-        let (rarity, ticks) = (reveal.rarity, reveal.reel.ticks());
+        let (rarity, beat) = (reveal.rarity, reveal.beat);
         let (output, volume) = (self.output.clone(), self.playback_volume.percent());
         self.reveal_sound = Some(if still {
             self.monster.reveal = None;
             reveal_sound::play_chime(rarity, output, volume)
         } else {
-            let spin = monster::REEL_SPIN.as_millis() as f32;
-            let ticks: Vec<u32> = ticks.iter().map(|at| (at * spin) as u32).collect();
-            reveal_sound::play_reel(&ticks, output, volume)
+            reveal_sound::play(rarity, beat, output, volume)
         });
         !still
     }
 
-    /// The card's own sound, from the beat it is at now: the reel's ticks are over.
+    /// The rest of the card's sound, from the beat a skip went to.
     fn sound_reveal(&mut self, beat: monster::Beat) {
         if let Some(reveal) = &self.monster.reveal {
             self.reveal_sound = Some(reveal_sound::play(
@@ -5600,11 +5598,9 @@ impl App {
                 if self.monster.reveal.is_none() {
                     return Task::none();
                 }
-                match self.monster.advance_reveal() {
-                    Some(beat @ monster::Beat::Land) => self.sound_reveal(beat),
-                    Some(_) => {}
+                if self.monster.advance_reveal().is_none() {
                     // The last of the sound rings on over the page as it comes back.
-                    None => return self.announce_card(),
+                    return self.announce_card();
                 }
             }
             Message::MonsterRevealSkip => {
@@ -14682,7 +14678,7 @@ mod tests {
         let _ = app.update(Message::MonsterAdd(0));
         let _ = app.update(Message::MonsterRevealSkip);
         let beat = app.monster.reveal.as_ref().map(|reveal| reveal.beat);
-        assert_eq!(beat, Some(monster::Beat::Turn));
+        assert_eq!(beat, Some(monster::Beat::Card));
         assert_eq!(told(&mut commands), [""; 0]);
         let _ = app.update(Message::MonsterRevealSkip);
         assert!(app.monster.reveal.is_none());
@@ -14718,7 +14714,7 @@ mod tests {
             }),
         ];
         for (way, leave) in ways {
-            // After the reel, the stop, the climb and the turn, and with the card open.
+            // While the can shakes, holds still and bursts, and with the card out.
             for beats in 0..monster::Beat::ALL.len() {
                 let (mut app, mut commands) = collecting(true);
                 app.tab = Tab::Monster;

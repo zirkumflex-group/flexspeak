@@ -167,10 +167,9 @@ pub const SCENES: &[Scene] = &[
         "monster-sign-in-identity-linked",
         monster_sign_in_identity_linked,
     ),
-    ("monster-reel", monster_reel),
-    ("monster-reel-landed", monster_reel_landed),
-    ("monster-opening-rise", monster_opening_rise),
-    ("monster-opening-turn", monster_opening_turn),
+    ("monster-opening", monster_opening),
+    ("monster-opening-shake", monster_opening_shake),
+    ("monster-opening-burst", monster_opening_burst),
     ("monster-opening-common", monster_opening_common),
     ("monster-opening-uncommon", monster_opening_uncommon),
     ("monster-opening-rare", monster_opening_rare),
@@ -3600,44 +3599,35 @@ fn opening_at(s: &mut App, rarity: crate::monster::Rarity, beat: crate::monster:
     s.monster.notice = Some(Notice::Added(rarity));
 }
 
-/// A Rare spinning on the reel; `--at` picks the moment (it stops at 5.2 s).
-fn monster_reel(s: &mut App) {
-    opening_at(s, crate::monster::Rarity::Rare, crate::monster::Beat::Spin);
-}
-
-/// The reel stopped on a Legendary: only its card is still lit.
-fn monster_reel_landed(s: &mut App) {
+/// A Legendary being opened from its first moment to its last, to film.
+fn monster_opening(s: &mut App) {
     opening_at(
         s,
         crate::monster::Rarity::Legendary,
-        crate::monster::Beat::Land,
+        crate::monster::Beat::Shake,
     );
 }
 
-/// The card has come forward, face down.
-fn monster_opening_rise(s: &mut App) {
+/// The can shaking itself; `--at` picks the moment.
+fn monster_opening_shake(s: &mut App) {
+    opening_at(s, crate::monster::Rarity::Rare, crate::monster::Beat::Shake);
+}
+
+/// The mouth has given, and the drink is out.
+fn monster_opening_burst(s: &mut App) {
     opening_at(
         s,
         crate::monster::Rarity::Legendary,
-        crate::monster::Beat::Rise,
+        crate::monster::Beat::Burst,
     );
 }
 
-/// The card turning over.
-fn monster_opening_turn(s: &mut App) {
-    opening_at(
-        s,
-        crate::monster::Rarity::Legendary,
-        crate::monster::Beat::Turn,
-    );
-}
-
-/// The can on it cracked open, for each rarity.
+/// The card out of its can, for each rarity.
 fn monster_opening_common(s: &mut App) {
     opening_at(
         s,
         crate::monster::Rarity::Common,
-        crate::monster::Beat::Crack,
+        crate::monster::Beat::Card,
     );
 }
 
@@ -3645,19 +3635,19 @@ fn monster_opening_uncommon(s: &mut App) {
     opening_at(
         s,
         crate::monster::Rarity::Uncommon,
-        crate::monster::Beat::Crack,
+        crate::monster::Beat::Card,
     );
 }
 
 fn monster_opening_rare(s: &mut App) {
-    opening_at(s, crate::monster::Rarity::Rare, crate::monster::Beat::Crack);
+    opening_at(s, crate::monster::Rarity::Rare, crate::monster::Beat::Card);
 }
 
 fn monster_opening_mythic(s: &mut App) {
     opening_at(
         s,
         crate::monster::Rarity::Mythic,
-        crate::monster::Beat::Crack,
+        crate::monster::Beat::Card,
     );
 }
 
@@ -3665,7 +3655,7 @@ fn monster_opening_legendary(s: &mut App) {
     opening_at(
         s,
         crate::monster::Rarity::Legendary,
-        crate::monster::Beat::Crack,
+        crate::monster::Beat::Card,
     );
 }
 
@@ -8769,19 +8759,17 @@ mod tests {
         let added = rt.state.monster.cans.last().unwrap().clone();
         assert_eq!(added.flavour, "khaotic");
         assert!(added.at > 0, "saved with when it was drunk");
-        // It spins on the reel, which covers the flavours: nothing more to tap.
-        assert!(rt.find("monster-reel").is_some());
-        assert_eq!(beat(&rt), Some(Beat::Spin));
+        // Its can shakes in the cabinet, which covers the flavours: nothing more to tap.
+        assert_eq!(beat(&rt), Some(Beat::Shake));
         let covered = |rt: &Runtime<App>| {
             let elements = rt.elements();
             let beside = |e: &&rune::ElementInfo| e.key.as_deref() == Some("monster-beside");
             elements.iter().find(beside).is_some_and(|e| e.inert)
         };
         assert!(covered(&rt));
-        // A press goes straight to the card turning over, the next one to the end.
+        // A press goes straight to the card, the next one to the end.
         click(&mut rt, "monster-stage");
-        assert_eq!(beat(&rt), Some(Beat::Turn));
-        assert!(rt.find("monster-reel").is_none());
+        assert_eq!(beat(&rt), Some(Beat::Card));
         click(&mut rt, "monster-stage");
         assert_eq!(beat(&rt), None);
         assert!(!covered(&rt), "the flavours are back");
@@ -9222,7 +9210,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_on_the_page_gives_a_face_down_card_away() {
+    fn nothing_on_the_page_gives_a_card_away_before_it_shows() {
         use crate::monster::{Beat, Rarity};
         let identity = can_rolling(Rarity::Legendary);
         let named = |rt: &Runtime<App>| {
@@ -9241,8 +9229,8 @@ mod tests {
                 .iter()
                 .any(|e| !e.exiting && e.label.as_deref() == Some(label.as_str()))
         };
-        for beat in [Beat::Spin, Beat::Land, Beat::Rise] {
-            let mut rt = runtime(monster_opening_rise, (1100.0, 1500.0));
+        for beat in [Beat::Shake, Beat::Hush, Beat::Burst] {
+            let mut rt = runtime(monster_opening, (1100.0, 1500.0));
             rt.state.monster.reveal.as_mut().unwrap().beat = beat;
             rt.invalidate();
             settle(&mut rt);
@@ -9273,10 +9261,10 @@ mod tests {
     #[test]
     fn escape_finishes_an_opening_before_it_leaves_the_page() {
         use crate::monster::Beat;
-        let mut rt = runtime(monster_reel, (1100.0, 1500.0));
+        let mut rt = runtime(monster_opening, (1100.0, 1500.0));
         settle(&mut rt);
         key(&mut rt, rune::Key::Escape, false);
-        assert_eq!(beat(&rt), Some(Beat::Turn), "the card, at once");
+        assert_eq!(beat(&rt), Some(Beat::Card), "the card, at once");
         key(&mut rt, rune::Key::Escape, false);
         assert_eq!(beat(&rt), None);
         assert_eq!(rt.state.tab, Tab::Monster);
@@ -9317,7 +9305,7 @@ mod tests {
         );
         settle(&mut rt);
         assert!(rt.find(&format!("showcase-{}", can.identity())).is_some());
-        assert!(rt.find("monster-reel").is_none());
+        assert!(rt.find("stage-drink").is_none());
         assert!(rt.find("monster-replay").is_some());
         // And it stays at rest: nothing starts over.
         for _ in 0..240 {
@@ -9327,9 +9315,9 @@ mod tests {
     }
 
     #[test]
-    fn an_opening_is_one_card_from_the_reel_to_the_cabinet() {
+    fn an_opening_is_one_card_from_its_can_to_the_cabinet() {
         let mut rt = runtime(monster_usual, (1400.0, 1500.0));
-        let mut turned = false;
+        let mut shown = false;
         open_a_can(&mut rt, |rt| {
             let identity = rt.state.monster.cans.last().unwrap().identity();
             let own = format!("showcase-{identity}");
@@ -9337,17 +9325,24 @@ mod tests {
             let elements = rt.elements();
             let cards = |e: &&rune::ElementInfo| e.key.as_deref() == Some(own.as_str());
             assert_eq!(elements.iter().filter(cards).count(), 1);
-            turned |= rt
-                .state
-                .monster
-                .reveal
-                .as_ref()
-                .is_some_and(|r| r.beat.face_up());
-            if turned {
-                assert!(rt.find("face").is_some());
-            }
+            shown |= beat(rt).is_some_and(|beat| beat.face_up());
         });
-        assert!(turned);
+        assert!(shown);
+    }
+
+    #[test]
+    fn the_drink_lies_over_the_page_and_the_press_that_skips_goes_through_it() {
+        let mut rt = runtime(monster_opening, (1100.0, 900.0));
+        settle(&mut rt);
+        let ([_, _, w, h], _) = rt.presented("stage-drink").unwrap();
+        assert!(w > 1000.0 && h > 700.0, "{w} by {h}");
+        assert!(rt.find("stage-light").is_some());
+        click(&mut rt, "monster-stage");
+        assert_eq!(beat(&rt), Some(crate::monster::Beat::Card));
+        // At rest nothing of it is left.
+        let mut rt = runtime(monster_usual, (1100.0, 900.0));
+        settle(&mut rt);
+        assert!(rt.find("stage-drink").is_none() && rt.find("stage-light").is_none());
     }
 
     #[test]
@@ -9367,8 +9362,8 @@ mod tests {
         ];
         for (way, leave) in ways {
             for scene in [
-                monster_reel as fn(&mut App),
-                monster_opening_rise,
+                monster_opening as fn(&mut App),
+                monster_opening_burst,
                 monster_opening_legendary,
             ] {
                 let mut rt = runtime(scene, (1100.0, 900.0));
@@ -9389,7 +9384,7 @@ mod tests {
                 settle(&mut rt);
                 assert_eq!(beat(&rt), None, "{way}: nothing left to run");
                 assert!(rt.find(&format!("showcase-{identity}")).is_some(), "{way}");
-                assert!(rt.find("monster-reel").is_none(), "{way}");
+                assert!(rt.find("stage-drink").is_none(), "{way}");
                 assert_eq!(rt.state.monster.cans.len(), cans, "{way}");
             }
         }
@@ -9402,7 +9397,7 @@ mod tests {
         let cans = rt.state.monster.cans.len();
         let shown = rt.state.monster.featured().unwrap().identity();
         click(&mut rt, "monster-replay");
-        assert_eq!(beat(&rt), Some(crate::monster::Beat::Spin));
+        assert_eq!(beat(&rt), Some(crate::monster::Beat::Shake));
         assert_eq!(rt.state.monster.counted().len(), cans, "you have seen it");
         assert!(rt.find(&format!("card-{shown}")).is_some());
         click(&mut rt, "monster-stage");
@@ -9604,7 +9599,7 @@ mod tests {
         open(&mut rt);
         click(&mut rt, "viewer-replay");
         assert!(!viewer_open(&rt));
-        assert_eq!(beat(&rt), Some(crate::monster::Beat::Spin));
+        assert_eq!(beat(&rt), Some(crate::monster::Beat::Shake));
         let ([_, y, _, h], _) = rt.presented("monster-stage").unwrap();
         assert!(y >= 0.0 && y + h <= 1500.0, "{y} to {}", y + h);
         click(&mut rt, "monster-stage");

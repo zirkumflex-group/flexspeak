@@ -796,28 +796,49 @@ pub fn best(cans: &[Can]) -> Option<&Can> {
     cans.iter().max_by_key(|can| can.rarity())
 }
 
-/// One beat of a can being opened. The opening is one motion: the reel runs and stops, the card
-/// it stopped on comes forward, turns over, and the can on it is cracked open.
+/// One beat of a can being opened. The opening is one motion: the can shakes by itself, holds
+/// still, bursts, and what was in it forms the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Beat {
-    /// The reel runs.
-    Spin,
-    /// It has stopped: the card under the marker lights up and the others go dark.
-    Land,
-    /// The card comes to the middle and grows to its full size, still face down.
-    Rise,
-    /// It turns over, and its can tips toward you as the tab levers up.
-    Turn,
-    /// The mouth gives: the light, the sound and the card's name.
-    Crack,
+    /// The can comes up and shakes. Its light climbs a step at each of `rungs`.
+    Shake,
+    /// It leans toward you and strains.
+    Hush,
+    /// The mouth gives, the drink shoots out, and gathers into the shape of the card.
+    Burst,
+    /// The drink runs off the card, which shows what it is, with its rarity in liquid letters.
+    Card,
+}
+
+/// Everything below is in milliseconds, for a Common to a Legendary: a rarer card shakes for
+/// longer, and there is more in its can.
+const HUSH_MS: [u32; 5] = [120, 260, 300, 380, 480];
+/// How long after the mouth gives the drink starts to gather, and how long it takes to form the
+/// card from then on.
+const GATHER_MS: [u32; 5] = [420, 700, 800, 850, 920];
+const FORM_MS: [u32; 5] = [420, 550, 580, 600, 620];
+const CARD_MS: [u32; 5] = [1200, 2550, 2550, 2650, 2850];
+/// When the light climbs to each rarity above Common, from the start of the shaking.
+const RUNGS_MS: [u32; 4] = [980, 1500, 2000, 2520];
+/// How long before the card is over its letters let go and run down.
+pub const DRIP_MS: u32 = 550;
+
+/// When the light in the can climbs a rarity, up to the card's own and never past it.
+pub fn rungs(rarity: Rarity) -> &'static [u32] {
+    &RUNGS_MS[..rarity.index()]
+}
+
+/// How long after the mouth gives the drink starts to gather.
+pub fn gather_ms(rarity: Rarity) -> u32 {
+    GATHER_MS[rarity.index()]
 }
 
 impl Beat {
-    pub const ALL: [Self; 5] = [Self::Spin, Self::Land, Self::Rise, Self::Turn, Self::Crack];
+    pub const ALL: [Self; 4] = [Self::Shake, Self::Hush, Self::Burst, Self::Card];
 
-    /// Whether the card shows what it is: from the moment it starts to turn.
+    /// Whether the card shows what it is.
     pub fn face_up(self) -> bool {
-        self >= Self::Turn
+        self >= Self::Card
     }
 
     /// The beat after this one; `None` once the card is open.
@@ -825,132 +846,25 @@ impl Beat {
         Self::ALL.get(self as usize + 1).copied()
     }
 
-    /// How long this beat of a card of `rarity` lasts, in milliseconds. The reel, its stop and
-    /// the turn are the same for every card; a rarer one takes longer to come forward, with its
-    /// can straining, and its light lasts longer.
+    /// How long this beat of a card of `rarity` lasts, in milliseconds.
     pub fn millis(self, rarity: Rarity) -> u32 {
+        let n = rarity.index();
         match self {
-            Self::Spin => REEL_SPIN.as_millis() as u32,
-            Self::Land => 620,
-            Self::Rise => match rarity {
-                Rarity::Common => 360,
-                Rarity::Uncommon => 420,
-                Rarity::Rare => 600,
-                Rarity::Mythic => 900,
-                Rarity::Legendary => 1300,
-            },
-            Self::Turn => TURN_MS + TAB_MS,
-            Self::Crack => match rarity {
-                Rarity::Common => 1000,
-                Rarity::Uncommon => 1100,
-                Rarity::Rare => 1300,
-                Rarity::Mythic => 1700,
-                Rarity::Legendary => 2300,
-            },
+            // A little past the last rung, so its light is seen before the can holds still.
+            Self::Shake => rungs(rarity).last().map_or(RUNGS_MS[0], |last| last + 220),
+            Self::Hush => HUSH_MS[n],
+            Self::Burst => GATHER_MS[n] + FORM_MS[n],
+            Self::Card => CARD_MS[n],
         }
     }
 
-    /// How long after `from` began this beat begins, in milliseconds.
-    pub fn after(self, from: Self, rarity: Rarity) -> u32 {
+    /// How long after the opening began this beat begins, in milliseconds.
+    pub fn begins(self, rarity: Rarity) -> u32 {
         Self::ALL
             .into_iter()
-            .filter(|beat| *beat >= from && *beat < self)
+            .filter(|beat| *beat < self)
             .map(|beat| beat.millis(rarity))
             .sum()
-    }
-}
-
-/// How long the card takes to turn over.
-pub const TURN_MS: u32 = 440;
-/// How long after it has turned its can's mouth gives. The can starts to tip while the card
-/// still turns, so the tab is up by the time you see it.
-pub const TAB_MS: u32 = 240;
-
-/// How long the reel of face-down cards runs before it stops on the card.
-pub const REEL_SPIN: StdDuration = StdDuration::from_millis(5200);
-/// How many cards the reel holds, and where among them the card is.
-pub const REEL_CANS: usize = 44;
-pub const REEL_STOP: usize = 38;
-/// Where the marker is over the reel when it starts, in cans from its left end.
-pub const REEL_START: f32 = 3.5;
-/// The reel's slowdown: quick out of the gate, then a long crawl into the stop.
-pub const REEL_EASING: rune::Easing = rune::Easing::cubic(0.1, 0.6, 0.15, 1.0);
-
-/// The reel a card is opened on: a row of face-down cards with the white can on them, each lit
-/// in one rarity's colour, that spins past a marker and stops on the card's own. Every reel
-/// runs the same time and stops a little off the middle of a can, so how it slows down gives
-/// nothing away.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Reel {
-    /// Each can's rarity, left to right; the card's is at `REEL_STOP`.
-    pub cans: Vec<Rarity>,
-    /// Where the marker stops within the card's can, in cans from its middle.
-    pub stop: f32,
-}
-
-impl Reel {
-    /// A reel for a card of `rarity`, its other cans drawn from `seed`. The cans around the card
-    /// come up a little more often in the rarer colours than the cards do, so the reel shows
-    /// them, and a Common or Uncommon often stops one can short of something rarer.
-    pub fn new(rarity: Rarity, seed: u64) -> Self {
-        let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
-        let mut next = move || {
-            // SplitMix64.
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        };
-        let shown = |roll: u64| match roll % 100 {
-            0..45 => Rarity::Common,
-            45..72 => Rarity::Uncommon,
-            72..88 => Rarity::Rare,
-            88..96 => Rarity::Mythic,
-            _ => Rarity::Legendary,
-        };
-        let mut cans: Vec<Rarity> = (0..REEL_CANS).map(|_| shown(next())).collect();
-        cans[REEL_STOP] = rarity;
-        if rarity <= Rarity::Uncommon && next() % 10 < 7 {
-            let near = if next() % 3 == 0 {
-                Rarity::Legendary
-            } else {
-                Rarity::Mythic
-            };
-            cans[REEL_STOP + 1] = near;
-        }
-        // Within the middle 70% of the can, so the marker is never on its edge.
-        let stop = ((next() % 1000) as f32 / 1000.0 - 0.5) * 0.7;
-        Self { cans, stop }
-    }
-
-    /// Where the marker is when the reel stops, in cans from its left end.
-    pub fn end(&self) -> f32 {
-        REEL_STOP as f32 + 0.5 + self.stop
-    }
-
-    /// When the marker passes from one can to the next, as fractions of `REEL_SPIN`: a tick
-    /// sounds at each.
-    pub fn ticks(&self) -> Vec<f32> {
-        let distance = self.end() - REEL_START;
-        let first = REEL_START.floor() as i32 + 1;
-        let last = self.end().floor() as i32;
-        (first..=last)
-            .map(|edge| {
-                let reach = (edge as f32 - REEL_START) / distance;
-                // The easing only rises, so halving finds where it reaches the edge.
-                let (mut low, mut high) = (0.0_f32, 1.0_f32);
-                for _ in 0..24 {
-                    let middle = (low + high) / 2.0;
-                    if REEL_EASING.eval(middle) < reach {
-                        low = middle;
-                    } else {
-                        high = middle;
-                    }
-                }
-                high
-            })
-            .collect()
     }
 }
 
@@ -963,11 +877,20 @@ pub struct Reveal {
     /// It has been opened before and is only shown once more, so there is nothing to give away.
     pub again: bool,
     pub beat: Beat,
-    /// The reel it is opened on.
-    pub reel: Reel,
     /// When the beat ends on the window's clock, in seconds; `None` until that clock has seen
     /// it begin.
     due: Option<f64>,
+}
+
+impl Reveal {
+    /// How far the opening is at `clock` on the window's clock, in seconds from its start as it
+    /// runs when nobody skips.
+    pub fn at(&self, clock: f64) -> f32 {
+        let begins = f64::from(self.beat.begins(self.rarity)) / 1000.0;
+        let lasts = f64::from(self.beat.millis(self.rarity)) / 1000.0;
+        let into = self.due.map_or(0.0, |due| clock - (due - lasts));
+        (begins + into.clamp(0.0, lasts)) as f32
+    }
 }
 
 /// What the last try at adding a can came to.
@@ -1239,7 +1162,7 @@ impl Tracker {
         linked && (same_uid(&ts3, member_uid) || ts6.eq_ignore_ascii_case(member_uid))
     }
 
-    /// Starts opening a saved card, with the reel. `again` is for one you have seen already.
+    /// Starts opening a saved card. `again` is for one you have seen already.
     pub fn start_reveal(&mut self, identity: String, again: bool) -> Option<&Reveal> {
         let rarity = self
             .cans
@@ -1248,16 +1171,12 @@ impl Tracker {
             .rarity();
         self.reveals += 1;
         self.selected = Some(identity.clone());
-        let seed = identity.bytes().fold(self.reveals, |hash, byte| {
-            hash.wrapping_mul(0x0100_0000_01b3) ^ u64::from(byte)
-        });
         Some(self.reveal.insert(Reveal {
             id: self.reveals,
             identity,
             rarity,
             again,
-            beat: Beat::Spin,
-            reel: Reel::new(rarity, seed),
+            beat: Beat::Shake,
             due: None,
         }))
     }
@@ -1277,11 +1196,10 @@ impl Tracker {
         self.reveal_at(next)
     }
 
-    /// Cuts the wait short: from the reel or the climb straight to the card turning over, and
-    /// from there to the end. Returns the beat it is at now, as `advance_reveal` does.
+    /// Cuts the wait short: straight to the card, and from there to the end. Returns the beat it is at now, as `advance_reveal` does.
     pub fn skip_reveal(&mut self) -> Option<Beat> {
         let face_up = self.reveal.as_ref()?.beat.face_up();
-        self.reveal_at((!face_up).then_some(Beat::Turn))
+        self.reveal_at((!face_up).then_some(Beat::Card))
     }
 
     fn reveal_at(&mut self, beat: Option<Beat>) -> Option<Beat> {
@@ -1306,7 +1224,7 @@ impl Tracker {
         })
     }
 
-    /// The card still face down, whose rarity nothing on the page may give away yet.
+    /// The card not shown yet, whose rarity nothing on the page may give away yet.
     pub fn hidden_can(&self) -> Option<&str> {
         self.reveal
             .as_ref()
@@ -1314,7 +1232,7 @@ impl Tracker {
             .map(|reveal| reveal.identity.as_str())
     }
 
-    /// The cans the page counts: all but one whose card is still face down, which a figure going
+    /// The cans the page counts: all but one whose card isn't shown yet, which a figure going
     /// up would give away.
     pub fn counted(&self) -> Cow<'_, [Can]> {
         let Some(hidden) = self.hidden_can() else {
@@ -1512,30 +1430,53 @@ mod tests {
 
     #[test]
     fn a_rarer_card_takes_longer_to_open_and_none_keeps_you_long() {
-        let opened = |rarity| -> u32 {
-            Beat::ALL
-                .into_iter()
-                .filter(|beat| *beat > Beat::Spin)
-                .map(|beat| beat.millis(rarity))
-                .sum()
-        };
         for pair in Rarity::ALL.windows(2) {
-            assert!(opened(pair[0]) < opened(pair[1]), "{pair:?}");
+            for beat in [Beat::Shake, Beat::Hush, Beat::Burst] {
+                assert!(beat.millis(pair[0]) < beat.millis(pair[1]), "{pair:?}");
+            }
         }
-        assert!(opened(Rarity::Common) < 3000, "most cans are Common");
-        assert!(opened(Rarity::Legendary) < 5500);
+        let shown = |rarity| Beat::Card.begins(rarity);
+        assert!(shown(Rarity::Common) < 2000, "most cans are Common");
+        assert!(shown(Rarity::Legendary) < 5000);
     }
 
     #[test]
-    fn a_card_shows_its_face_only_from_the_turn_on() {
+    fn the_light_climbs_only_to_the_cards_own_rarity_while_the_can_shakes() {
+        for rarity in Rarity::ALL {
+            let rungs = rungs(rarity);
+            assert_eq!(rungs.len(), rarity.index());
+            assert!(rungs.windows(2).all(|pair| pair[1] - pair[0] > 334));
+            let shaking = Beat::Shake.millis(rarity);
+            assert!(rungs.iter().all(|at| *at < shaking));
+        }
+    }
+
+    #[test]
+    fn a_card_shows_its_face_only_once_it_has_formed() {
         let up: Vec<Beat> = Beat::ALL.into_iter().filter(|b| b.face_up()).collect();
-        assert_eq!(up, [Beat::Turn, Beat::Crack]);
-        assert_eq!(Beat::Crack.next(), None);
+        assert_eq!(up, [Beat::Card]);
+        assert_eq!(Beat::Card.next(), None);
+        assert_eq!(Beat::Shake.begins(Rarity::Common), 0);
         assert_eq!(
-            Beat::Turn.after(Beat::Land, Rarity::Common),
-            Beat::Land.millis(Rarity::Common) + Beat::Rise.millis(Rarity::Common)
+            Beat::Burst.begins(Rarity::Common),
+            Beat::Shake.millis(Rarity::Common) + Beat::Hush.millis(Rarity::Common)
         );
-        assert_eq!(Beat::Land.after(Beat::Land, Rarity::Common), 0);
+    }
+
+    #[test]
+    fn an_opening_knows_how_far_it_is_and_a_skip_moves_it_on() {
+        let mut t = Tracker::default();
+        t.add(0, 1);
+        let identity = t.cans[0].identity();
+        let rarity = t.cans[0].rarity();
+        t.start_reveal(identity, false);
+        assert_eq!(t.reveal.as_ref().unwrap().at(9.0), 0.0, "not seen yet");
+        t.reveal_due(5.0);
+        assert!((t.reveal.as_ref().unwrap().at(5.25) - 0.25).abs() < 0.001);
+        t.skip_reveal();
+        t.reveal_due(5.5);
+        let card = Beat::Card.begins(rarity) as f32 / 1000.0;
+        assert!((t.reveal.as_ref().unwrap().at(5.6) - card - 0.1).abs() < 0.001);
     }
 
     #[test]
@@ -1566,49 +1507,20 @@ mod tests {
     }
 
     #[test]
-    fn a_skip_goes_to_the_turn_and_a_second_one_ends_it() {
+    fn a_skip_goes_to_the_card_and_a_second_one_ends_it() {
         let mut t = Tracker::default();
         t.add(0, 1);
         let identity = t.cans[0].identity();
-        for beat in [Beat::Spin, Beat::Land, Beat::Rise] {
+        for beat in [Beat::Shake, Beat::Hush, Beat::Burst] {
             t.start_reveal(identity.clone(), false);
             while t.reveal.as_ref().unwrap().beat < beat {
                 t.advance_reveal();
             }
-            assert_eq!(t.skip_reveal(), Some(Beat::Turn), "from {beat:?}");
+            assert_eq!(t.skip_reveal(), Some(Beat::Card), "from {beat:?}");
             assert_eq!(t.skip_reveal(), None);
             assert!(t.reveal.is_none());
         }
         assert_eq!(t.skip_reveal(), None, "nothing left to skip");
-    }
-
-    #[test]
-    fn the_reel_stops_on_the_card_and_ticks_once_a_can() {
-        for rarity in Rarity::ALL {
-            for seed in 0..200 {
-                let reel = Reel::new(rarity, seed);
-                assert_eq!(reel.cans.len(), REEL_CANS);
-                assert_eq!(reel.cans[REEL_STOP], rarity);
-                assert!(reel.stop.abs() <= 0.35, "never on a can's edge");
-                let ticks = reel.ticks();
-                assert_eq!(
-                    ticks.len(),
-                    (reel.end().floor() - REEL_START.floor()) as usize
-                );
-                assert!(ticks.windows(2).all(|pair| pair[0] < pair[1]));
-                assert!(ticks.iter().all(|at| (0.0..=1.0).contains(at)));
-            }
-        }
-        // The same card always gets the same reel.
-        assert_eq!(Reel::new(Rarity::Rare, 7), Reel::new(Rarity::Rare, 7));
-    }
-
-    #[test]
-    fn a_common_reel_often_stops_just_short_of_something_rarer() {
-        let near = (0..1000)
-            .filter(|seed| Reel::new(Rarity::Common, *seed).cans[REEL_STOP + 1] >= Rarity::Mythic)
-            .count();
-        assert!(near > 600, "{near}");
     }
 
     #[test]
