@@ -234,7 +234,7 @@ fn muted_talk(s: &App, t: &Theme) -> Option<El> {
                         "Unmute",
                         Some(&icons::MIC),
                         Variant::Primary,
-                        Some(Message::Mute),
+                        Some(Message::MuteKey),
                     )),
             ),
     )

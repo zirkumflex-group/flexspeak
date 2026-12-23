@@ -231,7 +231,8 @@ impl Processed {
 }
 
 /// What automatic gain has settled at. WebRTC doesn't say, so it is read off the level going in
-/// and coming out.
+/// and coming out. It moves with every loud or quiet word, by 5 dB and more after a shout, so
+/// this is its average over the last minute of speech and not where it happens to stand.
 #[derive(Default)]
 struct GainMeter {
     db: f32,
@@ -239,8 +240,14 @@ struct GainMeter {
 }
 
 impl GainMeter {
-    /// Blocks of speech before the gain counts as settled: three seconds.
+    /// Blocks of speech the gain takes to settle: three seconds, which the average leaves out.
     const SETTLED: usize = 300;
+    /// Blocks the average then needs before it is worth keeping: five seconds, so one shout in a
+    /// short session is not all there is to it.
+    const ENOUGH: usize = 500;
+    /// Blocks the average goes back over: a minute.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    const MINUTE: usize = 6_000;
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn add(&mut self, before: &[f32; SAMPLES], after: &[f32; SAMPLES]) {
@@ -251,13 +258,15 @@ impl GainMeter {
         // Between -32 and about -12 dBFS out: a voice, which the gain brings to some -20, and
         // not the noise it keeps below -50 nor peaks its limiter held down.
         if before > 0.0 && power > 6e-4 && peak < 0.7 {
-            self.db = 10.0 * (power / before).log10();
+            let now = 10.0 * (power / before).log10();
             self.blocks += 1;
+            let counted = self.blocks.saturating_sub(Self::SETTLED);
+            self.db += (now - self.db) / counted.clamp(1, Self::MINUTE) as f32;
         }
     }
 
     fn settled(&self) -> Option<f32> {
-        (self.blocks >= Self::SETTLED).then_some(self.db)
+        (self.blocks >= Self::SETTLED + Self::ENOUGH).then_some(self.db)
     }
 }
 
@@ -280,8 +289,8 @@ impl Gains {
     /// WebRTC's own start, for a microphone not heard before.
     const UNKNOWN: f32 = 15.0;
     /// A little under what was learned: too quiet for a moment is kinder than too loud, and the
-    /// gain makes this up in half a second.
-    const CAUTION: f32 = 3.0;
+    /// gain makes this up in half a second at a normal voice.
+    const CAUTION: f32 = 2.0;
     /// Changes smaller than this aren't worth writing down: a voice moves this much by itself.
     const WORTH: f32 = 2.0;
 
@@ -1018,17 +1027,19 @@ mod tests {
             ..Settings::default()
         };
         for level in [-28.0, -10.0, 0.0] {
-            // A second of a quiet room, then ten of speech.
+            // A second of a quiet room, then twenty of speech.
             let mut input = scaled(&rumble(100), -40.0);
-            input.extend(scaled(&voice(1000), level));
+            input.extend(scaled(&voice(2000), level));
             // The mean output level of one second, from `at` seconds of speech on.
             let second =
                 |output: &[f32], at: usize| decibels(&output[(at + 1) * 48_000..][..48_000]);
             let mut processor = Processor::new(settings)?;
             assert_eq!(processor.settled_gain(), None);
             let cold = run(&mut processor, &input)?;
-            let learned = processor.settled_gain().expect("ten seconds were spoken");
-            let settled = second(&cold, 9);
+            let learned = processor
+                .settled_gain()
+                .expect("twenty seconds were spoken");
+            let settled = second(&cold, 19);
 
             let gains = Gains::default();
             assert_eq!(gains.start("mic"), Gains::UNKNOWN);
@@ -1049,6 +1060,34 @@ mod tests {
         Ok(())
     }
 
+    /// Closed just after a shout, the app remembered the gain that shout had pulled down, and the
+    /// next start sent the first sentences up to 10 dB too quiet.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn one_loud_moment_is_not_what_a_microphone_settled_at() {
+        let mut meter = GainMeter::default();
+        let talk = |meter: &mut GainMeter, seconds: usize, db: f32| {
+            let gain = 10.0_f32.powf(db / 20.0);
+            for _ in 0..seconds * 100 {
+                meter.add(&[0.1 / gain; SAMPLES], &[0.1; SAMPLES]);
+            }
+        };
+        talk(&mut meter, 3, 15.0);
+        // A few words and a shout say nothing yet.
+        talk(&mut meter, 4, 2.0);
+        assert_eq!(meter.settled(), None);
+        let mut meter = GainMeter::default();
+        talk(&mut meter, 3, 15.0);
+        // The way from the start gain is left out, and the first minute counts in full.
+        talk(&mut meter, 40, 11.0);
+        assert!((meter.settled().unwrap() - 11.0).abs() < 0.1);
+        talk(&mut meter, 3, 2.0);
+        assert!((meter.settled().unwrap() - 11.0).abs() < 1.0);
+        // Turned down for good, it is followed.
+        talk(&mut meter, 180, 2.0);
+        assert!((meter.settled().unwrap() - 2.0).abs() < 1.0);
+    }
+
     #[test]
     fn gains_are_kept_per_microphone_and_saved_only_when_they_change() {
         let gains = Gains::default();
@@ -1056,7 +1095,7 @@ mod tests {
         assert_eq!(gains.unsaved(), None, "tests have no device");
         gains.note("mic", 5.04);
         gains.note("headset", -4.0);
-        assert_eq!(gains.start("mic"), 2.0);
+        assert_eq!(gains.start("mic"), 3.0);
         assert_eq!(gains.start("headset"), 0.0, "WebRTC only ever amplifies");
         assert_eq!(gains.start("other"), 15.0);
         let saved = gains.unsaved().unwrap();
@@ -1081,7 +1120,7 @@ mod tests {
         Gains::save(&path, &saved).unwrap();
         later.load(&path);
         std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(later.start("mic"), 17.0);
+        assert_eq!(later.start("mic"), 18.0);
         assert_eq!(later.start("headset"), 0.0);
         assert_eq!(later.unsaved(), None);
     }

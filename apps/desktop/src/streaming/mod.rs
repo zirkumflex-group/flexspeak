@@ -33,7 +33,7 @@ pub use publish_media::sources as share_sources;
 pub use publish_media::still as share_still;
 
 pub(crate) use rtc::Output as MediaEvent;
-pub use session::{Session, connection_ended, ended_as_expected, publisher_said_no};
+pub use session::{SESSION_ENDED, Session, connection_ended, ended_as_expected, publisher_said_no};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},

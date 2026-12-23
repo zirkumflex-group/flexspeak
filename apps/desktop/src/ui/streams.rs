@@ -21,7 +21,7 @@ use super::theme::{Theme, motion, radius, shadow, size, ty};
 use super::widgets::{
     Range, Variant, button, choice, choice_of_words, choice_with_help, divider, faint, flush_end,
     icon_button, icon_button_with, lit_dot, meter, muted, picker, pulse, scroll_page, slider,
-    slider_with_home, struck, switch_line, vertical_divider,
+    slider_with_home, switch_line, vertical_divider,
 };
 use super::{BarHold, ShareMenu, StreamMenu, TileClick, TileDrag, chat, dispatch, icons, theme};
 use crate::streaming::{
@@ -292,13 +292,16 @@ fn fullscreen_button(s: &App, t: &Theme, id: &str) -> El {
 
 /// Your microphone and your sound, for full screen: the sidebar that has them is away.
 fn voice_buttons(s: &App, t: &Theme) -> El {
-    let deafened = s.playback_icon() == crate::Icon::HeadphoneOff;
-    let mic_off = s.microphone_icon() == crate::Icon::MicOff;
-    let glyph = |glyph: &'static rune::Icon, off: Option<&'static rune::Icon>| match off {
-        Some(off) => struck(t, off, &icons::STRIKE, 16.0),
-        None => icon(glyph, 16.0).color(t.text).a11y_hidden(),
-    };
     let on = !s.switchable().is_empty();
+    // The rail is away as well, so a struck microphone here must not read as heard by nobody.
+    // The tooltip names those who do hear you.
+    let microphone = el()
+        .size(16.0, 16.0)
+        .child(super::home::microphone_glyph(s, t))
+        .children(
+            s.heard_elsewhere()
+                .then(|| lit_dot(t.good).key("heard-elsewhere").absolute(13.0, -4.0)),
+        );
     row()
         .key("voice-buttons")
         .gap(4.0)
@@ -306,10 +309,7 @@ fn voice_buttons(s: &App, t: &Theme) -> El {
         .child(icon_button_with(
             t,
             "mute",
-            glyph(
-                s.microphone_icon().glyph(),
-                mic_off.then_some(&icons::MIC_OFF_GLYPH),
-            ),
+            microphone,
             super::home::microphone_help(s),
             Variant::Floating,
             on.then_some(Message::Mute),
@@ -317,10 +317,7 @@ fn voice_buttons(s: &App, t: &Theme) -> El {
         .child(icon_button_with(
             t,
             "deafen",
-            glyph(
-                s.playback_icon().glyph(),
-                deafened.then_some(&icons::HEADPHONE_OFF_GLYPH),
-            ),
+            super::home::sound_glyph(s, t),
             super::home::deafen_help(s),
             Variant::Floating,
             on.then_some(Message::Deafen),

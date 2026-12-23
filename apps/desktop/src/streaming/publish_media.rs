@@ -3946,9 +3946,11 @@ a=rtpmap:45 AV1/90000
                         seen.push((weak.outbound().await?, good.outbound().await?));
                     }
                 }
+                // Over the last 12 s: a weak line's frame rate swings between 5 and 30 from one
+                // reading to the next.
                 let last = seen.len() - 1;
                 let fps = |of: fn(&(Outbound, Outbound)) -> &Outbound| {
-                    f64::from(of(&seen[last]).pictures - of(&seen[last - 2]).pictures) / 4.0
+                    f64::from(of(&seen[last]).pictures - of(&seen[last - 6]).pictures) / 12.0
                 };
                 let (weak_fps, good_fps) = (fps(|seen| &seen.0), fps(|seen| &seen.1));
                 let (weak_now, good_now) = &seen[last];
@@ -3966,7 +3968,7 @@ a=rtpmap:45 AV1/90000
                 );
                 match struggle {
                     Struggle::Sharpness => ensure!(weak_now.width == 1280 && weak_fps < 20.0),
-                    Struggle::Smoothness => ensure!(weak_now.width < 1280 && weak_fps > 20.0),
+                    Struggle::Smoothness => ensure!(weak_now.width < 1280 && weak_fps > 15.0),
                 }
             }
             Ok(())

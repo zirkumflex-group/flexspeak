@@ -345,6 +345,10 @@ pub struct UiState {
     pub settings_target: Option<(String, u64)>,
     /// How many search results have been opened, which tells their timers apart.
     pub settings_jumps: u64,
+    /// Find Me was picked: your own row in the channels is marked until its timer clears it.
+    pub found_me: bool,
+    /// How often it was, which tells those timers apart.
+    pub finds: u64,
     pub monster_search: TextEdit,
     pub monster_email: TextEdit,
     pub monster_login_code: TextEdit,
@@ -490,8 +494,9 @@ pub struct UiState {
     pub window_zoom: f32,
     /// Animations are off, by the setting here or the system's own, as the view last found it.
     pub reduced_motion: bool,
-    /// What the microphone meter shows; see `App::microphone_meter`.
+    /// What the microphone meters show; see `App::microphone_meter` and `App::input_meter`.
     pub microphone_meter: rune::Live<f32>,
+    pub input_meter: rune::Live<f32>,
 }
 
 impl UiState {
@@ -515,6 +520,8 @@ impl Default for UiState {
             settings_pick: 0,
             settings_target: None,
             settings_jumps: 0,
+            found_me: false,
+            finds: 0,
             monster_search: TextEdit::new(""),
             monster_email: TextEdit::new(""),
             monster_login_code: TextEdit::new(""),
@@ -589,6 +596,7 @@ impl Default for UiState {
             window_zoom: 1.0,
             reduced_motion: false,
             microphone_meter: rune::Live::new(0.0),
+            input_meter: rune::Live::new(0.0),
             unseen: false,
             changelog_open: false,
             sound_groups: std::collections::BTreeSet::new(),
@@ -717,6 +725,9 @@ impl App {
     }
 }
 
+/// How long a row you were taken to stays marked: a setting you searched for, or your own.
+pub const MARKED: Duration = Duration::from_millis(1800);
+
 /// Runs one message on the UI thread and carries out what it returns.
 pub fn dispatch(s: &mut App, tx: &mut Tx, message: Message) {
     if !dispatch_visible(s, tx, message) {
@@ -757,11 +768,19 @@ fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
     let connection = connection_shown(s);
     let chatting = matches!(message, Message::Chat(_));
     let target = chatting.then(|| s.server().chat.target.clone());
-    let place = own_place(s);
+    let place = (s.active, s.server().own_place());
+    let finds = s.ui.finds;
     let task = s.update(message);
-    // Arriving on a server, or being moved, brings your own row into view in a long tree.
-    if let Some((_, me)) = own_place(s).filter(|now| Some(*now) != place) {
-        tx.scroll_into_view_in("channel-scroll", format!("member-{me}"));
+    // Arriving on a server, or being moved, brings your own row into view in a long tree, and so
+    // does looking for yourself.
+    let now = (s.active, s.server().own_place());
+    if let (_, Some((_, me))) = now {
+        let row = format!("member-{me}");
+        if s.ui.finds != finds {
+            tx.scroll_center_in("channel-scroll", row);
+        } else if now != place {
+            tx.scroll_into_view_in("channel-scroll", row);
+        }
     }
     // A conversation opened from elsewhere may have its tab scrolled out of the bar.
     if let Some(before) = target
@@ -784,6 +803,7 @@ fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
     }
     s.sync_fields();
     s.microphone_meter();
+    s.input_meter();
     s.sync_push_to_talk();
     sync_tray(s);
     sync_fullscreen(s, tx);
@@ -795,13 +815,6 @@ fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
 fn connection_shown(s: &App) -> (usage::Health, &'static str, Option<usage::Health>) {
     let (health, label, _) = s.connection_status();
     (health, label, home::unstable(s).map(|(_, health)| health))
-}
-
-/// The channel you are in and your own id there, once the server has said.
-fn own_place(s: &App) -> Option<(u64, u16)> {
-    let channel = s.server().state.current.as_ref()?;
-    let me = channel.members.iter().find(|member| member.is_self)?;
-    Some((channel.id, me.id))
 }
 
 /// Takes the window full screen while a stream should fill it, and back when it ends: you
@@ -838,8 +851,8 @@ fn tray_action(handle: &rune::AppHandle<App>, action: crate::tray::Action) {
     use crate::tray::Action;
     let message = match action {
         Action::Show => return handle.open(),
-        Action::Mute => Message::Mute,
-        Action::Deafen => Message::Deafen,
+        Action::Mute => Message::MuteKey,
+        Action::Deafen => Message::DeafenKey,
         Action::Disconnect => Message::TrayDisconnect,
         Action::Quit => Message::Quit,
     };

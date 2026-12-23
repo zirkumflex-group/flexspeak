@@ -7,8 +7,9 @@ use rune_kit::{Kit, Menu, MenuItem, Placement, context_menu};
 
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{
-    Variant, button, card, divider, faint, heading, icon_button, icon_button_with, lead, lit_dot,
-    live_meter, muted, pulse, scroll_page, struck, vertical_divider,
+    Variant, blocked_microphone, button, card, divider, faint, heading, icon_button,
+    icon_button_with, lead, lit_dot, live_meter, muted, pulse, scroll_page, struck,
+    vertical_divider,
 };
 use super::{
     ServersMenu, chat, connection, dispatch, icons, log, members, monster, rail, send, statistics,
@@ -1040,41 +1041,26 @@ fn selection_bar(s: &App, t: &Theme) -> Option<El> {
 /// What is yours, at the very foot of the sidebar: going live or what you share, your
 /// microphone, your sound and the way out, then your microphone's level.
 fn voice_controls(s: &App, t: &Theme, k: &Kit) -> El {
-    // One microphone and one pair of ears: with several servers these two switch all of them,
-    // and the marks on the rail switch one.
+    // They show the server on screen and always change it. With several servers, muting and
+    // deafening go for all of them; the marks on the rail switch one.
     let enabled = !s.switchable().is_empty();
     let mut controls = row().w_full().gap(6.0).center_y();
-    for (key, glyph, label, message, off, on) in [
+    for (key, glyph, label, message) in [
         (
             "mute",
-            s.microphone_icon().glyph(),
+            microphone_glyph(s, t),
             microphone_help(s),
             Message::Mute,
-            (s.microphone_icon() == crate::Icon::MicOff).then_some(&icons::MIC_OFF_GLYPH),
-            enabled,
         ),
-        (
-            "deafen",
-            s.playback_icon().glyph(),
-            deafen_help(s),
-            Message::Deafen,
-            (s.playback_icon() == crate::Icon::HeadphoneOff).then_some(&icons::HEADPHONE_OFF_GLYPH),
-            enabled,
-        ),
+        ("deafen", sound_glyph(s, t), deafen_help(s), Message::Deafen),
     ] {
-        // Off is drawn as the tree and the rail draw it: the glyph plain, only its strike red.
-        // The button itself stays plain, so red beside it can mean one thing, a live share.
-        let glyph = match off {
-            Some(off) => struck(t, off, &icons::STRIKE, 16.0),
-            None => icon(glyph, 16.0).color(t.text).a11y_hidden(),
-        };
         controls = controls.child(voice_button(icon_button_with(
             t,
             key,
             glyph,
             label,
             Variant::Quiet,
-            on.then_some(message),
+            enabled.then_some(message),
         )));
     }
     // The way out stands apart from what you switch while you talk, as on a stream's bar.
@@ -1117,22 +1103,48 @@ fn divider_over(s: &App, t: &Theme) -> Option<El> {
     (!s.log_pane.collapsed).then(|| divider(t).mt(-10.0).mb(2.0))
 }
 
+/// Your microphone on its button, for the server on screen. Off is drawn as the tree and the rail
+/// draw it: the glyph plain, only its strike red. The button itself stays plain, so red beside it
+/// can mean one thing, a live share. Where the channel doesn't let you talk, it has a lock.
+pub(super) fn microphone_glyph(s: &App, t: &Theme) -> El {
+    match s.microphone_icon() {
+        crate::Icon::MicOff if s.blocked_here() => blocked_microphone(t, 16.0),
+        crate::Icon::MicOff => struck(t, &icons::MIC_OFF_GLYPH, &icons::STRIKE, 16.0),
+        open => icon(open.glyph(), 16.0).color(t.text).a11y_hidden(),
+    }
+}
+
+/// Your sound on its button, drawn the same way.
+pub(super) fn sound_glyph(s: &App, t: &Theme) -> El {
+    match s.playback_icon() {
+        crate::Icon::HeadphoneOff => struck(t, &icons::HEADPHONE_OFF_GLYPH, &icons::STRIKE, 16.0),
+        on => icon(on.glyph(), 16.0).color(t.text).a11y_hidden(),
+    }
+}
+
 /// The microphone button's tooltip: why it is on or off, what a click does with its global
 /// key, and how you talk in push-to-talk or voice activation. With several servers it names
 /// those that hear you, and those a click opens again.
 pub(super) fn microphone_help(s: &App) -> String {
     let session = s.server();
-    let (servers, mutes) = s.mute_key();
+    let (servers, mutes) = s.mute_button();
     let (state, action) = if s.switchable().len() > 1 {
         let heard = s.switchable().into_iter().filter(|s| s.hears_you());
         let heard: Vec<_> = heard.map(|session| session.id).collect();
+        let blocked = format!("Your channel on {} doesn't let you talk", session.title());
         (
-            if heard.is_empty() {
-                "Nobody hears you".to_owned()
-            } else {
-                format!("Heard on {}", s.named(&heard))
+            match (s.blocked_here(), heard.is_empty()) {
+                (true, true) => blocked,
+                (true, false) => format!("{blocked}\nHeard on {}", s.named(&heard)),
+                (false, true) => "Nobody hears you".to_owned(),
+                (false, false) => format!("Heard on {}", s.named(&heard)),
             },
-            if mutes {
+            if mutes && s.mute_here().is_some() {
+                format!(
+                    "Mute on {} · it stays off there while you're deafened",
+                    session.title()
+                )
+            } else if mutes {
                 "Mute everywhere".to_owned()
             } else {
                 format!("Unmute on {}", s.named(&servers))
@@ -1140,7 +1152,11 @@ pub(super) fn microphone_help(s: &App) -> String {
         )
     } else {
         (
-            format!("Microphone: {}", s.microphone_status()),
+            if s.blocked_here() {
+                "Your channel doesn't let you talk".to_owned()
+            } else {
+                format!("Microphone: {}", s.microphone_status())
+            },
             // Deafening keeps the microphone off, but the button still changes your own mute,
             // which is what you get back once you undeafen.
             if session.muted {
@@ -1153,7 +1169,13 @@ pub(super) fn microphone_help(s: &App) -> String {
             .to_owned(),
         )
     };
-    let mut help = format!("{state}\n{}", with_key(action, &s.keybinds.toggle_mute));
+    // The key is named only where it does the same.
+    let action = if s.mute_key() == (servers, mutes) {
+        with_key(action, &s.keybinds.toggle_mute)
+    } else {
+        action
+    };
+    let mut help = format!("{state}\n{action}");
     match s.transmission.mode {
         crate::transmission::Mode::PushToTalk => {
             let key = s.keybinds.push_to_talk.trim();
@@ -1177,14 +1199,18 @@ Voice activation",
 
 /// The sound button's tooltip: what a click does, with its global key.
 pub(super) fn deafen_help(s: &App) -> String {
-    let (servers, deafens) = s.deafen_key();
+    let (servers, deafens) = s.deafen_button();
     let action = match (s.switchable().len() > 1, deafens) {
         (false, _) if s.server().deafened => "Undeafen".to_owned(),
         (false, _) => "Deafen".to_owned(),
         (true, true) => "Deafen everywhere".to_owned(),
         (true, false) => format!("Undeafen on {}", s.named(&servers)),
     };
-    with_key(action, &s.keybinds.toggle_deafen)
+    if s.deafen_key() == (servers, deafens) {
+        with_key(action, &s.keybinds.toggle_deafen)
+    } else {
+        action
+    }
 }
 
 /// A control's help with the global key bound to it, as "Settings · Ctrl+," reads.
@@ -1398,6 +1424,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                     detail,
                     s.server().talking.contains(&member.id),
                     s.server().selected_members.contains(&member.id),
+                    member.is_self && s.ui.found_me,
                     s.ui.drag
                         .as_ref()
                         .is_some_and(|drag| drag.ids.contains(&member.id)),
@@ -1424,7 +1451,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                 s.server().connected,
                 s.loopback,
                 s.server().deafened,
-                s.loopback || s.server().hears_you(),
+                (s.loopback || s.server().hears_you(), s.blocked_here()),
                 s.ui.drag.as_ref().and_then(|drag| drag.target),
             ),
             || {
@@ -1732,10 +1759,13 @@ const LEVEL_LINE: f32 = 13.0;
 
 /// One person, `step` in from where a channel's row starts.
 fn member_row(s: &App, t: &Theme, member: &client::Member, current: bool, step: f32) -> El {
-    let mic_muted = member.mic_muted || (member.is_self && !s.loopback && !s.server().hears_you());
+    let blocked = member.is_self && s.blocked_here();
+    let quiet = member.is_self && !s.loopback && !s.server().hears_you();
     let sound_muted = member.sound_muted || (member.is_self && s.server().deafened);
     let talking = s.server().talking.contains(&member.id);
-    let mic = if mic_muted {
+    let mic = if blocked {
+        Mic::Blocked
+    } else if member.mic_muted || quiet {
         Mic::Muted
     } else if member.mic_deactivated {
         Mic::Deactivated
@@ -1842,11 +1872,17 @@ fn member_row(s: &App, t: &Theme, member: &client::Member, current: bool, step: 
                 )),
         );
     }
-    col()
+    let mut line = col()
         .key(format!("member-{}", member.id))
         .w_full()
-        .radius(radius::ROW)
-        .transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)))
+        .radius(radius::ROW);
+    // Find Me brought it into view, and says which one it is.
+    if member.is_self {
+        line = line
+            .fill(t.accent.alpha(if s.ui.found_me { 0.3 } else { 0.0 }))
+            .motion(motion::QUICK);
+    }
+    line.transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)))
         .children(glow)
         .child(entry)
         .children(level)
@@ -1886,6 +1922,8 @@ enum Mic {
     Muted,
     /// Switched off in their client, so there is nothing to unmute until they turn it back on.
     Deactivated,
+    /// Yours, on in a channel that doesn't let you talk.
+    Blocked,
 }
 
 /// What you'll hear from someone, in one place, where TeamSpeak puts it: headphones struck
@@ -1906,6 +1944,13 @@ fn voice_icon(t: &Theme, talking: bool, mic: Mic, sound_muted: bool) -> El {
                 "Microphone deactivated",
             )),
             Mic::On => None,
+            Mic::Blocked => {
+                let help = "This channel doesn't let you talk";
+                return slot
+                    .help(help)
+                    .label(help)
+                    .child(blocked_microphone(t, 14.0).key("blocked"));
+            }
         }
     };
     if let Some((glyph, mark, help)) = muted {

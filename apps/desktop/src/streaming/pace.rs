@@ -139,6 +139,10 @@ impl Pictures {
 /// to nothing. The picture that moves next then came through at two or four frames a second
 /// until the estimate had climbed back.
 const FLOOR: u64 = 600_000;
+/// What a line that is full is still taken to carry beside the sound, in bit/s. With nothing at
+/// all libwebrtc went down to 30 kbit/s, where one lost packet is a tenth of them, and the
+/// picture stood still for 10 to 20 seconds on a line that carried 5 Mbit/s right after.
+const LAST_FLOOR: u64 = 200_000;
 /// What a pixel of a picture needs at least, in bits, to look like more than a smear.
 const BITS_PER_PIXEL: f64 = 0.015;
 /// How a picture gives way, step by step: the share of the frame rate with "Keep It Sharp", and
@@ -149,6 +153,10 @@ const LEAST_FPS: f64 = 5.0;
 /// Readings in a row before a picture gives way, and before it takes a step back.
 const WORSE: u32 = 3;
 const BETTER: u32 = 5;
+/// Readings in a row before the full frame rate is back at once, on a line without trouble that
+/// has this many times what it needs. There the longer wait only kept the picture slow.
+const PLENTY: u32 = 2;
+const PLENTY_OF: f64 = 2.0;
 /// Readings in a row that make a line full, and that a full line then has to be fine for before
 /// it gets its floor back, if it carries that much by now. That wait doubles each time, up to
 /// the limit.
@@ -177,7 +185,7 @@ pub struct Limits {
     pub fps: f64,
     /// How many times smaller each side of the picture is.
     pub shrink: f64,
-    /// The least its connection is taken to carry, in bit/s, or whatever libwebrtc makes of it.
+    /// The least its connection is taken to carry, in bit/s. Without one, libwebrtc's own.
     pub floor: Option<u64>,
 }
 
@@ -199,7 +207,9 @@ pub struct Line {
     worse: (u32, usize),
     /// Readings in a row that had room for more, and the most careful step among them.
     better: (u32, usize),
-    /// The line is full, so nothing holds its estimate up.
+    /// Readings in a row without trouble and with plenty of room for the full frame rate.
+    plenty: u32,
+    /// The line is full, so little holds its estimate up.
     full: bool,
     /// Readings in a row against what `full` says.
     turning: u32,
@@ -219,6 +229,7 @@ impl Default for Line {
             step: 0,
             worse: (0, 0),
             better: (0, 0),
+            plenty: 0,
             full: false,
             turning: 0,
             clear: CLEAR,
@@ -269,7 +280,7 @@ impl Line {
             let fell = self.follow_estimate(reading.target, quality, troubled);
             measure = measure.or(fell);
             if adapts {
-                self.follow_rate(&reading, quality, pixels);
+                self.follow_rate(&reading, quality, pixels, troubled);
             } else {
                 self.step = 0;
             }
@@ -281,7 +292,8 @@ impl Line {
     }
 
     /// A line that loses packets, or holds them back ever longer, carries less than it is sent.
-    /// Then the floor would only flood it, and would again on one that is fine only without it.
+    /// Then the floor would only flood it, and would again on one that is fine only without it,
+    /// so all it keeps is enough for the sound and a slow picture.
     /// Such a line is measured instead, less and less often as each time takes some of the
     /// picture, and gets the floor back once it carries it. Whether this reading shows trouble,
     /// and what to measure the line at.
@@ -342,7 +354,20 @@ impl Line {
         None
     }
 
-    fn follow_rate(&mut self, reading: &Reading, quality: Quality, pixels: u32) {
+    fn follow_rate(&mut self, reading: &Reading, quality: Quality, pixels: u32, troubled: bool) {
+        // Fewer frames are taken back at once. A smaller picture isn't: each change of size costs
+        // a whole new one, so it is worth being sure.
+        let plenty = self.step > 0
+            && !troubled
+            && quality.struggle == Struggle::Sharpness
+            && reading.target >= PLENTY_OF * need(quality, pixels, 0);
+        self.plenty = if plenty { self.plenty + 1 } else { 0 };
+        if self.plenty >= PLENTY {
+            self.step = 0;
+            self.plenty = 0;
+            (self.worse, self.better) = ((0, 0), (0, 0));
+            return;
+        }
         // A quiet picture that doesn't use what it is given is no worse for being given little.
         let short = reading.sent >= reading.target / 2.0;
         let down = step_for(quality, pixels, reading.target);
@@ -374,6 +399,10 @@ impl Line {
     }
 
     pub fn limits(&self, quality: Quality) -> Limits {
+        let mut least = floor(quality);
+        if self.full {
+            least = least.min(quality.audio_bitrate() + LAST_FLOOR);
+        }
         let fps = f64::from(quality.fps());
         let (fps, shrink) = match quality.struggle {
             // A little over the rate it is sent at while nothing gives way: libwebrtc drops a
@@ -385,7 +414,7 @@ impl Line {
         Limits {
             fps,
             shrink,
-            floor: (!self.full).then_some(floor(quality)),
+            floor: Some(least),
         }
     }
 }
@@ -609,6 +638,9 @@ mod tests {
             ..quality
         };
         assert_eq!(line.limits(small).floor, Some(211_500));
+        // Enough for the sound and a picture that still moves.
+        let low = Some(quality.audio_bitrate() + LAST_FLOOR);
+        assert!(low < Some(FLOOR));
 
         for full in [
             Reading {
@@ -633,18 +665,18 @@ mod tests {
                 line.read(full, quality, QHD, false).changed,
                 "a third in a row"
             );
-            assert_eq!(line.limits(quality).floor, None);
+            assert_eq!(line.limits(quality).floor, low);
             // Half a minute without trouble gives it back; the next time takes twice as long.
             for wait in [CLEAR, CLEAR * 2] {
                 for _ in 1..wait {
                     assert!(!line.read(reading(900.0), quality, QHD, false).changed);
                 }
                 assert!(line.read(reading(900.0), quality, QHD, false).changed);
-                assert!(line.limits(quality).floor.is_some());
+                assert_eq!(line.limits(quality).floor, Some(FLOOR));
                 for _ in 0..FULL {
                     line.read(full, quality, QHD, false);
                 }
-                assert_eq!(line.limits(quality).floor, None);
+                assert_eq!(line.limits(quality).floor, low);
             }
         }
     }
@@ -660,8 +692,10 @@ mod tests {
         for _ in 0..FULL {
             line.read(full, quality, QHD, false);
         }
-        assert_eq!(line.limits(quality).floor, None);
-        // Without the floor it does fine at what it carries, so it stays without.
+        let low = quality.audio_bitrate() + LAST_FLOOR;
+        assert_eq!(line.limits(quality).floor, Some(low));
+        assert!(low < 350_000, "what this line carries");
+        // Without the full floor it does fine at what it carries, so it stays without.
         let measured: Vec<_> = (1..=CLEAR * 4)
             .filter(|_| {
                 let next = line.read(reading(350.0), quality, QHD, false);
@@ -687,7 +721,7 @@ mod tests {
         for _ in 0..CLEAR {
             line.read(reading(250.0), small, QHD, false);
         }
-        assert!(line.limits(small).floor.is_some());
+        assert_eq!(line.limits(small).floor, Some(floor(small)));
     }
 
     #[test]
@@ -794,9 +828,23 @@ mod tests {
         assert_eq!(line.limits(sharp).fps, 5.0);
         // Room again: back after ten seconds, once, to what held all the while.
         for _ in 1..BETTER {
-            assert!(!line.read(reading(4000.0), sharp, QHD, true).changed);
+            assert!(!line.read(reading(2500.0), sharp, QHD, true).changed);
         }
-        assert!(line.read(reading(4000.0), sharp, QHD, true).changed);
+        assert!(line.read(reading(2500.0), sharp, QHD, true).changed);
+        assert!((line.limits(sharp).fps - 36.0).abs() < 1e-9);
+        // Plenty of room, and nothing lost on the way: back after four.
+        for _ in 0..WORSE {
+            line.read(reading(300.0), sharp, QHD, true);
+        }
+        assert_eq!(line.limits(sharp).fps, 5.0);
+        let lossy = Reading {
+            lost: 0.12,
+            ..reading(5000.0)
+        };
+        for uneasy in [reading(5000.0), lossy, reading(5000.0)] {
+            assert!(!line.read(uneasy, sharp, QHD, true).changed);
+        }
+        assert!(line.read(reading(5000.0), sharp, QHD, true).changed);
         assert!((line.limits(sharp).fps - 36.0).abs() < 1e-9);
 
         // The same line with a picture that keeps moving instead.
@@ -811,6 +859,10 @@ mod tests {
         let limits = line.limits(smooth);
         assert_eq!(limits.shrink, 1.5);
         assert!((limits.fps - 36.0).abs() < 1e-9);
+        for _ in 1..BETTER {
+            assert!(!line.read(reading(5000.0), smooth, QHD, true).changed);
+        }
+        assert!(line.read(reading(5000.0), smooth, QHD, true).changed);
         // A camera libwebrtc shrinks by itself is left to it.
         let mut line = Line::default();
         for _ in 0..10 {

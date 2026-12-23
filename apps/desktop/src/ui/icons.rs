@@ -61,6 +61,13 @@ pub static MIC_DEACTIVATED_CROSS: Icon = Icon {
     view: 24.0,
     body: r#"<line x1="16" x2="21.5" y1="14.5" y2="20" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><line x1="21.5" x2="16" y1="14.5" y2="20" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+/// The lock beside a microphone that is on where the channel doesn't let you talk, over
+/// `MIC_DEACTIVATED_GLYPH`, which leaves it the room.
+pub static MIC_BLOCKED_LOCK: Icon = Icon {
+    name: "flexspeak-mic-blocked-lock",
+    view: 24.0,
+    body: r#"<rect x="14.5" y="16.6" width="8.5" height="6" rx="1.4" fill="currentColor"/><path d="M16.5 17v-1.6a2.25 2.25 0 0 1 4.5 0V17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
 /// The diagonal through a switched-off microphone or headphones, a little heavier than the
 /// glyph so it carries at 13 pt.
 pub static STRIKE: Icon = Icon {
@@ -211,6 +218,11 @@ pub static SAVE: Icon = Icon {
     name: "lucide-save",
     view: 24.0,
     body: r#"<path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M7 3v4a1 1 0 0 0 1 1h7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+pub static LOCATE: Icon = Icon {
+    name: "lucide-locate",
+    view: 24.0,
+    body: r#"<path d="M2 12h3M19 12h3M12 2v3M12 19v3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 pub static USER: Icon = Icon {
     name: "lucide-user",

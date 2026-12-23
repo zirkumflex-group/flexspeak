@@ -1,7 +1,7 @@
 //! The rail: the servers you are on, down the left of the window while there are several.
 //!
 //! A tile is them: who it is, whether someone there talks, what waits for you. The mark under
-//! it is you: heard there, muted or deafened, one press to change it. Your microphone goes to
+//! it is you: heard there, muted, deafened or not let talk, one press to change it. Your microphone goes to
 //! every server whose mark is open, whichever is on screen, so the mark is always there and in
 //! the same place. What the sidebar already says of the server on screen, its tile leaves out.
 
@@ -12,7 +12,7 @@ use rune_kit::{Kit, Menu, MenuItem, context_menu};
 
 use super::home::{INSET, SERVERS_RAIL, initials, reconnect_detail};
 use super::theme::{Theme, motion, radius, ty};
-use super::widgets::{lit_dot, pulse, scroll_page, struck};
+use super::widgets::{blocked_microphone, lit_dot, pulse, scroll_page, struck};
 use super::{ServersMenu, chat, dispatch, icons, send};
 use crate::{App, Message, ServerSession, hub::SessionId};
 
@@ -93,7 +93,7 @@ fn heard(session: &ServerSession) -> Option<Heard> {
         Heard::Deafened
     } else if session.muted {
         Heard::Muted
-    } else if session.state.silenced {
+    } else if session.blocks_you() {
         Heard::Silenced
     } else {
         Heard::Yes
@@ -120,26 +120,26 @@ fn mark(t: &Theme, session: &ServerSession) -> El {
             (
                 icon(&icons::MIC, 16.0).color(ink).motion(motion::QUICK),
                 format!("Heard on {name} · mute"),
-                Some(Message::MuteOn(session.id)),
+                Message::MuteOn(session.id),
             )
         }
         Heard::Muted => (
             struck(t, &icons::MIC_OFF_GLYPH, &icons::STRIKE, 16.0),
             format!("Muted on {name} · unmute"),
-            Some(Message::MuteOn(session.id)),
+            Message::MuteOn(session.id),
         ),
         Heard::Deafened => (
             struck(t, &icons::HEADPHONE_OFF_GLYPH, &icons::STRIKE, 16.0),
             format!("Deafened on {name} · undeafen"),
-            Some(Message::DeafenOn(session.id)),
+            Message::DeafenOn(session.id),
         ),
         Heard::Silenced => (
-            struck(t, &icons::MIC_OFF_GLYPH, &icons::STRIKE, 16.0),
-            format!("Your channel on {name} doesn't let you talk"),
-            None,
+            blocked_microphone(t, 16.0),
+            format!("Your channel on {name} doesn't let you talk · mute"),
+            Message::MuteOn(session.id),
         ),
     };
-    let place = place
+    place
         .key(format!("rail-mic-{}", session.id.0))
         .role("button")
         .center()
@@ -149,17 +149,13 @@ fn mark(t: &Theme, session: &ServerSession) -> El {
             glyph
                 .opacity(if session.connected { 1.0 } else { 0.45 })
                 .a11y_hidden(),
-        );
-    match press {
-        Some(message) => place
-            .focusable(true)
-            .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
-            .cursor(rune::Cursor::Pointer)
-            .hover(t.wash(0.07))
-            .press(t.wash(0.11))
-            .on_press(send(message)),
-        None => place.disabled(true),
-    }
+        )
+        .focusable(true)
+        .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.wash(0.07))
+        .press(t.wash(0.11))
+        .on_press(send(press))
 }
 
 /// Who else is talking there, in words.
@@ -393,7 +389,8 @@ pub fn stands(s: &App) -> bool {
     s.rail_sessions().count() > 1 || s.ui.rail_kept
 }
 
-/// Right-clicking a server in the rail, or its name in the title bar.
+/// Right-clicking a server in the rail, or its name in the title bar: where you are on it, how
+/// you are heard there, and leaving it.
 pub fn menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let Some((id, point)) = s.ui.rail_menu else {
         return;
@@ -411,6 +408,16 @@ pub fn menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .min_width(200.0)
         .on_close(|s: &mut App| s.ui.rail_menu = None)
         .group_label(session.title().to_owned());
+    // Shows the server and your row in its channels, however many it has and however they are
+    // folded. The channel's name may already be the answer.
+    let mut find = MenuItem::new("Find Me")
+        .key("rail-menu-find")
+        .icon(&icons::LOCATE)
+        .disabled(session.own_place().is_none());
+    if let Some(channel) = &session.state.current {
+        find = find.description(channel.name.clone());
+    }
+    menu = menu.item(pick(find, Message::FindMe(id))).separator();
     // With one server the sidebar has all of this.
     if s.rail_sessions().count() > 1 && session.controls_reachable() {
         menu = menu

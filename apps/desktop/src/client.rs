@@ -1419,6 +1419,26 @@ fn group_packets(client: &tsclientlib::data::Client, edit: &GroupEdit) -> Vec<Ou
     added.chain(removed).chain(channel).collect()
 }
 
+const NO_PERMISSION: &str = "The server denied it: you don't have the permission.";
+
+/// Whether the server refused something for want of a permission. The log gets its own name for
+/// the error and the permission, which say nothing to the person who reads the message.
+fn refused(error: &tsclientlib::CommandError) -> bool {
+    tracing::info!(target: "flexspeak::connection", error = ?error.error, missing_permission = ?error.missing_permission, "request refused");
+    error.missing_permission.is_some()
+        || error.error == tsclientlib::TsError::PermissionsClientInsufficient
+}
+
+/// Why you couldn't join a channel, under a heading that says you couldn't.
+fn join_refusal(error: &tsclientlib::CommandError, denied: bool) -> String {
+    use tsclientlib::TsError::{ChannelMaxclientsReached, ChannelMaxfamilyReached};
+    match error.error {
+        _ if denied => "You don't have permission to join this channel.".to_owned(),
+        ChannelMaxclientsReached | ChannelMaxfamilyReached => "The channel is full.".to_owned(),
+        _ => format!("The server refused it: {error}"),
+    }
+}
+
 /// Whether the channel you are in doesn't let you talk, whatever your microphone is set to.
 fn silenced(state: &tsclientlib::data::Connection) -> bool {
     let Some(me) = state.clients.get(&state.own_client) else {
@@ -2222,9 +2242,9 @@ async fn run_connection(
                                             format!("The server asked Flexspeak to slow down. Try again in about {seconds} seconds.")
                                         } else if error.error == tsclientlib::TsError::ClientInvalidId {
                                             "They are no longer on the server.".to_owned()
-                                        } else if error.missing_permission.is_some() || error.error == tsclientlib::TsError::PermissionsClientInsufficient {
+                                        } else if refused(error) {
                                             let _ = events.try_send(Event::PermissionDenied);
-                                            format!("The server denied it: you lack the permission ({}).", error.error)
+                                            NO_PERMISSION.to_owned()
                                         } else {
                                             format!("The server rejected it: {error}")
                                         };
@@ -2235,9 +2255,9 @@ async fn run_connection(
                                 match &reply.result {
                                     Ok(()) => { let _ = events.try_send(Event::Done(source)); },
                                     Err(error) if !reply.flooded => {
-                                        let detail = if error.missing_permission.is_some() || error.error == tsclientlib::TsError::PermissionsClientInsufficient {
+                                        let detail = if refused(error) {
                                             let _ = events.try_send(Event::PermissionDenied);
-                                            format!("The server denied it: you lack the permission ({}).", error.error)
+                                            NO_PERMISSION.to_owned()
                                         } else {
                                             format!("The server rejected it: {error}")
                                         };
@@ -2267,10 +2287,11 @@ async fn run_connection(
                                     } else if error.error == tsclientlib::TsError::ChannelInvalidPassword {
                                         let _ = events.try_send(Event::ChannelPasswordRequired(id));
                                     } else if !reply.flooded {
-                                        if error.missing_permission.is_some() || error.error == tsclientlib::TsError::PermissionsClientInsufficient {
+                                        let denied = refused(&error);
+                                        if denied {
                                             let _ = events.try_send(Event::PermissionDenied);
                                         }
-                                        let _ = events.try_send(Event::Warning { source: Source::Join, detail: format!("Could not join channel: {error}") });
+                                        let _ = events.try_send(Event::Warning { source: Source::Join, detail: join_refusal(&error, denied) });
                                     }
                                 } else { let _ = events.try_send(Event::Recovered(Source::Join)); }
                             } else if let Some((id, part)) = stats_tickets.remove(&ticket) {
@@ -2496,7 +2517,7 @@ async fn run_connection(
         &mut connection,
         None,
         streaming::Phase::Stopped,
-        "The voice session ended",
+        streaming::SESSION_ENDED,
     );
     close(&mut connection).await;
     if let Ok(stats) = connection.get_network_stats() {
@@ -2701,6 +2722,26 @@ mod tests {
             sha2::Sha256::digest(key.to_ts().as_bytes()).to_vec()
         );
         assert_ne!(uid, key.get_uid(), "not TeamSpeak 3's");
+    }
+
+    #[test]
+    fn a_refused_join_says_why_in_words() {
+        use tsclientlib::TsError;
+        let refusal = |error, missing_permission| {
+            let error = tsclientlib::CommandError {
+                error,
+                missing_permission,
+            };
+            join_refusal(&error, refused(&error))
+        };
+        assert_eq!(
+            refusal(TsError::PermissionsClientInsufficient, None),
+            "You don't have permission to join this channel."
+        );
+        assert_eq!(
+            refusal(TsError::ChannelMaxclientsReached, None),
+            "The channel is full."
+        );
     }
 
     #[test]
