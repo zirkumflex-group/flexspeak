@@ -15,6 +15,7 @@ mod client;
 mod command_flow;
 mod connection_charts;
 mod diagnostics;
+mod folder_zip;
 mod hub;
 mod icons;
 mod install;
@@ -823,6 +824,10 @@ fn trace_message(message: &Message) {
             | Message::ChatFiles(_)
             | Message::ChatImage(_)
             | Message::ChatStagedPicture(..)
+            | Message::ChatFolderCount(..)
+            | Message::ChatFolderCounted(..)
+            | Message::ChatFolderZipping(..)
+            | Message::ChatFolderZipped(..)
             | Message::ChatFileRoom(..)
             | Message::ChatFileProgress(..)
             | Message::ChatFileSent(..)
@@ -1654,6 +1659,22 @@ enum Message {
     ChatPickFiles,
     /// A waiting picture's thumbnail was decoded, or couldn't be.
     ChatStagedPicture(hub::SessionId, u64, Option<chat_preview::Picture>),
+    /// What a waiting folder holds, as far as it is counted.
+    ChatFolderCount(hub::SessionId, u64, folder_zip::Count),
+    /// A waiting folder is counted, or couldn't be.
+    ChatFolderCounted(
+        hub::SessionId,
+        u64,
+        Result<folder_zip::Count, folder_zip::Failure>,
+    ),
+    /// How many of a sent folder's bytes are zipped.
+    ChatFolderZipping(hub::SessionId, u64, u64),
+    /// A sent folder's zip is done, or couldn't be made.
+    ChatFolderZipped(
+        hub::SessionId,
+        u64,
+        Result<folder_zip::Zipped, folder_zip::Failure>,
+    ),
     /// Takes a file out of the message box before it is sent.
     ChatUnstage(u64),
     /// Takes every file out of the message box.
@@ -5281,8 +5302,24 @@ impl App {
             }
             Message::ChatUnstage(file) => {
                 let session = self.server_mut();
-                session.chat.attached.retain(|&id| id != file);
+                session.chat.unstage(file);
                 session.staged.take(file);
+            }
+            Message::ChatFolderCount(id, file, count) => {
+                if let Some(session) = self.session_mut(id) {
+                    session.staged.counted(file, count, false);
+                }
+            }
+            Message::ChatFolderCounted(id, file, count) => {
+                self.chat_folder_counted(id, file, count);
+            }
+            Message::ChatFolderZipping(id, file, done) => {
+                if let Some(session) = self.session_mut(id) {
+                    session.files.zipping(file, done);
+                }
+            }
+            Message::ChatFolderZipped(id, file, zipped) => {
+                return self.chat_folder_zipped(id, file, zipped);
             }
             Message::ChatUnstageAll => {
                 let session = self.server_mut();
@@ -7943,8 +7980,8 @@ impl App {
 
     // ---- files sent in chat ----
 
-    /// Files dropped on the chat, pasted or picked: each waits in the message box, to go with
-    /// the next message to wherever the box points then. One that can't go says why now.
+    /// Files and folders dropped on the chat, pasted or picked: each waits in the message box, to
+    /// go with the next message to wherever the box points then. One that can't go says why now.
     fn chat_stage_files(&mut self, paths: Vec<PathBuf>) -> Task {
         let Some(id) = self.active else {
             return Task::none();
@@ -7959,7 +7996,16 @@ impl App {
                 Ok(meta) if meta.is_file() => {
                     self.chat_stage(id, chat_files::Source::Path(path), name, meta.len())
                 }
-                Ok(_) => Err(format!("{name} is a folder. Zip it to send it.")),
+                Ok(_) => {
+                    // A drive has no name of its own: it goes under its letter.
+                    let name = if name.is_empty() {
+                        let path = path.to_string_lossy();
+                        path.chars().filter(|c| c.is_alphanumeric()).collect()
+                    } else {
+                        name
+                    };
+                    self.chat_stage(id, chat_files::Source::Folder(path), name, 0)
+                }
                 Err(error) => Err(format!("{name} can't be read: {error}")),
             };
             match staged {
@@ -7992,7 +8038,8 @@ impl App {
     }
 
     /// Puts a file in a server's message box, beside what is written there, and has a
-    /// picture's thumbnail decoded. The box takes the keyboard, so Enter sends it.
+    /// picture's thumbnail decoded or a folder counted. The box takes the keyboard, so Enter
+    /// sends it.
     fn chat_stage(
         &mut self,
         id: hub::SessionId,
@@ -8012,8 +8059,17 @@ impl App {
         }
         let file = session.staged.add(source.clone(), name.clone(), size)?;
         session.chat.attached.push(file);
+        let wanted = session.staged.wanted(file);
         if self.active == Some(id) {
             self.ui.chat_input.focused = self.chat_showing();
+        }
+        if let chat_files::Source::Folder(folder) = source {
+            return Ok(Task::stream(move |emit| {
+                let progress = |count| emit(Message::ChatFolderCount(id, file, count));
+                let most = backend_api::api::CHAT_FILE_BYTES;
+                let count = folder_zip::count(&folder, most, &wanted, &progress);
+                Message::ChatFolderCounted(id, file, count)
+            }));
         }
         if chat_preview::Kind::of(&name) != chat_preview::Kind::Image {
             return Ok(Task::none());
@@ -8022,6 +8078,34 @@ impl App {
             async move { chat_files::thumbnail(&source, &name, size) },
             move |picture| Message::ChatStagedPicture(id, file, picture),
         ))
+    }
+
+    /// A folder in a message box is counted: it can be sent now, or it leaves the box and the
+    /// app says why. One sent or taken out meanwhile isn't there any more.
+    fn chat_folder_counted(
+        &mut self,
+        id: hub::SessionId,
+        file: u64,
+        count: Result<folder_zip::Count, folder_zip::Failure>,
+    ) {
+        let Some(session) = self.session_mut(id) else {
+            return;
+        };
+        let Some(staged) = session.staged.get(file) else {
+            return;
+        };
+        let why = match count {
+            Ok(count) => match chat_files::folder_fits(&staged.name, count) {
+                Ok(()) => return session.staged.counted(file, count, true),
+                Err(why) => why,
+            },
+            Err(folder_zip::Failure::Broke(why, _)) => why,
+            Err(folder_zip::Failure::Stopped) => return,
+        };
+        session.chat.unstage(file);
+        session.staged.take(file);
+        self.begin_alert(Source::Chat);
+        self.raise_for(id, Source::Chat, why);
     }
 
     /// Whether files can go from a server's message box just now, to where it points; why
@@ -8079,6 +8163,25 @@ impl App {
                     }
                 },
                 chat_files::Source::Bytes(bytes) => bytes.len() as u64,
+                // Looked through again as it is zipped, so only that it is still there matters.
+                chat_files::Source::Folder(path) => {
+                    if !path.is_dir() {
+                        return Err(format!(
+                            "{} can't be read any more. Remove it, or add it again.",
+                            staged.name
+                        ));
+                    }
+                    if !staged.folder.as_ref().is_some_and(|held| held.counted) {
+                        return Err(format!(
+                            "{} is still being counted. Send it in a moment.",
+                            staged.name
+                        ));
+                    }
+                    ready.push((file, staged.size));
+                    continue;
+                }
+                // Made once a folder is sent, so none waits here.
+                chat_files::Source::Zip(_) => staged.size,
             };
             chat_files::fits(&staged.name, size)?;
             ready.push((file, size));
@@ -8140,7 +8243,7 @@ impl App {
         })
     }
 
-    /// Starts what a server's file list has next, while files can be sent there.
+    /// Starts whatever a server's file list has next, while files can be sent there.
     fn chat_files_next(&mut self, id: hub::SessionId) -> Task {
         let Some(session) = self.session_mut(id) else {
             return Task::none();
@@ -8148,10 +8251,51 @@ impl App {
         if !session.files_ready {
             return Task::none();
         }
-        match session.files.next() {
-            Some(effect) => self.chat_file_effect(id, effect),
-            None => Task::none(),
+        // An upload, and a folder's zipping beside it.
+        let effects: Vec<_> = std::iter::from_fn(|| session.files.next()).collect();
+        Task::batch(
+            effects
+                .into_iter()
+                .map(|effect| self.chat_file_effect(id, effect)),
+        )
+    }
+
+    /// A sent folder's zip is done and goes next, or it couldn't be made. The log gets sizes and
+    /// counts; the reason can name a file, so there it is only its kind.
+    fn chat_folder_zipped(
+        &mut self,
+        id: hub::SessionId,
+        file: u64,
+        zipped: Result<folder_zip::Zipped, folder_zip::Failure>,
+    ) -> Task {
+        match &zipped {
+            Ok(zip) => tracing::info!(
+                target: "flexspeak::chat",
+                session = id.0,
+                files = zip.held.files,
+                bytes = zip.held.bytes,
+                zipped = zip.size,
+                ms = zip.took.as_millis() as u64,
+                "A folder sent in chat is zipped"
+            ),
+            Err(folder_zip::Failure::Stopped) => {}
+            Err(folder_zip::Failure::Broke(_, kind)) => tracing::warn!(
+                target: "flexspeak::chat",
+                session = id.0,
+                ?kind,
+                "A folder sent in chat couldn't be zipped"
+            ),
         }
+        let zipped = match zipped {
+            Ok(zip) => Ok(zip),
+            Err(folder_zip::Failure::Broke(why, _)) => Err(why),
+            // Taken off the list, which is what stopped it.
+            Err(folder_zip::Failure::Stopped) => return self.chat_files_next(id),
+        };
+        if let Some(session) = self.session_mut(id) {
+            session.files.zipped(file, zipped);
+        }
+        self.chat_files_next(id)
     }
 
     /// Does what a server's file list asks: asks the backend for room, sends the bytes to Files,
@@ -8163,6 +8307,16 @@ impl App {
             self.chat_files_sent.push((id, effect.clone()));
         }
         match effect {
+            Effect::Zip {
+                id: file,
+                folder,
+                cancel,
+            } => Task::stream(move |emit| {
+                let progress = |done| emit(Message::ChatFolderZipping(id, file, done));
+                let most = backend_api::api::CHAT_FILE_BYTES;
+                let zipped = folder_zip::zip(&folder, most, &cancel, &progress);
+                Message::ChatFolderZipped(id, file, zipped)
+            }),
             Effect::Post {
                 id: file,
                 to,
@@ -14424,15 +14578,13 @@ mod chat_files_tests {
     }
 
     #[test]
-    fn a_dropped_file_waits_in_the_box_until_sent_and_a_folder_is_turned_away() {
+    fn a_dropped_file_waits_in_the_box_until_sent() {
         let (mut app, _id, mut commands) = ready();
         let folder = std::env::temp_dir().join(format!("flexspeak-drop-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("notes.txt");
         std::fs::write(&file, b"pull left").unwrap();
-        let _ = app.update(Message::ChatFiles(vec![folder.clone(), file]));
-        let alert = app.alerts.current().expect("the folder is turned away");
-        assert!(alert.detail.contains("is a folder"), "{}", alert.detail);
+        let _ = app.update(Message::ChatFiles(vec![file]));
         // Nothing has gone anywhere: no room asked, no line, only the box holds it.
         assert!(asked(&mut app).is_empty());
         assert!(app.server().files.files().is_empty());
@@ -14450,6 +14602,102 @@ mod chat_files_tests {
         );
         assert!(app.server().chat.attached.is_empty());
         assert!(app.server().staged.get(waiting).is_none());
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// A folder in the box, not counted yet: its id there, and its path.
+    fn dropped_folder(app: &mut App, name: &str) -> (u64, PathBuf) {
+        let folder = std::env::temp_dir().join(format!("flexspeak-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let _ = app.update(Message::ChatFiles(vec![folder.clone()]));
+        assert!(app.alerts.current().is_none(), "it isn't turned away");
+        (*app.server().chat.attached.last().unwrap(), folder)
+    }
+
+    fn count(files: u64, bytes: u64) -> folder_zip::Count {
+        folder_zip::Count { files, bytes }
+    }
+
+    #[test]
+    fn a_dropped_folder_is_counted_then_zipped_on_send_and_its_zip_goes_to_files() {
+        let (mut app, id, mut commands) = ready();
+        let (waiting, folder) = dropped_folder(&mut app, "raid-logs");
+        let _ = app.update(Message::ChatFolderCount(id, waiting, count(2, 100)));
+        // Not before it is known what would go.
+        let _ = app.update(Message::Chat(chat::Action::Send));
+        let alert = app.alerts.current().expect("it says why");
+        assert!(alert.detail.contains("still being counted"));
+        assert!(asked(&mut app).is_empty());
+        let _ = app.update(Message::ChatFolderCounted(id, waiting, Ok(count(3, 900))));
+        assert_eq!(app.server().staged.get(waiting).unwrap().size, 900);
+        assert!(asked(&mut app).is_empty(), "nothing is zipped before Send");
+
+        let _ = app.update(Message::Chat(chat::Action::Send));
+        let effects = asked(&mut app);
+        let [
+            chat_files::Effect::Zip {
+                id: file,
+                folder: path,
+                ..
+            },
+        ] = effects.as_slice()
+        else {
+            panic!("the folder is zipped: {effects:?}");
+        };
+        assert_eq!(*path, folder);
+        let file = *file;
+        let _ = app.update(Message::ChatFolderZipping(id, file, 450));
+        assert_eq!(
+            app.server().files.files()[0].state,
+            chat_files::State::Zipping(450)
+        );
+        let zipped = folder_zip::Zipped {
+            file: Arc::new(std::fs::File::open(std::env::current_exe().unwrap()).unwrap()),
+            size: 400,
+            held: count(3, 900),
+            took: std::time::Duration::from_millis(5),
+        };
+        let _ = app.update(Message::ChatFolderZipped(id, file, Ok(zipped)));
+        assert!(matches!(
+            asked(&mut app).as_slice(),
+            [chat_files::Effect::Ask { size: 400, name, .. }] if name.ends_with(".zip")
+        ));
+        let _ = app.update(Message::ChatFileRoom(id, file, Ok(room())));
+        let _ = app.update(Message::ChatFileSent(id, file, Ok(())));
+        let lines = posted(&mut commands);
+        assert!(
+            matches!(lines.as_slice(), [line] if line.contains(".zip (400 B")),
+            "{lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// A folder with nothing in it, or one that can't be read, leaves the box and the app says
+    /// why, also when its conversation isn't the one open any more.
+    #[test]
+    fn a_folder_that_cant_go_leaves_the_box() {
+        let (mut app, id, _commands) = ready();
+        let (empty, folder) = dropped_folder(&mut app, "empty");
+        let _ = app.update(Message::ChatFolderCounted(id, empty, Ok(count(0, 0))));
+        assert!(app.server().chat.attached.is_empty());
+        assert!(app.server().staged.get(empty).is_none());
+        let alert = app.alerts.current().expect("it says why");
+        assert!(alert.detail.ends_with("has no files in it."));
+
+        let _ = app.update(Message::ChatFiles(vec![folder.clone()]));
+        let locked = app.server().chat.attached[0];
+        app.server_mut().chat.open(chat::Scope::Server, "", true);
+        assert!(app.server().chat.attached.is_empty(), "put aside");
+        let failure = folder_zip::Failure::Broke(
+            "secret can't be read: Access is denied.".into(),
+            std::io::ErrorKind::PermissionDenied,
+        );
+        let _ = app.update(Message::ChatFolderCounted(id, locked, Err(failure)));
+        assert_eq!(app.server().chat.staged().count(), 0);
+        assert_eq!(
+            app.alerts.current().map(|alert| alert.detail.as_str()),
+            Some("secret can't be read: Access is denied.")
+        );
         let _ = std::fs::remove_dir_all(folder);
     }
 
