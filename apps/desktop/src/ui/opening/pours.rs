@@ -4,9 +4,9 @@
 
 use std::f32::consts::{PI, TAU};
 
-use super::fluid::{Dice, Fluid, Particle, State, Vec3};
 use super::walkout::{Can, EYE, FLOOR, INK, STEP, mix, smooth};
 use crate::monster::clues::{GUSH_MS, Pour};
+use flexspeak_fluid::{Dice, Fluid, Particle, State, Vec3};
 
 /// Where drops come into view from above, and where they are out of it again.
 const ABOVE: f32 = 150.0;

@@ -1,6 +1,6 @@
 # Working on the desktop app
 
-The root `Cargo.toml` is the workspace for `apps/desktop`, `packages/api` and the vendored protocol crates, with one `Cargo.lock` and one `target/`. `cargo run`, `cargo build` and `cargo test` from the root mean the desktop app. The backend is a workspace of its own; see [`packages/backend/README.md`](../packages/backend/README.md).
+The root `Cargo.toml` is the workspace for `apps/desktop`, its `fluid` crate, `packages/api` and the vendored protocol crates, with one `Cargo.lock` and one `target/`. `cargo run`, `cargo build` and `cargo test` from the root mean the desktop app. The backend is a workspace of its own; see [`packages/backend/README.md`](../packages/backend/README.md).
 
 ## Building
 
@@ -18,14 +18,14 @@ On Windows the app is a GUI-subsystem executable, so a release launch opens no c
 python scripts/ship.py check
 ```
 
-runs what CI runs, for the parts the branch changes (uncommitted files included): formatting, Clippy and tests for the app, the backend and the update mirror, and the release scripts' own tests. The output goes to `target/ship/`. Files that already passed aren't checked twice. While working, the single commands are quicker:
+runs what CI runs, for the parts the branch changes (uncommitted files included): formatting, Clippy and tests for the app (Clippy beside the running tests), the backend and the update mirror, and the release scripts' own tests. The output goes to `target/ship/`. Files that already passed aren't checked twice. While working, the single commands are quicker:
 
 ```sh
-cargo test --locked -p flexspeak -p flexspeak-api <name>
-cargo clippy --locked -p flexspeak -p flexspeak-api --all-targets -- -D warnings
+cargo test --locked -p flexspeak -p flexspeak-api -p flexspeak-fluid <name>
+cargo clippy --locked -p flexspeak -p flexspeak-api -p flexspeak-fluid --all-targets -- -D warnings
 ```
 
-Dependencies are built optimized in debug builds too, because the UI tests spend their time there: the first build in a new `target/` takes several minutes longer, and every test run after it a fraction. The live-server and native-media tests are opt-in and skipped by default. The vendored jitter buffer has tests CI doesn't run: after editing `vendor/tsclientlib`, run `cargo test --release --features audio --lib audio::` in that folder.
+Dependencies are built optimized in debug builds too, because the UI tests spend their time there: the first build in a new `target/` takes several minutes longer, and every test run after it a fraction. The liquid of a can being opened (`apps/desktop/fluid`) is a crate of its own for the same reason. The live-server and native-media tests are opt-in and skipped by default. The vendored jitter buffer has tests CI doesn't run: after editing `vendor/tsclientlib`, run `cargo test --release --features audio --lib audio::` in that folder.
 
 ## Command-line tools
 
@@ -53,7 +53,7 @@ A scene shows the switches and output device of the settings it loads. For a bef
 In `apps/desktop/src/`:
 
 - `main.rs`: the command line, the app state and its messages.
-- `ui/`: the Rune interface, one file per view (`home.rs` for the title bar and the sidebar, `streams.rs` for the stage, `rail.rs` for the servers you are on, `log.rs` for the server log at the sidebar's foot, `connection.rs` for the title bar's connection reading, `chat.rs` for the chat over the stage's corner, `settings.rs`, `statistics.rs`, `onboarding.rs`, …; `monster.rs` for the Monster page, with a file per part of it in `monster/`; `opening.rs` for a can being opened, with its choreography and its liquid in `opening/`), with tokens in `theme.rs`, shared building blocks in `widgets.rs` and preview scenes in `scenes.rs`. See the [design system](design-system.md).
+- `ui/`: the Rune interface, one file per view (`home.rs` for the title bar and the sidebar, `streams.rs` for the stage, `rail.rs` for the servers you are on, `log.rs` for the server log at the sidebar's foot, `connection.rs` for the title bar's connection reading, `chat.rs` for the chat over the stage's corner, `settings.rs`, `statistics.rs`, `onboarding.rs`, …; `monster.rs` for the Monster page, with a file per part of it in `monster/`; `opening.rs` for a can being opened, with its choreography in `opening/` and its liquid in the crate `apps/desktop/fluid`), with tokens in `theme.rs`, shared building blocks in `widgets.rs` and preview scenes in `scenes.rs`. See the [design system](design-system.md).
 - `client.rs`: the connection worker for one server, channel state, identity storage and the muted network probe.
 - `network.rs`, `pacing.rs`: noticing a new network or a wake from sleep and marking voice packets for the Wi-Fi's voice class (Windows); how fast a file sent in chat may go up beside a call.
 - `hub.rs`, `audio.rs`, `audio_processing.rs`, `transmission.rs`, `native_audio.rs`: shared audio devices, callback queues, Opus, resampling and playback, WebRTC processing and the transmission gate. `apps/desktop/native/audio.cpp` is the C interface to WebRTC's audio processing.

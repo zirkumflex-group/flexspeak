@@ -3,9 +3,9 @@
 //! card.
 
 use super::super::monster::cards::{CARD_RATIO, LARGE_CARD};
-use super::fluid::{Dice, Particle, Place, State, swirl};
 use super::letters::Letters;
 use super::walkout::{POINTS_PER_MM, mix, smooth};
+use flexspeak_fluid::{Dice, Particle, Place, State, swirl};
 
 /// Drops on the card lie this far apart, behind the can.
 const CARD_APART: f32 = 2.75;

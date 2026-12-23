@@ -69,11 +69,13 @@ pub struct Particle {
 /// The same throws each time, so a card opens the same way whenever it is.
 pub struct Dice(u32);
 
-impl Dice {
-    pub fn new() -> Self {
+impl Default for Dice {
+    fn default() -> Self {
         Self(1_234_567)
     }
+}
 
+impl Dice {
     /// 0 to 1.
     pub fn random(&mut self) -> f32 {
         self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -305,7 +307,7 @@ mod tests {
     fn a_blob_holds_together_and_a_squeezed_one_spreads_no_faster_than_it_may() {
         const STEPS: usize = 180;
         let after_a_second = |wide: f32| {
-            let (mut fluid, mut dice) = (Fluid::default(), Dice::new());
+            let (mut fluid, mut dice) = (Fluid::default(), Dice::default());
             for _ in 0..400 {
                 let at = [0; 3].map(|_| dice.spread() * wide);
                 fluid.add(at, [0.0; 3], 1.0, 0.5, State::Free);

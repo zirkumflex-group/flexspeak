@@ -1,0 +1,6 @@
+[package]
+name = "flexspeak-fluid"
+version = "0.1.0"
+edition = "2024"
+description = "The drink in a can being opened: a small particle fluid"
+publish = false

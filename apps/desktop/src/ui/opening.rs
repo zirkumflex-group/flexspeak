@@ -1,10 +1,9 @@
 //! A can being opened: it walks out of the dark, tells what it is clue by clue, and its drink
 //! forms the card and spells out how rare it is. `walkout` works out what happens, `pours` how
-//! the liquid moves before that, `forming` what it forms, `fluid` moves it, and this draws it, in
-//! two slots of the view: the light in the cabinet, which lies behind the card, and the can with
-//! its drink, which lies over it.
+//! the liquid moves before that, `forming` what it forms, the crate `flexspeak-fluid` moves it, and
+//! this draws it, in two slots of the view: the light in the cabinet, which lies behind the card,
+//! and the can with its drink, which lies over it.
 
-mod fluid;
 mod forming;
 mod letters;
 mod pours;
