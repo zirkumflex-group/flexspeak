@@ -32,14 +32,21 @@ fi
 install -d -o root -g root -m 755 /srv/flexspeak-updates
 install -d -o flexspeak-mirror -g flexspeak-mirror -m 755 /srv/flexspeak-updates/public
 # Root-owned: the service runs this program but can't change it. Copied beside it and renamed
-# into place, so a run the timer starts meanwhile gets the old binary or the new one, whole.
+# into place, so a restart meanwhile gets the old binary or the new one, whole.
 install -o root -g root -m 755 "$binary" /srv/flexspeak-updates/.flexspeak-mirror.new
 mv -f /srv/flexspeak-updates/.flexspeak-mirror.new /srv/flexspeak-updates/flexspeak-mirror
 rm -f /srv/flexspeak-updates/sync.py
 install -o root -g root -m 644 README.md /srv/flexspeak-updates/OPERATIONS.md
-install -o root -g root -m 644 flexspeak-mirror.service flexspeak-mirror.timer /etc/systemd/system/
+# The timer ran the sync every two minutes before the service kept running by itself.
+if [ -e /etc/systemd/system/flexspeak-mirror.timer ]; then
+    systemctl disable --now flexspeak-mirror.timer
+    rm -f /etc/systemd/system/flexspeak-mirror.timer /var/lib/flexspeak-mirror/latest.etag
+fi
+install -o root -g root -m 644 flexspeak-mirror.service /etc/systemd/system/
 systemctl daemon-reload
-systemd-analyze verify /etc/systemd/system/flexspeak-mirror.service /etc/systemd/system/flexspeak-mirror.timer
+systemd-analyze verify /etc/systemd/system/flexspeak-mirror.service
+systemctl enable flexspeak-mirror.service
+systemctl restart flexspeak-mirror.service
 
 install -o root -g root -m 644 flexspeak-updates.caddy /etc/caddy/sites-enabled/flexspeak-updates.caddy
 if ! caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
@@ -53,5 +60,8 @@ if ! caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
     exit 1
 fi
 systemctl reload caddy
-systemctl enable --now flexspeak-mirror.timer
+systemctl is-active --quiet flexspeak-mirror.service || {
+    echo "flexspeak-mirror.service isn't running: journalctl -u flexspeak-mirror.service" >&2
+    exit 1
+}
 echo "Installed. Previous files: $backup"

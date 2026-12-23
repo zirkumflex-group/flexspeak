@@ -1,20 +1,22 @@
 [Unit]
-Description=Flexspeak update mirror sync (GitHub releases to updates.zirkumflex.io)
+Description=Flexspeak update mirror (GitHub releases to updates.zirkumflex.io, and word of them to open apps)
 Documentation=file:///srv/flexspeak-updates/OPERATIONS.md
 Wants=network-online.target
 After=network-online.target
 
 [Service]
-Type=oneshot
+Type=exec
 User=flexspeak-mirror
 Group=flexspeak-mirror
-ExecStart=/srv/flexspeak-updates/flexspeak-mirror
+# Caddy passes /flexspeak/live and /flexspeak/released on to this port.
+ExecStart=/srv/flexspeak-updates/flexspeak-mirror --live 127.0.0.1:3350
+Restart=always
+RestartSec=10
 StateDirectory=flexspeak-mirror
 StateDirectoryMode=0700
 # The only writable place outside its state: the files Caddy serves.
 ReadWritePaths=/srv/flexspeak-updates/public
 UMask=0022
-TimeoutStartSec=30min
 Nice=10
 IOSchedulingClass=idle
 MemoryMax=512M
@@ -43,3 +45,6 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

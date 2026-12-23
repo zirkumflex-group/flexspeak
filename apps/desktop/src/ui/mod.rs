@@ -1048,6 +1048,9 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         dispatch(s, tx, Message::Updater(crate::updater::Event::Check));
         changed = true;
     }
+    if s.updater.next_listen.is_some_and(|at| now >= at) {
+        dispatch(s, tx, Message::Updater(crate::updater::Event::Listen));
+    }
     if now >= s.ui.next_quick_check && s.live() && !unseen {
         s.ui.next_quick_check = now + QUICK_SOURCE_REFRESH;
         dispatch(s, tx, Message::RefreshQuickSources);
@@ -1089,6 +1092,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             .map(|toast| toast.until);
     let wake = [
         s.updater.next_check,
+        s.updater.next_listen,
         s.alerts.next_expiry(),
         toast_expiry,
         overlays_until,

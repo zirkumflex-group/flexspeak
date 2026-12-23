@@ -354,7 +354,7 @@ pub fn status_row(s: &App, t: &Theme) -> El {
             Phase::Idle => match &u.check_error {
                 Some(error) => format!("Couldn't check for updates. {}", shorten(error)),
                 None if u.up_to_date => "Up to date.".into(),
-                None => "Checks for updates every 6 hours.".into(),
+                None => "New builds show up here as soon as they're out.".into(),
             },
         }
     };

@@ -1898,7 +1898,9 @@ impl App {
                 .is_some_and(|saved| saved.skip_install_prompt);
         if app.updater.unsupported().is_none() {
             updater::clean_up();
-            app.updater.next_check = Some(Instant::now() + updater::FIRST_CHECK_DELAY);
+            let first = Instant::now() + updater::FIRST_CHECK_DELAY;
+            app.updater.next_check = Some(first);
+            app.updater.next_listen = Some(first);
         }
         if app.onboarding.is_none()
             && let Some(path) = &app.settings_path
@@ -4411,6 +4413,12 @@ impl App {
                     wrap(updater::Event::Checked(result))
                 })
             }
+            updater::Effect::Listen { after } => match updater::live_url() {
+                Some(url) => Task::perform(updater::announced(url, after), move |build| {
+                    wrap(updater::Event::Announced(build))
+                }),
+                None => Task::none(),
+            },
             updater::Effect::Download {
                 generation,
                 release,

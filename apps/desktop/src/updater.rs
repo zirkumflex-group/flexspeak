@@ -11,6 +11,10 @@
 //! `(version, build)` is greater than the running one's and it carries this platform's package:
 //! a platform can be left out of releases (`.github/platforms.json`), and its installs then stay
 //! where they are instead of reporting an error.
+//!
+//! The app hears of a release from the update mirror, over a connection it keeps open
+//! ([`announced`]), and then checks GitHub as it does at launch and every few hours. What the
+//! mirror says only brings that check forward.
 
 use std::{
     fs,
@@ -27,8 +31,22 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub const REPOSITORY: &str = "zirkumflex-group/flexspeak";
-/// Checks after the first, while the app stays open.
+/// Checks after the first, while the app stays open. The mirror says when a release is out, so
+/// these only matter while it can't be reached.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// The checks after one that didn't find the release the mirror named: GitHub may take a moment
+/// to show it everywhere. After the last, it waits for the regular check.
+const LOOK_AGAIN: [Duration; 4] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(2 * 60),
+    Duration::from_secs(10 * 60),
+];
+/// The mirror sends something at least every 30 seconds (`BEAT` in infra/mirror/src/live.rs).
+/// After this long without a word, as after sleep or a change of network, the app connects again.
+const LIVE_SILENCE: Duration = Duration::from_secs(75);
+/// Between attempts to reach the mirror: the first pause, doubled up to the second.
+const LIVE_PAUSE: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(5 * 60));
 /// The first check waits for the window and any session to settle.
 pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
 /// Progress reaches the window at most this often.
@@ -463,6 +481,10 @@ pub struct Found {
 pub enum Event {
     Check,
     Checked(Result<Option<Found>, String>),
+    /// Start waiting for the mirror to name a newer release.
+    Listen,
+    /// The mirror named this one.
+    Announced(Build),
     Download,
     Progress {
         generation: u64,
@@ -485,6 +507,10 @@ pub enum Effect {
     Check {
         running: Build,
         package: Package,
+    },
+    /// Wait for the mirror to name a release newer than this.
+    Listen {
+        after: Build,
     },
     Download {
         generation: u64,
@@ -517,6 +543,10 @@ pub struct Updater {
     /// The notice was closed; it returns for a newer release, a failure, or the next launch.
     pub dismissed: bool,
     pub next_check: Option<Instant>,
+    pub next_listen: Option<Instant>,
+    /// The release the mirror named last, and how many checks since didn't find it.
+    announced: Option<Build>,
+    missed: usize,
     generation: u64,
     cancel: Option<Arc<AtomicBool>>,
 }
@@ -535,6 +565,9 @@ impl Updater {
             check_error: None,
             dismissed: false,
             next_check: None,
+            next_listen: None,
+            announced: None,
+            missed: 0,
             generation: 0,
             cancel: None,
         }
@@ -568,8 +601,24 @@ impl Updater {
                 self.checking = true;
                 Effect::Check { running, package }
             }
+            Event::Listen => {
+                self.next_listen = None;
+                let (Some(running), Ok(_)) = (self.running, &self.package) else {
+                    return Effect::None;
+                };
+                Effect::Listen {
+                    after: self.announced.map_or(running, |build| build.max(running)),
+                }
+            }
+            Event::Announced(build) => {
+                self.announced = Some(build);
+                self.missed = 0;
+                self.next_listen = Some(now);
+                self.handle(Event::Check, now)
+            }
             Event::Checked(result) => {
                 self.checking = false;
+                self.look_again(&result, now);
                 match result {
                     Err(detail) => {
                         self.check_error = Some(detail);
@@ -684,6 +733,20 @@ impl Updater {
         }
     }
 
+    /// Checks again soon when `result` lacks the release the mirror named.
+    fn look_again(&mut self, result: &Result<Option<Found>, String>, now: Instant) {
+        let found = match result {
+            Ok(Some(found)) => Some(found.release.build),
+            _ => None,
+        };
+        if self.announced.is_some_and(|named| found < Some(named))
+            && let Some(delay) = LOOK_AGAIN.get(self.missed)
+        {
+            self.missed += 1;
+            self.next_check = Some(now + *delay);
+        }
+    }
+
     fn found(&mut self, found: Found) -> Effect {
         let same = self
             .release
@@ -754,6 +817,16 @@ impl Updater {
 // ---- network ----
 
 fn client() -> Result<reqwest::Client, String> {
+    client_with(Duration::from_secs(15), Duration::from_secs(30))
+}
+
+/// The mirror is a box at home: give up on it quickly when it's away, since GitHub is next.
+fn mirror_client() -> Result<reqwest::Client, String> {
+    client_with(Duration::from_secs(5), Duration::from_secs(10))
+}
+
+/// A client that gives up on a connection after `connect`, and on the next bytes after `read`.
+fn client_with(connect: Duration, read: Duration) -> Result<reqwest::Client, String> {
     // reqwest is built without a default provider so TLS uses ring, which needs no C toolchain
     // beyond the one Rust already has. Installing twice is harmless. rustls 0.23.48 marks
     // ring's provider deprecated, as ring has no post-quantum key exchange.
@@ -761,21 +834,8 @@ fn client() -> Result<reqwest::Client, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .user_agent(concat!("Flexspeak/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|error| format!("Cannot start an HTTPS client: {error}"))
-}
-
-/// The mirror is a box at home: give up on it quickly when it's away, since GitHub is next.
-fn mirror_client() -> Result<reqwest::Client, String> {
-    // ring, as in `client` (deprecated since rustls 0.23.48: no post-quantum key exchange).
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        .user_agent(concat!("Flexspeak/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(5))
-        .read_timeout(Duration::from_secs(10))
+        .connect_timeout(connect)
+        .read_timeout(read)
         .build()
         .map_err(|error| format!("Cannot start an HTTPS client: {error}"))
 }
@@ -847,6 +907,79 @@ async fn check_at(
     forget_other_downloads(cache, &release.tag);
     let staged = staged(&cache.join(&release.tag), &release, package);
     Ok(Some(Found { release, staged }))
+}
+
+/// Where the mirror names the release that is out, unless it's turned off.
+pub fn live_url() -> Option<String> {
+    mirror_base().map(|base| format!("{base}/live"))
+}
+
+/// Waits for the mirror to name a release newer than `after` at `url`, however long that takes:
+/// a lost connection is made again, sooner at first and then every few minutes.
+pub async fn announced(url: String, after: Build) -> Build {
+    let mut pause = LIVE_PAUSE.0;
+    // Logged when it changes, not for every attempt while offline.
+    let mut reached = None;
+    loop {
+        let started = Instant::now();
+        let result = listen(&url, after, LIVE_SILENCE, || {
+            if reached.replace(true) != Some(true) {
+                tracing::info!(target: "flexspeak::update", "the mirror says when a release is out");
+            }
+        })
+        .await;
+        match result {
+            Ok(Some(build)) => return build,
+            // The mirror ends every connection after a while.
+            Ok(None) => {}
+            Err(error) => {
+                if reached.replace(false) != Some(false) {
+                    tracing::info!(target: "flexspeak::update", error, "not connected to the mirror");
+                }
+            }
+        }
+        if started.elapsed() > LIVE_SILENCE {
+            pause = LIVE_PAUSE.0;
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(LIVE_PAUSE.1);
+    }
+}
+
+/// One connection to the mirror's server-sent events, until it names a release newer than
+/// `after` or ends.
+async fn listen(
+    url: &str,
+    after: Build,
+    silence: Duration,
+    connected: impl FnOnce(),
+) -> Result<Option<Build>, String> {
+    let mut response = client_with(Duration::from_secs(15), silence)?
+        .get(url)
+        .header("Accept", "text/event-stream")
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(describe)?;
+    connected();
+    let mut unread = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(describe)? {
+        unread.extend_from_slice(&chunk);
+        while let Some(end) = unread.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = unread.drain(..=end).collect();
+            let named = std::str::from_utf8(&line)
+                .ok()
+                .and_then(|line| line.strip_prefix("data:"))
+                .and_then(|tag| Build::parse_tag(tag.trim()));
+            if named.is_some_and(|build| build > after) {
+                return Ok(named);
+            }
+        }
+        if unread.len() > 4096 {
+            return Err("The mirror sent something other than releases.".into());
+        }
+    }
+    Ok(None)
 }
 
 /// The update mirror: releases copied to `<base>/<tag>/<asset>` by `infra/mirror/` in this
@@ -2107,12 +2240,139 @@ mod tests {
     }
 
     #[test]
+    fn a_named_release_is_checked_for_at_once_and_again_until_github_shows_it() {
+        let now = Instant::now();
+        let mut u = updater(true);
+        assert!(matches!(
+            u.handle(Event::Listen, now),
+            Effect::Listen { after } if after == RUNNING
+        ));
+        let named = release(8).build;
+        assert!(matches!(
+            u.handle(Event::Announced(named), now),
+            Effect::Check { .. }
+        ));
+        assert_eq!(u.next_listen, Some(now), "it goes on listening");
+        assert!(matches!(
+            u.handle(Event::Listen, now),
+            Effect::Listen { after } if after == named
+        ));
+        // GitHub doesn't show it yet, then shows the one before, then can't be reached.
+        for (miss, result) in [
+            Event::Checked(Ok(None)),
+            found(7),
+            Event::Checked(Err("offline".into())),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            u.handle(result, now);
+            assert_eq!(u.next_check, Some(now + LOOK_AGAIN[miss]));
+            u.handle(Event::Check, now);
+        }
+        assert!(matches!(u.handle(found(8), now), Effect::Download { .. }));
+        assert_eq!(u.next_check, Some(now + CHECK_INTERVAL));
+
+        // A release that never shows up is given up on, until the next one is named.
+        u.handle(Event::Announced(release(9).build), now);
+        for _ in LOOK_AGAIN {
+            u.handle(found(8), now);
+            assert!(u.next_check < Some(now + CHECK_INTERVAL));
+            u.handle(Event::Check, now);
+        }
+        u.handle(found(8), now);
+        assert_eq!(u.next_check, Some(now + CHECK_INTERVAL));
+
+        // Named while a check was already on its way: that check's answer counts.
+        let mut busy = updater(true);
+        busy.handle(Event::Check, now);
+        assert!(matches!(
+            busy.handle(Event::Announced(named), now),
+            Effect::None
+        ));
+        busy.handle(Event::Checked(Ok(None)), now);
+        assert_eq!(busy.next_check, Some(now + LOOK_AGAIN[0]));
+    }
+
+    /// Answers one connection after another with these parts, a moment apart, then closes it.
+    fn live_mirror(answers: Vec<Vec<&'static str>>) -> String {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for parts in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                for part in parts {
+                    let _ = stream.write_all(part.as_bytes());
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            // The next connection is accepted and never answered.
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        format!("http://{address}/flexspeak/live")
+    }
+
+    fn heard(url: &str) -> Result<Option<Build>, String> {
+        block_on(listen(url, RUNNING, Duration::from_millis(500), || ()))
+    }
+
+    #[test]
+    fn the_mirror_names_a_newer_release_among_older_ones_and_beats() {
+        let newer = format!("data: v0.1.0-build.{}\n\n", RUNNING.number + 1).leak();
+        let (start, end) = newer.split_at(9);
+        let url = live_mirror(vec![vec![
+            ":\n\n",
+            "data: v0.1.0-build.1\n\n:\n\n",
+            "data: nonsense\n\n",
+            // Split wherever the network likes.
+            start,
+            end,
+        ]]);
+        assert_eq!(heard(&url).unwrap().unwrap().number, RUNNING.number + 1);
+    }
+
+    #[test]
+    fn a_mirror_that_ends_babbles_or_goes_silent_is_left() {
+        let babble = "x".repeat(5000).leak();
+        let url = live_mirror(vec![vec![":\n\n"], vec![babble]]);
+        assert_eq!(heard(&url), Ok(None), "it ended the connection");
+        assert!(heard(&url).unwrap_err().contains("other than releases"));
+        assert!(heard(&url).is_err(), "nothing came in time");
+    }
+
+    /// Against a running mirror: `FLEXSPEAK_LIVE_TEST` is the address its apps listen on.
+    #[test]
+    #[ignore = "needs a running update mirror, and asks GitHub"]
+    fn the_release_a_real_mirror_names_is_the_one_github_has() {
+        let url = std::env::var("FLEXSPEAK_LIVE_TEST").expect("FLEXSPEAK_LIVE_TEST");
+        let started = Instant::now();
+        let old = Build::parse_tag("v0.1.0-build.1").unwrap();
+        let named = block_on(async { Ok(announced(url, old).await) }).unwrap();
+        println!("{} named after {:?}", named.label(), started.elapsed());
+        let cache = std::env::temp_dir().join(format!("flexspeak-live-{}", std::process::id()));
+        let api = format!("https://api.github.com/repos/{REPOSITORY}/releases/latest");
+        let found = block_on(check_at(&api, old, Package::WindowsExe, &cache)).unwrap();
+        println!("found after {:?}", started.elapsed());
+        assert_eq!(found.unwrap().release.build, named);
+    }
+
+    #[test]
     fn development_builds_and_unsupported_platforms_never_check() {
         let now = Instant::now();
         let mut dev = Updater::new(None, Ok(Package::MacApp), true);
         dev.next_check = Some(now);
         assert!(matches!(dev.handle(Event::Check, now), Effect::None));
         assert_eq!(dev.next_check, None);
+        assert!(matches!(dev.handle(Event::Listen, now), Effect::None));
         assert!(dev.unsupported().unwrap().contains("development build"));
         let mut other = Updater::new(Some(RUNNING), Err("No packages".into()), true);
         assert!(matches!(other.handle(Event::Check, now), Effect::None));
