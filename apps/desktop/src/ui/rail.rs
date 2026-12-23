@@ -75,6 +75,32 @@ pub(super) fn server_colour(s: &App, address: &str) -> rune::Color {
     colour(taken.last().map_or(0, |(_, colour)| *colour))
 }
 
+/// A server's face, square until its place rounds it: its picture, or else its initials on its
+/// colour.
+pub(super) fn face(s: &App, name: &str, address: &str, size: f32, font: rune::TextStyle) -> El {
+    let saved = s.saved_at(address).map_or("", |server| &server.icon);
+    let picture = s.server_icons.of(saved, address);
+    face_of(s, picture, name, address, size, font)
+}
+
+/// The same with the picture already chosen, for one that isn't saved yet.
+pub(super) fn face_of(
+    s: &App,
+    picture: Option<rune::Pixels>,
+    name: &str,
+    address: &str,
+    size: f32,
+    font: rune::TextStyle,
+) -> El {
+    let face = el().size(size, size).center();
+    match picture {
+        Some(picture) => face.pixels_fit(&picture, rune::SurfaceFit::Fill),
+        None => face
+            .fill(server_colour(s, address))
+            .child(text(initials(name)).font(font).color(rune::Color::WHITE)),
+    }
+}
+
 /// How you are heard on a server.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Heard {
@@ -178,6 +204,9 @@ fn talking(session: &ServerSession) -> Option<String> {
 /// how things stand there, and what waits for you.
 fn about(session: &ServerSession, place: usize, shown: bool) -> String {
     let mut lines = vec![session.title().to_owned()];
+    if let Some(own) = session.also_called() {
+        lines[0].push_str(&format!(" · {own}"));
+    }
     if place < KEYS {
         let key = if cfg!(target_os = "macos") {
             "⌘"
@@ -293,19 +322,11 @@ fn entry(s: &App, t: &Theme, session: &ServerSession, place: usize) -> El {
     let shown = s.active == Some(session.id);
     let there = session.connected || session.stopping;
     let ring = !shown && !session.deafened && session.others_talking();
-    let face = el()
-        .size(TILE, TILE)
+    let face = face(s, session.title(), &session.address, TILE, ty::BODY_STRONG)
         .radius(TILE / 2.0)
-        .center()
-        .fill(server_colour(s, &session.address))
         .opacity(if there { 1.0 } else { 0.45 })
         .motion(motion::QUICK)
-        .outline(2.0, 2.0, t.good.alpha(if ring { 1.0 } else { 0.0 }))
-        .child(
-            text(initials(session.title()))
-                .font(ty::BODY_STRONG)
-                .color(rune::Color::WHITE),
-        );
+        .outline(2.0, 2.0, t.good.alpha(if ring { 1.0 } else { 0.0 }));
     // The connection, or that you are live there; they hardly ever come together, and the
     // connection says more.
     let corner = if !there {
@@ -415,7 +436,7 @@ pub fn menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .icon(&icons::LOCATE)
         .disabled(session.own_place().is_none());
     if let Some(channel) = &session.state.current {
-        find = find.description(channel.name.clone());
+        find = find.description(channel.title().to_owned());
     }
     menu = menu.item(pick(find, Message::FindMe(id))).separator();
     // With one server the sidebar has all of this.
@@ -514,16 +535,10 @@ pub fn view(s: &App, t: &Theme, k: &Kit) -> El {
         .child(scroll_page(k, "rail-scroll", tiles))
 }
 
-/// A server's round initials at a menu row's size, in the colour its tile has.
+/// A server's round tile at a menu row's size.
 pub(super) fn small_tile(s: &App, name: &str, address: &str, size: f32) -> El {
-    el().size(size, size)
+    let font = rune::TextStyle::new((size * 0.44).round(), 650.0);
+    face(s, name, address, size, font)
         .radius(size / 2.0)
-        .center()
-        .fill(server_colour(s, address))
-        .child(
-            text(initials(name))
-                .font(rune::TextStyle::new((size * 0.44).round(), 650.0))
-                .color(rune::Color::WHITE),
-        )
         .a11y_hidden()
 }

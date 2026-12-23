@@ -38,6 +38,7 @@ mod push_to_talk;
 mod resume;
 mod reveal_sound;
 mod secret;
+mod server_icons;
 mod server_log;
 mod session_end;
 mod settings;
@@ -336,6 +337,9 @@ struct App {
     servers: Vec<settings::Server>,
     /// The TeamSpeak identities brought over, for saved servers to connect with.
     identities: identities::Identities,
+    server_icons: server_icons::Icons,
+    /// How often a picture was asked for, to tell one choice from the next.
+    icon_picks: u64,
     /// The one chosen on setup's Server step: for which saved server, or `None` for one that is
     /// new, and which identity.
     setup_identity: Option<(Option<String>, String)>,
@@ -522,6 +526,10 @@ struct ServerSession {
     received: u64,
     state: client::Snapshot,
     collapsed_channels: HashSet<u64>,
+    /// The spacers of a large server whose sections show their empty channels too.
+    open_sections: HashSet<u64>,
+    /// What the server called itself last time, until it says so again.
+    known_as: String,
     /// Members picked with ⌘/Ctrl-click, to move several at once.
     selected_members: BTreeSet<u16>,
     /// The poke being written.
@@ -728,6 +736,8 @@ impl ServerSession {
             received: 0,
             state: client::Snapshot::default(),
             collapsed_channels: HashSet::new(),
+            open_sections: HashSet::new(),
+            known_as: String::new(),
             selected_members: BTreeSet::new(),
             poke: None,
             moderation: None,
@@ -772,9 +782,30 @@ impl ServerSession {
             self.name.trim()
         } else if !self.state.server.is_empty() {
             &self.state.server
+        } else if !self.known_as.is_empty() {
+            &self.known_as
         } else {
             self.address.trim()
         }
+    }
+
+    /// What the server calls itself, where the name you gave it hides that.
+    fn also_called(&self) -> Option<&str> {
+        settings::also_called(&self.name, &self.state.server)
+    }
+
+    /// The sections of a large server's tree. None while you see only your own channel's people:
+    /// then nothing says which of the others are empty.
+    fn sections(&self, everyone: bool) -> ui::sections::Sections {
+        if !everyone {
+            return ui::sections::Sections::default();
+        }
+        ui::sections::of(
+            &self.state.channels,
+            self.state.current.as_ref().map(|channel| channel.id),
+            &self.collapsed_channels,
+            &self.open_sections,
+        )
     }
 
     /// Notes what you watch, to watch it again once you are back from another server, laid out
@@ -1057,6 +1088,17 @@ struct ServerEditor {
     remember: bool,
     /// The id of the identity to connect with; empty for Flexspeak's own.
     identity: String,
+    /// The picture it has, as saved; empty for the usual one.
+    icon: String,
+    /// One chosen in this dialog, to be saved with it.
+    picture: Option<server_icons::Tile>,
+    /// The choice this dialog waits for. The answer to any other is too late: it was asked for
+    /// in a dialog closed since, or before Remove.
+    pick: u64,
+    /// The system's file picker is open for it. A second one wouldn't open.
+    picking: bool,
+    /// The file chosen is still being read, and saving waits for it.
+    reading: bool,
     error: Option<String>,
     /// Remove was pressed once; the second press removes the server.
     remove_armed: bool,
@@ -1916,6 +1958,12 @@ enum Message {
     /// The identity to connect with, by its id, in Add/Edit Server or setup's Server step;
     /// empty for Flexspeak's own.
     ServerIdentity(String),
+    /// Choose a picture for the server in Add/Edit Server; the file, if one was; the tile made of it,
+    /// or why it can't be; and back to the usual one.
+    PickServerIcon,
+    ServerIconFile(u64, Option<PathBuf>),
+    ServerIconRead(u64, Result<server_icons::Tile, String>),
+    ClearServerIcon,
     /// Bring over the identities TeamSpeak has on this computer.
     ImportIdentities,
     /// Choose files TeamSpeak exported identities to, and bring over what they hold.
@@ -1945,6 +1993,10 @@ enum Message {
     DeafenKey,
     Join(u64),
     ToggleChannel(u64),
+    /// Opens or closes the section under this spacer of a large server's tree.
+    ToggleSection(u64),
+    /// Opens or closes every section of the server on screen.
+    ShowEmptyChannels(bool),
     ToggleSubscribeAll,
     Appearance(settings::Appearance),
     OpenSettingsFolder,
@@ -2382,6 +2434,10 @@ impl App {
                 Ok(folder) => app.identities.open(folder),
                 Err(error) => tracing::warn!("No place for TeamSpeak identities: {error:#}"),
             }
+            app.server_icons.folder = app.settings_path.as_deref().map(server_icons::folder);
+            if let Some(saved) = &app.saved {
+                app.server_icons.tidy(&saved.servers);
+            }
         }
         if let Some(path) = &app.settings_path {
             audio_processing::GAINS.load(&audio_processing::Gains::path(path));
@@ -2520,6 +2576,8 @@ impl App {
             password: String::new(),
             servers: Vec::new(),
             identities: identities::Identities::default(),
+            server_icons: server_icons::Icons::default(),
+            icon_picks: 0,
             setup_identity: None,
             setup_usual: None,
             server_passwords: HashMap::new(),
@@ -4737,7 +4795,8 @@ impl App {
         });
     }
 
-    /// Whether the server at `index` is in use, so it can't be edited or removed.
+    /// Whether the server at `index` is in use: then only its name and icon can be changed, and
+    /// it can't be removed.
     fn server_in_use(&self, index: usize) -> bool {
         self.servers
             .get(index)
@@ -4747,14 +4806,17 @@ impl App {
     /// Adds or updates the dialog's server and saves the list. Returns the server to connect to
     /// when the dialog was Add and Connect.
     fn submit_server(&mut self) -> Option<usize> {
-        let editor = self.server_editor.clone()?;
+        let editor = self.server_editor.clone().filter(|open| !open.reading)?;
         let normalized = onboarding::normalize_address(&editor.address);
         let address = normalized.clone().unwrap_or_default();
         let same = |server: &settings::Server| onboarding::address_key(&server.address) == address;
+        let old = editor.index.and_then(|index| self.servers.get(index));
+        // While you are on it, only how it looks here can change.
+        let used = old.filter(|server| self.session_at(&server.address).is_some());
         let error = if let Err(error) = normalized {
             Some(error)
-        } else if editor.index.is_some_and(|index| self.server_in_use(index)) {
-            Some("Disconnect before editing this server.")
+        } else if used.is_some_and(|server| !same(server)) {
+            Some("Disconnect before changing this server's address.")
         } else if self
             .servers
             .iter()
@@ -4771,32 +4833,51 @@ impl App {
             }
             return None;
         }
-        let password = if editor.remember && !editor.password.is_empty() {
-            secret::protect(&editor.password).unwrap_or_default()
-        } else {
-            String::new()
+        let icon = match &editor.picture {
+            None => editor.icon,
+            Some(tile) => match self.server_icons.keep(tile) {
+                Ok(icon) => icon,
+                Err(error) => {
+                    if let Some(open) = &mut self.server_editor {
+                        open.error = Some(format!("The picture wasn't saved: {error:#}."));
+                    }
+                    return None;
+                }
+            },
         };
-        let server = settings::Server {
-            name: editor.name.trim().into(),
-            address: address.clone(),
-            auto_connect: editor
-                .index
-                .and_then(|index| self.servers.get(index))
-                .is_some_and(|server| server.auto_connect),
-            password,
-            // A channel belongs to its server: another address starts without one.
-            default_channel: editor
-                .index
-                .and_then(|index| self.servers.get(index))
-                .filter(|server| server.address.trim() == address)
-                .and_then(|server| server.default_channel.clone()),
-            identity: editor.identity,
+        let name = editor.name.trim().to_owned();
+        let in_use = used.is_some();
+        let server = if let Some(used) = used {
+            settings::Server {
+                name,
+                icon,
+                ..used.clone()
+            }
+        } else {
+            let password = if editor.remember && !editor.password.is_empty() {
+                secret::protect(&editor.password).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            // A channel belongs to its server, and so does what it calls itself: another address
+            // starts without them.
+            let there = old.filter(|server| same(server));
+            settings::Server {
+                name,
+                address: address.clone(),
+                auto_connect: old.is_some_and(|server| server.auto_connect),
+                password,
+                default_channel: there.and_then(|server| server.default_channel.clone()),
+                identity: editor.identity,
+                own_name: there.map_or_else(String::new, |server| server.own_name.clone()),
+                icon,
+            }
         };
         let mut servers = self.servers.clone();
         let index = match editor.index {
             Some(index) if index < servers.len() => {
                 let old = std::mem::replace(&mut servers[index], server);
-                if old.address.trim() != address {
+                if !in_use && old.address.trim() != address {
                     self.server_passwords.remove(old.address.trim());
                 }
                 index
@@ -4806,7 +4887,9 @@ impl App {
                 servers.len() - 1
             }
         };
-        if editor.password.is_empty() {
+        if in_use {
+            // The password it was entered with stays as it is.
+        } else if editor.password.is_empty() {
             self.server_passwords.remove(&address);
         } else {
             self.server_passwords.insert(address, editor.password);
@@ -4814,6 +4897,44 @@ impl App {
         self.set_servers(servers);
         self.close_server_editor();
         editor.connect.then_some(index)
+    }
+
+    /// Gives the servers you are on the names they are saved under now, whether changed here or
+    /// on another computer.
+    fn name_sessions(&mut self) {
+        if self.loopback {
+            return;
+        }
+        for session in &mut self.sessions {
+            let address = onboarding::address_key(&session.address);
+            let same =
+                |server: &&settings::Server| onboarding::address_key(&server.address) == address;
+            if let Some(server) = self.servers.iter().find(same) {
+                session.name.clone_from(&server.name);
+            }
+        }
+    }
+
+    /// Notes what a server calls itself, to know it by while you aren't on it.
+    fn note_own_name(&mut self, id: hub::SessionId) {
+        let Some(session) = self.session(id).filter(|_| !self.loopback) else {
+            return;
+        };
+        let own = session.state.server.chars().filter(|c| !c.is_control());
+        let own = own.take(64).collect::<String>().trim().to_owned();
+        let address = session.address.trim();
+        let known =
+            |server: &settings::Server| server.address.trim() != address || server.own_name == own;
+        if own.is_empty() || self.servers.iter().all(known) {
+            return;
+        }
+        let mut servers = self.servers.clone();
+        for server in &mut servers {
+            if server.address.trim() == address {
+                server.own_name.clone_from(&own);
+            }
+        }
+        self.set_servers(servers);
     }
 
     /// Remembers or forgets the password of the saved server at `address`, as the user chose.
@@ -5063,6 +5184,7 @@ impl App {
     /// Uses `servers` and saves only the list, leaving other unsaved edits alone.
     fn set_servers(&mut self, servers: Vec<settings::Server>) {
         self.servers = servers.clone();
+        self.name_sessions();
         if self.idle()
             && let Some(first) = servers.first()
         {
@@ -5272,6 +5394,7 @@ impl App {
         }
         self.follow_servers(&saved.servers);
         self.servers = saved.servers;
+        self.name_sessions();
         // Remembered passwords open for this session; the in-memory ones win.
         for server in &self.servers {
             if !server.password.is_empty()
@@ -5373,6 +5496,11 @@ impl App {
                 .saved
                 .as_ref()
                 .map(|saved| saved.collapsed_channels.clone())
+                .unwrap_or_default(),
+            open_sections: self
+                .saved
+                .as_ref()
+                .map(|saved| saved.open_sections.clone())
                 .unwrap_or_default(),
             auto_download_updates: self.updater.auto_download,
             appearance: self.appearance.clone(),
@@ -5494,46 +5622,47 @@ impl App {
             }
         }
         if unfolded {
-            self.save_collapsed_channels();
+            self.save_tree();
         }
     }
 
-    /// Stores which channels this server's tree folds away, for the next time you connect.
-    fn save_collapsed_channels(&mut self) {
+    /// Stores which channels this server's tree folds away and which of its sections are open,
+    /// for the next time you connect.
+    fn save_tree(&mut self) {
         if self.loopback {
             return;
         }
         let server = self.server();
         let address = server.address.trim().to_owned();
-        // Channels deleted since are dropped as the set is saved.
-        let folded: BTreeSet<u64> = server
-            .collapsed_channels
-            .iter()
-            .copied()
-            .filter(|id| {
-                server
-                    .state
-                    .channels
-                    .iter()
-                    .any(|channel| channel.id == *id)
-            })
-            .collect();
+        // Channels deleted since are dropped as the sets are saved.
+        let still = |ids: &HashSet<u64>| -> BTreeSet<u64> {
+            let channels = server.state.channels.iter().map(|channel| channel.id);
+            channels.filter(|id| ids.contains(id)).collect()
+        };
+        let folded = still(&server.collapsed_channels);
+        let open = still(&server.open_sections);
+        let as_saved = |sets: &BTreeMap<String, BTreeSet<u64>>, now: &BTreeSet<u64>| {
+            sets.get(&address).map_or(now.is_empty(), |set| set == now)
+        };
         if address.is_empty()
             || self.saved.as_ref().is_some_and(|saved| {
-                saved
-                    .collapsed_channels
-                    .get(&address)
-                    .map_or(folded.is_empty(), |set| *set == folded)
+                as_saved(&saved.collapsed_channels, &folded)
+                    && as_saved(&saved.open_sections, &open)
             })
         {
             return;
         }
         self.save_preference(
             move |saved| {
-                if folded.is_empty() {
-                    saved.collapsed_channels.remove(&address);
-                } else {
-                    saved.collapsed_channels.insert(address, folded);
+                for (sets, now) in [
+                    (&mut saved.collapsed_channels, folded),
+                    (&mut saved.open_sections, open),
+                ] {
+                    if now.is_empty() {
+                        sets.remove(&address);
+                    } else {
+                        sets.insert(address.clone(), now);
+                    }
                 }
             },
             "The folded channels apply for now but were not saved",
@@ -6438,6 +6567,7 @@ impl App {
             .iter()
             .find(|server| server.address.trim() == address);
         let name = saved.map(|server| server.name.clone()).unwrap_or_default();
+        let known_as = saved.map(|server| server.own_name.clone());
         // Never another in its place: to the server you would be someone else.
         let chosen = saved.filter(|server| !loopback && !server.identity.is_empty());
         let identity = match chosen
@@ -6507,6 +6637,7 @@ impl App {
                 let mut session =
                     ServerSession::new(id, name, address, self.password.clone(), surfaces, visible);
                 session.session = Some(sender);
+                session.known_as = known_as.unwrap_or_default();
                 session.identity = key;
                 session.controls_pending = !loopback;
                 session.status = if loopback {
@@ -7865,7 +7996,7 @@ impl App {
                                 .iter()
                                 .find(|member| member.is_self)
                                 .map_or(nickname.as_str(), |member| member.name.as_str()),
-                            channel.name.as_str(),
+                            channel.title(),
                         ),
                         None => (nickname.as_str(), ""),
                     };
@@ -8066,6 +8197,7 @@ impl App {
                             .unwrap_or_default(),
                         remember: !server.password.is_empty(),
                         identity: server.identity.clone(),
+                        icon: server.icon.clone(),
                         ..ServerEditor::default()
                     });
                 }
@@ -8091,6 +8223,45 @@ impl App {
                     editor.identity = id;
                 } else if self.onboarding.is_some() {
                     self.setup_identity = Some((self.setup_about(), id));
+                }
+            }
+            Message::PickServerIcon => {
+                let editor = self.server_editor.as_mut();
+                if let Some(editor) = editor.filter(|editor| !editor.picking) {
+                    self.icon_picks += 1;
+                    (editor.pick, editor.picking) = (self.icon_picks, true);
+                    return Task::PickServerIcon(editor.pick);
+                }
+            }
+            Message::ServerIconFile(pick, path) => {
+                let editor = self.server_editor.as_mut();
+                if let Some(editor) = editor.filter(|editor| editor.pick == pick) {
+                    editor.picking = false;
+                    if let Some(path) = path {
+                        editor.reading = true;
+                        return Task::Perform(Box::new(move || {
+                            Message::ServerIconRead(pick, server_icons::read(&path))
+                        }));
+                    }
+                }
+            }
+            Message::ServerIconRead(pick, read) => {
+                let editor = self.server_editor.as_mut();
+                if let Some(editor) = editor.filter(|editor| editor.pick == pick) {
+                    (editor.picking, editor.reading) = (false, false);
+                    editor.error = match read {
+                        Ok(tile) => {
+                            editor.picture = Some(tile);
+                            None
+                        }
+                        Err(error) => Some(error),
+                    };
+                }
+            }
+            Message::ClearServerIcon => {
+                if let Some(editor) = &mut self.server_editor {
+                    (editor.icon, editor.picture) = (String::new(), None);
+                    (editor.pick, editor.picking, editor.reading) = (0, false, false);
                 }
             }
             Message::ImportIdentities => return self.import_identities(None),
@@ -8756,7 +8927,25 @@ impl App {
                 if !self.server_mut().collapsed_channels.remove(&id) {
                     self.server_mut().collapsed_channels.insert(id);
                 }
-                self.save_collapsed_channels();
+                self.save_tree();
+            }
+            Message::ToggleSection(id) => {
+                if !self.server_mut().open_sections.remove(&id) {
+                    self.server_mut().open_sections.insert(id);
+                }
+                self.save_tree();
+            }
+            Message::ShowEmptyChannels(on) => {
+                let session = self.server_mut();
+                for label in session.sections(true).labels {
+                    let label = session.state.channels[label].id;
+                    if on {
+                        session.open_sections.insert(label);
+                    } else {
+                        session.open_sections.remove(&label);
+                    }
+                }
+                self.save_tree();
             }
             Message::ToggleClient(id) => {
                 if self.server().connected
@@ -8945,7 +9134,8 @@ impl App {
         let mut poke_toast = None;
         // A first connection brings the server's saved conversations back once its first tree
         // has said who the server is: they are filed under its identity.
-        let restore = matches!(event, client::Event::State(_)) && session.history_due;
+        let told = matches!(event, client::Event::State(_));
+        let restore = told && session.history_due;
         match event {
             client::Event::Activity(activities) => {
                 for activity in &activities {
@@ -9018,6 +9208,13 @@ impl App {
                     .and_then(|saved| saved.collapsed_channels.get(session.address.trim()))
                 {
                     session.collapsed_channels = folded.iter().copied().collect();
+                }
+                if let Some(open) = self
+                    .saved
+                    .as_ref()
+                    .and_then(|saved| saved.open_sections.get(session.address.trim()))
+                {
+                    session.open_sections = open.iter().copied().collect();
                 }
                 let take_over = std::mem::take(&mut session.activate_on_connect);
                 // A new session starts muted; restore the microphone as it was, before a
@@ -9159,7 +9356,7 @@ impl App {
                 }
                 session.state = state;
                 if let Some(channel) = &session.state.current {
-                    session.chat.enter(channel.id, &channel.name);
+                    session.chat.enter(channel.id, channel.title());
                 }
                 // Someone the tree shows as a person is written to there, and not at all once
                 // they leave it, whoever has their client number by then.
@@ -9237,7 +9434,7 @@ impl App {
                     .state
                     .current
                     .as_ref()
-                    .map_or_else(String::new, |channel| channel.name.clone());
+                    .map_or_else(String::new, |channel| channel.title().to_owned());
                 if let Some(card) = monster::Unboxed::parse(&message.text) {
                     unboxed = Some((message.sender, message.own, card));
                 }
@@ -9651,6 +9848,9 @@ impl App {
                 window_place::flash(true);
             }
             self.show_toast(toast);
+        }
+        if told {
+            self.note_own_name(id);
         }
         if restore
             && !self.loopback
@@ -10687,7 +10887,7 @@ impl App {
                 .state
                 .current
                 .as_ref()
-                .map_or_else(String::new, |channel| channel.name.clone());
+                .map_or_else(String::new, |channel| channel.title().to_owned());
             let lines: Vec<chat::KeptLine> = lines
                 .into_iter()
                 .map(|line| chat::KeptLine {
@@ -12063,6 +12263,123 @@ mod tests {
 
         let _ = app.update(Message::ServerAutoConnect(1, false));
         assert!(app.auto_connect_servers().is_empty());
+    }
+
+    #[test]
+    fn a_server_is_known_by_its_own_name_until_you_name_it_and_by_the_picture_you_choose() {
+        let (mut app, root) = saved_fixture("server-looks");
+        let icons = server_icons::folder(app.settings_path.as_deref().unwrap());
+        app.server_icons.folder = Some(icons.clone());
+        let stored = |app: &App| {
+            let path = app.settings_path.as_deref().unwrap();
+            settings::load(path).unwrap().unwrap().servers
+        };
+        app.address = "one.example".into();
+        let (id, _commands) = connection(&mut app);
+        let state = client::Snapshot {
+            server: "The One".into(),
+            ..client::Snapshot::default()
+        };
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        assert_eq!(app.servers[0].title(), "The One");
+        assert_eq!(stored(&app)[0].own_name, "The One");
+
+        // On it, you can still change how it looks, and nothing else.
+        let source = root.join("photo.png");
+        image::RgbaImage::from_pixel(40, 40, image::Rgba([1, 2, 3, 255]))
+            .save(&source)
+            .unwrap();
+        let _ = app.update(Message::EditServer(0));
+        let _ = app.update(Message::ServerName("Mine".into()));
+        let _ = app.update(Message::ServerPassword("other".into()));
+        // Closing the picker without a file leaves everything as it was, and it opens again.
+        assert!(matches!(
+            app.update(Message::PickServerIcon),
+            Task::PickServerIcon(1)
+        ));
+        let _ = app.update(Message::ServerIconFile(1, None));
+        let pick = |app: &mut App| {
+            let Task::PickServerIcon(pick) = app.update(Message::PickServerIcon) else {
+                panic!("the system's file picker opens");
+            };
+            // The second half of a double click changes nothing: the first one's answer counts.
+            assert!(matches!(app.update(Message::PickServerIcon), Task::None));
+            let file = Some(source.clone());
+            let Task::Perform(work) = app.update(Message::ServerIconFile(pick, file)) else {
+                panic!("the picture is read on a worker");
+            };
+            work
+        };
+        let work = pick(&mut app);
+        let _ = app.update(Message::SubmitServer);
+        assert!(app.server_editor.is_some(), "it waits for the picture");
+        let _ = app.update(work());
+        let _ = app.update(Message::SubmitServer);
+        assert!(app.server_editor.is_none());
+        let server = &app.servers[0];
+        assert_eq!(
+            (server.title(), server.also_called()),
+            ("Mine", Some("The One"))
+        );
+        assert_eq!(server.subtitle().unwrap(), "The One · one.example");
+        assert_eq!(app.session(id).unwrap().title(), "Mine");
+        assert!(!app.server_passwords.contains_key("one.example"));
+        let icon = server.icon.clone();
+        assert!(icons.join(&icon).exists());
+        assert_eq!(stored(&app)[0].icon, icon);
+
+        // A cancelled dialog changes nothing, and what it was still reading isn't the next one's.
+        let _ = app.update(Message::EditServer(0));
+        let _ = app.update(Message::ClearServerIcon);
+        let late = pick(&mut app);
+        let _ = app.update(Message::CancelServer);
+        assert_eq!(app.servers[0].icon, icon);
+        let _ = app.update(Message::AddServer);
+        let _ = app.update(late());
+        assert!(app.server_editor.as_ref().unwrap().picture.is_none());
+        let _ = app.update(Message::CancelServer);
+        // Back to the usual one. The file goes at the next start, once that is surely saved.
+        let _ = app.update(Message::EditServer(0));
+        let _ = app.update(Message::ClearServerIcon);
+        let _ = app.update(Message::ServerName(String::new()));
+        let _ = app.update(Message::SubmitServer);
+        assert!(app.servers[0].icon.is_empty());
+        assert!(icons.join(&icon).exists());
+        assert_eq!(app.servers[0].title(), "The One");
+        assert_eq!(app.session(id).unwrap().title(), "The One");
+
+        // A name given on another computer shows here at once.
+        let mut settings = app.saved.clone().unwrap();
+        settings.servers[0].name = "Ours".into();
+        app.apply_settings(settings);
+        assert_eq!(app.session(id).unwrap().title(), "Ours");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Setup saves TeamSpeak's bookmarks as they are written there.
+    #[test]
+    fn a_server_saved_under_another_spelling_can_be_named_while_you_are_on_it() {
+        let (mut app, root) = saved_fixture("server-spelling");
+        app.servers[0].address = "One.Example:9987".into();
+        app.servers[0].own_name = "The One".into();
+        app.server_passwords
+            .insert("One.Example:9987".into(), "kept".into());
+        app.address = "One.Example:9987".into();
+        let (id, _commands) = connection(&mut app);
+        let _ = app.update(Message::EditServer(0));
+        let _ = app.update(Message::ServerName("Mine".into()));
+        let _ = app.update(Message::SubmitServer);
+        assert!(app.server_editor.is_none(), "nothing about it is refused");
+        assert_eq!(app.servers[0].name, "Mine");
+        assert_eq!(app.session(id).unwrap().title(), "Mine");
+        assert_eq!(app.server_passwords["One.Example:9987"], "kept");
+        // Renamed on another computer while nobody was on it there, it comes back respelt.
+        let mut settings = app.saved.clone().unwrap();
+        settings.servers[0].address = "one.example".into();
+        settings.servers[0].name = "Ours".into();
+        app.apply_settings(settings);
+        assert_eq!(app.session(id).unwrap().title(), "Ours");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

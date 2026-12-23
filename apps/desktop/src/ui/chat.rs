@@ -522,7 +522,7 @@ impl<'a> Head<'a> {
                 .state
                 .current
                 .as_ref()
-                .map_or("", |channel| channel.name.as_str()),
+                .map_or("", crate::client::Channel::title),
             target: &chat.target,
             filter: &chat.filter,
             everything: chat.everything && s.chat_options.layout == Layout::Tabs,

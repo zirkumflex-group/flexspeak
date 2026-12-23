@@ -4,7 +4,7 @@ Flexspeak is a native Rust desktop client for TeamSpeak voice servers. The UI us
 
 ## Features
 
-- Saved servers with address, nickname and optional server password. The server's name in the title bar lists them, each one click from connected. Connect to several at once; a rail down the left then shows them all. You hear every server you haven't deafened, and every server you are unmuted on hears you; the rail shows which those are, and one press there changes one.
+- Saved servers with address, name, icon, nickname and optional server password. The server's name in the title bar lists them, each one click from connected. Connect to several at once; a rail down the left then shows them all. You hear every server you haven't deafened, and every server you are unmuted on hears you; the rail shows which those are, and one press there changes one.
 - Native microphone and playback device selection, and a local microphone-to-speaker test that makes no server connection.
 - Opus microphone transmission and incoming voice playback, in continuous, push-to-talk or speech-triggered mode, with release-delay and voice-threshold controls. Speech detection needs Mac or Windows; global push-to-talk also works on Linux X11.
 - Noise suppression, Standard (WebRTC, Mac and Windows) or Strong (RNNoise, everywhere, keyboard clicks too), and automatic gain and experimental echo cancellation on Mac and Windows.

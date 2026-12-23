@@ -882,7 +882,7 @@ fn channel_title(s: &App, t: &Theme, count: String) -> El {
     let mut title = row().key("stage-title").gap(10.0).min_w(0.0);
     if let Some(channel) = s.server().state.current.as_ref() {
         title = title.child(
-            text(channel.name.clone())
+            text(channel.title().to_owned())
                 .font(ty::TITLE)
                 .color(t.text)
                 .truncate_fade()
@@ -1290,7 +1290,7 @@ fn live_elsewhere(s: &App, t: &Theme) -> Option<El> {
                     .truncate_fade()
                     .min_w(0.0),
             );
-        let place = text(format!("in {}", channel.name))
+        let place = text(format!("in {}", channel.title()))
             .font(ty::SMALL)
             .color(t.muted)
             .truncate_fade();
@@ -1302,7 +1302,7 @@ fn live_elsewhere(s: &App, t: &Theme) -> Option<El> {
             Variant::Secondary,
             can_join.then_some(Message::Join(id)),
         )
-        .help(format!("Join {} to watch {}", channel.name, member.name));
+        .help(format!("Join {} to watch {}", channel.title(), member.name));
         list = list.child(
             row()
                 .key(format!("live-elsewhere-{}", member.id))
