@@ -291,14 +291,15 @@ struct Warming {
     thread: JoinHandle<()>,
 }
 
-/// Builds the cans' pipelines, the opening's, then every card shader, for targets of `format`, and hands over
-/// each as soon as it's done. The cans come first: they take an eighth of the time, and most of
-/// the Monster page is cans. All of it is done on another thread from the window's first frame,
-/// because it takes 3 s on a Windows PC and 300 to 400 ms on a MacBook. Isolated layers draw
-/// into `layer` (Rune's `layer_format`: 8-bit on an SDR window, `Rgba16Float` on HDR), and
-/// `set_srgb_blend` moves the target to the other sRGB variant of `format`, as `prepare` does.
+/// Builds the cans' pipelines, the opening's, then every card shader, for targets of `format`,
+/// and hands over each as soon as it's done. The cans come first: they take an eighth of the
+/// time, and most of the Monster page is cans. All of it is done on another thread from the
+/// window's first frame, because it takes 3 s on a Windows PC and 300 to 400 ms on a MacBook.
+/// Isolated layers draw into `layer` (Rune's `layer_format`: 8-bit on an SDR window,
+/// `Rgba16Float` on HDR), and `set_srgb_blend` moves the target to the other sRGB variant of
+/// `format`, as `prepare` does.
 fn build_ahead(
-    device: &gpu::Device,
+    (device, queue): (&gpu::Device, &gpu::Queue),
     format: gpu::TextureFormat,
     layer: gpu::TextureFormat,
     srgb: bool,
@@ -309,7 +310,7 @@ fn build_ahead(
         // The device is being let go.
         return;
     }
-    let opening = super::opening::warm(device, &[format, layer]);
+    let opening = super::opening::warm(device, queue, &[format, layer]);
     if built.send(Built::Opening(Box::new(opening))).is_err() {
         return;
     }
@@ -377,7 +378,8 @@ impl Effects {
         if wanted && self.warmed_for != Some(key) {
             self.warmed_for = Some(key);
             self.warming = None;
-            let (device, format, srgb) = (f.device.clone(), f.format, f.srgb_blend());
+            let (device, queue) = (f.device.clone(), f.queue.clone());
+            let (format, srgb) = (f.format, f.srgb_blend());
             let layer = f.ui.layer_format();
             let (start, started) = sync_channel(1);
             let (parts, built) = channel();
@@ -387,7 +389,7 @@ impl Effects {
                     // Compiled alongside launch's own first frame, they doubled it. A hang-up
                     // means the device is being let go, and nothing is built on it.
                     if started.recv_timeout(WARM_AFTER) != Err(RecvTimeoutError::Disconnected) {
-                        build_ahead(&device, format, layer, srgb, &parts);
+                        build_ahead((&device, &queue), format, layer, srgb, &parts);
                     }
                 }) {
                 Ok(thread) => {

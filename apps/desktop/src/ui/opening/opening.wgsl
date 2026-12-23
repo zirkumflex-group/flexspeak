@@ -25,7 +25,8 @@ struct Scene {
     turn_x: vec4<f32>, turn_y: vec4<f32>, turn_z: vec4<f32>,
     // the tab's angle, how deep the mouth is, how far the can has spun, how far its lid bulges
     pose: vec4<f32>,
-    // its colours; the first one's fourth slot is how wet the sleeve is
+    // its colours; in the fourth slots, how wet the sleeve is, how far the can is only an
+    // outline, where the floor meets it in the window, and how much the floor mirrors
     base: vec4<f32>, main: vec4<f32>, high: vec4<f32>, second: vec4<f32>,
     // the drink's colour, and the light along the can's edges
     drink: vec4<f32>, rim: vec4<f32>,
@@ -33,7 +34,7 @@ struct Scene {
     colour: vec4<f32>,
     // how bright it is, how far the ring has run, its strength, how much the drink fizzes
     glow: vec4<f32>,
-    // where the light comes from in the window
+    // where the light comes from in the window, and how far it reaches past its usual
     source: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> s: Scene;
@@ -89,7 +90,7 @@ struct Added { @location(0) depth: vec4<f32>, @location(1) colour: vec4<f32> };
     let r = dot(in.q, in.q);
     if r > 1.0 { discard; }
     let w = (1.0 - r) * (1.0 - r);
-    let z = clamp(in.z + sqrt(1.0 - r) * in.radius, -70.0, 110.0);
+    let z = clamp(in.z - s.can_at.z + sqrt(1.0 - r) * in.radius, -70.0, 110.0);
     let e = exp(z * DEPTH) * DEPTH_SCALE;
     var out: Added;
     out.depth = vec4<f32>(w, w * e, w * e * z * 0.01, 0.0);
@@ -102,7 +103,7 @@ struct Added { @location(0) depth: vec4<f32>, @location(1) colour: vec4<f32> };
 // drink the surface goes on, falling away, so it ends round and not at a pixel.
 fn smoothed(first: bool, p: vec2<i32>, dir: vec2<i32>) -> vec4<f32> {
     let k = s.view.z * s.field.z / TUNED;
-    let spread = 30.0 * k * k;
+    let spread = 56.0 * k * k;
     let c = surface(first, p);
     let beside = c.x < -900.0;
     var sum = 0.0; var weights = 0.0; var amount = 0.0; var all = 0.0;
@@ -278,7 +279,7 @@ fn traced(device: vec2<f32>) -> Traced {
             let fine = 34.0 + 26.0 * l + 5.0 * l * (l - 1.0);
             let g = vec2<f32>(around, up * 0.665) * fine + l * 7.3;
             let id = floor(g);
-            if hash(id + l * 3.0) >= 0.40 * s.base.w { continue; }
+            if hash(id + l * 3.0) >= 0.40 * s.base.w * (1.0 - 0.55 * s.main.w) { continue; }
             let shift = vec2<f32>(hash(id + 9.0), hash(id + 5.0)) - 0.5;
             let f = fract(g) - 0.5 - shift * 0.45;
             let radius = 0.13 + 0.22 * hash(id + 2.0);
@@ -313,6 +314,12 @@ fn traced(device: vec2<f32>) -> Traced {
         c = mix(c, c * 1.25 + 0.04, 0.6) + pow(glint, 40.0) * 0.9;
     }
     if drink { c = s.drink.rgb * (0.7 + 0.9 * s.glow.w); }
+    if s.main.w > 0.0 {
+        // In the dark only the light behind it finds its edges, and a little gloss.
+        let edge = pow(1.0 - facing, 3.2) * smoothstep(-0.5, 0.6, abs(wn.x) + 0.3 * wn.y);
+        let outline = s.rim.rgb * edge * 2.6 + mirrored * (0.03 + 0.12 * pow(1.0 - facing, 3.0));
+        c = mix(c, outline, s.main.w);
+    }
     out.colour = vec4<f32>(c, 1.0);
     return out;
 }
@@ -393,7 +400,7 @@ fn around(sums: texture_2d<f32>, field: vec2<f32>) -> vec4<f32> {
     let hues = textureSampleLevel(two, smoothly, uv, 0.0) + around(two, field) * 0.02;
     let c = select(s.drink.rgb, hues.rgb / max(hues.a, 1e-6), hues.a > 1e-6);
     let mean = sums.z / max(sums.y, 1e-6) * 100.0;
-    if behind.a > 0.5 && mean < can_depth(device) { return behind; }
+    if behind.a > 0.5 && mean < can_depth(device) - s.can_at.z { return behind; }
 
     // The surface's slope over a few millimetres, steeper where the liquid ends.
     let k = s.view.z * s.field.z;
@@ -405,6 +412,7 @@ fn around(sums: texture_2d<f32>, field: vec2<f32>) -> vec4<f32> {
     let edge = 1.0 - smoothstep(0.2, 1.0, here.y);
     n = normalize(n - vec3<f32>(thinning * 3.2 * edge, 0.0));
 
+    n = normalize(vec3<f32>(n.xy, n.z * 2.5));
     let thick = clamp(here.y * 0.22, 0.0, 2.2);
     let facing = clamp(n.z, 0.0, 1.0);
     let r = reflect(vec3<f32>(0.0, 0.0, -1.0), n);
@@ -412,16 +420,19 @@ fn around(sums: texture_2d<f32>, field: vec2<f32>) -> vec4<f32> {
     let diffuse = max(dot(n, key) * 0.6 + 0.4, 0.0);
     let brightest = max(max(c.r, max(c.g, c.b)), 1e-3);
     let hue = c / brightest;
-    let warm = hue * mix(hue, vec3<f32>(1.0), 0.10);
-    // A dark body lit from above, light carried through the thin parts, and the studio in it.
-    let body = warm * brightest * (0.035 + 0.42 * diffuse * diffuse) + c * 0.012;
-    let glow = warm * (pow(1.0 - facing, 2.4) * 0.5 + exp(-thick * 2.4) * 0.34);
+    let warm = hue * mix(hue, vec3<f32>(1.0), 0.65);
+    // The liquid is black at heart. Its colour is in the light along its edges, most of all toward
+    // the lamp, and as bright as the colour is: coffee stays brown and does not turn orange.
+    let body = c * (0.02 + 0.12 * diffuse * diffuse);
+    let lamp = smoothstep(-0.35, 0.95, dot(n.xy, normalize(vec2<f32>(-0.45, 0.8))));
+    let rim = smoothstep(0.02, 0.62, 1.0 - facing);
+    let glow = warm * (rim * rim * (0.55 + 1.30 * lamp) + 0.05 * lamp) * clamp(brightest * 1.05, 0.10, 1.0);
     let fresnel = 0.06 + 0.94 * pow(1.0 - facing, 5.0);
-    var mirrored = studio(r, c, 0.16);
-    mirrored += mix(hue, vec3<f32>(1.0), 0.35) * smoothstep(-0.1, 0.95, r.y) * 0.34;
-    mirrored += hue * 0.10 * smoothstep(0.2, 1.0, -r.y);
-    let sheen = mirrored * mix(mix(hue, vec3<f32>(1.0), 0.45), vec3<f32>(1.0), fresnel) * mix(0.34, 1.0, fresnel);
-    let glint = pow(max(dot(r, key), 0.0), 300.0) * 4.0
+    // One round lamp: the studio's panels would show every unevenness.
+    let seen_lamp = max(dot(r, key), 0.0);
+    let gloss = pow(seen_lamp, 9.0) * 0.36 + pow(seen_lamp, 36.0) * 2.2;
+    let sheen = mix(hue, vec3<f32>(1.0), 0.62) * gloss + studio(r, c, 0.4) * fresnel * 0.5;
+    let glint = pow(seen_lamp, 300.0) * 4.0
         + pow(max(dot(r, normalize(vec3<f32>(0.55, 0.35, 0.7))), 0.0), 140.0) * 0.9;
 
     let dense = clamp(0.50 + thick * 0.32, 0.0, 0.94);
@@ -519,6 +530,44 @@ fn grain(device: vec2<f32>) -> f32 { return (hash(device + s.field.w) - 0.5) / 2
     return vec4<f32>(max(colour + grain(in.device) * c.a, vec3<f32>(0.0)), c.a + over * (1.0 - c.a)) * a;
 }
 
+// Until the can opens: dust in the dark, and a wet floor that mirrors what stands on it.
+fn dark_room(device: vec2<f32>) -> vec3<f32> {
+    if s.main.w <= 0.0 { return vec3<f32>(0.0); }
+    let mm = (device - s.view.xy) / s.view.z;
+    let t = s.field.w;
+    var c = vec3<f32>(0.0);
+    let below = (device.y - s.high.w) / s.view.z;
+    if below <= 0.0 {
+        let cell = floor(mm / 17.0);
+        let seed = hash(cell + 3.7);
+        if seed > 0.60 {
+            let at = (cell + 0.2 + 0.6 * vec2<f32>(hash(cell + 11.0), hash(cell + 23.0))) * 17.0;
+            let off = length(mm - at - vec2<f32>(sin(t * 0.7 + seed * 40.0), -t * 1.5 * seed) * 1.2);
+            let twinkle = 0.6 + 0.4 * sin(t * (1.0 + 2.0 * seed) + seed * 90.0);
+            c += mix(vec3<f32>(1.0), s.colour.rgb, 0.3) * (1.0 - smoothstep(0.15, 0.62, off)) * twinkle * (seed - 0.5) * 0.7;
+        }
+        return c * s.main.w;
+    }
+    // Ripples run out from the can's foot with each beat, and the floor is never quite still.
+    let from = (device.x - s.source.x) / s.view.z;
+    let far = length(vec2<f32>(from, below * 5.0));
+    let front = (far - s.glow.y * 0.8) / 16.0;
+    let wave = sin(far * 0.16 - t * 7.0) * exp(-far / 170.0) * 0.5 + 5.0 * s.glow.z * exp(-front * front) * sin(front * 3.0);
+    let rough = (noise(vec2<f32>(mm.x * 0.05 + t * 0.4, below * 0.5 - t * 0.9)) - 0.5) * (1.0 + below * 0.10);
+    let bent = vec2<f32>(rough * 2.6 + wave * 0.6, wave * 1.1 + rough * 1.2) * s.view.z;
+    let mirrored = vec2<f32>(device.x, 2.0 * s.high.w - device.y) + bent;
+    let uv = (mirrored - s.region.xy) / s.region.zw;
+    let soft = (0.35 + below * 0.05) * s.view.z / s.region.zw;
+    var image = vec3<f32>(0.0);
+    for (var i = 0; i < 4; i++) {
+        let step = vec2<f32>(f32(i & 1), f32(i >> 1)) * 2.0 - 1.0;
+        image += textureSampleLevel(one, smoothly, uv + step * soft, 0.0).rgb;
+    }
+    let pool = exp(-(from * from) / 4200.0 - below * below / 160.0);
+    c += image * 0.25 * 0.50 * exp(-below / 26.0) + s.colour.rgb * (0.03 + 0.25 * s.glow.x) * pool;
+    return c * s.second.w;
+}
+
 // The light in the cabinet, behind the card: ink in still water, lit by what is in the can.
 @fragment fn fog(in: Pixel) -> @location(0) vec4<f32> {
     let mm = (in.device - s.view.xy) / s.view.z;
@@ -540,6 +589,7 @@ fn grain(device: vec2<f32>) -> f32 { return (hash(device + s.field.w) - 0.5) / 2
     let front = (radius - s.glow.y) / (3.0 + s.glow.y * 0.035);
     let wake = smoothstep(s.glow.y * 0.55, max(s.glow.y, 0.01), radius) * step(radius, s.glow.y);
     c += mix(s.colour.rgb, vec3<f32>(1.0), 0.12) * s.glow.z * (exp(-front * front) * 0.75 + wake * wake * 0.22) * (0.35 + plume);
+    c += dark_room(in.device);
     let a = clip_alpha(in.device, placed.clip, placed.fade) * placed.how.x;
     return vec4<f32>(max(shown(c) + grain(in.device), vec3<f32>(0.0)), 1.0) * a;
 }

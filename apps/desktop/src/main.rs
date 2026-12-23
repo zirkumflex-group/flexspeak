@@ -4038,23 +4038,22 @@ impl App {
             return false;
         };
         self.ui.monster.show_stage = true;
-        let (rarity, beat) = (reveal.rarity, reveal.beat);
+        let reveal = reveal.clone();
         let (output, volume) = (self.output.clone(), self.playback_volume.percent());
         self.reveal_sound = Some(if still {
             self.monster.reveal = None;
-            reveal_sound::play_chime(rarity, output, volume)
+            reveal_sound::play_chime(reveal.rarity, output, volume)
         } else {
-            reveal_sound::play(rarity, beat, output, volume)
+            reveal_sound::play(&reveal, output, volume)
         });
         !still
     }
 
-    /// The rest of the card's sound, from the beat a skip went to.
-    fn sound_reveal(&mut self, beat: monster::Beat) {
+    /// The rest of the card's sound, from the beat it is at after a skip.
+    fn sound_reveal(&mut self) {
         if let Some(reveal) = &self.monster.reveal {
             self.reveal_sound = Some(reveal_sound::play(
-                reveal.rarity,
-                beat,
+                reveal,
                 self.output.clone(),
                 self.playback_volume.percent(),
             ));
@@ -5610,7 +5609,7 @@ impl App {
                     return Task::none();
                 }
                 match self.monster.skip_reveal() {
-                    Some(beat) => self.sound_reveal(beat),
+                    Some(_) => self.sound_reveal(),
                     None => return self.finish_reveal(),
                 }
             }
@@ -14716,7 +14715,7 @@ mod tests {
             }),
         ];
         for (way, leave) in ways {
-            // While the can shakes, holds still and bursts, and with the card out.
+            // While the can tells its clues, holds still and opens, and with the card out.
             for beats in 0..monster::Beat::ALL.len() {
                 let (mut app, mut commands) = collecting(true);
                 app.tab = Tab::Monster;

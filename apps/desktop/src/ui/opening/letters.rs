@@ -131,8 +131,8 @@ fn away([x, y]: [f32; 2], line: &[[f32; 2]]) -> f32 {
     line.windows(2).map(one).fold(f32::MAX, f32::min)
 }
 
-/// The letters are never smaller than this: a stroke would be thinner than a drop.
-const SMALLEST: f32 = 18.0;
+/// The letters are never smaller than this: they would run into one another.
+const SMALLEST: f32 = 26.0;
 
 /// The rarity's name in points for particles, half of it on each side of the card.
 #[derive(Default)]
@@ -242,6 +242,6 @@ mod tests {
     fn a_common_and_a_narrow_cabinet_have_no_letters() {
         let none = |rarity, half| lay_out(rarity, half, 88.0, 62.0, 3000).points.is_empty();
         assert!(none(Rarity::Common, 355.0));
-        assert!(none(Rarity::Legendary, 130.0));
+        assert!(none(Rarity::Legendary, 170.0));
     }
 }

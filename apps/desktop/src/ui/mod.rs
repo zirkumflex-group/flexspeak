@@ -1088,8 +1088,13 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // be asked for: without that Rune would put every change in place at once.
     if s.monster.reveal_due(clock).is_some_and(|due| clock >= due) {
         dispatch(s, tx, Message::MonsterRevealTick);
-        tx.animated();
-        changed = true;
+        // Until its card shows the page stays as it is, and only `opening` draws something new:
+        // building the page again would cost a frame in the middle of it.
+        let hidden = |reveal: &crate::monster::Reveal| !reveal.beat.face_up();
+        if !s.monster.reveal.as_ref().is_some_and(hidden) {
+            tx.animated();
+            changed = true;
+        }
     }
     // A preview keeps the cans its scene gave it.
     if !std::mem::replace(&mut s.monster_warmed, true) && !snapping() {

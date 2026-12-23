@@ -136,16 +136,33 @@ Each can counts 160 mg, drunk at a steady rate over 20 minutes from the moment i
 
 **Cards** keep their colour and shader choices with them rather than with the theme: flavour palettes and rarity colours are in `apps/desktop/src/monster.rs`, the layer stacks in `ui::fx::CardFx`. They sit on a fixed near-black cabinet in every theme, because glow and fire are light and vanish on a pale panel. The can on each card is pixel art that is still real 3D (`ui::can3d`): one ray for each cell of a 72-row grid, traced against a 500 ml can's measured cross-section (`ui/can_shape.wgsl`), which `scripts/can-blender.py` also builds in Blender, then lit in four dithered steps with an inked outline. Plain cans sway; from Rare up they turn fully, and a Legendary's is gold. Dragging the large can spins and tips it, with a coast after release; the pointer over a small card leans its can forward and turns it. Its print is an original design, because Monster's artwork can't ship in a public repository.
 
-**Opening a can** is one motion over one element, the cabinet (`ui/monster/stage.rs`), in the beats of `monster::Beat`. The can in it is the one on the card, but smooth and wet instead of pixel art, and it shakes by itself: nobody has to do anything.
+**Opening a can** is a walkout, over one element, the cabinet (`ui/monster/stage.rs`), in the beats of `monster::Beat`. The can comes out of the dark black, without its print, and tells what it is clue by clue before anything names it. It plays by itself, and nobody has to know the clues to enjoy it. The can is the one on the card, but smooth and wet instead of pixel art.
 
-1. **Shake.** The cabinet widens over the top row, which keeps its place under it, and the can comes up and shakes. The light behind it is grey, and from Uncommon up climbs one rarity at a time, a ring running out at each, up to the card's own and no further. A Common's never leaves grey, and no light or drop leaves the cabinet, so nothing says early what it will be. A Common takes 1 s, a Legendary 2.7 s.
-2. **Hush.** It holds still, tips its lid toward you and trembles, and the light sinks. Rarer cans hold longer.
-3. **Burst.** The mouth gives and the drink shoots out, its colour climbing the same rarities as it flies. It hangs, then gathers into the shape of the card, and from Uncommon up into the rarity in letters on both sides, where there is room for them. A Common only fizzes. A Legendary is the one that splashes out of the cabinet, over the whole page, so that it stays an event.
-4. **Card.** The drink runs off the card from the top down. From here it is counted: until now no figure, card or line on the page gives it away. Then the letters fall, and the cabinet closes in around the card.
+| | Clue | When | Says | What you see | What you hear |
+| --- | --- | --- | --- | --- | --- |
+| 1 | The pour | from the start | the flavour's line | How the still colourless liquid moves (below) | A sound of the same movement |
+| 2 | The colour | 0.56 s | the flavour | The liquid takes its two colours | A call of two notes, its own for each flavour |
+| 3 | The hoops | from 0.94 s, one every 0.42 to 0.48 s | the rarity | The can takes a step toward you and throws a hoop of liquid around itself, which stays: one for a Common, five for a Legendary. The light takes each hoop's colour | A step and a glass note, higher each time |
+| 4 | The drop | while it holds still | the first of its card | A drop falls on the lid and splashes up as a crown | A single plink |
 
-A Legendary takes under 8 s in all and shows its card after 4.8 s; a Common shows it after 1.9 s. The page is lit up at most once, when the mouth gives.
+The pours: Classic shoots up in two fountains, Ultra rises in bubbles, Juice gushes from left and right in turn, Java swirls around the foot, Rehab rains, Reserve comes down as a curtain, Espresso runs in two thin threads, and any other flavour is one blob circling the can.
 
-`ui/opening.rs` draws it in two slots, the light behind the card and the can with its drink over the page. The drink is a particle fluid (`ui/opening/fluid.rs`) of up to 6,800 drops, worked out on a thread of its own, drawn as one smoothed surface and lit as a liquid. It is seeded, so it falls the same way each time, and a large window is drawn coarser to spare weak graphics chips. What each drop and the can do when is in `ui/opening/shake.rs`.
+The rules of the clues (`monster/clues.rs`, and tests hold them): they always come in this order; each is tied to one thing of the card; each differs in shape, movement or count and in sound, never in colour alone; none ever lies, and there is no near miss. The can holds still before one more hoop would have been due, so nobody is kept hoping. Until a clue is due, openings that differ only in it are the same to the last drop, the light, the sound and what a screen reader finds included.
+
+Then it opens. The mouth gives with the one bright flash there is, the can shows its print, and its drink shoots up, gathers into the shape of the card and, from Uncommon up and where there is room, into the rarity in letters on both sides. A Common only fizzes. A Legendary is the one that splashes out of the cabinet, over the whole page, so that it stays an event. The drink runs off the card from the top down, the letters fall, and the cabinet closes in around the card.
+
+| | Common | Uncommon | Rare | Mythic | Legendary |
+| --- | --- | --- | --- | --- | --- |
+| It holds still | 1.2 s | 1.6 s | 2.1 s | 2.5 s | 3.0 s |
+| It opens | 1.5 s | 2.1 s | 2.5 s | 3.0 s | 3.6 s |
+| The card shows | 2.0 s | 3.2 s | 3.7 s | 4.3 s | 5.0 s |
+| It is over | 3.2 s | 5.7 s | 6.2 s | 6.9 s | 7.9 s |
+
+**Learning the clues** takes no manual. While a card comes out of its can, the line under its name says what that can's clues were ("Gushes: Juice · 3 hoops: Rare · A drop: new card") where the date and odds stand otherwise. It names only what was just seen, once it can spoil nothing, and Watch It Open Again shows it once more.
+
+The figures, cards and lines on the page change when the opening is over, not before: until then none of them gives the card away.
+
+`ui/opening.rs` draws it in two slots, the light behind the card and the can with its drink over the page. What happens when is in `ui/opening/walkout.rs`, the clues' liquid in `pours.rs`, the card and letters it forms in `forming.rs`. The drink is a particle fluid (`fluid.rs`), worked out in fixed steps on a thread of its own (`worker.rs`) a little ahead of the picture, which never waits for it and shows the drops on their way between two steps, so it is as smooth as the display. It is drawn as one smoothed surface and lit as a liquid. It is seeded, so it falls the same way each time, and a large window is drawn coarser to spare weak graphics chips. Its pipelines are built, and each drawn with once, on another thread soon after launch (`ui/fx.rs`), and its textures keep their size while the cabinet opens up, so nothing is made in the middle of a walk.
 
 The can is saved before any of it. The beats run on the window's clock, which the motion and the sound (`reveal_sound.rs`, synthesised, on its own output stream, so it plays while disconnected) follow too. A click or Escape goes straight to the card, and a second one to the end. Leaving in any way, by another tab, Back, Settings or a hidden window, ends it as if it had run out: the card is counted, and your channel is told once, at that moment. A card that arrives while the page is out of view is told of at once and isn't opened. Under Reduce Motion the card is simply there. Watch It Open Again, over the cabinet and in the viewer, is only the show.
 
