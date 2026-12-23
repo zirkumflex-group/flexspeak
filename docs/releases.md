@@ -75,6 +75,14 @@ The file comes first from the update mirror, `https://updates.zirkumflex.io/flex
 
 With **Download updates automatically** on (the default), a found update downloads in the background and the notice offers **Restart**. With it off, the notice offers **Download**, shows a progress ring with size and speed while downloading, then offers **Restart**. **What's New** on the notice opens the list of changes under its buttons, which stay where they are. Installing always waits for Restart. Before the update exits, Flexspeak writes `resume.json` beside `settings.json` (owner-only, deleted when read, ignored after ten minutes). The new build then returns to the same page, reconnects to the saved server with the session's server password, rejoins the channel (with its password if one was used) and restores mute and deafen.
 
+With **Share again after an update** on (the default), `resume.json` also lists what you were sharing on each server, and it goes live again once you are back in the channel it ran in: the same screen, window or camera, public or private as before, with the same quality, and with sound only if it had it, from the output it came from. People who were let into a private share ask again.
+
+- Nothing else is ever shown in its place. A window or a camera is known by its id and a screen by its monitor, so an unplugged screen isn't replaced by the next one. If the sound's output is gone, the share carries on without sound and a notice says so.
+- A notice says what isn't there. A minimized window is waited for, since a full-screen game minimizes itself as you leave it to press Restart. A window that was closed doesn't come back, not even opened again.
+- Two minutes after you pressed Restart, whatever isn't live is given up on. Leaving the channel, starting or stopping a share yourself on that server, or switching the setting off (also on another computer, once it syncs) ends it sooner.
+- On a Mac only cameras and a quick share's game window come back. The system's picker asks what to share each time, and the main screen is whichever display is the main one by then. If macOS doesn't let the new build record the screen yet, a notice says so.
+- The build that is being replaced writes the file, so this works from the first update after the one that brought it.
+
 After an in-place update, Homebrew's record still names the old cask version. `brew upgrade` later reinstalls the current build, which is harmless.
 
 ## Platforms

@@ -54,6 +54,10 @@ pub struct Settings {
     /// New releases download in the background; installing still waits for Restart.
     #[serde(skip_serializing_if = "is_true")]
     pub auto_download_updates: bool,
+    /// Settings > Updates: what you share as an update restarts the app goes live again
+    /// afterwards (`crate::resume::Share`).
+    #[serde(skip_serializing_if = "is_true")]
+    pub share_after_update: bool,
     /// Saved straight away when changed.
     #[serde(skip_serializing_if = "Appearance::is_default")]
     pub appearance: Appearance,
@@ -135,6 +139,10 @@ pub struct Settings {
     /// Settings > Audio: a notice says that you're muted when you talk all the same.
     #[serde(skip_serializing_if = "is_true")]
     pub muted_notice: bool,
+    /// Settings > Audio: a notice says that your microphone is on when a server connects with it
+    /// open.
+    #[serde(skip_serializing_if = "is_true")]
+    pub mic_on_notice: bool,
     /// The switches under the Monster page's caffeine chart. Saved straight away when changed.
     #[serde(skip_serializing_if = "Caffeine::is_default")]
     pub caffeine: Caffeine,
@@ -601,6 +609,12 @@ pub struct Synced {
         deserialize_with = "lenient",
         skip_serializing_if = "Option::is_none"
     )]
+    pub mic_on_notice: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sound_cues: Option<bool>,
     #[serde(
         default,
@@ -662,6 +676,12 @@ pub struct Synced {
         skip_serializing_if = "Option::is_none"
     )]
     pub auto_download_updates: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub share_after_update: Option<bool>,
     #[serde(
         default,
         deserialize_with = "lenient",
@@ -737,6 +757,7 @@ impl Synced {
             message_notices: Some(settings.message_notices),
             mic_start: Some(settings.mic_start),
             muted_notice: Some(settings.muted_notice),
+            mic_on_notice: Some(settings.mic_on_notice),
             sound_cues: Some(settings.sound_cues),
             hide_system_clients: Some(settings.hide_system_clients),
             even_out_voices: Some(settings.even_out_voices),
@@ -748,6 +769,7 @@ impl Synced {
             close_button: Some(settings.close_button),
             footer_hidden: Some(settings.footer_hidden),
             auto_download_updates: Some(settings.auto_download_updates),
+            share_after_update: Some(settings.share_after_update),
             user_audio: Some(settings.user_audio.clone()),
             stream_volumes: Some(settings.stream_volumes.clone()),
             stream_muted: Some(settings.stream_muted.clone()),
@@ -827,6 +849,9 @@ impl Synced {
         if let Some(on) = self.muted_notice {
             settings.muted_notice = on;
         }
+        if let Some(on) = self.mic_on_notice {
+            settings.mic_on_notice = on;
+        }
         if let Some(on) = self.sound_cues {
             settings.sound_cues = on;
         }
@@ -859,6 +884,9 @@ impl Synced {
         }
         if let Some(on) = self.auto_download_updates {
             settings.auto_download_updates = on;
+        }
+        if let Some(on) = self.share_after_update {
+            settings.share_after_update = on;
         }
         if let Some(audio) = self.user_audio {
             settings.user_audio = audio;
@@ -906,6 +934,7 @@ impl Default for Settings {
             chat_height: None,
             collapsed_channels: BTreeMap::new(),
             auto_download_updates: true,
+            share_after_update: true,
             appearance: Appearance::default(),
             user_audio: BTreeMap::new(),
             stream_volumes: BTreeMap::new(),
@@ -926,6 +955,7 @@ impl Default for Settings {
             mic_start: MicStart::default(),
             mic_left: BTreeMap::new(),
             muted_notice: true,
+            mic_on_notice: true,
             caffeine: Caffeine::default(),
             caffeine_weight_kg: None,
             retired_server: None,
@@ -1084,8 +1114,16 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"nickname":"Sam"}"#).unwrap();
         assert_eq!(old.mic_start, MicStart::Muted);
         assert!(old.message_notices && old.muted_notice && old.mic_left.is_empty());
+        assert!(old.mic_on_notice && old.share_after_update, "on by default");
         let untouched = serde_json::to_string(&old).unwrap();
-        for field in ["message_notices", "mic_start", "mic_left", "muted_notice"] {
+        for field in [
+            "message_notices",
+            "mic_start",
+            "mic_left",
+            "muted_notice",
+            "mic_on_notice",
+            "share_after_update",
+        ] {
             assert!(!untouched.contains(field), "{field}: {untouched}");
         }
 
@@ -1098,6 +1136,8 @@ mod tests {
             mic_start: MicStart::AsLeft,
             mic_left: BTreeMap::from([("voice.example".into(), left)]),
             muted_notice: false,
+            mic_on_notice: false,
+            share_after_update: false,
             ..Settings::default()
         };
         let text = serde_json::to_string(&changed).unwrap();
@@ -1113,6 +1153,7 @@ mod tests {
         let mut onto = Settings::default();
         travelling.apply(&mut onto);
         assert!(!onto.message_notices && !onto.muted_notice);
+        assert!(!onto.mic_on_notice && !onto.share_after_update);
         assert_eq!(onto.mic_start, MicStart::AsLeft);
         assert!(onto.mic_left.is_empty());
     }

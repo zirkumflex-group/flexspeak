@@ -317,6 +317,7 @@ pub const SCENES: &[Scene] = &[
     ),
     ("sharing-sound-lost", sharing_sound_lost),
     ("sharing-dialog-sound-lost", sharing_dialog_sound_lost),
+    ("not-shared-again", not_shared_again),
     ("sharing-preview", sharing_preview),
     ("sharing-preview-hover", sharing_preview_hover),
     ("sharing-screen-hover", sharing_screen_hover),
@@ -4855,6 +4856,41 @@ fn lose_sound(s: &mut App) {
     );
 }
 
+/// Back after an update: the second screen was unplugged, and the game is still minimized.
+fn not_shared_again(s: &mut App) {
+    use crate::streaming::publishing::{Access, Preset, ShareSource, SourceKind};
+    connected(s);
+    s.window_state = |_| crate::streaming::WindowState::Hidden;
+    s.screen_allowed = || true;
+    s.server_mut().state.server_version = "6.0.0".into();
+    let share = |kind, name: &str| crate::resume::Share {
+        source: ShareSource {
+            kind,
+            name: name.into(),
+        },
+        monitor: None,
+        access: Access::Public,
+        quality: Preset::Smooth.quality(),
+        sound: None,
+        game: false,
+    };
+    let saved = crate::resume::Server {
+        channel: s.server().state.current.as_ref().map(|channel| channel.id),
+        shares: vec![
+            share(SourceKind::Screen(Some(1)), "Screen 2"),
+            share(SourceKind::Window(7), "Game"),
+        ],
+        ..Default::default()
+    };
+    s.server_mut().reshare = crate::Reshare::new(&saved, std::time::SystemTime::now());
+    let id = s.active.expect("connected");
+    let nothing = crate::Shareable {
+        sources: Vec::new(),
+        outputs: Vec::new(),
+    };
+    s.shares_found(id, Ok(nothing));
+}
+
 fn no_system_audio_device(s: &mut App) {
     let id = s.active.expect("connected").0;
     s.alerts
@@ -6593,6 +6629,103 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// Goes about the app as a person might, only faster and at random: other scenes, Settings
+    /// and its pages, the tabs, the wheel, Escape, other window sizes, and rests in between.
+    fn wander(seed: u64, steps: usize) {
+        let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut pick = move |n: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 20) as usize % n
+        };
+        let mut rt = runtime(SCENES[pick(SCENES.len())].1, (1180.0, 790.0));
+        for _ in 0..steps {
+            match pick(12) {
+                0 | 1 => {
+                    let scene = SCENES[pick(SCENES.len())].1;
+                    rt.update(move |s, _| {
+                        *s = App::with_devices(crate::audio::Devices::default(), None);
+                        scene(s);
+                    });
+                }
+                2 | 3 => {
+                    let page = SettingsPage::ALL[pick(SettingsPage::ALL.len())];
+                    let _ = rt.state.update(crate::Message::OpenSettings(page));
+                }
+                4 | 5 => {
+                    let _ = rt.state.update(crate::Message::CloseSettings);
+                }
+                6 => {
+                    let tab = [Tab::Home, Tab::Statistics, Tab::Monster][pick(3)];
+                    let _ = rt.state.update(crate::Message::ShowTab(tab));
+                }
+                7 => {
+                    let (w, h) = rt.viewport();
+                    let at = (pick(w as usize) as f32, pick(h as usize) as f32);
+                    rt.pointer_move(at.0, at.1);
+                    rt.wheel(at.0, at.1, if pick(2) == 0 { 240.0 } else { -240.0 });
+                }
+                8 => {
+                    rt.key(rune::KeyEvent {
+                        key: rune::Key::Escape,
+                        mods: rune::Mods::default(),
+                    });
+                }
+                9 => {
+                    let size = [(900.0, 600.0), (1180.0, 790.0), (1600.0, 1000.0)][pick(3)];
+                    rt.set_viewport(size, 1.0 + pick(2) as f32);
+                }
+                _ => rt.rest(),
+            }
+            if pick(3) == 0 {
+                rt.invalidate();
+            }
+            for _ in 0..1 + pick(40) {
+                rt.frame(1.0 / 60.0);
+            }
+            if pick(4) == 0 {
+                rt.rest();
+            }
+        }
+    }
+
+    /// Rune keeps its tables of what is on screen from frame to frame and packs them once much
+    /// of the screen has gone. Build 155 stopped the app that way a second after Settings was
+    /// closed: one table still held the places from before the packing.
+    #[test]
+    fn wandering_about_the_app_never_stops_it() {
+        let number = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+        };
+        let from: u64 = number("FLEXSPEAK_WANDER_FROM").unwrap_or(1);
+        let walks: u64 = number("FLEXSPEAK_WANDER_WALKS").unwrap_or(24);
+        let steps = number("FLEXSPEAK_WANDER_STEPS").unwrap_or(40) as usize;
+        let next = std::sync::atomic::AtomicU64::new(from);
+        let failed = std::sync::Mutex::new(Vec::new());
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    loop {
+                        let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if seed >= from + walks {
+                            break;
+                        }
+                        let walk = std::panic::AssertUnwindSafe(|| wander(seed, steps));
+                        if std::panic::catch_unwind(walk).is_err() {
+                            failed.lock().unwrap().push(seed);
+                        }
+                    }
+                });
+            }
+        });
+        let failed = failed.into_inner().unwrap();
+        assert!(failed.is_empty(), "these walks stopped it: {failed:?}");
     }
 
     fn peek_at(peek: &super::super::HoverList, base: Instant, ms: u64) -> bool {
@@ -9125,7 +9258,7 @@ mod tests {
         assert!(rt.find("notice-mic-on").is_some());
         click(&mut rt, "notice-mic-on-close");
         assert!(rt.find("notice-mic-on").is_none());
-        assert!(!rt.state.server().muted);
+        assert!(!rt.state.server().muted && rt.state.mic_on_notice);
         // With push-to-talk, or on another server, there is nothing to warn of.
         rt.update(|s, _| {
             microphone_on(s);
@@ -9150,6 +9283,15 @@ mod tests {
             settle(&mut rt);
             assert_eq!(rt.find("notice-mic-on").is_some(), shown);
         }
+        // Turned off from the notice itself, it goes and the microphone stays as it is.
+        rt.update(|s, _| {
+            microphone_on(s);
+            s.server_mut().state.can_talk = true;
+        });
+        settle(&mut rt);
+        click(&mut rt, "notice-mic-on-never");
+        assert!(rt.find("notice-mic-on").is_none());
+        assert!(!rt.state.server().muted && !rt.state.mic_on_notice);
 
         let mut rt = runtime(talking_while_muted, (900.0, 790.0));
         settle(&mut rt);

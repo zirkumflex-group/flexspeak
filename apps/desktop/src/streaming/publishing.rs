@@ -21,13 +21,13 @@ use tsclientlib::{ClientId, CommandError};
 
 pub const MAX_VIEWERS: usize = 4;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareSource {
     pub kind: SourceKind,
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub enum SourceKind {
     Screen(Option<u64>),
@@ -1396,6 +1396,8 @@ pub struct Status {
     pub source: String,
     /// What kind of source that is, and which one.
     pub kind: Option<SourceKind>,
+    /// The output its system audio is asked from, if it is.
+    pub output: Option<DeviceChoice>,
     /// Whether system audio goes out with it.
     pub system_audio: bool,
     /// It should, but the output it came from is gone and no other works.
@@ -1920,6 +1922,7 @@ impl Share {
         status.access = self.options.access;
         status.source = self.options.source.name.clone();
         status.kind = Some(self.options.source.kind.clone());
+        status.output = self.options.audio.clone();
         status.system_audio = self.options.audio.is_some() && self.sounding;
         status.sound_lost = self.options.audio.is_some() && !self.sounding;
         status.quality = self.options.quality;

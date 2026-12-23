@@ -273,7 +273,11 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
                 Variant::Primary,
                 send(Event::Restart),
             )
-            .help("Reopens Flexspeak and rejoins your servers"),
+            .help(if s.shares_go_on() {
+                "Reopens Flexspeak, rejoins your servers and shares again what you share now"
+            } else {
+                "Reopens Flexspeak and rejoins your servers"
+            }),
         ),
         Phase::Installing => row()
             .w_full()

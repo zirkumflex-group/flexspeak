@@ -121,6 +121,44 @@ pub fn game_window() -> Option<(u64, String)> {
     capturable_windows(|pid| *games.entry(pid).or_insert_with(|| installed_as_game(pid))).next()
 }
 
+/// Whether a window can be captured now, asked with plain window calls like [`game_window`].
+#[cfg(target_os = "windows")]
+pub fn window_state(id: u64) -> super::WindowState {
+    use super::WindowState;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+    let hwnd = id as usize as HWND;
+    // SAFETY: it only looks the handle up; one that is no window's gives 0.
+    if unsafe { IsWindow(hwnd) } == 0 {
+        WindowState::Closed
+    } else if on_screen(hwnd) {
+        WindowState::Shown
+    } else {
+        WindowState::Hidden
+    }
+}
+
+/// Shown, not minimized, and not hidden by the system, as on another virtual desktop.
+#[cfg(target_os = "windows")]
+fn on_screen(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    let mut cloaked = 0_u32;
+    // SAFETY: a window that has closed only makes these calls fail; the pointer is valid for
+    // the size given.
+    unsafe {
+        IsWindowVisible(hwnd) != 0
+            && IsIconic(hwnd) == 0
+            && (DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            ) != 0
+                || cloaked == 0)
+    }
+}
+
 /// Top-level windows the window capturer lists, front to back, whose process `wanted` accepts
 /// (it gets the process id): shown and not minimized, on the taskbar (not owned by another
 /// window unless marked as an app window), no tool window, not hidden by the system, titled.
@@ -130,12 +168,10 @@ pub(super) fn capturable_windows(
     mut wanted: impl FnMut(u32) -> bool,
 ) -> impl Iterator<Item = (u64, String)> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW,
-        WS_EX_TOOLWINDOW,
+        GetWindowTextW, GetWindowThreadProcessId, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
 
     unsafe extern "system" fn visit(hwnd: HWND, list: LPARAM) -> i32 {
@@ -148,49 +184,75 @@ pub(super) fn capturable_windows(
     unsafe { EnumWindows(Some(visit), &mut windows as *mut Vec<HWND> as LPARAM) };
     // SAFETY: no arguments.
     let own = unsafe { GetCurrentProcessId() };
-    windows.into_iter().filter_map(move |hwnd| {
-        // SAFETY: a window that has closed since it was listed only makes these calls fail;
-        // each pointer is valid for the size given.
-        unsafe {
-            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
-                return None;
+    windows
+        .into_iter()
+        .filter(|hwnd| on_screen(*hwnd))
+        .filter_map(move |hwnd| {
+            // SAFETY: a window that has closed since it was listed only makes these calls fail;
+            // each pointer is valid for the size given.
+            unsafe {
+                let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                if (!GetWindow(hwnd, GW_OWNER).is_null() && style & WS_EX_APPWINDOW == 0)
+                    || style & WS_EX_TOOLWINDOW != 0
+                {
+                    return None;
+                }
+                let mut pid = 0_u32;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid == 0 || pid == own || GetWindowTextLengthW(hwnd) <= 0 || !wanted(pid) {
+                    return None;
+                }
+                let mut title = [0_u16; 500];
+                let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+                let title: String = String::from_utf16_lossy(&title[..length.max(0) as usize])
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(160)
+                    .collect();
+                (!title.is_empty()).then_some((hwnd as u64, title))
             }
-            let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            if (!GetWindow(hwnd, GW_OWNER).is_null() && style & WS_EX_APPWINDOW == 0)
-                || style & WS_EX_TOOLWINDOW != 0
-            {
-                return None;
-            }
-            let mut cloaked = 0_u32;
-            if DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED as u32,
-                (&mut cloaked as *mut u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            ) == 0
-                && cloaked != 0
-            {
-                return None;
-            }
-            let mut pid = 0_u32;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == 0 || pid == own || GetWindowTextLengthW(hwnd) <= 0 || !wanted(pid) {
-                return None;
-            }
-            let mut title = [0_u16; 500];
-            let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-            let title: String = String::from_utf16_lossy(&title[..length.max(0) as usize])
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(160)
-                .collect();
-            (!title.is_empty()).then_some((hwnd as u64, title))
-        }
-    })
+        })
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_window_that_is_gone_or_hidden_is_told_from_one_that_shows() {
+        use super::super::WindowState;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SW_SHOWMINNOACTIVE, ShowWindow, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+        assert_eq!(super::window_state(0), WindowState::Closed);
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: the class is one of the system's, its name ends with a zero, and the window is
+        // made, changed and destroyed on this thread.
+        unsafe {
+            let window = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                1,
+                1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!window.is_null());
+            let state = || super::window_state(window as usize as u64);
+            assert_eq!(state(), WindowState::Shown);
+            ShowWindow(window, SW_SHOWMINNOACTIVE);
+            assert_eq!(state(), WindowState::Hidden);
+            DestroyWindow(window);
+            assert_eq!(state(), WindowState::Closed);
+        }
+    }
+
     use super::in_game_folder;
 
     #[test]

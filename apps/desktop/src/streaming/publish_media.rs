@@ -147,6 +147,9 @@ pub fn quick_sources() -> Result<Vec<ShareSource>> {
     native::quick_sources()
 }
 
+#[cfg(target_os = "windows")]
+pub use native::monitor;
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn sources() -> Result<Vec<ShareSource>> {
     let mut sources = native::sources()?;
@@ -303,6 +306,37 @@ mod native {
             first.get_or_insert(u64::from(index));
         }
         first
+    }
+
+    /// The system's own name for the monitor a screen shows, which stays the same while the
+    /// screen's place in the list may pass to another one. None if there is none there.
+    #[cfg(target_os = "windows")]
+    pub fn monitor(screen: u64) -> Option<String> {
+        use windows_sys::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+        use windows_sys::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
+        let screen = u32::try_from(screen).ok()?;
+        // SAFETY: zeroed is valid for this plain struct, whose size is set as the calls need,
+        // and the name passed on is the one the first call ended with a zero.
+        let id = unsafe {
+            let mut device: DISPLAY_DEVICEW = std::mem::zeroed();
+            device.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+            if EnumDisplayDevicesW(std::ptr::null(), screen, &mut device, 0) == 0 {
+                return None;
+            }
+            let adapter = device.DeviceName;
+            if EnumDisplayDevicesW(
+                adapter.as_ptr(),
+                0,
+                &mut device,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            ) == 0
+            {
+                return None;
+            }
+            device.DeviceID
+        };
+        let end = id.iter().position(|unit| *unit == 0).unwrap_or(id.len());
+        Some(String::from_utf16_lossy(&id[..end])).filter(|id| !id.is_empty())
     }
 
     /// Runs every 15 seconds on Home. On Windows it asks the system directly: a capturer starts
@@ -2147,6 +2181,21 @@ mod native {
             net::{SocketAddr, UdpSocket},
             sync::atomic::AtomicU64,
         };
+
+        /// A screen shared again after an update has to be the same one: no two may share a name,
+        /// and one that isn't there has none.
+        #[cfg(target_os = "windows")]
+        #[test]
+        fn every_monitor_has_a_name_of_its_own() {
+            let monitors: Vec<_> = (0..64).filter_map(monitor).collect();
+            let mut own = monitors.clone();
+            own.sort();
+            own.dedup();
+            assert_eq!(own.len(), monitors.len(), "{monitors:?}");
+            assert_eq!(monitors, (0..64).filter_map(monitor).collect::<Vec<_>>());
+            assert_eq!(monitor(4000), None);
+            assert_eq!(monitor(u64::MAX), None);
+        }
 
         /// Sharing a still screen sends the same picture again and again, which must not draw
         /// the window again; a picture that came too soon after the last still has to show.

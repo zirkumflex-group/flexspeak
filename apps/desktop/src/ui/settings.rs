@@ -1463,8 +1463,8 @@ fn general_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
     vec![window_section(s, t, k), file_section(s, t)]
 }
 
-/// This build and the next one, whether updates download by themselves, and installing
-/// Flexspeak while it runs from somewhere temporary.
+/// This build and the next one, whether updates download by themselves and shares go on after
+/// one, and installing Flexspeak while it runs from somewhere temporary.
 fn update_section(s: &App, t: &Theme, k: &Kit) -> Section {
     let mut rows = vec![
         item("", "", updates::status_row(s, t)),
@@ -1482,6 +1482,24 @@ fn update_section(s: &App, t: &Theme, k: &Kit) -> Section {
                     true,
                     k,
                     |_, on| Message::Updater(crate::updater::Event::AutoDownload(on)),
+                ),
+            ),
+        ),
+        item(
+            "Share again after an update",
+            "share again after an update resume continue stream streaming screen window camera \
+             restart",
+            form_row(
+                t,
+                "Share again after an update",
+                Some("What you were sharing goes live again as it was, once Flexspeak is back."),
+                switch(
+                    "share-after-update",
+                    "Share again after an update",
+                    s.share_after_update,
+                    true,
+                    k,
+                    |_, on| Message::ShareAfterUpdate(on),
                 ),
             ),
         ),
@@ -3233,7 +3251,8 @@ fn transmission_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Ro
         .collect()
 }
 
-/// How the microphone starts on a server, and the notice for talking while it is muted.
+/// How the microphone starts on a server, and the notices that it is on or that you talk while
+/// it is muted.
 fn muting_section(s: &App, t: &Theme, k: &Kit) -> Section {
     use crate::settings::MicStart;
     let mut rows = vec![item(
@@ -3260,6 +3279,23 @@ fn muting_section(s: &App, t: &Theme, k: &Kit) -> Section {
             ),
         ),
     )];
+    rows.push(item(
+        "Tell me when my microphone is on",
+        "microphone is on open live connect notice hint reminder warning",
+        form_row(
+            t,
+            "Tell me when my microphone is on",
+            Some("A notice as you connect to a server where people hear you straight away."),
+            switch(
+                "mic-on-notice",
+                "Tell me when my microphone is on",
+                s.mic_on_notice,
+                true,
+                k,
+                |_, on| Message::MicOnNotice(on),
+            ),
+        ),
+    ));
     // Without speech detection every noise would count as talking.
     if audio_processing::AVAILABLE {
         rows.push(item(
