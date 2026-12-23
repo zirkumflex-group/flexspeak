@@ -69,6 +69,10 @@ pub(super) fn start_with_servers(
     std::thread::Builder::new()
         .name("stream-receiver".into())
         .spawn(move || {
+            // libwebrtc keeps 100 ms of sound and one picture for this thread. On a busy
+            // computer it came too late for them, and the stream stuttered though all of it had
+            // arrived. Nothing is decoded here.
+            crate::hub::prioritize_audio_thread();
             let result = (|| -> Result<()> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()

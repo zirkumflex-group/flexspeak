@@ -947,11 +947,23 @@ impl ServerSession {
         (self.connected || self.reconnecting) && !self.stopping
     }
 
+    /// Your microphone is on here, but the channel you are in doesn't let you talk.
+    fn blocks_you(&self) -> bool {
+        self.connected && !self.muted && !self.deafened && self.state.silenced
+    }
+
     fn own_id(&self) -> Option<u16> {
         let mut members = self.state.channels.iter().flat_map(|c| &c.members);
         members
             .find(|member| member.is_self)
             .map(|member| member.id)
+    }
+
+    /// The channel you are in and your own id there, once the server has said.
+    fn own_place(&self) -> Option<(u64, u16)> {
+        let channel = self.state.current.as_ref()?;
+        let me = channel.members.iter().find(|member| member.is_self)?;
+        Some((channel.id, me.id))
     }
 
     /// Whether your voice is going out here right now.
@@ -1131,6 +1143,7 @@ fn trace_message(message: &Message) {
             | Message::CaffeineLevels(_)
             | Message::CaffeineWeight(_)
             | Message::SettingsTargetSeen(_)
+            | Message::FoundMeSeen(_)
             | Message::Address(_)
             | Message::Nickname(_)
             | Message::Password(_)
@@ -1924,8 +1937,12 @@ enum Message {
     Stop,
     /// Connect again now, from the unstable connection banner.
     Reconnect,
+    /// The mute and deafen buttons in the window: the server on screen always changes.
     Mute,
     Deafen,
+    /// What their keys do, for the tray and the notice that you are muted.
+    MuteKey,
+    DeafenKey,
     Join(u64),
     ToggleChannel(u64),
     ToggleSubscribeAll,
@@ -2004,9 +2021,12 @@ enum Message {
     /// Mutes or unmutes you on one server, on screen or not.
     MuteOn(hub::SessionId),
     DeafenOn(hub::SessionId),
-    /// What the mute key does: every server at once.
     /// Unmutes you on this server and mutes you on the others.
     TalkOnlyOn(hub::SessionId),
+    /// Shows this server and where you are in its channels.
+    FindMe(hub::SessionId),
+    /// The mark on your row has been there long enough, unless you looked again since.
+    FoundMeSeen(u64),
     /// Ends every stream of yours on this server.
     StopSharingOn(hub::SessionId),
     /// Mutes you where the notice says that people hear you.
@@ -2598,7 +2618,7 @@ impl App {
             .filter(|session| session.connected && !session.stopping)
             .collect();
         let deafened = servers.iter().all(|session| session.deafened);
-        // The ticks are what a click would undo, as on the buttons in the window.
+        // The ticks are what a click would undo, by the keys' rule.
         let mute_undone = servers.is_empty() || !self.mute_key().1;
         let deafen_undone = servers.is_empty() || !self.deafen_key().1;
         // Of the servers whose microphone is on: a server that hears you is never hidden
@@ -2798,6 +2818,10 @@ impl App {
             // are back, laid out as they are, once you are.
             old.leave_streams();
             old.streaming.share_open = false;
+            // What the dialog is waiting for comes to the server on screen, so this one would
+            // wait for ever. It looks again when it is opened there.
+            old.streaming.sharing.loading = false;
+            old.streaming.sharing.previews.clear();
             old.streaming.others_hidden
         };
         let view = self.stream_view;
@@ -2817,6 +2841,7 @@ impl App {
         self.ui.tile_drag = None;
         self.ui.servers_menu = None;
         self.ui.share_menu = None;
+        self.ui.found_me = false;
         let new = self.server_mut();
         apply_stream_view(&mut new.streaming, view);
         new.streaming.others_hidden = others_hidden;
@@ -3087,10 +3112,10 @@ impl App {
         }
     }
 
-    /// The servers the mute button and its key switch, and whether they mute them. There is one
-    /// microphone, and the key is pressed inside a game, whichever server is on screen: so they
-    /// mute wherever you are unmuted, and open again only what they muted; with nothing of
-    /// their own to open, the server on screen.
+    /// The servers the mute key switches, and whether it mutes them. There is one microphone,
+    /// and the key is pressed inside a game, whichever server is on screen: so it mutes wherever
+    /// you are unmuted, and opens again only what it muted; with nothing of its own to open, the
+    /// server on screen.
     fn mute_key(&self) -> (Vec<hub::SessionId>, bool) {
         let servers = self.switchable();
         let ids = |keep: &dyn Fn(&ServerSession) -> bool| -> Vec<_> {
@@ -3109,7 +3134,63 @@ impl App {
         }
     }
 
-    /// The mute button, its key and the tray's item.
+    /// The server the voice buttons in the window are about: the one on screen, unless its
+    /// microphone can't be switched yet.
+    fn voice_server(&self) -> Option<&ServerSession> {
+        let shown = Some(self.server());
+        shown.filter(|session| !self.loopback && session.controls_reachable())
+    }
+
+    /// Whether the channel you are in on the server on screen is what keeps you quiet there.
+    fn blocked_here(&self) -> bool {
+        self.voice_server().is_some_and(ServerSession::blocks_you)
+    }
+
+    /// The server on screen, where the mute button switches that one alone, as its mark on the
+    /// rail does: you are muted there and the mute key didn't do it, or you are deafened there
+    /// while another hears you. The key's rule would reach past it, to the servers that hear
+    /// you, and leave what you are looking at as it was.
+    fn mute_here(&self) -> Option<hub::SessionId> {
+        let session = self.voice_server()?;
+        let alone = if session.muted {
+            !self.muted_by_key.contains(&session.id)
+        } else {
+            session.deafened && self.microphone_open_anywhere()
+        };
+        alone.then_some(session.id)
+    }
+
+    /// Whether another server hears you while the one on screen doesn't.
+    fn heard_elsewhere(&self) -> bool {
+        self.voice_server()
+            .is_some_and(|session| !session.hears_you())
+            && self.microphone_open_anywhere()
+    }
+
+    /// The same for your sound.
+    fn deafened_here(&self) -> Option<hub::SessionId> {
+        self.voice_server()
+            .filter(|session| session.deafened && !self.deafened_by_key.contains(&session.id))
+            .map(|session| session.id)
+    }
+
+    /// The servers the mute button in the window switches, and whether it mutes them: what its
+    /// key does, but the server on screen is always one of them.
+    fn mute_button(&self) -> (Vec<hub::SessionId>, bool) {
+        match self.mute_here() {
+            Some(id) => (vec![id], !self.server().muted),
+            None => self.mute_key(),
+        }
+    }
+
+    fn deafen_button(&self) -> (Vec<hub::SessionId>, bool) {
+        match self.deafened_here() {
+            Some(id) => (vec![id], false),
+            None => self.deafen_key(),
+        }
+    }
+
+    /// The mute key and the tray's item.
     fn toggle_mute_everywhere(&mut self) {
         let (ids, value) = self.mute_key();
         if !ids.is_empty() {
@@ -5397,6 +5478,26 @@ impl App {
         servers
     }
 
+    /// Unfolds the channel you are in on the server on screen, and those it is in.
+    fn unfold_own_channel(&mut self) {
+        let session = self.server_mut();
+        let Some((own, _)) = session.own_place() else {
+            return;
+        };
+        let mut unfolded = false;
+        let mut below = usize::MAX;
+        let up = session.state.channels.iter().rev();
+        for channel in up.skip_while(|channel| channel.id != own) {
+            if channel.depth < below {
+                below = channel.depth;
+                unfolded |= session.collapsed_channels.remove(&channel.id);
+            }
+        }
+        if unfolded {
+            self.save_collapsed_channels();
+        }
+    }
+
     /// Stores which channels this server's tree folds away, for the next time you connect.
     fn save_collapsed_channels(&mut self) {
         if self.loopback {
@@ -7467,8 +7568,10 @@ impl App {
                     );
                 }
             }
+            // The computer's own list, so whichever server is on screen by now can have it; that
+            // it failed only concerns one that asked.
             Message::ShareSources(result) => {
-                self.server_mut().streaming.sharing.loading = false;
+                let asked = std::mem::take(&mut self.server_mut().streaming.sharing.loading);
                 match result {
                     Ok(sources) => {
                         if self
@@ -7497,7 +7600,8 @@ impl App {
                         self.follow_share_source();
                         return self.take_share_preview();
                     }
-                    Err(error) => self.raise_active(Source::StreamPublish, error),
+                    Err(error) if asked => self.raise_active(Source::StreamPublish, error),
+                    Err(_) => {}
                 }
             }
             Message::ShareSource(source) => {
@@ -8119,11 +8223,35 @@ impl App {
                     self.activate(Some(id));
                 }
             }
-            Message::Mute => self.toggle_mute_everywhere(),
-            Message::Deafen => self.toggle_deafen_everywhere(),
+            Message::Mute => match self.mute_here() {
+                Some(id) => self.toggle_mute(id),
+                None => self.toggle_mute_everywhere(),
+            },
+            Message::Deafen => match self.deafened_here() {
+                Some(id) => self.toggle_deafen(id),
+                None => self.toggle_deafen_everywhere(),
+            },
+            Message::MuteKey => self.toggle_mute_everywhere(),
+            Message::DeafenKey => self.toggle_deafen_everywhere(),
             Message::MuteOn(id) => self.toggle_mute(id),
             Message::DeafenOn(id) => self.toggle_deafen(id),
             Message::TalkOnlyOn(id) => self.talk_only_on(id),
+            Message::FindMe(id) => {
+                let task = self.update(Message::SwitchServer(id));
+                if self.active != Some(id) || self.server().own_place().is_none() {
+                    return task;
+                }
+                self.unfold_own_channel();
+                self.ui.finds += 1;
+                self.ui.found_me = true;
+                let find = self.ui.finds;
+                let seen = Task::Perform(Box::new(move || {
+                    std::thread::sleep(ui::MARKED);
+                    Message::FoundMeSeen(find)
+                }));
+                return Task::batch([task, seen]);
+            }
+            Message::FoundMeSeen(find) => self.ui.found_me &= self.ui.finds != find,
             Message::MicNoticeMute => {
                 let named = self.ui.mic_open.take().map_or(Vec::new(), |on| on.servers);
                 let named = named.into_iter().filter(|id| self.microphone_open(*id));
@@ -8962,6 +9090,9 @@ impl App {
                 let channel_changed = session.state.current.as_ref().map(|channel| channel.id)
                     != state.current.as_ref().map(|channel| channel.id);
                 sounds_due.extend(channel_sound(session, &state));
+                if session.state.silenced != state.silenced {
+                    tracing::info!(target: "flexspeak::connection", session = id.0, silenced = state.silenced, "channel's talk power");
+                }
                 // Sharing ends as you leave a channel, and so does waiting to share there. A
                 // connection that has just come back doesn't say yet which one you are in.
                 if let Some(channel) = &state.current
@@ -11118,23 +11249,32 @@ impl App {
     }
 
     /// Whether anyone hears you, on any server: there is one microphone.
+    fn microphone_open_anywhere(&self) -> bool {
+        if self.loopback {
+            self.server().connected && !self.server().stopping
+        } else {
+            self.sessions.iter().any(ServerSession::hears_you)
+        }
+    }
+
+    /// Whether the server on screen hears you, as the button under its channels says. The rail
+    /// has the others.
     fn microphone_icon(&self) -> Icon {
-        let testing = self.loopback && self.server().connected && !self.server().stopping;
-        let heard = || !self.loopback && self.sessions.iter().any(ServerSession::hears_you);
-        if testing || heard() {
+        let here = self.voice_server().map(ServerSession::hears_you);
+        if here.unwrap_or_else(|| self.microphone_open_anywhere()) {
             Icon::Mic
         } else {
             Icon::MicOff
         }
     }
 
-    /// Whether you hear anyone, on any server.
+    /// Whether you hear the server on screen.
     fn playback_icon(&self) -> Icon {
         let servers = self.switchable();
-        let deafened = if servers.is_empty() {
-            self.server().deafened
-        } else {
-            servers.iter().all(|session| session.deafened)
+        let deafened = match self.voice_server() {
+            Some(session) => session.deafened,
+            None if servers.is_empty() => self.server().deafened,
+            None => servers.iter().all(|session| session.deafened),
         };
         if deafened {
             Icon::HeadphoneOff
@@ -11143,17 +11283,27 @@ impl App {
         }
     }
 
-    /// The microphone meter's bar, moved to the level now. It draws itself, so a new reading
-    /// needs no new view.
+    /// The bar under the voice buttons, moved to the level now while the server on screen hears
+    /// you. It draws itself, so a new reading needs no new view.
     fn microphone_meter(&self) -> &rune::Live<f32> {
+        let heard = self.microphone_icon() == Icon::Mic;
         self.ui
             .microphone_meter
-            .set(meter_step(self.microphone_meter_level()));
+            .set(meter_step(self.microphone_meter_level(heard)));
         &self.ui.microphone_meter
     }
 
-    fn microphone_meter_level(&self) -> f32 {
-        if self.microphone_icon() == Icon::Mic {
+    /// The bar in Settings, which is about the microphone itself: any server will do.
+    fn input_meter(&self) -> &rune::Live<f32> {
+        let open = self.microphone_open_anywhere();
+        self.ui
+            .input_meter
+            .set(meter_step(self.microphone_meter_level(open)));
+        &self.ui.input_meter
+    }
+
+    fn microphone_meter_level(&self, open: bool) -> f32 {
+        if open {
             self.level.sqrt().min(1.0)
         } else {
             0.0
@@ -12519,6 +12669,142 @@ mod tests {
         let _ = app.update(Message::DeafenOn(first));
         key(&mut app);
         assert_eq!(muted(&app, both), [true, true]);
+    }
+
+    /// Heard on one server, you switch to another that came up muted: the button there is about
+    /// what you are looking at. By the key's rule it muted and opened only the first.
+    #[test]
+    fn the_mute_button_always_changes_the_server_on_screen() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        let both = [first, second];
+        let _ = app.update(Message::MuteOn(first));
+        let _ = app.update(Message::SwitchServer(second));
+        assert_eq!(muted(&app, both), [false, true]);
+        assert_eq!(app.microphone_icon(), Icon::MicOff, "not heard here");
+        assert!(app.microphone_open_anywhere());
+        assert_eq!(app.mute_button(), (vec![second], false));
+
+        let _ = app.update(Message::Mute);
+        assert_eq!(muted(&app, both), [false, false]);
+        assert_eq!(app.microphone_icon(), Icon::Mic);
+        let _ = app.update(Message::Mute);
+        assert_eq!(muted(&app, both), [true, true], "quiet everywhere");
+        let _ = app.update(Message::Mute);
+        assert_eq!(muted(&app, both), [false, false], "and back");
+
+        // Muted here by hand and there by the key: it opens this one, and no other behind it.
+        let _ = app.update(Message::MuteOn(second));
+        let _ = app.update(Message::MuteKey);
+        assert_eq!(muted(&app, both), [true, true]);
+        assert_eq!(app.mute_key(), (vec![first], false));
+        let _ = app.update(Message::Mute);
+        assert_eq!(muted(&app, both), [true, false]);
+
+        // The key is pressed without a look at the window: heard anywhere, it mutes.
+        let _ = app.update(Message::SwitchServer(first));
+        let _ = app.update(Message::Shortcut(shortcuts::Action::Mute));
+        assert_eq!(muted(&app, both), [true, true]);
+
+        // Deafened here, the button is struck though the microphone is on. Pressing it must not
+        // take you off the other server, where people hear you.
+        let _ = app.update(Message::TalkOnlyOn(second));
+        let _ = app.update(Message::MuteOn(first));
+        let _ = app.update(Message::DeafenOn(first));
+        assert_eq!(muted(&app, both), [false, false]);
+        assert_eq!(app.microphone_icon(), Icon::MicOff);
+        assert!(app.heard_elsewhere());
+        assert_eq!(app.mute_button(), (vec![first], true));
+        let _ = app.update(Message::Mute);
+        assert_eq!(muted(&app, both), [true, false]);
+        let _ = app.update(Message::Mute);
+        assert_eq!(muted(&app, both), [false, false]);
+        // With nobody left to hear you it goes by the key's rule again.
+        let _ = app.update(Message::DeafenOn(second));
+        assert!(!app.heard_elsewhere());
+        assert_eq!(app.mute_button(), app.mute_key());
+    }
+
+    /// Find Me, from the menu of a server off screen: it is shown, and nothing stays folded over
+    /// the channel you are in. What else you folded stays so.
+    #[test]
+    fn finding_yourself_unfolds_only_what_hides_you() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        let room = |id, depth, members| client::Channel {
+            id,
+            depth,
+            members,
+            ..client::Channel::default()
+        };
+        let me = client::Member {
+            id: 9,
+            is_self: true,
+            ..client::Member::default()
+        };
+        let session = app.session_mut(second).unwrap();
+        session.state.channels = vec![
+            room(1, 0, Vec::new()),
+            room(2, 1, Vec::new()),
+            room(3, 0, Vec::new()),
+            room(4, 1, Vec::new()),
+            room(5, 2, Vec::new()),
+            room(6, 1, vec![me.clone()]),
+            room(7, 0, Vec::new()),
+        ];
+        session.collapsed_channels = [1, 3, 4, 6, 7].into();
+        // Nowhere yet: it is shown all the same.
+        let _ = app.update(Message::FindMe(second));
+        assert_eq!(app.active, Some(second));
+        assert!(!app.ui.found_me);
+        let _ = app.update(Message::SwitchServer(first));
+
+        app.session_mut(second).unwrap().state.current = Some(room(6, 1, vec![me]));
+        let _ = app.update(Message::FindMe(second));
+        assert_eq!(app.active, Some(second));
+        assert_eq!(app.server().collapsed_channels, [1, 4, 7].into());
+        // Asked again, the first one's end leaves the mark on.
+        let find = app.ui.finds;
+        let _ = app.update(Message::FindMe(second));
+        let _ = app.update(Message::FoundMeSeen(find));
+        assert!(app.ui.found_me);
+        let _ = app.update(Message::FoundMeSeen(find + 1));
+        assert!(!app.ui.found_me);
+        // The mark is about the server on screen.
+        let _ = app.update(Message::FindMe(second));
+        let _ = app.update(Message::SwitchServer(first));
+        assert!(!app.ui.found_me);
+    }
+
+    /// The dialog's list arrives a moment after it was asked for, on whichever server is shown
+    /// by then. The one it was opened on went on waiting for it.
+    #[test]
+    fn switching_servers_while_the_screens_are_listed_leaves_no_dialog_waiting() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        let loading = |app: &App, id| app.session(id).unwrap().streaming.sharing.loading;
+        let _ = app.update(Message::RefreshShareSources);
+        assert!(loading(&app, first));
+        let _ = app.update(Message::SwitchServer(second));
+        assert!(!loading(&app, first) && !loading(&app, second));
+        let _ = app.update(Message::ShareSources(Err("no screens".into())));
+        assert!(app.alerts.current().is_none(), "this one never asked");
+        let _ = app.update(Message::SwitchServer(first));
+        let _ = app.update(Message::RefreshShareSources);
+        assert!(loading(&app, first), "it looks again");
+    }
+
+    #[test]
+    fn the_deafen_button_always_changes_the_server_on_screen() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        let both = [first, second];
+        let _ = app.update(Message::DeafenOn(second));
+        assert_eq!(app.playback_icon(), Icon::Headphones, "the first is shown");
+        let _ = app.update(Message::SwitchServer(second));
+        assert_eq!(app.playback_icon(), Icon::HeadphoneOff);
+        let _ = app.update(Message::Deafen);
+        assert_eq!(deafened(&app, both), [false, false]);
+        let _ = app.update(Message::Deafen);
+        assert_eq!(deafened(&app, both), [true, true]);
+        let _ = app.update(Message::Deafen);
+        assert_eq!(deafened(&app, both), [false, false]);
     }
 
     #[test]
@@ -17496,40 +17782,41 @@ mod tests {
     fn microphone_status_and_meter_reflect_effective_capture_state() {
         let mut app = App::with_devices(audio::Devices::default(), None);
         let (id, _commands) = connection(&mut app);
+        let meter = |app: &App| app.microphone_meter_level(app.microphone_open_anywhere());
         app.level = 0.25; // A queued meter event must not show activity after capture stops.
         assert_eq!(app.microphone_status(), "Inactive");
         assert_eq!(app.microphone_icon(), Icon::MicOff);
-        assert_eq!(app.microphone_meter_level(), 0.0);
+        assert_eq!(meter(&app), 0.0);
         assert_eq!(app.playback_icon(), Icon::Headphones);
         app.server_mut().connected = true;
         assert_eq!(app.microphone_status(), "Muted");
         assert_eq!(app.microphone_icon(), Icon::MicOff);
-        assert_eq!(app.microphone_meter_level(), 0.0);
+        assert_eq!(meter(&app), 0.0);
         app.server_mut().muted = false;
         app.server_mut().state.silenced = true;
         assert_eq!(app.microphone_status(), "Blocked by server");
         assert_eq!(app.microphone_icon(), Icon::MicOff);
-        assert_eq!(app.microphone_meter_level(), 0.0);
+        assert_eq!(meter(&app), 0.0);
         app.server_mut().state.silenced = false;
         assert_eq!(app.microphone_status(), "Unmuted");
         assert_eq!(app.microphone_icon(), Icon::Mic);
-        assert_eq!(app.microphone_meter_level(), 0.5);
+        assert_eq!(meter(&app), 0.5);
         app.server_mut().deafened = true;
         assert_eq!(app.microphone_status(), "Muted (deafened)");
         assert_eq!(app.microphone_icon(), Icon::MicOff);
-        assert_eq!(app.microphone_meter_level(), 0.0);
+        assert_eq!(meter(&app), 0.0);
         assert_eq!(app.playback_icon(), Icon::HeadphoneOff);
         app.loopback = true;
         assert_eq!(app.microphone_status(), "Local test only");
         assert_eq!(app.microphone_icon(), Icon::Mic);
-        assert_eq!(app.microphone_meter_level(), 0.5);
+        assert_eq!(meter(&app), 0.5);
         app.server_mut().stopping = true;
         assert_eq!(app.microphone_status(), "Inactive");
         assert_eq!(app.microphone_icon(), Icon::MicOff);
-        assert_eq!(app.microphone_meter_level(), 0.0);
+        assert_eq!(meter(&app), 0.0);
         let _ = app.update(Message::Backend(id, client::Event::Stopped(None)));
         assert_eq!(app.microphone_status(), "Inactive");
-        assert_eq!(app.microphone_meter_level(), 0.0);
+        assert_eq!(meter(&app), 0.0);
     }
 
     /// Connected as "Me" (uid `ab01ff10`), with the collection on this computer.

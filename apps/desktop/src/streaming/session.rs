@@ -32,6 +32,8 @@ const LEFT_STREAM: &str = "You or the publisher left the stream";
 const CHANGED_CHANNELS: &str = "Stopped after changing channels";
 const LEFT_VIEW: &str = "Stopped when switching servers or leaving the server view";
 const CONNECTION_ENDED: &str = "The server connection ended";
+/// You left the server or quit, or the session failed, which has its own notice.
+pub const SESSION_ENDED: &str = "The voice session ended";
 const DECLINED: &str = "The publisher declined the viewing request";
 /// How a request to watch that was never answered ends, after who it went to.
 const UNANSWERED: &str = "didn't answer your request.";
@@ -44,6 +46,7 @@ pub fn ended_as_expected(detail: &str) -> bool {
         CHANGED_CHANNELS,
         LEFT_VIEW,
         CONNECTION_ENDED,
+        SESSION_ENDED,
     ]
     .contains(&detail)
 }

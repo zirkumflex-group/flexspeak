@@ -25,6 +25,9 @@ Local changes:
   again after a second, and `clientinit` waited for that. `src/packet_codec.rs` now reads that
   ack, and `src/client.rs` sends `clientinit` without waiting for it. Either packet is still
   sent again until it is answered, and `initserver` settles both.
+- `src/packet_codec.rs`: a command packet that overtook another is logged at trace level, not as
+  a warning. Every connect to a large server has a dozen, and they wait for their turn; one too
+  far ahead for that is still an error.
 - `src/resend.rs`: the first round trip measured replaces the guess of half a second, and so
   does the next one when the first took longer than a second (a packet that was held up).
   Each packet waits longer from one resend to the next on its own, up to 1 s, instead of all of

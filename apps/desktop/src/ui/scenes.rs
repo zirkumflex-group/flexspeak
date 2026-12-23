@@ -23,6 +23,7 @@ pub const SCENES: &[Scene] = &[
     ("server-switch-light", server_switch_light),
     ("servers-poked", servers_poked),
     ("servers-switched", servers_switched),
+    ("servers-blocked", servers_blocked),
     ("servers-connecting", servers_connecting),
     ("servers-connecting-waiting", servers_connecting_waiting),
     ("server-reconnecting", server_reconnecting),
@@ -46,6 +47,7 @@ pub const SCENES: &[Scene] = &[
     ("servers-live-elsewhere", servers_live_elsewhere),
     ("servers-reconnecting", servers_reconnecting),
     ("servers-rail-menu", servers_rail_menu),
+    ("servers-found-me", servers_found_me),
     ("setup-ts6-offer", setup_ts6_offer),
     ("setup-ts6-server", setup_ts6_server),
     ("setup-ts6-devices", setup_ts6_devices),
@@ -514,6 +516,10 @@ pub const SCENES: &[Scene] = &[
     ("evening-chat-open-light", evening_chat_open_light),
     ("evening-chat-log", evening_chat_log),
     ("evening-fullscreen", evening_fullscreen),
+    (
+        "evening-fullscreen-heard-elsewhere",
+        evening_fullscreen_heard_elsewhere,
+    ),
     ("evening-more", evening_more),
     ("evening-live", evening_live),
     ("evening-quiet", evening_quiet),
@@ -835,10 +841,56 @@ fn servers_reconnecting(s: &mut App) {
 fn servers_rail_menu(s: &mut App) {
     servers_live_elsewhere(s);
     let raid = s.rail_sessions().nth(1).expect("raid").id;
+    many_channels(s, raid);
     s.ui.rail_menu = Some((raid, rune::PointerPress { x: 40.0, y: 150.0 }));
 }
 
-/// Switched to a server where the mic is off: the marks on the rail say who still hears you.
+/// Find Me was just picked: your own row is marked for a moment.
+fn servers_found_me(s: &mut App) {
+    let [raid, ..] = servers(s);
+    many_channels(s, raid);
+    s.activate(Some(raid));
+    let session = s.server_mut();
+    session.collapsed_channels.clear();
+    // From a little above it on, as it is scrolled to.
+    session.state.channels.drain(..90);
+    s.ui.finds = 1;
+    s.ui.found_me = true;
+}
+
+/// A server with 120 channels in groups of ten, every group folded. You are in the 95th.
+fn many_channels(s: &mut App, id: hub::SessionId) {
+    let session = s.session_mut(id).expect("the server");
+    let channels = (1..=120).map(|id| {
+        let group = id % 10 == 1;
+        client::Channel {
+            id,
+            name: if group {
+                format!("Squadron {}", id / 10 + 1)
+            } else {
+                format!("Flight {id}")
+            },
+            depth: usize::from(!group),
+            members: match id {
+                95 => vec![
+                    member(1, "Jan", true, false),
+                    member(2, "Theo", false, false),
+                ],
+                97 => vec![member(3, "Ines", false, true)],
+                _ => Vec::new(),
+            },
+            members_visible: true,
+            join_access: client::JoinAccess::Allowed,
+            ..client::Channel::default()
+        }
+    });
+    session.state.channels = channels.collect();
+    session.state.current = session.state.channels.get(94).cloned();
+    session.collapsed_channels = (0..12).map(|group| group * 10 + 1).collect();
+}
+
+/// Switched to a server where the mic is off, and the button with it: the marks on the rail say
+/// who still hears you.
 fn servers_switched(s: &mut App) {
     let [raid, ..] = servers(s);
     s.activate(Some(raid));
@@ -861,6 +913,18 @@ fn servers_switched(s: &mut App) {
             deafened: false,
         });
     }
+}
+
+/// Unmuted there, but the channel doesn't let you talk: a lock, not the strike of a muted one.
+fn servers_blocked(s: &mut App) {
+    servers_switched(s);
+    let session = s.server_mut();
+    session.muted = false;
+    session.state.silenced = true;
+    session.server_controls = Some(crate::command_flow::AudioState {
+        muted: false,
+        deafened: false,
+    });
 }
 
 /// A second server still connecting, chosen from the rail.
@@ -5726,6 +5790,14 @@ fn evening_fullscreen(s: &mut App) {
     s.ui.window_fullscreen = true;
 }
 
+/// Muted on the server whose stream fills the screen, while another one hears you.
+fn evening_fullscreen_heard_elsewhere(s: &mut App) {
+    evening_fullscreen(s);
+    s.server_mut().muted = true;
+    let raid = another_server(s, "Raid Night", "raid.example");
+    s.session_mut(raid).expect("just added").muted = false;
+}
+
 /// The menu behind the stream bar's three dots.
 fn evening_more(s: &mut App) {
     evening_chat_hidden(s);
@@ -7650,12 +7722,38 @@ mod tests {
         assert!(rt.state.session(third).unwrap().deafened);
         click(&mut rt, &format!("rail-mic-{}", third.0));
         assert!(!rt.state.session(third).unwrap().deafened);
-        // The sidebar's button is about them all.
+        // The sidebar's button mutes them all.
         click(&mut rt, &format!("rail-mic-{}", second.0));
         click(&mut rt, "mute");
         assert!(rt.state.sessions.iter().all(|session| session.muted));
+        // One you muted by its mark opens with the button once it is on screen, whoever hears
+        // you elsewhere.
+        click(&mut rt, &format!("rail-mic-{}", first.0));
         click(&mut rt, &format!("rail-{}", second.0));
         assert_eq!(rt.state.active, Some(second));
+        click(&mut rt, "mute");
+        assert!(!rt.state.session(second).unwrap().muted);
+        assert!(!rt.state.session(first).unwrap().muted);
+    }
+
+    /// Unmuting changed nothing you could see there, and the mark was dead after it.
+    #[test]
+    fn a_channel_that_does_not_let_you_talk_looks_unlike_a_muted_one() {
+        let mut rt = runtime(servers_switched, (1280.0, 800.0));
+        let shown = rt.state.active.unwrap();
+        let (sender, _commands) = tokio::sync::mpsc::channel(16);
+        rt.state.session_mut(shown).unwrap().session = Some(sender);
+        rt.state.server_mut().state.silenced = true;
+        settle(&mut rt);
+        assert!(!rt.state.blocked_here(), "muted comes first");
+        let mark = format!("rail-mic-{}", shown.0);
+        click(&mut rt, &mark);
+        assert!(!rt.state.server().muted && rt.state.blocked_here());
+        assert!(rt.find("voice/blocked").is_some(), "your row says it too");
+        let help = super::super::home::microphone_help(&rt.state);
+        assert!(help.contains("doesn't let you talk"), "{help}");
+        click(&mut rt, &mark);
+        assert!(rt.state.server().muted, "and back");
     }
 
     #[test]
@@ -8134,19 +8232,67 @@ mod tests {
         assert_eq!(s.server().streaming.sharing.selected, Some(camera));
     }
 
+    /// On a server with very many channels you lose sight of yourself.
+    #[test]
+    fn find_me_brings_your_row_into_view_from_any_server() {
+        let mut rt = runtime(servers_rail, (1280.0, 800.0));
+        let raid = rt.state.rail_sessions().nth(1).unwrap().id;
+        many_channels(&mut rt.state, raid);
+        settle(&mut rt);
+        assert_ne!(rt.state.active, Some(raid));
+        let shown = |rt: &Runtime<App>| {
+            let [_, top, _, height] = rect(rt, "channel-scroll");
+            rt.find("member-1")
+                .is_some_and(|(_, y)| y > top + height * 0.2 && y < top + height * 0.8)
+        };
+
+        // Off screen: shown, unfolded and scrolled to in one go.
+        right_click(&mut rt, &format!("rail-{}", raid.0));
+        click(&mut rt, "rail-menu-find");
+        settle(&mut rt);
+        assert_eq!(rt.state.active, Some(raid));
+        assert!(rt.state.ui.rail_menu.is_none());
+        assert!(shown(&rt), "at {:?}", rt.find("member-1"));
+        assert!(rt.state.ui.found_me);
+        let folded = &rt.state.server().collapsed_channels;
+        assert!(!folded.contains(&91) && folded.len() == 11, "only its own");
+
+        // Scrolled away and folded again, from the server's name as well.
+        for key in ["server-switch".to_owned(), format!("rail-{}", raid.0)] {
+            rt.state.server_mut().collapsed_channels.insert(91);
+            rt.invalidate();
+            settle(&mut rt);
+            assert!(rt.find("member-1").is_none());
+            right_click(&mut rt, &key);
+            click(&mut rt, "rail-menu-find");
+            settle(&mut rt);
+            assert!(shown(&rt), "from {key}");
+        }
+    }
+
+    /// In full screen there is no rail to say that another server hears you.
+    #[test]
+    fn full_screen_says_when_another_server_hears_you() {
+        let mut rt = runtime(evening_fullscreen_heard_elsewhere, (2560.0, 1440.0));
+        settle(&mut rt);
+        rt.pointer_move(1280.0, 500.0);
+        frames(&mut rt, 3);
+        assert!(rt.find("heard-elsewhere").is_some());
+        let help = super::super::home::microphone_help(&rt.state);
+        assert!(help.contains("Heard on Raid Night"), "{help}");
+        rt.state.server_mut().muted = false;
+        rt.invalidate();
+        frames(&mut rt, 3);
+        assert!(rt.find("heard-elsewhere").is_none(), "heard here as well");
+    }
+
     #[test]
     fn right_clicking_a_server_in_the_rail_offers_disconnect() {
         let mut rt = runtime(servers_rail, (900.0, 790.0));
         settle(&mut rt);
         let second = rt.state.rail_sessions().nth(1).unwrap();
         let (id, active) = (second.id, rt.state.active);
-        let key = format!("rail-{}", id.0);
-        let (x, y) = rt.find(&key).unwrap_or_else(|| panic!("no {key}"));
-        rt.pointer_move(x, y);
-        rt.frame(1.0 / 60.0);
-        rt.secondary_down(x, y);
-        rt.secondary_up(x, y);
-        settle(&mut rt);
+        right_click(&mut rt, &format!("rail-{}", id.0));
         assert_eq!(rt.state.ui.rail_menu.map(|(open, _)| open), Some(id));
         assert_eq!(rt.state.active, active, "right-clicking doesn't switch");
         click(&mut rt, "rail-menu-disconnect");

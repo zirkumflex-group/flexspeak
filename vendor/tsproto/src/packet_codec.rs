@@ -3,7 +3,7 @@ use std::task::Context;
 
 use num_traits::ToPrimitive;
 use omnom::WriteExt;
-use tracing::warn;
+use tracing::trace;
 use tsproto_packets::packets::*;
 
 use crate::algorithms as algs;
@@ -348,7 +348,7 @@ impl PacketCodec {
 			Ok(packets)
 		} else {
 			// Out of order
-			warn!(got = id, expected = cur_next, "Out of order command packet");
+			trace!(got = id, expected = cur_next, "Out of order command packet");
 			let (limit, next_gen) = cur_next.overflowing_add(MAX_QUEUE_LEN);
 			if (!next_gen && id >= cur_next && id < limit)
 				|| (next_gen && (id >= cur_next || id < limit))

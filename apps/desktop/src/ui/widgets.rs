@@ -394,6 +394,24 @@ pub fn struck(t: &Theme, glyph: &'static Icon, mark: &'static Icon, size: f32) -
         )
 }
 
+/// Your microphone where it is on, but the channel doesn't let you talk: neither open nor
+/// struck, since unmuting would change nothing.
+pub fn blocked_microphone(t: &Theme, size: f32) -> El {
+    el().size(size, size)
+        .a11y_hidden()
+        .child(
+            icon(&icons::MIC_DEACTIVATED_GLYPH, size)
+                .color(t.muted)
+                .a11y_hidden(),
+        )
+        .child(
+            icon(&icons::MIC_BLOCKED_LOCK, size)
+                .absolute(0.0, 0.0)
+                .color(t.fair)
+                .a11y_hidden(),
+        )
+}
+
 pub fn divider(t: &Theme) -> El {
     el().h(1.0).w_full().fill(t.hairline).a11y_hidden()
 }

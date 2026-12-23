@@ -312,14 +312,11 @@ fn open_hit(s: &mut App, tx: &mut Tx, hit: &Hit) {
         s,
         tx,
         super::Task::Perform(Box::new(move || {
-            std::thread::sleep(TARGET_MARK);
+            std::thread::sleep(super::MARKED);
             Message::SettingsTargetSeen(jump)
         })),
     );
 }
-
-/// How long the row a search result opened stays marked.
-const TARGET_MARK: std::time::Duration = std::time::Duration::from_millis(1800);
 
 fn page_icon(page: SettingsPage) -> &'static Icon {
     match page {
@@ -2738,7 +2735,7 @@ fn audio_rows(s: &App, _cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El
                         .child(el().grow(1.0).min_w(0.0).child(live_meter(
                             t,
                             "input-meter",
-                            s.microphone_meter(),
+                            s.input_meter(),
                             t.good,
                         )))
                         .child(test),
