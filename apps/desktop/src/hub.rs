@@ -1013,6 +1013,7 @@ impl Core {
         let surfaces = self.surfaces.clone();
         let levels = &mut self.levels;
         let engine = self.engine.as_mut().expect("ticked with devices open");
+        surfaces.set_output_delay(engine.output_delay());
         engine.levels.on = crate::voice_levels::on();
         let metered = engine.levels.on;
         let lowers = surfaces.lower();

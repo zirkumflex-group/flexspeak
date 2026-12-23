@@ -2101,7 +2101,7 @@ dependencies = [
 [[package]]
 name = "libwebrtc"
 version = "0.5.2"
-source = "git+https://github.com/zirkumflex-group/rust-sdks?rev=28b948378643e13a17a0c3f1f04ab42356db42c4#28b948378643e13a17a0c3f1f04ab42356db42c4"
+source = "git+https://github.com/zirkumflex-group/rust-sdks?rev=2e6f3f81e94add3a84da3cd59cf1497d7decac9f#2e6f3f81e94add3a84da3cd59cf1497d7decac9f"
 dependencies = [
  "cxx",
  "jni 0.21.1",
@@ -5332,7 +5332,7 @@ dependencies = [
 [[package]]
 name = "webrtc-sys"
 version = "0.4.2"
-source = "git+https://github.com/zirkumflex-group/rust-sdks?rev=28b948378643e13a17a0c3f1f04ab42356db42c4#28b948378643e13a17a0c3f1f04ab42356db42c4"
+source = "git+https://github.com/zirkumflex-group/rust-sdks?rev=2e6f3f81e94add3a84da3cd59cf1497d7decac9f#2e6f3f81e94add3a84da3cd59cf1497d7decac9f"
 dependencies = [
  "cc",
  "cxx",
@@ -5346,7 +5346,7 @@ dependencies = [
 [[package]]
 name = "webrtc-sys-build"
 version = "0.3.22"
-source = "git+https://github.com/zirkumflex-group/rust-sdks?rev=28b948378643e13a17a0c3f1f04ab42356db42c4#28b948378643e13a17a0c3f1f04ab42356db42c4"
+source = "git+https://github.com/zirkumflex-group/rust-sdks?rev=2e6f3f81e94add3a84da3cd59cf1497d7decac9f#2e6f3f81e94add3a84da3cd59cf1497d7decac9f"
 dependencies = [
  "anyhow",
  "fs2",

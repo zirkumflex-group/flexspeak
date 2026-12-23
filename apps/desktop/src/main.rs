@@ -1040,6 +1040,8 @@ fn trace_stream(session: u64, event: &streaming::Event) {
             audio_holes = stats.sound.holes,
             audio_skips = stats.sound.skips,
             audio_queue_ms = stats.sound.queue_ms.round(),
+            audio_behind_ms = stats.sound.behind_ms.map(f64::round),
+            picture_hold_ms = stats.sound.hold_ms,
             "stats"
         ),
         Event::Catalog(streams) => tracing::debug!(

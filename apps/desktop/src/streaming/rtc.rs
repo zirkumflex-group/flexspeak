@@ -98,7 +98,10 @@ pub(super) fn start_with_servers(
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios"))]
 mod native {
     use super::*;
-    use crate::streaming::{MAX_CANDIDATES, PlaneData, protocol, sdp};
+    use crate::streaming::{
+        MAX_CANDIDATES, PlaneData, protocol, sdp,
+        sync::{Together, Told},
+    };
     use anyhow::{anyhow, bail, ensure};
     use futures::StreamExt;
     use libwebrtc::{
@@ -111,6 +114,7 @@ mod native {
             ContinualGatheringPolicy, IceServer, PeerConnectionFactory, RtcConfiguration,
             native::PeerConnectionFactoryExt,
         },
+        rtp_receiver::RtpReceiver,
         rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit},
         session_description::{SdpType, SessionDescription},
         stats::{IceCandidatePairState, InboundRtpStats, RtcStats},
@@ -133,7 +137,7 @@ mod native {
     enum Callback {
         Candidate(Value),
         State(PeerConnectionState),
-        Track(MediaStreamTrack),
+        Track(MediaStreamTrack, RtpReceiver),
     }
 
     fn send(output: &mpsc::Sender<Output>, event: Output) -> Result<()> {
@@ -274,12 +278,16 @@ mod native {
             let tx = callbacks;
             let full = overflow.clone();
             pc.on_track(Some(Box::new(move |event| {
-                if tx.try_send(Callback::Track(event.track)).is_err() {
+                if tx
+                    .try_send(Callback::Track(event.track, event.receiver))
+                    .is_err()
+                {
                     full.store(true, Ordering::Relaxed);
                 }
             })));
         }
         let mut video: Option<NativeVideoStream> = None;
+        let mut pictures: Option<RtpReceiver> = None;
         let mut audio: Option<NativeAudioStream> = None;
         let result = async {
             for media in [MediaType::Video, MediaType::Audio] {
@@ -300,6 +308,9 @@ mod native {
             let mut health = crate::streaming::health::Tracker::default();
             let mut still = crate::streaming::health::Stillness::default();
             let mut heard = Heard::default();
+            // The picture is kept with the sound, by telling libwebrtc this.
+            let mut together = Together::default();
+            let mut told = Told::default();
             // Since when nobody sees the picture, and whether decoding rests for that. The
             // sound plays on, and the connection stays as it is.
             let mut unseen: Option<Instant> = None;
@@ -332,11 +343,13 @@ mod native {
                         },
                         Some(Callback::State(PeerConnectionState::Disconnected)) => { disconnected.get_or_insert_with(Instant::now); },
                         Some(Callback::State(PeerConnectionState::Failed | PeerConnectionState::Closed)) => bail!(INTERRUPTED),
-                        Some(Callback::Track(MediaStreamTrack::Video(track))) => {
+                        Some(Callback::Track(MediaStreamTrack::Video(track), receiver)) => {
                             if let Some(stream) = &mut video { stream.close(); }
                             video = Some(NativeVideoStream::new(track));
+                            pictures = Some(receiver);
+                            told = Default::default();
                         },
-                        Some(Callback::Track(MediaStreamTrack::Audio(track))) => {
+                        Some(Callback::Track(MediaStreamTrack::Audio(track), _)) => {
                             if let Some(stream) = &mut audio { stream.close(); }
                             audio = Some(NativeAudioStream::new(track,48000,2));
                         },
@@ -354,7 +367,10 @@ mod native {
                     frame = async { match &mut audio { Some(stream) => stream.next().await, None => std::future::pending().await } } => {
                         let Some(frame) = frame else { audio = None; continue; };
                         ensure!(frame.sample_rate == 48000 && frame.num_channels == 2,"Unexpected stream audio format");
-                        surface.publish_audio(generation,&frame.data);
+                        if surface.publish_audio(generation, &frame.data) {
+                            // The first sound is worth a look at once, or its first second is late.
+                            if together.heard(Instant::now()) { stats_tick.reset_immediately(); }
+                        }
                     },
                     _ = surface.seen() => {
                         unseen = None;
@@ -398,6 +414,18 @@ mod native {
                             summary.receive.freeze_seconds = still.seconds(Instant::now());
                             summary.audio = summary.sound.packets > heard.packets;
                             summary.sound.buffer_ms = heard.buffer_ms(&stats, summary.sound.packets);
+                            let to_ear = surface.to_ear_ms();
+                            summary.sound.behind_ms = summary.sound.behind_ms.map(|ms| together.behind(ms, to_ear));
+                            // Nothing is shown while decoding rests, so nothing waits either.
+                            if first_frame && !resting {
+                                let next = together.next(Instant::now(), summary.sound.buffer_ms - heard.for_picture_ms, to_ear);
+                                if next.way != told.way { factory.set_playout_delay(next.way); }
+                                if next.hold != told.hold && let Some(pictures) = &pictures {
+                                    pictures.set_minimum_delay(next.hold);
+                                }
+                                told = next;
+                            }
+                            summary.sound.hold_ms = told.hold.unwrap_or_default().as_millis() as f64;
                             let playout = surface.playout();
                             summary.sound.holes = playout.holes;
                             summary.sound.skips = playout.skips;
@@ -522,6 +550,11 @@ mod native {
         /// Seconds every sample waited in the receiver's buffer, added up, and how many did.
         waited: f64,
         samples: u64,
+        /// The same for how long they were to wait, and were to if only the line counted.
+        target: f64,
+        least: f64,
+        /// How long sound lately waited in that buffer only so that the picture can keep up.
+        for_picture_ms: f64,
     }
 
     impl Heard {
@@ -535,6 +568,11 @@ mod native {
             let samples = audio.inbound.jitter_buffer_emitted_count;
             let since = (waited - self.waited, samples.saturating_sub(self.samples));
             (self.waited, self.samples) = (waited, samples);
+            let target = audio.inbound.jitter_buffer_target_delay;
+            let least = audio.inbound.jitter_buffer_minimum_delay;
+            let more = (target - self.target) - (least - self.least);
+            (self.target, self.least) = (target, least);
+            self.for_picture_ms = more.max(0.0) * 1000.0 / since.1.max(1) as f64;
             if since.1 == 0 {
                 0.0
             } else {
@@ -559,6 +597,16 @@ mod native {
                     / 48.0,
                 ..Default::default()
             };
+        }
+        // When what plays now was recorded, by the publisher's clock. Both are worked out for
+        // the same moment, and are 0 until the publisher has said how its two clocks relate.
+        let playing = |kind| {
+            inbound(stats, kind)
+                .map(|stat| stat.inbound.estimated_playout_timestamp)
+                .filter(|at| *at > 0.0)
+        };
+        if let (Some(sound), Some(picture)) = (playing("audio"), playing("video")) {
+            summary.sound.behind_ms = Some(picture - sound);
         }
         if let Some(inbound) = inbound(stats, "video") {
             counters.video_packets = inbound.received.packets_received;
