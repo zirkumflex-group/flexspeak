@@ -1333,7 +1333,10 @@ impl Connection {
 			"Can only send audio packets with send_audio"
 		);
 		if let ConnectionState::Connected { con, book } = &mut self.state {
-			if !Self::intern_can_send_audio(book, &self.options) {
+			// A whisper gets out of a channel we may not talk in.
+			if packet.header().packet_type() == PacketType::Voice
+				&& !Self::intern_can_send_audio(book, &self.options)
+			{
 				let span = self.span.clone();
 				warn!(parent: span, "Sending audio while muted");
 			}
