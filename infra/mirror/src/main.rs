@@ -1,26 +1,33 @@
-//! Copies the latest Flexspeak release from GitHub to the update mirror.
+//! Copies the latest Flexspeak release from GitHub to the update mirror, and tells open apps.
 //!
-//! Runs from flexspeak-mirror.timer. Each run asks GitHub for the release marked latest. A
-//! release the mirror doesn't have yet is downloaded, checked against both SHA256SUMS.txt and
-//! GitHub's own digest of every file, and only then published as `<root>/<tag>/` with one
-//! rename. Older releases beyond the newest few are removed. Finally each published file is
-//! fetched once through the public address, which warms Cloudflare's cache and checks the
-//! whole path.
+//! Each run asks GitHub which release is marked latest. A release the mirror doesn't have yet is
+//! downloaded, checked against both SHA256SUMS.txt and GitHub's own digest of every file, and
+//! only then published as `<root>/<tag>/` with one rename. Older releases beyond the newest few
+//! are removed. Finally each published file is fetched once through the public address, which
+//! warms Cloudflare's cache and checks the whole path.
 //!
-//! The app checks the files against GitHub again, so this mirror can fail an update but never
-//! change one.
+//! With `--live`, as flexspeak-mirror.service runs it, it keeps looking and holds a connection
+//! open for every running app, to say when a release is out ([`live`]).
+//!
+//! The app checks the release and the files against GitHub again, so this mirror can fail an
+//! update but never change one.
 
 mod http;
+mod live;
 mod publish;
 mod release;
 
 use std::fmt;
 use std::fs;
+use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
+use crate::live::{Live, Pace, keep_looking};
 use crate::publish::{KEEP, mirror, prune};
-use crate::release::plan;
 
 /// Something that stops a run. The message is printed as is, so it says what happened.
 #[derive(Debug)]
@@ -66,19 +73,29 @@ pub fn log(message: &str) {
     println!("{message}");
 }
 
-const USAGE: &str = "\
-Usage: flexspeak-mirror [--root DIR] [--state DIR] [--public URL]
+/// The release workflow says when a release is out, so the two minutes only matter when that
+/// word gets lost.
+const PACE: Pace = Pace {
+    every: Duration::from_secs(120),
+    apart: Duration::from_secs(10),
+    hurry: Duration::from_secs(60),
+};
 
-Copies the latest Flexspeak release from GitHub to the update mirror.
+const USAGE: &str = "\
+Usage: flexspeak-mirror [--root DIR] [--state DIR] [--public URL] [--live ADDR:PORT]
+
+Copies the latest Flexspeak release from GitHub to the update mirror, once.
 
   --root DIR    where releases are published (default /srv/flexspeak-updates/public/flexspeak)
-  --state DIR   where the last ETag is kept (default $STATE_DIRECTORY, else /var/lib/flexspeak-mirror)
-  --public URL  the public address of --root (default https://updates.zirkumflex.io/flexspeak)";
+  --state DIR   where the last tag is kept (default $STATE_DIRECTORY, else /var/lib/flexspeak-mirror)
+  --public URL  the public address of --root (default https://updates.zirkumflex.io/flexspeak)
+  --live ADDR   keep running, and tell apps connected here when a release is out";
 
 struct Args {
     root: PathBuf,
     state: PathBuf,
     public: String,
+    live: Option<SocketAddr>,
 }
 
 /// `--name value` or `--name=value`; `None` asks for the usage text.
@@ -89,6 +106,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/var/lib/flexspeak-mirror")),
         public: "https://updates.zirkumflex.io/flexspeak".to_owned(),
+        live: None,
     };
     while let Some(arg) = args.next() {
         if arg == "-h" || arg == "--help" {
@@ -98,7 +116,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
             Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
             None => (arg, None),
         };
-        if !matches!(name.as_str(), "--root" | "--state" | "--public") {
+        if !matches!(name.as_str(), "--root" | "--state" | "--public" | "--live") {
             return Err(format!("unknown argument {name}"));
         }
         let value = inline
@@ -107,23 +125,42 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
         match name.as_str() {
             "--root" => parsed.root = value.into(),
             "--state" => parsed.state = value.into(),
+            "--live" => {
+                let address = value
+                    .parse()
+                    .map_err(|_| format!("{value} is not an address and port"))?;
+                parsed.live = Some(address);
+            }
             _ => parsed.public = value.trim_end_matches('/').to_owned(),
         }
     }
     Ok(Some(parsed))
 }
 
-fn run(args: &Args) -> Result<(), Error> {
-    fs::create_dir_all(&args.root)?;
-    let agent = http::agent();
-    let Some((release, etag)) = http::latest(&agent, &http::latest_url(), &args.state)? else {
-        return Ok(());
+/// One look at GitHub: copies the latest release unless the last run did. `announce` gets its
+/// tag once the files are here, or couldn't be: the app then takes them from GitHub.
+fn run(args: &Args, agent: &ureq::Agent, announce: impl FnOnce(&str)) -> Result<(), Error> {
+    let tag = http::latest_tag(agent, &http::latest_url())?;
+    let done = args.state.join("latest.tag");
+    let copied = if fs::read_to_string(&done).is_ok_and(|last| last == tag) {
+        Ok(())
+    } else {
+        // Remembered only after the check through the public address, so a failed run (sync or
+        // check) tries again.
+        copy(args, agent, &tag).and_then(|()| Ok(fs::write(&done, &tag)?))
     };
+    announce(&tag);
+    copied
+}
+
+fn copy(args: &Args, agent: &ureq::Agent, tag: &str) -> Result<(), Error> {
+    fs::create_dir_all(&args.root)?;
+    let release = http::release(agent, &http::release_url(tag))?;
     let published = mirror(
         &release,
         &args.root,
-        |url, size, path| http::download(&agent, url, size, path),
-        |url| http::read_text(&agent, url),
+        |url, size, path| http::download(agent, url, size, path),
+        |url| http::read_text(agent, url),
     )?;
     if let Some(tag) = published {
         log(&format!("published {tag}"));
@@ -131,13 +168,28 @@ fn run(args: &Args) -> Result<(), Error> {
     for tag in prune(&args.root, KEEP)? {
         log(&format!("removed {tag}"));
     }
-    // Checked until it passes once: the ETag is remembered only after that, so a failed run
-    // (sync or check) tries again.
-    http::warm(&agent, &args.public, &args.root, &plan(&release)?.tag)?;
-    if let Some(etag) = etag {
-        fs::write(args.state.join("latest.etag"), etag)?;
-    }
-    Ok(())
+    http::warm(agent, &args.public, &args.root, tag)
+}
+
+/// Keeps looking for releases, and serves the open apps at `address`.
+fn watch(args: &Args, agent: &ureq::Agent, address: SocketAddr) -> Result<(), Error> {
+    let listener = TcpListener::bind(address)
+        .map_err(|error| Error::new(format!("Cannot listen on {address}: {error}")))?;
+    let live = Arc::new(Live::default());
+    let served = live.clone();
+    thread::spawn(move || live::serve(&listener, &served));
+    log(&format!("listening on {address}"));
+    keep_looking(&live, PACE, || {
+        let mut latest = None;
+        let looked = run(args, agent, |tag| {
+            live.announce(tag);
+            latest = Some(tag.to_owned());
+        });
+        if let Err(error) = looked {
+            eprintln!("error: {error}");
+        }
+        latest
+    })
 }
 
 fn main() -> ExitCode {
@@ -152,7 +204,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(&args) {
+    let agent = http::agent();
+    let result = match args.live {
+        Some(address) => watch(&args, &agent, address),
+        None => run(&args, &agent, |_| ()),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
@@ -214,6 +271,10 @@ pub(crate) mod tests {
         assert_eq!(args.root, Path::new("/r"));
         assert_eq!(args.state, Path::new("/s"));
         assert_eq!(args.public, "https://example.com/f");
+        assert_eq!(args.live, None);
+        let args = parse(&["--live", "127.0.0.1:3350"]).unwrap().unwrap();
+        assert_eq!(args.live, Some(([127, 0, 0, 1], 3350).into()));
+        assert!(parse(&["--live", "3350"]).is_err());
         assert!(parse(&["--help"]).unwrap().is_none());
         assert!(parse(&["--root"]).is_err());
         assert!(parse(&["--rooot", "/r"]).is_err());

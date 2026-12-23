@@ -1,6 +1,6 @@
-//! Everything that goes over the network: the latest release from GitHub's API, the files in
-//! parallel byte ranges, and the check of each published file through the public address.
-//! Only anonymous GET requests to public addresses; no credentials anywhere.
+//! Everything fetched over the network: which release is the latest, what GitHub's API says
+//! about it, the files in parallel byte ranges, and the check of each published file through
+//! the public address. Only anonymous requests to public addresses; no credentials anywhere.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -16,13 +16,19 @@ use ureq::Agent;
 use ureq::http::Response;
 
 use crate::publish::sha256_file;
-use crate::release::REPOSITORY;
+use crate::release::{REPOSITORY, tag_key};
 use crate::{Error, log};
 
-/// The release GitHub marks latest.
+/// The page that redirects to the release GitHub marks latest.
 pub fn latest_url() -> String {
-    format!("https://api.github.com/repos/{REPOSITORY}/releases/latest")
+    format!("https://github.com/{REPOSITORY}/releases/latest")
 }
+
+/// What GitHub's API says about one release.
+pub fn release_url(tag: &str) -> String {
+    format!("https://api.github.com/repos/{REPOSITORY}/releases/tags/{tag}")
+}
+
 /// Files are fetched in parts of this size, several at once: GitHub's release CDN is slow per
 /// connection.
 pub const PART: u64 = 4 * 1024 * 1024;
@@ -68,34 +74,40 @@ fn read_limited(response: &mut Response<ureq::Body>, limit: u64) -> io::Result<V
     Ok(bytes)
 }
 
-/// The latest release and its ETag, or `None` when it hasn't changed since the ETag kept in
-/// `state` (GitHub doesn't count those answers against the anonymous rate limit).
-pub fn latest(
-    agent: &Agent,
-    url: &str,
-    state: &Path,
-) -> Result<Option<(Value, Option<String>)>, Error> {
-    let mut request = agent
+/// The tag of the release GitHub marks latest, read from where its page redirects to. Not from
+/// the API: that allows 60 anonymous requests an hour from one network and counts unchanged
+/// (304) answers too, and the apps in the same house share them.
+pub fn latest_tag(agent: &Agent, url: &str) -> Result<String, Error> {
+    let response = agent.head(url).config().max_redirects(0).build().call()?;
+    header(&response, "Location")
+        .and_then(|page| page.rsplit_once("/releases/tag/"))
+        .map(|(_, tag)| tag.to_owned())
+        .filter(|tag| tag_key(tag).is_some())
+        .ok_or_else(|| {
+            Error::new(format!(
+                "GitHub answered {} without naming the latest release.",
+                response.status().as_u16()
+            ))
+        })
+}
+
+/// What GitHub's API says about the release at `url`.
+pub fn release(agent: &Agent, url: &str) -> Result<Value, Error> {
+    let mut response = agent
         .get(url)
         .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    let etag_path = state.join("latest.etag");
-    if etag_path.exists() {
-        request = request.header("If-None-Match", fs::read_to_string(&etag_path)?.trim());
-    }
-    let mut response = request.call()?;
-    let status = response.status().as_u16();
-    if status == 304 {
-        return Ok(None);
-    }
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .call()?;
     if !response.status().is_success() {
         return Err(Error::new(format!(
-            "GitHub answered {status} for the latest release."
+            "GitHub answered {} for the latest release.",
+            response.status().as_u16()
         )));
     }
-    let etag = header(&response, "ETag").map(str::to_owned);
-    let release = serde_json::from_slice(&read_limited(&mut response, JSON_LIMIT)?)?;
-    Ok(Some((release, etag)))
+    Ok(serde_json::from_slice(&read_limited(
+        &mut response,
+        JSON_LIMIT,
+    )?)?)
 }
 
 /// A small text file, such as the checksums.
@@ -409,28 +421,37 @@ mod tests {
     }
 
     #[test]
-    fn an_unchanged_latest_release_is_not_read_again() {
-        let url = serve(
-            |request| match request.headers.get("if-none-match").map(String::as_str) {
-                Some("\"seen\"") => (304, vec![], vec![]),
-                _ => (
-                    200,
-                    vec![("ETag".to_owned(), "\"seen\"".to_owned())],
-                    br#"{"tag_name": "v0.1.0-build.9"}"#.to_vec(),
-                ),
-            },
-        );
-        let state = TestDir::new();
-        let (release, etag) = latest(&agent(), &url, state.path()).unwrap().unwrap();
-        assert_eq!(release["tag_name"], "v0.1.0-build.9");
-        assert_eq!(etag.as_deref(), Some("\"seen\""));
-        fs::write(state.path().join("latest.etag"), "\"seen\"\n").unwrap();
-        assert!(latest(&agent(), &url, state.path()).unwrap().is_none());
+    fn the_latest_tag_is_where_the_release_page_redirects_to() {
+        let to = |location: &'static str| {
+            serve(move |_| {
+                (
+                    302,
+                    vec![("Location".to_owned(), location.to_owned())],
+                    vec![],
+                )
+            })
+        };
+        let tagged = to("https://github.com/o/r/releases/tag/v0.1.0-build.9");
+        assert_eq!(latest_tag(&agent(), &tagged).unwrap(), "v0.1.0-build.9");
+        // No release yet, a tag of another shape, and a page that doesn't redirect.
+        for url in [
+            to("https://github.com/o/r/releases"),
+            to("https://github.com/o/r/releases/tag/v9/../../x"),
+            serve(|_| (429, vec![], vec![])),
+        ] {
+            let error = latest_tag(&agent(), &url).unwrap_err().to_string();
+            assert!(error.contains("without naming the latest"), "{error}");
+        }
+    }
 
+    #[test]
+    fn a_release_is_read_from_the_api_and_a_refusal_is_an_error() {
+        let url = serve(|_| (200, vec![], br#"{"tag_name": "v0.1.0-build.9"}"#.to_vec()));
+        let read = release(&agent(), &url).unwrap();
+        assert_eq!(read["tag_name"], "v0.1.0-build.9");
         let failing = serve(|_| (403, vec![], b"rate limited".to_vec()));
-        let error = latest(&agent(), &failing, state.path()).unwrap_err();
         assert_eq!(
-            error.to_string(),
+            release(&agent(), &failing).unwrap_err().to_string(),
             "GitHub answered 403 for the latest release."
         );
     }

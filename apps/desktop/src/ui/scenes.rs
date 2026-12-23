@@ -411,6 +411,7 @@ pub const SCENES: &[Scene] = &[
     ("update-download-failed", update_download_failed),
     ("update-install-failed", update_install_failed),
     ("update-settings", update_settings),
+    ("update-settings-first-check", update_settings_first_check),
     ("update-settings-changelog", update_settings_changelog),
     ("update-settings-downloading", update_settings_downloading),
     ("update-check-failed", update_check_failed),
@@ -6279,6 +6280,12 @@ fn update_settings_downloading(s: &mut App) {
     with_update(s, downloading());
     s.updater.auto_download = false;
     s.updater.dismissed = true;
+}
+
+/// Just launched, before the first check.
+fn update_settings_first_check(s: &mut App) {
+    settings_at(s, SettingsPage::Updates);
+    s.updater = updater::Updater::new(Some(RUNNING), Ok(updater::Package::MacApp), true);
 }
 
 /// A failed check stays on the Settings page; nothing pops up.

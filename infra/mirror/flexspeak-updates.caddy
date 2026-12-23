@@ -1,6 +1,6 @@
 # Flexspeak update mirror. Runbook: /srv/flexspeak-updates/OPERATIONS.md
-# Static and read-only: release files copied by flexspeak-mirror.timer. The app checks every
-# file against GitHub's checksums, so this site can fail an update but never change one.
+# Release files copied by flexspeak-mirror.service, and its word of new ones. The app checks
+# the release and every file against GitHub, so this site can fail an update but never change one.
 # Cloudflare-proxied and origin-locked; the cloudflare_only snippet is in /etc/caddy/Caddyfile.
 http://updates.zirkumflex.io {
 	import security_access_log
@@ -36,6 +36,13 @@ updates.zirkumflex.io {
 			}
 			root * /srv/flexspeak-updates/public
 			file_server
+		}
+
+		# Open apps wait on the first to hear of a release; the release workflow posts to the
+		# second when there is one. Event streams are passed on as they come, unbuffered.
+		@live path /flexspeak/live /flexspeak/released
+		handle @live {
+			reverse_proxy 127.0.0.1:3350
 		}
 
 		header Cache-Control "no-store"
