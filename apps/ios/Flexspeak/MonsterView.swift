@@ -94,9 +94,14 @@ struct MonsterView: View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Signed in").font(.caption).foregroundStyle(Palette.faint)
-                Text(monster.email).font(.footnote).foregroundStyle(Palette.muted).lineLimit(1)
+                Text(monster.username).font(.footnote).foregroundStyle(Palette.muted).lineLimit(1)
             }
             Spacer()
+            Button(monster.needsName ? "Choose Username" : "Change Username") {
+                monster.send(["type": "rename"])
+            }
+            .buttonStyle(Toned())
+            .disabled(monster.username.isEmpty)
             Button("Sign Out") { monster.send(["type": "signOut"]) }
                 .buttonStyle(Toned(tone: .danger))
         }

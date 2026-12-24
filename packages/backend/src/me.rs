@@ -1,7 +1,7 @@
 //! Sessions, and the signed-in account.
 
 use axum::{extract::FromRequestParts, http::StatusCode, http::request::Parts};
-use flexspeak_api::{LinkedIdentity, Me, UpdateMe};
+use flexspeak_api::{LinkedIdentity, Me, UpdateMe, username};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
@@ -76,7 +76,7 @@ pub fn new_session(conn: &Connection, user: i64, now: i64) -> rusqlite::Result<S
 
 pub fn load_me(conn: &Connection, user: i64) -> rusqlite::Result<Me> {
     let mut me = conn.query_row(
-        "SELECT id, name, email, hidden, imported FROM users WHERE id = ?1",
+        "SELECT id, name, email, hidden, imported, named FROM users WHERE id = ?1",
         [user],
         |row| {
             Ok(Me {
@@ -85,6 +85,7 @@ pub fn load_me(conn: &Connection, user: i64) -> rusqlite::Result<Me> {
                 email: row.get(2)?,
                 hidden: row.get(3)?,
                 imported: row.get(4)?,
+                needs_name: !row.get::<_, bool>(5)?,
                 identities: Vec::new(),
             })
         },
@@ -108,33 +109,38 @@ pub async fn get_me(State(state): State<AppState>, caller: Caller) -> ApiResult<
     Ok(Json(load_me(&state.db(), caller.user)?))
 }
 
-/// The longest name the leaderboard shows, in characters.
-const NAME_MAX: usize = 32;
+/// Whether another account than `user` has this username, in any capitals.
+fn name_taken(conn: &Connection, user: i64, name: &str) -> rusqlite::Result<bool> {
+    // Compared here, as SQLite's lower() only knows ASCII.
+    let name = name.to_lowercase();
+    let mut stmt = conn.prepare("SELECT name FROM users WHERE id <> ?1")?;
+    let mut rows = stmt.query([user])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(0)?.to_lowercase() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 pub async fn update_me(
     State(state): State<AppState>,
     caller: Caller,
     Body(update): Body<UpdateMe>,
 ) -> ApiResult<Json<Me>> {
-    let name = match update.name {
-        Some(name) => {
-            let name = name.trim().to_string();
-            if name.is_empty() || name.chars().count() > NAME_MAX {
-                return Err(ApiError::invalid(format!(
-                    "A name is 1 to {NAME_MAX} characters."
-                )));
-            }
-            if name.chars().any(char::is_control) {
-                return Err(ApiError::invalid("A name can't hold control characters."));
-            }
-            Some(name)
-        }
+    let name = match &update.name {
+        Some(name) => Some(username(name).map_err(ApiError::invalid)?),
         None => None,
     };
     let db = state.db();
     if let Some(name) = name {
+        if name_taken(&db, caller.user, name)? {
+            return Err(ApiError::taken(
+                "Someone else has that username. Try another.",
+            ));
+        }
         db.execute(
-            "UPDATE users SET name = ?1 WHERE id = ?2",
+            "UPDATE users SET name = ?1, named = 1 WHERE id = ?2",
             params![name, caller.user],
         )?;
     }

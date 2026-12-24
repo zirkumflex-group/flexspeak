@@ -19,7 +19,9 @@ async fn signing_in_with_a_code_makes_an_account() {
     assert_eq!(finished.status, StatusCode::OK, "{:?}", finished.body);
     assert_eq!(finished.body["next"], "signed_in");
     let me = &finished.body["me"];
-    assert_eq!(me["name"], "sam");
+    // Others see the name, so it has nothing of the address in it.
+    assert_eq!(me["name"], format!("User {}", me["id"]));
+    assert_eq!(me["needs_name"], true);
     assert_eq!(me["email"], "sam@example.com");
     assert_eq!(me["hidden"], false);
     assert_eq!(me["imported"], false);
@@ -249,6 +251,7 @@ async fn names_and_hiding_can_change() {
         .await;
     assert_eq!(patched.status, StatusCode::OK);
     assert_eq!(patched.body["name"], "Sam M");
+    assert_eq!(patched.body["needs_name"], false);
     assert_eq!(patched.body["hidden"], false);
     let hidden = server
         .send(
@@ -261,7 +264,7 @@ async fn names_and_hiding_can_change() {
         .await;
     assert_eq!(hidden.body["name"], "Sam M");
     assert_eq!(hidden.body["hidden"], true);
-    for bad in ["", "   ", &"x".repeat(33)] {
+    for bad in ["", "   ", &"x".repeat(33), "sam@example.com", "a\nb"] {
         let refused = server
             .send(
                 Method::PATCH,
@@ -273,6 +276,32 @@ async fn names_and_hiding_can_change() {
             .await;
         assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{bad:?}");
     }
+}
+
+#[tokio::test]
+async fn a_username_belongs_to_one_account() {
+    let server = Server::new(false);
+    let (sam, _) = server.sign_in("sam@example.com").await;
+    server.clock.advance(61);
+    let (kim, kim_id) = server.sign_in("kim@example.com").await;
+    let call = async |session: &str, name: &str| {
+        let body = json!({ "name": name });
+        server
+            .send(Method::PATCH, "/v1/me", Some(session), None, Some(body))
+            .await
+    };
+    assert_eq!(call(&sam, "Jörg").await.status, StatusCode::OK);
+    for taken in ["Jörg", " JÖRG "] {
+        let refused = call(&kim, taken).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{taken:?}");
+        assert_eq!(refused.error(), "taken");
+    }
+    let me = server.get("/v1/me", &kim).await;
+    assert_eq!(me.body["name"], format!("User {kim_id}"));
+    // Its own, in other capitals, isn't taken; and one given up is free again.
+    assert_eq!(call(&sam, "jörg").await.status, StatusCode::OK);
+    assert_eq!(call(&sam, "Sam").await.status, StatusCode::OK);
+    assert_eq!(call(&kim, "Jörg").await.status, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -499,7 +528,10 @@ async fn the_leaderboard_ranks_collections_and_leaves_out_hidden_people() {
     assert_eq!(order, [*ann_id, *cat_id, *bob_id]);
     let you: Vec<bool> = rows.iter().map(|r| r["you"].as_bool().unwrap()).collect();
     assert_eq!(you, [false, false, true]);
-    assert_eq!(rows[0]["name"], "ann");
+    assert_eq!(rows[0]["name"], format!("User {ann_id}"));
+    // Nor does an address get out any other way, to anyone.
+    assert!(!board.body.to_string().contains("ann"));
+    assert!(!board.body.to_string().contains('@'));
     assert_eq!(rows[2]["standing"]["flavours"], 1);
 
     // Every standing matches the person's own cans.
@@ -568,7 +600,7 @@ async fn another_persons_collection() {
     assert_eq!(board.status, StatusCode::OK);
     assert_eq!(
         board.body,
-        json!({ "user": sam_id, "name": "sam", "cans": [first, third] })
+        json!({ "user": sam_id, "name": format!("User {sam_id}"), "cans": [first, third] })
     );
     assert_eq!(
         server.get("/v1/users/9999/cans", &kim).await.status,

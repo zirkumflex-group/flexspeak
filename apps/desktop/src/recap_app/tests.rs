@@ -350,6 +350,7 @@ fn signing_in_from_settings_takes_the_cans_on_this_computer_along() {
     let me = monster::api::Me {
         id: 1,
         name: "me".into(),
+        needs_name: false,
         email: "me@example.com".into(),
         hidden: false,
         imported: false,

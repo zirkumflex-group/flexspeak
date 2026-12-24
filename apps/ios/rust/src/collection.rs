@@ -215,6 +215,9 @@ impl Page {
             "passkeySignIn" => tracker.act(Action::PasskeySignIn),
             "openPasskey" => tracker.act(Action::OpenPasskey),
             "cancelPasskey" => tracker.act(Action::CancelPasskey),
+            "rename" => tracker.act(Action::Rename),
+            "saveName" => tracker.act(Action::SaveName(text("name"))),
+            "keepName" => tracker.act(Action::KeepName),
             "link" => tracker.act(Action::Link(command["index"].as_u64().unwrap_or(0) as usize)),
             "linkAll" => tracker.act(Action::LinkAll),
             "enter" => tracker.act(Action::Enter),
@@ -386,6 +389,13 @@ impl Page {
                 };
                 reply(Answer::Hidden(hidden, server.update_me(&update).await));
             })),
+            Effect::Name(name) => drop(tokio::spawn(async move {
+                let update = backend_api::UpdateMe {
+                    name: Some(name),
+                    ..Default::default()
+                };
+                reply(Answer::Named(server.update_me(&update).await));
+            })),
             Effect::DeleteAccount => drop(tokio::spawn(async move {
                 reply(Answer::Deleted(server.delete_me().await));
             })),
@@ -452,7 +462,7 @@ impl Page {
             "gate": t.gate.as_ref().map(gate),
             "problem": t.gate_problem,
             "me": t.me.as_ref().map(|me| json!({
-                "id": me.id, "name": me.name, "email": me.email,
+                "id": me.id, "name": me.name, "needsName": me.needs_name,
             })),
             "hidden": t.hidden,
             "notice": t.notice.as_ref().map(|notice| match notice {
@@ -529,6 +539,7 @@ fn gate(gate: &Gate) -> Value {
             },
             "waiting": waiting,
         }),
+        Gate::Name { asked } => json!({ "step": "username", "asked": asked }),
         Gate::Identity(found) => json!({
             "step": "identity",
             "identities": found.iter().map(|identity| json!({

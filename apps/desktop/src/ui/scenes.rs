@@ -185,6 +185,14 @@ pub const SCENES: &[Scene] = &[
         "account-sign-in-passkey-existing",
         account_sign_in_passkey_existing,
     ),
+    ("account-sign-in-username", account_sign_in_username),
+    (
+        "account-sign-in-username-taken",
+        account_sign_in_username_taken,
+    ),
+    ("account-username", account_username),
+    ("account-unnamed", account_unnamed),
+    ("monster-leaderboard-unnamed", monster_leaderboard_unnamed),
     ("account-sign-in-identity", account_sign_in_identity),
     (
         "account-sign-in-identity-linked",
@@ -3625,6 +3633,7 @@ fn scene_me() -> crate::monster::api::Me {
     crate::monster::api::Me {
         id: 1,
         name: "Sam".into(),
+        needs_name: false,
         email: SCENE_EMAIL.into(),
         hidden: false,
         imported: true,
@@ -3898,6 +3907,47 @@ fn identity_step(s: &mut App, linked: bool) {
     s.monster.session = Some("scene".into());
     s.monster.me = Some(scene_me());
     s.monster.found = vec![own_identity(false)];
+}
+
+/// Signed in to an account nobody picked a username for.
+fn unnamed(s: &mut App) {
+    if let Some(me) = &mut s.monster.me {
+        me.name = "User 12".into();
+        me.needs_name = true;
+    }
+}
+
+/// A new account, with the nickname to start from.
+fn account_sign_in_username(s: &mut App) {
+    identity_step(s, false);
+    unnamed(s);
+    s.monster.gate = Some(crate::monster::Gate::Name { asked: false });
+    s.ui.monster_name.text = "Sam".into();
+}
+
+fn account_sign_in_username_taken(s: &mut App) {
+    account_sign_in_username(s);
+    s.monster.gate_problem = Some("Someone else has that username. Try another.".into());
+}
+
+/// Another username, asked for from the account.
+fn account_username(s: &mut App) {
+    account_signed_in(s);
+    s.monster.gate = Some(crate::monster::Gate::Name { asked: true });
+    s.ui.monster_name.text = "Sam".into();
+}
+
+fn account_unnamed(s: &mut App) {
+    account_signed_in(s);
+    unnamed(s);
+}
+
+fn monster_leaderboard_unnamed(s: &mut App) {
+    monster_leaderboard(s);
+    unnamed(s);
+    if let Some(you) = s.monster.people.iter_mut().find(|person| person.you) {
+        you.name = "User 12".into();
+    }
 }
 
 fn account_sign_in_identity(s: &mut App) {
@@ -9983,6 +10033,7 @@ mod tests {
                 Ok(api::Me {
                     id: 1,
                     name: "Sam".into(),
+                    needs_name: false,
                     email: SCENE_EMAIL.into(),
                     hidden: false,
                     imported: true,
@@ -10274,6 +10325,41 @@ mod tests {
         assert!(rt.state.monster.reveal.is_none());
         assert_eq!(rt.state.monster.query, "khaotic");
         assert!(rt.find("monster-flavour-khaotic").is_some());
+    }
+
+    #[test]
+    fn a_username_is_picked_from_the_leaderboard_or_the_account() {
+        use crate::monster::{Answer, Effect, Gate, api};
+        let mut rt = runtime(monster_leaderboard_unnamed, (1100.0, 900.0));
+        rt.state.nickname = "Robin".into();
+        settle(&mut rt);
+        click(&mut rt, "monster-choose-name");
+        settle(&mut rt);
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Account));
+        assert_eq!(rt.state.monster.gate, Some(Gate::Name { asked: true }));
+        assert_eq!(
+            rt.state.ui.monster_name.text, "Robin",
+            "the nickname, to start"
+        );
+        rt.state.monster.sent.clear();
+        click(&mut rt, "monster-save-name");
+        assert_eq!(rt.state.monster.sent, [Effect::Name("Robin".into())]);
+        deliver(
+            &mut rt,
+            crate::Message::MonsterAnswer(Answer::Named(Ok(api::Me {
+                name: "Robin".into(),
+                ..scene_me()
+            }))),
+        );
+        settle(&mut rt);
+        assert_eq!(rt.state.monster.gate, None);
+        // From then on it starts with the username there is.
+        rt.state.nickname = "Other".into();
+        click(&mut rt, "account-username");
+        settle(&mut rt);
+        assert_eq!(rt.state.ui.monster_name.text, "Robin");
+        click(&mut rt, "monster-keep-name");
+        assert_eq!(rt.state.monster.gate, None);
     }
 
     #[test]

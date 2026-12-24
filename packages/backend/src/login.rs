@@ -163,19 +163,19 @@ fn find_or_create_user(conn: &Connection, email: &str, now: i64) -> rusqlite::Re
     {
         return Ok(id);
     }
-    let local = email.split('@').next().unwrap_or(email);
-    let name: String = local.chars().take(32).collect();
     conn.execute(
-        "INSERT INTO users (email, name, created_at, roll_key, handle) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO users (email, name, created_at, roll_key, handle) VALUES (?1, '', ?2, ?3, ?4)",
         params![
             email,
-            name,
             now,
             secret::random::<32>().to_vec(),
             Uuid::new_v4().to_string()
         ],
     )?;
-    Ok(conn.last_insert_rowid())
+    let id = conn.last_insert_rowid();
+    // Others see the name, so it says nothing of the address. The app asks for a real one.
+    conn.execute("UPDATE users SET name = 'User ' || id WHERE id = ?1", [id])?;
+    Ok(id)
 }
 
 pub async fn with_passkey(

@@ -49,6 +49,8 @@ struct Gate: Decodable, Equatable {
     var resent: Bool?
     var kind: String?
     var waiting: Bool?
+    /// The username step was opened from the account, not by signing in.
+    var asked: Bool?
     var identities: [Identity]?
 }
 
@@ -105,7 +107,7 @@ private struct MonsterWire: Decodable {
     struct Account: Decodable, Equatable {
         let id: Int
         let name: String
-        let email: String
+        let needsName: Bool
     }
 
     struct Notice: Decodable, Equatable {
@@ -160,7 +162,9 @@ final class Monster {
     var adding = false
     var gate: Gate?
     var problem: String?
-    var email = ""
+    /// What others see of the account. Nobody picked it yet while `needsName`.
+    var username = ""
+    var needsName = false
     var hidden = false
     var addFailure: String?
     var ranking = "collection"
@@ -314,7 +318,8 @@ final class Monster {
             adding = event.adding ?? false
             gate = event.gate
             problem = event.problem
-            email = event.me?.email ?? ""
+            username = event.me?.name ?? ""
+            needsName = event.me?.needsName ?? false
             hidden = event.hidden ?? false
             ranking = event.ranking ?? "collection"
             people = event.people ?? []

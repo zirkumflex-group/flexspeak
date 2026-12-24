@@ -327,7 +327,7 @@ This replaces everything on the server with the backup. Anything that happened a
 
 For each account, the server stores:
 
-- the email address, and a display name the person can change;
+- the email address, which no other user is shown, and a username, which they are. It is `User` and a number until the person picks one;
 - passkeys: their public key and when they were made and last used (no secrets: the private part of a passkey never leaves the person's device);
 - linked TeamSpeak identities: their ID and public key, never a private key;
 - the person's collection;

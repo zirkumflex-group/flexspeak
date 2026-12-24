@@ -49,15 +49,22 @@ fn account(s: &App, t: &Theme, k: &Kit) -> Section {
         let form = monster::sign_in(s, t, k, gate, false);
         return section(false, vec![item("", "", form)]);
     }
-    let email = s.monster.me.as_ref().map(|me| me.email.clone());
+    let me = s.monster.me.as_ref();
+    let needs_name = me.is_some_and(|me| me.needs_name);
+    // The address only in part: the window may be on someone's stream.
+    let about: Vec<String> = me
+        .map(|me| monster::masked(&me.email))
+        .into_iter()
+        .chain(monster::sync_status(s))
+        .collect();
     let mut rows: Vec<Row> = vec![item(
         "Signed in",
         "sign out log out logout email sync",
         form_row(
             t,
             // The server hasn't said whose it is yet.
-            email.unwrap_or_else(|| "Signed in".into()),
-            monster::sync_status(s).as_deref(),
+            me.map_or_else(|| "Signed in".into(), |me| me.name.clone()),
+            Some(about.join(" · ").as_str()).filter(|about| !about.is_empty()),
             button(
                 t,
                 "account-sign-out",
@@ -68,6 +75,31 @@ fn account(s: &App, t: &Theme, k: &Kit) -> Section {
             ),
         ),
     )];
+    rows.push(item(
+        "Username",
+        "username display name rename change leaderboard",
+        form_row(
+            t,
+            "Username",
+            Some(if needs_name {
+                "You haven't picked one, so others see a made-up name."
+            } else {
+                "What others see on the leaderboard."
+            }),
+            button(
+                t,
+                "account-username",
+                if needs_name {
+                    "Choose Username"
+                } else {
+                    "Change Username"
+                },
+                Some(&icons::PENCIL),
+                Variant::Secondary,
+                me.is_some().then_some(Message::Monster(Action::Rename)),
+            ),
+        ),
+    ));
     rows.push(item(
         "TeamSpeak identities",
         "link identity identities teamspeak collection",

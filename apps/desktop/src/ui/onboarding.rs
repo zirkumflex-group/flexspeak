@@ -253,11 +253,11 @@ fn signed_in(s: &App) -> bool {
 fn account(s: &App, t: &Theme, k: &Kit) -> El {
     let mut step = col().w_full().gap(16.0);
     if signed_in(s) {
-        let email = s
+        let name = s
             .monster
             .me
             .as_ref()
-            .map_or_else(String::new, |me| me.email.clone());
+            .map_or_else(String::new, |me| me.name.clone());
         return step.child(
             card(t).key("setup-signed-in").max_w(460.0).child(
                 row()
@@ -271,7 +271,7 @@ fn account(s: &App, t: &Theme, k: &Kit) -> El {
                             .min_w(0.0)
                             .gap(2.0)
                             .child(text("You're signed in").font(ty::BODY_STRONG).color(t.text))
-                            .child(faint(t, email).truncate_fade()),
+                            .child(faint(t, name).truncate_fade()),
                     ),
             ),
         );

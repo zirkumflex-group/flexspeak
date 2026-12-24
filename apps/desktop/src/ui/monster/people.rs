@@ -186,6 +186,29 @@ pub fn leaderboard(s: &App, t: &Theme) -> Vec<El> {
     if let Some(problem) = &tracker.people_problem {
         parts.push(error_text(t, problem.clone()).key("monster-leaderboard-problem"));
     }
+    if let Some(me) = tracker
+        .me
+        .as_ref()
+        .filter(|me| me.needs_name && !tracker.hidden)
+    {
+        parts.push(
+            row()
+                .key("monster-needs-name")
+                .w_full()
+                .gap(size::GAP * 2.0)
+                .center_y()
+                .flex_wrap()
+                .child(muted(t, format!("Others see you as {}.", me.name)).grow(1.0))
+                .child(button(
+                    t,
+                    "monster-choose-name",
+                    "Choose Username",
+                    None,
+                    Variant::Secondary,
+                    Some(Message::Monster(crate::monster::Action::Rename)),
+                )),
+        );
+    }
     parts.push(privacy(t, tracker.hidden));
     parts
 }

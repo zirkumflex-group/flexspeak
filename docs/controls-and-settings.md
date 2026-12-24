@@ -222,7 +222,9 @@ Appearance applies and saves immediately. It is stored as an optional `appearanc
 
 ## Account and privacy
 
-**Settings → Account** signs you in and out, links TeamSpeak identities and deletes the account. The Monster page leads there while you are signed out. Builds without a backend don't have the page.
+**Settings → Account** signs you in and out, changes your username, links TeamSpeak identities and deletes the account. The Monster page leads there while you are signed out. Builds without a backend don't have the page.
+
+Others only ever see your username, on the leaderboard and over your collection, never your email address. A new account picks one while signing in, starting from your nickname. Until you do, it is `User` and a number. Two accounts can't have the same one.
 
 Under **Privacy** are two switches, both preset to on: **Usage data** (statistics for a recap) and **Crash and problem reports**. Nothing is counted or sent before you press OK on the card about them, or switch one on yourself; what they hold is in the [README](../README.md#usage-data-and-problem-reports).
 
