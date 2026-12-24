@@ -35,10 +35,13 @@ pub const REPOSITORY: &str = "zirkumflex-group/flexspeak";
 /// these only matter while it can't be reached.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// The checks after one that didn't find the release the mirror named: GitHub may take a moment
-/// to show it everywhere. After the last, it waits for the regular check.
-const LOOK_AGAIN: [Duration; 4] = [
+/// to show it everywhere, now and then more than three. After the last, it waits for the regular
+/// check.
+const LOOK_AGAIN: [Duration; 6] = [
     Duration::from_secs(10),
+    Duration::from_secs(20),
     Duration::from_secs(30),
+    Duration::from_secs(60),
     Duration::from_secs(2 * 60),
     Duration::from_secs(10 * 60),
 ];
@@ -827,6 +830,16 @@ fn mirror_client() -> Result<reqwest::Client, String> {
 
 /// A client that gives up on a connection after `connect`, and on the next bytes after `read`.
 fn client_with(connect: Duration, read: Duration) -> Result<reqwest::Client, String> {
+    finished(client_builder(connect, read))
+}
+
+fn finished(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, String> {
+    builder
+        .build()
+        .map_err(|error| format!("Cannot start an HTTPS client: {error}"))
+}
+
+fn client_builder(connect: Duration, read: Duration) -> reqwest::ClientBuilder {
     // reqwest is built without a default provider so TLS uses ring, which needs no C toolchain
     // beyond the one Rust already has. Installing twice is harmless. rustls 0.23.48 marks
     // ring's provider deprecated, as ring has no post-quantum key exchange.
@@ -836,8 +849,6 @@ fn client_with(connect: Duration, read: Duration) -> Result<reqwest::Client, Str
         .user_agent(concat!("Flexspeak/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(connect)
         .read_timeout(read)
-        .build()
-        .map_err(|error| format!("Cannot start an HTTPS client: {error}"))
 }
 
 fn describe(error: reqwest::Error) -> String {
@@ -853,13 +864,125 @@ fn describe(error: reqwest::Error) -> String {
 
 /// Asks GitHub for the latest release and whether this copy already downloaded it.
 pub async fn check(running: Build, package: Package) -> Result<Option<Found>, String> {
-    check_at(
+    check_either(
         &format!("https://api.github.com/repos/{REPOSITORY}/releases/latest"),
+        &format!("https://github.com/{REPOSITORY}/releases"),
         running,
         package,
         &updates_dir()?,
     )
     .await
+}
+
+/// GitHub's API allows 60 anonymous requests an hour from one network, which everyone and
+/// everything in the house shares.
+const LIMITED: &str =
+    "GitHub is limiting update checks from this network. Flexspeak tries again later.";
+
+/// Asks GitHub's API at `api`, and its website at `site` once the API allows no more requests.
+async fn check_either(
+    api: &str,
+    site: &str,
+    running: Build,
+    package: Package,
+    cache: &Path,
+) -> Result<Option<Found>, String> {
+    match check_at(api, running, package, cache).await {
+        Err(limited) if limited == LIMITED => {
+            tracing::info!(target: "flexspeak::update", "GitHub's API is limited here, asking its website");
+            let latest = latest_on(site, running, package.asset()).await;
+            let latest = latest.map_err(|error| {
+                tracing::info!(target: "flexspeak::update", error, "its website didn't help");
+                limited
+            })?;
+            Ok(latest.map(|release| known(release, package, cache)))
+        }
+        answer => answer,
+    }
+}
+
+/// The latest release as [`select`] has it, from the website's release pages at `site`: where
+/// `latest` leads, and that release's checksums. They have no digest from the API to compare
+/// with, and no notes; Settings shows those once the build runs.
+async fn latest_on(
+    site: &str,
+    running: Build,
+    asset_name: &str,
+) -> Result<Option<Release>, String> {
+    let (connect, read) = (Duration::from_secs(15), Duration::from_secs(30));
+    let latest =
+        finished(client_builder(connect, read).redirect(reqwest::redirect::Policy::none()))?
+            .head(format!("{site}/latest"))
+            .send()
+            .await
+            .map_err(describe)?;
+    let tag = latest
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|page| page.to_str().ok()?.rsplit_once("/releases/tag/"))
+        .and_then(|(_, tag)| Some((tag.to_owned(), Build::parse_tag(tag)?)));
+    let Some((tag, build)) = tag else {
+        return Err(format!(
+            "GitHub answered {} without naming the latest release.",
+            latest.status()
+        ));
+    };
+    if build <= running {
+        return Ok(None);
+    }
+    let client = client()?;
+    let checksums_url = format!("{site}/download/{tag}/{CHECKSUMS}");
+    let sums = client
+        .get(&checksums_url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(describe)?
+        .text()
+        .await
+        .map_err(describe)?;
+    // Not built for this platform, as in `select`.
+    if !sums.lines().any(|line| line.ends_with(asset_name)) {
+        return Ok(None);
+    }
+    checksum_for(&sums, asset_name)?;
+    let url = format!("{site}/download/{tag}/{asset_name}");
+    let file = client
+        .head(&url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(describe)?;
+    let size = file
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|size| size.to_str().ok()?.parse().ok());
+    Ok(Some(Release {
+        asset: Asset {
+            name: asset_name.to_owned(),
+            url,
+            // Unknown is 0: the file then comes in one piece.
+            size: size.unwrap_or(0),
+            digest: None,
+            mirror: mirrored(&tag, asset_name),
+        },
+        tag,
+        build,
+        checksums_url,
+        notes: Box::default(),
+    }))
+}
+
+/// Where the update mirror has a release's file.
+fn mirrored(tag: &str, asset_name: &str) -> Option<String> {
+    mirror_base().map(|base| format!("{base}/{tag}/{asset_name}"))
+}
+
+/// `release`, and its download if this copy has it already. Other downloads go.
+fn known(release: Release, package: Package, cache: &Path) -> Found {
+    forget_other_downloads(cache, &release.tag);
+    let staged = staged(&cache.join(&release.tag), &release, package);
+    Found { release, staged }
 }
 
 async fn check_at(
@@ -884,10 +1007,7 @@ async fn check_at(
     }
     if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
     {
-        return Err(
-            "GitHub is limiting update checks from this network. Flexspeak tries again later."
-                .into(),
-        );
+        return Err(LIMITED.into());
     }
     if !status.is_success() {
         return Err(format!("GitHub answered {status}."));
@@ -896,17 +1016,14 @@ async fn check_at(
     let Some(mut release) = select(&body, running, package.asset())? else {
         return Ok(None);
     };
-    release.asset.mirror =
-        mirror_base().map(|base| format!("{base}/{}/{}", release.tag, release.asset.name));
+    release.asset.mirror = mirrored(&release.tag, &release.asset.name);
     if let Some(notes) = missed_notes(url, running, release.build)
         .await
         .filter(|notes| !notes.is_empty())
     {
         *release.notes = notes;
     }
-    forget_other_downloads(cache, &release.tag);
-    let staged = staged(&cache.join(&release.tag), &release, package);
-    Ok(Some(Found { release, staged }))
+    Ok(Some(known(release, package, cache)))
 }
 
 /// Where the mirror names the release that is out, unless it's turned off.
@@ -2786,6 +2903,134 @@ mod tests {
         assert!(!dir.join(format!("{WINDOWS_ZIP}.part")).exists());
         assert!(!dir.join(VERIFIED).exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Answers every request for a path with these exact bytes, or closes the connection.
+    fn serve_answers(answers: Vec<(&'static str, String)>) -> String {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let asked = first.rsplit_once(' ').unwrap_or_default().0;
+                if let Some((_, answer)) = answers.iter().find(|(line, _)| *line == asked) {
+                    let _ = stream.write_all(answer.as_bytes());
+                }
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn github_s_website_answers_once_its_api_allows_no_more_requests() {
+        let answer = |status: &str, headers: &str, body: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let limited = || answer("403 Forbidden", "", "rate limit exceeded");
+        let latest = |number: u64| {
+            let page = format!("https://github.com/o/r/releases/tag/v0.1.0-build.{number}");
+            answer("302 Found", &format!("Location: {page}\r\n"), "")
+        };
+        let check = |base: &str, package| {
+            block_on(check_either(
+                &format!("{base}/api"),
+                base,
+                RUNNING,
+                package,
+                &scratch("website"),
+            ))
+        };
+
+        assert_eq!(RUNNING.number, 6, "the paths below name the next build");
+        let base = serve_answers(vec![
+            ("GET /api", limited()),
+            ("HEAD /latest", latest(7)),
+            (
+                "GET /download/v0.1.0-build.7/SHA256SUMS.txt",
+                answer(
+                    "200 OK",
+                    "",
+                    &format!("{}  {WINDOWS_ZIP}\n", "a".repeat(64)),
+                ),
+            ),
+            (
+                "HEAD /download/v0.1.0-build.7/Flexspeak-windows-x64.zip",
+                "HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nConnection: close\r\n\r\n".into(),
+            ),
+        ]);
+        let found = check(&base, Package::WindowsExe).unwrap().unwrap();
+        assert_eq!(found.staged, None);
+        let release = found.release;
+        assert_eq!(
+            (release.tag.as_str(), release.build.number),
+            ("v0.1.0-build.7", 7)
+        );
+        let files = format!("{base}/download/v0.1.0-build.7");
+        assert_eq!(release.checksums_url, format!("{files}/{CHECKSUMS}"));
+        assert_eq!(release.asset.url, format!("{files}/{WINDOWS_ZIP}"));
+        assert_eq!((release.asset.size, release.asset.digest), (1234, None));
+        assert!(release.notes.is_empty());
+        assert_eq!(check(&base, Package::MacApp), Ok(None), "not built for it");
+
+        let base = serve_answers(vec![("GET /api", limited()), ("HEAD /latest", latest(6))]);
+        assert_eq!(check(&base, Package::WindowsExe), Ok(None), "up to date");
+
+        // The website may refuse too, or not answer. The API's limit is what to tell then.
+        for answers in [
+            vec![("GET /api", limited()), ("HEAD /latest", limited())],
+            vec![("GET /api", limited())],
+        ] {
+            let error = check(&serve_answers(answers), Package::WindowsExe).unwrap_err();
+            assert_eq!(error, LIMITED);
+        }
+
+        // Any other trouble with the API is not a reason to ask elsewhere.
+        let base = serve_answers(vec![
+            ("GET /api", answer("500 Internal Server Error", "", "")),
+            ("HEAD /latest", latest(6)),
+        ]);
+        assert!(
+            check(&base, Package::WindowsExe)
+                .unwrap_err()
+                .contains("500")
+        );
+    }
+
+    /// GitHub's website and API have to agree about the latest release.
+    #[test]
+    #[ignore = "asks GitHub"]
+    fn the_website_has_the_same_latest_release_as_the_api() {
+        let old = Build::parse_tag("v0.1.0-build.1").unwrap();
+        let api = format!("https://api.github.com/repos/{REPOSITORY}/releases/latest");
+        let site = format!("https://github.com/{REPOSITORY}/releases");
+        let cache = scratch("same");
+        let by_api = block_on(check_at(&api, old, Package::WindowsExe, &cache))
+            .unwrap()
+            .unwrap()
+            .release;
+        let by_site = block_on(latest_on(&site, old, WINDOWS_ZIP))
+            .unwrap()
+            .unwrap();
+        let expected = Release {
+            asset: Asset {
+                digest: None,
+                ..by_api.asset
+            },
+            notes: Box::default(),
+            ..by_api
+        };
+        assert_eq!(by_site, expected);
     }
 
     #[test]
