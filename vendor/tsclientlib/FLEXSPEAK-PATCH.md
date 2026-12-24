@@ -26,6 +26,8 @@ Local changes:
   is checked before anything about us is sent), `Connection::reconnect` drops a live connection,
   or replaces a wait or a running attempt, and `StreamItem::NextReconnect` tells when the next
   one starts. `ConnectOptions::keep_trying` does the same for a first connect.
+- `StreamItem::CameFromChannel` names a client that comes into view from another channel, which
+  the book events alone can't tell from one that connects.
 - `Connection::remember_channel_password` keeps the password of the channel we are in for a
   reconnect, and moving elsewhere forgets it.
 - `Connection::get_server_address` and `get_server_silence`, and `ConnectOptions::on_socket`,

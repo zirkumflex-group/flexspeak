@@ -792,6 +792,10 @@ pub enum ActivityKind {
     Moved,
     /// Changed channel themselves.
     Switched,
+    /// Moved by someone else to a channel you can't see into. `channel` is the one they left.
+    MovedAway,
+    /// Went themselves to a channel you can't see into. `channel` is the one they left.
+    SwitchedAway,
     KickedFromChannel,
     KickedFromServer,
     Banned,
@@ -821,30 +825,40 @@ pub struct Activity {
 
 use tsclientlib::Reason;
 
-/// How someone left, or `None` when they only went out of view.
+/// How someone left, or `None` when they only went out of view. Going to a channel you can't
+/// see into is told like leaving, but isn't a disconnect: those have a reason of their own.
 fn leaving(reason: Option<Reason>) -> Option<ActivityKind> {
     match reason {
         Some(Reason::LostConnection) => Some(ActivityKind::LostConnection),
         Some(Reason::KickChannel) => Some(ActivityKind::KickedFromChannel),
         Some(Reason::KickServer) => Some(ActivityKind::KickedFromServer),
         Some(Reason::KickServerBan) => Some(ActivityKind::Banned),
-        Some(
-            Reason::Moved | Reason::Subscription | Reason::Channelupdate | Reason::Channeledit,
-        ) => None,
+        Some(Reason::None) => Some(ActivityKind::SwitchedAway),
+        Some(Reason::Moved) => Some(ActivityKind::MovedAway),
+        Some(Reason::Subscription | Reason::Channelupdate | Reason::Channeledit) => None,
         _ => Some(ActivityKind::Disconnected),
     }
 }
 
-/// How someone arrived, or `None` when they only came into view.
-fn arriving(reason: Option<Reason>) -> Option<ActivityKind> {
+/// How someone arrived, or `None` when they only came into view. `was_here` is whether they
+/// came from a channel you can't see into, rather than from outside the server.
+fn arriving(reason: Option<Reason>, was_here: bool) -> Option<ActivityKind> {
     match reason {
+        None | Some(Reason::None) if was_here => Some(ActivityKind::Switched),
         None | Some(Reason::None) => Some(ActivityKind::Connected),
+        Some(Reason::KickChannel) => Some(ActivityKind::KickedFromChannel),
         Some(Reason::Moved) => Some(ActivityKind::Moved),
         _ => None,
     }
 }
 
-fn activity(state: &tsclientlib::data::Connection, change: &BookEvent) -> Option<Activity> {
+/// What a change was, for the log and its sound. `were_here` are the people coming into view in
+/// this batch who were on the server already.
+fn activity(
+    state: &tsclientlib::data::Connection,
+    change: &BookEvent,
+    were_here: &BTreeSet<u16>,
+) -> Option<Activity> {
     let clean = |text: &str| {
         text.chars()
             .filter(|c| !c.is_control())
@@ -889,7 +903,7 @@ fn activity(state: &tsclientlib::data::Connection, change: &BookEvent) -> Option
         } if *id != state.own_client => {
             let client = state.clients.get(id)?;
             Some(Activity {
-                kind: arriving(extra.reason)?,
+                kind: arriving(extra.reason, were_here.contains(&id.0))?,
                 name: clean(&client.name),
                 uid: identity(client),
                 channel: channel_name(client.channel),
@@ -2047,6 +2061,8 @@ async fn run_connection(
         let mut server_info_enabled = true;
         let mut last_voice = None;
         let mut last_whisper: Option<Instant> = None;
+        // Who the next batch brings into view from a channel that can't be seen into.
+        let mut were_here = BTreeSet::new();
         let mut whisperers = Whisperers::default();
         let mut outgoing = Outgoing::default();
         let mut speakers = Speakers::default();
@@ -2319,7 +2335,9 @@ async fn run_connection(
                     tracing::debug!(target: "flexspeak::connection", session, "dropped an event from a lost connection");
                 },
                 Step::Network(Some(Ok(event))) => match event {
+                    StreamItem::CameFromChannel(client) => { were_here.insert(client.0); },
                     StreamItem::BookEvents(changes) => {
+                        let were_here = std::mem::take(&mut were_here);
                         outgoing.tree_changed();
                         // The first batch is everyone already here, not people arriving.
                         let first_batch = !connected;
@@ -2357,7 +2375,7 @@ async fn run_connection(
                             let hide = hide_system.load(Ordering::Relaxed);
                             let happened: Vec<_> = changes.iter()
                                 .filter(|change| !(hide && about_system_client(state, change)))
-                                .filter_map(|change| activity(state, change)).collect();
+                                .filter_map(|change| activity(state, change, &were_here)).collect();
                             sent_away = sent_away.or_else(|| happened.iter().find(|done| done.is_self).and_then(|done| match done.kind {
                                 ActivityKind::KickedFromServer => Some(Refusal::Kicked),
                                 ActivityKind::Banned => Some(Refusal::Banned),
@@ -3326,11 +3344,25 @@ mod tests {
             None,
             "only out of view"
         );
-        assert_eq!(leaving(Some(Reason::Moved)), None, "moved out of view");
-        assert_eq!(arriving(Some(Reason::None)), Some(Connected));
-        assert_eq!(arriving(Some(Reason::Moved)), Some(Moved));
+        assert_eq!(leaving(Some(Reason::Moved)), Some(MovedAway));
         assert_eq!(
-            arriving(Some(Reason::Subscription)),
+            leaving(Some(Reason::None)),
+            Some(SwitchedAway),
+            "still on the server"
+        );
+        assert_eq!(arriving(Some(Reason::None), false), Some(Connected));
+        assert_eq!(
+            arriving(Some(Reason::None), true),
+            Some(Switched),
+            "from a channel out of view"
+        );
+        assert_eq!(arriving(Some(Reason::Moved), true), Some(Moved));
+        assert_eq!(
+            arriving(Some(Reason::KickChannel), true),
+            Some(KickedFromChannel)
+        );
+        assert_eq!(
+            arriving(Some(Reason::Subscription), true),
             None,
             "only came into view"
         );
