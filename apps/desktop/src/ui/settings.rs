@@ -5,6 +5,7 @@
 //! a query lists the rows it finds across all categories in place of the categories, and
 //! choosing one opens its category at that row.
 
+mod contacts;
 mod whisper_page;
 
 use std::f32::consts::FRAC_PI_2;
@@ -386,6 +387,7 @@ fn sections(
         SettingsPage::Server => vec![
             servers_section(s, t, k),
             identity_section(s, t, k),
+            contacts::section(s, t, k),
             channel_tree_section(s, t, k),
         ],
         SettingsPage::Appearance => appearance_sections(s, t, k),
@@ -761,6 +763,7 @@ pub fn window(
     layer.extend(menus);
     server_dialog(s, t, k, layer);
     whisper_page::dialogs(s, t, k, layer);
+    contacts::dialog(s, t, k, layer);
 }
 
 /// Below the default width, the panel keeps a smaller margin and a narrower sidebar.
@@ -3300,6 +3303,10 @@ fn sound_sections(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Secti
     ];
     let mut events = Vec::new();
     for group in Group::ALL {
+        // Nobody is marked, so nothing would ever play these.
+        if group == Group::Contacts && !s.contacts.on {
+            continue;
+        }
         let open = s.ui.sound_groups.contains(&group);
         let titles: Vec<&str> = group.sounds().map(|sound| sound.title()).collect();
         events.push(item(

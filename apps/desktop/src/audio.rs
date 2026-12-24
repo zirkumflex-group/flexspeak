@@ -1260,6 +1260,10 @@ pub enum Cue {
     ViewerLeft,
     StreamOn,
     StreamOff,
+    FriendJoined,
+    FriendLeft,
+    BlockedJoined,
+    BlockedLeft,
 }
 
 /// Sine notes, each with a quick attack and a soft decay.
@@ -1400,6 +1404,11 @@ pub fn cue_samples(cue: Cue) -> Vec<f32> {
         Cue::ViewerLeft => tones(&[(1046.5, step), (784.0, step)], 0.16),
         Cue::StreamOn => tones(&[(659.3, step), (784.0, step), (1046.5, step)], 0.16),
         Cue::StreamOff => tones(&[(1046.5, step), (784.0, step), (659.3, step)], 0.16),
+        // A friend is a bright chord opening up, and somebody blocked two low, close notes.
+        Cue::FriendJoined => tones(&[(784.0, step), (987.8, step), (1568.0, step)], 0.15),
+        Cue::FriendLeft => tones(&[(1568.0, step), (987.8, step), (784.0, step)], 0.15),
+        Cue::BlockedJoined => tones(&[(233.1, step), (207.7, step)], 0.24),
+        Cue::BlockedLeft => tones(&[(207.7, step), (233.1, step)], 0.24),
     }
 }
 

@@ -810,6 +810,8 @@ pub enum ActivityKind {
 pub struct Activity {
     pub kind: ActivityKind,
     pub name: String,
+    /// Whose it is, as [`uid_key`] has it. Empty for your own and where it isn't known.
+    pub uid: String,
     /// The channel it happened in, or the group for a group change.
     pub channel: String,
     pub is_self: bool,
@@ -867,9 +869,13 @@ fn activity(state: &tsclientlib::data::Connection, change: &BookEvent) -> Option
             .get(group)
             .map_or_else(String::new, |group| clean(&group.name))
     };
+    let identity = |client: &tsclientlib::data::Client| {
+        (client.uid.as_ref()).map_or_else(String::new, |uid| uid_key(&uid.0))
+    };
     let own_change = |kind, channel| Activity {
         kind,
         name: String::new(),
+        uid: String::new(),
         channel,
         is_self: true,
         entered_yours: false,
@@ -885,6 +891,7 @@ fn activity(state: &tsclientlib::data::Connection, change: &BookEvent) -> Option
             Some(Activity {
                 kind: arriving(extra.reason)?,
                 name: clean(&client.name),
+                uid: identity(client),
                 channel: channel_name(client.channel),
                 is_self: false,
                 entered_yours: Some(client.channel) == yours,
@@ -905,6 +912,7 @@ fn activity(state: &tsclientlib::data::Connection, change: &BookEvent) -> Option
                     _ => ActivityKind::Switched,
                 },
                 name: clean(&client.name),
+                uid: identity(client),
                 channel: channel_name(client.channel),
                 is_self: *id == state.own_client,
                 entered_yours: Some(client.channel) == yours,
@@ -919,6 +927,7 @@ fn activity(state: &tsclientlib::data::Connection, change: &BookEvent) -> Option
         } => Some(Activity {
             kind: leaving(extra.reason)?,
             name: clean(&client.name),
+            uid: identity(client),
             channel: channel_name(client.channel),
             is_self: *id == state.own_client,
             entered_yours: false,
@@ -937,6 +946,7 @@ fn activity(state: &tsclientlib::data::Connection, change: &BookEvent) -> Option
                     ActivityKind::RecordingStarted
                 },
                 name: clean(&client.name),
+                uid: identity(client),
                 channel: channel_name(client.channel),
                 is_self: false,
                 entered_yours: true,
@@ -2413,7 +2423,7 @@ async fn run_connection(
                             // One cue for a whisper, however many packets it takes.
                             if last_whisper.is_none_or(|at| now.saturating_duration_since(at) >= WHISPER_GAP) {
                                 let name = connection.get_state()?.clients.get(&ClientId(*from)).map_or_else(String::new, |client| client.name.chars().filter(|c| !c.is_control()).take(64).collect());
-                                let _ = events.try_send(Event::Activity(vec![Activity { kind: ActivityKind::Whispered, name, channel: String::new(), is_self: false, entered_yours: true, left_yours: false }]));
+                                let _ = events.try_send(Event::Activity(vec![Activity { kind: ActivityKind::Whispered, name, uid: String::new(), channel: String::new(), is_self: false, entered_yours: true, left_yours: false }]));
                             }
                             last_whisper = Some(now);
                             whisperers.packet(*from, now);

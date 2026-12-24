@@ -349,6 +349,7 @@ fn line(
     previews: Option<&Previews>,
     found: bool,
     on: bool,
+    standing: Option<crate::contacts::Standing>,
 ) -> El {
     let show = found.then(|| {
         inline_button(
@@ -365,7 +366,11 @@ fn line(
     // Your own lines are told apart quietly: the name in `muted`, then "you".
     let mut name = text(entry.from.clone())
         .font(ty::CHAT_STRONG)
-        .color(if entry.own { t.muted } else { t.text })
+        .color(if entry.own {
+            t.muted
+        } else {
+            t.name_ink(standing, t.text)
+        })
         .truncate_fade()
         .min_w(0.0);
     // Someone else's name opens the private chat with them: with whoever wrote the line, not
@@ -2287,7 +2292,7 @@ fn panel(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
             t,
             s.previews.version,
             finding.then_some(&chat.query),
-            chat.earlier,
+            (chat.earlier, &s.contacts),
         ),
         || {
             // Tabs' All tab draws lines as the feed does, each tagged with where it went.
@@ -2330,6 +2335,7 @@ fn panel(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
                     Some(&s.previews),
                     finding,
                     on,
+                    s.contacts.standing(&entry.who),
                 ));
             }
             history(
@@ -3147,7 +3153,7 @@ fn sample(t: &Theme, k: &Kit, layout: Layout, tab_bar: TabBar) -> El {
             // Enough to show one of each kind of tag.
             Layout::Feed => matches!(entry.id, 1 | 3 | 4),
         })
-        .map(|entry| line(t, k, entry, layout, 0, "", None, false, false))
+        .map(|entry| line(t, k, entry, layout, 0, "", None, false, false, None))
         .collect();
     let feed = layout == Layout::Feed;
     let field = row()

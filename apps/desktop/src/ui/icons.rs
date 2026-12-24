@@ -499,6 +499,17 @@ pub static MOVE_OUT: Icon = Icon {
     view: 14.0,
     body: r#"<path d="M6 6.5h6.25" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.75 4l2.5 2.5L9.75 9" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 1.5H3A1.5 1.5 0 0 0 1.5 3v7A1.5 1.5 0 0 0 3 11.5h2" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+/// A person with a plus, and with a minus, for making somebody a friend and taking it back.
+pub static FRIEND_ADD: Icon = Icon {
+    name: "flexspeak-friend-add",
+    view: 14.0,
+    body: r#"<circle cx="5" cy="4" r="2.4" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M1 12a4 4 0 0 1 8 0" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M11.5 4v4" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.5 6h4" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+pub static FRIEND_REMOVE: Icon = Icon {
+    name: "flexspeak-friend-remove",
+    view: 14.0,
+    body: r#"<circle cx="5" cy="4" r="2.4" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M1 12a4 4 0 0 1 8 0" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.5 6h4" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
 pub static BAN: Icon = Icon {
     name: "lucide-ban",
     view: 24.0,
