@@ -58,6 +58,8 @@ mod transmission;
 mod usage;
 #[path = "../../../desktop/src/voice_levels.rs"]
 mod voice_levels;
+#[path = "../../../desktop/src/whisper.rs"]
+mod whisper;
 
 mod bridge;
 mod collection;

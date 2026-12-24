@@ -37,6 +37,9 @@ pub struct Settings {
     pub audio_processing: crate::audio_processing::Settings,
     pub transmission: crate::transmission::Settings,
     pub keybinds: Keybinds,
+    /// Settings > Whisper: the lists, the reply key, and whether whispers to you are heard.
+    #[serde(skip_serializing_if = "crate::whisper::Settings::is_default")]
+    pub whisper: crate::whisper::Settings,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_device_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1035,6 +1038,7 @@ impl Default for Settings {
             audio_processing: crate::audio_processing::Settings::default(),
             transmission: crate::transmission::Settings::default(),
             keybinds: Keybinds::default(),
+            whisper: crate::whisper::Settings::default(),
             input_device_id: None,
             output_device_id: None,
             input_device_name: None,
@@ -1122,7 +1126,7 @@ impl Settings {
         if self.playback_volume_percent > 100 {
             bail!("Playback volume must be between 0 and 100.");
         }
-        self.keybinds.parse()?;
+        self.keybinds.parse_with(&self.whisper)?;
         self.transmission.validate()?;
         Ok(())
     }
@@ -1927,6 +1931,10 @@ mod tests {
             skip_install_prompt: true,
             backend_session: Some("sealed".into()),
             settings_sync_version: 7,
+            whisper: crate::whisper::Settings {
+                reply_key: "F9".into(),
+                ..Default::default()
+            },
             ..Settings::default()
         };
         let before = here.clone();
@@ -1949,6 +1957,7 @@ mod tests {
             "skip_install",
             "monster",
             "settings_sync",
+            "whisper",
         ] {
             assert!(!text.contains(local), "{local} travelled: {text}");
         }
@@ -1962,6 +1971,7 @@ mod tests {
         assert_eq!(here.input_device_name, before.input_device_name);
         assert_eq!(here.output_device_name, before.output_device_name);
         assert_eq!(here.keybinds, before.keybinds);
+        assert_eq!(here.whisper, before.whisper);
         assert_eq!(here.window, before.window);
         assert_eq!(here.sidebar_width, before.sidebar_width);
         assert_eq!(here.chat_height, before.chat_height);

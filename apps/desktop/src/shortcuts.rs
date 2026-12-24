@@ -12,6 +12,8 @@ use rune::{Key, KeyEvent, PhysicalKeyCode, PointerButton};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use crate::whisper::Key as WhisperKey;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Keybinds {
@@ -34,7 +36,16 @@ impl Default for Keybinds {
 
 impl Keybinds {
     /// The keys that are set, each with its action. Any of them may be left empty.
+    #[cfg(test)]
     pub fn parse(&self) -> Result<Vec<(Binding, Trigger)>> {
+        self.parse_with(&crate::whisper::Settings::default())
+    }
+
+    /// These keys and those that whisper, each with its action.
+    pub fn parse_with(
+        &self,
+        whisper: &crate::whisper::Settings,
+    ) -> Result<Vec<(Binding, Trigger)>> {
         let mut keys: Vec<(Binding, Trigger)> = Vec::new();
         for (binding, what) in [
             (Binding::Mute, "mute"),
@@ -54,6 +65,37 @@ impl Keybinds {
                 bail!("Mute, deafen and push-to-talk must use different shortcuts.");
             }
             keys.push((binding, key));
+        }
+        let lists = whisper.lists.iter().enumerate();
+        let whispers = std::iter::once((WhisperKey::Reply, &whisper.reply_key))
+            .chain(lists.map(|(index, list)| (WhisperKey::List(index), &list.key)));
+        for (whisper_key, shortcut) in whispers {
+            let shortcut = shortcut.trim();
+            if shortcut.is_empty() {
+                continue;
+            }
+            let key = Trigger::parse(shortcut).with_context(|| match whisper_key {
+                WhisperKey::Reply => "Invalid shortcut to whisper back".to_owned(),
+                WhisperKey::List(index) => {
+                    format!("Invalid shortcut for “{}”", whisper.lists[index].name)
+                }
+            })?;
+            if matches!(key, Trigger::Mouse(..)) {
+                bail!("Only push-to-talk can use a mouse button.");
+            }
+            if let Some((other, _)) = keys.iter().find(|(_, other)| *other == key) {
+                let other = match other {
+                    Binding::Mute => "mute".to_owned(),
+                    Binding::Deafen => "deafen".to_owned(),
+                    Binding::PushToTalk => "push-to-talk".to_owned(),
+                    Binding::Whisper(WhisperKey::Reply) => "whispering back".to_owned(),
+                    Binding::Whisper(WhisperKey::List(index)) => {
+                        format!("“{}”", whisper.lists[*index].name)
+                    }
+                };
+                bail!("{shortcut} is already the shortcut for {other}.");
+            }
+            keys.push((Binding::Whisper(whisper_key), key));
         }
         Ok(keys)
     }
@@ -115,14 +157,17 @@ pub enum Binding {
     Mute,
     Deafen,
     PushToTalk,
+    Whisper(WhisperKey),
 }
 
 impl Keybinds {
+    /// The key for one of these three; the whisper keys live in the whisper settings.
     pub fn get(&self, binding: Binding) -> &str {
         match binding {
             Binding::Mute => &self.toggle_mute,
             Binding::Deafen => &self.toggle_deafen,
             Binding::PushToTalk => &self.push_to_talk,
+            Binding::Whisper(_) => "",
         }
     }
 
@@ -147,6 +192,7 @@ impl Keybinds {
             Binding::Mute => next.toggle_mute = shortcut,
             Binding::Deafen => next.toggle_deafen = shortcut,
             Binding::PushToTalk => next.push_to_talk = shortcut,
+            Binding::Whisper(_) => {}
         }
         next
     }
@@ -251,24 +297,27 @@ pub enum Action {
     Mute,
     Deafen,
     PushToTalk(bool),
+    /// Pressed or released.
+    Whisper(WhisperKey, bool),
 }
 
 #[derive(Default)]
 struct Edges {
     ids: Vec<(Binding, u32)>,
-    down: [bool; 3],
+    down: Vec<bool>,
 }
 
 impl Edges {
     fn bind(&mut self, ids: Vec<(Binding, u32)>) {
-        let mut down = [false; 3];
-        for (index, (_, id)) in ids.iter().enumerate() {
-            down[index] = self
-                .ids
-                .iter()
-                .position(|(_, old)| old == id)
-                .is_some_and(|old| self.down[old]);
-        }
+        let down = ids
+            .iter()
+            .map(|(_, id)| {
+                self.ids
+                    .iter()
+                    .position(|(_, old)| old == id)
+                    .is_some_and(|old| self.down[old])
+            })
+            .collect();
         self.ids = ids;
         self.down = down;
     }
@@ -278,9 +327,13 @@ impl Edges {
         let binding = self.ids[index].0;
         let pressed = event.state == HotKeyState::Pressed;
         let was_down = std::mem::replace(&mut self.down[index], pressed);
-        if binding == Binding::PushToTalk {
-            return (pressed != was_down || (cfg!(windows) && pressed))
-                .then_some(Action::PushToTalk(pressed));
+        let held = match binding {
+            Binding::PushToTalk => Some(Action::PushToTalk(pressed)),
+            Binding::Whisper(key) => Some(Action::Whisper(key, pressed)),
+            Binding::Mute | Binding::Deafen => None,
+        };
+        if held.is_some() {
+            return held.filter(|_| pressed != was_down || (cfg!(windows) && pressed));
         }
         // Windows uses MOD_NOREPEAT; its synthetic release can arrive after a fast second tap.
         (pressed && (cfg!(windows) || !was_down)).then_some(if binding == Binding::Mute {
@@ -318,7 +371,10 @@ pub fn supported() -> bool {
 
 impl Shortcuts {
     /// Called once on the native event-loop thread, before registering any keys.
-    pub fn new(ptt: Arc<AtomicBool>) -> (Self, mpsc::UnboundedReceiver<Action>) {
+    pub fn new(
+        ptt: Arc<AtomicBool>,
+        whisper: Arc<crate::whisper::Shared>,
+    ) -> (Self, mpsc::UnboundedReceiver<Action>) {
         let (sender, receiver) = mpsc::unbounded_channel();
         let edges = Arc::new(Mutex::new(Edges::default()));
         let callback_edges = edges.clone();
@@ -330,6 +386,9 @@ impl Shortcuts {
                 // Releases reach the audio worker even if the UI is busy or its queue is backed up.
                 if let Action::PushToTalk(pressed) = action {
                     callback_ptt.store(pressed, Ordering::Release);
+                }
+                if let Action::Whisper(key, false) = action {
+                    whisper.released(key);
                 }
                 // Human key presses wake the UI directly; no idle polling or repeat messages.
                 let _ = sender.send(action);
@@ -353,8 +412,8 @@ impl Shortcuts {
         )
     }
 
-    pub fn configure(&mut self, keys: &Keybinds) -> Result<()> {
-        let next = keys.parse()?;
+    pub fn configure(&mut self, keys: &Keybinds, whisper: &crate::whisper::Settings) -> Result<()> {
+        let next = keys.parse_with(whisper)?;
         if !supported() {
             bail!("Global shortcuts need X11; native Wayland is not supported.");
         }
@@ -760,7 +819,7 @@ mod tests {
     fn a_held_key_toggles_once_and_unrelated_keys_are_ignored() {
         let mut edges = Edges {
             ids: ids(&[10, 20, 30]),
-            down: [false; 3],
+            down: vec![false; 3],
         };
         let event = |id, state| GlobalHotKeyEvent { id, state };
         assert_eq!(
