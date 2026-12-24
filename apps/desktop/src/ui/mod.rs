@@ -396,6 +396,8 @@ pub struct UiState {
     pub move_menu: bool,
     /// The member menu's Whisper submenu is open.
     pub whisper_menu: bool,
+    /// The member menu's Manage submenu is open.
+    pub manage_menu: bool,
     pub chat_input: TextEdit,
     /// The search over the chat's lines.
     pub chat_search: TextEdit,
@@ -438,7 +440,7 @@ pub struct UiState {
     pub shared_games: Vec<crate::streaming::publishing::SourceKind>,
     pub quick_checking: bool,
     pub next_quick_check: Instant,
-    /// Which group submenu of the member menu is open.
+    /// Which group submenu is open in the member menu's Manage.
     pub groups_menu: Option<GroupsMenu>,
     pub drag: Option<MemberDrag>,
     pub tile_drag: Option<TileDrag>,
@@ -557,6 +559,7 @@ impl Default for UiState {
             channel_menu: None,
             move_menu: false,
             whisper_menu: false,
+            manage_menu: false,
             chat_input: TextEdit::new(""),
             chat_line_menu: None,
             chat_back: false,

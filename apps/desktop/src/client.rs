@@ -286,7 +286,7 @@ pub struct MemberStats {
     pub idle: Option<Duration>,
     /// When the server first saw their identity, in Unix seconds.
     pub first_seen: Option<i64>,
-    /// When they connected before this visit, in Unix seconds.
+    /// When they last connected, in Unix seconds: on the servers seen so far, for this visit.
     pub last_connected: Option<i64>,
     pub connections: Option<u32>,
     /// Their client's version without its build, and the system it runs on.
@@ -296,6 +296,8 @@ pub struct MemberStats {
     pub country: Option<String>,
     pub month_down: Option<u64>,
     pub month_up: Option<u64>,
+    /// Both questions are answered or refused, so what is still `None` stays so.
+    pub complete: bool,
 }
 
 /// One of the two questions a Stats page asks.
@@ -344,6 +346,7 @@ fn member_stats(client: &tsclientlib::data::Client, asked: &StatsRequest) -> Mem
     let unix = |at: time::OffsetDateTime| Some(at.unix_timestamp()).filter(|at| *at > 0);
     let mut stats = MemberStats {
         country: Some(client.country_code.trim().to_owned()).filter(|code| !code.is_empty()),
+        complete: asked.complete(),
         ..MemberStats::default()
     };
     if asked.connection == Some(true)
@@ -368,6 +371,31 @@ fn member_stats(client: &tsclientlib::data::Client, asked: &StatsRequest) -> Mem
         stats.version = Some(version);
     }
     stats
+}
+
+/// Ends the wait for one part of a Stats page the server refused or never answered: the page as
+/// it is without it, or `None` when that part is in or nobody waits for it.
+fn stats_without(
+    requests: &mut HashMap<ClientId, StatsRequest>,
+    id: ClientId,
+    part: StatsPart,
+    state: &tsclientlib::data::Connection,
+) -> Option<MemberStats> {
+    let asked = requests.get_mut(&id)?;
+    if !asked.unanswered(part) {
+        return None;
+    }
+    asked.mark(part);
+    let mut stats = state
+        .clients
+        .get(&id)
+        .map(|client| member_stats(client, asked))
+        .unwrap_or_default();
+    stats.complete = asked.complete();
+    if stats.complete {
+        requests.remove(&id);
+    }
+    Some(stats)
 }
 
 /// What Flexspeak puts in `client_meta_data`, so other Flexspeak clients can name its build:
@@ -2194,6 +2222,8 @@ async fn run_connection(
                         Command::MemberStats(id) => {
                             let Some(client) = state.clients.get(&ClientId(id)) else { continue; };
                             let mut asked = StatsRequest::default();
+                            // Asked again: what became of the last time's questions is no matter.
+                            stats_tickets.retain(|_, (asked, _)| *asked != ClientId(id));
                             for (packet, part) in [(client.variables().to_packet(), StatsPart::Variables), (client.connection_info().to_packet(), StatsPart::Connection)] {
                                 match flow.borrow_mut().enqueue(packet, Operation::MemberStats) {
                                     Ok(ticket) => { stats_tickets.insert(ticket, (ClientId(id), part)); },
@@ -2201,7 +2231,7 @@ async fn run_connection(
                                 }
                             }
                             if asked.complete() {
-                                let _ = events.try_send(Event::MemberStats { id, stats: MemberStats::default() });
+                                let _ = events.try_send(Event::MemberStats { id, stats: MemberStats { complete: true, ..MemberStats::default() } });
                             } else {
                                 stats_requests.insert(ClientId(id), asked);
                             }
@@ -2514,11 +2544,7 @@ async fn run_connection(
                                 // An answer arrives as a book change before its acknowledgement.
                                 // Without one (refused, or a reply the book couldn't take whole)
                                 // that part stays unknown, so the page stops waiting for it.
-                                if let Some(asked) = stats_requests.get_mut(&id) && asked.unanswered(part) {
-                                    asked.mark(part);
-                                    let state = connection.get_state()?;
-                                    let stats = state.clients.get(&id).map(|client| member_stats(client, asked)).unwrap_or_default();
-                                    if asked.complete() { stats_requests.remove(&id); }
+                                if let Some(stats) = stats_without(&mut stats_requests, id, part, connection.get_state()?) {
                                     let _ = events.try_send(Event::MemberStats { id: id.0, stats });
                                 }
                             } else if pending_info.is_some_and(|(pending, _, _, _)| pending == ticket) {
@@ -2626,6 +2652,10 @@ async fn run_connection(
                                 let _ = events.try_send(Event::Warning { source: Source::Chat, detail: "The server did not answer the message.".into() });
                             } else if let Some(source) = requests.remove(&ticket) {
                                 let _ = events.try_send(Event::Warning { source, detail: format!("The server did not answer the {}.", operation.label()) });
+                            } else if let Some((id, part)) = stats_tickets.remove(&ticket) {
+                                if let Some(stats) = stats_without(&mut stats_requests, id, part, connection.get_state()?) {
+                                    let _ = events.try_send(Event::MemberStats { id: id.0, stats });
+                                }
                             } else if streams.timeout(&mut connection, ticket) {
                             } else if pending_rename == Some(ticket) {
                                 pending_rename = None;
