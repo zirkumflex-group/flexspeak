@@ -281,6 +281,8 @@ pub const SCENES: &[Scene] = &[
     ("settings-shortcuts-recording", settings_shortcuts_recording),
     ("settings-shortcuts-layout", settings_shortcuts_layout),
     ("settings-shortcuts-taken", settings_shortcuts_taken),
+    ("settings-shortcuts-extra", settings_shortcuts_extra),
+    ("settings-shortcuts-extra-pad", settings_shortcuts_extra_pad),
     ("settings-permissions", settings_permissions),
     ("settings-file", settings_file),
     ("settings-search", settings_search),
@@ -322,9 +324,11 @@ pub const SCENES: &[Scene] = &[
     ("member-menu-blocked", member_menu_blocked),
     ("contacts-tree", contacts_tree),
     ("contacts-tree-light", contacts_tree_light),
+    ("contacts-tree-hackerman", contacts_tree_hackerman),
     ("contacts-chat", contacts_chat),
     ("settings-contacts", settings_contacts),
     ("settings-contacts-off", settings_contacts_off),
+    ("settings-contacts-hackerman", settings_contacts_hackerman),
     ("settings-contacts-many", settings_contacts_many),
     ("settings-contacts-import", settings_contacts_import),
     (
@@ -4633,6 +4637,19 @@ fn settings_shortcuts_taken(s: &mut App) {
     s.sync_fields();
 }
 
+/// Shortcuts that also work while Shift, Ctrl or Alt is held: `#` on a German keyboard.
+fn settings_shortcuts_extra(s: &mut App) {
+    settings_shortcuts(s);
+    s.keybind_draft.toggle_mute = "Slash".into();
+    s.keybind_draft.extra_modifiers = true;
+}
+
+/// The same with a number pad digit, which Shift makes another key on Windows.
+fn settings_shortcuts_extra_pad(s: &mut App) {
+    settings_shortcuts_extra(s);
+    s.keybind_draft.toggle_mute = "Numpad0".into();
+}
+
 /// A mix of answers, to show the same live status outside setup.
 fn settings_permissions(s: &mut App) {
     settings_at(s, SettingsPage::Permissions);
@@ -5062,6 +5079,28 @@ fn contacts_tree(s: &mut App) {
 fn contacts_chat(s: &mut App) {
     contacts_tree(s);
     chat_talk(s);
+}
+
+/// In a theme whose own red is a green.
+fn contacts_tree_hackerman(s: &mut App) {
+    contacts_tree(s);
+    hackerman(s);
+}
+
+fn settings_contacts_hackerman(s: &mut App) {
+    settings_contacts(s);
+    hackerman(s);
+}
+
+fn hackerman(s: &mut App) {
+    let theme = s.theme_library.find("omarchy-hackerman");
+    s.omarchy = theme
+        .and_then(|t| t.dark)
+        .map(|colors| crate::omarchy::Current {
+            name: "Hackerman".into(),
+            dark: true,
+            colors,
+        });
 }
 
 fn contacts_tree_light(s: &mut App) {
@@ -9788,6 +9827,36 @@ mod tests {
         });
         settle(&mut rt);
         assert!(rt.state.keybind_draft.push_to_talk.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extra_modifiers_are_chosen_on_the_page_and_saved_with_the_shortcuts() {
+        let mut rt = runtime(settings_shortcuts, (900.0, 790.0));
+        settle(&mut rt);
+        let root = std::env::temp_dir().join(format!("flexspeak-extra-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        rt.state.settings_path = Some(path.clone());
+        let saved = || crate::settings::load(&path).unwrap().unwrap().keybinds;
+
+        // Pressed while a key is being recorded, it ends that instead of taking the keys back.
+        click(&mut rt, "change-Mute");
+        click(&mut rt, "extra-modifiers");
+        assert!(rt.state.key_capture.is_none());
+        assert!(rt.state.keybinds.extra_modifiers && saved().extra_modifiers);
+        assert_eq!(saved().toggle_mute, "Ctrl+Shift+M");
+
+        // Recording another key keeps the choice.
+        click(&mut rt, "change-Mute");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("j".into()),
+            mods: rune::Mods::default(),
+        });
+        settle(&mut rt);
+        assert!(saved().extra_modifiers && saved().toggle_mute == "J");
+        click(&mut rt, "extra-modifiers");
+        assert!(!rt.state.keybinds.extra_modifiers && !saved().extra_modifiers);
         let _ = std::fs::remove_dir_all(root);
     }
 

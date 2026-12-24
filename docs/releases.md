@@ -2,7 +2,7 @@
 
 Every push to `main` in [flexspeak](https://github.com/zirkumflex-group/flexspeak) builds a release, unless it only changes documentation. The repository and its releases are public. This Homebrew tap is private: your GitHub account needs read access to it.
 
-Not every platform is necessarily built: `.github/platforms.json` turns each of Windows, macOS and Linux on or off (see [Platforms](#platforms)). When a platform is off, new releases have no package for it, the Homebrew cask stays on the last macOS build, and installed copies on that platform see no update until it is back.
+Not every platform is necessarily built: `.github/platforms.json` turns each of Windows, macOS, Linux and the iPhone app on or off (see [Platforms](#platforms)). When a platform is off, new releases have no package for it, the Homebrew cask stays on the last macOS build, and installed copies on that platform see no update until it is back.
 
 ## Install on macOS
 
@@ -87,17 +87,20 @@ After an in-place update, Homebrew's record still names the old cask version. `b
 
 ## Platforms
 
-`.github/platforms.json` turns each platform on or off for both PR checks and releases:
+`.github/platforms.json` turns each platform on or off for both PR checks and releases, and the iPhone app's build:
 
 ```json
 {
   "windows": true,
   "macos": true,
-  "linux": false
+  "linux": false,
+  "ios": false
 }
 ```
 
-Every platform must be listed, as `true` or `false`, and at least one must be on; a typo fails the workflows instead of silently dropping a platform. The runners, caches and packages of each platform are in `PLATFORMS` in `scripts/release.py`. A platform that is off is not checked on PRs, not built, and not required by `release.py checksums`; with macOS off the Homebrew tap is left alone. Its code still exists but is no longer compiled anywhere, so it can drift: before turning it back on, run the **Checks** workflow manually with **Also check the platforms .github/platforms.json turns off** ticked, and fix what that shows in the same PR that turns it on.
+Every platform must be listed, as `true` or `false`, and at least one of Windows, macOS and Linux must be on; a typo fails the workflows instead of silently dropping a platform. The runners, caches and packages of each platform are in `PLATFORMS` in `scripts/release.py`. A platform that is off is not checked on PRs, not built, and not required by `release.py checksums`; with macOS off the Homebrew tap is left alone. Its code still exists but is no longer compiled anywhere, so it can drift: before turning it back on, run the **Checks** workflow manually with **Also check the platforms .github/platforms.json turns off** ticked, and fix what that shows in the same PR that turns it on.
+
+`ios` is the **iOS** workflow alone, which shows that the iPhone app still builds; no release carries it. While it is off, that workflow stops before it takes a Mac, whatever a PR or a merge changes. To see whether the app still builds, run it by hand with **Also build it while .github/platforms.json turns it off** ticked.
 
 Turn a platform off only after a release whose app treats a missing package as "no update" has reached that platform's installs; older builds report an error on every update check instead.
 

@@ -1662,7 +1662,7 @@ fn channel_sound(session: &mut ServerSession, next: &client::Snapshot) -> Option
 fn activity_sound(activity: &client::Activity) -> Option<sounds::Sound> {
     use client::ActivityKind::{
         Banned, ChannelGroupChanged, Connected, Disconnected, KickedFromChannel, KickedFromServer,
-        LostConnection, Moved, RecordingStarted, RecordingStopped, ServerGroupAssigned,
+        LostConnection, Moved, MovedAway, RecordingStarted, RecordingStopped, ServerGroupAssigned,
         ServerGroupRevoked, TalkPowerGranted, TalkPowerRevoked, Whispered,
     };
     use sounds::Sound;
@@ -1693,7 +1693,7 @@ fn activity_sound(activity: &client::Activity) -> Option<sounds::Sound> {
     activity.left_yours.then_some(match activity.kind {
         Disconnected => Sound::PersonDisconnected,
         LostConnection => Sound::PersonLostConnection,
-        Moved => Sound::PersonMovedOut,
+        Moved | MovedAway => Sound::PersonMovedOut,
         KickedFromChannel => Sound::PersonKickedFromChannel,
         KickedFromServer => Sound::PersonKickedFromServer,
         Banned => Sound::PersonBanned,
@@ -1704,8 +1704,8 @@ fn activity_sound(activity: &client::Activity) -> Option<sounds::Sound> {
 fn log_activity(log: &mut server_log::Log, activity: &client::Activity) {
     use client::ActivityKind::{
         Banned, ChannelGroupChanged, Connected, Disconnected, KickedFromChannel, KickedFromServer,
-        LostConnection, Moved, RecordingStarted, RecordingStopped, ServerGroupAssigned,
-        ServerGroupRevoked, Switched, TalkPowerGranted, TalkPowerRevoked, Whispered,
+        LostConnection, Moved, MovedAway, RecordingStarted, RecordingStopped, ServerGroupAssigned,
+        ServerGroupRevoked, Switched, SwitchedAway, TalkPowerGranted, TalkPowerRevoked, Whispered,
     };
     use server_log::Tone;
     let tone = match activity.kind {
@@ -1721,6 +1721,9 @@ fn log_activity(log: &mut server_log::Log, activity: &client::Activity) {
         (Switched, false) => format!("joined {}", activity.channel),
         (Moved, true) => format!("were moved to {}", activity.channel),
         (Moved, false) => format!("was moved to {}", activity.channel),
+        (SwitchedAway, _) => format!("left {}", activity.channel),
+        (MovedAway, true) => format!("were moved out of {}", activity.channel),
+        (MovedAway, false) => format!("was moved out of {}", activity.channel),
         (Connected, _) => "connected".to_owned(),
         (Disconnected, _) => "disconnected".to_owned(),
         (LostConnection, _) => "lost connection".to_owned(),
@@ -2076,6 +2079,8 @@ enum Message {
     DropTs6Server(String),
     /// Starts listening for the next key press as this shortcut.
     RecordShortcut(shortcuts::Binding),
+    /// `Keybinds::extra_modifiers`.
+    ExtraModifiers(bool),
     Whisper(whisper_app::Msg),
     CancelRecording,
     Recorded(shortcuts::Recorded),
@@ -3604,17 +3609,21 @@ impl App {
         });
     }
 
-    fn play_sound(&mut self, sound: sounds::Sound) {
+    fn play_sound(&mut self, heard: impl Into<sounds::Heard>) {
+        let heard = heard.into();
+        let sound = heard.listed();
         if self.sound_cues && self.sounds.plays(sound) {
             #[cfg(test)]
             self.played_sounds.push(sound);
-            self.send_sound(sound, sound.urgent());
+            self.send_sound(heard, sound.urgent());
         }
     }
 
     /// Plays a sound of something that happened on a server. Who comes and goes on one you
     /// aren't looking at isn't heard while you are deafened there. What is for you always is.
-    fn play_sound_from(&mut self, id: hub::SessionId, sound: sounds::Sound) {
+    fn play_sound_from(&mut self, id: hub::SessionId, heard: impl Into<sounds::Heard>) {
+        let heard = heard.into();
+        let sound = heard.listed();
         let passing = match sound.group() {
             sounds::Group::People | sounds::Group::Contacts => true,
             sounds::Group::Streams => sound != sounds::Sound::WatchRequested,
@@ -3622,7 +3631,7 @@ impl App {
         };
         let deafened = self.session(id).is_some_and(|session| session.deafened);
         if !(passing && deafened && self.active != Some(id)) {
-            self.play_sound(sound);
+            self.play_sound(heard);
         }
     }
 
@@ -3630,7 +3639,7 @@ impl App {
     /// no server's devices open, it plays on its own.
     fn preview_sound(&self, sound: sounds::Sound) {
         if !self.loopback && self.sessions.iter().any(|session| session.connected) {
-            self.send_sound(sound, true);
+            self.send_sound(sound.into(), true);
             return;
         }
         let gain = self.sounds.gain();
@@ -3646,15 +3655,15 @@ impl App {
     }
 
     /// Hands the sound, from the chosen pack, to the output at the chosen volume.
-    fn send_sound(&self, sound: sounds::Sound, urgent: bool) {
+    fn send_sound(&self, heard: sounds::Heard, urgent: bool) {
         let gain = self.sounds.gain();
         if gain == 0.0 {
             return;
         }
-        let mut samples = sounds::samples(self.sounds.pack, sound, &self.sound_bank);
+        let mut samples = sounds::samples(self.sounds.pack, heard, &self.sound_bank);
         samples.iter_mut().for_each(|sample| *sample *= gain);
         self.hub.play(audio::Chime {
-            id: sound as u16,
+            id: heard.id(),
             urgent,
             samples,
         });
@@ -5624,11 +5633,7 @@ impl App {
             playback_volume_percent: self.playback_volume.percent(),
             audio_processing: self.audio_processing,
             transmission: self.transmission,
-            keybinds: shortcuts::Keybinds {
-                toggle_mute: self.keybind_draft.toggle_mute.trim().into(),
-                toggle_deafen: self.keybind_draft.toggle_deafen.trim().into(),
-                push_to_talk: self.keybind_draft.push_to_talk.trim().into(),
-            },
+            keybinds: self.keybind_draft.trimmed(),
             whisper: self.whisper.clone(),
             input_device_id: self.input.as_ref().map(|device| device.id.clone()),
             output_device_id: self.output.as_ref().map(|device| device.id.clone()),
@@ -6611,11 +6616,7 @@ impl App {
     /// Applies the shortcuts as recorded and stores only them.
     fn save_keybinds(&mut self) {
         self.alerts.begin(Source::Shortcuts);
-        let keys = shortcuts::Keybinds {
-            toggle_mute: self.keybind_draft.toggle_mute.trim().into(),
-            toggle_deafen: self.keybind_draft.toggle_deafen.trim().into(),
-            push_to_talk: self.keybind_draft.push_to_talk.trim().into(),
-        };
+        let keys = self.keybind_draft.trimmed();
         let whisper = self.whisper.clone();
         if let Err(error) = keys
             .parse_with(&whisper)
@@ -7088,6 +7089,11 @@ impl App {
                 self.settings_message = None;
             }
             Message::CancelRecording => self.end_recording(),
+            Message::ExtraModifiers(on) => {
+                self.end_recording();
+                self.keybind_draft.extra_modifiers = on;
+                self.save_keybinds();
+            }
             Message::Whisper(msg) => return self.update_whisper(msg),
             Message::Contacts(msg) => return self.update_contacts(msg),
             Message::Recorded(recorded) => {
@@ -9432,7 +9438,7 @@ impl App {
         let tabs = self.chat_options.layout == chat::Layout::Tabs;
         let on = self.on_server(id);
         let session = &mut self.sessions[index];
-        let mut sounds_due = Vec::new();
+        let mut sounds_due: Vec<sounds::Heard> = Vec::new();
         let mut rewatch_streams: Vec<String> = Vec::new();
         let mut arrived = None;
         let mut unboxed = None;
@@ -9453,6 +9459,10 @@ impl App {
                         && matches!(activity.kind, client::ActivityKind::KickedFromChannel);
                     if !activity.is_self {
                         continue;
+                    }
+                    // A channel you asked for and never got to isn't why you go there now.
+                    if activity.kind == client::ActivityKind::Moved {
+                        session.expected_channel = None;
                     }
                     match activity.kind {
                         // Arriving on a server can take you through its lobby.
@@ -9475,7 +9485,7 @@ impl App {
                     session
                         .log
                         .add(server_log::Tone::Left, "", "Connection lost");
-                    sounds_due.push(sounds::Sound::ConnectionLost);
+                    sounds_due.push(sounds::Sound::ConnectionLost.into());
                     // Several servers going at once are one lost connection.
                     let now = Instant::now();
                     let first = self.dropped_at.replace(now).is_none_or(|at| {
@@ -9529,7 +9539,7 @@ impl App {
                         (sounds::Sound::Connected, "Connected")
                     };
                     session.log.add(server_log::Tone::Arrived, "", words);
-                    sounds_due.push(sound);
+                    sounds_due.push(sound.into());
                 }
                 session.connected = true;
                 session.detail = detail;
@@ -9610,7 +9620,7 @@ impl App {
             client::Event::State(state) => {
                 let channel_changed = session.state.current.as_ref().map(|channel| channel.id)
                     != state.current.as_ref().map(|channel| channel.id);
-                sounds_due.extend(channel_sound(session, &state));
+                sounds_due.extend(channel_sound(session, &state).map(sounds::Heard::from));
                 if session.state.silenced != state.silenced {
                     tracing::info!(target: "flexspeak::connection", session = id.0, silenced = state.silenced, "channel's talk power");
                 }
@@ -9753,7 +9763,7 @@ impl App {
             client::Event::MusicBots(bots) => session.music_bots = bots,
             client::Event::Whispers { from, last } => self.whispered(id, from, last),
             client::Event::PermissionDenied => {
-                sounds_due.push(sounds::Sound::InsufficientPermissions);
+                sounds_due.push(sounds::Sound::InsufficientPermissions.into());
             }
             client::Event::Chat(message) => {
                 if Self::counts_as_message(&message) {
@@ -9806,7 +9816,7 @@ impl App {
                 (self.recap).note(Metric::PokesGot, 1, recap::Wall::now());
                 // Its words as a chat line shows them, without the BBCode around them.
                 let message = chat::plain(&message);
-                sounds_due.push(sounds::Sound::Poke);
+                sounds_due.push(sounds::Sound::Poke.into());
                 // A poke always notifies, in front or not, and never waits for an earlier one.
                 poke_toast = Some(Toast {
                     title: format!("{from} poked you{on}"),
@@ -9845,10 +9855,14 @@ impl App {
                     };
                     session.log.add(server_log::Tone::Stream, "You", words);
                 }
-                sounds_due.extend(share_sounds);
+                sounds_due.extend(share_sounds.into_iter().map(sounds::Heard::from));
                 if let streaming::Event::Catalog(catalog) = &event {
                     let auto = auto_watch_streams(session, catalog, &self.auto_watch);
-                    sounds_due.extend(stream_changes(session, catalog));
+                    sounds_due.extend(
+                        stream_changes(session, catalog)
+                            .into_iter()
+                            .map(sounds::Heard::from),
+                    );
                     // Streams play only on the server on screen: the others are watched once
                     // you are there.
                     if active && session.connected {
@@ -16913,6 +16927,8 @@ mod tests {
             (LostConnection, Sound::PersonLostConnection),
             (Moved, Sound::PersonMovedOut),
             (Switched, Sound::PersonLeftChannel),
+            (MovedAway, Sound::PersonMovedOut),
+            (SwitchedAway, Sound::PersonLeftChannel),
             (KickedFromChannel, Sound::PersonKickedFromChannel),
             (KickedFromServer, Sound::PersonKickedFromServer),
             (Banned, Sound::PersonBanned),

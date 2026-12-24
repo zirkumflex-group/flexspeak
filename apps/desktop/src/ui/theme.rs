@@ -76,12 +76,15 @@ pub struct Theme {
 
 impl Theme {
     /// The ink of somebody's name: a friend's and a blocked person's say which they are, and
-    /// anyone else's is `usual`.
+    /// anyone else's is `usual`. The same green and red in every theme, never its `good` and
+    /// `poor`: Hackerman's are both green. Light palettes take a darker pair, to read on tints.
     pub fn name_ink(&self, standing: Option<Standing>, usual: Color) -> Color {
-        match standing {
-            Some(Standing::Friend) => self.good,
-            Some(Standing::Blocked) => self.poor,
-            None => usual,
+        match (standing, self.dark) {
+            (Some(Standing::Friend), true) => rgb(0x6fdc9a),
+            (Some(Standing::Friend), false) => rgb(0x0a6635),
+            (Some(Standing::Blocked), true) => rgb(0xff6b63),
+            (Some(Standing::Blocked), false) => rgb(0xae1f1d),
+            (None, _) => usual,
         }
     }
 }
@@ -491,5 +494,37 @@ pub fn shadow(x: f32, y: f32, blur: f32, color: Color) -> Shadow {
         spread: 0.0,
         color,
         inset: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn friends_are_green_and_blocked_people_red_in_every_theme() {
+        let library = crate::themes::Library::new(&[]);
+        for dark in [true, false] {
+            let own = ThemeName::ALL.map(|name| (name.title(), Theme::new(name, dark)));
+            let extra = library.themes.iter().filter_map(|theme| {
+                let colors = theme.colors(dark)?;
+                Some((theme.id.as_str(), Theme::extra(colors, dark)))
+            });
+            let mut seen = Vec::new();
+            for (name, theme) in own.into_iter().chain(extra) {
+                let ink = |standing| theme.name_ink(Some(standing), theme.text);
+                let (friend, blocked) = (ink(Standing::Friend), ink(Standing::Blocked));
+                assert!(friend.g > friend.r && friend.g > friend.b, "{name}");
+                assert!(blocked.r > blocked.g && blocked.r > blocked.b, "{name}");
+                for behind in [theme.canvas, theme.chrome, theme.surface] {
+                    for color in [friend, blocked] {
+                        let contrast = crate::omarchy::contrast(color, behind);
+                        assert!(contrast >= 4.0, "{name}: {contrast}");
+                    }
+                }
+                seen.push((friend, blocked));
+            }
+            assert!(seen.iter().all(|pair| *pair == seen[0]));
+        }
     }
 }

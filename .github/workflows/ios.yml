@@ -1,6 +1,7 @@
 name: iOS
 
-# The iPhone app (apps/ios). It runs only when the app's own files change: Mac runners are scarce.
+# The iPhone app (apps/ios), while .github/platforms.json turns it on. It runs only when the app's
+# own files change: Mac runners are scarce.
 # The app also compiles the desktop app's session sources, and a change to those doesn't start
 # this, so the next iPhone change may have to catch up with them first. To look sooner, run it by
 # hand from the Actions tab. Not a required check: the app isn't released.
@@ -10,13 +11,20 @@ on:
       - apps/ios/**
       - '!apps/ios/**.md'
       - .github/workflows/ios.yml
+      - .github/platforms.json
   push:
     branches: [main]
     paths:
       - apps/ios/**
       - '!apps/ios/**.md'
       - .github/workflows/ios.yml
+      - .github/platforms.json
   workflow_dispatch:
+    inputs:
+      build-anyway:
+        description: Also build it while .github/platforms.json turns it off
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,12 +34,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Whether .github/platforms.json turns the iPhone app on. Off, nothing below runs. A manual run
+  # can build it all the same, to see how far it has drifted before turning it back on.
+  platforms:
+    name: Platforms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      ios: ${{ steps.platforms.outputs.ios }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/platforms.json
+            scripts/
+          sparse-checkout-cone-mode: false
+      - id: platforms
+        env:
+          ALL: ${{ inputs.build-anyway && '--all' || '' }}
+        run: python3 scripts/release.py platforms $ALL | tee -a "$GITHUB_OUTPUT"
+
   # A merge that brings main exactly the files its pull request passed on builds nothing again:
   # Mac runners are scarce, and the next pull request would wait for this one. Unless it changed
   # what the cache depends on, because only a run on main saves the cache.
   tested:
     name: Already built
-    if: github.event_name == 'push'
+    needs: [platforms]
+    if: github.event_name == 'push' && needs.platforms.outputs.ios == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -54,8 +84,8 @@ jobs:
 
   build:
     name: Lint and build for the simulator
-    needs: [tested]
-    if: ${{ !cancelled() && needs.tested.outputs.tested != 'true' }}
+    needs: [platforms, tested]
+    if: ${{ !cancelled() && needs.platforms.outputs.ios == 'true' && needs.tested.outputs.tested != 'true' }}
     # macOS 26 for its Xcode: the app uses Liquid Glass, which older SDKs don't have.
     runs-on: macos-26
     timeout-minutes: 60

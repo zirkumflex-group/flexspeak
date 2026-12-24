@@ -43,6 +43,9 @@ PLATFORMS = {
               "packages": ["Flexspeak-macos-arm64.dmg"]},
 }
 SWITCHES = ROOT / ".github/platforms.json"
+# On the switch file too, but no platform above: ios.yml only checks that the iPhone app builds,
+# and no release carries it.
+IPHONE = "ios"
 # What a pull request says when people using the app see nothing of it.
 NO_CHANGE = "No app change."
 
@@ -433,14 +436,21 @@ def cask(release, output, artifacts=OUTPUT):
     output.write_text(rendered, encoding="utf-8")
 
 
+def switches():
+    """The switch file. A typo there fails loudly rather than dropping a platform."""
+    known = [*PLATFORMS, IPHONE]
+    switched = json.loads(SWITCHES.read_text(encoding="utf-8"))
+    if (not isinstance(switched, dict) or set(switched) != set(known)
+            or not all(type(on) is bool for on in switched.values())):
+        raise ValueError(f"{SWITCHES.name} must set each of {', '.join(known)} to true or false")
+    return switched
+
+
 def enabled_platforms(everything=False):
-    """The platforms the switch file turns on, in `PLATFORMS` order (all of them with
-    `everything`). A typo there fails loudly rather than dropping a platform."""
-    switches = json.loads(SWITCHES.read_text(encoding="utf-8"))
-    if (not isinstance(switches, dict) or set(switches) != set(PLATFORMS)
-            or not all(type(on) is bool for on in switches.values())):
-        raise ValueError(f"{SWITCHES.name} must set each of {', '.join(PLATFORMS)} to true or false")
-    names = [name for name in PLATFORMS if everything or switches[name]]
+    """The platforms a release is built for that the switch file turns on, in `PLATFORMS` order
+    (all of them with `everything`)."""
+    switched = switches()
+    names = [name for name in PLATFORMS if everything or switched[name]]
     if not names:
         raise ValueError(f"{SWITCHES.name} turns every platform off")
     return names
@@ -448,7 +458,7 @@ def enabled_platforms(everything=False):
 
 def platform_outputs(everything=False, hosted=False, builds=False):
     """GitHub Actions job outputs: the matrix the checks and builds run, where the release's
-    test runs, and whether Homebrew gets a cask. `FLEXSPEAK_WINDOWS_RUNNER` names the
+    test runs, whether Homebrew gets a cask, and whether the iPhone app is built. `FLEXSPEAK_WINDOWS_RUNNER` names the
     self-hosted runner Windows moves to; the workflows set it only for trusted runs
     (.github/runner/README.md), and without it Windows stays on GitHub's runner. One of the
     machines behind that name takes the checks and the release's test, the other the release's
@@ -469,6 +479,7 @@ def platform_outputs(everything=False, hosted=False, builds=False):
         "test-os": machine(names[0], "checks"),
         "test-cache": PLATFORMS[names[0]]["cache"],
         "macos": json.dumps("macos" in names),
+        "ios": json.dumps(everything or switches()[IPHONE]),
     }
 
 

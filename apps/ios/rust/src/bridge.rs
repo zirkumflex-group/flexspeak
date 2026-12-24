@@ -513,9 +513,13 @@ fn activity(activity: &Activity) -> Option<String> {
         LostConnection => format!("{name} lost connection"),
         Switched if own => format!("You joined {place}"),
         Moved if own => format!("You were moved to {place}"),
-        Moved | Switched if activity.entered_yours => format!("{name} joined your channel"),
-        Moved | Switched if activity.left_yours => format!("{name} left your channel"),
-        Moved | Switched => return None,
+        Switched if activity.entered_yours => format!("{name} joined your channel"),
+        Switched | SwitchedAway if activity.left_yours => format!("{name} left your channel"),
+        Moved if activity.entered_yours => format!("{name} was moved to your channel"),
+        Moved | MovedAway if activity.left_yours => {
+            format!("{name} was moved out of your channel")
+        }
+        Moved | Switched | MovedAway | SwitchedAway => return None,
         KickedFromChannel if own => "You were kicked from the channel".to_owned(),
         KickedFromChannel => format!("{name} was kicked from the channel"),
         KickedFromServer if own => "You were kicked from the server".to_owned(),
