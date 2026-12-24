@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
@@ -1587,12 +1587,15 @@ fn group_packets(client: &tsclientlib::data::Client, edit: &GroupEdit) -> Vec<Ou
     added.chain(removed).chain(channel).collect()
 }
 
+/// How long a server's layout may still be arriving before it goes to the log.
+const LAYOUT_SETTLES: Duration = Duration::from_secs(1);
+
 const NO_PERMISSION: &str = "The server denied it: you don't have the permission.";
 
 /// Whether the server refused something for want of a permission. The log gets its own name for
 /// the error and the permission, which say nothing to the person who reads the message.
-fn refused(error: &tsclientlib::CommandError) -> bool {
-    tracing::info!(target: "flexspeak::connection", error = ?error.error, missing_permission = ?error.missing_permission, "request refused");
+fn refused(session: u64, error: &tsclientlib::CommandError) -> bool {
+    tracing::info!(target: "flexspeak::connection", session, error = ?error.error, missing_permission = ?error.missing_permission, "request refused");
     error.missing_permission.is_some()
         || error.error == tsclientlib::TsError::PermissionsClientInsufficient
 }
@@ -1929,6 +1932,8 @@ async fn run_connection(
         hub::Foreground::new(config.hub.clone(), config.id),
         flow.clone(),
     );
+    // Names this connection in the log, as the app's own lines do.
+    let session = config.id.0;
     let result = async {
         let mut controls = Controls::new(Instant::now());
         // The request in flight, and the subscription the server last settled on.
@@ -1955,6 +1960,9 @@ async fn run_connection(
         let mut pending_info: Option<(Ticket, ClientId, Option<ChannelId>, Instant)> = None;
         let mut channel_polls = ChannelPolls::default();
         let mut layout = crate::server_layout::Recorder::default();
+        // When the layout goes to the log: a moment after a change, as joining a large server
+        // brings its channels and roles in dozens of batches.
+        let mut layout_due: Option<Instant> = None;
         let mut icons = crate::icon_downloads::Downloads::default();
         // Those the app waits for; the rest are for the log.
         let mut icons_wanted: HashSet<u32> = HashSet::new();
@@ -1964,6 +1972,8 @@ async fn run_connection(
         let mut join_password = String::new();
         let mut watch = crate::network::Watch::default();
         watch.begin(crate::network::local_address(None));
+        // Whether this computer had a way to the server at the last look; logged when it changes.
+        let reachable = Cell::new(true);
         // When to ask for your own name again after a reconnect, and how often still.
         let mut rename: Option<(Instant, u8)> = None;
         let mut pending_rename: Option<Ticket> = None;
@@ -1993,6 +2003,7 @@ async fn run_connection(
             ($cause:expr) => {{
                 cause = $cause;
                 unstable = false;
+                layout_due = None;
                 streams.reset();
                 *flow.borrow_mut() = Flow::default();
                 // The new connection numbers its commands afresh, so nothing still waiting on an
@@ -2234,7 +2245,7 @@ async fn run_connection(
                 Step::Network(Some(Ok(event))) if connection.get_state().is_err() && !matches!(event,
                     StreamItem::DisconnectedTemporarily(_) | StreamItem::NextReconnect { .. }
                     | StreamItem::IdentityLevelIncreasing(_) | StreamItem::IdentityLevelIncreased) => {
-                    tracing::debug!(target: "flexspeak::connection", "dropped an event from a lost connection");
+                    tracing::debug!(target: "flexspeak::connection", session, "dropped an event from a lost connection");
                 },
                 Step::Network(Some(Ok(event))) => match event {
                     StreamItem::BookEvents(changes) => {
@@ -2290,9 +2301,7 @@ async fn run_connection(
                         if first_batch || !changes.iter().all(|change| matches!(change, BookEvent::Message { .. })) {
                             let snapshot = snapshot(&connection, hide_system.load(Ordering::Relaxed))?;
                             if crate::server_layout::wanted() {
-                                for icon in layout.record(state, &snapshot.channels) {
-                                    icons.want(icon, false);
-                                }
+                                layout_due.get_or_insert(Instant::now() + LAYOUT_SETTLES);
                             }
                             let _ = events.try_send(Event::State(snapshot));
                         }
@@ -2441,7 +2450,7 @@ async fn run_connection(
                                             format!("The server asked Flexspeak to slow down. Try again in about {seconds} seconds.")
                                         } else if error.error == tsclientlib::TsError::ClientInvalidId {
                                             "They are no longer on the server.".to_owned()
-                                        } else if refused(error) {
+                                        } else if refused(session, error) {
                                             let _ = events.try_send(Event::PermissionDenied);
                                             NO_PERMISSION.to_owned()
                                         } else {
@@ -2454,7 +2463,7 @@ async fn run_connection(
                                 match &reply.result {
                                     Ok(()) => { let _ = events.try_send(Event::Done(source)); },
                                     Err(error) if !reply.flooded => {
-                                        let detail = if refused(error) {
+                                        let detail = if refused(session, error) {
                                             let _ = events.try_send(Event::PermissionDenied);
                                             NO_PERMISSION.to_owned()
                                         } else {
@@ -2494,7 +2503,7 @@ async fn run_connection(
                                     } else if error.error == tsclientlib::TsError::ChannelInvalidPassword {
                                         let _ = events.try_send(Event::ChannelPasswordRequired(id));
                                     } else if !reply.flooded {
-                                        let denied = refused(&error);
+                                        let denied = refused(session, &error);
                                         if denied {
                                             let _ = events.try_send(Event::PermissionDenied);
                                         }
@@ -2535,7 +2544,7 @@ async fn run_connection(
                         tokio::spawn(async move {
                             let read = crate::icon_downloads::read(file).await;
                             if let Err(error) = &read {
-                                tracing::debug!(target: "flexspeak::connection", icon, %error, "icon not read");
+                                tracing::debug!(target: "flexspeak::connection", session, icon, %error, "icon not read");
                             }
                             let bytes = read.ok();
                             if let (Some(folder), Some(bytes)) = (keep, bytes.clone()) {
@@ -2632,13 +2641,23 @@ async fn run_connection(
                             }
                         }
                         let address = connection.get_server_address();
-                        let local = || crate::network::local_address(address);
+                        let local = || {
+                            let local = crate::network::local_address(address);
+                            if reachable.replace(local.is_some()) != local.is_some() {
+                                if local.is_some() {
+                                    tracing::info!(target: "flexspeak::connection", session, "this computer has a way to the server again");
+                                } else {
+                                    tracing::warn!(target: "flexspeak::connection", session, "this computer has no way to the server: its network is gone");
+                                }
+                            }
+                            local
+                        };
                         if connected {
                             // Packets that no longer reach the server: connect anew now, not when
                             // half a minute without answers has made it certain.
                             if let Ok(silence) = connection.get_server_silence()
                                 && let Some(change) = watch.connected(now, SystemTime::now(), silence, local) {
-                                tracing::warn!(target: "flexspeak::connection", ?change, silent_ms = silence.as_millis() as u64, "connecting anew");
+                                tracing::warn!(target: "flexspeak::connection", session, ?change, silent_ms = silence.as_millis() as u64, "connecting anew");
                                 connection.reconnect();
                                 if connection.get_state().is_err() {
                                     lose!(match change {
@@ -2649,7 +2668,7 @@ async fn run_connection(
                                 }
                             }
                         } else if (been_connected || config.unattended) && watch.waiting(now, SystemTime::now(), local) {
-                            tracing::info!(target: "flexspeak::connection", "the network is back or another one; trying now");
+                            tracing::info!(target: "flexspeak::connection", session, "the network is back or another one; trying now");
                             connection.reconnect();
                         }
                         if connected && pending_rename.is_none() && let Some((at, left)) = rename && now >= at {
@@ -2668,6 +2687,15 @@ async fn run_connection(
                         }
                         // Debug logging was switched off: what is left to fetch for it isn't needed.
                         if !crate::server_layout::wanted() && layout.stop() { icons.only(&icons_wanted); }
+                        if connected && layout_due.is_some_and(|due| now >= due) {
+                            layout_due = None;
+                            if crate::server_layout::wanted() {
+                                let snapshot = snapshot(&connection, hide_system.load(Ordering::Relaxed))?;
+                                for icon in layout.record(connection.get_state()?, &snapshot.channels) {
+                                    icons.want(icon, false);
+                                }
+                            }
+                        }
                         if connected && let Some(icon) = icons.tick(&mut flow.borrow_mut(), now) {
                             layout.missing(icon, "the server did not offer it");
                             if icons_wanted.remove(&icon) { let _ = events.try_send(Event::Icon(icon, None)); }
@@ -2697,9 +2725,9 @@ async fn run_connection(
                                 if quality.unstable() != unstable {
                                     unstable = quality.unstable();
                                     if unstable {
-                                        tracing::warn!(target: "flexspeak::connection", silent_seconds = quality.server_silent_seconds, "unstable");
+                                        tracing::warn!(target: "flexspeak::connection", session, silent_seconds = quality.server_silent_seconds, "unstable");
                                     } else {
-                                        tracing::info!(target: "flexspeak::connection", "stable again");
+                                        tracing::info!(target: "flexspeak::connection", session, "stable again");
                                     }
                                 }
                                 let _ = events.try_send(Event::Usage { network, connection: quality });
@@ -3055,7 +3083,7 @@ mod tests {
                 error,
                 missing_permission,
             };
-            join_refusal(&error, refused(&error))
+            join_refusal(&error, refused(1, &error))
         };
         assert_eq!(
             refusal(TsError::PermissionsClientInsufficient, None),

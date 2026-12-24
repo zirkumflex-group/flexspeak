@@ -147,9 +147,6 @@ pub struct EchoStats {
     pub erl: Option<f64>,
     /// Echo return loss enhancement, dB: how much echo cancellation removed.
     pub erle: Option<f64>,
-    /// Share of the last second the linear filter was diverging.
-    pub divergent_filter_fraction: Option<f64>,
-    pub residual_echo_likelihood: Option<f64>,
     /// The playback-to-microphone delay it estimates.
     pub delay_ms: Option<i32>,
     /// What went into and came out of it since the last read.

@@ -645,6 +645,7 @@ fn encode(event: Event) -> Value {
         Event::PermissionDenied => json!({ "type": "denied" }),
         Event::Refused(refusal) => json!({ "type": "refused", "text": refusal.sentence() }),
         Event::Done(source) => json!({ "type": "done", "source": format!("{source:?}") }),
+        Event::Streaming(streaming::Event::Lost) => json!({ "type": "ignored" }),
         Event::Streaming(streaming::Event::Catalog(list)) => json!({
             "type": "catalog",
             "streams": list.iter().map(stream).collect::<Vec<_>>(),

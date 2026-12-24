@@ -20,8 +20,6 @@ unsafe extern "C" {
 struct EchoStatsC {
     erl: f64,
     erle: f64,
-    divergent_filter_fraction: f64,
-    residual_echo_likelihood: f64,
     delay_ms: i32,
     present: u32,
     echo_in: [f64; 3],
@@ -93,9 +91,7 @@ impl Apm {
         Some(crate::audio_processing::EchoStats {
             erl: has(1).then_some(raw.erl),
             erle: has(2).then_some(raw.erle),
-            divergent_filter_fraction: has(4).then_some(raw.divergent_filter_fraction),
-            residual_echo_likelihood: has(8).then_some(raw.residual_echo_likelihood),
-            delay_ms: has(16).then_some(raw.delay_ms),
+            delay_ms: has(4).then_some(raw.delay_ms),
             energy: crate::audio_processing::EchoEnergy {
                 before: raw.echo_in,
                 after: raw.echo_out,

@@ -359,6 +359,12 @@ impl Capture {
     /// released.
     fn collect(&mut self) -> Result<Option<Picture>> {
         let pipeline = &mut self.pipeline;
+        let (width, height) = pipeline.output;
+        // Without memory for it, a finished frame waits where it is: a screen that then stays
+        // still wouldn't send it a second time.
+        if pipeline.queued.is_empty() || !super::room::for_picture(width, height) {
+            return Ok(None);
+        }
         let mut finished: Vec<(usize, D3D11_MAPPED_SUBRESOURCE)> = Vec::new();
         while let Some(&index) = pipeline.queued.front() {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -401,7 +407,6 @@ impl Capture {
             pipeline.queued.pop_front();
             finished.push((index, mapped));
         }
-        let (width, height) = pipeline.output;
         let mut newest = None;
         let last = finished.len().saturating_sub(1);
         for (position, (index, mapped)) in finished.into_iter().enumerate() {
@@ -1076,6 +1081,80 @@ mod tests {
                 .join()
                 .map_err(|_| anyhow!("The share's thread panicked"))??;
         }
+        Ok(())
+    }
+
+    /// While the computer has no memory left, pictures wait on the GPU instead of ending the app,
+    /// and come again once there is some.
+    #[test]
+    #[ignore = "Captures the real screen with the GPU"]
+    fn a_computer_out_of_memory_only_pauses_the_pictures() -> Result<()> {
+        use windows_sys::Win32::System::{
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            },
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::GetCurrentProcess,
+        };
+        // SAFETY: a job of our own, never closed, so that its limit can be moved.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        let limit = |bytes: Option<usize>| -> Result<()> {
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            if let Some(bytes) = bytes {
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+                limits.ProcessMemoryLimit = bytes;
+            }
+            // SAFETY: the structure and its size match the class asked for.
+            let set = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const limits).cast(),
+                    std::mem::size_of_val(&limits) as u32,
+                )
+            };
+            ensure!(set != 0, "No limit: {}", std::io::Error::last_os_error());
+            Ok(())
+        };
+        limit(None)?;
+        // SAFETY: both handles are valid; only this test process is limited.
+        let joined = unsafe { AssignProcessToJobObject(job, GetCurrentProcess()) };
+        ensure!(joined != 0, "No job: {}", std::io::Error::last_os_error());
+
+        let tick = Duration::from_millis(16);
+        let mut capture = Capture::open(Target::Screen(primary()), (2560, 1440), tick, true)?;
+        let mut pictures = |rounds: u32| -> Result<u32> {
+            let mut count = 0;
+            for _ in 0..rounds {
+                count += u32::from(capture.poll()?.is_some());
+                std::thread::sleep(tick);
+            }
+            Ok(count)
+        };
+        let before = pictures(60)?;
+        let mut used = PROCESS_MEMORY_COUNTERS::default();
+        // SAFETY: the structure is ours and its size is passed with it.
+        unsafe {
+            K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                &mut used,
+                std::mem::size_of_val(&used) as u32,
+            )
+        };
+        // Enough for everything small, too little for a picture.
+        limit(Some(used.PagefileUsage + 3 * 1024 * 1024))?;
+        println!(
+            "free: {:?}, room for a picture: {}",
+            crate::memory::free(),
+            crate::memory::room_for(2560 * 1440 * 3 / 2)
+        );
+        let during = pictures(60)?;
+        limit(None)?;
+        let after = pictures(60)?;
+        println!("pictures before {before}, without memory {during}, after {after}");
+        ensure!(before > 0 && during == 0 && after > 0);
         Ok(())
     }
 

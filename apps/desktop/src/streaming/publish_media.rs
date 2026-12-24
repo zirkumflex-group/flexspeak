@@ -204,7 +204,7 @@ mod native {
         MAX_CANDIDATES,
         pace::{Limits, Line, Looks, Next, Pictures, Reading, SoundClock},
         publishing::{MAX_VIEWERS, Quality, SourceKind, Struggle},
-        sdp,
+        room, sdp,
     };
     use super::*;
     use crate::audio::{self, RateConverter};
@@ -666,8 +666,8 @@ mod native {
     }
     impl Sink {
         /// Whether this picture is worth any work: asked before anything is converted.
-        fn wanted(&self) -> bool {
-            if !self.running.load(Ordering::Acquire) {
+        fn wanted(&self, width: u32, height: u32) -> bool {
+            if !self.running.load(Ordering::Acquire) || !room::for_picture(width, height) {
                 return false;
             }
             if self.idle.load(Ordering::Relaxed) {
@@ -687,7 +687,7 @@ mod native {
         }
         #[cfg(not(target_os = "ios"))]
         fn bgra(&self, data: &[u8], stride: u32, width: i32, height: i32) {
-            if self.wanted() {
+            if self.wanted(width.max(0) as u32, height.max(0) as u32) {
                 self.keep(video_buffer_reusing(
                     data,
                     stride,
@@ -701,7 +701,7 @@ mod native {
         /// A phone's screen. Held upright it is a tall picture, so the limit turns with it.
         #[cfg(target_os = "ios")]
         fn nv12(&self, picture: &super::super::broadcast::Picture<'_>) {
-            if self.wanted() {
+            if self.wanted(picture.width, picture.height) {
                 let (long, short) = unpack(self.largest.load(Ordering::Relaxed));
                 let largest = if picture.height > picture.width {
                     (short, long)
@@ -717,7 +717,7 @@ mod native {
         }
         #[cfg(target_os = "windows")]
         fn planes(&self, planes: &camera::Planes<'_>) {
-            if self.wanted() {
+            if self.wanted(planes.width, planes.height) {
                 self.keep(video_buffer_from_planes(
                     planes,
                     unpack(self.largest.load(Ordering::Relaxed)),
@@ -1161,6 +1161,7 @@ mod native {
         /// How their connection does, and the last reading of it.
         line: Line,
         read: Option<Totals>,
+        reading: Option<Reading>,
         answered: bool,
         /// Its answer is being applied; candidates wait for it.
         answering: bool,
@@ -1200,8 +1201,9 @@ mod native {
     }
 
     /// How a viewer's video goes out, with debug logging on: what the encoder aims for and what
-    /// holds it back, what the viewer asked for again and lost. Totals since they joined, except
-    /// the target, the frame rate and the round trip.
+    /// the connection is thought to carry, what the viewer asked for again and lost, and how long
+    /// ago they last said so. Totals since they joined, except the target, that estimate, the
+    /// frame rate, the round trip and the age of their report.
     fn log_viewer(id: PeerKey, stats: &[libwebrtc::stats::RtcStats]) {
         use libwebrtc::stats::RtcStats;
         let Some(out) = stats.iter().find_map(|stat| match stat {
@@ -1216,10 +1218,17 @@ mod native {
             }
             _ => None,
         });
+        let carries = stats.iter().find_map(|stat| match stat {
+            RtcStats::CandidatePair(pair) if pair.candidate_pair.nominated => {
+                Some(pair.candidate_pair.available_outgoing_bitrate)
+            }
+            _ => None,
+        });
         tracing::debug!(
             target: "flexspeak::stream",
             viewer = id.client,
             serial = id.serial,
+            carries_kbps = carries.map(|bits| (bits / 1000.0).round()),
             target_kbps = (out.outbound.target_bitrate / 1000.0).round(),
             bytes = out.sent.bytes_sent,
             fps = out.outbound.frames_per_second,
@@ -1232,9 +1241,9 @@ mod native {
             nacks = out.outbound.nack_count,
             keyframe_requests = out.outbound.pli_count + out.outbound.fir_count,
             retransmitted = out.outbound.retransmitted_packets_sent,
-            limited_by = ?out.outbound.quality_limitation_reason,
             lost = remote.map(|remote| remote.received.packets_lost),
             rtt_ms = remote.map(|remote| (remote.remote_inbound.round_trip_time * 1000.0).round()),
+            report_age_ms = remote.map(|remote| (out.rtc.timestamp - remote.rtc.timestamp) / 1000),
             encoder = out.outbound.encoder_implementation.as_str(),
             "viewer stats"
         );
@@ -1292,6 +1301,7 @@ mod native {
                     .and_then(|remote| Duration::try_from_secs_f64(remote.round_trip_time).ok())
                     .unwrap_or_default(),
             };
+            self.reading = Some(reading);
             // WebRTC shrinks a camera's VP8 picture by itself, and nothing else.
             let next = self.line.read(reading, quality, pixels, !(camera && vp8));
             (next, now.asked != before.asked)
@@ -1446,8 +1456,17 @@ mod native {
         events: &mpsc::Sender<Output>,
         reason: &anyhow::Error,
     ) -> Result<()> {
-        tracing::warn!("Viewer {id:?} left the share: {reason:#}");
-        peers.remove(&id);
+        let peer = peers.remove(&id);
+        let away = peer.as_ref().and_then(|peer| peer.disconnected);
+        tracing::warn!(
+            target: "flexspeak::stream",
+            viewer = id.client,
+            serial = id.serial,
+            watched_s = peer.as_ref().map(|peer| peer.started.elapsed().as_secs()),
+            disconnected_s = away.map(|since| since.elapsed().as_secs()),
+            reason = format!("{reason:#}"),
+            "viewer left the share"
+        );
         emit(events, Output::Left(id))
     }
     impl Drop for Peer {
@@ -1586,6 +1605,7 @@ mod native {
             video,
             line: Line::default(),
             read: None,
+            reading: None,
             answered: false,
             answering: false,
             candidates: vec![],
@@ -2036,14 +2056,19 @@ mod native {
                             let _ = emit(events,Output::Signal(id,value));
                         },
                         Callback::State(id,PeerConnectionState::Connected) => if let Some(peer) = peers.get_mut(&id) {
-                            peer.disconnected = None;
+                            if let Some(since) = peer.disconnected.take() {
+                                tracing::info!(target: "flexspeak::stream", viewer = id.client, serial = id.serial, after_ms = since.elapsed().as_millis() as u64, "viewer reached again");
+                            }
                             // Their first pictures, at the full rate even of a still screen.
                             pictures.wake(Instant::now());
                             emit(events,Output::Connected(id))?;
                         },
                         // Disconnected can recover by itself; the tick ends it after a grace.
-                        Callback::State(id,PeerConnectionState::Disconnected) => if let Some(peer) = peers.get_mut(&id) {
-                            peer.disconnected.get_or_insert_with(Instant::now);
+                        Callback::State(id,PeerConnectionState::Disconnected) => if let Some(peer) = peers.get_mut(&id)
+                            && peer.disconnected.is_none()
+                        {
+                            peer.disconnected = Some(Instant::now());
+                            tracing::info!(target: "flexspeak::stream", viewer = id.client, serial = id.serial, "viewer out of reach");
                         },
                         Callback::State(id,PeerConnectionState::Failed | PeerConnectionState::Closed) if peers.contains_key(&id) => {
                             leave(&mut peers, id, events, &anyhow!("The connection ended"))?;
@@ -2083,7 +2108,10 @@ mod native {
                         #[cfg(not(target_os = "windows"))]
                         let repeats = false;
                         let now = Instant::now();
-                        if (fresh || repeats) && pictures.due(fresh, now) && let Some(frame) = &mut picture {
+                        // A viewer who gets it smaller has a copy made of it.
+                        if (fresh || repeats) && pictures.due(fresh, now) && let Some(frame) = &mut picture
+                            && room::for_picture(frame.buffer.0.width(), frame.buffer.0.height())
+                        {
                             let since = if fresh { taken } else { now }.saturating_duration_since(start);
                             stamp = (stamp + 1).max(since.as_micros() as i64);
                             frame.timestamp_us = stamp;
@@ -2153,7 +2181,21 @@ mod native {
                                 if let Err(error) = measure(&peer.pc, limits, rate) { tracing::warn!("Could not measure the connection of viewer {id:?}: {error:#}"); }
                             }
                             if next.changed {
-                                tracing::info!(target: "flexspeak::stream", viewer = id.client, serial = id.serial, fps = limits.fps, shrink = limits.shrink, floor_kbps = limits.floor.map(|floor| floor / 1000), "viewer's limits changed");
+                                let kbps = |bits: f64| (bits / 1000.0).round();
+                                let reading = peer.reading;
+                                tracing::info!(
+                                    target: "flexspeak::stream",
+                                    viewer = id.client,
+                                    serial = id.serial,
+                                    max_fps = limits.fps,
+                                    shrink = limits.shrink,
+                                    floor_kbps = limits.floor.map(|floor| floor / 1000),
+                                    target_kbps = reading.map(|reading| kbps(reading.target)),
+                                    sent_kbps = reading.map(|reading| kbps(reading.sent)),
+                                    lost_percent = reading.map(|reading| (reading.lost * 100.0).round()),
+                                    rtt_ms = reading.map(|reading| reading.round_trip.as_millis() as u64),
+                                    "viewer's limits changed"
+                                );
                                 if let Err(error) = limit(&peer.pc, quality, limits) { tracing::warn!("Could not change the limits of viewer {id:?}: {error:#}"); }
                             }
                         }
@@ -3713,8 +3755,9 @@ a=rtpmap:45 AV1/90000
             pictures: Pictures,
             start: Instant,
             tick: usize,
-            /// Whether the viewer's stats are followed, and when they last were.
-            follows: bool,
+            /// For a picture of how many pixels the viewer's stats are followed, and when they last
+            /// were.
+            follows: Option<u32>,
             read: Instant,
         }
         impl Show {
@@ -3735,9 +3778,11 @@ a=rtpmap:45 AV1/90000
                     each(begun.elapsed().as_secs_f64());
                     self.audio.capture_frame(&block(vec![0; BLOCK])).await?;
                     let now = Instant::now();
-                    if self.follows && now - self.read >= VIEWER_STATS {
+                    if let Some(pixels) = self.follows
+                        && now - self.read >= VIEWER_STATS
+                    {
                         self.read = now;
-                        self.pair.follow(self.quality, 1280 * 720).await?;
+                        self.pair.follow(self.quality, pixels).await?;
                     }
                     if now < next {
                         continue;
@@ -3787,7 +3832,7 @@ a=rtpmap:45 AV1/90000
                     pictures: Pictures::new(frame_interval(quality), start),
                     start,
                     tick: 0,
-                    follows: helped,
+                    follows: helped.then_some(1280 * 720),
                     read: start,
                 };
                 show.run(5.0, true, |_| {}).await?;
@@ -3831,6 +3876,115 @@ a=rtpmap:45 AV1/90000
                 least >= 1500.0,
                 "Seconds later the target was still {least:.0}"
             );
+            Ok(())
+        }
+
+        /// A 1440p share to one viewer whose line carried 6 Mbit/s and more, for the floor it then
+        /// has (see [`pace`]) and for the one every line has. `bad` is what happens to the line,
+        /// second by second; what comes out is, for each second of motion after it, the pictures
+        /// the viewer got and the target.
+        async fn after_a_good_spell(
+            higher: bool,
+            still: f64,
+            bad: impl Fn(&Weather, f64),
+            lasts: f64,
+            seconds: u32,
+        ) -> Result<Vec<(u64, f64)>> {
+            let factory = test_factory();
+            let size = (2560, 1440);
+            let quality = crate::streaming::publishing::Preset::Quality.quality();
+            let audio = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 0);
+            let relay = Relay::new();
+            let weather = relay.weather.clone();
+            weather.delay_ms.store(15, Ordering::Relaxed);
+            let mut pair = Pair::join(&factory, &audio, quality, true, true, Some(relay)).await?;
+            let start = Instant::now();
+            pair.sender.line.usual_floor = !higher;
+            let mut show = Show {
+                pair,
+                audio,
+                quality,
+                reel: reel(size),
+                pictures: Pictures::new(frame_interval(quality), start),
+                start,
+                tick: 0,
+                follows: Some(size.0 * size.1),
+                read: start,
+            };
+            show.run(8.0, true, |_| {}).await?;
+            let good = show.pair.outbound().await?.kbps;
+            ensure!(good > 4200.0, "The line only came to {good:.0} kbit/s");
+            show.run(still, false, |_| {}).await?;
+            show.run(lasts, false, |at| bad(&weather, at)).await?;
+            let mut seen = Vec::new();
+            let shown = |pair: &Pair| pair.surface.latest().map_or(0, |frame| frame.sequence);
+            let mut before = shown(&show.pair);
+            for _ in 0..seconds {
+                show.run(1.0, true, |_| {}).await?;
+                let now = shown(&show.pair);
+                seen.push((now - before, show.pair.outbound().await?.kbps));
+                before = now;
+            }
+            let sender = &show.pair.sender;
+            println!(
+                "higher floor {higher}: {good:.0} kbit/s before; then {:?}, {:?}, {:?}",
+                seen.iter()
+                    .map(|(fps, kbps)| format!("{fps} at {kbps:.0}"))
+                    .collect::<Vec<_>>(),
+                sender.reading,
+                sender.line.limits(quality),
+            );
+            Ok(seen)
+        }
+
+        /// The same for a line with only the usual floor and for one with the higher, at once.
+        fn both<F: Future<Output = Result<Vec<(u64, f64)>>>>(
+            run: impl Fn(bool) -> F + Copy + Send + 'static,
+        ) -> Result<[Vec<(u64, f64)>; 2]> {
+            let [usual, higher] = [false, true].map(|higher| {
+                std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?
+                        .block_on(run(higher))
+                })
+            });
+            Ok([usual, higher].map(|run| run.join().unwrap()))
+                .and_then(|[usual, higher]| Ok([usual?, higher?]))
+        }
+
+        /// The estimate falls for a few late packets on a line that is fine: the higher floor
+        /// keeps what the picture needs.
+        #[test]
+        #[ignore = "Native codec/UDP integration over a simulated line, about 25 s; no capture or server"]
+        fn late_packets_leave_a_large_picture_what_it_needs() -> Result<()> {
+            let [_, higher] = both(|higher| {
+                let late = |weather: &Weather, at: f64| {
+                    let late = if at < 0.6 { at } else { (1.2 - at).max(0.0) } * 500.0;
+                    weather.delay_ms.store(15 + late as u64, Ordering::Relaxed);
+                };
+                after_a_good_spell(higher, 6.0, late, 1.2, 8)
+            })?;
+            let least = higher
+                .iter()
+                .map(|(_, kbps)| *kbps)
+                .fold(f64::MAX, f64::min);
+            ensure!(least > 1700.0, "The target fell to {least:.0}");
+            Ok(())
+        }
+
+        /// The line really gets worse, to less than the higher floor: that must not cost the
+        /// viewer much more of the picture than the usual one does.
+        #[test]
+        #[ignore = "Native codec/UDP integration over a simulated line, about 30 s; no capture or server"]
+        fn a_good_line_that_gets_worse_loses_its_higher_floor() -> Result<()> {
+            let seen = both(|higher| {
+                let worse = |weather: &Weather, _: f64| weather.kbps.store(1200, Ordering::Relaxed);
+                after_a_good_spell(higher, 0.0, worse, 0.1, 18)
+            })?;
+            let got = seen.map(|seen| seen.iter().map(|(fps, _)| *fps).sum::<u64>());
+            println!("Pictures in 18 s: {got:?}");
+            ensure!(got[1] * 10 >= got[0] * 8, "The higher floor cost pictures");
             Ok(())
         }
 

@@ -279,6 +279,7 @@ fn install_crash_hooks() {
             panic_thread = thread,
             location,
             backtrace = %backtrace,
+            stack = stack(),
             "panic: {message}"
         );
         flush(Duration::from_secs(1));
@@ -288,18 +289,29 @@ fn install_crash_hooks() {
     native::install();
 }
 
+/// Where this thread is, innermost first, each as a file and how far into it. A release has no
+/// names in its backtraces; with the build number this is enough to find the functions.
+fn stack() -> String {
+    #[cfg(windows)]
+    return native::stack(None);
+    #[cfg(not(windows))]
+    String::new()
+}
+
 #[cfg(windows)]
 mod native {
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{HMODULE, MAX_PATH};
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
+        CONTEXT, EXCEPTION_POINTERS, RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind,
+        SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
     };
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         GetModuleFileNameW, GetModuleHandleExW,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 
     /// Lets Windows go on to its own crash handling.
     const CONTINUE_SEARCH: i32 = 0;
@@ -330,10 +342,78 @@ mod native {
             module,
             offset = format!("{offset:#x}"),
             crash_thread = std::thread::current().name().unwrap_or("unnamed"),
+            system_free_mb = crate::memory::free().map(|bytes| bytes >> 20),
             "native crash"
         );
         super::flush(Duration::from_secs(1));
+        // A line of its own, after the one above is safe: walking a damaged stack may crash too.
+        // SAFETY: the same pointers; the context is that of the thread that crashed, this one.
+        let context = unsafe { pointers.as_ref().and_then(|p| p.ContextRecord.as_ref()) };
+        tracing::error!(target: "flexspeak::crash", stack = stack(context), "native crash stack");
+        super::flush(Duration::from_secs(1));
         CONTINUE_SEARCH
+    }
+
+    /// Frames written at most; a stack that overflowed has thousands.
+    const FRAMES: usize = 48;
+
+    /// Windows wants a context at a multiple of 16, which the binding's type doesn't ask for.
+    #[repr(C, align(16))]
+    struct Registers(CONTEXT);
+
+    /// The way to `from`, or to here, as `Flexspeak.exe+0x4a4d611` for each frame.
+    pub fn stack(from: Option<&CONTEXT>) -> String {
+        // SAFETY: the context is a copy of our own, or filled in for this very thread. Windows
+        // unwinds it with the function tables of the modules loaded, reading this thread's stack.
+        unsafe {
+            let mut registers = Registers(from.copied().unwrap_or_default());
+            let context = &mut registers.0;
+            if from.is_none() {
+                RtlCaptureContext(context);
+            }
+            let mut frames = Vec::with_capacity(FRAMES);
+            while context.Rip != 0 && frames.len() < FRAMES {
+                let (module, offset) = module_of(context.Rip as usize);
+                let file = module.rsplit('\\').next().unwrap_or_default();
+                frames.push(format!("{file}+{offset:#x}"));
+                let mut image = 0;
+                let entry = RtlLookupFunctionEntry(context.Rip, &mut image, std::ptr::null_mut());
+                let before = context.Rsp;
+                if entry.is_null() {
+                    // A function without a frame of its own: only the way back is on the stack.
+                    // After a jump into nowhere that is all there is to go by, too.
+                    if !on_this_stack(context.Rsp) {
+                        break;
+                    }
+                    context.Rip = *(context.Rsp as *const u64);
+                    context.Rsp += 8;
+                } else {
+                    let (mut data, mut frame) = (std::ptr::null_mut(), 0);
+                    RtlVirtualUnwind(
+                        UNW_FLAG_NHANDLER,
+                        image,
+                        context.Rip,
+                        entry,
+                        context,
+                        &mut data,
+                        &mut frame,
+                        std::ptr::null_mut(),
+                    );
+                }
+                if context.Rsp <= before {
+                    break;
+                }
+            }
+            frames.join(" ")
+        }
+    }
+
+    /// Whether a value can be read at this address of the thread's own stack.
+    fn on_this_stack(address: u64) -> bool {
+        let (mut low, mut high) = (0, 0);
+        // SAFETY: plain out values, filled in for this thread.
+        unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+        address.is_multiple_of(8) && address >= low as u64 && address + 8 <= high as u64
     }
 
     /// The file the crashing code is from, and how far into it, which with the build number
@@ -401,11 +481,84 @@ impl<S> Filter<S> for Switchable {
     }
 }
 
+/// What libwebrtc warns of though nothing is wrong, by source file and words. These were nearly
+/// every warning and error in the log and hid the few that mattered.
+const HARMLESS: [(&str, &str); 14] = [
+    // It tries its STUN and TURN servers from every adapter, a virtual machine's too, which
+    // leads nowhere (streaming/adapters.rs). A connection that fails has lines of its own.
+    ("stun_port.cc", "UDP send of"),
+    ("stun_port.cc", "Binding request timed out"),
+    ("connection.cc", "Failed to send STUN ping"),
+    ("physical_socket_server.cc", "got FD_CONNECT_BIT error"),
+    ("physical_socket_server.cc", "OPT_DSCP not supported"),
+    // Our own wishes, noticed.
+    ("sdp_munging_detector.cc", "SDP munging"),
+    ("video_receive_stream2.cc", "Multiple playout delays set"),
+    (
+        "goog_cc_network_control.cc",
+        "start bitrate smaller than min",
+    ),
+    // How it is built.
+    ("webrtc_video_engine.cc", "duplicate codecs"),
+    ("input_volume_stats_reporter.cc", "Will not log any"),
+    (
+        "jsep_transport_controller.cc",
+        "the JsepTransport doesn't exist",
+    ),
+    // An adapter without a screen, asked for the sources to share.
+    ("dxgi_adapter_duplicator.cc", "Cannot initialize any"),
+    ("dxgi_duplicator_controller.cc", "Failed to initialize"),
+    (
+        "dxgi_duplicator_controller.cc",
+        "Count of references reaches zero",
+    ),
+];
+
+/// Whether this is one of those lines, as "(stun_port.cc:124): Binding request timed out …".
+fn harmless(target: &str, message: &str) -> bool {
+    target == "libwebrtc"
+        && message
+            .strip_prefix('(')
+            .and_then(|message| message.split_once(':'))
+            .is_some_and(|(file, text)| {
+                HARMLESS
+                    .iter()
+                    .any(|(from, words)| *from == file && text.contains(words))
+            })
+}
+
+/// An event's message alone.
+#[derive(Default)]
+struct Said(String);
+
+impl tracing::field::Visit for Said {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            let _ = write!(self.0, "{value:?}");
+        }
+    }
+}
+
+/// The level an event is written with, or `None` to leave it out: a harmless line is only a
+/// detail for debugging.
+fn level_of(event: &Event<'_>, debug: bool) -> Option<Level> {
+    let normalized = event.normalized_metadata();
+    let meta = normalized.as_ref().unwrap_or_else(|| event.metadata());
+    if meta.target() == "libwebrtc" {
+        let mut message = Said::default();
+        event.record(&mut message);
+        if harmless(meta.target(), &message.0) {
+            return debug.then_some(Level::DEBUG);
+        }
+    }
+    Some(*meta.level())
+}
+
 /// Writes each event as one line of JSON for the writer thread.
 struct JsonLines;
 
 /// One event as a line of JSON, newline included.
-fn format_line<S>(event: &Event<'_>, ctx: &Context<'_, S>) -> String
+fn format_line<S>(event: &Event<'_>, level: Level, ctx: &Context<'_, S>) -> String
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
@@ -419,7 +572,7 @@ where
         chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f%:z")
     );
     line.push_str("\",\"level\":\"");
-    line.push_str(level_name(*meta.level()));
+    line.push_str(level_name(level));
     line.push_str("\",\"target\":");
     push_string(&mut line, meta.target());
     if let (Some(file), Some(number)) = (meta.file(), meta.line()) {
@@ -452,7 +605,10 @@ where
         let Some(sink) = SINK.get() else {
             return;
         };
-        let mut line = format_line(event, &ctx);
+        let Some(level) = level_of(event, debug_lines()) else {
+            return;
+        };
+        let mut line = format_line(event, level, &ctx);
         let dropped = DROPPED.swap(0, Ordering::Relaxed);
         if dropped > 0 {
             let note = format!(
@@ -891,6 +1047,77 @@ mod tests {
         assert_eq!(*lines.lock().unwrap(), ["flexspeak::connection"; 3]);
     }
 
+    /// A native crash leaves its place, the way there and the memory left in the log. The crash
+    /// happens in a copy of this test program, which runs only this test, with `LOGS` set.
+    #[cfg(windows)]
+    #[test]
+    fn a_native_crash_says_where_it_was() {
+        const LOGS: &str = "NATIVE_VOICE_LOGS";
+        const CHILD: &str = "FLEXSPEAK_CRASH_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            use windows_sys::Win32::System::Diagnostics::Debug::{
+                DebugBreak, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+            };
+            init(true, false, false);
+            // SAFETY: no report or dump for this one; then the crash that is wanted.
+            unsafe {
+                SetErrorMode(SEM_NOGPFAULTERRORBOX);
+                DebugBreak();
+            }
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!("flexspeak-crash-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "diagnostics::tests::a_native_crash_says_where_it_was",
+            ])
+            .env(CHILD, "1")
+            .env(LOGS, &folder)
+            .env_remove("RUST_LOG")
+            .output()
+            .unwrap();
+        assert!(!ended.status.success());
+        let log = fs::read_dir(&folder).unwrap().next().unwrap().unwrap();
+        let lines = fs::read_to_string(log.path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["target"] == "flexspeak::crash")
+            .collect::<Vec<_>>();
+        fs::remove_dir_all(&folder).unwrap();
+        let [crash, stack] = lines.as_slice() else {
+            panic!("{lines:?}");
+        };
+        assert_eq!(crash["code"], "0x80000003");
+        assert!(
+            crash["system_free_mb"]
+                .as_u64()
+                .is_some_and(|free| free > 0)
+        );
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.file_name().unwrap().to_string_lossy().into_owned();
+        let stack = stack["stack"]
+            .as_str()
+            .unwrap()
+            .split(' ')
+            .collect::<Vec<_>>();
+        // From the system's own breakpoint through this test down to where its thread began.
+        assert!(
+            stack[0].to_lowercase().starts_with("kernelbase.dll+0x"),
+            "{stack:?}"
+        );
+        assert!(
+            stack.iter().filter(|at| at.starts_with(&exe)).count() > 3,
+            "{stack:?}"
+        );
+        assert!(
+            stack.last().unwrap().starts_with("ntdll.dll+0x"),
+            "{stack:?}"
+        );
+    }
+
     #[test]
     fn redact_blanks_secrets_and_keeps_the_rest() {
         let mut value = serde_json::json!({
@@ -919,7 +1146,8 @@ mod tests {
         struct Capture(Arc<Mutex<Vec<String>>>);
         impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
             fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-                self.0.lock().unwrap().push(format_line(event, &ctx));
+                let level = level_of(event, true).unwrap();
+                self.0.lock().unwrap().push(format_line(event, level, &ctx));
             }
         }
         let lines = Arc::new(Mutex::new(Vec::new()));
@@ -943,6 +1171,54 @@ mod tests {
         assert_eq!(value["_level"], 7);
         assert!(value["src"].as_str().unwrap().contains("diagnostics.rs"));
         assert!(lines[0].starts_with("{\"ts\":\""));
+    }
+
+    /// libwebrtc's lines as they are in real logs. What says nothing is wrong isn't a warning,
+    /// and what may be stays one.
+    #[test]
+    fn harmless_webrtc_lines_are_kept_for_debugging_only() {
+        for line in [
+            "(stun_port.cc:124): Binding request timed out from 192.168.56.x:55707 (1)",
+            "(stun_port.cc:560): Port[4f:0:1:0:host:Net[Hyper-V:172.25.16.x/20:Ethernet:id=1]]: \
+             UDP send of 20 bytes to host turn.teamspeak.com:3478 (34.79.37.x:3478) failed with \
+             error 10051",
+            "(connection.cc:935): Conn[4a:1:Net[VirtualBox:192.168.56.x/24:Ethernet:id=2]:a:1:0:\
+             host:udp:192.168.56.x:52708->b:1:1685921535:srflx:udp:176.198.77.x:51|C--I|-|0|0|7|-]\
+             : Failed to send STUN ping  err=-1 id=67474b6b",
+            "(physical_socket_server.cc:790): Socket::OPT_DSCP not supported.",
+        ] {
+            assert!(harmless("libwebrtc", line), "{line}");
+            assert!(!harmless("flexspeak", line));
+        }
+        for line in [
+            "(video_receive_stream2.cc:863): Failed to decode frame. Return code: -1, SSRC: 7",
+            "(srtp_transport.cc:201): Failed to unprotect RTP packet: size=1112, seqnum=5",
+            "(connection.cc:1021): Failed to parse a STUN message",
+            "Binding request timed out",
+            "",
+        ] {
+            assert!(!harmless("libwebrtc", line), "{line}");
+        }
+        use std::sync::{Arc, Mutex};
+        struct Levels(bool, Arc<Mutex<Vec<Option<Level>>>>);
+        impl<S: Subscriber> Layer<S> for Levels {
+            fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+                self.1.lock().unwrap().push(level_of(event, self.0));
+            }
+        }
+        for (debug, expected) in [
+            (false, [None, Some(Level::WARN)]),
+            (true, [Some(Level::DEBUG), Some(Level::WARN)]),
+        ] {
+            let levels = Arc::default();
+            let layer = Levels(debug, Arc::clone(&levels));
+            tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+                let line = "(physical_socket_server.cc:790): Socket::OPT_DSCP not supported.";
+                tracing::warn!(target: "libwebrtc", "{}", line);
+                tracing::warn!(target: "libwebrtc", "{}", "(a.cc:1): Failed to decode frame");
+            });
+            assert_eq!(*levels.lock().unwrap(), expected);
+        }
     }
 
     #[test]

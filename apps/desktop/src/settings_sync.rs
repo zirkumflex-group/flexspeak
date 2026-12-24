@@ -154,12 +154,15 @@ impl SettingsSync {
         self.server_data = None;
         self.sending = None;
         self.choice = None;
-        self.reached();
+        self.offline = false;
+        self.failures = 0;
     }
 
     /// The server answered: whatever fails next starts from the short wait again.
     fn reached(&mut self) {
-        self.offline = false;
+        if std::mem::take(&mut self.offline) {
+            tracing::info!(target: "flexspeak::settings", "settings sync: the server answers again");
+        }
         self.failures = 0;
     }
 
@@ -259,6 +262,7 @@ impl SettingsSync {
             }
             Answer::Saved(_, Ok(saved)) => {
                 self.reached();
+                tracing::info!(target: "flexspeak::settings", version = saved.version, "settings sync: saved");
                 self.server_data = self.sending.take();
                 self.seen = saved.version;
                 self.last_synced = Some(now);
@@ -273,6 +277,7 @@ impl SettingsSync {
             }
             // Another computer saved first: its copy wins, and this computer's change is lost.
             Answer::Saved(_, Err(problem)) if problem.error == problem::CONFLICT => {
+                tracing::info!(target: "flexspeak::settings", "settings sync: another computer saved first, its copy wins");
                 self.sending = None;
                 self.save_due = None;
                 vec![self.fetch(now)]
@@ -295,7 +300,9 @@ impl SettingsSync {
     /// changes.
     fn trouble(&mut self, problem: &Problem) {
         if problem.error != OFFLINE {
-            tracing::warn!("Settings sync: {}", problem.message);
+            tracing::warn!(target: "flexspeak::settings", "Settings sync: {}", problem.message);
+        } else if !self.offline {
+            tracing::info!(target: "flexspeak::settings", "settings sync: the server doesn't answer");
         }
         self.offline = true;
         self.failures = self.failures.saturating_add(1);
@@ -324,6 +331,7 @@ impl SettingsSync {
                 self.choice = None;
                 return self.agree(now, copy.version);
             }
+            tracing::info!(target: "flexspeak::settings", version = copy.version, "settings sync: the account's copy differs, waiting for a choice");
             self.choice = Some(copy);
             return Vec::new();
         }
@@ -348,6 +356,7 @@ impl SettingsSync {
     }
 
     fn take(&mut self, now: Instant, synced: Synced, version: i64) -> Vec<Effect> {
+        tracing::info!(target: "flexspeak::settings", version, seen = self.seen, "settings sync: took the account's copy");
         self.save_due = None;
         self.observed = None;
         let mut effects = vec![Effect::Apply(Box::new(synced))];

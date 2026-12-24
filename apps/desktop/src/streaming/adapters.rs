@@ -4,8 +4,8 @@
 //! TeamSpeak server, though no publisher or viewer can reach these addresses.
 //!
 //! libwebrtc can't be told to leave an adapter out, so the candidates are dropped before they
-//! are sent. It still tries its STUN servers from these adapters, which logs a failed send per
-//! server; not gathering on them at all would take a change to the WebRTC fork.
+//! are sent. It still tries its STUN servers from these adapters, which it reports as a
+//! failed send per server (`diagnostics` keeps those out of the log); not gathering on them at all would take a change to the WebRTC fork.
 //!
 //! Only an adapter with no gateway counts: a Hyper-V switch bridged to the network card
 //! carries the computer's own connection, and its candidates stay.

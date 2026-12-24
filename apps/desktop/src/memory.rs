@@ -98,6 +98,49 @@ pub fn snapshot() -> HeapUsage {
     ALLOCATOR.snapshot()
 }
 
+/// How much more memory this process can still be given: what the whole computer has left,
+/// page file included. `None` where the system doesn't say.
+pub fn free() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the structure is owned here and its size is set.
+        let read = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+        read.then_some(status.ullAvailPageFile)
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// Whether `bytes` more can be had right now. For large blocks that libwebrtc allocates, which
+/// ends the whole app when it is refused one: on 2026-12-24 a browser took all the memory there
+/// was for two seconds, twice, and a shared screen's next picture was the end each time.
+pub fn room_for(bytes: usize) -> bool {
+    // Asking for the block would settle it as well, but then the memory log takes the block for
+    // a jump now and then. A test's limit counts only for its own process, which `free` misses.
+    if !cfg!(test) && free().is_some_and(|free| free >= bytes as u64) {
+        return true;
+    }
+    // Windows may still enlarge its page file for whoever asks. Not through `ALLOCATOR`, whose
+    // peak would count it.
+    let Ok(layout) = Layout::from_size_align(bytes.max(1), 16) else {
+        return false;
+    };
+    // SAFETY: the layout isn't empty; the block is given back at once with the same layout.
+    unsafe {
+        let block = std::hint::black_box(System.alloc(layout));
+        if block.is_null() {
+            return false;
+        }
+        System.dealloc(block, layout);
+    }
+    true
+}
+
 // Tests run in parallel, so a test that bounds its own allocations counts only its thread's.
 // The const-initialised cell needs no allocation and no destructor, and `try_with` never panics.
 #[cfg(test)]

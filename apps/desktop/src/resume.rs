@@ -87,8 +87,8 @@ pub struct Server {
     /// It hadn't got through even once: `muted` and `deafened` say nothing, and the microphone
     /// starts there as on any new connection.
     pub untouched: bool,
-    /// What you shared there, the oldest first. Empty with Settings > Updates > Share again
-    /// after an update switched off.
+    /// What you shared there, the oldest first. Empty with Settings > Streaming > Share
+    /// again by itself switched off.
     #[serde(deserialize_with = "readable", skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<Share>,
 }

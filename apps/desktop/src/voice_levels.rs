@@ -403,8 +403,6 @@ fn report_mic(engine: &mut EngineLevels) {
         erle = round(echo.erle),
         erl = round(echo.erl),
         echo_delay_ms = echo.delay_ms,
-        divergent = round(echo.divergent_filter_fraction),
-        residual_echo = round(echo.residual_echo_likelihood),
         "mic"
     );
 }

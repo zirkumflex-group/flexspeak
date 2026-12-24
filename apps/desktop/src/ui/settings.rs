@@ -1800,8 +1800,7 @@ fn general_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
     vec![window_section(s, t, k), file_section(s, t)]
 }
 
-/// This build and the next one, whether updates download by themselves and shares go on after
-/// one, and installing Flexspeak while it runs from somewhere temporary.
+/// This build and the next one, whether updates download by themselves, and installing Flexspeak while it runs from somewhere temporary.
 fn update_section(s: &App, t: &Theme, k: &Kit) -> Section {
     let mut rows = vec![
         item("", "", updates::status_row(s, t)),
@@ -1819,24 +1818,6 @@ fn update_section(s: &App, t: &Theme, k: &Kit) -> Section {
                     true,
                     k,
                     |_, on| Message::Updater(crate::updater::Event::AutoDownload(on)),
-                ),
-            ),
-        ),
-        item(
-            "Share again after an update",
-            "share again after an update resume continue stream streaming screen window camera \
-             restart",
-            form_row(
-                t,
-                "Share again after an update",
-                Some("What you were sharing goes live again as it was, once Flexspeak is back."),
-                switch(
-                    "share-after-update",
-                    "Share again after an update",
-                    s.share_after_update,
-                    true,
-                    k,
-                    |_, on| Message::ShareAfterUpdate(on),
                 ),
             ),
         ),
@@ -3040,7 +3021,8 @@ fn watching_section(s: &App, t: &Theme, k: &Kit) -> Section {
     )
 }
 
-/// How your screen shares are encoded and captured. Both are Windows only.
+/// How your screen shares are encoded and captured, both Windows only, and whether one that was
+/// cut off goes live again.
 fn streaming_section(s: &App, t: &Theme, k: &Kit) -> Section {
     let options = s.stream_options;
     let available = cfg!(windows);
@@ -3081,11 +3063,32 @@ fn streaming_section(s: &App, t: &Theme, k: &Kit) -> Section {
                 ),
             ),
         ),
+        item(
+            "Share again by itself",
+            "share again by itself after an update resume continue stream streaming screen window \
+             camera restart connection lost dropped reconnect",
+            form_row(
+                t,
+                "Share again by itself",
+                Some(
+                    "After an update or a lost connection, what you were sharing goes live again \
+                     as it was.",
+                ),
+                switch(
+                    "share-after-update",
+                    "Share again by itself",
+                    s.share_after_update,
+                    true,
+                    k,
+                    |_, on| Message::ShareAfterUpdate(on),
+                ),
+            ),
+        ),
     ];
     let note = if available {
-        "Both apply from your next share on."
+        "Hardware encoding and fast capture apply from your next share on."
     } else {
-        "Available on Windows."
+        "Hardware encoding and fast capture are available on Windows."
     };
     Section::boxed(
         "streaming",
@@ -3423,7 +3426,7 @@ fn processing_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Row>
         form_row(
             t,
             "Echo cancellation",
-            Some("Experimental. Keeps what you hear out of your microphone."),
+            Some("Experimental. For loudspeakers only: with headphones it can swallow words."),
             switch(
                 "echo-cancellation-switch",
                 "Echo cancellation",
