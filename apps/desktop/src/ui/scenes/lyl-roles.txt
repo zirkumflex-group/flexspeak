@@ -1,0 +1,217 @@
+s 277 270731774 TS Bot
+s 313 0 - - - - Projekt Team - - - -
+s 390 0 -SV Chat
+s 207 4012690442 Projektleitung
+s 203 3773240502 TS3-Admin
+s 208 718367874 Administrator
+s 342 2185967208 Sicherheitsbeauftragter‎
+s 464 2185967208 Sicherheitsbeauftragter‎  -h
+s 421 0 Teamleitung
+s 506 0 Verifizierungsbeauftragter
+s 210 2995176772 Moderator
+s 209 297667633 Foren-Administrator
+s 227 1275009464 Foren-Moderator
+s 211 562027764 Developer
+s 368 562027764 Developer -h
+s 308 660493322 QM-Beauftragter
+s 212 5699189 Grafiker
+s 409 5699189 Grafiker -h
+s 508 3697509539 Content Manager
+s 509 3697509539 Content Manager -civ
+s 219 3210324533 Mapper
+s 350 3210324533 Mapper -h
+s 232 2927351109 Probe Moderator
+s 215 3257458207 Teamfreund
+s 315 0 - - - - Community - - - -
+s 213 698231550 Eventmanager
+s 499 2829064332 Eventmanager-Leitung
+s 214 2286367032 Community Rep.
+s 456 3185199077 Gang-Beauftragter
+s 465 1436558446 Rechtsabteilung
+s 438 2241147406 Wiki-Beauftragter
+s 481 2241147406 Wiki-Beauftragter -h
+s 423 991658539 Administrative Leitung Polizei
+s 422 3730336278 Administrative Leitung THW
+s 281 2370370708 Administrative-Lt. Taxi/ANN
+s 233 997853636 Teammitglied
+s 316 0 - - - - Vip - - - -
+s 241 1749309939 VIP ♦♦♦
+s 240 2235921189 VIP ♦♦
+s 239 3027079254 VIP ♦
+s 298 0 VIP III
+s 299 0 VIP II
+s 300 0 VIP I
+s 459 0 - - - - Ts3 Ranking - - - - 
+s 463 1746462623 Legendär
+s 462 1849358650 Gold
+s 461 3911083289 Silber
+s 460 3930493230 Bronze
+s 317 0 - - - - FSK - - - -
+s 434 4199757973 FSK Ü50
+s 433 2372205062 FSK Ü40
+s 224 1402410280 FSK Ü30
+s 414 2512162257 FSK 21
+s 220 3611955425 FSK 18
+s 221 4240426463 FSK 16
+s 415 4023079570 FSK 14
+s 413 3994037282 FSK 12
+s 429 0 💀
+s 318 0 - - - - Sonstiges - - - -
+s 217 3131078130 Streamer
+s 340 3692403027 LIVE
+s 449 0 join
+s 228 3465016842 Youtuber
+s 325 2967195821 Putzfrau
+s 280 2370370708 Taxifahrer
+s 437 0 - - - - Troll - - - -
+s 435 3210324533 Eindeutig nicht Mapper
+s 436 5699189 Eindeutig nicht Grafiker
+s 447 2995176772 Eindeutig nicht Moderator
+s 498 0 TS-Fix
+s 439 3461080305 Besoffen
+s 458 53256046 No Bot
+s 483 1690445946 Raucher
+s 505 4195731382 Geburtstag
+s 319 0 - - - - Polizei - - - -
+s 490 2050541773 Polizeipräsident
+s 267 335881817 Polizeidirektor
+s 380 2613003427 Polizeioberrat
+s 381 890908705 Polizeirat
+s 395 0 LS
+s 400 0 CO LS
+s 396 0 Einsatzleitung
+s 401 0 LRÜ
+s 430 0 GovDash - Freie Streifenwahl
+s 444 0 SL
+s 469 0 GovDash - LS Joker
+s 470 0 GovDash - Q/P Streife
+s 471 0 GovDash - EPHM Gear
+s 472 0 GovDash - +2
+s 473 0 GovDash - +1
+s 312 3193908151 Erster Polizeihauptkommissar
+s 264 3595127893 Leitender Hauptkommissar
+s 263 3763935437 Polizeihauptkommissar
+s 262 3692766917 Polizeioberkommissar
+s 261 1716038897 Polizeikommissar
+s 260 1346769373 Polizeikommissaranwärter
+s 354 3628876770 Erster Polizeihauptmeister
+s 259 2079097617 Polizeihauptmeister mit Amt
+s 258 2374476059 Polizeihauptmeister
+s 355 991658539 Polizeiaushilfe
+s 257 2060942745 Polizeiobermeister
+s 256 3388755569 Polizeimeister
+s 255 2191761576 Polizeianwärter
+s 269 1545685615 Polizeipraktikant
+s 337 2489512617 SEK Veteran
+s 338 3099740819 BKA Veteran
+s 450 1437003809 Ehrenmitglied Polizeileitung
+s 367 761659588 Verdienstabzeichen (3 Jahre)
+s 328 2821152678 Besonderes Verdienstabzeichen
+s 329 1784210499 Feldschützenabzeichen
+s 330 4054726956 Scharfschützenabzeichen
+s 331 1343223182 Abzeichen der Courage
+s 332 3799964237 Abzeichen der Kreativität
+s 334 3631271810 Pilotenabzeichen
+s 356 1076030957 Flugverbot
+s 357 1076030957 Sporti Sperre
+s 416 1076030957 Assi/Bank-Sperre
+s 417 1076030957 Xi'an Sperre
+s 426 1076030957 Notruf Telefon Sperre
+s 442 1076030957 Assi/Bank-Sperre -h
+s 468 1076030957 Alpha/Bravo Sperre
+s 485 3461080305 Copdiplo Sperre
+s 480 0 BKA
+s 242 0 SEK
+s 320 0 - - - - THW - - - -
+s 382 2159834182 THW-Vertrauensperson
+s 443 3259286358 Telefon
+s 516 192118894 THW-Event-Koordinator
+s 372 2524916940 Aktivster THWler der Woche
+s 374 1371490317 THWler der Woche
+s 375 2561996551 Mediziner-Abzeichen
+s 373 2151720596 Techniker-Abzeichen
+s 377 1649103463 Ehrenabzeichen
+s 376 186341010 Verdienstabzeichen
+s 379 728760109 Besonderes Leistungsabzeichen
+s 378 1243252231 Leistungsabzeichen
+s 254 2815573073 THW-Präsident
+s 253 3610201216 THW-Bundessprecher
+s 405 3884016696 THW-Landessprecher
+s 252 828773098 THW-Kreisbeauftragter
+s 251 3960618745 THW-Ortsbeauftragter
+s 250 4268408809 THW-Schirrmeister
+s 403 3950551314 THW-Einheitsführer
+s 249 2468898673 THW-Zugführer
+s 248 4209206602 THW-Zugtruppführer
+s 247 1782087064 THW-Gruppenführer
+s 246 1611127750 THW-Gruppentruppführer
+s 245 206510711 THW-Truppführer
+s 244 2748348467 THW-Helfer
+s 268 1631157777 THW-Praktikant
+s 274 2290412043 THW-Aushilfe
+s 271 3730336278 THW
+s 321 0 - - - - Optionen - - - -
+s 311 0 PowerSupport
+s 222 3611669051 MusikBot
+s 226 3611669051 MusikBot only LYL
+s 448 3582057122 QueryBot View
+s 273 1461215257 Anti. Msg Temp.
+s 440 1461215257 Anti. Msg Perm.
+s 428 4047774105 Anti. Whisper Temp.
+s 431 1914926489 CanJoin Temp.
+s 238 4047774105 Maulkorb
+s 364 4047774105 Chat Sperre
+s 236 1257024795 Sticky
+s 275 1077526185 Avatar Sperre
+s 223 3461080305 Support Sperre
+s 486 3461080305 Event Sperre
+s 230 53256046 Temp. Bann
+s 286 1076030957 TS-Bann
+s 478 1707432407 CheaterSau
+s 237 1076030957 Server-Bann
+s 418 1076030957 Forum-Bann
+s 276 633799885 VPN
+s 322 0 - - - - Verifizierung - - - -
+s 285 3845245393 Verifiziert
+s 297 0 Verifiziert-Forum
+s 301 1944447269 Verifiziert für Besucher
+s 205 1038814444 Nicht Verifiziert
+s 206 0 Gründer
+c 160 2676726682 Leitung
+c 181 1469135455 Ausbildungsleiter
+c 289 3335345885 Personalleiter
+c 333 119103357 Höherer Dienst
+c 415 680532849 Dezernatsleitung
+c 429 0 Polizei Ehrenmitglied
+c 180 306661707 Ausbilder
+c 290 2703531663 Personaler
+c 439 0 GD
+c 183 0 Einsatzleitung
+c 179 0 Polizei
+c 153 123874547 THW-L
+c 171 2403581961 THW-A
+c 235 3031905829 THW-T
+c 446 2149832497 THW-P
+c 178 0 THW
+c 188 0 THW-Aushilfe
+c 152 0 Channel User
+c 234 0 Channel Bann
+c 337 0 Channel-Admin
+c 193 0 VIP
+c 432 0 twitch
+c 476 0 Community
+c 313 2998800431 ANN-L
+c 314 2998800431 ANN
+c 194 0 TAXI-L
+c 390 0 TAXI-P
+c 195 0 TAXI
+c 165 3073595476 NLC-L
+c 166 3073595476 NLC
+c 355 0 BLK
+c 356 0 BLK-L
+c 467 79984316 ACW-L
+c 468 79984316 ACW
+c 503 0 SDP-L 
+c 504 0 SDP
+c 529 3528843200 RRB-L
+c 530 3528843200 RRB

@@ -36,6 +36,8 @@ pub enum Operation {
     Groups,
     /// Someone's Stats page in the member menu.
     MemberStats,
+    /// The picture of a role.
+    Icon,
 }
 impl Operation {
     pub fn label(self) -> &'static str {
@@ -61,12 +63,13 @@ impl Operation {
             Self::Moderate => "kick or ban",
             Self::Groups => "group change",
             Self::MemberStats => "stats request",
+            Self::Icon => "icon request",
         }
     }
     pub fn optional(self) -> bool {
         matches!(
             self,
-            Self::Statistics | Self::Discovery | Self::PublisherInfo
+            Self::Statistics | Self::Discovery | Self::PublisherInfo | Self::Icon
         )
     }
     /// Whether Flexspeak sends this again by itself after the server refuses it, so a refusal
@@ -299,6 +302,13 @@ impl Flow {
             flooded,
             recovered,
         })
+    }
+    /// Notes that a command was answered by what it asked for: a reply of its own may not come,
+    /// and it would be waited for in vain. Says whether that ended a cooldown.
+    pub fn answered(&mut self, ticket: Ticket, now: Instant) -> bool {
+        let before = self.pending.len();
+        self.pending.retain(|_, item| item.ticket != ticket);
+        self.pending.len() < before && self.feedback(ticket, false, true, now)
     }
     pub fn expired(&mut self, now: Instant) -> Vec<(Ticket, Operation)> {
         let mut expired = Vec::new();
@@ -617,6 +627,29 @@ mod tests {
         );
     }
     /// The line was gone for longer than an answer is waited for, and came back.
+    #[test]
+    fn a_file_on_its_way_is_an_answer_and_ends_a_cooldown() {
+        let now = Instant::now();
+        let mut flow = Flow::default();
+        let (icon, other) = (Ticket(1), Ticket(2));
+        for (handle, ticket) in [(1, icon), (2, other)] {
+            let pending = Pending {
+                ticket,
+                operation: Operation::Icon,
+                sent: now,
+            };
+            flow.pending.insert(MessageHandle(handle), pending);
+        }
+        flow.cooldown = Some(now);
+        flow.probe = Some(icon);
+        assert!(flow.answered(icon, now));
+        assert!(flow.cooldown.is_none() && flow.probe.is_none());
+        assert_eq!(flow.pending.len(), 1);
+        // A reply that comes after all has nothing left to say.
+        assert!(!flow.answered(icon, now));
+        assert!(flow.result(MessageHandle(1), Ok(()), now).is_none());
+    }
+
     #[test]
     fn an_unmute_without_an_answer_is_sent_again() {
         let now = Instant::now();

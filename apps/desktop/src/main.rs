@@ -17,10 +17,12 @@ mod connection_charts;
 mod diagnostics;
 mod folder_zip;
 mod hub;
+mod icon_downloads;
 mod icons;
 mod identities;
 mod install;
 mod leveler;
+mod lyl;
 mod memory;
 mod memory_log;
 mod monster;
@@ -37,8 +39,10 @@ mod profiler;
 mod push_to_talk;
 mod resume;
 mod reveal_sound;
+mod role_icons;
 mod secret;
 mod server_icons;
+mod server_layout;
 mod server_log;
 mod session_end;
 mod settings;
@@ -543,6 +547,8 @@ struct ServerSession {
     /// (`ui::sections`).
     open_sections: HashSet<u64>,
     closed_sections: HashSet<u64>,
+    /// Who people are by their roles, on a server Flexspeak knows.
+    role_icons: role_icons::RoleIcons,
     /// What the server called itself last time, until it says so again.
     known_as: String,
     /// Members picked with ⌘/Ctrl-click, to move several at once.
@@ -756,6 +762,7 @@ impl ServerSession {
             collapsed_channels: HashSet::new(),
             open_sections: HashSet::new(),
             closed_sections: HashSet::new(),
+            role_icons: role_icons::RoleIcons::default(),
             known_as: String::new(),
             selected_members: BTreeSet::new(),
             poke: None,
@@ -816,16 +823,18 @@ impl ServerSession {
 
     /// What the channel tree shows. Not `everyone` while you see only your own channel's people.
     fn tree(&self, everyone: bool) -> ui::sections::Tree {
-        ui::sections::of(
-            &self.state.channels,
-            self.state.current.as_ref().map(|channel| channel.id),
-            ui::sections::Set {
-                folded: &self.collapsed_channels,
-                open: &self.open_sections,
-                closed: &self.closed_sections,
-            },
-            everyone,
-        )
+        let channels = &self.state.channels;
+        let current = self.state.current.as_ref().map(|channel| channel.id);
+        let set = ui::sections::Set {
+            folded: &self.collapsed_channels,
+            open: &self.open_sections,
+            closed: &self.closed_sections,
+        };
+        if lyl::is(&self.state) {
+            let standing = self.role_icons.standing;
+            return ui::lyl::tree(channels, current, set, everyone, standing);
+        }
+        ui::sections::of(channels, current, set, everyone)
     }
 
     /// Keeps the section under this label of a large server's tree open or closed.
@@ -1208,7 +1217,7 @@ impl SettingsPage {
 /// and chat would say what you wrote, and ticks and backend events say nothing about you, so
 /// those stay out; `trace_event` logs backend events.
 fn trace_message(message: &Message) {
-    if !tracing::enabled!(target: "flexspeak::ui", tracing::Level::DEBUG) {
+    if !diagnostics::debug_lines() {
         return;
     }
     let quiet = matches!(
@@ -1268,6 +1277,7 @@ fn trace_message(message: &Message) {
             | Message::ChatDownloaded(..)
             | Message::ChatDownloadStop(_)
             | Message::ChatDownloadReveal(_)
+            | Message::RoleIcons(..)
     );
     if quiet {
         return;
@@ -1322,6 +1332,10 @@ fn trace_event(id: hub::SessionId, event: &client::Event) {
         Event::PermissionDenied => {
             tracing::info!(target: "flexspeak::connection", session, "permission denied")
         }
+        Event::Icon(icon, bytes) => tracing::debug!(
+            target: "flexspeak::connection", session, icon,
+            bytes = bytes.as_ref().map(Vec::len), "role icon"
+        ),
         Event::Done(source) => {
             tracing::debug!(target: "flexspeak::connection", session, ?source, "done")
         }
@@ -2006,6 +2020,8 @@ enum Message {
     PickServerIcon,
     ServerIconFile(u64, Option<PathBuf>),
     ServerIconRead(u64, Result<server_icons::Tile, String>),
+    /// Pictures of a server's roles that are here now, and those still to be fetched from it.
+    RoleIcons(hub::SessionId, Vec<(u32, rune::Pixels)>, Vec<u32>),
     ClearServerIcon,
     /// Bring over the identities TeamSpeak has on this computer.
     ImportIdentities,
@@ -5703,10 +5719,12 @@ impl App {
         }
         let server = self.server();
         let address = server.address.trim().to_owned();
-        // Channels deleted since are dropped as the sets are saved.
+        // Channels deleted since are dropped as the sets are saved. Not every heading is one.
+        let labels = server.tree(true).labels;
         let still = |ids: &HashSet<u64>| -> BTreeSet<u64> {
             let channels = server.state.channels.iter().map(|channel| channel.id);
-            channels.filter(|id| ids.contains(id)).collect()
+            let known = channels.chain(labels.iter().copied());
+            known.filter(|id| ids.contains(id)).collect()
         };
         let folded = still(&server.collapsed_channels);
         let open = still(&server.open_sections);
@@ -8364,6 +8382,16 @@ impl App {
                     };
                 }
             }
+            Message::RoleIcons(id, here, missing) => {
+                if let Some(session) = self.session_mut(id) {
+                    for (icon, picture) in here {
+                        session.role_icons.arrived(icon, picture);
+                    }
+                    if !missing.is_empty() {
+                        self.send_to(id, client::Command::Icons(missing));
+                    }
+                }
+            }
             Message::ClearServerIcon => {
                 if let Some(editor) = &mut self.server_editor {
                     (editor.icon, editor.picture) = (String::new(), None);
@@ -9221,6 +9249,22 @@ impl App {
         Task::none()
     }
 
+    /// Reads who is who on a server Flexspeak knows, and gets the pictures of the roles that
+    /// aren't here yet: from the disk, else from the server.
+    fn role_icons_due(&mut self, id: hub::SessionId) -> Option<Task> {
+        let folder = self.settings_path.clone();
+        let session = self.session_mut(id)?;
+        let due = session.role_icons.read(&session.state);
+        if due.is_empty() {
+            return None;
+        }
+        let folder = role_icons::folder(&folder?, &session.state.server_uid);
+        Some(Task::Perform(Box::new(move || {
+            let (here, missing) = role_icons::load(&folder, due);
+            Message::RoleIcons(id, here, missing)
+        })))
+    }
+
     /// One server's event. Everything here belongs to that server, active or not; only the
     /// marked places also touch what the window is showing.
     fn backend(&mut self, id: hub::SessionId, event: client::Event) -> Task {
@@ -9296,6 +9340,7 @@ impl App {
             client::Event::Connected(detail) => {
                 session.outage = None;
                 let back = std::mem::take(&mut session.reconnecting);
+                session.role_icons.reconnected();
                 if !loopback {
                     let (sound, words) = if back {
                         (sounds::Sound::Reconnected, "Reconnected")
@@ -9770,6 +9815,18 @@ impl App {
                 }
                 self.raise_for(id, source, detail)
             }
+            client::Event::Icon(icon, bytes) => {
+                let uid = &session.state.server_uid;
+                let folder = self.settings_path.as_deref();
+                let folder = folder.map(|settings| role_icons::folder(settings, uid));
+                if let Some(bytes) = bytes {
+                    return Task::Perform(Box::new(move || {
+                        let picture = role_icons::keep(folder.as_deref(), icon, &bytes);
+                        let here = picture.map(|picture| (icon, picture));
+                        Message::RoleIcons(id, here.into_iter().collect(), Vec::new())
+                    }));
+                }
+            }
             client::Event::Limited => session.limited = true,
             client::Event::Recovered(source) => {
                 if source == Source::Flood {
@@ -9969,6 +10026,7 @@ impl App {
         if told {
             self.note_own_name(id);
         }
+        let role_icons = told.then(|| self.role_icons_due(id)).flatten();
         if restore
             && !self.loopback
             && let Some(session) = self.session_mut(id)
@@ -9988,7 +10046,7 @@ impl App {
             }
             return self.card_heard(id, client, own, card);
         }
-        Task::none()
+        role_icons.unwrap_or_else(Task::none)
     }
 
     /// Your caffeine at `now` (Unix seconds), from your own cans.

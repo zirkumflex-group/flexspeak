@@ -5,7 +5,7 @@ use std::time::Instant;
 use rune::{Cx, El, PointerPress, Transition, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, Menu, MenuItem, Placement, context_menu};
 
-use super::sections::{Gap, Head, Line, Look};
+use super::sections::{Gap, Head, Line, Look, Shown};
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{
     Variant, blocked_microphone, button, card, divider, faint, heading, icon_button,
@@ -761,9 +761,9 @@ fn servers_menu(s: &App, key: &str, joined: bool) -> Menu {
                 .checked(all),
             Message::ToggleSubscribeAll,
         ));
-        // Those you may join none of stay closed until opened by hand, and say nothing here.
+        // Those that aren't for you stay closed until opened by hand, and say nothing here.
         let heads = s.server().tree(all).heads;
-        let mut heads = heads.values().filter(|head| head.joinable).peekable();
+        let mut heads = heads.values().filter(|head| head.starts_open).peekable();
         if heads.peek().is_some() {
             let shown = heads.all(|head| head.open);
             menu = menu.item(pick(
@@ -1474,7 +1474,9 @@ fn channel_tree(s: &App, t: &Theme) -> El {
     // Who a whisper going on reaches, and who is whispering to you.
     let reach = s.whisper_reach().unwrap_or_default();
     let whispering = s.whispering_here();
-    for line in s.server().tree(everyone).lines {
+    let laid_out = s.server().tree(everyone);
+    let names = &laid_out.names;
+    for line in laid_out.lines {
         let (index, look, level, gap) = match line {
             Line::Channel {
                 place,
@@ -1489,6 +1491,13 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                 gap,
             } => {
                 tree = tree.child(channel_run(s, t, &name, &numbers, step, gap, &reach.0));
+                continue;
+            }
+            Line::Area { id, head, gap } => {
+                let shown = names.get(&id).cloned().unwrap_or_default();
+                let heading = heading_row(t, id, &shown, Hall::Empty, head, 0, false);
+                let area = col().key(format!("area-{id}")).w_full();
+                tree = tree.child(area.mt(space_above(gap)).child(heading));
                 continue;
             }
         };
@@ -1543,16 +1552,23 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                     // The row's tooltip names the volume you set.
                     s.user_audio(&member.uid).volume_percent,
                     private_unread(s, member),
+                    // The tooltip names the roles, the row has the pictures that are here.
+                    (
+                        s.server().role_icons.of(member).to_vec(),
+                        s.server().role_icons.drawn(member).count(),
+                    ),
                 )
             })
             .collect();
         let can_join = s.server().can_request_join_channel(s.loopback, channel);
+        let shown = names.get(&channel.id);
+        let title = shown.map_or(channel.title(), |shown| &shown.name);
         let node = rune::memo(
             // The memo keys what it returns, so its id is the channel's own key.
             format!("channel-{}", channel.id),
             (
                 channel,
-                (collapsed, foldable, look, level, gap),
+                (collapsed, foldable, look, level, gap, shown),
                 current,
                 member_versions,
                 t,
@@ -1599,8 +1615,23 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                             .children(members);
                     }
                     (Look::Heading(head), _) => {
+                        let hall = match (current, channel.members.is_empty()) {
+                            (true, _) => Hall::Yours,
+                            (_, false) => Hall::Used,
+                            _ => Hall::Empty,
+                        };
+                        let plain = || Shown::from(plain(channel.title()));
+                        let shown = shown.cloned().unwrap_or_else(plain);
                         return node
-                            .child(heading_row(t, channel, current, head, whisper.channel))
+                            .child(heading_row(
+                                t,
+                                channel.id,
+                                &shown,
+                                hall,
+                                head,
+                                level,
+                                whisper.channel,
+                            ))
                             .children(members);
                     }
                     _ => {}
@@ -1676,7 +1707,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                         .a11y_hidden()
                     })
                     .child(
-                        text(channel.title().to_owned())
+                        text(title.to_owned())
                             .font(weight)
                             .color(ink)
                             .truncate_fade()
@@ -1946,21 +1977,24 @@ fn unseen(t: &Theme) -> El {
 /// otherwise under the pointer.
 fn heading_row(
     t: &Theme,
-    channel: &client::Channel,
-    current: bool,
+    id: u64,
+    shown: &Shown,
+    hall: Hall,
     head: Option<Head>,
+    level: usize,
     whispered_to: bool,
 ) -> El {
-    let name = plain(channel.title());
-    let ink = if current {
-        t.accent
-    } else if !channel.members.is_empty() {
-        t.text
-    } else {
-        t.faint
+    let name = &shown.name;
+    let ink = match hall {
+        Hall::Yours => t.accent,
+        Hall::Used => t.text,
+        Hall::Empty => t.faint,
     };
     let mut help = vec![name.to_owned()];
-    if current {
+    if !shown.note.is_empty() {
+        help.push(shown.note.clone());
+    }
+    if hall == Hall::Yours {
         help.push("Current channel".into());
     }
     if whispered_to {
@@ -1972,6 +2006,14 @@ fn heading_row(
             more => format!("{more} channels"),
         };
         help.push(match head {
+            Head {
+                sections: true,
+                open,
+                ..
+            } => {
+                let what = if open { "Hide" } else { "Show" };
+                format!("{what} its sections, with {channels} nobody is in")
+            }
             Head { open: true, .. } => format!("Hide {channels} with nobody to see in them"),
             Head { joinable: true, .. } => {
                 format!("Show {channels} more, with nobody to see in them")
@@ -1983,7 +2025,9 @@ fn heading_row(
         .key("name")
         .w_full()
         .h(QUIET_ROW)
-        .px(ROW_END)
+        // One under another heading stands in from it, on the column of the channels' glyphs.
+        .pl(if level > 0 { FOLD } else { ROW_END })
+        .pr(ROW_END)
         .gap(4.0)
         .center_y()
         .radius(radius::ROW)
@@ -1992,16 +2036,26 @@ fn heading_row(
         .help(help.join("\n"))
         .child(
             text(name.to_owned())
-                .font(ty::SMALL_STRONG)
+                .font(if level > 0 {
+                    ty::SMALL
+                } else {
+                    ty::SMALL_STRONG
+                })
                 .color(ink)
                 .truncate_fade()
                 .grow(1.0)
                 .min_w(0.0)
                 .a11y_hidden(),
-        );
+        )
+        .children((!shown.note.is_empty()).then(|| {
+            text(shown.note.clone())
+                .font(ty::CAPTION)
+                .color(t.faint)
+                .a11y_hidden()
+        }));
     if whispered_to {
         line = line.fill(t.private.alpha(0.14));
-    } else if current {
+    } else if hall == Hall::Yours {
         line = line.fill(t.accent.alpha(0.11));
     }
     let Some(head) = head else {
@@ -2014,7 +2068,7 @@ fn heading_row(
         .cursor(rune::Cursor::Pointer)
         .hover(t.wash(0.05))
         .press(t.wash(0.09))
-        .on_press(send(Message::ToggleSection(channel.id)))
+        .on_press(send(Message::ToggleSection(id)))
         .children((!head.open).then(|| {
             text(head.quiet.to_string())
                 .font(ty::NUMERIC)
@@ -2022,6 +2076,14 @@ fn heading_row(
                 .a11y_hidden()
         }))
         .child(chevron(t, !head.open).group_opacity(if head.open { 0.0 } else { 1.0 }, 1.0))
+}
+
+/// Whether anyone is in a label itself, which a server can put people in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hall {
+    Empty,
+    Used,
+    Yours,
 }
 
 /// A label without what was drawn around it to make it stand out: `━━ Games ━━` is `Games`.
@@ -2284,6 +2346,8 @@ fn member_row(
         let help = format!("{} connection\n{detail}", health.label());
         entry = entry.child(signal_bars(t, lit, colour).help(help.clone()).label(help));
     }
+    // Who they are on this server comes right after the name; what they are doing after that.
+    entry = entry.children(role_marks(s, member));
     // Who watches you is marked where their names already are, so no list has to unfold for it.
     if let Some(help) = streams::watches_you(s, member.id) {
         entry = entry.child(
@@ -2334,6 +2398,21 @@ fn member_row(
         .children(glow)
         .child(entry)
         .children(level)
+}
+
+/// The pictures of the roles that say who someone is, on a server Flexspeak knows (`lyl`).
+const ROLE_ICON: f32 = 16.0;
+
+fn role_marks(s: &App, member: &client::Member) -> Option<El> {
+    let mut drawn = s.server().role_icons.drawn(member).peekable();
+    drawn.peek()?;
+    let marks = drawn.map(|(role, picture)| {
+        el().size(ROLE_ICON, ROLE_ICON)
+            .pixels_fit(picture, rune::SurfaceFit::Fit)
+            .help(role.name.clone())
+            .label(role.name.clone())
+    });
+    Some(row().key("roles").gap(3.0).center_y().children(marks))
 }
 
 /// What the whispers going on mean for one channel's row and its people.

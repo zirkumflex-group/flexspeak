@@ -1,6 +1,8 @@
 //! Named states for headless previews: `teamspeak-native --snap out.png --scene connected`.
 //! They change only what the view shows; no session, device or file is touched.
 
+pub mod lyl;
+
 use std::time::{Duration, Instant};
 
 use crate::permissions::{Kind, Status};
@@ -333,6 +335,11 @@ pub const SCENES: &[Scene] = &[
     ("channel-tree-large-light", channel_tree_large_light),
     ("channel-tree-large-narrowed", channel_tree_large_narrowed),
     ("channel-tree-large-menu", channel_tree_large_menu),
+    ("lyl", lyl::lyl),
+    ("lyl-empty", lyl::lyl_empty),
+    ("lyl-police", lyl::lyl_police),
+    ("lyl-clans", lyl::lyl_clans),
+    ("lyl-light", lyl::lyl_light),
     ("channel-tree-mic-deactivated", channel_tree_mic_deactivated),
     (
         "channel-tree-mic-deactivated-light",
@@ -4699,6 +4706,7 @@ fn connected_altis(s: &mut App) {
     s.server_mut().state.server_groups = vec![client::Group {
         id: 12,
         name: "Officers".into(),
+        icon: 0,
         fixed: false,
     }];
     for channel in &mut s.server_mut().state.channels {
@@ -4907,6 +4915,7 @@ fn with_groups(s: &mut App) {
         id,
         name: name.into(),
         fixed: id == 12,
+        icon: 0,
     };
     s.server_mut().state.server_groups = vec![
         group(12, "Guest"),
@@ -8943,6 +8952,68 @@ mod tests {
         rt.invalidate();
         settle(&mut rt);
         assert!(rt.find("channel-5/name").is_some());
+    }
+
+    /// LiveYourLife's police, factions and clans are a heading each, which opens and closes like
+    /// a section's label. What it says there is kept, though the server has no such channel.
+    #[test]
+    fn a_heading_over_several_sections_opens_and_closes_them() {
+        let mut rt = runtime(lyl::lyl, (900.0, 3900.0));
+        settle(&mut rt);
+        let there = |rt: &Runtime<App>, id: u64| rt.find(&format!("channel-{id}/name")).is_some();
+        let clans = super::super::lyl::Part::Clans.id();
+        let heading = format!("area-{clans}/name");
+        assert!(there(&rt, 3003) && !there(&rt, 3002), "people always show");
+        click(&mut rt, &heading);
+        assert!(there(&rt, 3008) && !there(&rt, 3009), "its own headings");
+        assert_eq!(rt.state.server().expected_channel, None, "it joins nothing");
+        click(&mut rt, "channel-3008/name");
+        click(&mut rt, "channel-3009/name");
+        assert_eq!(rt.state.server().expected_channel, Some(3009));
+        assert!(rt.state.server().tree(true).labels.contains(&clans));
+        click(&mut rt, &heading);
+        assert!(there(&rt, 3003) && !there(&rt, 3009));
+
+        // All at once from the servers' menu: back on, what isn't for you stays closed, and what
+        // was open in it before is again.
+        let open = |rt: &Runtime<App>| {
+            let heads = rt.state.server().tree(true).heads;
+            let mut open: Vec<_> = heads.into_iter().filter(|(_, head)| head.open).collect();
+            open.sort_unstable_by_key(|(id, _)| *id);
+            open.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        rt.state.server_mut().role_icons.standing.police = true;
+        rt.state.server_mut().open_sections.clear();
+        rt.state.server_mut().closed_sections.clear();
+        let before = open(&rt);
+        assert!(before.contains(&942), "the patrols");
+        for on in [false, true] {
+            let _ = rt.state.update(crate::Message::ShowEmptyChannels(on));
+            assert_eq!(open(&rt), if on { before.as_slice() } else { &[] });
+        }
+    }
+
+    /// Who someone is stands on their row there as pictures, and in words when pointed at.
+    #[test]
+    fn a_persons_roles_are_on_their_row() {
+        let mut rt = runtime(lyl::lyl, (900.0, 2300.0));
+        settle(&mut rt);
+        let ida = rt.state.server().state.channels.iter();
+        let ida = ida.flat_map(|channel| &channel.members);
+        let ida = ida
+            .clone()
+            .find(|member| member.name.starts_with("Ida"))
+            .unwrap()
+            .id;
+        let row = format!("member-{ida}");
+        let (x, _) = rt.find(&row).expect("the row");
+        let (roles, _) = rt.find(&format!("{row}/roles")).expect("the pictures");
+        assert!(roles > x, "at its end");
+        let mika = rt.state.server().state.current_members()[1].id;
+        assert!(
+            rt.find(&format!("member-{mika}/roles")).is_none(),
+            "no rank"
+        );
     }
 
     #[test]

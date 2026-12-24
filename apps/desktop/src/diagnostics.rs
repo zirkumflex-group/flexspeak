@@ -138,6 +138,17 @@ pub fn set_debug(on: bool) {
     }
 }
 
+/// Whether debug logging is switched on.
+pub fn debug() -> bool {
+    DEBUG_ON.load(Ordering::Relaxed)
+}
+
+/// Whether debug lines may be written, for work that only they need. Not `tracing::enabled!`:
+/// that says yes here even while the switch is off, and the line logged next goes missing.
+pub fn debug_lines() -> bool {
+    debug() || env_override()
+}
+
 /// Whether `RUST_LOG` decides what is written, so the switch does nothing.
 pub fn env_override() -> bool {
     ENV_OVERRIDE.load(Ordering::Relaxed)
@@ -852,6 +863,33 @@ fn redact(value: &mut serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With debug logging off, whatever the server said was logged next to nothing: asking
+    /// whether to log the message it came in cost the line about it.
+    #[test]
+    fn a_message_kept_out_of_the_log_takes_no_line_with_it() {
+        use std::sync::{Arc, Mutex};
+        struct Note(Arc<Mutex<Vec<String>>>);
+        impl<S: Subscriber> Layer<S> for Note {
+            fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+                let target = event.metadata().target().to_owned();
+                self.0.lock().unwrap().push(target);
+            }
+        }
+        let lines = Arc::default();
+        let filter = Switchable {
+            normal: EnvFilter::new(NORMAL),
+            debug: EnvFilter::new(DEBUG),
+        };
+        let layer = Note(Arc::clone(&lines)).with_filter(filter);
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            for _ in 0..3 {
+                crate::trace_message(&crate::Message::UsageTick);
+                tracing::info!(target: "flexspeak::connection", "connected");
+            }
+        });
+        assert_eq!(*lines.lock().unwrap(), ["flexspeak::connection"; 3]);
+    }
 
     #[test]
     fn redact_blanks_secrets_and_keeps_the_rest() {

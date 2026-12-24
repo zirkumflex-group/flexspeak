@@ -20,8 +20,24 @@ mod client;
 mod command_flow;
 #[path = "../../../desktop/src/connection_charts.rs"]
 mod connection_charts;
+/// The desktop app's log file, which this has none of.
+mod diagnostics {
+    pub fn debug() -> bool {
+        false
+    }
+
+    pub fn debug_lines() -> bool {
+        false
+    }
+
+    pub fn folder() -> Option<std::path::PathBuf> {
+        None
+    }
+}
 #[path = "../../../desktop/src/hub.rs"]
 mod hub;
+#[path = "../../../desktop/src/icon_downloads.rs"]
+mod icon_downloads;
 #[path = "../../../desktop/src/leveler.rs"]
 mod leveler;
 #[path = "../../../desktop/src/memory.rs"]
@@ -32,6 +48,8 @@ mod monster;
 mod network;
 #[path = "../../../desktop/src/profiler.rs"]
 mod profiler;
+#[path = "../../../desktop/src/server_layout.rs"]
+mod server_layout;
 #[path = "../../../desktop/src/streaming/mod.rs"]
 mod streaming;
 #[path = "../../../desktop/src/transmission.rs"]

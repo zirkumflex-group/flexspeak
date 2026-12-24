@@ -2142,7 +2142,7 @@ mod native {
                         reading_viewers = None;
                         let pixels = picture.as_ref().map_or(0, |picture| picture.buffer.0.width() * picture.buffer.0.height());
                         for (id, stats) in read {
-                            if tracing::enabled!(target: "flexspeak::stream", tracing::Level::DEBUG) { log_viewer(id, &stats); }
+                            if crate::diagnostics::debug_lines() { log_viewer(id, &stats); }
                             let Some(peer) = peers.get_mut(&id) else { continue; };
                             let (next, asked) = peer.read(&stats, quality, pixels, camera);
                             // A new whole picture starts out rough, so a still screen sharpens again.

@@ -694,7 +694,9 @@ fn encode(event: Event) -> Value {
         Event::Streaming(streaming::Event::Streamers(ids)) => {
             json!({ "type": "streamers", "ids": ids })
         }
-        Event::ClientUsage { .. } | Event::MemberStats { .. } => json!({ "type": "ignored" }),
+        Event::ClientUsage { .. } | Event::MemberStats { .. } | Event::Icon(..) => {
+            json!({ "type": "ignored" })
+        }
         Event::Stopped(error) => json!({
             "type": "stopped",
             "lingering": error.as_ref().is_some_and(|(_, detail)| lingering(detail)),

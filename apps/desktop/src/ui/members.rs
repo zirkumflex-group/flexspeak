@@ -116,7 +116,15 @@ pub fn interactive(s: &App, t: &Theme, member: &client::Member, row: El) -> El {
 fn help(s: &App, member: &client::Member) -> String {
     let mut help = member.name.clone();
     if member.is_self {
-        help.push_str(" (you)\nRight-click for options · drag onto a channel to join it");
+        help.push_str(" (you)");
+    }
+    let roles = s.server().role_icons.of(member);
+    if !roles.is_empty() {
+        let names: Vec<_> = roles.iter().map(|role| role.name.as_str()).collect();
+        help.push_str(&format!("\n{}", names.join(" · ")));
+    }
+    if member.is_self {
+        help.push_str("\nRight-click for options · drag onto a channel to join it");
         return help;
     }
     let audio = s.user_audio(&member.uid);
