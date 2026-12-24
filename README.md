@@ -9,7 +9,7 @@ A native Rust desktop client for TeamSpeak servers: voice, text chat and, on TS6
 ```
 apps/desktop/      the desktop app (crate `flexspeak`)
 apps/ios/          the iPhone app, work in progress (see its HANDOFF.md)
-packages/backend/  the backend server (axum + SQLite): accounts, settings sync, the Monster collection
+packages/backend/  the backend server (axum + SQLite): accounts, settings sync, the Monster collection, usage data
 packages/api/      the app↔backend contract (crate `flexspeak-api`)
 vendor/            vendored tsclientlib and tsproto (TeamSpeak protocol)
 scripts/           release packaging, macOS bundle, icons
@@ -37,6 +37,24 @@ DEV_CODE=123456 PASSKEYS=off PUBLIC_URL=http://localhost:8787 DATA_DIR=./data ca
 ```
 
 Every sign-in code is then `123456` and no email is sent. See [`packages/backend/README.md`](packages/backend/README.md) for its settings and Docker image.
+
+## Usage data and problem reports
+
+Flexspeak saves usage statistics to your account for a monthly and yearly recap, and sends crash and problem reports. Both are preset to on. A card says so after setup or the first update that has them, and nothing is counted or sent before you press **OK** there. Turn either off in **Settings → Account**.
+
+**Usage data**, for each day:
+
+- by the hour, time spent: on servers, alone, together with others and the longest stretch of it, talking, talking at the same time as others, deafened, listening to music bots, sharing, with a camera, watching, and being watched
+- by the hour, how many: times you spoke and the longest, times you talked while muted, mutes and deafens, shares, streams watched, messages, files and their size, pokes sent and received, whispers, channel changes, kicks, lost connections and updates; the largest group and audience
+- the people you were together with, watched, or were watched by for a minute or more, by TeamSpeak ID and name, and for how long
+- the channels and servers you were together in for a minute or more, by name, and for how long
+- a random number for the computer, so that several add up
+
+What is said, written, shared or shown is never part of it, and private messages aren't counted. Days go to your Flexspeak account once they are over; without an account they stay on your computer. Only you can get them back out. **Settings → Account → Delete Data** deletes them from your computer and your account, and so does deleting the account.
+
+**Problem reports**, after a run with a crash or a problem: the day and length of the run, the version, operating system, processor and memory size, what failed and where in the code, the last places in the code before a crash, error codes, memory use, and how many streams were watched and shared. A random number tells computers apart until you turn reports off. They hold no names, addresses, chat or servers, aren't tied to your account, and are deleted after 90 days. Your own log shows each one in full.
+
+Both go to the Flexspeak server only. The exact fields are in [`usage.rs`](packages/api/src/usage.rs) and [`report.rs`](packages/api/src/report.rs). A build without `FLEXSPEAK_BACKEND_URL` has neither.
 
 ## More
 

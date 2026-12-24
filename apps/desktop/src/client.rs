@@ -1017,6 +1017,9 @@ pub enum Event {
     State(Snapshot),
     /// The clients heard right now, sent whenever the set changes.
     Talking(BTreeSet<u16>),
+    /// Everyone heard since connecting whose last sound was a music bot's, sent when that set
+    /// changes.
+    MusicBots(BTreeSet<u16>),
     /// Whether the microphone gate (push-to-talk or voice activation) is open.
     Transmitting(bool),
     Streaming(streaming::Event),
@@ -1390,6 +1393,32 @@ fn evened_out(setting: bool, person: bool, sent: CodecType, channel: Option<Code
 /// Whether the codec gives a music bot away, as [`evened_out`] has it.
 fn music_bot(sent: CodecType, channel: Option<Codec>) -> bool {
     sent == CodecType::OpusMusic && channel != Some(Codec::OpusMusic)
+}
+
+/// Whether the voice this client sends with that codec is a music bot's.
+fn from_music_bot(connection: &Connection, from: u16, sent: CodecType) -> bool {
+    // Most voices aren't music, and need no look at the channel.
+    sent == CodecType::OpusMusic
+        && connection.get_state().is_ok_and(|state| {
+            let client = state.clients.get(&ClientId(from));
+            let channel = client.and_then(|client| state.channels.get(&client.channel));
+            channel.is_some_and(|channel| music_bot(sent, Some(channel.codec)))
+        })
+}
+
+/// Whether someone who was taken for a music bot, or wasn't, is one after this packet. A person
+/// who leaves a music channel while talking sends one or two that look like a bot's; the next
+/// one says otherwise. A packet without sound says nothing.
+fn still_music_bot(
+    known: bool,
+    silent: bool,
+    sent: CodecType,
+    looks_like_one: impl FnOnce() -> bool,
+) -> bool {
+    if silent {
+        return known;
+    }
+    sent == CodecType::OpusMusic && (known || looks_like_one())
 }
 
 /// How the sender of this packet should play.
@@ -2021,6 +2050,7 @@ async fn run_connection(
         let mut whisperers = Whisperers::default();
         let mut outgoing = Outgoing::default();
         let mut speakers = Speakers::default();
+        let mut music_bots = BTreeSet::new();
         // What this server last told the app about the shared devices; `None` until it has.
         let mut reported_trouble: Option<Option<hub::Trouble>> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(10));
@@ -2068,6 +2098,7 @@ async fn run_connection(
                 pending_rename = None;
                 last_voice = None;
                 speakers.clear();
+                music_bots.clear();
                 whisperers.heard.clear();
                 outgoing = Outgoing::default();
                 let network = traffic.reset_transport(Instant::now());
@@ -2429,8 +2460,21 @@ async fn run_connection(
                             whisperers.packet(*from, now);
                             config.whisper.hear(now);
                         }
-                        if let AudioData::S2C { from, data, .. } | AudioData::S2CWhisper { from, data, .. } = packet.data().data() {
+                        if let AudioData::S2C { from, data, codec, .. } | AudioData::S2CWhisper { from, data, codec, .. } = packet.data().data() {
                             speakers.packet(*from, data.is_empty(), Instant::now());
+                            let known = music_bots.contains(from);
+                            let bot = still_music_bot(known, data.is_empty(), *codec, || from_music_bot(&connection, *from, *codec));
+                            if bot != known {
+                                let mut bots = music_bots.clone();
+                                if bot {
+                                    bots.insert(*from);
+                                } else {
+                                    bots.remove(from);
+                                }
+                                if events.try_send(Event::MusicBots(bots.clone())).is_ok() {
+                                    music_bots = bots;
+                                }
+                            }
                         }
                         if !controls.desired.deafened && connection.can_receive_audio() {
                             let mut playback = sender_playback(&connection, &config.listening, &packet);
@@ -3759,6 +3803,12 @@ mod tests {
         assert!(!evened_out(true, true, OpusMusic, None));
         assert!(music_bot(OpusMusic, voice_channel) && !music_bot(OpusVoice, voice_channel));
         assert!(!music_bot(OpusMusic, Some(Codec::OpusMusic)));
+        // Taken for one on the way out of a music channel, a person is none a packet later.
+        assert!(still_music_bot(false, false, OpusMusic, || true));
+        assert!(still_music_bot(true, false, OpusMusic, || false));
+        assert!(still_music_bot(true, true, OpusVoice, || false));
+        assert!(!still_music_bot(true, false, OpusVoice, || true));
+        assert!(!still_music_bot(false, true, OpusMusic, || true));
         // In a music channel everyone sends the music codec.
         assert!(evened_out(true, true, OpusMusic, Some(Codec::OpusMusic)));
     }

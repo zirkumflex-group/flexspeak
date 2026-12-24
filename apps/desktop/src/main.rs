@@ -40,6 +40,9 @@ mod permissions;
 mod profiler;
 #[cfg(windows)]
 mod push_to_talk;
+mod recap;
+mod recap_app;
+mod reports;
 mod resume;
 mod reveal_sound;
 mod role_icons;
@@ -85,10 +88,14 @@ use tokio::sync::mpsc;
 
 use alerts::{Alerts, Source};
 use connection_charts::ConnectionHistory;
+use flexspeak_api::usage::Metric;
 use icons::Icon;
 use ui::Task;
 
 const MIN_SIZE: (f32, f32) = (760.0, 560.0);
+/// Where the project lists what is counted and sent, one by one.
+const WHAT_IS_SENT: &str =
+    "https://github.com/zirkumflex-group/flexspeak#usage-data-and-problem-reports";
 /// How long a closed window's servers get to acknowledge the goodbye before the app quits
 /// regardless: each session waits up to 2 s for its server, after stopping its streams.
 const QUIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
@@ -419,6 +426,14 @@ struct App {
     caffeine_unsaved: bool,
     /// Your cans were asked for at launch, so the level and the notice don't wait for the page.
     monster_warmed: bool,
+    /// Counts what you do for a recap, if you said yes.
+    recap: recap::Recap,
+    /// What it asked of the server, for tests, which run nothing.
+    #[cfg(test)]
+    recap_sent: Vec<recap::Effect>,
+    /// Whether crashes and problems are reported; `None` until you answered.
+    problem_reports: Option<bool>,
+    reports: reports::Reports,
     /// Keeps the travelling settings the same as the collection server account's.
     settings_sync: settings_sync::SettingsSync,
     /// What settings sync asked of the server, for tests, which run nothing.
@@ -493,6 +508,8 @@ struct App {
     next_session: u64,
     /// How often the server on screen has changed, for [`ServerSession::shown`].
     switches: u64,
+    /// When a connection last broke off.
+    dropped_at: Option<Instant>,
     /// Servers connect at launch and you haven't chosen one to look at: one that is up may
     /// take the place of one that can't be reached.
     settling: bool,
@@ -596,6 +613,8 @@ struct ServerSession {
     expanded_client: Option<u16>,
     /// Clients heard right now, including yourself while you transmit.
     talking: BTreeSet<u16>,
+    /// Who turned out to be a music bot, since connecting.
+    music_bots: BTreeSet<u16>,
     /// Who whispers to you there right now.
     whisperers: BTreeSet<u16>,
     /// Your microphone is open here just now: on, and by the key or your voice if it needs one.
@@ -810,6 +829,7 @@ impl ServerSession {
             files_ready: false,
             expanded_client: None,
             talking: BTreeSet::new(),
+            music_bots: BTreeSet::new(),
             whisperers: BTreeSet::new(),
             unboxed: BTreeMap::new(),
             client_usage: BTreeMap::new(),
@@ -1217,13 +1237,14 @@ enum SettingsPage {
     Shortcuts,
     Whisper,
     Permissions,
+    Account,
     General,
     Updates,
     Errors,
 }
 
 impl SettingsPage {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Server,
         Self::Appearance,
         Self::Chat,
@@ -1233,6 +1254,7 @@ impl SettingsPage {
         Self::Shortcuts,
         Self::Whisper,
         Self::Permissions,
+        Self::Account,
         Self::General,
         Self::Updates,
         Self::Errors,
@@ -1249,6 +1271,7 @@ impl SettingsPage {
             Self::Shortcuts => "Shortcuts",
             Self::Whisper => "Whisper",
             Self::Permissions => "Permissions",
+            Self::Account => "Account",
             Self::General => "General",
             Self::Updates => "Updates",
             Self::Errors => "Diagnostics",
@@ -1293,6 +1316,9 @@ fn trace_message(message: &Message) {
             | Message::Chat(_)
             | Message::ChatServerAnswer(..)
             | Message::ChatShareAnswer(..)
+            // What the server said to these is logged where it is taken in.
+            | Message::RecapAnswer(..)
+            | Message::ReportsSent(_)
             // Paths, pictures, upload addresses and links: none of it belongs in the log.
             | Message::ChatFiles(_)
             | Message::ChatImage(_)
@@ -1444,7 +1470,11 @@ fn trace_event(id: hub::SessionId, event: &client::Event) {
         ),
         Event::Streaming(event) => trace_stream(session, event),
         // Many times a second, or the whole channel tree: they say nothing a reader needs.
-        Event::State(_) | Event::Talking(_) | Event::Meter { .. } | Event::ClientUsage { .. } => {}
+        Event::State(_)
+        | Event::Talking(_)
+        | Event::MusicBots(_)
+        | Event::Meter { .. }
+        | Event::ClientUsage { .. } => {}
     }
 }
 
@@ -2276,6 +2306,21 @@ enum Message {
     SettingsSyncChoice(settings_sync::Choice),
     /// The collection server answered settings sync.
     SettingsSyncAnswer(settings_sync::Answer),
+    /// OK on the card about usage data and problem reports.
+    DataNoticeOk,
+    /// Show the list of what is counted and sent.
+    WhatIsSent,
+    /// Settings > Account: count for the recap, or stop.
+    RecapCount(bool),
+    /// Ask before deleting the usage data, or put that question away.
+    RecapDeleteAsk(bool),
+    RecapDelete,
+    RecapAnswer(u64, recap::Answer),
+    /// Settings > Diagnostics: report crashes and problems.
+    ProblemReports(bool),
+    ReportsSent(reports::Outcome),
+    /// Ask before deleting the account, or put that question away.
+    AccountDeleteAsk(bool),
     /// The backend said which TeamSpeak server it keeps channel history for, answering the
     /// question asked in this `chat_share::Server` generation.
     ChatServerAnswer(
@@ -2740,6 +2785,7 @@ impl App {
             close_remember: false,
             disconnect_prompt: None,
             switches: 0,
+            dropped_at: None,
             settling: false,
             window_focused: true,
             window_hidden: false,
@@ -2760,6 +2806,11 @@ impl App {
             caffeine_unsaved: false,
             monster_warmed: false,
             settings_sync: settings_sync::SettingsSync::new(0),
+            recap: recap::Recap::default(),
+            #[cfg(test)]
+            recap_sent: Vec::new(),
+            problem_reports: None,
+            reports: reports::Reports::default(),
             #[cfg(test)]
             settings_sync_sent: Vec::new(),
             chat_server: chat_share::Server::default(),
@@ -3398,6 +3449,9 @@ impl App {
             self.set_muted(*id, value);
             self.note_microphone(*id);
         }
+        if value {
+            self.recap_note(Metric::Mutes, 1);
+        }
         self.ui.mic_open = None;
         self.ui.muted_talk = None;
         // Whoever just muted knows it, and goes on talking to somebody in the room.
@@ -3413,6 +3467,9 @@ impl App {
         for id in ids {
             self.set_deafened(*id, value);
             self.note_microphone(*id);
+        }
+        if value {
+            self.recap_note(Metric::Deafens, 1);
         }
         self.ui.mic_open = None;
         self.ui.muted_talk = None;
@@ -4067,6 +4124,7 @@ impl App {
             self.shared_game(source.kind.clone());
         }
         let options = self.share_options(source, audio, share.quality, share.access);
+        self.recap.share_comes_back(Instant::now());
         self.send_to(id, client::Command::ResumeSharing(channel, options));
     }
 
@@ -4603,6 +4661,7 @@ impl App {
         }
         self.ui.muted_talk = Some(now + ui::MIC_NOTICE);
         self.ui.muted_talk_after = Some(now + ui::MUTED_TALK_GAP);
+        self.recap_note(Metric::MutedTalk, 1);
         true
     }
 
@@ -4670,6 +4729,10 @@ impl App {
             }
         }
         self.voice_memory.open(&path, &self.hub);
+        // Tests give it one of their own: Windows can't delete a folder with an open database.
+        if !ui::tooling() && !cfg!(test) {
+            self.recap.open(&path, recap_app::build());
+        }
         self.settings_path = Some(path);
         if forget_session {
             self.forget_backend_session_file();
@@ -5523,6 +5586,7 @@ impl App {
         }
         self.chat_options = saved.chat;
         self.message_notices = saved.message_notices;
+        self.problem_reports = saved.problem_reports;
         self.mic_start = saved.mic_start;
         self.muted_notice = saved.muted_notice;
         self.mic_on_notice = saved.mic_on_notice;
@@ -5614,6 +5678,7 @@ impl App {
             interface_size: self.interface_size,
             chat: self.chat_options,
             message_notices: self.message_notices,
+            problem_reports: self.problem_reports,
             mic_start: self.mic_start,
             mic_left: self
                 .saved
@@ -6066,6 +6131,11 @@ impl App {
                 async move { server.collection(user).await },
                 move |result| answer(Answer::Person(user, result)),
             ),
+            Effect::DeleteAccount => {
+                Task::perform(async move { server.delete_me().await }, move |result| {
+                    answer(Answer::Deleted(result))
+                })
+            }
             Effect::Hide(hidden) => Task::perform(
                 async move {
                     server
@@ -6798,6 +6868,8 @@ impl App {
         self.chat_persist();
         // Signing in or out of the collection server starts or stops settings sync.
         if self.monster.session != session {
+            // A question about the account that was signed in.
+            self.ui.account_delete = false;
             // Other people's levels belong to the account that asked for them.
             self.levels.clear();
             let now = Instant::now();
@@ -7041,6 +7113,9 @@ impl App {
                             match self.configure_shortcuts(&saved.keybinds, &saved.whisper) {
                                 Ok(()) => {
                                     self.apply_settings(saved);
+                                    if self.problem_reports != Some(true) {
+                                        self.reports_chosen(false);
+                                    }
                                     self.alerts.recover(Source::SettingsLoad);
                                     self.settings_message = Some("Settings reloaded".into());
                                 }
@@ -7093,8 +7168,12 @@ impl App {
             Message::OpenSettings(page) => {
                 if self.onboarding.is_none() {
                     self.open_settings(page);
+                    if page == SettingsPage::Account {
+                        return self.connect_backend();
+                    }
                 }
             }
+            Message::WhatIsSent => return Task::OpenUrl(WHAT_IS_SENT.into()),
             Message::CloseSettings => self.close_settings(),
             Message::MonsterSearch(query) => self.monster.query = query,
             Message::MonsterAlbumSearch(query) => self.ui.monster.album_query = query,
@@ -7184,8 +7263,18 @@ impl App {
             }
             Message::MonsterAnswer(answer) => {
                 let added = matches!(answer, monster::Answer::Added(Ok(_)));
+                let deleted =
+                    self.monster.deleting && matches!(answer, monster::Answer::Deleted(Ok(())));
                 let effects = self.monster.answer(answer);
                 let task = self.monster_effects(effects);
+                if deleted {
+                    if let Some(settings) = &self.settings_path {
+                        self.monster.put_local_away(settings);
+                    }
+                    if !self.recap.account_deleted() {
+                        self.usage_data_not_deleted();
+                    }
+                }
                 if added {
                     return Task::batch([task, self.after_submit()]);
                 }
@@ -7309,6 +7398,27 @@ impl App {
             Message::SettingsSyncAnswer(answer) => {
                 let now = Instant::now();
                 return self.with_settings_sync(|sync, ctx| sync.answer(now, answer, ctx));
+            }
+            Message::DataNoticeOk => self.data_notice_ok(),
+            Message::RecapCount(on) => self.set_usage_data(on),
+            Message::RecapDeleteAsk(open) => self.ui.recap_delete = open,
+            Message::RecapDelete => {
+                self.ui.recap_delete = false;
+                if !self.recap.delete() {
+                    self.usage_data_not_deleted();
+                }
+            }
+            Message::RecapAnswer(generation, answer) => {
+                return self.recap_answered(generation, answer);
+            }
+            Message::ProblemReports(on) => self.set_problem_reports(on),
+            Message::ReportsSent(outcome) => self.reports.sent(outcome, Instant::now()),
+            Message::AccountDeleteAsk(open) => {
+                // Too late to put it away once it is under way.
+                if !self.monster.deleting {
+                    self.ui.account_delete = open;
+                    self.monster.account_problem = None;
+                }
             }
             Message::ChatServerAnswer(generation, answer) => {
                 if self.chat_server.answer(generation, answer, Instant::now()) {
@@ -8159,6 +8269,7 @@ impl App {
                 let mut tasks = self.share_again(now);
                 tasks.push(self.with_settings_sync(|sync, ctx| sync.tick(now, ctx)));
                 tasks.push(self.chat_share_tick(now));
+                tasks.extend(self.recap_tick(now));
                 if self
                     .recording
                     .as_ref()
@@ -8678,12 +8789,13 @@ impl App {
                     let key = self
                         .find_member(draft.id)
                         .map(|member| client::chat_key(&member.uid, member.id));
-                    if self.command(client::Command::Poke(draft.id, draft.message.clone()))
-                        && let Some(key) = key
-                    {
-                        self.server_mut()
-                            .chat
-                            .poke(key, &draft.name, true, &draft.message);
+                    if self.command(client::Command::Poke(draft.id, draft.message.clone())) {
+                        self.recap_note(Metric::PokesSent, 1);
+                        if let Some(key) = key {
+                            self.server_mut()
+                                .chat
+                                .poke(key, &draft.name, true, &draft.message);
+                        }
                     }
                 }
             }
@@ -9213,6 +9325,7 @@ impl App {
                 }
                 self.flush_unsaved();
                 self.voice_memory.save(&self.hub);
+                self.recap.save();
                 if self.idle() {
                     return Task::Exit;
                 }
@@ -9301,6 +9414,22 @@ impl App {
                     log_activity(&mut session.log, activity);
                     session.kicked |= activity.is_self
                         && matches!(activity.kind, client::ActivityKind::KickedFromChannel);
+                    if !activity.is_self {
+                        continue;
+                    }
+                    match activity.kind {
+                        // Arriving on a server can take you through its lobby.
+                        client::ActivityKind::Switched
+                            if (session.resume_until)
+                                .is_none_or(|until| Instant::now() > until) =>
+                        {
+                            self.recap.note(Metric::Hops, 1, recap::Wall::now());
+                        }
+                        client::ActivityKind::KickedFromChannel => {
+                            (self.recap).note(Metric::Kicked, 1, recap::Wall::now());
+                        }
+                        _ => {}
+                    }
                 }
             }
             client::Event::Status(status) => {
@@ -9310,6 +9439,14 @@ impl App {
                         .log
                         .add(server_log::Tone::Left, "", "Connection lost");
                     sounds_due.push(sounds::Sound::ConnectionLost);
+                    // Several servers going at once are one lost connection.
+                    let now = Instant::now();
+                    let first = self.dropped_at.replace(now).is_none_or(|at| {
+                        now.duration_since(at) > std::time::Duration::from_secs(60)
+                    });
+                    if first {
+                        self.recap.note(Metric::Drops, 1, recap::Wall::now());
+                    }
                 }
                 let before = self.ui.fullscreen.take_if(|_| active);
                 session.lose_streams(before);
@@ -9326,6 +9463,7 @@ impl App {
                 session.connection_health = usage::SteadyHealth::default();
                 session.limited = false;
                 session.talking.clear();
+                session.music_bots.clear();
                 session.connection_history = ConnectionHistory::new();
                 session.password_channel = None;
                 session.channel_password.clear();
@@ -9575,11 +9713,15 @@ impl App {
                 }
             }
             client::Event::Talking(talking) => session.talking = talking,
+            client::Event::MusicBots(bots) => session.music_bots = bots,
             client::Event::Whispers { from, last } => self.whispered(id, from, last),
             client::Event::PermissionDenied => {
                 sounds_due.push(sounds::Sound::InsufficientPermissions);
             }
             client::Event::Chat(message) => {
+                if Self::counts_as_message(&message) {
+                    self.recap.note(Metric::Messages, 1, recap::Wall::now());
+                }
                 let channel = session
                     .state
                     .current
@@ -9624,6 +9766,7 @@ impl App {
             } => {
                 session.chat.wrote(&key, sender);
                 session.chat.poke(key.clone(), &from, false, &message);
+                (self.recap).note(Metric::PokesGot, 1, recap::Wall::now());
                 // Its words as a chat line shows them, without the BBCode around them.
                 let message = chat::plain(&message);
                 sounds_due.push(sounds::Sound::Poke);
@@ -10962,11 +11105,20 @@ impl App {
             return Err("The connection is busy.");
         }
         // Refused, the line lists the file again.
+        let mut size = None;
         if let Some(session) = self.session_mut(id) {
             let now = Instant::now();
+            let sent = session.files.files().iter().find(|out| out.id == file);
+            size = sent.map(|out| out.size);
             session
                 .chat
                 .sent_file(number, to.clone(), &tagged, file, now);
+        }
+        if let Some(size) = size
+            && !matches!(to, chat::Scope::Private(_))
+        {
+            self.recap_note(Metric::Files, 1);
+            self.recap_note(Metric::FileBytes, size);
         }
         Ok(())
     }

@@ -177,6 +177,40 @@ CREATE TABLE IF NOT EXISTS chat_files (
     bytes INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chat_files_by_user ON chat_files (user_id, at);
+
+-- Who said yes to usage data (usage.rs): to which terms, and when. `key` names that yes; every
+-- report carries it, and deleting the usage data ends it.
+CREATE TABLE IF NOT EXISTS usage_agreements (
+    user_id INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+    terms INTEGER NOT NULL,
+    agreed_at INTEGER NOT NULL,
+    key TEXT NOT NULL
+);
+
+-- What one computer counted on one day, as the JSON of flexspeak_api::usage::UsageDay. It names
+-- the people and channels of the day. Written once and never changed.
+CREATE TABLE IF NOT EXISTS usage_days (
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    -- Such as 2026-12-24; it starts at five in the morning, local time.
+    day TEXT NOT NULL,
+    -- A random id the app made up, to keep an account's computers apart.
+    device TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    counted TEXT NOT NULL,
+    PRIMARY KEY (user_id, day, device)
+) WITHOUT ROWID;
+
+-- What went wrong in runs of the app (reports.rs), as JSON. Not tied to an account. Kept 90
+-- days, and at most 20 000 of them.
+CREATE TABLE IF NOT EXISTS reports (
+    id INTEGER PRIMARY KEY,
+    device TEXT NOT NULL,
+    run TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    UNIQUE (device, run)
+);
+CREATE INDEX IF NOT EXISTS reports_by_time ON reports (received_at);
 "#;
 
 /// Opens (and if need be creates) the database in `dir`, moving it to its new name first.
@@ -188,11 +222,16 @@ pub fn open(dir: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
+/// How long another program, such as a backup, may keep the server waiting.
+const BUSY: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn prepare(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // What is deleted is overwritten, not only no longer listed.
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.busy_timeout(BUSY)?;
     conn.execute_batch(SCHEMA)?;
     add_uid6(conn)?;
     Ok(())
@@ -228,7 +267,17 @@ pub fn sweep(conn: &Connection, now: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM tickets WHERE expires_at <= ?1", [now])?;
     conn.execute("DELETE FROM challenges WHERE expires_at <= ?1", [now])?;
     crate::chat::sweep(conn, now * 1000)?;
+    crate::reports::sweep(conn, now)?;
     Ok(())
+}
+
+/// Writes the log beside the database back into it, so what was deleted since is gone from both.
+/// While a backup reads, it does what it can and the next time does the rest.
+pub fn tidy(conn: &Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(std::time::Duration::ZERO)?;
+    let done = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    conn.busy_timeout(BUSY)?;
+    done
 }
 
 /// Writes a consistent copy of the database in `dir` to `dest`, which must not exist yet,
@@ -262,6 +311,17 @@ pub fn backup(dir: &Path, dest: &Path) -> Result<(), String> {
         return Err(format!("the copy is damaged: {check}"));
     }
     Ok(())
+}
+
+/// The problem reports received in the last `days`, oldest first, each as one line of JSON, for
+/// a server owner looking into them. Safe while the server is running.
+pub fn reports(dir: &Path, days: i64) -> Result<Vec<String>, String> {
+    let source = path(dir)?;
+    if !source.is_file() {
+        return Err(format!("there is no database at {}", source.display()));
+    }
+    let since = crate::Clock::system().now() - days.saturating_mul(86_400);
+    crate::reports::list(&open(dir)?, since).map_err(|e| e.to_string())
 }
 
 /// Removes the account with `email` and everything in it, as `DELETE /v1/me` does, for a
@@ -364,5 +424,34 @@ mod rename_tests {
         std::fs::write(dir.path().join(LEGACY_FILE), b"not a database").unwrap();
         assert_eq!(path(dir.path()).unwrap(), dir.path().join(FILE));
         assert!(dir.path().join(LEGACY_FILE).exists());
+    }
+}
+
+#[cfg(test)]
+mod tidy_tests {
+    use super::*;
+
+    #[test]
+    fn what_is_deleted_is_in_none_of_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open(dir.path()).unwrap();
+        let there = |what: &str| {
+            std::fs::read_dir(dir.path()).unwrap().any(|file| {
+                let bytes = std::fs::read(file.unwrap().path()).unwrap_or_default();
+                bytes.windows(what.len()).any(|at| at == what.as_bytes())
+            })
+        };
+        let add = "INSERT INTO reports (device, run, received_at, data) VALUES ('d', ?1, 0, ?1)";
+        conn.execute(add, ["mara-was-here"]).unwrap();
+        tidy(&conn).unwrap();
+        assert!(there("mara-was-here"));
+        conn.execute("DELETE FROM reports", []).unwrap();
+        tidy(&conn).unwrap();
+        assert!(!there("mara-was-here"));
+        // While somebody reads, it leaves the rest for the next time.
+        let reader = open(dir.path()).unwrap();
+        reader.execute_batch("BEGIN; SELECT * FROM users;").unwrap();
+        conn.execute(add, ["theo-was-here"]).unwrap();
+        tidy(&conn).unwrap();
     }
 }

@@ -373,6 +373,9 @@ pub struct UiState {
     pub caffeine_hover: Option<i64>,
     /// The switches under the caffeine chart are unfolded.
     pub caffeine_options: bool,
+    /// The question before your usage data, or your account, is deleted for good.
+    pub recap_delete: bool,
+    pub account_delete: bool,
     pub server_name: TextEdit,
     pub server_nickname: TextEdit,
     pub whisper_name: TextEdit,
@@ -546,6 +549,8 @@ impl Default for UiState {
             monster_minute: 0,
             caffeine_hover: None,
             caffeine_options: false,
+            recap_delete: false,
+            account_delete: false,
             server_name: TextEdit::new(""),
             server_nickname: TextEdit::new(""),
             whisper_name: TextEdit::new(""),

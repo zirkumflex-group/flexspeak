@@ -45,4 +45,6 @@ On macOS, click **Allow** when asked for microphone access. If it was denied, en
 
 The app stores a TeamSpeak identity under the operating system's per-user application-data directory (`--identity-path` shows the location). It is a private key, saved with owner-only file permissions on Unix. Back it up to keep the same server identity. Identities you import from TeamSpeak are kept the same way in the `identities` folder beside it. Windows uses the account's inherited application-data permissions. Audio is neither recorded nor stored on disk.
 
+Usage statistics for a recap, and crash and problem reports, go to the Flexspeak server once you press OK on the card about them. The [README](../README.md#usage-data-and-problem-reports) lists what they hold.
+
 Flexspeak covers voice, screen sharing and text chat. It does not implement myTeamSpeak, TeamSpeak's own file transfers (files sent in chat go to Zirkumflex Files instead), or full TS6 audio-processing parity. Server acceptance also depends on minimum client-version rules and permissions, so the protocol library's compatibility must be tested against each target server.

@@ -234,6 +234,7 @@ The server learns: an email address, a display name, passkey public keys, linked
 - A board shows what someone drinks and when (the heatmap), so the leaderboard page says plainly that others can open it.
 - The email address is used for sign-in codes only.
 - An export and a delete-everything call from day one.
+- The same account holds usage data since December 2026; the [README](../README.md#usage-data-and-problem-reports) says what that is.
 
 ## Changes in the app
 

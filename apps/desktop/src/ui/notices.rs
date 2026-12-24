@@ -39,11 +39,13 @@ pub fn stack(s: &App, t: &Theme, k: &Kit) -> Option<El> {
     let message = super::chat::toast(s, t);
     let microphone = microphone_on(s, t).or_else(|| muted_talk(s, t));
     let caffeine = caffeine_low(s, t);
+    let data = data_notice(s, t);
     let visible = s.alerts.visible();
     if update.is_none()
         && message.is_none()
         && microphone.is_none()
         && caffeine.is_none()
+        && data.is_none()
         && visible.is_empty()
     {
         return None;
@@ -57,6 +59,7 @@ pub fn stack(s: &App, t: &Theme, k: &Kit) -> Option<El> {
         .children(message)
         .children(microphone)
         .children(caffeine)
+        .children(data)
         .children(
             visible
                 .iter()
@@ -109,19 +112,11 @@ pub fn top(
     close_key: &str,
     close: Option<Message>,
 ) -> El {
-    let badge = el()
-        .size(32.0, 32.0)
-        .radius(16.0)
-        .center()
-        .fill(tint.alpha(0.14))
-        .border(1.0, tint.alpha(0.28))
-        .child(icon(glyph, 16.0).color(tint).a11y_hidden())
-        .a11y_hidden();
     row()
         .w_full()
         .gap(12.0)
         .items_start()
-        .child(badge)
+        .child(badge(glyph, tint))
         .child(
             col()
                 .grow(1.0)
@@ -149,6 +144,79 @@ pub fn top(
                 .mt(-4.0)
                 .mr(-6.0),
         )
+}
+
+/// Says that usage data and problem reports are on, before anything is counted or sent. It stays
+/// until OK, or until both have been switched in Settings: nothing starts without either. Over
+/// the page with those switches it would only be in their way.
+fn data_notice(s: &App, t: &Theme) -> Option<El> {
+    if s.settings_page == Some(SettingsPage::Account) {
+        return None;
+    }
+    let open = s.data_notice()?;
+    let (title, about) = match (open.usage, open.reports) {
+        (true, true) => (
+            "Usage data and crash reports",
+            "Flexspeak saves usage statistics, including who you talk with and where, to your \
+             account for recaps, and sends crash reports. You can turn both off in Settings.",
+        ),
+        (true, false) => (
+            "Usage data",
+            "Flexspeak saves usage statistics, including who you talk with and where, to your \
+             account for recaps. You can turn this off in Settings.",
+        ),
+        (false, _) => (
+            "Crash reports",
+            "Flexspeak sends crash and problem reports. You can turn this off in Settings.",
+        ),
+    };
+    let heading = row()
+        .w_full()
+        .gap(12.0)
+        .items_start()
+        .child(badge(&icons::ACTIVITY, t.accent))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .pt(1.0)
+                .child(text(title).font(ty::BODY_STRONG).color(t.text).wrap())
+                .child(text(about).font(ty::SMALL).color(t.muted).wrap().w_full()),
+        );
+    let answer = |key, label, variant, message| button(t, key, label, None, variant, Some(message));
+    Some(
+        card(t, "notice-data", title).child(heading).child(
+            row()
+                .w_full()
+                .gap(size::GAP)
+                .center_y()
+                .child(el().grow(1.0))
+                .child(answer(
+                    "notice-data-settings",
+                    "Settings",
+                    Variant::Secondary,
+                    Message::OpenSettings(SettingsPage::Account),
+                ))
+                .child(answer(
+                    "notice-data-ok",
+                    "OK",
+                    Variant::Primary,
+                    Message::DataNoticeOk,
+                )),
+        ),
+    )
+}
+
+/// The round mark a card starts with.
+fn badge(glyph: &'static Icon, tint: Color) -> El {
+    el().size(32.0, 32.0)
+        .radius(16.0)
+        .center()
+        .fill(tint.alpha(0.14))
+        .border(1.0, tint.alpha(0.28))
+        .child(icon(glyph, 16.0).color(tint).a11y_hidden())
+        .a11y_hidden()
 }
 
 /// You connected with the microphone on. In the red of what is live, since people hear you.

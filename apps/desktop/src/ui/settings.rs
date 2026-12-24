@@ -5,6 +5,7 @@
 //! a query lists the rows it finds across all categories in place of the categories, and
 //! choosing one opens its category at that row.
 
+mod account_page;
 mod contacts;
 mod whisper_page;
 
@@ -298,7 +299,10 @@ fn search(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, query: &str) -> Vec<Hit
     let mut hits = Vec::new();
     // The sections are built only to be read, so the menus they open go nowhere.
     let mut menus = Vec::new();
-    for page in SettingsPage::ALL {
+    for page in SettingsPage::ALL
+        .into_iter()
+        .filter(|page| offered(s, *page))
+    {
         for section in sections(s, cx, t, k, &mut menus, page) {
             section.find(page, query, &mut hits);
         }
@@ -338,6 +342,7 @@ fn page_icon(page: SettingsPage) -> &'static Icon {
         SettingsPage::Shortcuts => &icons::KEYBOARD,
         SettingsPage::Whisper => &icons::WHISPER,
         SettingsPage::Permissions => &icons::SHIELD,
+        SettingsPage::Account => &icons::USER,
         SettingsPage::General => &icons::SETTINGS,
         SettingsPage::Updates => &icons::DOWNLOAD,
         SettingsPage::Errors => &icons::TRIANGLE_ALERT,
@@ -368,6 +373,7 @@ const NAV: &[(Option<&str>, &[SettingsPage])] = &[
     (
         Some("App"),
         &[
+            SettingsPage::Account,
             SettingsPage::General,
             SettingsPage::Updates,
             SettingsPage::Errors,
@@ -431,6 +437,7 @@ fn sections(
                     .collect(),
             ),
         ],
+        SettingsPage::Account => account_page::sections(s, t, k),
         SettingsPage::General => general_sections(s, t, k),
         SettingsPage::Errors => vec![diagnostics_section(s, t, k), error_log_section(s, t)],
     }
@@ -723,7 +730,7 @@ pub fn window(
             if searching {
                 results(s, t, k, query, &hits)
             } else {
-                nav(t, page)
+                nav(s, t, page)
             },
             sidebar_width(s.window_size.0),
         ))
@@ -792,8 +799,13 @@ fn sidebar(t: &Theme, search: El, list: El, width: f32) -> El {
         .child(list)
 }
 
+/// Whether there is such a page here: a build that knows no backend has no accounts.
+fn offered(s: &App, page: SettingsPage) -> bool {
+    page != SettingsPage::Account || s.monster.online()
+}
+
 /// The categories under their headings.
-fn nav(t: &Theme, page: SettingsPage) -> El {
+fn nav(s: &App, t: &Theme, page: SettingsPage) -> El {
     let mut nav = col()
         .key("settings-nav")
         .w_full()
@@ -811,7 +823,7 @@ fn nav(t: &Theme, page: SettingsPage) -> El {
                     .pb(4.0),
             );
         }
-        for &p in *pages {
+        for &p in pages.iter().filter(|page| offered(s, **page)) {
             nav = nav.child(nav_item(t, p, p == page));
         }
     }

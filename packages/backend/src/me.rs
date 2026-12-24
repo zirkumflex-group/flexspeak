@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::{
     AppState, chat,
     error::{ApiError, ApiResult, Body},
-    secret, settings,
+    secret, settings, usage,
 };
 use axum::{Json, extract::State};
 
@@ -46,6 +46,17 @@ impl FromRequestParts<AppState> for Caller {
             .optional()?
             .ok_or_else(ApiError::signed_out)?;
         Ok(Self { user, session_hash })
+    }
+}
+
+impl Caller {
+    /// Fails if the session ended since the request began. A body can take as long as it likes
+    /// to arrive, and by then the account may be gone and its number somebody else's.
+    pub fn still_here(&self, db: &Connection) -> ApiResult<()> {
+        let here = db
+            .prepare_cached("SELECT 1 FROM sessions WHERE token_hash = ?1 AND user_id = ?2")?
+            .exists(params![self.session_hash, self.user])?;
+        here.then_some(()).ok_or_else(ApiError::signed_out)
     }
 }
 
@@ -136,8 +147,8 @@ pub async fn update_me(
     Ok(Json(load_me(&db, caller.user)?))
 }
 
-/// Removes the account; its sessions, passkeys, identities, cans, settings and tickets go
-/// with it, and so does what its identities said in saved channel chat.
+/// Removes the account; its sessions, passkeys, identities, cans, settings, usage data and
+/// tickets go with it, and so does what its identities said in saved channel chat.
 pub async fn delete_me(State(state): State<AppState>, caller: Caller) -> ApiResult<StatusCode> {
     delete_account(&mut state.db(), caller.user)?;
     Ok(StatusCode::NO_CONTENT)
@@ -160,6 +171,8 @@ pub fn delete_account(conn: &mut Connection, user: i64) -> rusqlite::Result<()> 
         chat::read_bucket(user),
         chat::save_bucket(user),
         chat::file_bucket(user),
+        usage::bucket(user),
+        usage::read_bucket(user),
     ] {
         tx.execute("DELETE FROM hits WHERE bucket = ?1", [bucket])?;
     }

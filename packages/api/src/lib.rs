@@ -1,9 +1,11 @@
 //! The contract between the Flexspeak app and its backend (`packages/backend`): everything the
 //! two say to each other, JSON over HTTP under `/v1`. Both compile this crate, so a change here
-//! changes both sides at once. The Monster collection's shared rules are in [`monster`].
+//! changes both sides at once. The Monster collection's shared rules are in [`monster`], those for
+//! usage data in [`usage`] and those for problem reports in [`report`].
 //!
-//! After signing in, every call carries `Authorization: Bearer <session>`. A call that fails
-//! answers with a 4xx or 5xx status and a [`Problem`].
+//! After signing in, every call carries `Authorization: Bearer <session>`, except
+//! `POST /v1/reports`, which never does. A call that fails answers with a 4xx or 5xx status and
+//! a [`Problem`].
 //!
 //! | Call | Body | Answer |
 //! | --- | --- | --- |
@@ -31,6 +33,11 @@
 //! | `GET /v1/chat/lines?channel=…&identity=…` | | [`ChatLines`], oldest first; 403 `absent` unless that identity is yours and in that channel |
 //! | `POST /v1/chat/lines` | [`SaveChatLines`] | [`ChatSaved`]; 403 `absent` as above |
 //! | `POST /v1/chat/files` | [`NewChatFile`] | [`ChatFile`]; 403 `absent` as above, 429 `slow_down` past the day's allowance, 507 `full` while the room for chat files is taken; 404 if this backend takes no chat files |
+//! | `GET /v1/usage` | | [`Usage`](usage::Usage) |
+//! | `POST /v1/usage/agree` | [`AgreeUsage`](usage::AgreeUsage) | [`UsageAgreement`](usage::UsageAgreement), the one from before if there is one |
+//! | `POST /v1/usage` | [`ReportUsage`](usage::ReportUsage) | [`UsageReported`](usage::UsageReported); 403 `withdrawn` unless its key is that of the account's agreement |
+//! | `DELETE /v1/usage` | | 204; the usage data and the agreement are gone |
+//! | `POST /v1/reports` | [`SendReports`](report::SendReports) | 204 |
 //! | `GET /health` | | 200 |
 //!
 //! # Signing in
@@ -70,8 +77,8 @@
 //! so the apps in a channel send what they see; plain TeamSpeak users' lines are kept too.
 //!
 //! - [`ChatServer`] names the server, by the uid TeamSpeak 6 gives it. An app compares that
-//!   with the server it is on and stays quiet anywhere else, so the backend never learns which
-//!   other servers someone uses.
+//!   with the server it is on and stays quiet anywhere else, so channel chat never tells
+//!   the backend which other servers someone uses.
 //! - Both calls take the identity the app is connected with. It must be linked to the account,
 //!   and the backend asks the TeamSpeak server whether it is in that channel: right now to read,
 //!   or within the last [`CHAT_SAVE_GRACE`] seconds to save, for lines sent just after leaving.
@@ -103,8 +110,31 @@
 //!
 //! Chat files share one room on Files. When it is full, the oldest finished ones go first; a
 //! file can't be given room while the files still being sent take it all (`full`).
+//!
+//! # Usage data
+//!
+//! Someone who says yes to it gets a recap of their time on Flexspeak. The app counts on the
+//! computer and sends each day once it is over everywhere: totals by the hour, and the time spent
+//! with each person and in each channel ([`usage::UsageDay`]).
+//!
+//! 1. `usage/agree` notes the yes: which terms, and when. Its answer has a key that every
+//!    report carries. Without one, nothing is taken.
+//! 2. A report is only ever about the account whose session sends it. Each day is kept once for
+//!    each computer and never changed afterwards, so sending it again, changed or not, does
+//!    nothing. A day that isn't over, or doesn't add up, isn't kept.
+//! 3. Deleting the usage data ends the agreement. Another computer of that account still
+//!    reporting under the old key gets `withdrawn`, stops counting and deletes what it has.
+//!
+//! `GET /v1/usage` gives an account its own days and nobody else's. The people in them didn't
+//! agree to anything, so they are never shown to others.
+//!
+//! What a report says is still only what an app said. Someone can change their own app and
+//! make up their own days, within what fits into a day, so a recap can show these numbers to
+//! the person they are about but shouldn't rank people by them.
 
 pub mod monster;
+pub mod report;
+pub mod usage;
 
 use serde::{Deserialize, Serialize};
 
@@ -170,6 +200,9 @@ pub mod problem {
     /// 403: that identity isn't linked to the account, or isn't in that channel on the
     /// backend's TeamSpeak server.
     pub const ABSENT: &str = "absent";
+    /// 403: the account has no agreement to usage data under that key, because the data was
+    /// deleted from another computer.
+    pub const WITHDRAWN: &str = "withdrawn";
     /// 503: the backend can't ask its TeamSpeak server, or Zirkumflex Files, just now.
     pub const UNAVAILABLE: &str = "unavailable";
     /// 507: the room for chat files is taken by files still being sent. Try again later.

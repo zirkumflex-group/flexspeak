@@ -143,6 +143,10 @@ pub struct Settings {
     /// what travels there.
     #[serde(skip_serializing_if = "is_true")]
     pub message_notices: bool,
+    /// Settings > Diagnostics: crashes and problems are reported. Asked on each computer, so it
+    /// doesn't travel; left out until it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem_reports: Option<bool>,
     /// Settings > Audio: whether the microphone comes on by itself on connecting.
     #[serde(skip_serializing_if = "MicStart::is_default")]
     pub mic_start: MicStart,
@@ -1084,6 +1088,7 @@ impl Default for Settings {
             close_button: CloseButton::default(),
             window: None,
             chat: Chat::default(),
+            problem_reports: None,
             message_notices: true,
             mic_start: MicStart::default(),
             mic_left: BTreeMap::new(),

@@ -278,7 +278,7 @@ fn account(s: &App, t: &Theme, k: &Kit) -> El {
     }
     step = step.child(super::widgets::body(
         t,
-        "It keeps your caffeine tracking on every computer you use.",
+        "It keeps your settings and caffeine tracking on every computer you use.",
     ));
     if let Some(gate) = &s.monster.gate {
         step = step.child(super::monster::sign_in(s, t, k, gate, true));
@@ -289,7 +289,7 @@ fn account(s: &App, t: &Theme, k: &Kit) -> El {
             "skip-account",
             &icons::CHEVRON_RIGHT,
             "Skip, Continue Without an Account",
-            "Only caffeine tracking needs one, and you can add it later.",
+            "You can add one later in Settings.",
             Variant::Secondary,
             Some(Message::SetupNext),
         )

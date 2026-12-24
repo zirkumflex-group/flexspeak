@@ -18,7 +18,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 sha1 = "0.11"
 sha2 = "0.11"
-tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 webauthn-rs = { version = "0.6.3", default-features = false, features = ["conditional-ui"] }

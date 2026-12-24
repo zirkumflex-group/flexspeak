@@ -433,6 +433,55 @@ struct Device {
     users: usize,
 }
 
+/// What you said, for the recap: how long your voice went out, how often you started, and the
+/// longest you went on without a pause.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Talked {
+    pub ms: u64,
+    pub phrases: u64,
+    pub longest_ms: u64,
+}
+
+#[derive(Default)]
+struct TalkCount {
+    ms: AtomicU64,
+    phrases: AtomicU64,
+    longest_ms: AtomicU64,
+}
+
+/// What you are saying, from its first word to the first real pause. The voice gate closes
+/// between sentences, so its openings alone would count one thought as five.
+#[derive(Default)]
+struct Phrase {
+    /// When it began, and when it was last heard.
+    under_way: Option<(Instant, Instant)>,
+}
+
+impl Phrase {
+    const PAUSE: Duration = Duration::from_millis(1500);
+    const FRAME_MS: u64 = 20;
+
+    /// Counts this many 20 ms frames of your voice, once however many servers hear them.
+    fn hear(&mut self, frames: u64, now: Instant, count: &TalkCount) {
+        if frames == 0 {
+            return;
+        }
+        let ms = frames * Self::FRAME_MS;
+        count.ms.fetch_add(ms, Ordering::Relaxed);
+        let began = self
+            .under_way
+            .filter(|(_, last)| now.saturating_duration_since(*last) < Self::PAUSE)
+            .map(|(began, _)| began);
+        if began.is_none() {
+            count.phrases.fetch_add(1, Ordering::Relaxed);
+        }
+        let began = began.unwrap_or(now);
+        self.under_way = Some((began, now));
+        let so_far = now.saturating_duration_since(began).as_millis() as u64 + ms;
+        count.longest_ms.fetch_max(so_far, Ordering::Relaxed);
+    }
+}
+
 /// Which server is on screen, and the devices while any server is connected.
 #[derive(Default)]
 pub struct AudioHub {
@@ -446,6 +495,8 @@ pub struct AudioHub {
     listen_muted: AtomicBool,
     /// You did, since the window last asked.
     talked_muted: AtomicBool,
+    /// How much you said, since the window last asked.
+    talk: TalkCount,
     /// Settings chosen while the devices are open, for the hub's thread to reopen them with.
     retune: Mutex<Option<Retune>>,
     known: Arc<Mutex<KnownLevels>>,
@@ -486,6 +537,22 @@ impl AudioHub {
     /// Whether you talked while muted since this was last asked.
     pub fn talked_while_muted(&self) -> bool {
         self.talked_muted.swap(false, Ordering::AcqRel)
+    }
+
+    /// How much you said on any server since this was last asked.
+    pub fn talked(&self) -> Talked {
+        Talked {
+            ms: self.talk.ms.swap(0, Ordering::Relaxed),
+            phrases: self.talk.phrases.swap(0, Ordering::Relaxed),
+            longest_ms: self.talk.longest_ms.swap(0, Ordering::Relaxed),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn talk(&self, talked: Talked) {
+        self.talk.ms.store(talked.ms, Ordering::Relaxed);
+        self.talk.phrases.store(talked.phrases, Ordering::Relaxed);
+        (self.talk.longest_ms).store(talked.longest_ms, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -857,6 +924,7 @@ struct Core {
     routed: Vec<u64>,
     /// Since when the microphone has been open, if it was at the last tick.
     capturing: Option<Instant>,
+    phrase: Phrase,
     levels: crate::voice_levels::VoiceLevels,
 }
 
@@ -888,6 +956,7 @@ impl Core {
             surfaces: open.surfaces.clone(),
             routed: Vec::new(),
             capturing: None,
+            phrase: Phrase::default(),
             levels: Default::default(),
         }
     }
@@ -1289,6 +1358,21 @@ impl Core {
             }
             line.settle(&mut lock(&line.speech));
         }
+        if lines.iter().any(|line| line.heard.load(Ordering::Acquire)) {
+            // A microphone that is always on sends silence too, which nobody said.
+            let always = self.transmission.mode == crate::transmission::Mode::Continuous;
+            let voice = |spoken: &&Spoken| match spoken {
+                Spoken::Frame(frame) => {
+                    let peak = frame
+                        .iter()
+                        .fold(0.0_f32, |peak, value| peak.max(value.abs()));
+                    !always || peak.sqrt() > crate::audio::SPEAKING_METER
+                }
+                _ => false,
+            };
+            let frames = spoken.iter().filter(voice).count();
+            self.phrase.hear(frames as u64, now, &self.hub.talk);
+        }
         shared
             .level
             .store(self.engine().level().to_bits(), Ordering::Relaxed);
@@ -1409,6 +1493,70 @@ mod tests {
             }
             total
         }
+    }
+
+    #[test]
+    fn what_you_say_is_counted_once_and_a_breath_doesnt_end_it() {
+        let count = TalkCount::default();
+        let mut phrase = Phrase::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        phrase.hear(0, at(0), &count);
+        phrase.hear(1, at(0), &count);
+        phrase.hear(2, at(1000), &count);
+        // A pause this long starts something new.
+        phrase.hear(1, at(2600), &count);
+        let hub = AudioHub {
+            talk: count,
+            ..Default::default()
+        };
+        let talked = Talked {
+            ms: 80,
+            phrases: 2,
+            longest_ms: 1040,
+        };
+        assert_eq!(hub.talked(), talked);
+        assert_eq!(hub.talked(), Talked::default(), "asked once");
+    }
+
+    #[test]
+    fn your_voice_counts_once_for_two_servers_and_not_while_nobody_hears_it() {
+        let mut rig = rig(crate::transmission::Settings::default());
+        let (one, _one) = rig.line(1);
+        let (two, _two) = rig.line(2);
+        for _ in 0..50 {
+            rig.speak();
+        }
+        let talked = rig.hub.talked();
+        assert!((800..=1000).contains(&talked.ms), "{talked:?}");
+        assert_eq!(talked.phrases, 1);
+        for line in [&one, &two] {
+            line.can_send.store(false, Ordering::Release);
+            line.can_whisper.store(false, Ordering::Release);
+        }
+        rig.speak();
+        rig.hub.talked();
+        for _ in 0..20 {
+            rig.speak();
+        }
+        assert_eq!(rig.hub.talked(), Talked::default());
+
+        // Heard again, but with nothing said into a microphone that is always on.
+        one.can_send.store(true, Ordering::Release);
+        for _ in 0..25 {
+            for _ in 0..FRAME {
+                rig.core.engine().push_mic(0.001);
+            }
+            rig.tick();
+        }
+        rig.hub.talked();
+        for _ in 0..25 {
+            for _ in 0..FRAME {
+                rig.core.engine().push_mic(0.001);
+            }
+            rig.tick();
+        }
+        assert_eq!(rig.hub.talked(), Talked::default());
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]

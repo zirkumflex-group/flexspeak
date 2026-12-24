@@ -76,10 +76,10 @@ pub const SCENES: &[Scene] = &[
     ("settings-appearance", settings_appearance),
     ("settings-general", settings_general),
     ("settings-omarchy", settings_omarchy),
-    ("monster-sync-syncing", settings_sync_syncing),
-    ("monster-sync-up-to-date", settings_sync_up_to_date),
-    ("monster-sync-choose", settings_sync_choose),
-    ("monster-sync-offline", settings_sync_offline),
+    ("account-sync-syncing", settings_sync_syncing),
+    ("account-sync-up-to-date", settings_sync_up_to_date),
+    ("account-sync-choose", settings_sync_choose),
+    ("account-sync-offline", settings_sync_offline),
     ("monster-empty", monster_empty),
     ("monster-board", monster_board),
     ("monster-add-confirm", monster_add_confirm),
@@ -155,30 +155,40 @@ pub const SCENES: &[Scene] = &[
     ("monster-person-loading", monster_person_loading),
     ("monster-person", monster_person),
     ("monster-signed-in", monster_signed_in),
+    ("monster-signed-out", monster_signed_out),
+    ("account-signed-in", account_signed_in),
+    ("account-erasing", account_erasing),
+    ("account-delete", account_delete),
+    ("account-delete-failed", account_delete_failed),
+    ("account-deleting", account_deleting),
+    ("account-delete-usage-data", recap_delete),
+    ("data-notice", data_notice),
+    ("data-notice-usage", data_notice_usage),
+    ("data-notice-reports", data_notice_reports),
     ("monster-loading", monster_loading),
     ("monster-unreachable", monster_unreachable),
     ("monster-adding", monster_adding),
-    ("monster-sign-in-email", monster_sign_in_email),
-    ("monster-sign-in-code", monster_sign_in_code),
-    ("monster-sign-in-code-wrong", monster_sign_in_code_wrong),
-    ("monster-sign-in-code-expired", monster_sign_in_code_expired),
-    ("monster-sign-in-passkey", monster_sign_in_passkey),
+    ("account-sign-in-email", account_sign_in_email),
+    ("account-sign-in-code", account_sign_in_code),
+    ("account-sign-in-code-wrong", account_sign_in_code_wrong),
+    ("account-sign-in-code-expired", account_sign_in_code_expired),
+    ("account-sign-in-passkey", account_sign_in_passkey),
     (
-        "monster-sign-in-passkey-confirm",
-        monster_sign_in_passkey_confirm,
+        "account-sign-in-passkey-confirm",
+        account_sign_in_passkey_confirm,
     ),
     (
-        "monster-sign-in-passkey-waiting",
-        monster_sign_in_passkey_waiting,
+        "account-sign-in-passkey-waiting",
+        account_sign_in_passkey_waiting,
     ),
     (
-        "monster-sign-in-passkey-existing",
-        monster_sign_in_passkey_existing,
+        "account-sign-in-passkey-existing",
+        account_sign_in_passkey_existing,
     ),
-    ("monster-sign-in-identity", monster_sign_in_identity),
+    ("account-sign-in-identity", account_sign_in_identity),
     (
-        "monster-sign-in-identity-linked",
-        monster_sign_in_identity_linked,
+        "account-sign-in-identity-linked",
+        account_sign_in_identity_linked,
     ),
     ("monster-opening-common", monster_opening_common),
     ("monster-opening-uncommon", monster_opening_uncommon),
@@ -256,7 +266,7 @@ pub const SCENES: &[Scene] = &[
     ("settings-identities-none", settings_identities_none),
     ("setup-identity", setup_identity),
     ("setup-identity-import", setup_identity_import),
-    ("monster-identities", monster_identities),
+    ("account-identities", account_identities),
     ("home-connecting", home_connecting),
     ("home-connecting-waiting", home_connecting_waiting),
     ("settings-shortcuts", settings_shortcuts),
@@ -667,6 +677,8 @@ fn saved(s: &mut App) {
     // And without the collection server built in: the online scenes set their own.
     s.monster.server = None;
     s.monster.session = None;
+    // Asked about once; its own scenes ask.
+    s.problem_reports = Some(false);
     let servers = vec![
         settings::Server {
             name: "Zirkumflex".into(),
@@ -2935,10 +2947,11 @@ fn statistics(s: &mut App) {
     };
 }
 
-/// Signed in to the collection server on the Monster page, settings sync's first check out.
-/// The steps run on their own, so no request goes anywhere and nothing is saved.
+/// Signed in to the collection server on Settings' Account page, settings sync's first check
+/// out. The steps run on their own, so no request goes anywhere and nothing is saved.
 fn settings_sync_started(s: &mut App, seen: i64) -> crate::settings_sync::SettingsSync {
     signed_in(s);
+    s.open_settings(SettingsPage::Account);
     let mut sync = crate::settings_sync::SettingsSync::new(seen);
     let _ = sync.signed_in(Instant::now(), settings_sync_context(s));
     sync
@@ -3008,7 +3021,7 @@ fn settings_sync_offline(s: &mut App) {
     let sync = settings_sync_started(s, 3);
     let problem = crate::backend_api::Problem {
         error: crate::backend_api::OFFLINE.into(),
-        message: "Can't reach the collection server.".into(),
+        message: "Can't reach the Flexspeak server.".into(),
         tries_left: None,
     };
     settings_sync_answer(s, sync, Instant::now(), Err(problem));
@@ -3635,7 +3648,7 @@ fn monster_unreachable(s: &mut App) {
     monster_loading(s);
     s.monster.loading = false;
     s.monster.notice = Some(crate::monster::Notice::Failed(
-        "Can't reach the collection server. Check your connection.".into(),
+        "Can't reach the Flexspeak server. Check your connection.".into(),
     ));
 }
 
@@ -3734,9 +3747,80 @@ fn gated(s: &mut App, gate: crate::monster::Gate) {
     s.monster.session_read = true;
     s.monster.cans.clear();
     s.monster.gate = Some(gate);
+    s.recap = crate::recap::Recap::in_memory();
+    s.recap.answer(true);
+    s.problem_reports = Some(true);
+    s.open_settings(SettingsPage::Account);
 }
 
-fn monster_sign_in_email(s: &mut App) {
+/// The Monster page while signed out points to the account.
+fn monster_signed_out(s: &mut App) {
+    gated(s, crate::monster::Gate::Email);
+    s.settings_page = None;
+}
+
+/// Settings > Account, signed in, with usage data counted and both kinds sent.
+fn account_signed_in(s: &mut App) {
+    let sync = settings_sync_started(s, 3);
+    let copy = s.saved.as_ref().map(|saved| settings_sync_copy(3, saved));
+    settings_sync_answer(s, sync, Instant::now(), Ok(copy));
+    s.recap = crate::recap::Recap::in_memory();
+    s.recap.account(1);
+    s.recap.answer(true);
+    s.problem_reports = Some(true);
+    s.identities.kept = vec![crate::identities::Kept::default()];
+}
+
+/// Both turned off, and the usage data deleted while the server couldn't be reached.
+fn account_erasing(s: &mut App) {
+    account_signed_in(s);
+    s.recap.delete();
+    s.problem_reports = Some(false);
+}
+
+fn account_delete(s: &mut App) {
+    account_signed_in(s);
+    s.ui.account_delete = true;
+}
+
+/// The request is out, and can't be called off.
+fn account_deleting(s: &mut App) {
+    account_delete(s);
+    s.monster.deleting = true;
+}
+
+fn account_delete_failed(s: &mut App) {
+    account_delete(s);
+    s.monster.account_problem =
+        Some("Can't reach the Flexspeak server. Check your connection.".into());
+}
+
+fn recap_delete(s: &mut App) {
+    account_signed_in(s);
+    s.ui.recap_delete = true;
+}
+
+/// The first launch with usage data and problem reports: nothing starts before the OK.
+fn data_notice(s: &mut App) {
+    saved(s);
+    use_scene_server(s);
+    s.recap = crate::recap::Recap::in_memory();
+    s.problem_reports = None;
+}
+
+/// Another account signed in here, which says OK for itself.
+fn data_notice_usage(s: &mut App) {
+    data_notice(s);
+    s.problem_reports = Some(true);
+}
+
+/// A computer where the usage data can't be kept is only told about the reports.
+fn data_notice_reports(s: &mut App) {
+    data_notice(s);
+    s.recap = crate::recap::Recap::default();
+}
+
+fn account_sign_in_email(s: &mut App) {
     gated(s, crate::monster::Gate::Email);
     s.ui.monster_email.text = SCENE_EMAIL.into();
 }
@@ -3750,19 +3834,19 @@ fn code_step(wrong: bool, tries_left: Option<u32>) -> crate::monster::Gate {
     }
 }
 
-fn monster_sign_in_code(s: &mut App) {
+fn account_sign_in_code(s: &mut App) {
     gated(s, code_step(false, None));
     s.ui.monster_login_code.text = "482913".into();
 }
 
 /// The server's answer to a wrong code says how many tries it has left.
-fn monster_sign_in_code_wrong(s: &mut App) {
+fn account_sign_in_code_wrong(s: &mut App) {
     gated(s, code_step(true, Some(4)));
     s.ui.monster_login_code.text = "482913".into();
 }
 
 /// A code that has run out, in the server's words.
-fn monster_sign_in_code_expired(s: &mut App) {
+fn account_sign_in_code_expired(s: &mut App) {
     gated(s, code_step(false, None));
     s.ui.monster_login_code.text = "482913".into();
     s.monster.gate_problem = Some("That code has run out. Send a new one.".into());
@@ -3776,22 +3860,22 @@ fn passkey_step(step: crate::monster::PasskeyStep, waiting: bool) -> crate::mons
     }
 }
 
-fn monster_sign_in_passkey(s: &mut App) {
+fn account_sign_in_passkey(s: &mut App) {
     gated(s, passkey_step(crate::monster::PasskeyStep::Create, false));
 }
 
 /// The passkey page is open in the browser, and the app asks the server until it's done.
-fn monster_sign_in_passkey_waiting(s: &mut App) {
+fn account_sign_in_passkey_waiting(s: &mut App) {
     gated(s, passkey_step(crate::monster::PasskeyStep::Create, true));
 }
 
 /// After a code, for an account that has a passkey already: it uses that one.
-fn monster_sign_in_passkey_confirm(s: &mut App) {
+fn account_sign_in_passkey_confirm(s: &mut App) {
     gated(s, passkey_step(crate::monster::PasskeyStep::Confirm, false));
 }
 
 /// Signing in with a passkey made before, from the Email step's second button.
-fn monster_sign_in_passkey_existing(s: &mut App) {
+fn account_sign_in_passkey_existing(s: &mut App) {
     gated(s, passkey_step(crate::monster::PasskeyStep::SignIn, true));
 }
 
@@ -3816,11 +3900,11 @@ fn identity_step(s: &mut App, linked: bool) {
     s.monster.found = vec![own_identity(false)];
 }
 
-fn monster_sign_in_identity(s: &mut App) {
+fn account_sign_in_identity(s: &mut App) {
     identity_step(s, false);
 }
 
-fn monster_sign_in_identity_linked(s: &mut App) {
+fn account_sign_in_identity_linked(s: &mut App) {
     identity_step(s, true);
 }
 
@@ -4417,8 +4501,8 @@ fn setup_identity_import(s: &mut App) {
     s.identities.teamspeak = vec!["settings.db".into()];
 }
 
-/// Identities opened from the Monster page: one linked at sign-in, the rest brought over since.
-fn monster_identities(s: &mut App) {
+/// Identities opened from the account: one linked at sign-in, the rest brought over since.
+fn account_identities(s: &mut App) {
     identity_step(s, true);
     let brought = |name: &str, uid: &str| crate::monster::FoundIdentity {
         source: crate::monster::TEAMSPEAK_SOURCE,
@@ -9695,22 +9779,113 @@ mod tests {
     }
 
     #[test]
-    fn signing_in_stands_in_the_monster_pages_place_until_it_is_done() {
-        let mut rt = runtime(monster_sign_in_passkey, (1100.0, 720.0));
+    fn the_monster_page_waits_for_the_sign_in_in_settings() {
+        let mut rt = runtime(account_sign_in_passkey, (1100.0, 720.0));
         settle(&mut rt);
         assert!(rt.find("monster-sign-in").is_some());
-        assert!(rt.find("monster-add").is_none(), "the page shows behind it");
         // A passkey can't be skipped.
         assert!(rt.find("monster-enter").is_none());
-
-        let mut rt = runtime(monster_sign_in_identity, (1100.0, 720.0));
+        // Closed halfway, the page leads back to the step it was at.
+        rt.state.settings_page = None;
+        rt.state.tab = crate::Tab::Monster;
+        rt.invalidate();
         settle(&mut rt);
-        // Linking the identity is optional: the page opens without it.
+        assert!(rt.find("monster-add").is_none());
+        click(&mut rt, "monster-open-account");
+        settle(&mut rt);
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Account));
+        assert!(rt.find("monster-passkey").is_some());
+
+        let mut rt = runtime(account_sign_in_identity, (1100.0, 720.0));
+        settle(&mut rt);
+        // Linking the identity is optional: the account opens without it.
         click(&mut rt, "monster-enter");
         settle(&mut rt);
         assert!(rt.find("monster-sign-in").is_none());
+        assert!(rt.find("account-sign-out").is_some(), "signed in");
+        rt.state.settings_page = None;
+        rt.state.tab = crate::Tab::Monster;
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("monster-needs-account").is_none());
         assert!(rt.find("monster-add").is_some());
-        assert!(rt.find("monster-account").is_some(), "signed in");
+    }
+
+    #[test]
+    fn the_card_about_usage_data_offers_ok_and_the_settings() {
+        let mut rt = runtime(data_notice, (1280.0, 1200.0));
+        settle(&mut rt);
+        click(&mut rt, "notice-data-settings");
+        settle(&mut rt);
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Account));
+        assert!(rt.find("notice-data").is_none(), "not over the switches");
+        assert!(rt.state.recap.asks() && rt.state.problem_reports.is_none());
+        // Switched off there, the card goes on about the other one.
+        click(&mut rt, "recap-count");
+        settle(&mut rt);
+        assert!(!rt.state.recap.asks() && !rt.state.recap.counting());
+        deliver(&mut rt, crate::Message::CloseSettings);
+        settle(&mut rt);
+        assert!(rt.find("notice-data").is_some(), "looking isn't an answer");
+        click(&mut rt, "notice-data-ok");
+        settle(&mut rt);
+        assert!(rt.find("notice-data").is_none());
+        assert_eq!(rt.state.problem_reports, Some(true));
+        assert!(!rt.state.recap.counting(), "that stays off");
+
+        // Nothing lies over the switches in the smallest window either.
+        let mut rt = runtime(data_notice, (760.0, 560.0));
+        settle(&mut rt);
+        click(&mut rt, "notice-data-settings");
+        settle(&mut rt);
+        for switch in ["recap-count", "problem-reports"] {
+            scroll_into_view(&mut rt, "settings-body-Account", switch);
+            click(&mut rt, switch);
+            settle(&mut rt);
+        }
+        assert!(!rt.state.recap.asks() && !rt.state.recap.counting());
+        assert_eq!(rt.state.problem_reports, Some(false));
+
+        let mut rt = runtime(data_notice, (1280.0, 1200.0));
+        settle(&mut rt);
+        click(&mut rt, "notice-data-ok");
+        settle(&mut rt);
+        assert!(rt.find("notice-data").is_none());
+        assert!(rt.state.recap.counting());
+        assert_eq!(rt.state.problem_reports, Some(true));
+    }
+
+    #[test]
+    fn a_passkey_step_has_a_way_back_and_a_deletion_under_way_has_none() {
+        let mut rt = runtime(account_sign_in_passkey_confirm, (1280.0, 1200.0));
+        settle(&mut rt);
+        click(&mut rt, "monster-other-address");
+        settle(&mut rt);
+        assert_eq!(rt.state.monster.gate, Some(crate::monster::Gate::Email));
+
+        let mut rt = runtime(account_deleting, (1280.0, 1200.0));
+        settle(&mut rt);
+        click(&mut rt, "account-delete-prompt-cancel");
+        settle(&mut rt);
+        assert!(rt.state.ui.account_delete);
+    }
+
+    #[test]
+    fn usage_data_is_deleted_only_when_confirmed() {
+        let mut rt = runtime(account_signed_in, (1280.0, 1200.0));
+        settle(&mut rt);
+        click(&mut rt, "recap-delete");
+        settle(&mut rt);
+        click(&mut rt, "recap-delete-prompt-cancel");
+        settle(&mut rt);
+        assert!(rt.state.recap.counting() && !rt.state.recap.erasing());
+        click(&mut rt, "recap-delete");
+        settle(&mut rt);
+        click(&mut rt, "recap-delete-prompt-confirm");
+        settle(&mut rt);
+        assert!(rt.find("recap-delete-prompt-confirm").is_none());
+        assert!(!rt.state.recap.counting() && rt.state.recap.erasing());
+        assert!(!rt.state.recap.asks(), "the card stays away");
     }
 
     #[test]
@@ -9792,7 +9967,7 @@ mod tests {
     #[test]
     fn the_identity_is_linked_through_the_server() {
         use crate::monster::{Answer, Effect, api};
-        let mut rt = runtime(monster_sign_in_identity, (1100.0, 900.0));
+        let mut rt = runtime(account_sign_in_identity, (1100.0, 900.0));
         settle(&mut rt);
         click(&mut rt, "monster-link-identity-0");
         settle(&mut rt);
@@ -9954,7 +10129,7 @@ mod tests {
     #[test]
     fn a_code_is_sent_only_to_something_shaped_like_an_address() {
         use crate::monster::{Answer, Effect, Gate};
-        let mut rt = runtime(monster_sign_in_email, (1100.0, 720.0));
+        let mut rt = runtime(account_sign_in_email, (1100.0, 720.0));
         settle(&mut rt);
         click(&mut rt, "monster-send-code");
         settle(&mut rt);
@@ -9972,7 +10147,7 @@ mod tests {
 
         let mut rt = runtime(
             |s| {
-                monster_sign_in_email(s);
+                account_sign_in_email(s);
                 s.ui.monster_email.text = "sam".into();
             },
             (1100.0, 720.0),
@@ -9987,7 +10162,7 @@ mod tests {
     #[test]
     fn a_wrong_code_shows_the_tries_the_server_counts() {
         use crate::monster::{Answer, Effect, api};
-        let mut rt = runtime(monster_sign_in_code, (1100.0, 720.0));
+        let mut rt = runtime(account_sign_in_code, (1100.0, 720.0));
         settle(&mut rt);
         click(&mut rt, "monster-check-code");
         settle(&mut rt);
@@ -10018,7 +10193,7 @@ mod tests {
     #[test]
     fn the_passkey_opens_in_the_browser_and_cancel_stops_waiting() {
         use crate::monster::Effect;
-        let mut rt = runtime(monster_sign_in_passkey, (1100.0, 720.0));
+        let mut rt = runtime(account_sign_in_passkey, (1100.0, 720.0));
         settle(&mut rt);
         click(&mut rt, "monster-passkey");
         settle(&mut rt);
@@ -10104,9 +10279,10 @@ mod tests {
     #[test]
     fn sign_out_returns_to_the_first_step() {
         use crate::monster::{Effect, Gate};
-        let mut rt = runtime(monster_signed_in, (1100.0, 900.0));
+        let mut rt = runtime(account_signed_in, (1100.0, 900.0));
         settle(&mut rt);
-        click(&mut rt, "monster-sign-out");
+        rt.state.monster.sent.clear();
+        click(&mut rt, "account-sign-out");
         settle(&mut rt);
         assert_eq!(
             rt.state.monster.sent,
@@ -11892,7 +12068,7 @@ mod tests {
     fn a_collection_still_on_its_way_is_not_called_empty() {
         for (scene, says_why) in [
             (monster_loading as fn(&mut App), "Loading your collection…"),
-            (monster_unreachable, "Can't reach the collection server"),
+            (monster_unreachable, "Can't reach the Flexspeak server"),
         ] {
             let mut rt = runtime(scene, (1400.0, 1500.0));
             settle(&mut rt);

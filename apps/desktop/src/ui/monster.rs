@@ -14,12 +14,11 @@ use rune_kit::Kit;
 
 use super::theme::{Theme, motion, radius, rgb, size, ty};
 use super::widgets::{
-    Variant, button, error_text, faint, field, flush_end, flush_start, group_note, muted,
-    scroll_page, title, well,
+    Variant, button, error_text, faint, field, flush_start, muted, scroll_page, title, well,
 };
 use super::{dispatch, icons};
 use crate::monster::{self, Action, Board, FLAVOURS, Gate, PasskeyStep, Rarity, Section};
-use crate::{App, Message};
+use crate::{App, Message, SettingsPage};
 pub(super) use caffeine::this_minute;
 use figures::ByDay;
 use words::local_date;
@@ -152,13 +151,13 @@ fn set(
 
 pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
     let reduced = cx.is_reduced_motion();
-    if let Some(gate) = s.monster.gate.as_ref().filter(|_| s.monster.online()) {
+    if signed_out(s) {
         let content = col()
             .w_full()
             .max_w(1100.0)
             .self_center()
             .padding(size::PAGE)
-            .child(sign_in(s, t, k, gate, false));
+            .child(needs_account(s, t));
         return scroll_page(k, "monster-scroll-sign-in", content);
     }
     let today = Local::now().date_naive();
@@ -194,13 +193,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
                 .key(ROOM)
                 .w_full()
                 .gap(SECTION_GAP)
-                .child(
-                    col()
-                        .w_full()
-                        .gap(20.0)
-                        .child(tabs(s, t, section))
-                        .children(sync_choice(s, t)),
-                )
+                .child(col().w_full().gap(20.0).child(tabs(t, section)))
                 .children(sections),
         );
     // Keyed by section, so each one opens at its top.
@@ -324,6 +317,45 @@ fn chip(t: &Theme, key: String, on: bool) -> El {
     if on { chip } else { chip.hover(t.wash(0.06)) }
 }
 
+/// Whether the collection is waiting for somebody to sign in.
+fn signed_out(s: &App) -> bool {
+    s.monster.online() && s.monster.session.is_none()
+}
+
+/// In the page's place while signed out: the way to the account, which is in Settings.
+fn needs_account(s: &App, t: &Theme) -> El {
+    let begun = !matches!(s.monster.gate, None | Some(Gate::Email));
+    col()
+        .key("monster-needs-account")
+        .w_full()
+        .max_w(460.0)
+        .self_center()
+        .mt(24.0)
+        .padding(24.0)
+        .gap(12.0)
+        .radius(radius::CARD)
+        .fill(t.surface)
+        .border(1.0, t.hairline)
+        .child(gate_mark(t, &icons::USER))
+        .child(title(t, "Sign In to Your Collection"))
+        .children(
+            (s.monster.gate_problem.clone())
+                .map(|problem| error_text(t, problem).key("monster-gate-problem")),
+        )
+        .child(gate_buttons([button(
+            t,
+            "monster-open-account",
+            if begun {
+                "Continue Signing In"
+            } else {
+                "Sign In"
+            },
+            None,
+            Variant::Primary,
+            Some(Message::OpenSettings(SettingsPage::Account)),
+        )]))
+}
+
 /// The sign-in steps, as the strip above the form names them.
 const GATE_STEPS: [&str; 4] = ["Email", "Code", "Passkey", "Identity"];
 
@@ -413,7 +445,7 @@ fn wrong_code(tries_left: Option<u32>) -> String {
     }
 }
 
-/// Signing in, in the page's place: an email code, then a passkey, then the TeamSpeak
+/// Signing in, on Settings' Account page: an email code, then a passkey, then the TeamSpeak
 /// identity if the person wants it linked.
 /// `in_setup` when it is setup's last step, which says what an account is for itself.
 pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) -> El {
@@ -429,15 +461,8 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 .flatten();
             vec![
                 gate_mark(t, &icons::MAIL),
-                title(
-                    t,
-                    if in_setup {
-                        "Sign In or Create an Account"
-                    } else {
-                        "Sign In to Your Collection"
-                    },
-                ),
-                muted(t, "We'll email you a six-digit code. There's no password."),
+                title(t, "Sign In or Create an Account"),
+                muted(t, "We'll email you a six-digit code."),
                 field(
                     k,
                     &s.ui.monster_email,
@@ -494,10 +519,7 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
             if *wrong {
                 form.push(error_text(t, wrong_code(*tries_left)).key("monster-wrong-code"));
             } else if *resent {
-                form.push(faint(
-                    t,
-                    "We sent a new code. The one before it no longer works.",
-                ));
+                form.push(faint(t, "New code sent. The old one no longer works."));
             }
             form.push(gate_buttons([
                 gate_primary(t, "monster-check-code", "Continue", None, busy, next),
@@ -524,19 +546,17 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
             let (heading, about) = match step {
                 PasskeyStep::Create => (
                     "Create a Passkey",
-                    "A passkey signs you in from now on, with Touch ID, Windows Hello or your \
-                     password manager. You won't need a code again on this device.",
+                    "It signs you in with Touch ID, Windows Hello or your password manager instead \
+                     of a code.",
                 ),
                 PasskeyStep::Confirm => (
                     "Use Your Passkey",
-                    "Your account has a passkey already. Use it to finish signing in, with \
-                     Touch ID, Windows Hello or your password manager. Lost it? The page in your \
-                     browser can make a new one.",
+                    "Use your account's passkey to finish signing in. If you lost it, the page in \
+                     your browser can make a new one.",
                 ),
                 PasskeyStep::SignIn => (
                     "Sign In With Your Passkey",
-                    "Use the passkey you made before, with Touch ID, Windows Hello or your \
-                     password manager. No code needed.",
+                    "Use Touch ID, Windows Hello or your password manager.",
                 ),
             };
             let mut form = vec![
@@ -546,19 +566,11 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
             ];
             if *waiting {
                 form.push(
-                    muted(
-                        t,
-                        "We opened a page in your browser. Finish there, and this page carries on \
-                         by itself.",
-                    )
-                    .key("monster-passkey-browser"),
+                    muted(t, "Finish on the page that opened in your browser.")
+                        .key("monster-passkey-browser"),
                 );
             } else {
-                form.push(group_note(
-                    t,
-                    "It opens in your browser. The passkey stays with you; we store only its \
-                     public half.",
-                ));
+                form.push(faint(t, "Opens in your browser."));
             }
             form.push(gate_buttons(if *waiting {
                 vec![
@@ -588,18 +600,32 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                     ),
                 ]
             } else {
-                vec![button(
-                    t,
-                    "monster-passkey",
-                    if *step == PasskeyStep::Create {
-                        "Create Passkey"
-                    } else {
-                        "Use Passkey"
-                    },
-                    Some(&icons::KEY_ROUND),
-                    Variant::Primary,
-                    act(Action::OpenPasskey),
-                )]
+                vec![
+                    button(
+                        t,
+                        "monster-passkey",
+                        if *step == PasskeyStep::Create {
+                            "Create Passkey"
+                        } else {
+                            "Use Passkey"
+                        },
+                        Some(&icons::KEY_ROUND),
+                        Variant::Primary,
+                        act(Action::OpenPasskey),
+                    ),
+                    button(
+                        t,
+                        "monster-other-address",
+                        if *step == PasskeyStep::SignIn {
+                            "Use Email Instead"
+                        } else {
+                            "Use Another Address"
+                        },
+                        None,
+                        Variant::Ghost,
+                        act(Action::OtherAddress),
+                    ),
+                ]
             }));
             form
         }
@@ -663,13 +689,7 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 vec![button(
                     t,
                     "monster-enter",
-                    if s.monster.identities_asked {
-                        "Done"
-                    } else if in_setup {
-                        "Continue"
-                    } else {
-                        "Open My Collection"
-                    },
+                    if in_setup { "Continue" } else { "Done" },
                     None,
                     Variant::Primary,
                     open,
@@ -726,8 +746,8 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 ),
                 muted(
                     t,
-                    "Optional. It lets people you share a server with find your collection. The \
-                     private key never leaves this computer.",
+                    "Optional. People you share a server with can then find your collection. The \
+                     private key stays on this computer.",
                 ),
                 list,
                 gate_buttons(buttons),
@@ -743,12 +763,6 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
         );
     }
     let card = col().key("monster-sign-in").w_full().max_w(460.0);
-    // Setup's steps all start on its left edge; on the page the card stands alone.
-    let card = if in_setup {
-        card
-    } else {
-        card.self_center().mt(24.0)
-    };
     card.gap(20.0)
         // Opened from the page it stands alone; there is no sign-in to be a step of.
         .children((!tracker.identities_asked).then(|| gate_steps(t, gate.step())))
@@ -762,17 +776,17 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 .border(1.0, t.hairline)
                 .children(form),
         )
-        .children((!in_setup && !tracker.identities_asked).then(|| {
+        .children((!in_setup && *gate == Gate::Email).then(|| {
             faint(
                 t,
-                "Only this page needs an account. The rest of Flexspeak works without one.",
+                "Optional. Keeps your settings and caffeine tracking on every computer you use.",
             )
         }))
 }
 
 /// The header's title for the part of the page on show.
 pub fn header_title(s: &App) -> &'static str {
-    if s.monster.gate.is_some() && s.monster.online() {
+    if signed_out(s) {
         return "Monster Collection";
     }
     match s.monster.section {
@@ -783,7 +797,7 @@ pub fn header_title(s: &App) -> &'static str {
     }
 }
 
-fn tabs(s: &App, t: &Theme, section: Section) -> El {
+fn tabs(t: &Theme, section: Section) -> El {
     let tab = |key: &'static str, label: &'static str, active: bool, target: Section| {
         button(
             t,
@@ -798,8 +812,10 @@ fn tabs(s: &App, t: &Theme, section: Section) -> El {
             Some(Message::MonsterShow(target)),
         )
     };
-    let tabs = row()
+    row()
         .key("monster-tabs")
+        .w_full()
+        .flex_wrap()
         .gap(size::GAP)
         .child(tab(
             "monster-tab-overview",
@@ -818,50 +834,11 @@ fn tabs(s: &App, t: &Theme, section: Section) -> El {
             "Leaderboard",
             matches!(section, Section::Leaderboard | Section::Person(_)),
             Section::Leaderboard,
-        ));
-    let mut bar = row()
-        .w_full()
-        .gap(size::GAP)
-        .center_y()
-        .flex_wrap()
-        .child(tabs.grow(1.0));
-    // Who is signed in, and the way out.
-    if let Some(me) = &s.monster.me {
-        bar = bar.child(
-            row()
-                .key("monster-account")
-                .gap(size::GAP)
-                .center_y()
-                .children(sync_status(s).map(|line| faint(t, line).key("monster-sync-status")))
-                .child(icon(&icons::USER, 14.0).color(t.faint).a11y_hidden())
-                .child(faint(t, me.email.clone()).truncate())
-                // Signing in offers them once; this is for one brought over since.
-                .children((!s.identities.kept.is_empty()).then(|| {
-                    button(
-                        t,
-                        "monster-identities-open",
-                        "Identities",
-                        None,
-                        Variant::Ghost,
-                        Some(Message::Monster(Action::Identities)),
-                    )
-                    .help("Link your TeamSpeak identities to this account")
-                }))
-                .child(flush_end(button(
-                    t,
-                    "monster-sign-out",
-                    "Sign Out",
-                    None,
-                    Variant::Ghost,
-                    Some(Message::Monster(Action::SignOut)),
-                ))),
-        );
-    }
-    bar
+        ))
 }
 
-/// How settings sync stands, beside the account; nothing while signed out or choosing.
-fn sync_status(s: &App) -> Option<String> {
+/// How settings sync stands, under the account; nothing while signed out or choosing.
+pub(super) fn sync_status(s: &App) -> Option<String> {
     use crate::settings_sync::{Status, ago};
     let signed_in = s.monster.online() && s.monster.session.is_some();
     Some(match s.settings_sync.status(signed_in) {
@@ -874,8 +851,8 @@ fn sync_status(s: &App) -> Option<String> {
 }
 
 /// Settings sync is on whenever you're signed in. The first time this computer and the account
-/// have different settings, nothing changes until you pick which to keep, here under the tabs.
-fn sync_choice(s: &App, t: &Theme) -> Option<El> {
+/// have different settings, nothing changes until you pick which to keep, above the account.
+pub(super) fn sync_choice(s: &App, t: &Theme) -> Option<El> {
     use crate::settings_sync::{Choice, Status};
     let signed_in = s.monster.online() && s.monster.session.is_some();
     if s.settings_sync.status(signed_in) != Status::Choose {
@@ -893,8 +870,7 @@ fn sync_choice(s: &App, t: &Theme) -> Option<El> {
             )
             .child(muted(
                 t,
-                "Your servers, nickname and preferences on this account differ from this \
-                 computer's. Nothing changes until you choose.",
+                "Its servers, nickname and preferences differ from this computer's.",
             ))
             .child(
                 row()

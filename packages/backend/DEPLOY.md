@@ -331,10 +331,18 @@ For each account, the server stores:
 - passkeys: their public key and when they were made and last used (no secrets: the private part of a passkey never leaves the person's device);
 - linked TeamSpeak identities: their ID and public key, never a private key;
 - the person's collection;
+- usage data, if the person has it switched on: for each day, totals such as time in calls by the hour, and with whom and in which channels, by name and TeamSpeak ID. The people named may not use Flexspeak. Only the person whose account it is can fetch it, and they can delete it in the app;
 - the app's settings, as the app sends them. The server never looks inside them; which settings these are is decided by the app;
 - sessions and sign-in codes, only as hashes (scrambled one-way, so they can't be read back), which run out after 30 days and 10 minutes respectively.
 
 If you turn on saved channel chat (the `TEAMSPEAK_WEBQUERY_*` settings in `.env`; [`README.md`](README.md#saved-channel-chat) says how), it also keeps what is said in your TeamSpeak server's channels: the text, when, and the writer's name and ID, including people who don't use Flexspeak. Lines are kept 30 days, at most 500 per channel; backups keep their copies as long as the backups are kept.
+
+Not tied to any account, it keeps reports of crashes and problems from people's apps for 90 days: the app's version, the operating system, processor and memory size, and what failed where in the code, under a random number for each computer. To read them:
+
+```sh
+cd /opt/flexspeak
+sudo docker compose exec backend flexspeak-backend reports 7
+```
 
 For its rate limits (for example, at most 5 sign-in codes per address per hour), it also keeps short-lived records naming an email address or a network (IP) address, for about an hour.
 
@@ -349,7 +357,7 @@ cd /opt/flexspeak
 sudo docker compose exec backend flexspeak-backend delete-account person@example.com
 ```
 
-It answers `deleted the account of ... and everything in it`, or `there is no account with the address ...`. It removes the account, the collection, the settings, the passkeys, the linked identities and the sessions, the same as when people delete their account themselves. The server keeps running.
+It answers `deleted the account of ... and everything in it`, or `there is no account with the address ...`. It removes the account, the collection, the usage data, the settings, the passkeys, the linked identities and the sessions, the same as when people delete their account themselves. The server keeps running.
 
 Backups taken before still contain the account until they are deleted after 14 days (or whatever `KEEP_DAYS` is). Tell the person so, or delete older backups by hand.
 

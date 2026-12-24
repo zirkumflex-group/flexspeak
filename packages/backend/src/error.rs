@@ -73,6 +73,14 @@ impl ApiError {
         Self::new(StatusCode::FORBIDDEN, problem::ABSENT, message)
     }
 
+    pub fn withdrawn() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            problem::WITHDRAWN,
+            "This account's usage data was deleted, and nothing more is kept.",
+        )
+    }
+
     /// The TeamSpeak server couldn't be asked; `why` goes to the log, not to the caller.
     pub fn unavailable(why: &str) -> Self {
         tracing::warn!("TeamSpeak WebQuery: {why}");

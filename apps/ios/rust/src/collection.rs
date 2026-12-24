@@ -386,6 +386,9 @@ impl Page {
                 };
                 reply(Answer::Hidden(hidden, server.update_me(&update).await));
             })),
+            Effect::DeleteAccount => drop(tokio::spawn(async move {
+                reply(Answer::Deleted(server.delete_me().await));
+            })),
             // Nothing waits on it: the app has forgotten the session either way.
             Effect::SignOut(session) => drop(tokio::spawn(async move {
                 if let Err(problem) = Server::new(&base, Some(session)).sign_out().await {

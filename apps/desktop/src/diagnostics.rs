@@ -863,7 +863,7 @@ fn tidy() {
 
 /// Whether another process still has `path` open, such as a `--probe` beside the client.
 #[cfg(windows)]
-fn in_use(path: &Path) -> bool {
+pub fn in_use(path: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
     // No sharing at all: it opens only when nobody else has it open.
     OpenOptions::new()
@@ -874,7 +874,7 @@ fn in_use(path: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn in_use(_: &Path) -> bool {
+pub fn in_use(_: &Path) -> bool {
     false
 }
 
@@ -882,6 +882,11 @@ struct LogFile {
     path: PathBuf,
     size: u64,
     modified: SystemTime,
+}
+
+/// Where the logs in `folder` are, oldest first.
+pub fn log_files(folder: &Path) -> Vec<PathBuf> {
+    logs(folder).into_iter().map(|log| log.path).collect()
 }
 
 /// The logs in `folder`, oldest first: their names start with when the run started.
