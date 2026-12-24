@@ -1533,7 +1533,10 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                         .as_ref()
                         .is_some_and(|drag| drag.ids.contains(&member.id)),
                     s.is_streaming(member),
-                    s.user_audio(&member.uid).muted,
+                    (
+                        s.user_audio(&member.uid).muted,
+                        s.contacts.standing(&member.uid),
+                    ),
                     // The row's tooltip names the volume you set.
                     s.user_audio(&member.uid).volume_percent,
                     private_unread(s, member),
@@ -2273,7 +2276,7 @@ fn member_row(
         text(member.name.clone())
             // Someone talking reads in a heavier weight as well as by the ring.
             .font(if talking { ty::TREE_MEDIUM } else { ty::TREE })
-            .color(t.text)
+            .color(t.name_ink(s.contacts.standing(&member.uid), t.text))
             .truncate_fade()
             .grow(1.0)
             // Gives way to the marks after it when the name is long.

@@ -14,6 +14,8 @@ mod chat_store;
 mod client;
 mod command_flow;
 mod connection_charts;
+mod contacts;
+mod contacts_app;
 mod diagnostics;
 mod folder_zip;
 mod hub;
@@ -275,6 +277,14 @@ struct App {
     stream_muted: BTreeSet<String>,
     /// The people whose streams you join by yourself, by identity, as saved.
     auto_watch: BTreeSet<String>,
+    /// Your friends and blocked people, saved straight away when changed.
+    contacts: contacts::Settings,
+    /// TeamSpeak 3's, while you pick which to bring over.
+    contacts_import: Option<contacts::Import>,
+    /// They are being read.
+    contacts_reading: bool,
+    /// How the last import went, or why it didn't work.
+    contacts_note: Option<Result<String, String>>,
     sound_cues: bool,
     sounds: sounds::Settings,
     share_defaults: streaming::publishing::ShareDefaults,
@@ -2138,6 +2148,8 @@ enum Message {
     ToggleUserMute(u16),
     /// Starts or stops joining a person's streams as soon as they go live in your channel.
     ToggleAutoWatch(u16),
+    /// Friends and blocked people (`contacts_app`).
+    Contacts(contacts_app::Msg),
     SoundCues(bool),
     HideSystemClients(bool),
     /// Settings > Streaming > Hide streams you haven't joined, or the stage's eye button.
@@ -2651,6 +2663,10 @@ impl App {
             stream_volumes_changed: None,
             stream_muted: BTreeSet::new(),
             auto_watch: BTreeSet::new(),
+            contacts: contacts::Settings::default(),
+            contacts_import: None,
+            contacts_reading: false,
+            contacts_note: None,
             sound_cues: true,
             sounds: sounds::Settings::default(),
             share_defaults: Default::default(),
@@ -3543,7 +3559,7 @@ impl App {
     /// aren't looking at isn't heard while you are deafened there. What is for you always is.
     fn play_sound_from(&mut self, id: hub::SessionId, sound: sounds::Sound) {
         let passing = match sound.group() {
-            sounds::Group::People => true,
+            sounds::Group::People | sounds::Group::Contacts => true,
             sounds::Group::Streams => sound != sounds::Sound::WatchRequested,
             _ => false,
         };
@@ -4628,6 +4644,8 @@ impl App {
                     streams_adjusted = saved.stream_volumes.len(),
                     streams_muted = saved.stream_muted.len(),
                     auto_watch = saved.auto_watch.len(),
+                    contacts_on = saved.contacts.on,
+                    contacts = saved.contacts.people.len(),
                     sound_cues = saved.sound_cues,
                     hide_system_clients = saved.hide_system_clients,
                     even_out_voices = saved.even_out_voices,
@@ -4714,6 +4732,8 @@ impl App {
         self.servers.clear();
         self.server_editor = None;
         (self.setup_identity, self.setup_usual) = (None, None);
+        // Setup says how its own import went, not one from before.
+        (self.identities.note, self.contacts_note) = (None, None);
         self.tab = Tab::Home;
         self.close_settings();
         self.sync_page_visibility();
@@ -5488,6 +5508,7 @@ impl App {
         self.stream_volumes = saved.stream_volumes;
         self.stream_muted = saved.stream_muted;
         self.auto_watch = saved.auto_watch;
+        self.contacts = saved.contacts;
         self.sound_cues = saved.sound_cues;
         self.hide_system_clients
             .store(saved.hide_system_clients, Ordering::Relaxed);
@@ -5579,6 +5600,7 @@ impl App {
             stream_volumes: self.stream_volumes.clone(),
             stream_muted: self.stream_muted.clone(),
             auto_watch: self.auto_watch.clone(),
+            contacts: self.contacts.clone(),
             sound_cues: self.sound_cues,
             hide_system_clients: self.hide_system_clients.load(Ordering::Relaxed),
             even_out_voices: self.even_out_voices,
@@ -6839,14 +6861,15 @@ impl App {
             }
             Message::ImportTs6 => {
                 let Some(path) = self.ts6_path.clone() else {
-                    return Task::none();
+                    // Only TeamSpeak 3 is here, which has these two to bring over.
+                    return Task::batch([self.import_identities(None), self.read_contacts()]);
                 };
                 match ts6_import::read(&path) {
                     Ok(imported) => {
                         self.apply_ts6(&imported);
                         self.ts6 = Some(imported);
                         self.onboarding_error = None;
-                        return self.import_identities(None);
+                        return Task::batch([self.import_identities(None), self.read_contacts()]);
                     }
                     // TeamSpeak's format isn't documented, so this can happen after its updates.
                     Err(_) => {
@@ -6969,6 +6992,7 @@ impl App {
             }
             Message::CancelRecording => self.end_recording(),
             Message::Whisper(msg) => return self.update_whisper(msg),
+            Message::Contacts(msg) => return self.update_contacts(msg),
             Message::Recorded(recorded) => {
                 let Some(capture) = &mut self.key_capture else {
                     return Task::none();
@@ -9272,7 +9296,8 @@ impl App {
         match event {
             client::Event::Activity(activities) => {
                 for activity in &activities {
-                    sounds_due.extend(activity_sound(activity));
+                    let standing = self.contacts.standing(&activity.uid);
+                    sounds_due.extend(activity_sound(activity).map(|sound| sound.by(standing)));
                     log_activity(&mut session.log, activity);
                     session.kicked |= activity.is_self
                         && matches!(activity.kind, client::ActivityKind::KickedFromChannel);
@@ -15694,6 +15719,7 @@ mod tests {
         let kicked = client::Activity {
             kind: client::ActivityKind::KickedFromChannel,
             name: "Jan".into(),
+            uid: String::new(),
             channel: other.name.clone(),
             is_self: true,
             entered_yours: false,
@@ -16238,6 +16264,7 @@ mod tests {
         let person = |kind, entered_yours, left_yours| Activity {
             kind,
             name: "Mara".into(),
+            uid: "uid-mara".into(),
             channel: "Lobby".into(),
             is_self: false,
             entered_yours,
@@ -16262,6 +16289,183 @@ mod tests {
         assert_eq!(log.get(0).unwrap().action, "was moved to Lobby");
         assert_eq!(log.get(1).unwrap().tone, server_log::Tone::Left);
         assert_eq!(log.get(2).unwrap().action, "connected");
+    }
+
+    #[test]
+    fn friends_and_blocked_people_come_and_go_with_their_own_sounds() {
+        use client::{Activity, ActivityKind};
+        use contacts::Standing;
+        use sounds::Sound;
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        for (uid, standing) in [("a", Standing::Friend), ("b", Standing::Blocked)] {
+            app.contacts.people.insert(
+                uid.into(),
+                contacts::Contact {
+                    standing,
+                    name: String::new(),
+                },
+            );
+        }
+        let came = |uid: &str, kind| Activity {
+            kind,
+            name: "Someone".into(),
+            uid: uid.into(),
+            channel: "Lobby".into(),
+            is_self: false,
+            entered_yours: true,
+            left_yours: false,
+        };
+        let play = |app: &mut App| {
+            app.played_sounds.clear();
+            let list = vec![
+                came("a", ActivityKind::Switched),
+                came("b", ActivityKind::Connected),
+                came("c", ActivityKind::Switched),
+            ];
+            let _ = app.update(Message::Backend(id, client::Event::Activity(list)));
+            app.played_sounds.clone()
+        };
+        assert_eq!(
+            play(&mut app),
+            [
+                Sound::PersonJoinedChannel,
+                Sound::PersonConnected,
+                Sound::PersonJoinedChannel
+            ],
+            "marks are off"
+        );
+        let _ = app.update(Message::Contacts(contacts_app::Msg::On(true)));
+        assert_eq!(
+            play(&mut app),
+            [
+                Sound::FriendJoinedChannel,
+                Sound::BlockedJoinedChannel,
+                Sound::PersonJoinedChannel
+            ]
+        );
+        // Each has a switch of its own.
+        app.sounds.set_sound(Sound::BlockedJoinedChannel, false);
+        assert_eq!(
+            play(&mut app),
+            [Sound::FriendJoinedChannel, Sound::PersonJoinedChannel]
+        );
+    }
+
+    #[test]
+    fn blocking_mutes_and_the_mute_can_be_taken_back_by_itself() {
+        use contacts::Standing::{Blocked, Friend};
+        use contacts_app::Msg;
+        let (mut app, _commands) = moderation_app();
+        let (saver, root) = saved_app("contacts-block");
+        app.settings_path = saver.settings_path.clone();
+        app.saved = saver.saved.clone();
+        for member in &mut app.server_mut().state.channels[0].members {
+            member.uid = format!("uid-{}", member.id);
+        }
+        let mark = |app: &mut App, id, standing| {
+            let _ = app.update(Message::Contacts(Msg::Mark(id, standing)));
+        };
+        let _ = app.update(Message::Contacts(Msg::On(true)));
+        mark(&mut app, 2, Some(Blocked));
+        assert_eq!(app.contacts.standing("uid-2"), Some(Blocked));
+        assert_eq!(app.contacts.people["uid-2"].name, "Person 2");
+        assert!(app.user_audio("uid-2").muted);
+        assert_eq!(
+            app.listening.people.lock().unwrap()["uid-2"].gain(),
+            0.0,
+            "the voice threads know at once"
+        );
+        let saved = app.saved.clone().unwrap();
+        assert!(saved.user_audio["uid-2"].muted);
+        assert_eq!(saved.contacts, app.contacts);
+
+        // Unmuted by hand they are still blocked, and stay unmuted.
+        let _ = app.update(Message::ToggleUserMute(2));
+        assert_eq!(app.contacts.standing("uid-2"), Some(Blocked));
+        mark(&mut app, 2, Some(Blocked));
+        assert!(!app.user_audio("uid-2").muted);
+
+        // Unblocking unmutes, whether it leaves them unmarked or makes them a friend.
+        mark(&mut app, 3, Some(Blocked));
+        mark(&mut app, 3, Some(Friend));
+        assert_eq!(app.contacts.standing("uid-3"), Some(Friend));
+        assert!(!app.user_audio("uid-3").muted);
+        mark(&mut app, 3, Some(Blocked));
+        let _ = app.update(Message::Contacts(Msg::Forget("uid-3".into())));
+        assert_eq!(app.contacts.standing("uid-3"), None);
+        assert!(app.user_audio.is_empty());
+
+        // A friend you muted stays muted when they stop being one.
+        mark(&mut app, 3, Some(Friend));
+        let _ = app.update(Message::ToggleUserMute(3));
+        mark(&mut app, 3, None);
+        assert!(app.user_audio("uid-3").muted);
+
+        // You can't mark yourself.
+        mark(&mut app, 1, Some(Friend));
+        assert_eq!(app.contacts.standing("uid-1"), None);
+        // Off, the marks are kept.
+        let _ = app.update(Message::Contacts(Msg::On(false)));
+        assert_eq!(app.contacts.standing("uid-2"), None);
+        let saved = app.saved.as_ref().unwrap();
+        assert!(saved.contacts.people.contains_key("uid-2"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn teamspeak_contacts_are_picked_from_and_turn_marks_on() {
+        use contacts::{Found, Standing};
+        use contacts_app::Msg;
+        let (mut app, root) = saved_app("contacts-import");
+        let person = |name: &str, standing, muted| Found {
+            uids: [format!("uid-{name}")].into(),
+            name: name.into(),
+            standing,
+            muted,
+        };
+        let found = vec![
+            person("Mara", Standing::Friend, false),
+            person("Theo", Standing::Blocked, true),
+            person("Ines", Standing::Blocked, false),
+            person("Jan", Standing::Friend, false),
+        ];
+        let read = |app: &mut App, found: &[Found]| {
+            let _ = app.update(Message::Contacts(Msg::Found(Ok(found.to_vec()))));
+        };
+        read(&mut app, &found);
+        assert_eq!(app.contacts_import.as_ref().unwrap().picked(), 4);
+        assert!(!app.contacts.on, "nothing changes until it is confirmed");
+        let _ = app.update(Message::Contacts(Msg::Cancel));
+        assert!(app.contacts_import.is_none() && app.contacts.people.is_empty());
+
+        read(&mut app, &found);
+        let _ = app.update(Message::Contacts(Msg::Pick(3, false)));
+        let _ = app.update(Message::Contacts(Msg::Confirm));
+        assert!(app.contacts.on);
+        assert_eq!(app.contacts.people.len(), 3);
+        assert!(app.user_audio("uid-Theo").muted);
+        assert!(!app.user_audio("uid-Ines").muted, "unmuted in TeamSpeak");
+        assert_eq!(
+            app.contacts_note,
+            Some(Ok("1 friend and 2 blocked people added.".into()))
+        );
+        assert_eq!(app.saved.as_ref().unwrap().contacts, app.contacts);
+
+        // Again there is nothing to pick, but marks turned off come back on.
+        let _ = app.update(Message::Contacts(Msg::On(false)));
+        read(&mut app, &found[..3]);
+        assert!(app.contacts_import.is_none() && app.contacts.on);
+        read(&mut app, &[]);
+        assert!(app.contacts_note.as_ref().unwrap().is_err());
+
+        // In setup they come over with the rest.
+        app.begin_setup();
+        app.contacts = contacts::Settings::default();
+        read(&mut app, &found);
+        assert!(app.contacts_import.is_none() && app.contacts.on);
+        assert_eq!(app.edited_settings().contacts.people.len(), 4);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn moderation_app() -> (App, mpsc::Receiver<client::Command>) {
@@ -16500,6 +16704,7 @@ mod tests {
             activity_sound(&client::Activity {
                 kind,
                 name: "Mara".into(),
+                uid: String::new(),
                 channel: "Lobby".into(),
                 is_self,
                 entered_yours,
@@ -16564,6 +16769,7 @@ mod tests {
         let kicked = client::Activity {
             kind: client::ActivityKind::KickedFromServer,
             name: "Jan".into(),
+            uid: String::new(),
             channel: "Lobby".into(),
             is_self: true,
             entered_yours: false,

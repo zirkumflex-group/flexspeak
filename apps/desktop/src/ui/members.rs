@@ -10,6 +10,8 @@ use rune_kit::{Kit, MenuEntry, MenuItem, context_menu};
 
 use super::theme::{Theme, radius, size, ty};
 use super::{GroupsMenu, MemberDrag, dispatch, icons};
+use crate::contacts::Standing;
+use crate::contacts_app::Msg;
 use crate::{App, GroupMark, Message, client};
 
 /// How far the pointer travels before a press on a member becomes a drag.
@@ -26,7 +28,11 @@ pub fn interactive(s: &App, t: &Theme, member: &client::Member, row: El) -> El {
     let live = s.server().connected && !s.loopback && !s.server().stopping;
     let mut row = row
         .role("button")
-        .label(member.name.clone())
+        .label(match s.contacts.standing(&member.uid) {
+            // The colour of the name says it to everyone else.
+            Some(standing) => format!("{}, {}", member.name, standing.title().to_lowercase()),
+            None => member.name.clone(),
+        })
         .checked(selected)
         .help(help(s, member));
     // Selection is outlined, so it never reads as the current channel's tint.
@@ -125,6 +131,11 @@ fn help(s: &App, member: &client::Member) -> String {
     if member.is_self {
         help.push_str("\nRight-click for options · drag onto a channel to join it");
         return help;
+    }
+    match s.contacts.standing(&member.uid) {
+        Some(Standing::Friend) => help.push_str("\nFriend"),
+        Some(Standing::Blocked) => help.push_str("\nBlocked by you"),
+        None => {}
     }
     let audio = s.user_audio(&member.uid);
     if audio.muted {
@@ -256,8 +267,8 @@ fn channel_group_rows(s: &App, ids: &[u16]) -> Vec<MenuEntry> {
 }
 
 /// The member context menu, about one person or everyone picked. What you do every day stands in
-/// it by what it is for: talking to them, how you hear and see them, then who and
-/// where they are. Their groups, kicking and banning wait in Manage, so the menu itself is short
+/// it by what it is for: talking to them, how you hear and see them, what they are to you while
+/// Settings has friends and blocked people marked, then who and where they are. Their groups, kicking and banning wait in Manage, so the menu itself is short
 /// and has no red in it.
 pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let Some((id, point)) = s.ui.member_menu else {
@@ -335,6 +346,35 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                         .checked(s.auto_watch.contains(&member.uid)),
                     Message::ToggleAutoWatch(id),
                 ));
+            if s.contacts.on {
+                let standing = s.contacts.standing(&member.uid);
+                let mark = |to: Standing| {
+                    let next = (standing != Some(to)).then_some(to);
+                    Message::Contacts(Msg::Mark(id, next))
+                };
+                let (friend, add) = match standing {
+                    Some(Standing::Friend) => ("Remove Friend", &icons::FRIEND_REMOVE),
+                    _ => ("Add Friend", &icons::FRIEND_ADD),
+                };
+                menu = menu
+                    .separator()
+                    .item(pick(
+                        MenuItem::new(friend)
+                            .key("member-menu-friend")
+                            .lead(glyph(t, add)),
+                        mark(Standing::Friend),
+                    ))
+                    .item(pick(
+                        MenuItem::new(if standing == Some(Standing::Blocked) {
+                            "Unblock"
+                        } else {
+                            "Block"
+                        })
+                        .key("member-menu-block")
+                        .lead(glyph(t, &icons::BAN)),
+                        mark(Standing::Blocked),
+                    ));
+            }
         }
         menu = menu.separator();
     }

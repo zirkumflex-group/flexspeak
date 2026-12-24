@@ -6,6 +6,7 @@ use rune_kit::{
     SwitchMetrics,
 };
 
+use crate::contacts::Standing;
 use crate::settings::ThemeName;
 use crate::usage::Health;
 
@@ -71,6 +72,18 @@ pub struct Theme {
     pub private: Color,
     pub cpu: Color,
     pub ram: Color,
+}
+
+impl Theme {
+    /// The ink of somebody's name: a friend's and a blocked person's say which they are, and
+    /// anyone else's is `usual`.
+    pub fn name_ink(&self, standing: Option<Standing>, usual: Color) -> Color {
+        match standing {
+            Some(Standing::Friend) => self.good,
+            Some(Standing::Blocked) => self.poor,
+            None => usual,
+        }
+    }
 }
 
 /// What sets one theme's palette apart: its tinted neutrals and its accent.

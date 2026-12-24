@@ -12,9 +12,13 @@ use super::widgets::{
 };
 use crate::{App, Message, onboarding::Step};
 
-/// The offer to fill in setup from TeamSpeak 6, then confirmation that it did.
+/// The offer to fill in setup from TeamSpeak 6, then confirmation that it did. Where only
+/// TeamSpeak 3 is installed, the offer is for what that has.
 fn ts6_offer(s: &App, t: &Theme) -> Option<El> {
-    s.ts6_path.as_ref()?;
+    let three = crate::contacts::teamspeak3(&s.identities.teamspeak).is_some();
+    if s.ts6_path.is_none() {
+        return three.then(|| ts3_offer(s, t));
+    }
     let (headline, detail) = if s.ts6.is_some() {
         (
             "TeamSpeak 6 settings carried over",
@@ -23,29 +27,62 @@ fn ts6_offer(s: &App, t: &Theme) -> Option<El> {
     } else {
         (
             "TeamSpeak 6 found on this computer",
-            "Brings over your name, identities, servers, audio devices and talk mode, but no \
-             passwords.",
+            if three {
+                "Brings over your name, identities, servers, audio devices and talk mode, and \
+                 the friends and blocked people from TeamSpeak 3, but no passwords."
+            } else {
+                "Brings over your name, identities, servers, audio devices and talk mode, but no \
+                 passwords."
+            },
         )
     };
+    let import = s.ts6.is_none().then_some("Use TeamSpeak 6 Settings");
+    Some(offer(t, headline, detail, import))
+}
+
+/// The same with TeamSpeak 3 alone: who you are, and whom you marked there.
+fn ts3_offer(s: &App, t: &Theme) -> El {
+    let reading = s.identities.importing || s.contacts_reading;
+    if matches!(s.identities.note, Some(Ok(_))) && !reading {
+        let marked = match &s.contacts_note {
+            Some(Ok(_)) => "Your identities, friends and blocked people are here.",
+            _ => "Your identities are here.",
+        };
+        return offer(t, "TeamSpeak 3 settings carried over", marked, None);
+    }
+    offer(
+        t,
+        "TeamSpeak 3 found on this computer",
+        "Brings over your identities, friends and blocked people.",
+        (!reading).then_some("Use TeamSpeak 3 Settings"),
+    )
+}
+
+/// What setup can carry over, or that it did, with the button that does while there is one.
+fn offer(t: &Theme, headline: &str, detail: &str, import: Option<&str>) -> El {
     let mut line = row().w_full().gap(12.0).center_y().child(
         col()
             .grow(1.0)
             .min_w(0.0)
             .gap(2.0)
-            .child(text(headline).font(ty::BODY_STRONG).color(t.text))
+            .child(
+                text(headline.to_owned())
+                    .font(ty::BODY_STRONG)
+                    .color(t.text),
+            )
             .child(faint(t, detail).wrap()),
     );
-    if s.ts6.is_none() {
+    if let Some(import) = import {
         line = line.child(button(
             t,
             "import-ts6",
-            "Use TeamSpeak 6 Settings",
+            import,
             Some(&icons::DOWNLOAD),
             Variant::Primary,
             Some(Message::ImportTs6),
         ));
     }
-    Some(card(t).key("ts6-offer").child(line))
+    card(t).key("ts6-offer").child(line)
 }
 
 /// One value TeamSpeak 6 had: marked when in use, with Use to go back to it after a change.

@@ -2,6 +2,8 @@
 //!
 //! Flexspeak's own sounds are generated in `audio.rs`. TeamSpeak's sounds are never shipped: they
 //! are read from a TeamSpeak install on this computer, and the pack only appears if one exists.
+//! TeamSpeak 6 has the newer ones and TeamSpeak 3 the ones for friends and blocked people; they
+//! are spoken by the same voice, so with both installed the pack is made of both.
 //!
 //! One pack plays every event. Which events have a sound is a switch per group and per sound.
 
@@ -12,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{Cue, RATE, SoftCue, Voice, cue_samples, soft_samples};
+use crate::contacts::Standing;
 
 /// Longer than any cue; anything beyond it isn't a notification sound.
 const MAX_SECONDS: usize = 4;
@@ -66,10 +69,14 @@ pub enum Sound {
     ChannelGroupChanged,
     PersonStreamStarted,
     PersonStreamStopped,
+    FriendJoinedChannel,
+    FriendLeftChannel,
+    BlockedJoinedChannel,
+    BlockedLeftChannel,
 }
 
 impl Sound {
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 46] = [
         Self::MicOff,
         Self::MicOn,
         Self::Deafened,
@@ -88,6 +95,10 @@ impl Sound {
         Self::PersonKickedFromChannel,
         Self::PersonKickedFromServer,
         Self::PersonBanned,
+        Self::FriendJoinedChannel,
+        Self::FriendLeftChannel,
+        Self::BlockedJoinedChannel,
+        Self::BlockedLeftChannel,
         Self::StreamStarted,
         Self::StreamStopped,
         Self::PersonStreamStarted,
@@ -132,6 +143,10 @@ impl Sound {
             | Self::PersonBanned
             | Self::PersonRecordingStarted
             | Self::PersonRecordingStopped => Group::People,
+            Self::FriendJoinedChannel
+            | Self::FriendLeftChannel
+            | Self::BlockedJoinedChannel
+            | Self::BlockedLeftChannel => Group::Contacts,
             Self::StreamStarted
             | Self::StreamStopped
             | Self::PersonStreamStarted
@@ -152,6 +167,39 @@ impl Sound {
             | Self::ServerGroupAssigned
             | Self::ServerGroupRevoked
             | Self::ChannelGroupChanged => Group::Moderation,
+        }
+    }
+
+    /// The sound for this having been somebody you marked. Coming and going is told apart by who
+    /// it was; a kick, a ban or a lost connection stays what it is, since that says more.
+    pub fn by(self, standing: Option<Standing>) -> Self {
+        let Some(standing) = standing else {
+            return self;
+        };
+        match (self, standing) {
+            (
+                Self::PersonJoinedChannel
+                | Self::PersonConnected
+                | Self::PersonMovedIn
+                | Self::PersonKickedIntoChannel,
+                Standing::Friend,
+            ) => Self::FriendJoinedChannel,
+            (
+                Self::PersonJoinedChannel
+                | Self::PersonConnected
+                | Self::PersonMovedIn
+                | Self::PersonKickedIntoChannel,
+                Standing::Blocked,
+            ) => Self::BlockedJoinedChannel,
+            (
+                Self::PersonLeftChannel | Self::PersonDisconnected | Self::PersonMovedOut,
+                Standing::Friend,
+            ) => Self::FriendLeftChannel,
+            (
+                Self::PersonLeftChannel | Self::PersonDisconnected | Self::PersonMovedOut,
+                Standing::Blocked,
+            ) => Self::BlockedLeftChannel,
+            _ => self,
         }
     }
 
@@ -181,6 +229,10 @@ impl Sound {
             Self::KickedFromChannel => Some(Self::Kicked),
             Self::PersonStreamStarted => Some(Self::StreamStarted),
             Self::PersonStreamStopped => Some(Self::StreamStopped),
+            Self::FriendJoinedChannel | Self::BlockedJoinedChannel => {
+                Some(Self::PersonJoinedChannel)
+            }
+            Self::FriendLeftChannel | Self::BlockedLeftChannel => Some(Self::PersonLeftChannel),
             _ => None,
         }
     }
@@ -229,6 +281,10 @@ impl Sound {
             Self::ChannelGroupChanged => "Your channel group changed",
             Self::PersonStreamStarted => "Someone in your channel started sharing",
             Self::PersonStreamStopped => "Someone in your channel stopped sharing",
+            Self::FriendJoinedChannel => "A friend joined your channel",
+            Self::FriendLeftChannel => "A friend left your channel",
+            Self::BlockedJoinedChannel => "Someone blocked joined your channel",
+            Self::BlockedLeftChannel => "Someone blocked left your channel",
         }
     }
 
@@ -276,6 +332,10 @@ impl Sound {
             Self::ChannelGroupChanged => "sound-channel-group-changed",
             Self::PersonStreamStarted => "sound-person-stream-started",
             Self::PersonStreamStopped => "sound-person-stream-stopped",
+            Self::FriendJoinedChannel => "sound-friend-joined",
+            Self::FriendLeftChannel => "sound-friend-left",
+            Self::BlockedJoinedChannel => "sound-blocked-joined",
+            Self::BlockedLeftChannel => "sound-blocked-left",
         }
     }
 
@@ -317,6 +377,10 @@ impl Sound {
             Self::KickedFromChannel => Cue::Moved,
             Self::PersonStreamStarted => Cue::StreamOn,
             Self::PersonStreamStopped => Cue::StreamOff,
+            Self::FriendJoinedChannel => Cue::FriendJoined,
+            Self::FriendLeftChannel => Cue::FriendLeft,
+            Self::BlockedJoinedChannel => Cue::BlockedJoined,
+            Self::BlockedLeftChannel => Cue::BlockedLeft,
         }
     }
 
@@ -366,6 +430,10 @@ impl Sound {
                 Self::ChannelGroupChanged => (Voice::Felt, &[76, 79, 76], 100, 0.0, 0.1),
                 Self::PersonStreamStarted => (Voice::Glass, &[76, 83], 110, 0.0, 0.07),
                 Self::PersonStreamStopped => (Voice::Glass, &[83, 76], 110, 0.0, 0.07),
+                Self::FriendJoinedChannel => (Voice::Drop, &[74, 78, 86], 90, 0.0, 0.09),
+                Self::FriendLeftChannel => (Voice::Drop, &[86, 78, 74], 90, 0.0, 0.09),
+                Self::BlockedJoinedChannel => (Voice::Hum, &[55, 54], 140, 0.0, 0.12),
+                Self::BlockedLeftChannel => (Voice::Hum, &[54, 55], 140, 0.0, 0.12),
             };
         SoftCue {
             voice,
@@ -452,6 +520,11 @@ impl Sound {
             Self::ServerGroupAssigned => "servergroup_assigned.wav",
             Self::ServerGroupRevoked => "servergroup_revoked.wav",
             Self::ChannelGroupChanged => "channelgroup_changed.wav",
+            // Only TeamSpeak 3 has these.
+            Self::FriendJoinedChannel => "friend_switched_tocurrentchannel.wav",
+            Self::FriendLeftChannel => "friend_switched_awayfromcurrentchannel.wav",
+            Self::BlockedJoinedChannel => "blocked_user_switched_tocurrentchannel.wav",
+            Self::BlockedLeftChannel => "blocked_user_switched_awayfromcurrentchannel.wav",
         })
     }
 }
@@ -515,6 +588,8 @@ pub enum Group {
     Controls,
     Channel,
     People,
+    /// Your friends and blocked people, whom Settings lists only while they are marked.
+    Contacts,
     Streams,
     Connection,
     Messages,
@@ -522,10 +597,11 @@ pub enum Group {
 }
 
 impl Group {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Controls,
         Self::Channel,
         Self::People,
+        Self::Contacts,
         Self::Streams,
         Self::Connection,
         Self::Messages,
@@ -537,6 +613,7 @@ impl Group {
             Self::Controls => "Your microphone and headphones",
             Self::Channel => "Changing channel",
             Self::People => "People in your channel",
+            Self::Contacts => "Friends and blocked people",
             Self::Streams => "Streams",
             Self::Connection => "Connection",
             Self::Messages => "Pokes, whispers and private messages",
@@ -549,6 +626,7 @@ impl Group {
             Self::Controls => "sounds-controls",
             Self::Channel => "sounds-channel",
             Self::People => "sounds-people",
+            Self::Contacts => "sounds-contacts",
             Self::Streams => "sounds-streams",
             Self::Connection => "sounds-connection",
             Self::Messages => "sounds-messages",
@@ -754,21 +832,29 @@ impl Settings {
     }
 }
 
-/// Where TeamSpeak keeps its sounds. The macOS and Windows locations have been confirmed.
+/// Where TeamSpeak keeps its sounds: TeamSpeak 6 first, then TeamSpeak 3. The macOS and Windows
+/// locations of TeamSpeak 6 have been confirmed, and TeamSpeak 3's in Program Files.
 fn install_folders() -> Vec<PathBuf> {
     const SOUNDS: &str = "html/client_ui/sound/default";
+    const SOUNDS_3: &str = "sound/default";
     let env = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let mut folders = Vec::new();
     if cfg!(target_os = "macos") {
         const APP: &str = "TeamSpeak.app/Contents/Resources";
         folders.push(Path::new("/Applications").join(APP).join(SOUNDS));
         folders.extend(env("HOME").map(|home| home.join("Applications").join(APP).join(SOUNDS)));
+        const APP_3: &str = "TeamSpeak 3 Client.app/Contents/SharedSupport";
+        folders.push(Path::new("/Applications").join(APP_3).join(SOUNDS_3));
     } else if cfg!(windows) {
         folders.extend(env("LOCALAPPDATA").map(|dir| dir.join("Programs/TeamSpeak").join(SOUNDS)));
         folders.extend(env("ProgramFiles").map(|dir| dir.join("TeamSpeak").join(SOUNDS)));
+        for dir in ["ProgramFiles", "LOCALAPPDATA"] {
+            folders.extend(env(dir).map(|dir| dir.join("TeamSpeak 3 Client").join(SOUNDS_3)));
+        }
     } else {
         folders.push(Path::new("/opt/teamspeak").join(SOUNDS));
         folders.extend(env("HOME").map(|home| home.join(".local/share/TeamSpeak").join(SOUNDS)));
+        folders.push(Path::new("/opt/teamspeak3").join(SOUNDS_3));
     }
     folders
 }
@@ -776,8 +862,9 @@ fn install_folders() -> Vec<PathBuf> {
 /// TeamSpeak's sounds from this computer's install, decoded at the app's sample rate.
 #[derive(Debug, Default)]
 pub struct Bank {
-    /// Where the install keeps them; `None` when TeamSpeak isn't installed.
-    folder: Option<PathBuf>,
+    /// Where the installs keep them, the one to look in first leading. Empty when TeamSpeak
+    /// isn't installed.
+    folders: Vec<PathBuf>,
     /// The sounds played so far. Each is read when it first plays: all of them take 10 MB, and
     /// the other packs use none.
     read: Mutex<HashMap<Source, Arc<[f32]>>>,
@@ -796,23 +883,26 @@ fn source(sound: Sound) -> Option<Source> {
 impl Bank {
     /// Empty when TeamSpeak isn't installed.
     pub fn installed() -> Self {
-        install_folders()
-            .into_iter()
-            .map(Self::from_folder)
-            .find(|bank| !bank.is_empty())
-            .unwrap_or_default()
+        Self::from_folders(install_folders())
     }
 
-    /// The sounds in `folder`, if there is one that can be read.
-    fn from_folder(folder: PathBuf) -> Self {
-        let readable = Sound::ALL
-            .iter()
-            .filter_map(|sound| sound.file_name())
-            .any(|name| read_wav(&folder, name).is_some());
+    /// The sounds in those of `folders` that have one that can be read.
+    fn from_folders(mut folders: Vec<PathBuf>) -> Self {
+        folders.retain(|folder| {
+            Sound::ALL
+                .iter()
+                .filter_map(|sound| sound.file_name())
+                .any(|name| read_wav(folder, name).is_some())
+        });
         Self {
-            folder: readable.then_some(folder),
+            folders,
             read: Mutex::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn from_folder(folder: PathBuf) -> Self {
+        Self::from_folders(vec![folder])
     }
 
     /// The sound, if its file can be read; a missing or unreadable one only loses that sound.
@@ -824,7 +914,7 @@ impl Bank {
         if let Some(samples) = read.get(&source) {
             return Some(samples.clone());
         }
-        let raw = read_wav(self.folder.as_ref()?, source.0)?;
+        let raw = (self.folders.iter()).find_map(|folder| read_wav(folder, source.0))?;
         let samples: Arc<[f32]> = match sound.stream_source() {
             Some((_, higher)) => settled(leveled(resampled(&raw, higher))),
             None => leveled(raw),
@@ -846,13 +936,13 @@ impl Bank {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.folder.is_none()
+        self.folders.is_empty()
     }
 
     #[cfg(test)]
     pub fn with(sound: Sound, samples: Vec<f32>) -> Self {
         Self {
-            folder: Some(PathBuf::new()),
+            folders: vec![PathBuf::new()],
             read: Mutex::new(HashMap::from([(source(sound).unwrap(), samples.into())])),
         }
     }
@@ -1131,6 +1221,68 @@ mod tests {
         assert!(none.is_empty());
         assert_eq!(none.shown(Pack::TeamSpeak), Pack::Flexspeak);
         assert_eq!(none.shown(Pack::Soft), Pack::Soft);
+    }
+
+    #[test]
+    fn what_one_teamspeak_lacks_comes_from_the_other() {
+        let root = std::env::temp_dir().join(format!("flexspeak-both-{}", std::process::id()));
+        let (six, three) = (root.join("six"), root.join("three"));
+        for folder in [&six, &three] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        wav_file(&six, Sound::PersonJoinedChannel, 600.0);
+        wav_file(&three, Sound::PersonJoinedChannel, 900.0);
+        wav_file(&three, Sound::FriendJoinedChannel, 1200.0);
+        let both = Bank::from_folders(vec![root.join("gone"), six.clone(), three]);
+        let heard = |bank: &Bank, sound| bank.get(sound).map(|samples| pitch(&samples).round());
+        assert_eq!(both.folders.len(), 2);
+        let anyone = heard(&both, Sound::PersonJoinedChannel).unwrap();
+        assert!(
+            (anyone - 600.0).abs() < 8.0,
+            "the newer one's, not {anyone}"
+        );
+        let friend = heard(&both, Sound::FriendJoinedChannel).unwrap();
+        assert!((friend - 1200.0).abs() < 8.0, "{friend}");
+        // Without TeamSpeak 3 a friend is still told apart, by Flexspeak's own sound.
+        let alone = Bank::from_folder(six);
+        assert!(alone.get(Sound::FriendJoinedChannel).is_none());
+        assert_eq!(
+            samples(Pack::TeamSpeak, Sound::FriendJoinedChannel, &alone),
+            samples(Pack::Flexspeak, Sound::FriendJoinedChannel, &alone)
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_coming_and_going_sounds_different_for_people_you_marked() {
+        use Standing::{Blocked, Friend};
+        for sound in Sound::ALL {
+            assert_eq!(sound.by(None), sound);
+        }
+        for arrived in [
+            Sound::PersonJoinedChannel,
+            Sound::PersonConnected,
+            Sound::PersonMovedIn,
+            Sound::PersonKickedIntoChannel,
+        ] {
+            assert_eq!(arrived.by(Some(Friend)), Sound::FriendJoinedChannel);
+            assert_eq!(arrived.by(Some(Blocked)), Sound::BlockedJoinedChannel);
+        }
+        for left in [
+            Sound::PersonLeftChannel,
+            Sound::PersonDisconnected,
+            Sound::PersonMovedOut,
+        ] {
+            assert_eq!(left.by(Some(Friend)), Sound::FriendLeftChannel);
+            assert_eq!(left.by(Some(Blocked)), Sound::BlockedLeftChannel);
+        }
+        for other in [
+            Sound::PersonBanned,
+            Sound::PersonLostConnection,
+            Sound::PersonRecordingStarted,
+        ] {
+            assert_eq!(other.by(Some(Friend)), other);
+        }
     }
 
     fn tone(amplitude: f32, hertz: f32, length: usize) -> Vec<f32> {

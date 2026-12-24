@@ -77,6 +77,10 @@ pub struct Settings {
     /// The people whose streams are joined as soon as they go live in your channel, by identity.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub auto_watch: BTreeSet<String>,
+    /// Settings > Server: your friends and blocked people, and whether they are marked. Blocking
+    /// somebody also mutes them, which is in `user_audio`.
+    #[serde(skip_serializing_if = "crate::contacts::Settings::is_default")]
+    pub contacts: crate::contacts::Settings,
     /// Whether the app plays its short event sounds at all.
     #[serde(skip_serializing_if = "is_true")]
     pub sound_cues: bool,
@@ -756,6 +760,12 @@ pub struct Synced {
         deserialize_with = "lenient",
         skip_serializing_if = "Option::is_none"
     )]
+    pub contacts: Option<crate::contacts::Settings>,
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub stream_volumes: Option<BTreeMap<String, u16>>,
     #[serde(
         default,
@@ -839,6 +849,7 @@ impl Synced {
             auto_download_updates: Some(settings.auto_download_updates),
             share_after_update: Some(settings.share_after_update),
             user_audio: Some(settings.user_audio.clone()),
+            contacts: Some(settings.contacts.clone()),
             stream_volumes: Some(settings.stream_volumes.clone()),
             stream_muted: Some(settings.stream_muted.clone()),
             caffeine: Some(settings.caffeine),
@@ -1006,6 +1017,9 @@ impl Synced {
         if let Some(audio) = self.user_audio {
             settings.user_audio = audio;
         }
+        if let Some(contacts) = self.contacts {
+            settings.contacts = contacts;
+        }
         if let Some(volumes) = self.stream_volumes {
             settings.stream_volumes = volumes;
         }
@@ -1058,6 +1072,7 @@ impl Default for Settings {
             stream_volumes: BTreeMap::new(),
             stream_muted: BTreeSet::new(),
             auto_watch: BTreeSet::new(),
+            contacts: crate::contacts::Settings::default(),
             sound_cues: true,
             hide_system_clients: true,
             sounds: crate::sounds::Settings::default(),
@@ -1312,6 +1327,7 @@ mod tests {
             "stream_volumes": {"uid=": 60},
             "stream_muted": ["uid="],
             "auto_watch": ["uid="],
+            "contacts": {"on": true, "people": {"uid=": {"standing": "friend", "name": "Mara"}}},
             "sound_cues": false,
             "hide_system_clients": false,
             "share": {
@@ -1716,6 +1732,16 @@ mod tests {
             )]),
             stream_volumes: BTreeMap::from([("uid-2".into(), 60)]),
             stream_muted: BTreeSet::from(["uid-3".into()]),
+            contacts: crate::contacts::Settings {
+                on: true,
+                people: BTreeMap::from([(
+                    "uid-1".into(),
+                    crate::contacts::Contact {
+                        standing: crate::contacts::Standing::Blocked,
+                        name: "Theo".into(),
+                    },
+                )]),
+            },
             ..Settings::default()
         }
     }
@@ -1739,6 +1765,7 @@ mod tests {
         assert!(onto.even_out_streams);
         assert!(onto.lower_streams);
         assert_eq!(onto.user_audio, from.user_audio);
+        assert_eq!(onto.contacts, from.contacts);
         assert_eq!(onto.stream_volumes, from.stream_volumes);
         assert_eq!(onto.stream_muted, from.stream_muted);
         assert_eq!(onto.servers.len(), 2);

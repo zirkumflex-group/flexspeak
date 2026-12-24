@@ -300,6 +300,22 @@ pub const SCENES: &[Scene] = &[
     ("member-menu", member_menu),
     ("member-menu-auto-join", member_menu_auto_join),
     ("member-menu-restricted", member_menu_restricted),
+    ("member-menu-friend", member_menu_friend),
+    ("member-menu-blocked", member_menu_blocked),
+    ("contacts-tree", contacts_tree),
+    ("contacts-tree-light", contacts_tree_light),
+    ("contacts-chat", contacts_chat),
+    ("settings-contacts", settings_contacts),
+    ("settings-contacts-off", settings_contacts_off),
+    ("settings-contacts-many", settings_contacts_many),
+    ("settings-contacts-import", settings_contacts_import),
+    (
+        "settings-contacts-import-light",
+        settings_contacts_import_light,
+    ),
+    ("settings-contacts-sounds", settings_contacts_sounds),
+    ("setup-ts3-offer", setup_ts3_offer),
+    ("setup-ts3-done", setup_ts3_done),
     ("member-menu-manage", member_menu_manage),
     ("member-menu-light", member_menu_light),
     ("member-menu-changed", member_menu_changed),
@@ -4884,6 +4900,128 @@ fn member_menu(s: &mut App) {
 fn member_menu_auto_join(s: &mut App) {
     member_menu(s);
     s.auto_watch.insert("uid-2".into());
+}
+
+fn mark(s: &mut App, uid: &str, name: &str, standing: crate::contacts::Standing) {
+    s.contacts.on = true;
+    s.contacts.people.insert(
+        uid.into(),
+        crate::contacts::Contact {
+            standing,
+            name: name.into(),
+        },
+    );
+    if standing == crate::contacts::Standing::Blocked {
+        s.user_audio.entry(uid.into()).or_default().muted = true;
+    }
+}
+
+/// Mara is a friend and Theo is blocked, which mutes him.
+fn contacts_tree(s: &mut App) {
+    use crate::contacts::Standing;
+    connected(s);
+    mark(s, "uid-2", "Mara", Standing::Friend);
+    mark(s, "uid-3", "Theo", Standing::Blocked);
+}
+
+/// Their names in the chat are in the same colours.
+fn contacts_chat(s: &mut App) {
+    contacts_tree(s);
+    chat_talk(s);
+}
+
+fn contacts_tree_light(s: &mut App) {
+    contacts_tree(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+fn member_menu_friend(s: &mut App) {
+    contacts_tree(s);
+    s.ui.member_menu = Some((2, rune::PointerPress { x: 150.0, y: 200.0 }));
+}
+
+fn member_menu_blocked(s: &mut App) {
+    contacts_tree(s);
+    s.ui.member_menu = Some((3, rune::PointerPress { x: 150.0, y: 220.0 }));
+}
+
+fn settings_contacts_off(s: &mut App) {
+    settings_at(s, SettingsPage::Server);
+    s.identities.teamspeak = vec!["TS3Client/settings.db".into()];
+    s.ui.settings_target = Some(("contacts-title".into(), 1));
+}
+
+fn settings_contacts(s: &mut App) {
+    use crate::contacts::Standing;
+    settings_contacts_off(s);
+    mark(s, "uid-2", "Mara", Standing::Friend);
+    mark(s, "uid-3", "Theo", Standing::Blocked);
+    mark(s, "uid-4", "Ines", Standing::Blocked);
+    s.user_audio.remove("uid-4");
+    s.contacts_note = Some(Ok("1 friend and 2 blocked people added.".into()));
+}
+
+fn settings_contacts_many(s: &mut App) {
+    settings_contacts(s);
+    s.contacts_note = None;
+    for n in 0..20 {
+        mark(
+            s,
+            &format!("uid-more-{n}"),
+            &format!("Squad member {}", n + 1),
+            crate::contacts::Standing::Friend,
+        );
+    }
+}
+
+fn settings_contacts_import(s: &mut App) {
+    use crate::contacts::{Found, Import, Standing};
+    settings_contacts_off(s);
+    let found = |name: &str, standing| Found {
+        uids: [name.to_owned()].into(),
+        name: name.into(),
+        standing,
+        muted: standing == Standing::Blocked,
+    };
+    s.contacts.people.insert(
+        "Raid Leader".into(),
+        crate::contacts::Contact {
+            standing: Standing::Friend,
+            name: "Raid Leader".into(),
+        },
+    );
+    let found = vec![
+        found("Mara", Standing::Friend),
+        found("Low Cortisol | Idle", Standing::Friend),
+        found("Theo", Standing::Blocked),
+        found("Raid Leader", Standing::Blocked),
+    ];
+    s.contacts_import = Some(Import::new(found, &s.contacts));
+}
+
+fn settings_contacts_import_light(s: &mut App) {
+    settings_contacts_import(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// The sounds they come and go with, listed only while they are marked.
+fn settings_contacts_sounds(s: &mut App) {
+    settings_sounds(s);
+    s.contacts.on = true;
+    s.ui.sound_groups.insert(crate::sounds::Group::Contacts);
+}
+
+/// Setup on a computer with TeamSpeak 3 alone.
+fn setup_ts3_offer(s: &mut App) {
+    setup_ts6_offer(s);
+    s.ts6_path = None;
+    s.identities.teamspeak = vec!["TS3Client/settings.db".into()];
+}
+
+fn setup_ts3_done(s: &mut App) {
+    setup_ts3_offer(s);
+    s.identities.note = Some(Ok("1 identity added.".into()));
+    s.contacts_note = Some(Ok("2 friends added.".into()));
 }
 
 fn member_menu_restricted(s: &mut App) {
