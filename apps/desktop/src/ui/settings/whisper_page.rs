@@ -12,7 +12,7 @@ use super::super::{dispatch, icons};
 use super::{Row, Section, badge, found_at, item, shortcut_row, switch_to, title_key};
 use crate::whisper::{Entry, GroupKind, Key, List, MOST_TARGETS, Scope, Whom};
 use crate::whisper_app::{Candidate, EDITOR, Msg};
-use crate::{App, Message, shortcuts};
+use crate::{App, Message, keyboard, shortcuts};
 
 fn send(msg: Msg) -> Message {
     Message::Whisper(msg)
@@ -54,10 +54,14 @@ fn key_well(t: &Theme, key: &str) -> El {
         .fill(t.wash(0.05))
         .border(1.0, t.hairline)
         .child(
-            text(if key.is_empty() { "Not set" } else { key }.to_owned())
-                .font(ty::NUMERIC)
-                .color(if key.is_empty() { t.faint } else { t.text })
-                .truncate_fade(),
+            text(if key.is_empty() {
+                "Not set".to_owned()
+            } else {
+                keyboard::label(key)
+            })
+            .font(ty::NUMERIC)
+            .color(if key.is_empty() { t.faint } else { t.text })
+            .truncate_fade(),
         )
 }
 
@@ -713,7 +717,7 @@ fn import_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 s.whisper_server_name(&list.server)
             });
             if !list.key.is_empty() {
-                detail.push(list.key.clone());
+                detail.push(keyboard::label(&list.key));
             }
             let (note, color) = import_note(s, &import.found, index, t);
             if index > 0 {
@@ -849,7 +853,10 @@ fn import_note(s: &App, found: &[Candidate], index: usize, t: &Theme) -> (String
         next.lists.push(list.clone());
         if before && s.keybinds.parse_with(&next).is_err() {
             return (
-                format!("{} is taken here, so no shortcut", list.key),
+                format!(
+                    "{} is taken here, so no shortcut",
+                    keyboard::in_words(&list.key)
+                ),
                 t.fair,
             );
         }

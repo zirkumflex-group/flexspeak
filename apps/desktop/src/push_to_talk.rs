@@ -839,7 +839,7 @@ fn read(handle: HRAWINPUT) -> Option<(Input, isize)> {
 
 /// The virtual key code Windows has for a key of the shortcut grammar: the same ones its hotkeys
 /// are registered with, so a saved shortcut keeps meaning the same key.
-fn virtual_key(key: Code, mods: Modifiers) -> Option<u16> {
+pub fn virtual_key(key: Code, mods: Modifiers) -> Option<u16> {
     Some(match key {
         // With Ctrl held, this key says Break.
         Code::Pause if mods.contains(Modifiers::CONTROL) => VK_CANCEL,

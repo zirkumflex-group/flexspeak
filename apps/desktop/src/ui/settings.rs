@@ -21,7 +21,9 @@ use super::widgets::{
 };
 use super::{dispatch, icons, send, updates};
 use crate::settings::{Appearance, ColorScheme, ThemeName};
-use crate::{App, Message, SettingsPage, audio_processing, permissions, shortcuts, transmission};
+use crate::{
+    App, Message, SettingsPage, audio_processing, keyboard, permissions, shortcuts, transmission,
+};
 
 /// A trailing control at the form's control width.
 fn trailing(e: El) -> El {
@@ -3464,7 +3466,7 @@ fn transmission_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Ro
             "Global shortcuts are unavailable here. Choose another mode.".into()
         }
         transmission::Mode::PushToTalk if ptt_key.is_empty() => "Set a key below to talk.".into(),
-        transmission::Mode::PushToTalk => format!("Hold {ptt_key} to talk."),
+        transmission::Mode::PushToTalk => format!("Hold {} to talk.", keyboard::in_words(ptt_key)),
         transmission::Mode::VoiceActivation if !audio_processing::AVAILABLE => {
             "Speech detection needs Mac or Windows. Choose another mode.".into()
         }
@@ -3771,9 +3773,9 @@ fn shortcut_row(
             .border(1.0, t.hairline)
             .child(
                 text(if current.is_empty() {
-                    "Not set"
+                    "Not set".to_owned()
                 } else {
-                    current
+                    keyboard::label(current)
                 })
                 .font(ty::NUMERIC)
                 .color(if current.is_empty() { t.faint } else { t.text })
@@ -3814,8 +3816,16 @@ fn shortcut_row(
         .on_edit(|s: &mut App| &mut s.ui.key_capture)
         // Taking Return here keeps it from pressing the window's default button.
         .on_submit(|_: &mut App, _: &mut Tx| {})
+        .on_physical_input(|s: &mut App, input: &rune::PhysicalInput, tx: &mut Tx| {
+            let Some(recorded) = shortcuts::record_physical(input, super::alt_gr(tx)) else {
+                return false;
+            };
+            keyboard::forget_accent();
+            dispatch(s, tx, Message::Recorded(recorded));
+            true
+        })
         .on_key(|s: &mut App, key: &rune::KeyEvent, tx: &mut Tx| {
-            let recorded = shortcuts::record(key, tx.physical_key());
+            let recorded = shortcuts::record(key, tx.physical_key(), super::alt_gr(tx));
             dispatch(s, tx, Message::Recorded(recorded));
             true
         })

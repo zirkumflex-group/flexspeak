@@ -1300,6 +1300,11 @@ fn on_close(s: &mut App, tx: &mut Tx) {
     dispatch(s, tx, Message::Close);
 }
 
+/// Whether AltGr is held, which a key's own modifiers leave out.
+fn alt_gr(tx: &Tx) -> bool {
+    tx.key_modifier_state().alt_graph()
+}
+
 /// On Windows the push-to-talk key reaches the window as well, where it does nothing but talk:
 /// it doesn't press the button you used last, as Space would, nor act as a stream's shortcut.
 /// In a text field it types.
@@ -1309,7 +1314,7 @@ fn on_key_capture(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         && s.sessions.iter().any(|session| session.connected)
         && s.key_capture.is_none()
         && !tx.text_focused()
-        && s.keybinds.talks(key, tx.physical_key());
+        && s.keybinds.talks(key, tx.physical_key(), alt_gr(tx));
     if talks {
         tx.live_only();
     }
@@ -1319,7 +1324,7 @@ fn on_key_capture(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
 fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     // Focus left the recorder, as a click elsewhere does: it's still listening.
     if s.key_capture.is_some() {
-        let recorded = shortcuts::record(key, tx.physical_key());
+        let recorded = shortcuts::record(key, tx.physical_key(), alt_gr(tx));
         dispatch(s, tx, Message::Recorded(recorded));
         return true;
     }
@@ -1675,7 +1680,7 @@ pub(super) fn take_buttons(s: &App, el: El) -> El {
         return el;
     }
     el.on_button(|s: &mut App, button, tx: &mut Tx| {
-        let recorded = shortcuts::record_button(button, tx.mods());
+        let recorded = shortcuts::record_button(button, tx.mods(), alt_gr(tx));
         let taken = recorded != shortcuts::Recorded::Ignored;
         dispatch(s, tx, Message::Recorded(recorded));
         taken

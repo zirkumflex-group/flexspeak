@@ -6,13 +6,13 @@ use std::sync::{
 use anyhow::{Context, Result, bail};
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-    hotkey::{HotKey, Modifiers},
+    hotkey::{Code, HotKey, Modifiers},
 };
-use rune::{Key, KeyEvent, PhysicalKeyCode, PointerButton};
+use rune::{Key, KeyEvent, PhysicalInput, PhysicalKeyCode, PointerButton};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::whisper::Key as WhisperKey;
+use crate::{keyboard, whisper::Key as WhisperKey};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -93,7 +93,10 @@ impl Keybinds {
                         format!("“{}”", whisper.lists[*index].name)
                     }
                 };
-                bail!("{shortcut} is already the shortcut for {other}.");
+                bail!(
+                    "{} is already the shortcut for {other}.",
+                    keyboard::in_words(shortcut)
+                );
             }
             keys.push((Binding::Whisper(whisper_key), key));
         }
@@ -140,7 +143,10 @@ impl Trigger {
             .into_iter()
             .find(|button| button.name().eq_ignore_ascii_case(last))
         else {
-            return Ok(Self::Key(shortcut.parse()?));
+            let key: HotKey = shortcut.parse()?;
+            // So that a key has one name here, whichever the settings file has.
+            let name = keyboard::one_name(key.key);
+            return Ok(Self::Key(HotKey::new(Some(key.mods), name)));
         };
         // Any key in the button's place has the modifiers read as every other shortcut's are.
         let mods = match mods {
@@ -173,8 +179,8 @@ impl Keybinds {
 
     /// Whether this key press in the window is the push-to-talk key, held with other modifiers
     /// or not.
-    pub fn talks(&self, key: &KeyEvent, physical: Option<PhysicalKeyCode>) -> bool {
-        let Recorded::Shortcut(pressed) = record(key, physical) else {
+    pub fn talks(&self, key: &KeyEvent, physical: Option<PhysicalKeyCode>, alt_gr: bool) -> bool {
+        let Recorded::Shortcut(pressed) = record(key, physical, alt_gr) else {
             return false;
         };
         let (Ok(Trigger::Key(wanted)), Ok(Trigger::Key(pressed))) = (
@@ -203,23 +209,70 @@ impl Keybinds {
 pub enum Recorded {
     /// Nothing to act on yet, such as a key with no name.
     Ignored,
+    /// A key no shortcut can have, which is worth saying.
+    Unusable,
     Cancel,
     Clear,
     Shortcut(String),
 }
 
-/// The key's name in the shortcut grammar. The physical key is the same whatever the keyboard
-/// layout and whichever modifiers are held, unlike the character it typed.
-fn key_name(key: &KeyEvent, physical: Option<PhysicalKeyCode>) -> Option<String> {
-    if let Some(physical) = physical {
-        let name = format!("{physical:?}");
-        let short = name
-            .strip_prefix("Key")
-            .or_else(|| name.strip_prefix("Digit"))
-            .filter(|rest| rest.len() == 1);
-        return Some(short.unwrap_or(&name).to_owned());
+/// Turns one key press into a shortcut like `Ctrl+Shift+M`. `alt_gr` says whether AltGr is held,
+/// which `key` leaves out.
+pub fn record(key: &KeyEvent, physical: Option<PhysicalKeyCode>, alt_gr: bool) -> Recorded {
+    let mods = key.mods;
+    let plain = held(mods, alt_gr).is_empty();
+    match key.key {
+        Key::Modifier { .. } => return Recorded::Ignored,
+        Key::Escape if plain => return Recorded::Cancel,
+        Key::Backspace | Key::Delete if plain => return Recorded::Clear,
+        _ => {}
     }
-    let character = match &key.key {
+    // The physical key is the same whichever modifiers are held, unlike the character it typed.
+    if let Some(physical) = physical {
+        return record_position(physical, mods, alt_gr);
+    }
+    match typed_name(&key.key) {
+        Some(name) => shortcut(mods, alt_gr, &name),
+        None => Recorded::Ignored,
+    }
+}
+
+/// The same for a press as the keyboard reports it, before anything is made of it, if it's of a
+/// key whose meaning the layout decides. Only this hears a dead key, such as `^` on a German
+/// keyboard, which types nothing until the next letter.
+pub fn record_physical(input: &PhysicalInput, alt_gr: bool) -> Option<Recorded> {
+    match input {
+        PhysicalInput::Key {
+            key,
+            mods,
+            pressed: true,
+            ..
+        } if hotkey_code(*key).is_some_and(keyboard::varies) => {
+            Some(record_position(*key, *mods, alt_gr))
+        }
+        _ => None,
+    }
+}
+
+/// A shortcut with the key at this position, as the keyboard layout has it.
+fn record_position(position: PhysicalKeyCode, mods: rune::Mods, alt_gr: bool) -> Recorded {
+    match hotkey_code(position).and_then(keyboard::key_at) {
+        Some(key) => shortcut(mods, alt_gr, &keyboard::name(key)),
+        None => Recorded::Unusable,
+    }
+}
+
+/// The key in the shortcut grammar, if a hotkey can have it.
+fn hotkey_code(key: PhysicalKeyCode) -> Option<Code> {
+    let key = format!("{key:?}").parse::<HotKey>().ok()?.key;
+    #[cfg(windows)]
+    crate::push_to_talk::virtual_key(key, Modifiers::empty())?;
+    Some(key)
+}
+
+/// The name of a key pressed without a position, as by a program.
+fn typed_name(key: &Key) -> Option<String> {
+    let character = match key {
         Key::Function(number) => return Some(format!("F{number}")),
         Key::Enter => return Some("Enter".into()),
         Key::Tab => return Some("Tab".into()),
@@ -236,47 +289,35 @@ fn key_name(key: &KeyEvent, physical: Option<PhysicalKeyCode>) -> Option<String>
     }
 }
 
-/// Turns one key press into a shortcut like `Ctrl+Shift+M`.
-pub fn record(key: &KeyEvent, physical: Option<PhysicalKeyCode>) -> Recorded {
-    let mods = key.mods;
-    let plain = held(mods).is_empty();
-    match key.key {
-        Key::Modifier { .. } => return Recorded::Ignored,
-        Key::Escape if plain => return Recorded::Cancel,
-        Key::Backspace | Key::Delete if plain => return Recorded::Clear,
-        _ => {}
-    }
-    let Some(name) = key_name(key, physical) else {
-        return Recorded::Ignored;
-    };
-    let mut parts = held(mods);
-    parts.push(&name);
+fn shortcut(mods: rune::Mods, alt_gr: bool, key: &str) -> Recorded {
+    let mut parts = held(mods, alt_gr);
+    parts.push(key);
     Recorded::Shortcut(parts.join("+"))
 }
 
 /// Turns a press of a mouse button into a shortcut, for push-to-talk. The left and right ones
 /// stay what they are: they press buttons and open menus.
-pub fn record_button(button: PointerButton, mods: rune::Mods) -> Recorded {
+pub fn record_button(button: PointerButton, mods: rune::Mods, alt_gr: bool) -> Recorded {
     let button = match button {
         PointerButton::Middle => MouseButton::Middle,
         PointerButton::Back => MouseButton::Back,
         PointerButton::Forward => MouseButton::Forward,
         _ => return Recorded::Ignored,
     };
-    let mut parts = held(mods);
-    parts.push(button.name());
-    Recorded::Shortcut(parts.join("+"))
+    shortcut(mods, alt_gr, button.name())
 }
 
-/// The held modifiers' names, in the order shortcuts are written.
-fn held(mods: rune::Mods) -> Vec<&'static str> {
-    let control = mods.ctrl || (mods.cmd && !cfg!(target_os = "macos"));
+/// The held modifiers' names, in the order shortcuts are written. To Windows' hotkeys AltGr is
+/// Ctrl and Alt.
+fn held(mods: rune::Mods, alt_gr: bool) -> Vec<&'static str> {
+    let alt_gr = alt_gr && cfg!(windows);
+    let control = mods.ctrl || alt_gr || (mods.cmd && !cfg!(target_os = "macos"));
     let command = mods.logo || (mods.cmd && cfg!(target_os = "macos"));
     let mut parts = Vec::new();
     if control {
         parts.push("Ctrl");
     }
-    if mods.alt {
+    if mods.alt || alt_gr {
         parts.push("Alt");
     }
     if mods.shift {
@@ -658,10 +699,10 @@ mod tests {
             shift: true,
             ..rune::Mods::default()
         };
-        let shortcut = |key, physical, mods| record(&pressed(key, mods), Some(physical));
+        let shortcut = |key, physical, mods| record(&pressed(key, mods), Some(physical), false);
         assert_eq!(
-            shortcut(Key::Text("\r".into()), PhysicalKeyCode::KeyM, ctrl_shift),
-            Recorded::Shortcut("Ctrl+Shift+M".into()),
+            shortcut(Key::Text("f".into()), PhysicalKeyCode::KeyF, ctrl_shift),
+            Recorded::Shortcut("Ctrl+Shift+F".into()),
         );
         // Shift+7 types "/" on a German layout; the shortcut is still the 7 key.
         assert_eq!(
@@ -680,10 +721,10 @@ mod tests {
     #[test]
     fn recording_takes_a_single_key_and_keeps_its_ways_out() {
         let plain = rune::Mods::default();
-        let single = |key, physical| record(&pressed(key, plain), Some(physical));
+        let single = |key, physical| record(&pressed(key, plain), Some(physical), false);
         assert_eq!(
-            single(Key::Text("m".into()), PhysicalKeyCode::KeyM),
-            Recorded::Shortcut("M".into()),
+            single(Key::Text("f".into()), PhysicalKeyCode::KeyF),
+            Recorded::Shortcut("F".into()),
         );
         assert_eq!(
             single(Key::Function(8), PhysicalKeyCode::F8),
@@ -693,7 +734,7 @@ mod tests {
             single(Key::Text(" ".into()), PhysicalKeyCode::Space),
             Recorded::Shortcut("Space".into()),
         );
-        for shortcut in ["M", "F8", "Space"] {
+        for shortcut in ["F", "F8", "Space"] {
             assert!(shortcut.parse::<HotKey>().is_ok());
         }
         assert_eq!(
@@ -704,6 +745,178 @@ mod tests {
             single(Key::Backspace, PhysicalKeyCode::Backspace),
             Recorded::Clear,
         );
+    }
+
+    fn down(key: PhysicalKeyCode) -> PhysicalInput {
+        PhysicalInput::Key {
+            key,
+            mods: rune::Mods::default(),
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: rune::Mods::default(),
+        }
+    }
+
+    #[test]
+    fn a_key_is_recorded_before_it_types_only_where_the_layout_decides_what_it_is() {
+        // A dead key arrives this way alone.
+        for key in [PhysicalKeyCode::Backquote, PhysicalKeyCode::Equal] {
+            let recorded = record_physical(&down(key), false).unwrap();
+            assert_ne!(recorded, Recorded::Ignored, "{key:?}");
+            let same = record(
+                &pressed(Key::Text("x".into()), rune::Mods::default()),
+                Some(key),
+                false,
+            );
+            assert_eq!(recorded, same, "both ways agree");
+        }
+        // Escape, Backspace and modifiers have a meaning of their own while recording.
+        for key in [
+            PhysicalKeyCode::Escape,
+            PhysicalKeyCode::Backspace,
+            PhysicalKeyCode::ShiftLeft,
+            PhysicalKeyCode::AltRight,
+            PhysicalKeyCode::Space,
+            PhysicalKeyCode::F8,
+        ] {
+            assert_eq!(record_physical(&down(key), false), None, "{key:?}");
+        }
+        let mut release = down(PhysicalKeyCode::Backquote);
+        if let PhysicalInput::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        assert_eq!(record_physical(&release, false), None);
+        assert_eq!(record_physical(&PhysicalInput::FocusLost, false), None);
+    }
+
+    /// Older builds saved the number pad's Enter by a name of its own, and to Windows' hotkeys it
+    /// is the other one.
+    #[cfg(windows)]
+    #[test]
+    fn a_key_with_two_names_is_one_key() {
+        let enter = pressed(Key::Enter, rune::Mods::default());
+        let pad = Some(PhysicalKeyCode::NumpadEnter);
+        let old = Keybinds {
+            push_to_talk: "NumpadEnter".into(),
+            ..Keybinds::default()
+        };
+        assert!(old.talks(&enter, pad, false), "it still only talks");
+        let Recorded::Shortcut(again) = record(&enter, pad, false) else {
+            panic!("Enter is a key");
+        };
+        let refused = old.with(Binding::Mute, again).parse().unwrap_err();
+        assert!(refused.to_string().contains("different"), "{refused}");
+        for (old, new) in [
+            ("Ctrl+IntlRo", "Ctrl+IntlBackslash"),
+            ("IntlYen", "Backslash"),
+        ] {
+            assert_eq!(Trigger::parse(old).unwrap(), Trigger::parse(new).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_key_no_hotkey_can_have_says_so() {
+        let key = pressed(Key::Text("x".into()), rune::Mods::default());
+        let lang = record(&key, Some(PhysicalKeyCode::Lang1), false);
+        #[cfg(windows)]
+        assert_eq!(lang, Recorded::Unusable);
+        #[cfg(not(windows))]
+        assert_ne!(lang, Recorded::Ignored);
+    }
+
+    /// AltGr+E types € on a German keyboard, and to Windows' hotkeys it is Ctrl+Alt+E. It was
+    /// recorded as a plain E.
+    #[cfg(windows)]
+    #[test]
+    fn alt_gr_is_recorded_as_the_ctrl_and_alt_windows_hears() {
+        let plain = rune::Mods::default();
+        let euro = pressed(Key::Text("€".into()), plain);
+        let recorded = record(&euro, Some(PhysicalKeyCode::F8), true);
+        assert_eq!(recorded, Recorded::Shortcut("Ctrl+Alt+F8".into()));
+        assert_eq!(
+            record_button(PointerButton::Back, plain, true),
+            Recorded::Shortcut("Ctrl+Alt+Mouse4".into()),
+        );
+        // With AltGr held, Escape is no way out but a key like any other.
+        let escape = pressed(Key::Escape, plain);
+        assert_eq!(
+            record(&escape, Some(PhysicalKeyCode::Escape), true),
+            Recorded::Shortcut("Ctrl+Alt+Escape".into()),
+        );
+        let keys = Keybinds {
+            push_to_talk: "Ctrl+Alt+F8".into(),
+            ..Keybinds::default()
+        };
+        assert!(keys.talks(&euro, Some(PhysicalKeyCode::F8), true));
+        assert!(!keys.talks(&euro, Some(PhysicalKeyCode::F8), false));
+    }
+
+    /// Presses every key whose meaning the layout decides, the way a keyboard does, and hears
+    /// each one as the shortcut recorded for it. All of them are taken as hotkeys first, so
+    /// nothing is typed anywhere, and it stops at the first that isn't heard.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "takes and presses most keys on this computer for about a second"]
+    fn every_key_sets_off_the_shortcut_recorded_for_it() {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, SendInput,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+
+        fn press(scan: u16, up: bool) {
+            // SAFETY: one zeroed keyboard event with its fields filled in.
+            unsafe {
+                let mut input: INPUT = std::mem::zeroed();
+                input.r#type = INPUT_KEYBOARD;
+                input.Anonymous.ki.wScan = scan;
+                input.Anonymous.ki.dwFlags =
+                    KEYEVENTF_SCANCODE | if up { KEYEVENTF_KEYUP } else { 0 };
+                assert_eq!(SendInput(1, &input, size_of::<INPUT>() as i32), 1);
+            }
+        }
+
+        let (sender, heard) = std::sync::mpsc::channel();
+        GlobalHotKeyEvent::set_event_handler(Some(move |event| {
+            let _ = sender.send(event);
+        }));
+        let manager = GlobalHotKeyManager::new().unwrap();
+        let keys: Vec<(u16, HotKey)> = (0x02..=0x56)
+            .filter_map(|scan| Some((scan, keyboard::key_with_scan_code(scan)?)))
+            .map(|(scan, key)| (scan, keyboard::name(key).parse().unwrap()))
+            .collect();
+        assert!(keys.len() > 40, "only {} keys", keys.len());
+        for (_, key) in &keys {
+            manager.register(*key).unwrap();
+        }
+        for (scan, key) in &keys {
+            press(*scan, false);
+            press(*scan, true);
+            let start = Instant::now();
+            let pressed = loop {
+                // SAFETY: reads and dispatches this thread's own messages, where hotkeys arrive.
+                unsafe {
+                    let mut message: MSG = std::mem::zeroed();
+                    while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&message);
+                    }
+                }
+                let mut presses = heard
+                    .try_iter()
+                    .filter(|event: &GlobalHotKeyEvent| event.state == HotKeyState::Pressed);
+                if let Some(event) = presses.next() {
+                    break Some(event.id);
+                }
+                if start.elapsed() > Duration::from_millis(300) {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(pressed, Some(key.id()), "{key} for scan code {scan:#x}");
+        }
     }
 
     #[test]
@@ -718,7 +931,7 @@ mod tests {
             (PointerButton::Back, plain, "Mouse4"),
             (PointerButton::Forward, shift, "Shift+Mouse5"),
         ] {
-            let recorded = record_button(button, mods);
+            let recorded = record_button(button, mods, false);
             assert_eq!(recorded, Recorded::Shortcut(shortcut.into()));
             let keys = Keybinds {
                 push_to_talk: shortcut.into(),
@@ -743,7 +956,7 @@ mod tests {
         }
         // The buttons that work the window stay out of it.
         for button in [PointerButton::Primary, PointerButton::Secondary] {
-            assert_eq!(record_button(button, plain), Recorded::Ignored);
+            assert_eq!(record_button(button, plain, false), Recorded::Ignored);
         }
         for broken in ["Mouse1", "Mouse6", "Nonsense+Mouse4", "+Mouse4"] {
             assert!(Trigger::parse(broken).is_err(), "{broken}");
