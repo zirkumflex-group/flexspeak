@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use crate::live::{Live, Pace, keep_looking};
 use crate::publish::{KEEP, mirror, prune};
+use crate::release::tag_key;
 
 /// Something that stops a run. The message is printed as is, so it says what happened.
 #[derive(Debug)]
@@ -78,7 +79,7 @@ pub fn log(message: &str) {
 const PACE: Pace = Pace {
     every: Duration::from_secs(120),
     apart: Duration::from_secs(10),
-    hurry: Duration::from_secs(60),
+    hurry: Duration::from_secs(5 * 60),
 };
 
 const USAGE: &str = "\
@@ -137,10 +138,32 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
     Ok(Some(parsed))
 }
 
-/// One look at GitHub: copies the latest release unless the last run did. `announce` gets its
-/// tag once the files are here, or couldn't be: the app then takes them from GitHub.
-fn run(args: &Args, agent: &ureq::Agent, announce: impl FnOnce(&str)) -> Result<(), Error> {
-    let tag = http::latest_tag(agent, &http::latest_url())?;
+/// The release to have: the latest, or the `named` one if that is newer and out. GitHub can go on
+/// calling the release before it the latest for some minutes.
+fn newer(
+    latest: String,
+    named: Option<&str>,
+    is_out: impl FnOnce(&str) -> Result<bool, Error>,
+) -> Result<String, Error> {
+    Ok(match named {
+        Some(named) if tag_key(named) > tag_key(&latest) && is_out(named)? => named.to_owned(),
+        _ => latest,
+    })
+}
+
+/// One look at GitHub: copies the latest release, or the one `named`, unless the last run did.
+/// `announce` gets its tag once the files are here, or couldn't be: the app then takes them from
+/// GitHub.
+fn run(
+    args: &Args,
+    agent: &ureq::Agent,
+    named: Option<&str>,
+    announce: impl FnOnce(&str),
+) -> Result<(), Error> {
+    let latest = http::latest_tag(agent, &http::latest_url())?;
+    let tag = newer(latest, named, |tag| {
+        http::is_out(agent, &http::checksums_url(tag))
+    })?;
     let done = args.state.join("latest.tag");
     let copied = if fs::read_to_string(&done).is_ok_and(|last| last == tag) {
         Ok(())
@@ -179,9 +202,9 @@ fn watch(args: &Args, agent: &ureq::Agent, address: SocketAddr) -> Result<(), Er
     let served = live.clone();
     thread::spawn(move || live::serve(&listener, &served));
     log(&format!("listening on {address}"));
-    keep_looking(&live, PACE, || {
+    keep_looking(&live, PACE, |named| {
         let mut latest = None;
-        let looked = run(args, agent, |tag| {
+        let looked = run(args, agent, named, |tag| {
             live.announce(tag);
             latest = Some(tag.to_owned());
         });
@@ -207,7 +230,7 @@ fn main() -> ExitCode {
     let agent = http::agent();
     let result = match args.live {
         Some(address) => watch(&args, &agent, address),
-        None => run(&args, &agent, |_| ()),
+        None => run(&args, &agent, None, |_| ()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -255,6 +278,19 @@ pub(crate) mod tests {
 
     fn parse(args: &[&str]) -> Result<Option<Args>, String> {
         parse_args(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn a_named_release_counts_when_it_is_newer_and_out() {
+        let tag = |number: u32| format!("v0.1.0-build.{number}");
+        let have = |named: Option<u32>, out: bool| {
+            newer(tag(9), named.map(tag).as_deref(), |_| Ok(out)).unwrap()
+        };
+        assert_eq!(have(None, true), tag(9));
+        assert_eq!(have(Some(10), true), tag(10));
+        assert_eq!(have(Some(10), false), tag(9), "not published yet");
+        assert_eq!(have(Some(8), true), tag(9), "an older one");
+        assert!(newer(tag(9), Some(&tag(10)), |_| Err(Error::new("offline"))).is_err());
     }
 
     #[test]
