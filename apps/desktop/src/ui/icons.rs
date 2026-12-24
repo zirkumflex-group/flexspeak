@@ -340,11 +340,6 @@ pub static TRASH: Icon = Icon {
     view: 24.0,
     body: r#"<path d="M10 11v6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M14 11v6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 6h18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
-pub static HAND: Icon = Icon {
-    name: "lucide-hand",
-    view: 24.0,
-    body: r#"<path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
 pub static INFO: Icon = Icon {
     name: "lucide-info",
     view: 24.0,
@@ -467,6 +462,42 @@ pub static CAN: Icon = Icon {
     name: "flexspeak-can",
     view: 24.0,
     body: r#"<path d="M8 2h8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 2 6 5.5v13L8 22h8l2-3.5v-13L16 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M6 8.5h12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 13.5c0-1 .9-1.5 2-1.5s2 .5 2 1.5-.9 1.5-2 1.5-2-.5-2-1.5Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+// Drawn here for menus, where a glyph is 14 points: on a grid of 14 with their straight lines on
+// the pixels, and with fewer and larger parts than Lucide's, which are made for 24 and run
+// together at that size.
+/// A pointing finger, for a poke.
+pub static POKE: Icon = Icon {
+    name: "flexspeak-poke",
+    view: 14.0,
+    body: r#"<path d="M4.75 8.4V2.75a1.25 1.25 0 0 1 2.5 0V6h2.5a2.5 2.5 0 0 1 2.5 2.5v0.75a3.25 3.25 0 0 1-3.25 3.25H7.6a3.25 3.25 0 0 1-2.6-1.3L2.4 8.75a1.15 1.15 0 0 1 1.75-1.5z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+/// A speaker with a cross you can still see at this size, and the same speaker sounding.
+pub static SPEAKER_X: Icon = Icon {
+    name: "flexspeak-speaker-x",
+    view: 14.0,
+    body: r#"<path d="M1.5 5.25h1.75L6.5 2.5v9L3.25 8.75H1.5z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 5l4 4" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M13 5l-4 4" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+pub static SPEAKER_ON: Icon = Icon {
+    name: "flexspeak-speaker-on",
+    view: 14.0,
+    body: r#"<path d="M1.5 5.25h1.75L6.5 2.5v9L3.25 8.75H1.5z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.9 5.1a2.7 2.7 0 0 1 0 3.8" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M10.9 3.1a5.5 5.5 0 0 1 0 7.8" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+pub static BARS: Icon = Icon {
+    name: "flexspeak-bars",
+    view: 14.0,
+    body: r#"<path d="M2.5 11.5V8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.5 11.5V2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M10.5 11.5V5.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+/// Into a channel, and out of it.
+pub static MOVE_IN: Icon = Icon {
+    name: "flexspeak-move-in",
+    view: 14.0,
+    body: r#"<path d="M1.5 6.5h6.25" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.25 4l2.5 2.5L5.25 9" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.5 1.5h2A1.5 1.5 0 0 1 12 3v7a1.5 1.5 0 0 1-1.5 1.5h-2" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+pub static MOVE_OUT: Icon = Icon {
+    name: "flexspeak-move-out",
+    view: 14.0,
+    body: r#"<path d="M6 6.5h6.25" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.75 4l2.5 2.5L9.75 9" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 1.5H3A1.5 1.5 0 0 0 1.5 3v7A1.5 1.5 0 0 0 3 11.5h2" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 pub static BAN: Icon = Icon {
     name: "lucide-ban",

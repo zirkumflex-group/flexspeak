@@ -299,9 +299,14 @@ pub const SCENES: &[Scene] = &[
     ("member-menu", member_menu),
     ("member-menu-auto-join", member_menu_auto_join),
     ("member-menu-restricted", member_menu_restricted),
+    ("member-menu-manage", member_menu_manage),
+    ("member-menu-light", member_menu_light),
+    ("member-menu-changed", member_menu_changed),
+    ("member-menu-self", member_menu_self),
     ("member-stats", member_stats),
     ("member-stats-loading", member_stats_loading),
     ("member-stats-flexspeak", member_stats_flexspeak),
+    ("member-stats-refused", member_stats_refused),
     ("member-groups", member_groups),
     ("member-groups-selection", member_groups_selection),
     ("member-channel-group", member_channel_group),
@@ -4872,6 +4877,37 @@ fn member_menu_restricted(s: &mut App) {
     s.ui.member_menu = Some((3, rune::PointerPress { x: 150.0, y: 220.0 }));
 }
 
+/// What the people who run a server do with someone, a step away from the menu itself.
+fn member_menu_manage(s: &mut App) {
+    member_menu(s);
+    s.ui.manage_menu = true;
+}
+
+/// The menu's quiet glyphs on a light palette.
+fn member_menu_light(s: &mut App) {
+    member_menu_manage(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// Someone muted, at a volume of their own and always watched: the menu says so.
+fn member_menu_changed(s: &mut App) {
+    member_menu_auto_join(s);
+    s.user_audio.insert(
+        "uid-2".into(),
+        settings::UserAudio {
+            volume_percent: 65,
+            muted: true,
+            ..settings::UserAudio::default()
+        },
+    );
+}
+
+/// The menu on your own name.
+fn member_menu_self(s: &mut App) {
+    connected(s);
+    s.ui.member_menu = Some((1, rune::PointerPress { x: 150.0, y: 90.0 }));
+}
+
 /// The member menu switched to its Stats page, with what the server said about them.
 fn member_stats(s: &mut App) {
     member_stats_loading(s);
@@ -4884,13 +4920,14 @@ fn member_stats(s: &mut App) {
                 online: Some(Duration::from_secs(2 * 3600 + 14 * 60)),
                 idle: Some(Duration::from_secs(12 * 60)),
                 first_seen: Some(1_710_403_200),
-                last_connected: Some(now - 20 * 3600),
+                last_connected: Some(now - (2 * 3600 + 14 * 60)),
                 connections: Some(1284),
                 version: Some("6.0.0-beta3".into()),
                 platform: Some("Windows".into()),
                 country: Some("de".into()),
                 month_down: Some(5_153_960_755),
                 month_up: Some(1_288_490_188),
+                complete: true,
             },
         ),
     );
@@ -4902,6 +4939,18 @@ fn member_stats_flexspeak(s: &mut App) {
     if let Some((_, stats)) = s.server_mut().member_stats.get_mut(&2) {
         stats.version = Some("Flexspeak build 412".into());
     }
+}
+
+/// The Stats page on a server that keeps it all to itself.
+fn member_stats_refused(s: &mut App) {
+    member_stats_loading(s);
+    let stats = client::MemberStats {
+        complete: true,
+        ..Default::default()
+    };
+    s.server_mut()
+        .member_stats
+        .insert(2, (Instant::now(), stats));
 }
 
 /// The Stats page before the server has answered.
@@ -4941,6 +4990,7 @@ fn member_groups(s: &mut App) {
         channel_group: Some(6),
     });
     s.ui.member_menu = Some((2, rune::PointerPress { x: 150.0, y: 200.0 }));
+    s.ui.manage_menu = true;
     s.ui.groups_menu = Some(super::GroupsMenu::Server);
 }
 
@@ -4953,6 +5003,7 @@ fn member_groups_guest(s: &mut App) {
         ..Default::default()
     });
     s.ui.member_menu = Some((3, rune::PointerPress { x: 150.0, y: 220.0 }));
+    s.ui.manage_menu = true;
     s.ui.groups_menu = Some(super::GroupsMenu::Server);
 }
 
@@ -4970,6 +5021,7 @@ fn member_groups_selection(s: &mut App) {
         ..Default::default()
     });
     s.ui.member_menu = Some((4, rune::PointerPress { x: 150.0, y: 240.0 }));
+    s.ui.manage_menu = true;
     s.ui.groups_menu = Some(super::GroupsMenu::Server);
 }
 
@@ -9066,7 +9118,7 @@ mod tests {
             .unwrap()
             .wanted
             .clear();
-        let row = "member-menu-item10-sub-item";
+        let row = "member-menu-server-groups-sub-item";
         click(&mut rt, &format!("{row}1"));
         settle(&mut rt);
         click(&mut rt, &format!("{row}4"));
@@ -9079,6 +9131,57 @@ mod tests {
             rt.state.server().group_edit.as_ref().unwrap().wanted,
             [(6, true), (9, true)].into()
         );
+    }
+
+    /// Kicking is two presses from the menu, and one that opened shuts the others.
+    #[test]
+    fn a_kick_is_reached_through_manage() {
+        let mut rt = runtime(member_menu, (900.0, 790.0));
+        settle(&mut rt);
+        assert!(rt.find("member-menu-kick-channel").is_none());
+        click(&mut rt, "member-menu-move");
+        settle(&mut rt);
+        assert!(rt.state.ui.move_menu);
+        click(&mut rt, "member-menu-manage");
+        settle(&mut rt);
+        assert!(rt.state.ui.manage_menu && !rt.state.ui.move_menu);
+        assert!(
+            rt.state.server().group_edit.is_some(),
+            "its groups are ready to be ticked"
+        );
+        // Lost with the connection for a moment, they are again once a list opens.
+        rt.state.server_mut().group_edit = None;
+        rt.invalidate();
+        settle(&mut rt);
+        click(&mut rt, "member-menu-server-groups");
+        settle(&mut rt);
+        assert!(rt.state.server().group_edit.is_some());
+        assert_eq!(
+            rt.state.ui.groups_menu,
+            Some(super::super::GroupsMenu::Server)
+        );
+        click(&mut rt, "member-menu-kick-channel");
+        settle(&mut rt);
+        let draft = rt.state.server().moderation.as_ref().expect("the dialog");
+        assert_eq!(draft.ids, [2]);
+        let ui = &rt.state.ui;
+        assert!(ui.member_menu.is_none() && !ui.manage_menu && ui.groups_menu.is_none());
+    }
+
+    /// The name stays where it is between the menu and its Stats page, and Back leads back.
+    #[test]
+    fn stats_open_in_the_menus_place() {
+        let mut rt = runtime(member_menu, (900.0, 790.0));
+        settle(&mut rt);
+        let (_, title) = rt.find("member-menu-title").expect("the name");
+        click(&mut rt, "member-menu-stats");
+        settle(&mut rt);
+        assert!(rt.state.ui.member_stats && rt.find("member-menu-mute").is_none());
+        let (_, back) = rt.find("member-menu-back").expect("the name, with Back");
+        assert_eq!(title, back);
+        click(&mut rt, "member-menu-back");
+        settle(&mut rt);
+        assert!(!rt.state.ui.member_stats && rt.find("member-menu-mute").is_some());
     }
 
     /// Crossing other rows on the way must not throw off where the drop lands.

@@ -566,7 +566,7 @@ fn poke(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, name: &str) {
                         t,
                         "send-poke",
                         "Poke",
-                        Some(&icons::HAND),
+                        Some(&icons::POKE),
                         Variant::Primary,
                         Some(Message::SubmitPoke),
                     )
@@ -701,7 +701,7 @@ fn poked(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, poke: &Poke) {
                     .radius(18.0)
                     .center()
                     .fill(t.accent.alpha(0.16))
-                    .child(rune::icon(&icons::HAND, 18.0).color(t.accent)),
+                    .child(rune::icon(&icons::POKE, 18.0).color(t.accent)),
             )
             .child(if poke.message.is_empty() {
                 text("No message")

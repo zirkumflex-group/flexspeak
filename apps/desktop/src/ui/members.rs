@@ -3,10 +3,12 @@
 //! onto a channel. The menu greys out poking and moving, and leaves out kicking and banning,
 //! when the server's permission hints rule them out; the server has the last word.
 
-use rune::{Drag, El, Phase, PointerPress, Tx, el, icon, row, text};
+use std::time::Duration;
+
+use rune::{Drag, El, Phase, PointerPress, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, MenuEntry, MenuItem, context_menu};
 
-use super::theme::{Theme, radius, ty};
+use super::theme::{Theme, radius, size, ty};
 use super::{GroupsMenu, MemberDrag, dispatch, icons};
 use crate::{App, GroupMark, Message, client};
 
@@ -49,12 +51,9 @@ pub fn interactive(s: &App, t: &Theme, member: &client::Member, row: El) -> El {
             if !s.server().selected_members.contains(&id) {
                 s.server_mut().selected_members.clear();
             }
-            s.ui.member_menu = Some((id, point));
-            s.ui.member_stats = false;
+            close(s);
             s.ui.channel_menu = None;
-            s.ui.move_menu = false;
-            s.ui.groups_menu = None;
-            s.server_mut().group_edit = None;
+            s.ui.member_menu = Some((id, point));
         })
         .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| {
             let at = super::drag_point(s, d);
@@ -162,8 +161,39 @@ fn close(s: &mut App) {
     s.ui.member_stats = false;
     s.ui.move_menu = false;
     s.ui.whisper_menu = false;
+    s.ui.manage_menu = false;
     s.ui.groups_menu = None;
     s.server_mut().group_edit = None;
+}
+
+/// How far the menu's words stand from its edge, as the kit's own rows do.
+const INSET: f32 = 12.0;
+
+/// The kit for this menu: what stands beside or under an entry's words (a volume, why it is
+/// greyed out) is there to be read, so it is `muted` where the kit has it `faint`.
+fn menu_kit(t: &Theme, k: &Kit) -> Kit {
+    let mut k = k.clone();
+    k.c.text_faint = t.muted;
+    k.ty.small = ty::SMALL;
+    k.ty.small_medium = ty::NUMERIC;
+    k
+}
+
+/// The glyph an entry is found by, quieter than its words, which say the rest.
+fn glyph(t: &Theme, of: &'static rune::Icon) -> El {
+    icon(of, 14.0).color(t.muted.alpha(0.8))
+}
+
+/// Who the menu is about, over what can be done with them. It stands where the Stats page has it.
+fn heading(t: &Theme, title: String) -> El {
+    row()
+        .key("member-menu-title")
+        .h(size::CONTROL)
+        .px(INSET)
+        .center_y()
+        // The menu itself has this name for a screen reader.
+        .a11y_hidden()
+        .child(text(title).font(ty::BODY_STRONG).color(t.text).truncate())
 }
 
 /// A group submenu's rows; ticking one applies it straight away and leaves the menu open.
@@ -225,7 +255,10 @@ fn channel_group_rows(s: &App, ids: &[u16]) -> Vec<MenuEntry> {
         .collect()
 }
 
-/// The member context menu: poke one person, or move, regroup, kick or ban everyone picked.
+/// The member context menu, about one person or everyone picked. What you do every day stands in
+/// it by what it is for: talking to them, how you hear and see them, then who and
+/// where they are. Their groups, kicking and banning wait in Manage, so the menu itself is short
+/// and has no red in it.
 pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let Some((id, point)) = s.ui.member_menu else {
         return;
@@ -241,85 +274,97 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     } else {
         member.name.clone()
     };
-    // Icons stay neutral, so red is left to kicking and banning; anything unavailable fades.
-    let tinted = |glyph: &'static rune::Icon, color: rune::Color, enabled: bool| {
-        icon(glyph, 14.0).color(if enabled { color } else { t.faint })
-    };
-    let neutral = |glyph: &'static rune::Icon, enabled: bool| tinted(glyph, t.muted, enabled);
+    let k = &menu_kit(t, k);
     if s.ui.member_stats && ids.len() == 1 {
         stats(s, t, k, layer, member, title, point);
         return;
     }
     let mut menu = context_menu("member-menu", el(), Some(point))
+        .label(title.clone())
         .min_width(200.0)
         .on_close(close)
-        .group_label(title);
+        .custom(heading(t, title))
+        .separator();
+    // An entry that is done once it is picked.
+    let pick = |item: MenuItem, message: Message| {
+        item.on_select_tx(move |s: &mut App, tx: &mut Tx| {
+            close(s);
+            dispatch(s, tx, message.clone());
+        })
+    };
     if ids.len() == 1 && !member.is_self {
-        menu = menu.item(
-            MenuItem::new("Message")
-                .lead(neutral(&icons::MESSAGE, true))
-                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                    close(s);
-                    dispatch(s, tx, Message::Chat(crate::chat::Action::Message(id)));
-                }),
-        );
         let denied = member.can_poke == Some(false);
         let mut poke = MenuItem::new("Poke…")
-            .lead(neutral(&icons::HAND, !denied))
-            .disabled(denied)
-            .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                close(s);
-                dispatch(s, tx, Message::OpenPoke(id));
-            });
+            .key("member-menu-poke")
+            .lead(glyph(t, &icons::POKE))
+            .disabled(denied);
         if denied {
             poke = poke.description("Not allowed by the server");
         }
-        menu = menu.item(poke);
-    }
-    if ids.len() == 1 && !member.is_self && !member.uid.is_empty() {
-        let audio = s.user_audio(&member.uid);
         menu = menu
-            .item(
-                MenuItem::new("Volume…")
-                    .lead(neutral(&icons::VOLUME_2, true))
-                    .shortcut(format!("{}%", audio.volume_percent))
-                    .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                        close(s);
-                        dispatch(s, tx, Message::OpenUserVolume(id));
-                    }),
-            )
-            .item(
-                MenuItem::new(if audio.muted { "Unmute" } else { "Mute" })
-                    .lead(if audio.muted {
-                        neutral(&icons::VOLUME_2, true)
-                    } else {
-                        neutral(&icons::VOLUME_OFF, true)
-                    })
-                    .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                        close(s);
-                        dispatch(s, tx, Message::ToggleUserMute(id));
-                    }),
-            )
-            .item(whisper_item(s, t, member))
-            .item(
-                MenuItem::new("Always Watch")
-                    .lead(neutral(&icons::MONITOR_PLAY, true))
-                    .checked(s.auto_watch.contains(&member.uid))
-                    .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                        close(s);
-                        dispatch(s, tx, Message::ToggleAutoWatch(id));
-                    }),
-            );
+            .item(pick(
+                MenuItem::new("Message")
+                    .key("member-menu-message")
+                    .lead(glyph(t, &icons::MESSAGE)),
+                Message::Chat(crate::chat::Action::Message(id)),
+            ))
+            .item(pick(poke, Message::OpenPoke(id)));
+        if !member.uid.is_empty() {
+            let audio = s.user_audio(&member.uid);
+            let mut volume = MenuItem::new("Volume…")
+                .key("member-menu-volume")
+                .lead(glyph(t, &icons::SPEAKER_ON));
+            if audio.volume_percent != 100 {
+                volume = volume.shortcut(format!("{}%", audio.volume_percent));
+            }
+            menu = menu
+                .item(whisper_item(s, t, member))
+                .separator()
+                .item(pick(
+                    MenuItem::new(if audio.muted { "Unmute" } else { "Mute" })
+                        .key("member-menu-mute")
+                        // One glyph for both, so it never looks like Volume's below it.
+                        .lead(glyph(t, &icons::SPEAKER_X)),
+                    Message::ToggleUserMute(id),
+                ))
+                .item(pick(volume, Message::OpenUserVolume(id)))
+                .item(pick(
+                    MenuItem::new("Always Watch")
+                        .key("member-menu-always")
+                        .lead(glyph(t, &icons::EYE))
+                        .checked(s.auto_watch.contains(&member.uid)),
+                    Message::ToggleAutoWatch(id),
+                ));
+        }
+        menu = menu.separator();
     }
     if ids.len() == 1 {
         menu = menu.item(
             MenuItem::new("Stats")
-                .lead(neutral(&icons::CHART_LINE, true))
+                .key("member-menu-stats")
+                .lead(glyph(t, &icons::BARS))
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                     dispatch(s, tx, Message::MemberStats(id));
                 }),
         );
     }
+    menu = menu
+        .item(move_item(s, t, member, &ids))
+        .item(manage_item(s, t, &ids));
+    if ids.len() > 1 {
+        menu = menu.separator().item(pick(
+            MenuItem::new("Clear Selection")
+                .key("member-menu-clear")
+                .lead(glyph(t, &icons::X)),
+            Message::ClearSelection,
+        ));
+    }
+    // A context menu anchors at its point; the trigger only receives focus back.
+    let _ = menu.build(k, layer);
+}
+
+/// Moving everyone picked to a channel, or joining one yourself.
+fn move_item(s: &App, t: &Theme, member: &client::Member, ids: &[u16]) -> MenuItem {
     let channels: Vec<MenuEntry> = s
         .server()
         .state
@@ -332,19 +377,20 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                     .all(|id| channel.members.iter().any(|member| member.id == *id))
         })
         .map(|channel| {
-            let ids = ids.clone();
+            let ids = ids.to_vec();
             let target = channel.id;
+            let kind = if channel.has_password {
+                &icons::LOCK
+            } else {
+                &icons::VOLUME
+            };
             MenuEntry::item(
                 MenuItem::new(format!(
                     "{}{}",
                     "    ".repeat(channel.depth.min(6)),
                     channel.name
                 ))
-                .lead(if channel.has_password {
-                    neutral(&icons::LOCK, true)
-                } else {
-                    neutral(&icons::VOLUME, true)
-                })
+                .lead(glyph(t, kind))
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                     close(s);
                     dispatch(s, tx, Message::MoveMembers(ids.clone(), target));
@@ -352,51 +398,64 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             )
         })
         .collect();
-    let movable = s.can_move(&ids) && !channels.is_empty();
-    let mut move_to = MenuItem::new(if member.is_self && ids.len() == 1 {
+    let allowed = s.can_move(ids);
+    let movable = allowed && !channels.is_empty();
+    let item = MenuItem::new(if member.is_self && ids.len() == 1 {
         "Join Channel"
     } else {
         "Move to Channel"
     })
-    .lead(neutral(&icons::MOVE, movable))
-    .disabled(!movable)
-    .on_select(|s: &mut App| {
-        s.ui.move_menu = !s.ui.move_menu;
-        s.ui.groups_menu = None;
-        s.ui.whisper_menu = false;
-    });
+    .key("member-menu-move")
+    .lead(glyph(t, &icons::MOVE_IN))
+    .disabled(!movable);
     if movable {
-        move_to = move_to.submenu(channels, s.ui.move_menu);
-    } else if !s.can_move(&ids) {
-        move_to = move_to.description("Not allowed by the server");
+        item.submenu(channels, s.ui.move_menu)
+            .on_submenu(|s: &mut App, open| s.ui.move_menu = open)
+    } else if !allowed {
+        item.description("Not allowed by the server")
+    } else {
+        item
     }
-    menu = menu.item(move_to);
-    menu = menu.separator();
-    for (label, which, rows) in [
+}
+
+/// What the people who run a server do with someone: their groups, kicking and banning.
+fn manage_item(s: &App, t: &Theme, ids: &[u16]) -> MenuItem {
+    let mut entries: Vec<MenuEntry> = [
         (
             "Server Groups",
+            "member-menu-server-groups",
+            &icons::SERVER,
             GroupsMenu::Server,
-            server_group_rows(s, &ids),
+            server_group_rows(s, ids),
         ),
         (
             "Channel Group",
+            "member-menu-channel-group",
+            &icons::HASH,
             GroupsMenu::Channel,
-            channel_group_rows(s, &ids),
+            channel_group_rows(s, ids),
         ),
-    ] {
-        let group_ids = ids.clone();
-        menu = menu.item(
+    ]
+    .into_iter()
+    .map(|(label, key, of, which, rows)| {
+        let ids = ids.to_vec();
+        MenuEntry::item(
             MenuItem::new(label)
-                .lead(neutral(&icons::SHIELD, true))
-                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                    s.ui.move_menu = false;
-                    s.ui.whisper_menu = false;
-                    s.ui.groups_menu = (s.ui.groups_menu != Some(which)).then_some(which);
-                    dispatch(s, tx, Message::OpenGroups(group_ids.clone()));
-                })
-                .submenu(group_entries(rows), s.ui.groups_menu == Some(which)),
-        );
-    }
+                .key(key)
+                .lead(glyph(t, of))
+                .submenu(group_entries(rows), s.ui.groups_menu == Some(which))
+                .on_submenu_tx(move |s: &mut App, open, tx: &mut Tx| {
+                    if open {
+                        s.ui.groups_menu = Some(which);
+                        // Manage asked already, unless the connection was away just then.
+                        dispatch(s, tx, Message::OpenGroups(ids.clone()));
+                    } else if s.ui.groups_menu == Some(which) {
+                        s.ui.groups_menu = None;
+                    }
+                }),
+        )
+    })
+    .collect();
     // Permission hints are per target, so everyone picked has to allow it.
     let allowed = |hint: fn(&client::Member) -> Option<bool>| {
         ids.iter().all(|id| {
@@ -404,54 +463,63 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 .is_some_and(|member| !member.is_self && hint(member) != Some(false))
         })
     };
-    let actions: [(&str, &'static rune::Icon, client::Moderation, bool); 3] = [
+    let actions = [
         (
             "Kick From Channel…",
-            &icons::USER_X,
+            "member-menu-kick-channel",
+            &icons::MOVE_OUT,
             client::Moderation::KickChannel,
             allowed(|member| member.can_kick_channel),
         ),
         (
             "Kick From Server…",
-            &icons::DISCONNECT,
+            "member-menu-kick-server",
+            &icons::USER_X,
             client::Moderation::KickServer,
             allowed(|member| member.can_kick_server),
         ),
         (
             "Ban…",
+            "member-menu-ban",
             &icons::BAN,
             client::Moderation::Ban(Some(super::modals::DEFAULT_BAN_SECONDS)),
             allowed(|member| member.can_ban),
         ),
     ];
-    for (label, glyph, action, _) in actions.into_iter().filter(|action| action.3) {
-        let ids = ids.clone();
-        menu = menu.item(
+    if actions.iter().any(|action| action.4) {
+        entries.push(MenuEntry::Separator);
+    }
+    for (label, key, of, action, _) in actions.into_iter().filter(|action| action.4) {
+        let ids = ids.to_vec();
+        entries.push(MenuEntry::item(
             MenuItem::new(label)
-                .lead(tinted(glyph, t.poor, true))
+                .key(key)
+                .lead(icon(of, 14.0).color(t.poor.alpha(0.75)))
                 .danger(true)
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                     close(s);
                     dispatch(s, tx, Message::OpenModeration(ids.clone(), action));
                 }),
-        );
+        ));
     }
-    if ids.len() > 1 {
-        menu = menu
-            .separator()
-            .item(
-                MenuItem::new("Clear Selection").on_select_tx(|s: &mut App, tx: &mut Tx| {
-                    close(s);
-                    dispatch(s, tx, Message::ClearSelection);
-                }),
-            );
-    }
-    // A context menu anchors at its point; the trigger only receives focus back.
-    let _ = menu.build(k, layer);
+    let ids = ids.to_vec();
+    MenuItem::new("Manage")
+        .key("member-menu-manage")
+        .lead(glyph(t, &icons::SHIELD))
+        .submenu(entries, s.ui.manage_menu)
+        .on_submenu_tx(move |s: &mut App, open, tx: &mut Tx| {
+            s.ui.manage_menu = open;
+            if open {
+                // Asks for the server's groups before either list of them opens.
+                dispatch(s, tx, Message::OpenGroups(ids.clone()));
+            } else {
+                s.ui.groups_menu = None;
+            }
+        })
 }
 
-/// The member menu's Stats page: how long they have been online and inactive, and what the
-/// server keeps about them, in place of the actions until Back.
+/// The member menu's Stats page, in place of the actions until Back: what the server says about
+/// them, as a table to read. Nothing in it but Back can be pressed or lights up.
 fn stats(
     s: &App,
     t: &Theme,
@@ -461,112 +529,185 @@ fn stats(
     title: String,
     point: PointerPress,
 ) {
-    let mut menu = context_menu("member-menu", el(), Some(point))
-        .min_width(260.0)
+    // Back is the page's only entry, and carries the name the menu is headed by.
+    let mut k = k.clone();
+    k.ty.ui_compact = ty::BODY_STRONG;
+    let menu = context_menu("member-menu", el(), Some(point))
+        .label(format!("Stats of {title}"))
+        .min_width(300.0)
         .on_close(close)
-        .group_label(title)
         .item(
-            MenuItem::new("Back")
+            MenuItem::new(title)
+                .key("member-menu-back")
+                .a11y_label("Back")
                 .lead(icon(&icons::ARROW_LEFT, 14.0).color(t.muted))
                 .on_select(|s: &mut App| s.ui.member_stats = false),
         )
         .separator();
-    let Some((at, stats)) = s.server().member_stats.get(&member.id) else {
-        menu = menu.group_label("Asking the server…");
-        let _ = menu.build(k, layer);
-        return;
+    let waiting = client::MemberStats::default();
+    // What counts up was true when the server answered and has kept counting since.
+    let (since, stats) = s
+        .server()
+        .member_stats
+        .get(&member.id)
+        .map_or((Duration::ZERO, &waiting), |(at, stats)| {
+            (at.elapsed(), stats)
+        });
+    let mut table = col()
+        .key("member-stats")
+        .role("description-list")
+        .items_stretch()
+        .py(4.0);
+    let mut empty = true;
+    for (index, facts) in facts(stats, since, chrono::Local::now())
+        .into_iter()
+        .filter(|facts| !facts.is_empty())
+        .enumerate()
+    {
+        empty = false;
+        let mut block = col().key(format!("block-{index}")).role("none");
+        if index > 0 {
+            block = block.pt(size::GAP);
+        }
+        for (label, value) in facts {
+            block = block.child(fact_row(t, label, value));
+        }
+        table = table.child(block);
+    }
+    if empty {
+        table = table.child(
+            row()
+                .h(FACT_ROW)
+                .px(INSET)
+                .center_y()
+                .child(text("The server didn't say").font(ty::BODY).color(t.muted)),
+        );
+    }
+    let _ = menu.custom(table).build(&k, layer);
+}
+
+/// A line of the Stats page, lower than a menu's, as nothing presses it.
+const FACT_ROW: f32 = 24.0;
+/// The column its labels stand in, so that the values start on one line close beside them.
+const FACT_LABEL: f32 = 72.0;
+
+/// One line of the Stats page: what it is, and what the server said or `None` until it has.
+type Fact = (&'static str, Option<String>);
+
+fn fact_row(t: &Theme, label: &'static str, value: Option<String>) -> El {
+    let value = match value {
+        Some(value) => text(value).color(t.text),
+        None => text("–").color(t.faint).a11y_hidden(),
     };
-    // Both were true when the server answered and have kept counting since.
-    let since = at.elapsed();
-    let now = chrono::Local::now();
-    let mut rows: Vec<(&'static str, Vec<StatRow>)> = vec![
-        ("This visit", Vec::new()),
-        ("History", Vec::new()),
-        ("Client", Vec::new()),
-    ];
-    if let Some(online) = stats.online {
-        rows[0]
-            .1
-            .push(("Online for", &icons::CLOCK, span(online + since)));
+    row()
+        .key(format!("fact-{label}"))
+        .role("none")
+        .h(FACT_ROW)
+        .px(INSET)
+        .gap(INSET)
+        .center_y()
+        .child(
+            el().role("term")
+                .w(FACT_LABEL)
+                .shrink_by(0.0)
+                .child(text(label).font(ty::BODY).color(t.muted)),
+        )
+        .child(el().role("definition").child(value.font(ty::BODY)))
+}
+
+/// What the Stats page says: about them, then about the client they use. The lines nearly
+/// everybody has are there while the answers come in, so none of them moves as it is read.
+fn facts(
+    stats: &client::MemberStats,
+    since: Duration,
+    now: chrono::DateTime<chrono::Local>,
+) -> [Vec<Fact>; 2] {
+    let mut them: Vec<Fact> = Vec::new();
+    let mut client: Vec<Fact> = Vec::new();
+    let known = |facts: &mut Vec<Fact>, label, value: Option<String>| {
+        if value.is_some() || !stats.complete {
+            facts.push((label, value));
+        }
+    };
+    let online = stats.online.map(|online| online + since);
+    known(&mut them, "Online", online.map(span));
+    known(
+        &mut them,
+        "Last active",
+        stats.idle.map(|idle| match idle + since {
+            idle if idle < ACTIVE => "Now".into(),
+            idle => format!("{} ago", span(idle)),
+        }),
+    );
+    known(
+        &mut them,
+        "Visits",
+        stats.connections.map(|count| {
+            let count = thousands(count);
+            match stats.first_seen {
+                Some(first) => format!("{count} since {}", day(first, now)),
+                None => count,
+            }
+        }),
+    );
+    // Servers count this visit as the last one, which only says again how long they are online.
+    // Until that is in, there is no telling which visit it is.
+    let this_visit = |at: i64| match online {
+        Some(online) => (now.timestamp() - at).abs_diff(online.as_secs() as i64) < SAME_VISIT,
+        None => !stats.complete,
+    };
+    if let Some(at) = stats.last_connected.filter(|at| !this_visit(*at)) {
+        them.push(("Last visit", Some(moment(at, now))));
     }
-    if let Some(idle) = stats.idle {
-        let idle = idle + since;
-        let value = if idle < ACTIVE {
-            "Active now".to_owned()
+    // TeamSpeak's own client gives a bare number; "3.?.?" is somebody else's.
+    let version = stats.version.as_deref().map(|version| {
+        if version.starts_with(|c: char| c.is_ascii_digit()) && !version.contains('?') {
+            format!("TeamSpeak {version}")
         } else {
-            let from = now - chrono::Duration::from_std(idle).unwrap_or_default();
-            format!("{} · since {}", span(idle), from.format("%H:%M"))
-        };
-        rows[0].1.push(("Inactive", &icons::MOON, value));
-    }
-    if let Some(at) = stats.first_seen {
-        rows[1]
-            .1
-            .push(("First seen", &icons::CALENDAR, day(at, now)));
-    }
-    if let Some(at) = stats.last_connected {
-        rows[1]
-            .1
-            .push(("Last visit", &icons::HISTORY, moment(at, now)));
-    }
-    if let Some(count) = stats.connections {
-        rows[1].1.push(("Visits", &icons::HASH, thousands(count)));
-    }
-    let client = [stats.version.as_deref(), stats.platform.as_deref()]
+            version.to_owned()
+        }
+    });
+    let app = [version.as_deref(), stats.platform.as_deref()]
         .into_iter()
         .flatten()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" · ");
-    if !client.is_empty() {
-        rows[2].1.push(("Version", &icons::MONITOR, client));
-    }
-    if let Some(country) = stats.country.as_deref().filter(|code| !code.is_empty()) {
-        rows[2]
-            .1
-            .push(("Country", &icons::GLOBE, country.to_uppercase()));
-    }
-    if let (Some(down), Some(up)) = (stats.month_down, stats.month_up) {
-        rows[2].1.push((
+    known(&mut client, "App", Some(app).filter(|app| !app.is_empty()));
+    known(
+        &mut client,
+        "Country",
+        stats
+            .country
+            .as_deref()
+            .filter(|code| !code.is_empty())
+            .map(str::to_uppercase),
+    );
+    if let (Some(down), Some(up)) = (stats.month_down, stats.month_up)
+        && down + up > 0
+    {
+        client.push((
             "This month",
-            &icons::DOWNLOAD,
-            format!(
+            Some(format!(
                 "↓ {}  ↑ {}",
                 crate::usage::format_bytes(down as f64),
                 crate::usage::format_bytes(up as f64)
-            ),
+            )),
         ));
     }
-    let mut first = true;
-    for (section, entries) in rows.into_iter().filter(|(_, entries)| !entries.is_empty()) {
-        if !first {
-            menu = menu.separator();
-        }
-        first = false;
-        menu = menu.group_label(section);
-        for (label, glyph, value) in entries {
-            menu = menu.item(
-                MenuItem::new(label)
-                    .lead(icon(glyph, 14.0).color(t.muted))
-                    .shortcut(value),
-            );
-        }
-    }
-    if first {
-        menu = menu.group_label("The server didn't say");
-    }
-    let _ = menu.build(k, layer);
+    [them, client]
 }
-
-/// One line of the Stats page: its label, icon and value.
-type StatRow = (&'static str, &'static rune::Icon, String);
 
 /// Inactive for less than this reads as active: the server counts from their last sound or
 /// click.
-const ACTIVE: std::time::Duration = std::time::Duration::from_secs(60);
+const ACTIVE: Duration = Duration::from_secs(60);
+
+/// How many seconds apart the start of this visit and the last one's may be and still be the same:
+/// one comes from this computer's clock, the other from the server's.
+const SAME_VISIT: u64 = 900;
 
 /// A length of time in its two largest units: "3 d 4 h", "2 h 14 min", "45 min".
-fn span(time: std::time::Duration) -> String {
+fn span(time: Duration) -> String {
     let minutes = time.as_secs() / 60;
     let (days, hours, minutes) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
     match (days, hours) {
@@ -627,7 +768,7 @@ fn whisper_item(s: &App, t: &Theme, member: &client::Member) -> MenuItem {
     let (id, uid, name) = (member.id, member.uid.clone(), member.name.clone());
     let mut entries = vec![MenuEntry::item(
         MenuItem::new("Whisper Now")
-            .lead(icon(&icons::WHISPER, 14.0).color(t.private))
+            .lead(glyph(t, &icons::WHISPER))
             .description("Until you press Stop")
             .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                 close(s);
@@ -649,7 +790,7 @@ fn whisper_item(s: &App, t: &Theme, member: &client::Member) -> MenuItem {
         }
         entries.push(MenuEntry::item(
             MenuItem::new(list.name.clone())
-                .lead(icon(&icons::PLUS, 14.0).color(t.muted))
+                .lead(glyph(t, &icons::USERS))
                 .checked(known)
                 .disabled(known)
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
@@ -669,7 +810,7 @@ fn whisper_item(s: &App, t: &Theme, member: &client::Member) -> MenuItem {
     entries.push(MenuEntry::Separator);
     entries.push(MenuEntry::item(
         MenuItem::new("New List…")
-            .lead(icon(&icons::PLUS, 14.0).color(t.muted))
+            .lead(glyph(t, &icons::PLUS))
             .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                 close(s);
                 dispatch(
@@ -684,14 +825,11 @@ fn whisper_item(s: &App, t: &Theme, member: &client::Member) -> MenuItem {
     ));
     let live = s.live();
     MenuItem::new("Whisper")
-        .lead(icon(&icons::WHISPER, 14.0).color(if live { t.muted } else { t.faint }))
+        .key("member-menu-whisper")
+        .lead(glyph(t, &icons::EAR))
         .disabled(!live)
-        .on_select(|s: &mut App| {
-            s.ui.whisper_menu = !s.ui.whisper_menu;
-            s.ui.move_menu = false;
-            s.ui.groups_menu = None;
-        })
         .submenu(entries, s.ui.whisper_menu)
+        .on_submenu(|s: &mut App, open| s.ui.whisper_menu = open)
 }
 
 /// The label that follows the pointer while members are dragged.
@@ -743,8 +881,73 @@ pub fn ghost(s: &App, t: &Theme, layer: &mut Vec<El>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{channel_in_path, moment, span, thousands};
+    use super::{channel_in_path, facts, moment, span, thousands};
+    use crate::client::MemberStats;
     use std::time::Duration;
+
+    /// The page says each thing once, and only what there is to say.
+    #[test]
+    fn stats_leave_out_what_says_nothing() {
+        let now = chrono::Local::now();
+        let at = now.timestamp();
+        let said = |stats: &MemberStats| {
+            facts(stats, Duration::ZERO, now)
+                .into_iter()
+                .flatten()
+                .map(|(label, value)| (label, value.unwrap_or_default()))
+                .collect::<Vec<_>>()
+        };
+        // Before an answer, the lines everybody has are there without a value.
+        let waiting = said(&MemberStats::default());
+        assert_eq!(
+            waiting.iter().map(|fact| fact.0).collect::<Vec<_>>(),
+            ["Online", "Last active", "Visits", "App", "Country"]
+        );
+        assert!(waiting.iter().all(|fact| fact.1.is_empty()));
+        // The history alone: when they connected would go again once their time online is in.
+        let mut stats = MemberStats {
+            last_connected: Some(at - 90),
+            connections: Some(1284),
+            version: Some("3.6.2".into()),
+            platform: Some("Linux".into()),
+            month_down: Some(0),
+            month_up: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(said(&stats).len(), 5);
+        stats.online = Some(Duration::from_secs(60));
+        stats.idle = Some(Duration::from_secs(5));
+        stats.complete = true;
+        assert_eq!(
+            said(&stats),
+            [
+                ("Online", "1 min".to_owned()),
+                ("Last active", "Now".to_owned()),
+                ("Visits", "1\u{202f}284".to_owned()),
+                ("App", "TeamSpeak 3.6.2 · Linux".to_owned()),
+            ]
+        );
+        // A server that means the visit before this one, and one that keeps the time online to
+        // itself, are both worth the line.
+        let last_visit =
+            |stats: &MemberStats| said(stats).iter().any(|fact| fact.0 == "Last visit");
+        stats.last_connected = Some(at - 86_400);
+        assert!(last_visit(&stats));
+        stats.last_connected = Some(at - 90);
+        assert!(!last_visit(&stats));
+        stats.online = None;
+        assert!(last_visit(&stats));
+        assert!(!said(&stats).iter().any(|fact| fact.0 == "Online"));
+        // What a client that doesn't say its version sends isn't TeamSpeak's.
+        stats.version = Some("3.?.?".into());
+        assert!(said(&stats).contains(&("App", "3.?.? · Linux".to_owned())));
+        // Refused both.
+        let refused = MemberStats {
+            complete: true,
+            ..Default::default()
+        };
+        assert!(said(&refused).is_empty());
+    }
 
     #[test]
     fn stats_read_in_words_people_use() {

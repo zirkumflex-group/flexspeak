@@ -2200,7 +2200,7 @@ fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         menu = menu.item(
             MenuItem::new("Whisper to Channel")
                 .key("channel-whisper")
-                .lead(icon(&icons::WHISPER, 14.0).color(t.muted))
+                .lead(icon(&icons::EAR, 14.0).color(t.muted))
                 .help("Only the people in it hear you, until you stop")
                 .disabled(!s.live())
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {

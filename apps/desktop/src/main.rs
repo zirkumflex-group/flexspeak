@@ -3022,6 +3022,7 @@ impl App {
         self.ui.channel_menu = None;
         self.ui.move_menu = false;
         self.ui.whisper_menu = false;
+        self.ui.manage_menu = false;
         self.ui.groups_menu = None;
         self.ui.drag = None;
         self.ui.tile_drag = None;
@@ -8615,6 +8616,8 @@ impl App {
             Message::MemberStats(id) => {
                 self.ui.member_stats = true;
                 self.ui.move_menu = false;
+                self.ui.whisper_menu = false;
+                self.ui.manage_menu = false;
                 self.ui.groups_menu = None;
                 // A client number can pass to someone else, so the page waits for fresh figures.
                 self.server_mut().member_stats.remove(&id);

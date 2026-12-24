@@ -298,7 +298,7 @@ fn badge(t: &Theme, session: &ServerSession) -> Option<El> {
             .radius(radius::PILL)
             .fill(t.accent)
             .border(2.0, t.canvas)
-            .child(icon(&icons::HAND, 11.0).color(t.on_accent));
+            .child(icon(&icons::POKE, 11.0).color(t.on_accent));
         if asked > 1 {
             let count = text(asked.min(99).to_string());
             mark = mark.child(count.font(ty::CAPTION).color(t.on_accent));
