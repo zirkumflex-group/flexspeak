@@ -1,24 +1,28 @@
 import SwiftUI
 
-/// Signing in to the collection server, in the page's place: a strip of four steps over one
+/// Signing in to the collection server, in the page's place: a strip of five steps over one
 /// card, each with a title, one line of explanation and a single default button.
 struct SignInView: View {
     @Environment(Monster.self) private var monster
     @State private var email = ""
     @State private var code = ""
+    @State private var username = ""
     @FocusState private var typing: Bool
 
-    private let steps = ["Email", "Code", "Passkey", "Identity"]
+    private let steps = ["Email", "Code", "Passkey", "Username", "Identity"]
 
     var body: some View {
         let gate = monster.gate ?? Gate(step: "email")
         ScrollView {
             VStack(spacing: 20) {
-                strip(current: steps.firstIndex { $0.lowercased() == gate.step } ?? 0)
+                if gate.asked != true {
+                    strip(current: steps.firstIndex { $0.lowercased() == gate.step } ?? 0)
+                }
                 VStack(alignment: .leading, spacing: 14) {
                     switch gate.step {
                     case "code": codeStep(gate)
                     case "passkey": passkeyStep(gate)
+                    case "username": usernameStep(gate)
                     case "identity": identityStep(gate)
                     default: emailStep
                     }
@@ -53,7 +57,7 @@ struct SignInView: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Step \(current + 1) of 4: \(steps[current])")
+        .accessibilityLabel("Step \(current + 1) of \(steps.count): \(steps[current])")
     }
 
     private func heading(_ title: String, _ detail: String) -> some View {
@@ -150,6 +154,20 @@ struct SignInView: View {
             primary("Open the Passkey Page", waiting: "Opening…") { monster.send(["type": "openPasskey"]) }
             Button("Cancel") { monster.send(["type": "cancelPasskey"]) }.font(.subheadline)
         }
+    }
+
+    @ViewBuilder
+    private func usernameStep(_ gate: Gate) -> some View {
+        heading(gate.asked == true ? "Change your username" : "Choose a username", "This is what others see on the leaderboard. Your email address stays private.")
+        field("Username", text: $username)
+            .accessibilityIdentifier("username")
+            .onAppear { username = monster.needsName ? "" : monster.username }
+        primary(gate.asked == true ? "Save" : "Continue", waiting: "Saving…") {
+            monster.send(["type": "saveName", "name": username])
+        }
+        Button(gate.asked == true ? "Cancel" : "Skip for Now") { monster.send(["type": "keepName"]) }
+            .font(.subheadline)
+            .disabled(monster.busy)
     }
 
     @ViewBuilder

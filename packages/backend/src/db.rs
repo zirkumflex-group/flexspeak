@@ -45,7 +45,9 @@ const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY,
     email TEXT NOT NULL UNIQUE,
+    -- What others see: 'User ' and the id until the person picks a username (`named`).
     name TEXT NOT NULL,
+    named INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     hidden INTEGER NOT NULL DEFAULT 0,
     imported INTEGER NOT NULL DEFAULT 0,
@@ -234,6 +236,34 @@ fn prepare(conn: &Connection) -> rusqlite::Result<()> {
     conn.busy_timeout(BUSY)?;
     conn.execute_batch(SCHEMA)?;
     add_uid6(conn)?;
+    add_named(conn)?;
+    Ok(())
+}
+
+/// Takes the email address out of the names in a database from when a new account was named
+/// after the part before the `@`: others saw it. Those accounts get a made-up name and are
+/// asked for a username; a name somebody changed stays.
+fn add_named(conn: &Connection) -> rusqlite::Result<()> {
+    let has_column = conn
+        .prepare("SELECT 1 FROM pragma_table_info('users') WHERE name = 'named'")?
+        .exists([])?;
+    if has_column {
+        return Ok(());
+    }
+    // Both or neither: with the column there, this never looks at the names again.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("ALTER TABLE users ADD COLUMN named INTEGER NOT NULL DEFAULT 0")?;
+    tx.execute("UPDATE users SET named = 1", [])?;
+    let renamed = tx.execute(
+        "UPDATE users SET name = 'User ' || id, named = 0
+         WHERE instr(name, '@') > 0
+            OR lower(name) = lower(substr(email, 1, min(instr(email, '@') - 1, 32)))",
+        [],
+    )?;
+    tx.commit()?;
+    if renamed > 0 {
+        tracing::info!("{renamed} accounts named after their email address got another name");
+    }
     Ok(())
 }
 
@@ -358,7 +388,7 @@ mod uid6_tests {
         {
             let conn = Connection::open(dir.path().join(FILE)).unwrap();
             conn.execute_batch(
-                "CREATE TABLE users (id INTEGER PRIMARY KEY);
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, name TEXT);
                  INSERT INTO users (id) VALUES (1);
                  CREATE TABLE identities (
                      uid TEXT PRIMARY KEY,
@@ -384,6 +414,65 @@ mod uid6_tests {
                 .unwrap();
             assert_eq!(uid6, crate::identity::uid6(key));
         }
+    }
+}
+
+#[cfg(test)]
+mod named_tests {
+    use super::*;
+
+    #[test]
+    fn names_made_from_an_email_address_go_and_chosen_ones_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "l".repeat(40);
+        {
+            let conn = Connection::open(dir.path().join(FILE)).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL)",
+            )
+            .unwrap();
+            for (email, name) in [
+                ("sam.miller@example.com", "sam.miller"),
+                ("kim@example.com", "Raider"),
+                (&format!("{long}@example.com"), &long[..32]),
+                ("ann@example.com", "ann@example.com"),
+            ] {
+                conn.execute(
+                    "INSERT INTO users (email, name) VALUES (?1, ?2)",
+                    [email, name],
+                )
+                .unwrap();
+            }
+        }
+        let names = |conn: &Connection| -> Vec<(String, bool)> {
+            conn.prepare("SELECT name, named FROM users ORDER BY id")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let conn = open(dir.path()).unwrap();
+        let expected = [
+            ("User 1".to_string(), false),
+            ("Raider".to_string(), true),
+            ("User 3".to_string(), false),
+            ("User 4".to_string(), false),
+        ];
+        assert_eq!(names(&conn), expected);
+        // Someone may well pick what their address starts with; that is theirs to do.
+        conn.execute("UPDATE users SET name = 'ann', named = 1 WHERE id = 4", [])
+            .unwrap();
+        drop(conn);
+        let conn = open(dir.path()).unwrap();
+        assert_eq!(names(&conn)[3], ("ann".to_string(), true));
+        // An account made after the move hasn't picked one either.
+        conn.execute(
+            "INSERT INTO users (email, name) VALUES ('new@example.com', '')",
+            [],
+        )
+        .unwrap();
+        assert!(!names(&conn)[4].1);
     }
 }
 

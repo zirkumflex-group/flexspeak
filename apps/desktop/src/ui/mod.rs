@@ -358,6 +358,7 @@ pub struct UiState {
     pub monster_search: TextEdit,
     pub monster_email: TextEdit,
     pub monster_login_code: TextEdit,
+    pub monster_name: TextEdit,
     /// Where dragging has left the large can on the Monster page.
     pub can_spin: can3d::Spin,
     /// The card the pointer is over there, by its key, whose can leans toward it.
@@ -542,6 +543,7 @@ impl Default for UiState {
             monster_search: TextEdit::new(""),
             monster_email: TextEdit::new(""),
             monster_login_code: TextEdit::new(""),
+            monster_name: TextEdit::new(""),
             can_spin: can3d::Spin::default(),
             can_hover: None,
             monster_album_search: TextEdit::new(""),

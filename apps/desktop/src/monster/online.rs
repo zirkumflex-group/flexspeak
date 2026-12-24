@@ -42,6 +42,8 @@ pub enum Effect {
     Leaderboard(Ranking),
     Person(i64),
     Hide(bool),
+    /// Take this username.
+    Name(String),
     /// Delete the account and everything in it.
     DeleteAccount,
     /// End this session on the server; the app has forgotten it already.
@@ -65,6 +67,7 @@ pub enum Answer {
     Leaderboard(Ranking, Result<api::Leaderboard, Problem>),
     Person(i64, Result<api::Collection, Problem>),
     Hidden(bool, Result<api::Me, Problem>),
+    Named(Result<api::Me, Problem>),
     Deleted(Result<(), Problem>),
 }
 
@@ -79,6 +82,11 @@ pub enum Action {
     PasskeySignIn,
     OpenPasskey,
     CancelPasskey,
+    /// Open the Name step, to pick another username.
+    Rename,
+    SaveName(String),
+    /// Leave the Name step without a change.
+    KeepName,
     /// Link the identity at this place in the Identity step's list.
     Link(usize),
     LinkAll,
@@ -330,6 +338,44 @@ impl Tracker {
                 }
                 Vec::new()
             }
+            Action::Rename => {
+                if self.session.is_none() || self.me.is_none() || self.gate.is_some() {
+                    return Vec::new();
+                }
+                self.gate = Some(Gate::Name { asked: true });
+                self.gate_problem = None;
+                Vec::new()
+            }
+            Action::SaveName(name) => {
+                if self.busy || !matches!(self.gate, Some(Gate::Name { .. })) {
+                    return Vec::new();
+                }
+                match api::username(&name) {
+                    // The one it has already.
+                    Ok(name)
+                        if (self.me.as_ref())
+                            .is_some_and(|me| !me.needs_name && me.name == name) =>
+                    {
+                        self.name_done();
+                        Vec::new()
+                    }
+                    Ok(name) => {
+                        self.busy = true;
+                        self.gate_problem = None;
+                        vec![Effect::Name(name.to_owned())]
+                    }
+                    Err(problem) => {
+                        self.gate_problem = Some(problem);
+                        Vec::new()
+                    }
+                }
+            }
+            Action::KeepName => {
+                if !self.busy {
+                    self.name_done();
+                }
+                Vec::new()
+            }
             Action::Link(n) => match &self.gate {
                 Some(Gate::Identity(found)) if !self.busy && n < found.len() => {
                     let uid = found[n].uid.clone();
@@ -384,6 +430,16 @@ impl Tracker {
                 vec![Effect::DeleteAccount]
             }
         }
+    }
+
+    /// Past the Name step: on to the identities while signing in, or back to the account.
+    fn name_done(&mut self) {
+        let Some(Gate::Name { asked }) = self.gate else {
+            return;
+        };
+        self.gate_problem = None;
+        self.gate = (!asked).then(|| Gate::Identity(Vec::new()));
+        self.refresh_identities();
     }
 
     fn leave_identities(&mut self) {
@@ -456,8 +512,12 @@ impl Tracker {
         self.session = Some(session.clone());
         self.hidden = me.hidden;
         let import = !me.imported && !self.local.is_empty();
+        self.gate = Some(if me.needs_name {
+            Gate::Name { asked: false }
+        } else {
+            Gate::Identity(Vec::new())
+        });
         self.me = Some(me);
-        self.gate = Some(Gate::Identity(Vec::new()));
         self.identity_untouched = true;
         self.identities_asked = false;
         self.linking_all = false;
@@ -872,6 +932,36 @@ impl Tracker {
                     }
                 }
             }
+            Answer::Named(result) => {
+                if !signed {
+                    return Vec::new();
+                }
+                let waiting = self.busy && matches!(self.gate, Some(Gate::Name { .. }));
+                if waiting {
+                    self.busy = false;
+                }
+                match result {
+                    Ok(me) => {
+                        self.me = Some(me);
+                        if waiting {
+                            self.name_done();
+                        }
+                        // Your row there has the old name.
+                        if self.section == Section::Leaderboard {
+                            self.people_loading = true;
+                            return vec![Effect::Leaderboard(self.ranking)];
+                        }
+                        Vec::new()
+                    }
+                    Err(problem) if signed_out(&problem) => self.ended(),
+                    Err(problem) => {
+                        if waiting {
+                            self.gate_problem = Some(problem.message);
+                        }
+                        Vec::new()
+                    }
+                }
+            }
             Answer::Hidden(hidden, result) => {
                 if !signed {
                     return Vec::new();
@@ -916,6 +1006,7 @@ mod tests {
         api::Me {
             id: 1,
             name: "sam".into(),
+            needs_name: false,
             email: "sam@example.com".into(),
             hidden: false,
             imported: true,
@@ -1112,6 +1203,85 @@ mod tests {
         ));
         assert!(!t.busy);
         assert_eq!(t.session, None);
+    }
+
+    #[test]
+    fn a_new_account_picks_a_username_before_the_identity_step() {
+        let mut t = online();
+        at_code(&mut t);
+        t.act(Action::CheckCode("123456".into()));
+        let new = api::Me {
+            name: "User 1".into(),
+            needs_name: true,
+            ..me()
+        };
+        t.answer(Answer::LoginFinished(Ok(api::LoginFinished::SignedIn {
+            session: "s1".into(),
+            me: new,
+        })));
+        t.found(vec![own()]);
+        assert_eq!(t.gate, Some(Gate::Name { asked: false }));
+        // An address isn't one, and isn't sent.
+        assert!(t.act(Action::SaveName("sam@example.com".into())).is_empty());
+        assert!(t.gate_problem.is_some());
+        assert_eq!(
+            t.act(Action::SaveName(" Sam ".into())),
+            [Effect::Name("Sam".into())]
+        );
+        assert!(
+            t.act(Action::SaveName("Sam".into())).is_empty(),
+            "one at a time"
+        );
+        t.act(Action::KeepName);
+        assert_eq!(
+            t.gate,
+            Some(Gate::Name { asked: false }),
+            "it is on its way"
+        );
+        t.answer(Answer::Named(Err(problem(problem::TAKEN))));
+        assert_eq!(t.gate_problem.as_deref(), Some("taken happened"));
+        assert_eq!(t.gate, Some(Gate::Name { asked: false }));
+        t.act(Action::SaveName("Sam M".into()));
+        t.answer(Answer::Named(Ok(api::Me {
+            name: "Sam M".into(),
+            ..me()
+        })));
+        assert_eq!(t.gate, Some(Gate::Identity(vec![own()])));
+        assert_eq!(t.gate_problem, None);
+        assert_eq!(t.me.unwrap().name, "Sam M");
+    }
+
+    #[test]
+    fn another_username_from_the_account() {
+        let mut t = signed_in();
+        t.section = Section::Leaderboard;
+        t.act(Action::Rename);
+        assert_eq!(t.gate, Some(Gate::Name { asked: true }));
+        t.act(Action::KeepName);
+        assert_eq!(t.gate, None);
+        t.act(Action::Rename);
+        assert!(
+            t.act(Action::SaveName("sam".into())).is_empty(),
+            "no change"
+        );
+        assert_eq!(t.gate, None);
+        t.act(Action::Rename);
+        t.act(Action::SaveName("Robin".into()));
+        let renamed = api::Me {
+            name: "Robin".into(),
+            ..me()
+        };
+        assert_eq!(
+            t.answer(Answer::Named(Ok(renamed))),
+            [Effect::Leaderboard(t.ranking)],
+            "your row has the old name"
+        );
+        assert_eq!(t.gate, None);
+        t.act(Action::Rename);
+        t.act(Action::SaveName("Kim".into()));
+        t.answer(Answer::Named(Err(problem(problem::SIGNED_OUT))));
+        assert_eq!(t.gate, Some(Gate::Email));
+        assert!(!t.busy);
     }
 
     #[test]

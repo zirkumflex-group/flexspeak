@@ -51,6 +51,14 @@
 //! 4. Later, `login/passkey` gives a ticket for the same page, which signs in with the
 //!    passkey alone: no email.
 //!
+//! # Usernames
+//!
+//! An account's [`Me::name`] is all that others see of it; its email address goes to nobody
+//! but the account itself. A new account is called `User` and its number, and says
+//! [`Me::needs_name`] until someone picks a username with `PATCH /v1/me`. No two accounts can
+//! have the same one, whatever its capitals: 409 `taken`. [`username`] is the rule for what
+//! can be one.
+//!
 //! # Keeping settings the same on every computer
 //!
 //! The server keeps one copy of an account's settings as JSON it never looks inside; only the
@@ -261,8 +269,14 @@ pub enum Polled {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Me {
     pub id: i64,
-    /// Shown on the leaderboard. Starts as the part of the email address before the `@`.
+    /// The username: what others see on the leaderboard and over the collection. Never made
+    /// from the email address.
     pub name: String,
+    /// Nobody picked the username yet, so `name` is one the server made up. Servers from
+    /// before it leave it out.
+    #[serde(default)]
+    pub needs_name: bool,
+    /// Only ever sent to the account itself.
     pub email: String,
     /// Off the leaderboard, and closed to everyone else.
     pub hidden: bool,
@@ -279,6 +293,23 @@ pub struct LinkedIdentity {
     pub source: String,
     /// Unix seconds.
     pub linked_at: i64,
+}
+
+/// The longest username, in characters.
+pub const USERNAME_CHARS: usize = 32;
+
+/// `typed` as a username, without the spaces around it, or why it can't be one.
+pub fn username(typed: &str) -> Result<&str, String> {
+    let name = typed.trim();
+    if name.is_empty() || name.chars().count() > USERNAME_CHARS {
+        Err(format!("A username is 1 to {USERNAME_CHARS} characters."))
+    } else if name.chars().any(char::is_control) {
+        Err("A username can't hold control characters.".into())
+    } else if name.contains('@') {
+        Err("A username can't hold an @, so nobody shows their email address.".into())
+    } else {
+        Ok(name)
+    }
 }
 
 /// Only the fields present change.

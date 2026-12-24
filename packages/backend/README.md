@@ -98,7 +98,7 @@ Everything is in `flexspeak.sqlite`:
 
 | Table | Holds |
 | --- | --- |
-| `users` | Email address, display name, when the account was made, whether it is hidden, whether local cans were imported, the account's secret roll key, its passkey user handle, and the last can number handed out. |
+| `users` | Email address, username (made up until the person picks one, never from the address) and whether it was picked, when the account was made, whether it is hidden, whether local cans were imported, the account's secret roll key, its passkey user handle, and the last can number handed out. |
 | `login_codes` | For each address with a pending code: the code's SHA-256 hash, when it runs out (10 minutes), and the tries left (5). |
 | `hits` | One row each time a rate-limited thing happens (a code sent to an address, a code or passkey sign-in asked for from a network address, a settings save by an account, a read or save of channel chat or room for a chat file asked for by an account, usage data sent or read by an account, runs in the problem reports sent from a network address), kept for an hour. |
 | `sessions` | The SHA-256 of each session token, whose it is, and when it runs out (30 days after it was last used). |

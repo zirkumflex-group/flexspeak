@@ -170,8 +170,10 @@ pub async fn options(
                 ("get", json, CeremonyState::Use(auth), Some("create"))
             }
             (TicketKind::Create, Some(user)) => {
+                // Only this person's own passkey list shows these. The address stands in for a
+                // username nobody picked yet.
                 let (email, name, handle): (String, String, String) = db.query_row(
-                    "SELECT email, name, handle FROM users WHERE id = ?1",
+                    "SELECT email, iif(named, name, email), handle FROM users WHERE id = ?1",
                     [user],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;

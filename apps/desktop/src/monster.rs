@@ -935,6 +935,11 @@ pub enum Gate {
         step: PasskeyStep,
         waiting: bool,
     },
+    /// Picking the username others see: while signing in to an account that has none yet, or
+    /// `asked` for from the account later.
+    Name {
+        asked: bool,
+    },
     /// The TeamSpeak identities found on this computer, offered for linking.
     Identity(Vec<FoundIdentity>),
 }
@@ -963,13 +968,14 @@ pub struct FoundIdentity {
 }
 
 impl Gate {
-    /// Its place among the four steps.
+    /// Its place among the five steps.
     pub fn step(&self) -> usize {
         match self {
             Self::Email => 0,
             Self::Code { .. } => 1,
             Self::Passkey { .. } => 2,
-            Self::Identity(_) => 3,
+            Self::Name { .. } => 3,
+            Self::Identity(_) => 4,
         }
     }
 }
@@ -2096,6 +2102,7 @@ mod tests {
         t.me = Some(api::Me {
             id: 1,
             name: "me".into(),
+            needs_name: false,
             email: "me@example.com".into(),
             hidden: false,
             imported: true,

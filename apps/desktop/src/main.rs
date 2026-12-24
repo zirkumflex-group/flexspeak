@@ -6033,6 +6033,20 @@ impl App {
         }
     }
 
+    /// Fills in the Name step as it opens: the username there is, or the nickname to start from.
+    /// Nothing is sent until it is saved.
+    fn offer_username(&mut self) {
+        if let (Some(monster::Gate::Name { .. }), Some(me)) = (&self.monster.gate, &self.monster.me)
+        {
+            let name = if me.needs_name {
+                self.nickname.trim()
+            } else {
+                &me.name
+            };
+            self.ui.monster_name.replace_text(name);
+        }
+    }
+
     /// Runs what the Monster page asked for. Tests run nothing and keep the list instead.
     fn monster_effects(&mut self, effects: Vec<monster::Effect>) -> Task {
         #[cfg(test)]
@@ -6151,6 +6165,17 @@ impl App {
                         .await
                 },
                 move |result| answer(Answer::Hidden(hidden, result)),
+            ),
+            Effect::Name(name) => Task::perform(
+                async move {
+                    server
+                        .update_me(&backend_api::UpdateMe {
+                            name: Some(name),
+                            ..Default::default()
+                        })
+                        .await
+                },
+                move |result| answer(Answer::Named(result)),
             ),
             // Nothing waits on it: the app has forgotten the session either way.
             Effect::SignOut(session) => Task::perform(
@@ -7261,9 +7286,17 @@ impl App {
             Message::Monster(action) => {
                 self.ui.monster.leave();
                 let entering = matches!(action, monster::Action::SendCode(_));
+                let renaming = matches!(action, monster::Action::Rename);
                 let effects = self.monster.act(action);
                 if entering && !effects.is_empty() {
                     self.ui.monster_login_code.replace_text("");
+                }
+                if renaming {
+                    self.offer_username();
+                    // The step is in Settings, wherever it was asked for.
+                    if self.settings_page != Some(SettingsPage::Account) {
+                        self.open_settings(SettingsPage::Account);
+                    }
                 }
                 return self.monster_effects(effects);
             }
@@ -7271,7 +7304,11 @@ impl App {
                 let added = matches!(answer, monster::Answer::Added(Ok(_)));
                 let deleted =
                     self.monster.deleting && matches!(answer, monster::Answer::Deleted(Ok(())));
+                let naming = matches!(self.monster.gate, Some(monster::Gate::Name { .. }));
                 let effects = self.monster.answer(answer);
+                if !naming {
+                    self.offer_username();
+                }
                 let task = self.monster_effects(effects);
                 if deleted {
                     if let Some(settings) = &self.settings_path {
@@ -18883,6 +18920,7 @@ mod tests {
         app.monster.me = Some(monster::api::Me {
             id: 1,
             name: "me".into(),
+            needs_name: false,
             email: "me@example.com".into(),
             hidden: false,
             imported: true,

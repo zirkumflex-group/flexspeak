@@ -357,7 +357,7 @@ fn needs_account(s: &App, t: &Theme) -> El {
 }
 
 /// The sign-in steps, as the strip above the form names them.
-const GATE_STEPS: [&str; 4] = ["Email", "Code", "Passkey", "Identity"];
+const GATE_STEPS: [&str; 5] = ["Email", "Code", "Passkey", "Username", "Identity"];
 
 /// The strip of steps: those done are ticked, the current one is filled.
 fn gate_steps(t: &Theme, current: usize) -> El {
@@ -445,8 +445,8 @@ fn wrong_code(tries_left: Option<u32>) -> String {
     }
 }
 
-/// Signing in, on Settings' Account page: an email code, then a passkey, then the TeamSpeak
-/// identity if the person wants it linked.
+/// Signing in, on Settings' Account page: an email code, then a passkey, then a username for a
+/// new account, then the TeamSpeak identity if the person wants it linked.
 /// `in_setup` when it is setup's last step, which says what an account is for itself.
 pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) -> El {
     let tracker = &s.monster;
@@ -629,6 +629,57 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
             }));
             form
         }
+        Gate::Name { asked } => {
+            let typed = s.ui.monster_name.text.clone();
+            let next = (!typed.trim().is_empty())
+                .then(|| act(Action::SaveName(typed)))
+                .flatten();
+            vec![
+                gate_mark(t, &icons::USER),
+                title(
+                    t,
+                    if *asked {
+                        "Change Your Username"
+                    } else {
+                        "Choose a Username"
+                    },
+                ),
+                muted(
+                    t,
+                    "This is what others see on the leaderboard. Your email address stays private.",
+                ),
+                field(
+                    k,
+                    &s.ui.monster_name,
+                    |s: &mut App| &mut s.ui.monster_name,
+                    "Username",
+                    Some(|_| Message::MonsterSignInTyped),
+                    next.clone().filter(|_| !busy),
+                ),
+                gate_buttons([
+                    button(
+                        t,
+                        "monster-save-name",
+                        match (busy, asked) {
+                            (true, _) => "Saving…",
+                            (false, true) => "Save",
+                            (false, false) => "Continue",
+                        },
+                        None,
+                        Variant::Primary,
+                        next.filter(|_| !busy),
+                    ),
+                    button(
+                        t,
+                        "monster-keep-name",
+                        if *asked { "Cancel" } else { "Skip for Now" },
+                        None,
+                        Variant::Ghost,
+                        act(Action::KeepName).filter(|_| !busy),
+                    ),
+                ]),
+            ]
+        }
         Gate::Identity(found) => {
             let mut list = well(t).key("monster-identities");
             if found.is_empty() {
@@ -765,7 +816,10 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
     let card = col().key("monster-sign-in").w_full().max_w(460.0);
     card.gap(20.0)
         // Opened from the page it stands alone; there is no sign-in to be a step of.
-        .children((!tracker.identities_asked).then(|| gate_steps(t, gate.step())))
+        .children(
+            (!tracker.identities_asked && *gate != Gate::Name { asked: true })
+                .then(|| gate_steps(t, gate.step())),
+        )
         .child(
             col()
                 .w_full()
@@ -782,6 +836,17 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 "Optional. Keeps your settings and caffeine tracking on every computer you use.",
             )
         }))
+}
+
+/// Enough of an email address to know it by, for a window others may be watching:
+/// `s•••@e•••.com`.
+pub(super) fn masked(email: &str) -> String {
+    let first = |part: &str| part.chars().next().map_or_else(String::new, String::from);
+    let Some((local, domain)) = email.split_once('@') else {
+        return String::new();
+    };
+    let end = domain.rsplit_once('.').map_or("", |(_, end)| end);
+    format!("{}•••@{}•••.{end}", first(local), first(domain))
 }
 
 /// The header's title for the part of the page on show.
