@@ -170,36 +170,11 @@ impl Sound {
         }
     }
 
-    /// The sound for this having been somebody you marked. Coming and going is told apart by who
-    /// it was; a kick, a ban or a lost connection stays what it is, since that says more.
-    pub fn by(self, standing: Option<Standing>) -> Self {
-        let Some(standing) = standing else {
-            return self;
-        };
-        match (self, standing) {
-            (
-                Self::PersonJoinedChannel
-                | Self::PersonConnected
-                | Self::PersonMovedIn
-                | Self::PersonKickedIntoChannel,
-                Standing::Friend,
-            ) => Self::FriendJoinedChannel,
-            (
-                Self::PersonJoinedChannel
-                | Self::PersonConnected
-                | Self::PersonMovedIn
-                | Self::PersonKickedIntoChannel,
-                Standing::Blocked,
-            ) => Self::BlockedJoinedChannel,
-            (
-                Self::PersonLeftChannel | Self::PersonDisconnected | Self::PersonMovedOut,
-                Standing::Friend,
-            ) => Self::FriendLeftChannel,
-            (
-                Self::PersonLeftChannel | Self::PersonDisconnected | Self::PersonMovedOut,
-                Standing::Blocked,
-            ) => Self::BlockedLeftChannel,
-            _ => self,
+    /// This having been done by somebody you marked, or by anyone else.
+    pub fn by(self, standing: Option<Standing>) -> Heard {
+        Heard {
+            sound: self,
+            by: standing,
         }
     }
 
@@ -483,7 +458,8 @@ impl Sound {
         Some(match self {
             // TeamSpeak has no file for these; its pack plays Flexspeak's sound.
             Self::ViewerJoined | Self::ViewerLeft => return None,
-            Self::WatchRequested | Self::PrivateMessage => return None,
+            Self::WatchRequested => return None,
+            Self::PrivateMessage => "chat_message_inbound.wav",
             Self::MicOff => "mic_muted.wav",
             Self::MicOn => "mic_activated.wav",
             Self::Deafened => "sound_muted.wav",
@@ -529,6 +505,97 @@ impl Sound {
     }
 }
 
+/// Something that happened, and whether somebody you marked did it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Heard {
+    pub sound: Sound,
+    pub by: Option<Standing>,
+}
+
+impl From<Sound> for Heard {
+    fn from(sound: Sound) -> Self {
+        sound.by(None)
+    }
+}
+
+impl Heard {
+    /// The sound in Settings this counts as, which is also what the packs without speech play.
+    /// Coming and going is told apart by who it was; a kick, a ban or a lost connection stays
+    /// what it is, since that says more.
+    pub fn listed(self) -> Sound {
+        let Some(standing) = self.by else {
+            return self.sound;
+        };
+        match (self.sound, standing) {
+            (
+                Sound::PersonJoinedChannel
+                | Sound::PersonConnected
+                | Sound::PersonMovedIn
+                | Sound::PersonKickedIntoChannel,
+                Standing::Friend,
+            ) => Sound::FriendJoinedChannel,
+            (
+                Sound::PersonJoinedChannel
+                | Sound::PersonConnected
+                | Sound::PersonMovedIn
+                | Sound::PersonKickedIntoChannel,
+                Standing::Blocked,
+            ) => Sound::BlockedJoinedChannel,
+            (
+                Sound::PersonLeftChannel | Sound::PersonDisconnected | Sound::PersonMovedOut,
+                Standing::Friend,
+            ) => Sound::FriendLeftChannel,
+            (
+                Sound::PersonLeftChannel | Sound::PersonDisconnected | Sound::PersonMovedOut,
+                Standing::Blocked,
+            ) => Sound::BlockedLeftChannel,
+            (sound, _) => sound,
+        }
+    }
+
+    /// Tells one sound from another, so that only the same one again counts as a repeat.
+    pub fn id(self) -> u16 {
+        let by = match self.by {
+            None => 0,
+            Some(Standing::Friend) => 1,
+            Some(Standing::Blocked) => 2,
+        };
+        self.sound as u16 | by << 8
+    }
+
+    /// TeamSpeak's files for this, the best one first. Its recordings say what happened, so
+    /// somebody you marked being moved is never the one for joining.
+    fn sources(self) -> Vec<Source> {
+        if let Some((stream, _)) = self.sound.stream_source() {
+            return stream
+                .file_name()
+                .map(|name| (name.into(), true))
+                .into_iter()
+                .collect();
+        }
+        let Some(name) = self.sound.file_name() else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        if let (Some(standing), Some(event)) = (self.by, name.strip_prefix("neutral_")) {
+            let who = match standing {
+                Standing::Friend => "friend",
+                Standing::Blocked => "blocked_user",
+            };
+            names.push(format!("{who}_{event}"));
+        }
+        // Without its own recording, coming and going plays Flexspeak's sound for who it was.
+        if self.listed() == self.sound {
+            names.push(name.into());
+        }
+        if self.sound == Sound::WhisperReceived {
+            // What TeamSpeak 3 calls it.
+            names.push("whisper_notify.wav".into());
+        }
+        names.into_iter().map(|name| (name, false)).collect()
+    }
+}
+
 /// One set of sounds, used for every event.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -570,8 +637,10 @@ impl Pack {
 /// The sound for an event from the chosen pack, before the volume. TeamSpeak's pack plays
 /// Flexspeak's sound for an event it has no file for, and for all of them while TeamSpeak isn't
 /// installed.
-pub fn samples(pack: Pack, sound: Sound, bank: &Bank) -> Vec<f32> {
-    let (mut samples, made_by) = match (pack, bank.get(sound)) {
+pub fn samples(pack: Pack, heard: impl Into<Heard>, bank: &Bank) -> Vec<f32> {
+    let heard = heard.into();
+    let sound = heard.listed();
+    let (mut samples, made_by) = match (pack, bank.get(heard)) {
         (Pack::TeamSpeak, Some(samples)) => (samples.to_vec(), Pack::TeamSpeak),
         (Pack::Soft, _) => (soft_samples(sound.soft()), Pack::Soft),
         _ => (cue_samples(sound.cue()), Pack::Flexspeak),
@@ -871,14 +940,7 @@ pub struct Bank {
 }
 
 /// A file, and whether it is raised for viewers. Some events share one, which is kept once.
-type Source = (&'static str, bool);
-
-fn source(sound: Sound) -> Option<Source> {
-    Some(match sound.stream_source() {
-        Some((stream, _)) => (stream.file_name()?, true),
-        None => (sound.file_name()?, false),
-    })
-}
+type Source = (String, bool);
 
 impl Bank {
     /// Empty when TeamSpeak isn't installed.
@@ -908,13 +970,17 @@ impl Bank {
     /// The sound, if its file can be read; a missing or unreadable one only loses that sound.
     /// Every sound comes out equally loud, and the viewer sounds are made from the stream
     /// sounds.
-    pub fn get(&self, sound: Sound) -> Option<Arc<[f32]>> {
-        let source = source(sound)?;
+    pub fn get(&self, heard: impl Into<Heard>) -> Option<Arc<[f32]>> {
+        let heard = heard.into();
+        (heard.sources().into_iter()).find_map(|source| self.read(heard.sound, source))
+    }
+
+    fn read(&self, sound: Sound, source: Source) -> Option<Arc<[f32]>> {
         let mut read = self.read.lock().unwrap();
         if let Some(samples) = read.get(&source) {
             return Some(samples.clone());
         }
-        let raw = (self.folders.iter()).find_map(|folder| read_wav(folder, source.0))?;
+        let raw = (self.folders.iter()).find_map(|folder| read_wav(folder, &source.0))?;
         let samples: Arc<[f32]> = match sound.stream_source() {
             Some((_, higher)) => settled(leveled(resampled(&raw, higher))),
             None => leveled(raw),
@@ -941,9 +1007,10 @@ impl Bank {
 
     #[cfg(test)]
     pub fn with(sound: Sound, samples: Vec<f32>) -> Self {
+        let source = Heard::from(sound).sources().remove(0);
         Self {
             folders: vec![PathBuf::new()],
-            read: Mutex::new(HashMap::from([(source(sound).unwrap(), samples.into())])),
+            read: Mutex::new(HashMap::from([(source, samples.into())])),
         }
     }
 }
@@ -1257,7 +1324,7 @@ mod tests {
     fn only_coming_and_going_sounds_different_for_people_you_marked() {
         use Standing::{Blocked, Friend};
         for sound in Sound::ALL {
-            assert_eq!(sound.by(None), sound);
+            assert_eq!(sound.by(None).listed(), sound);
         }
         for arrived in [
             Sound::PersonJoinedChannel,
@@ -1265,23 +1332,126 @@ mod tests {
             Sound::PersonMovedIn,
             Sound::PersonKickedIntoChannel,
         ] {
-            assert_eq!(arrived.by(Some(Friend)), Sound::FriendJoinedChannel);
-            assert_eq!(arrived.by(Some(Blocked)), Sound::BlockedJoinedChannel);
+            assert_eq!(
+                arrived.by(Some(Friend)).listed(),
+                Sound::FriendJoinedChannel
+            );
+            assert_eq!(
+                arrived.by(Some(Blocked)).listed(),
+                Sound::BlockedJoinedChannel
+            );
         }
         for left in [
             Sound::PersonLeftChannel,
             Sound::PersonDisconnected,
             Sound::PersonMovedOut,
         ] {
-            assert_eq!(left.by(Some(Friend)), Sound::FriendLeftChannel);
-            assert_eq!(left.by(Some(Blocked)), Sound::BlockedLeftChannel);
+            assert_eq!(left.by(Some(Friend)).listed(), Sound::FriendLeftChannel);
+            assert_eq!(left.by(Some(Blocked)).listed(), Sound::BlockedLeftChannel);
         }
         for other in [
             Sound::PersonBanned,
             Sound::PersonLostConnection,
             Sound::PersonRecordingStarted,
         ] {
-            assert_eq!(other.by(Some(Friend)), other);
+            assert_eq!(other.by(Some(Friend)).listed(), other);
+        }
+    }
+
+    #[test]
+    fn teamspeaks_recordings_say_what_happened_whoever_it_was() {
+        let names = |sound: Sound, by| -> Vec<String> {
+            (sound.by(by).sources().into_iter())
+                .map(|(name, _)| name)
+                .collect()
+        };
+        let friend = Some(Standing::Friend);
+        let blocked = Some(Standing::Blocked);
+        for (sound, event) in [
+            (Sound::PersonJoinedChannel, "switched_tocurrentchannel"),
+            (Sound::PersonLeftChannel, "switched_awayfromcurrentchannel"),
+            (Sound::PersonMovedIn, "moved_tocurrentchannel"),
+            (Sound::PersonMovedOut, "moved_awayfromcurrentchannel"),
+            (
+                Sound::PersonConnected,
+                "connection_connected_currentchannel",
+            ),
+            (
+                Sound::PersonDisconnected,
+                "connection_disconnected_currentchannel",
+            ),
+            (
+                Sound::PersonKickedIntoChannel,
+                "kicked_channel_tocurrentchannel",
+            ),
+        ] {
+            assert_eq!(names(sound, None), [format!("neutral_{event}.wav")]);
+            assert_eq!(names(sound, friend), [format!("friend_{event}.wav")]);
+            assert_eq!(names(sound, blocked), [format!("blocked_user_{event}.wav")]);
+        }
+        // These keep their own place in Settings, so without TeamSpeak 3 anyone's will do.
+        for (sound, event) in [
+            (
+                Sound::PersonLostConnection,
+                "connection_connectionlost_currentchannel",
+            ),
+            (
+                Sound::PersonKickedFromChannel,
+                "kicked_channel_awayfromcurrentchannel",
+            ),
+            (
+                Sound::PersonKickedFromServer,
+                "kicked_server_currentchannel",
+            ),
+            (Sound::PersonBanned, "banned_server_currentchannel"),
+        ] {
+            assert_eq!(names(sound, None), [format!("neutral_{event}.wav")]);
+            assert_eq!(
+                names(sound, friend),
+                [
+                    format!("friend_{event}.wav"),
+                    format!("neutral_{event}.wav")
+                ]
+            );
+        }
+        assert_eq!(names(Sound::Poke, friend), ["you_were_poked.wav"]);
+        assert_eq!(
+            names(Sound::WhisperReceived, None),
+            ["whisper_received.wav", "whisper_notify.wav"]
+        );
+        // One arriving as another is moved in is two sounds, not one repeated.
+        assert_ne!(
+            Sound::PersonMovedIn.by(friend).id(),
+            Sound::PersonJoinedChannel.by(friend).id()
+        );
+        assert_ne!(
+            Sound::PersonMovedIn.by(friend).id(),
+            Sound::PersonMovedIn.by(blocked).id()
+        );
+    }
+
+    /// Every recording the pack names is there, in the TeamSpeak installs of this computer.
+    #[test]
+    #[ignore = "needs TeamSpeak 3 and TeamSpeak 6 installed"]
+    fn the_installed_teamspeaks_have_every_recording() {
+        let bank = Bank::installed();
+        for sound in Sound::ALL {
+            for by in [None, Some(Standing::Friend), Some(Standing::Blocked)] {
+                let sources = sound.by(by).sources();
+                let Some(source) = sources.first() else {
+                    assert_eq!(sound, Sound::WatchRequested);
+                    continue;
+                };
+                // Nobody's recording is told apart by who it was.
+                if by.is_some() && source.0.contains("recording") {
+                    continue;
+                }
+                assert!(
+                    bank.read(sound, source.clone()).is_some(),
+                    "{sound:?} {by:?}: {}",
+                    source.0
+                );
+            }
         }
     }
 

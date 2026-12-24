@@ -498,6 +498,9 @@ pub enum StreamItem {
 	///
 	/// If a connection to the server was established this will contain an added event of a server.
 	BookEvents(Vec<events::Event>),
+	/// This client, whom the next [`BookEvents`](Self::BookEvents) add, was on the server already
+	/// and comes from a channel we aren't subscribed to. Someone connecting has the same reason.
+	CameFromChannel(ClientId),
 	/// All incoming messages that are not related to the book.
 	///
 	/// This contains messages like `ChannelListFinished` or `ClientChatComposing`.
@@ -2049,6 +2052,11 @@ impl ConnectedConnection {
 					});
 				}
 
+				if let InMessage::ClientEnterView(msg) = &msg {
+					for msg in msg.iter().filter(|msg| msg.source_channel_id.0 != 0) {
+						stream_items.push_back(Ok(StreamItem::CameFromChannel(msg.client_id)));
+					}
+				}
 				stream_items.push_back(Ok(StreamItem::BookEvents(events)));
 			}
 		}
