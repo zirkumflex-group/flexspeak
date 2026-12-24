@@ -28,6 +28,10 @@ pub struct Head {
     pub quiet: usize,
     /// One of those can be joined, or may be, for all the server says.
     pub joinable: bool,
+    /// Open unless closed by hand.
+    pub starts_open: bool,
+    /// It heads sections, which have headings of their own and may be closed themselves.
+    pub sections: bool,
 }
 
 /// How a channel is drawn.
@@ -72,6 +76,30 @@ pub enum Line {
         step: usize,
         gap: Gap,
     },
+    /// A heading over several sections, on a server whose tree Flexspeak knows (`lyl`).
+    Area {
+        /// Not a channel's. Its name is in [`Tree::names`].
+        id: u64,
+        head: Option<Head>,
+        gap: Gap,
+    },
+}
+
+/// What a line says instead of its channel's name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Shown {
+    pub name: String,
+    /// A few quiet words beside a heading.
+    pub note: String,
+}
+
+impl From<&str> for Shown {
+    fn from(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            note: String::new(),
+        }
+    }
 }
 
 /// How the tree was set by hand, by the channels' ids.
@@ -91,6 +119,8 @@ pub struct Tree {
     pub heads: HashMap<u64, Head>,
     /// Every label, also one with someone in all its channels right now.
     pub labels: Vec<u64>,
+    /// The lines that say something else than their channel's name, by its id.
+    pub names: HashMap<u64, Shown>,
 }
 
 /// Lays a tree out in its order: `current` is the channel you are in. Without `everyone` you see
@@ -115,13 +145,16 @@ pub fn of(channels: &[Channel], current: Option<u64>, set: Set, everyone: bool) 
                 open: false,
                 quiet: 0,
                 joinable: false,
+                starts_open: false,
+                sections: false,
             });
             head.quiet += 1;
             head.joinable |= channel.join_access.can_request();
         }
     });
     for (id, head) in &mut tree.heads {
-        head.open = set.open.contains(id) || (head.joinable && !set.closed.contains(id));
+        head.starts_open = head.joinable;
+        head.open = set.open.contains(id) || (head.starts_open && !set.closed.contains(id));
     }
     let mut lines = Vec::new();
     let mut parted = false;
@@ -170,7 +203,7 @@ pub fn of(channels: &[Channel], current: Option<u64>, set: Set, everyone: bool) 
             gap,
         });
     });
-    tree.lines = runs(channels, lines);
+    tree.lines = runs(channels, lines, |place| &channels[place].name);
     tree
 }
 
@@ -288,7 +321,12 @@ fn called((before, _, after): Cut) -> Option<String> {
 }
 
 /// Gives each run of empty channels one line, after those of the run that have people in them.
-fn runs(channels: &[Channel], lines: Vec<Line>) -> Vec<Line> {
+/// `name` is what a channel goes by there.
+pub(super) fn runs<'a>(
+    channels: &[Channel],
+    lines: Vec<Line>,
+    name: impl Fn(usize) -> &'a str,
+) -> Vec<Line> {
     // Alike but for the name: what a line of numbers says of one, it says of all.
     let kind = |place: usize| {
         let channel = &channels[place];
@@ -326,7 +364,7 @@ fn runs(channels: &[Channel], lines: Vec<Line>) -> Vec<Line> {
                     break;
                 };
                 let channel = &channels[place];
-                let same = cuts(&channel.name)
+                let same = cuts(name(place))
                     .into_iter()
                     .find(|(before, _, after)| (*before, *after) == (cut.0, cut.2));
                 let Some((_, number, _)) = same.filter(|_| {
@@ -357,7 +395,7 @@ fn runs(channels: &[Channel], lines: Vec<Line>) -> Vec<Line> {
                 place,
                 look: Look::Room | Look::Quiet,
                 ..
-            } => cuts(&channels[place].name)
+            } => cuts(name(place))
                 .into_iter()
                 .filter_map(|cut| {
                     let (empty, end) = run(cut);
@@ -499,6 +537,7 @@ mod tests {
                     let numbers: Vec<_> = numbers.iter().map(|(_, n)| n.as_str()).collect();
                     (*step, *gap, format!("{name}: {}", numbers.join(" ")))
                 }
+                Line::Area { .. } => unreachable!("only a tree Flexspeak knows has those"),
             };
             if gap == Gap::Section {
                 read.push(String::new());
@@ -588,7 +627,9 @@ mod tests {
             Head {
                 open: false,
                 quiet: 2,
-                joinable: true
+                joinable: true,
+                starts_open: true,
+                sections: false
             }
         );
     }

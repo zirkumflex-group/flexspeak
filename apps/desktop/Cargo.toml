@@ -49,7 +49,7 @@ getrandom = "0.4"
 flexspeak-api = { path = "../../packages/api" }
 flexspeak-fluid = { path = "fluid" }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Names the `log` crate's records by their own crate in the log file (src/diagnostics.rs).

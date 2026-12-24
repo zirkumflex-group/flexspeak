@@ -26,7 +26,7 @@ const EVERY: Duration = Duration::from_secs(1);
 
 /// Whether levels are logged at all; nothing is measured otherwise.
 pub fn on() -> bool {
-    tracing::enabled!(target: "flexspeak::voice", tracing::Level::DEBUG)
+    crate::diagnostics::debug_lines()
 }
 
 /// Loudness of the samples seen since it was last read.

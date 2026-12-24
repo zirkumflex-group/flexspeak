@@ -1,0 +1,234 @@
+854 [cspacer35]Team Büros
+  855 Projektleitung
+  857 Administator
+  858 Developer
+  860 Grafiker
+  859 Moderator
+  1319 Mapper
+  864 Meeting (Bitte nicht stören!)
+  863 Support-Besprechung | xx.xx.2026 xx:xx
+866 [cspacer34]Gesellschaftsräume
+  867 Aufenthaltsraum 1
+  868 Aufenthaltsraum 2
+  869 Aufenthaltsraum 3
+  1283 Aufenthaltsraum 4
+  871 Aufenthaltsraum 5
+  1297 Aufenthaltsraum 6
+  1755 Aufenthaltsraum 7
+  1337 Bereitschaft
+  872 Chillout - Lounge
+873 [*spacer9]___
+874 [cspacer36]Support Bereich
+  875 Supportbüro 1
+  876 Supportbüro 2
+  877 Supportbüro 3
+  878 Supportbüro 4
+  879 Supportbüro 5
+  880 Supportbüro 6
+  881 Supportbüro 7
+  1155 Supportbüro 8
+  1156 Supportbüro 9
+  1157 Supportbüro 10
+883 [cspacer37] Warten auf Support
+884 [cspacer40] Täglich von 12 - 24  Uhr
+  885 Wartebereich - Projektleitung
+  886 Wartebereich - Administrator
+  1284 Wartebereich - Teammitglied
+  1937 Wartebereich - Bewerbung
+  887 Wartebereich - Support (mit Video)
+  888 Wartebereich - Verifizierung
+  889 Nicht Erreicht
+  890 Abgeschlossen
+891 [cspacer14]
+892 [cspacer37]Diplomatiebereich
+  893 Diplo 1 - [2 User]
+  1200 Diplo 2 - [2 User]
+  894 Diplo 3 - [4 User]
+  895 Diplo 4 - [Unbegrenzte User]
+896 [*spacer2]___
+897 [cspacer0]Regeln
+898 [*spacer20] - -
+899 [cspacer38] Eingangshalle
+900 [*spacer14]___
+1312 [cspacer39a]Community - Management
+  1313* Community Repräsentanten
+  1144 Eingangshalle | bitte [Tag] vorm Namen
+  901 Community Besprechung
+902 [cspacer0]
+903 [cspacer39b]Eventbereich
+  904 Eventplaner
+  906 Eventraum Eingangshalle
+  907* Eventraum 1
+  908* Eventraum 2
+  909* Eventraum 3
+  1383* Eventraum 4
+  1649* Eventraum 5
+  1650* Eventraum 6
+910 [*spacer3]___
+911 [cspacer40]VIP Bereich
+  912 Lounge 1
+  913 Lounge 2
+  914 Lounge 3
+  1823 Lounge 4
+1733 [cspacer401]Streamer Bereich
+  1734 Streamer 1
+  1735 Streamer 2
+    1736 Wartebereich
+915 [*spacer99]___
+916 [cspacer40]Einwohner Bereich
+  856 Entspannung
+  917 Einwohner 1 [2 User]
+  918 Einwohner 2 [4 User]
+  919 Einwohner 3 [4 User]
+  920 Einwohner 4
+  921 Einwohner 5
+  922 Einwohner 6
+  923 Einwohner 7
+  924 Einwohner 8
+  925 Einwohner 9
+  926 Einwohner 10
+  927 Einwohner 11
+  928 Einwohner 12
+  929 Einwohner 13
+  930 Einwohner 14
+  931 Einwohner 15
+932 [*spacer4]___
+933 [cspacer41]Polizeileitung
+  1872 Polizei - Präsidentenbüro
+    1873 Wartebereich - Polizeipräsident
+  934 Polizei - Direktionsbüro
+    935 Wartebereich - Polizeidirektion
+  1203 Polizei - Ausbilderbüro 1
+  1712 Polizei - Ausbilderbüro 2
+  1714 Polizei - Ausbilderbüro 3
+    938 Wartebereich - Ausbilder
+  1713 Polizei - Personalbüro
+    1720 Wartebereich - Personaler
+  937 Polizei - Besprechungsraum
+  936 Polizei Besprechung So. - 15:00 Uhr
+  1436 Eventchannel
+1850 [cspacer34]Polizei Diplo
+  939 Polizei - Diplo 1 | max 2. Personen
+  1505 Polizei - Diplo 2 | max 4. Personen
+  1849 Polizei - Diplo 3 (Channelbesch. lesen)
+  940 Wartebereich Polizei Diplo
+    1498 Abgeschlossen
+941 [cspacer10]
+942 [cspacer42]Polizeistreifen - ALTIS
+  943 Leitstelle - Altis
+    945 Freie Streife I - Lima
+    946 Freie Streife II - Sierra
+    944 Freie Streife III - X-Ray
+    947 Streifengebiet I
+      948 Alpha
+      949 Bravo
+    950 Streifengebiet II
+      951 Charlie
+      952 Delta
+    953 Streifengebiet III
+      954 Echo
+      955 Foxtrot
+    956 Einsatzchannel
+      957 Golf (Staatsbankchannel/Asservatenk.)
+      1306 Hotel
+      1307 India
+    959 Dezernate
+      960 BKA
+      961 SEK
+      1311 MEK
+1255 [cspacer]Polizeibereich
+  1310 Polizeilounge
+    1188 Zocker Lounge
+    1187 Pief Café
+  963 Dienstpausenraum
+965 [cspacer43]Polizei Ausbildungsbereich
+  966 Ausbildung I
+  967 Ausbildung II
+  969 Wartebereich 4.OG
+975 [*spacer5]___
+976 [cspacer45]THW - Leitungsbereich
+  1846 THW - Präsidenten Suite 3.OG
+    1848 THW - Wartebereich | Leitung
+  1718 THW - Bundessprecherbüro | 2.OG
+  1592 THW - Ausbilder Empfangsbereich | 1.OG
+  1845 THW - Ausbilder Empfangsbereich | EG
+    1146 THW - Wartebereich | Ausbilder
+  980 THW - Personalmitarbeiterkeller | UG
+    1354 THW - Wartebereich | Personaler
+  981 THW - Gespräch | Nicht Stören!
+  982 THW - Teambesprechung |27.12.2026 20 Uhr
+  983 THW - Wartebereich Support
+  1567 THW - Support | Abgeschlossen
+985 [cspacer46]THW Einsatz
+  986 Einsatzleitung - ALTIS
+    987 Bodeneinheit
+      988 Alpha
+      989 Bravo
+      990 Charlie
+      991 Delta
+    992 Lufteinheit
+      993 Echo
+      994 Foxtrot
+      1272 Golf
+  1269 THW - Sandkasten
+  996 THW - Gamenight  [xx.xx.26 um xx:xx Uhr]
+  997 THW - Bereitschaftsraum
+  1268 THW - Dienstpausenraum
+999 [cspacer47]THW - Ausbildungsbereich
+  1000 THW - Ausbildung | 1
+  1001 THW - Ausbildung | 2
+  1122 THW - Ausbildung | 3
+  1590 THW - Ausbildungswartebereich
+1003 [cspacer48]THW - Bewerbungsbereich
+  1004 THW - Bewerbungsgesprächsraum | U1
+  1566 THW - Bewerbungsgesprächsraum | U2
+  1005 THW - Bewerbungswartebereich
+1006 [*spacer6]___
+1131 [cspacer]Fraktionen
+1024 [cspacer7]📷  Altis News Network 📷
+  1025 ╔ Foyer
+  1026* ╟ Leitungs-Büro
+  1027 ╟ Redaktion
+  1028 ╙ Pausenraum
+1132 [cspacer] Taxigesellschaft Altis
+  1133 ╔ Rezeption 🚖
+  1134 ╟ Taxifunk 🚁🚁🚁
+  1135 ╟Aufenthaltsraum
+  1491* ╟ Leitungs-Büro 📁
+  1136 ╙ Dienstpause 🛏
+1137 [*spacer15]___
+1105 [cspacer49]Gruppierungen
+1008 [cspacer51]- Legale -
+3001 [cspacer115]🌍[NLC]Northern Logistics🌍
+  3002 ╔-●☕️ Coffee corner 24/7☕️
+  3003* ╠-●🎅 Leader Talk🎅
+  3004 ╠-● 🚚 Fahrzeugbau 🚚
+  3005 ╠-●🚚🛠Konvoi🛠🚚
+  3006 ╠-● 🛠 Farming 🛠
+  3007 🎳🎯 AFK 🎯 🦄
+3008 [cspacer400][ACW] Altis Crafting Works
+  3009 🙋‍ Eingangsbereich
+  3010 💠Farming
+  3011 💠Kraftlos [AFK]
+3012 [cspacer426][SDP] Sunday Drivers
+  3013 Eingangsbereich / Bewerbungen
+  3014* Channel 1
+  3015* Channel 2
+  3016* Channel 3
+  3017* Ruheraum
+1030 [*spacer164] - -
+1031 [cspacer188]- Illegale -
+3018 [cspacer1233][BLK] Black Lake Crew
+  3019 Eingangshalle / Bewerbungen OFFEN
+  3020 ══Besprechungen══
+  3021 AFK
+3022 [cspacer1234][RRB]RedRiverBoys
+  3023 Methalle / Status: Geschlossen
+  3024 2
+  3025 3
+  3026 4
+1116 [*spacer7]___
+1117 [cspacer50]AFK Bereich
+  1118 Anderer TS
+  1119 Kurz weg
+  1120 Lange weg

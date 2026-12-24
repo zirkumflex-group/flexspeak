@@ -183,6 +183,8 @@ pub enum Command {
     Reconnect,
     /// Sends the tree again, after a setting that shapes it changed.
     Refresh,
+    /// Fetches these icons from the server, the first one first. Each comes as [`Event::Icon`].
+    Icons(Vec<u32>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,6 +425,8 @@ pub struct Group {
     pub name: String,
     /// Shown, but nobody can be added to or removed from it.
     pub fixed: bool,
+    /// The number of its icon, or 0.
+    pub icon: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -895,6 +899,8 @@ pub enum Event {
         server: String,
         lines: Vec<String>,
     },
+    /// An icon asked for ([`Command::Icons`]): its file, or nothing if the server has none.
+    Icon(u32, Option<Vec<u8>>),
     /// The server accepted a poke or move you asked for.
     Done(Source),
     Stopped(Option<(Source, String)>),
@@ -1355,6 +1361,7 @@ fn snapshot(connection: &Connection, hide_system: bool) -> Result<Snapshot> {
                 group.name.as_str(),
                 // Everyone without another group is in this one; the server won't change that.
                 group.id == state.server.default_server_group,
+                group.icon.0,
             ))
         })),
         channel_groups: sorted_groups(state.channel_groups.values().filter_map(|group| {
@@ -1363,20 +1370,22 @@ fn snapshot(connection: &Connection, hide_system: bool) -> Result<Snapshot> {
                 group.id.0,
                 group.name.as_str(),
                 false,
+                group.icon.0,
             ))
         })),
     })
 }
 
-fn sorted_groups<'a>(groups: impl Iterator<Item = (i32, u64, &'a str, bool)>) -> Vec<Group> {
+fn sorted_groups<'a>(groups: impl Iterator<Item = (i32, u64, &'a str, bool, u32)>) -> Vec<Group> {
     let mut groups: Vec<_> = groups.collect();
     groups.sort_unstable();
     groups
         .into_iter()
-        .map(|(_, id, name, fixed)| Group {
+        .map(|(_, id, name, fixed, icon)| Group {
             id,
             name: name.to_owned(),
             fixed,
+            icon,
         })
         .collect()
 }
@@ -1804,6 +1813,10 @@ async fn run_connection(
         let mut server_usage: Option<ServerUsage> = None;
         let mut pending_info: Option<(Ticket, ClientId, Option<ChannelId>, Instant)> = None;
         let mut channel_polls = ChannelPolls::default();
+        let mut layout = crate::server_layout::Recorder::default();
+        let mut icons = crate::icon_downloads::Downloads::default();
+        // Those the app waits for; the rest are for the log.
+        let mut icons_wanted: HashSet<u32> = HashSet::new();
         let mut last_info_check = Instant::now() - usage::REFRESH_INTERVAL;
         let mut pending_join: Option<(Ticket, u64, Instant)> = None;
         // The password that join came with, kept apart from it so nothing prints it.
@@ -1855,6 +1868,7 @@ async fn run_connection(
                 server_usage = None;
                 pending_info = None;
                 channel_polls = ChannelPolls::default();
+                icons.again();
                 pending_join = None;
                 join_password.clear();
                 watch.begin(crate::network::local_address(connection.get_server_address()));
@@ -1913,7 +1927,7 @@ async fn run_connection(
                     if !connected { continue; }
                     let state = connection.get_state()?;
                     // These only queue a packet: nothing the tree shows can have changed yet.
-                    let tree_unchanged = matches!(command, Command::Chat(..) | Command::Poke(..) | Command::RequestGroups | Command::MemberStats(_) | Command::Retune(_));
+                    let tree_unchanged = matches!(command, Command::Chat(..) | Command::Poke(..) | Command::RequestGroups | Command::MemberStats(_) | Command::Retune(_) | Command::Icons(_));
                     let resumed_in = match &command {
                         Command::ResumeSharing(channel, _) => Some(*channel),
                         _ => None,
@@ -1943,6 +1957,10 @@ async fn run_connection(
                         },
                         Command::RefreshStreams => streams.refresh(&mut connection),
                         Command::Refresh => {}
+                        Command::Icons(asked) => for icon in asked.into_iter().rev() {
+                            icons.want(icon, true);
+                            icons_wanted.insert(icon);
+                        },
                         Command::WatchStream(id) => {
                             if flow.borrow().cooling_down(Instant::now()) {
                                 let _ = events.try_send(Event::Warning { source: Source::Flood, detail: flow.borrow().flood_detail(Operation::StreamJoin, Instant::now()) });
@@ -2124,7 +2142,13 @@ async fn run_connection(
                         // Deliver membership first so new-channel samples cannot populate the old view.
                         // A batch of nothing but chat lines leaves the tree as it was.
                         if first_batch || !changes.iter().all(|change| matches!(change, BookEvent::Message { .. })) {
-                            let _ = events.try_send(Event::State(snapshot(&connection, hide_system.load(Ordering::Relaxed))?));
+                            let snapshot = snapshot(&connection, hide_system.load(Ordering::Relaxed))?;
+                            if crate::server_layout::wanted() {
+                                for icon in layout.record(state, &snapshot.channels) {
+                                    icons.want(icon, false);
+                                }
+                            }
+                            let _ = events.try_send(Event::State(snapshot));
                         }
                         for change in &changes {
                             if let BookEvent::Message { target, invoker, message } = change {
@@ -2284,6 +2308,14 @@ async fn run_connection(
                                     },
                                     Err(_) => {},
                                 }
+                            } else if icons.asked(ticket) {
+                                // Taken, the file itself is on its way.
+                                if reply.flooded {
+                                    icons.again();
+                                } else if let Err(error) = &reply.result && let Some(icon) = icons.refused() {
+                                    layout.missing(icon, &error.to_string());
+                                    if icons_wanted.remove(&icon) { let _ = events.try_send(Event::Icon(icon, None)); }
+                                }
                             } else if streams.message_result(&mut connection, ticket, &reply.result) {
                             } else if pending_rename == Some(ticket) {
                                 // Refused, the lost connection still holds it.
@@ -2339,6 +2371,30 @@ async fn run_connection(
                     },
                     StreamItem::AudioChange(_) => { let _ = events.try_send(Event::State(snapshot(&connection, hide_system.load(Ordering::Relaxed))?)); },
                     StreamItem::StreamCommand { name, content } => streams.notification(&mut connection, &name, &content),
+                    StreamItem::FileDownload(handle, file) => if let Some((icon, request)) = icons.answered(handle) {
+                        if flow.borrow_mut().answered(request, Instant::now()) { let _ = events.try_send(Event::Recovered(Source::Flood)); }
+                        let keep = layout.keep(connection.get_state()?, icon);
+                        let events = icons_wanted.remove(&icon).then(|| events.clone());
+                        // Beside the connection, which carries your voice.
+                        tokio::spawn(async move {
+                            let read = crate::icon_downloads::read(file).await;
+                            if let Err(error) = &read {
+                                tracing::debug!(target: "flexspeak::connection", icon, %error, "icon not read");
+                            }
+                            let bytes = read.ok();
+                            if let (Some(folder), Some(bytes)) = (keep, bytes.clone()) {
+                                tokio::task::spawn_blocking(move || crate::server_layout::save(&folder, icon, &bytes));
+                            }
+                            if let Some(events) = events {
+                                let _ = events.send(Event::Icon(icon, bytes)).await;
+                            }
+                        });
+                    },
+                    StreamItem::FiletransferFailed(handle, error) => if let Some((icon, request)) = icons.answered(handle) {
+                        if flow.borrow_mut().answered(request, Instant::now()) { let _ = events.try_send(Event::Recovered(Source::Flood)); }
+                        layout.missing(icon, &error.to_string());
+                        if icons_wanted.remove(&icon) { let _ = events.try_send(Event::Icon(icon, None)); }
+                    },
                     _ => {},
                 },
                 Step::Network(Some(Err(error))) => {
@@ -2449,6 +2505,12 @@ async fn run_connection(
                                 rename = Some((now + Duration::from_secs(10), left - 1));
                             }
                         }
+                        // Debug logging was switched off: what is left to fetch for it isn't needed.
+                        if !crate::server_layout::wanted() && layout.stop() { icons.only(&icons_wanted); }
+                        if connected && let Some(icon) = icons.tick(&mut flow.borrow_mut(), now) {
+                            layout.missing(icon, "the server did not offer it");
+                            if icons_wanted.remove(&icon) { let _ = events.try_send(Event::Icon(icon, None)); }
+                        }
                         if connected && controls.needs_send(now) {
                             let desired = controls.desired;
                             let command = connection.get_state()?.client_update().set_input_muted(desired.muted).set_output_muted(desired.deafened);
@@ -2484,6 +2546,10 @@ async fn run_connection(
                             last_usage = now;
                         }
                         // One request per second at most, shared by ourselves and current-channel peers.
+                        if let Some((ticket, _, _, at)) = &mut pending_info && flow.borrow().queued(*ticket) {
+                            // Not sent yet, it can't be late: an icon goes first, or the server wants a pause.
+                            *at = now;
+                        }
                         if pending_info.is_some_and(|(_, _, _, at)| now.duration_since(at) > Duration::from_secs(10)) {
                             let (ticket, id, channel, _) = pending_info.take().unwrap();
                             flow.borrow_mut().cancel(ticket);
