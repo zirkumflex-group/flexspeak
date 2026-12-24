@@ -202,7 +202,7 @@ fn microphone_on(s: &App, t: &Theme) -> Option<El> {
 
 /// You talked while muted.
 fn muted_talk(s: &App, t: &Theme) -> Option<El> {
-    s.ui.muted_talk.filter(|_| !s.mute_key().1)?;
+    s.ui.muted_talk.filter(|_| s.muted_everywhere())?;
     let title = "You're muted";
     Some(
         card(t, "notice-muted-talk", title)
@@ -234,7 +234,7 @@ fn muted_talk(s: &App, t: &Theme) -> Option<El> {
                         "Unmute",
                         Some(&icons::MIC),
                         Variant::Primary,
-                        Some(Message::MuteKey),
+                        Some(Message::Mute),
                     )),
             ),
     )

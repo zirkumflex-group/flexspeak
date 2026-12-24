@@ -1063,9 +1063,8 @@ fn selection_bar(s: &App, t: &Theme) -> Option<El> {
 /// What is yours, at the very foot of the sidebar: going live or what you share, your
 /// microphone, your sound and the way out, then your microphone's level.
 fn voice_controls(s: &App, t: &Theme, k: &Kit) -> El {
-    // They show the server on screen and always change it. With several servers, muting and
-    // deafening go for all of them; the marks on the rail switch one.
-    let enabled = !s.switchable().is_empty();
+    // All three are about the server on screen alone, as its mark on the rail is.
+    let enabled = s.voice_server().is_some();
     let mut controls = row().w_full().gap(6.0).center_y();
     for (key, glyph, label, message) in [
         (
@@ -1204,12 +1203,12 @@ pub(super) fn sound_glyph(s: &App, t: &Theme) -> El {
 
 /// The microphone button's tooltip: why it is on or off, what a click does with its global
 /// key, and how you talk in push-to-talk or voice activation. With several servers it names
-/// those that hear you, and those a click opens again.
+/// those that hear you, and the one a click is about.
 pub(super) fn microphone_help(s: &App) -> String {
     let session = s.server();
-    let (servers, mutes) = s.mute_button();
-    let (state, action) = if s.switchable().len() > 1 {
-        let heard = s.switchable().into_iter().filter(|s| s.hears_you());
+    let servers = s.switchable();
+    let (state, what, there) = if servers.len() > 1 {
+        let heard = servers.iter().filter(|session| session.hears_you());
         let heard: Vec<_> = heard.map(|session| session.id).collect();
         let blocked = format!("Your channel on {} doesn't let you talk", session.title());
         (
@@ -1219,16 +1218,8 @@ pub(super) fn microphone_help(s: &App) -> String {
                 (false, true) => "Nobody hears you".to_owned(),
                 (false, false) => format!("Heard on {}", s.named(&heard)),
             },
-            if mutes && s.mute_here().is_some() {
-                format!(
-                    "Mute on {} · it stays off there while you're deafened",
-                    session.title()
-                )
-            } else if mutes {
-                "Mute everywhere".to_owned()
-            } else {
-                format!("Unmute on {}", s.named(&servers))
-            },
+            format!("on {}", session.title()),
+            " there",
         )
     } else {
         (
@@ -1237,24 +1228,20 @@ pub(super) fn microphone_help(s: &App) -> String {
             } else {
                 format!("Microphone: {}", s.microphone_status())
             },
-            // Deafening keeps the microphone off, but the button still changes your own mute,
-            // which is what you get back once you undeafen.
-            if session.muted {
-                "Unmute microphone"
-            } else if session.deafened && !session.state.silenced {
-                "Mute microphone · it stays off while you're deafened"
-            } else {
-                "Mute microphone"
-            }
-            .to_owned(),
+            "microphone".to_owned(),
+            "",
         )
     };
-    // The key is named only where it does the same.
-    let action = if s.mute_key() == (servers, mutes) {
-        with_key(action, &s.keybinds.toggle_mute)
+    // Deafening keeps the microphone off, but the button still changes your own mute, which is
+    // what you get back once you undeafen.
+    let action = if session.muted {
+        format!("Unmute {what}")
+    } else if session.deafened && !session.state.silenced {
+        format!("Mute {what} · it stays off{there} while you're deafened")
     } else {
-        action
+        format!("Mute {what}")
     };
+    let action = with_key(action, &s.keybinds.toggle_mute);
     let mut help = format!("{state}\n{action}");
     match s.transmission.mode {
         crate::transmission::Mode::PushToTalk => {
@@ -1279,18 +1266,16 @@ Voice activation",
 
 /// The sound button's tooltip: what a click does, with its global key.
 pub(super) fn deafen_help(s: &App) -> String {
-    let (servers, deafens) = s.deafen_button();
-    let action = match (s.switchable().len() > 1, deafens) {
-        (false, _) if s.server().deafened => "Undeafen".to_owned(),
-        (false, _) => "Deafen".to_owned(),
-        (true, true) => "Deafen everywhere".to_owned(),
-        (true, false) => format!("Undeafen on {}", s.named(&servers)),
-    };
-    if s.deafen_key() == (servers, deafens) {
-        with_key(action, &s.keybinds.toggle_deafen)
+    let session = s.server();
+    let mut action = if session.deafened {
+        "Undeafen".to_owned()
     } else {
-        action
+        "Deafen".to_owned()
+    };
+    if s.switchable().len() > 1 {
+        action.push_str(&format!(" on {}", session.title()));
     }
+    with_key(action, &s.keybinds.toggle_deafen)
 }
 
 /// A control's help with the global key bound to it, as "Settings · Ctrl+," reads.

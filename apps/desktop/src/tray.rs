@@ -3,8 +3,8 @@
 //! microphone while muted and struck headphones while deafened, or the app's badge while no
 //! server is connected. It stands for every server you are on: the ring shows as long as one of
 //! them can hear you. A dot on it says that messages for you came in while the window was away,
-//! on whichever server. A click brings the window forward; the menu mutes and deafens on every
-//! server, disconnects the one on screen, shows or quits.
+//! on whichever server. A click brings the window forward; the menu mutes and deafens on the
+//! server on screen, disconnects it, shows or quits.
 //!
 //! Windows uses Rune's own tray. macOS stays on the `tray-icon` crate: Rune's tray opens its
 //! menu on a secondary click there, where a menu bar item opens on any click. Linux has none
@@ -61,9 +61,10 @@ pub struct Status {
     pub state: State,
     /// The servers that hear you, or all you are on while none does; empty while there is none.
     pub server: String,
-    /// The server on screen, which Disconnect leaves, where there are others.
-    pub leaves: Option<String>,
-    /// On every server, as the items switch them all.
+    /// The server on screen, which the menu's items are about, where there are others.
+    pub shown: Option<String>,
+    /// Whether its microphone and sound can be switched yet, and how they are.
+    pub switchable: bool,
     pub muted: bool,
     pub deafened: bool,
     /// Messages for you that came since the window was last in front.
@@ -91,16 +92,26 @@ impl Status {
         text
     }
 
-    /// The menu's item that leaves a server. It says which where there are several.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn disconnect(&self) -> String {
-        match &self.leaves {
+    /// What the menu's first items say: mute, deafen and disconnect. They name the server they
+    /// are about where there are several.
+    fn labels(&self) -> [String; 3] {
+        let about = |does: &str, joint: &str| match &self.shown {
             Some(server) => {
                 let server: String = server.chars().take(40).collect();
-                format!("Disconnect From {server}")
+                format!("{does} {joint} {server}")
             }
-            None => "Disconnect".into(),
-        }
+            None => does.to_owned(),
+        };
+        [
+            about("Mute Microphone", "on"),
+            about("Deafen", "on"),
+            about("Disconnect", "From"),
+        ]
+    }
+
+    /// Whether the menu can mute and deafen.
+    fn switches(&self) -> bool {
+        self.connected() && self.switchable
     }
 
     /// The parts the icon shows.
@@ -336,11 +347,11 @@ mod native {
     /// The menu a right click opens. The ticks and greyed items are part of it, so it is
     /// made again whenever they change.
     pub(super) fn menu(status: &Status) -> Vec<TrayItem> {
-        let connected = status.connected();
+        let [mute, deafen, disconnect] = status.labels();
         vec![
-            TrayItem::check("mute", "Mute Microphone", status.muted).enabled(connected),
-            TrayItem::check("deafen", "Deafen", status.deafened).enabled(connected),
-            TrayItem::action("disconnect", status.disconnect()).enabled(connected),
+            TrayItem::check("mute", mute, status.muted).enabled(status.switches()),
+            TrayItem::check("deafen", deafen, status.deafened).enabled(status.switches()),
+            TrayItem::action("disconnect", disconnect).enabled(status.connected()),
             TrayItem::Separator,
             TrayItem::action("show", "Show Flexspeak"),
             TrayItem::action("quit", "Quit Flexspeak"),
@@ -490,24 +501,14 @@ mod native {
             actions: impl Fn(Action) + Send + Sync + 'static,
         ) -> Result<Self, String> {
             let dark = super::native::dark();
-            let mute = CheckMenuItem::with_id(
-                "mute",
-                "Mute Microphone",
-                status.connected(),
-                status.muted,
-                None,
-            );
-            let deafen = CheckMenuItem::with_id(
-                "deafen",
-                "Deafen",
-                status.connected(),
-                status.deafened,
-                None,
-            );
+            let labels = status.labels();
+            let switches = status.switches();
+            let mute = CheckMenuItem::with_id("mute", &labels[0], switches, status.muted, None);
+            let deafen =
+                CheckMenuItem::with_id("deafen", &labels[1], switches, status.deafened, None);
             let menu = Menu::new();
             let separator = PredefinedMenuItem::separator();
-            let disconnect =
-                MenuItem::with_id("disconnect", "Disconnect", status.connected(), None);
+            let disconnect = MenuItem::with_id("disconnect", &labels[2], status.connected(), None);
             let show = MenuItem::with_id("show", "Show Flexspeak", true, None);
             let quit = MenuItem::with_id("quit", "Quit Flexspeak", true, None);
             menu.append_items(&[&mute, &deafen, &disconnect, &separator, &show, &quit])
@@ -559,8 +560,14 @@ mod native {
                 let _ = self.icon.set_tooltip(Some(status.tooltip()));
             }
             // A click ticks a check item by itself; set both to what's true every time.
-            self.mute.set_enabled(status.connected());
-            self.deafen.set_enabled(status.connected());
+            let labels = status.labels();
+            if labels != self.shown.labels() {
+                self.mute.set_text(&labels[0]);
+                self.deafen.set_text(&labels[1]);
+                self.disconnect.set_text(&labels[2]);
+            }
+            self.mute.set_enabled(status.switches());
+            self.deafen.set_enabled(status.switches());
             self.disconnect.set_enabled(status.connected());
             self.mute.set_checked(status.muted);
             self.deafen.set_checked(status.deafened);
@@ -630,7 +637,8 @@ mod tests {
         let mut status = Status {
             state: State::Muted,
             server: "ts.zirkumflex.io".into(),
-            leaves: None,
+            shown: None,
+            switchable: true,
             muted: true,
             deafened: false,
             unread: 0,
@@ -648,10 +656,21 @@ mod tests {
         status.server = "x".repeat(200);
         assert!(status.tooltip().contains("999 new messages for you"));
         assert!(status.tooltip().encode_utf16().count() <= 127);
+        assert_eq!(status.labels(), ["Mute Microphone", "Deafen", "Disconnect"]);
+        status.shown = Some("Raid Night".into());
+        assert_eq!(
+            status.labels(),
+            [
+                "Mute Microphone on Raid Night",
+                "Deafen on Raid Night",
+                "Disconnect From Raid Night"
+            ]
+        );
         let offline = Status {
             state: State::Offline,
             server: String::new(),
-            leaves: None,
+            shown: None,
+            switchable: true,
             muted: true,
             deafened: false,
             unread: 0,
@@ -711,7 +730,8 @@ mod tests {
         let mut status = Status {
             state: State::Muted,
             server: "ts.zirkumflex.io".into(),
-            leaves: None,
+            shown: None,
+            switchable: true,
             muted: true,
             deafened: false,
             unread: 0,
@@ -729,6 +749,15 @@ mod tests {
             &menu[2],
             TrayItem::Action { id, enabled: true, .. } if id == "disconnect"
         ));
+        // Connecting on screen while another server is up: only the way out works.
+        status.switchable = false;
+        let enabled = |item: &TrayItem| match item {
+            TrayItem::Check { enabled, .. } | TrayItem::Action { enabled, .. } => *enabled,
+            _ => false,
+        };
+        let menu = native::menu(&status);
+        assert_eq!([0, 1, 2].map(|at| enabled(&menu[at])), [false, false, true]);
+        status.switchable = true;
         status.state = State::Offline;
         let menu = native::menu(&status);
         for item in &menu[..3] {
@@ -754,7 +783,8 @@ mod tests {
         let status = Status {
             state: State::Open,
             server: "ts.zirkumflex.io".into(),
-            leaves: None,
+            shown: None,
+            switchable: true,
             muted: false,
             deafened: false,
             unread: 0,

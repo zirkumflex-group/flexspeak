@@ -835,7 +835,7 @@ fn servers_heard_light(s: &mut App) {
     s.appearance.scheme = settings::ColorScheme::Light;
 }
 
-/// The mute key was pressed: every mark on the rail is struck, and the button with them.
+/// Muted on each of them: every mark on the rail is struck, and the button with them.
 fn servers_nobody_hears(s: &mut App) {
     servers_heard(s);
     for session in &mut s.sessions {
@@ -8246,13 +8246,18 @@ mod tests {
         assert!(rt.state.session(third).unwrap().deafened);
         click(&mut rt, &format!("rail-mic-{}", third.0));
         assert!(!rt.state.session(third).unwrap().deafened);
-        // The sidebar's button mutes them all.
+        // The sidebar's button is about the server on screen, and says so.
         click(&mut rt, &format!("rail-mic-{}", second.0));
+        let help = super::super::home::microphone_help(&rt.state);
+        let title = rt.state.server().title();
+        assert!(help.contains(&format!("Mute on {title}")), "{help}");
         click(&mut rt, "mute");
-        assert!(rt.state.sessions.iter().all(|session| session.muted));
+        assert!(rt.state.session(first).unwrap().muted);
+        assert!(!rt.state.session(second).unwrap().muted);
         // One you muted by its mark opens with the button once it is on screen, whoever hears
         // you elsewhere.
-        click(&mut rt, &format!("rail-mic-{}", first.0));
+        click(&mut rt, "mute");
+        click(&mut rt, &format!("rail-mic-{}", second.0));
         click(&mut rt, &format!("rail-{}", second.0));
         assert_eq!(rt.state.active, Some(second));
         click(&mut rt, "mute");
