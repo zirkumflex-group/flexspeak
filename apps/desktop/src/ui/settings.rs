@@ -422,7 +422,11 @@ fn sections(
             muting_section(s, t, k),
         ],
         SettingsPage::Sounds => sound_sections(s, t, k, layer),
-        SettingsPage::Shortcuts => vec![shortcut_section(s, t, k)],
+        SettingsPage::Shortcuts => {
+            let mut section = shortcut_section(s, t, k);
+            section.rows.push(extra_modifiers_row(s, t, k));
+            vec![section]
+        }
         SettingsPage::Whisper => whisper_page::sections(s, t, k),
         SettingsPage::Permissions => vec![permission_section(s, t)],
         SettingsPage::Updates => vec![
@@ -3878,6 +3882,38 @@ fn shortcut_row(
 /// The mute, deafen and push-to-talk shortcuts. Onboarding shows it too.
 pub fn shortcut_settings(s: &App, t: &Theme, k: &Kit) -> El {
     shortcut_section(s, t, k).render(t, None)
+}
+
+/// Whether shortcuts work while Shift, Ctrl or Alt is held for something else.
+fn extra_modifiers_row(s: &App, t: &Theme, k: &Kit) -> Row {
+    let label = if cfg!(target_os = "macos") {
+        "Allow extra Shift, Control or Option"
+    } else {
+        "Allow extra Shift, Ctrl or Alt"
+    };
+    let on = s.keybind_draft.extra_modifiers;
+    let detail = if on && s.keybind_draft.shift_renames_one(&s.whisper) {
+        "With number pad digits only Ctrl and Alt work. Shift makes them other keys."
+    } else {
+        "Shortcuts also work while you hold one, such as Shift to run in a game."
+    };
+    item(
+        label,
+        "extra modifiers modifier shift ctrl control alt option held hotkey game",
+        form_row(
+            t,
+            label,
+            Some(detail),
+            switch(
+                "extra-modifiers",
+                label,
+                on,
+                shortcuts::supported(),
+                k,
+                |_, on| Message::ExtraModifiers(on),
+            ),
+        ),
+    )
 }
 
 fn shortcut_section(s: &App, t: &Theme, k: &Kit) -> Section {
