@@ -16,12 +16,18 @@ use ureq::Agent;
 use ureq::http::Response;
 
 use crate::publish::sha256_file;
-use crate::release::{REPOSITORY, tag_key};
+use crate::release::{CHECKSUMS, REPOSITORY, tag_key};
 use crate::{Error, log};
 
 /// The page that redirects to the release GitHub marks latest.
 pub fn latest_url() -> String {
     format!("https://github.com/{REPOSITORY}/releases/latest")
+}
+
+/// A file every release has. GitHub sends it on to its CDN once the release is published, and
+/// says 404 for a draft or a tag without a release.
+pub fn checksums_url(tag: &str) -> String {
+    format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{CHECKSUMS}")
 }
 
 /// What GitHub's API says about one release.
@@ -89,6 +95,12 @@ pub fn latest_tag(agent: &Agent, url: &str) -> Result<String, Error> {
                 response.status().as_u16()
             ))
         })
+}
+
+/// Whether the release whose checksums are at `url` is published. Not from the API either.
+pub fn is_out(agent: &Agent, url: &str) -> Result<bool, Error> {
+    let response = agent.head(url).config().max_redirects(0).build().call()?;
+    Ok(response.status().is_redirection())
 }
 
 /// What GitHub's API says about the release at `url`.
@@ -441,6 +453,17 @@ mod tests {
         ] {
             let error = latest_tag(&agent(), &url).unwrap_err().to_string();
             assert!(error.contains("without naming the latest"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_release_is_out_once_its_checksums_are_sent_on_to_the_cdn() {
+        for (status, out) in [(302, true), (404, false), (429, false)] {
+            let url = serve(move |_| {
+                let to = ("Location".to_owned(), "https://cdn.example/x".to_owned());
+                (status, vec![to], vec![])
+            });
+            assert_eq!(is_out(&agent(), &url).unwrap(), out, "{status}");
         }
     }
 

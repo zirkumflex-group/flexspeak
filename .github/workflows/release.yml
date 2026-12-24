@@ -364,7 +364,9 @@ jobs:
       # looks by itself every two minutes, so a failure here only costs that.
       - name: Tell the update mirror
         continue-on-error: true
-        run: curl -fsS --max-time 10 --retry 2 --data '' https://updates.zirkumflex.io/flexspeak/released
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: curl -fsS --max-time 10 --retry 2 --data '' "https://updates.zirkumflex.io/flexspeak/released?tag=$RELEASE_TAG"
       # Only while macOS is on: the cask is the DMG's.
       - name: Checkout Homebrew tap
         if: needs.platforms.outputs.macos == 'true'

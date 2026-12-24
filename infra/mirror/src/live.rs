@@ -5,9 +5,10 @@
 //!
 //! - `GET /flexspeak/live` stays open as server-sent events: the tag of the release that is out,
 //!   at once and again whenever it changes. Comments in between keep the connection alive.
-//! - `POST /flexspeak/released` comes from the release workflow and means "look now". It carries
-//!   nothing and is trusted with nothing: it only makes the next look at GitHub come sooner, so
-//!   it needs no secret.
+//! - `POST /flexspeak/released?tag=<tag>` comes from the release workflow and means "look now, and
+//!   for this one". It is trusted with nothing, so it needs no secret: it makes the next look at
+//!   GitHub come sooner, and the tag counts only if it's newer than every release seen so far and
+//!   GitHub has it. Without a tag it only means "look now".
 //!
 //! One thread for each open app, which spends its time asleep. A tag from here is only a hint:
 //! the app asks GitHub what the latest release is before it does anything.
@@ -17,6 +18,8 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::release::tag_key;
 
 /// Below the 125 s after which Cloudflare gives up on a silent origin, and the app's own limit
 /// (`LIVE_SILENCE` in apps/desktop/src/updater.rs).
@@ -36,8 +39,10 @@ const REQUEST_LIMIT: u64 = 32 * 1024;
 struct State {
     /// The release that is out, once known.
     tag: Option<String>,
-    /// Someone said there is a new one.
+    /// Someone said there is a new one,
     poked: bool,
+    /// and which.
+    named: Option<String>,
     connections: usize,
 }
 
@@ -76,14 +81,20 @@ impl Live {
         }
     }
 
-    fn poke(&self) {
-        self.lock().poked = true;
+    fn poke(&self, tag: Option<&str>) {
+        let mut state = self.lock();
+        state.poked = true;
+        if let Some(tag) = tag {
+            state.named = Some(tag.to_owned());
+        }
         self.changed.notify_all();
     }
 
-    /// Waits for a poke, for at most `limit`. Whether one came, also since the last call.
-    fn poked(&self, limit: Duration) -> bool {
-        std::mem::take(&mut self.sleep_while(limit, |state| !state.poked).poked)
+    /// Waits for a poke, for at most `limit`: whether one came, also since the last call, and
+    /// the tag it named.
+    fn poked(&self, limit: Duration) -> (bool, Option<String>) {
+        let mut state = self.sleep_while(limit, |state| !state.poked);
+        (std::mem::take(&mut state.poked), state.named.take())
     }
 
     fn stream(&self, out: &mut impl Write, beat: Duration, lifetime: Duration) -> io::Result<()> {
@@ -122,10 +133,18 @@ impl Live {
             line.clear();
         }
         let mut words = first.split_whitespace();
-        match (words.next(), words.next()) {
-            (Some("GET"), Some("/flexspeak/live")) => self.stream(&mut connection, BEAT, LIFETIME),
-            (Some("POST"), Some("/flexspeak/released")) => {
-                self.poke();
+        let method = words.next().unwrap_or_default();
+        let target = words.next().unwrap_or_default();
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        match (method, path) {
+            ("GET", "/flexspeak/live") => self.stream(&mut connection, BEAT, LIFETIME),
+            ("POST", "/flexspeak/released") => {
+                // Anything but a build tag is as good as none.
+                self.poke(
+                    query
+                        .strip_prefix("tag=")
+                        .filter(|tag| tag_key(tag).is_some()),
+                );
                 empty(connection, "202 Accepted")
             }
             _ => empty(connection, "404 Not Found"),
@@ -180,29 +199,48 @@ pub struct Pace {
     pub every: Duration,
     /// The least time between two looks, however many pokes come in.
     pub apart: Duration,
-    /// How long a poke keeps it looking until something new is there, as GitHub may take a
-    /// moment to show a release everywhere.
+    /// How long a poke counts, as GitHub can go on calling the release before it the latest for
+    /// minutes: until something new is there, every look follows the last one closely, and the
+    /// tag it named is looked for by name. After that, what GitHub calls the latest is.
     pub hurry: Duration,
 }
 
-/// Calls `look` for good at that pace. It returns the tag that is out, if it found one.
-pub fn keep_looking(live: &Live, pace: Pace, mut look: impl FnMut() -> Option<String>) -> ! {
+/// Calls `look` for good at that pace, with the tag a poke named while that counts. It returns
+/// the tag that is out, if it found one.
+pub fn keep_looking(
+    live: &Live,
+    pace: Pace,
+    mut look: impl FnMut(Option<&str>) -> Option<String>,
+) -> ! {
     let mut known = None;
-    let mut hurry_until = Instant::now();
+    // The newest release ever out here. One taken back is older than this or the same, so
+    // naming it again doesn't bring it back.
+    let mut newest = None;
+    let mut named: Option<String> = None;
+    let mut found = true;
+    let mut until = Instant::now();
     loop {
-        let tag = look();
+        if Instant::now() >= until {
+            named = None;
+        }
+        let tag = look(named.as_deref());
         if tag.is_some() && tag != known {
+            newest = newest.max(tag.as_deref().and_then(tag_key));
             known = tag;
-            hurry_until = Instant::now();
+            found = true;
         }
         thread::sleep(pace.apart);
-        let wait = if Instant::now() < hurry_until {
+        let wait = if !found && Instant::now() < until {
             Duration::ZERO
         } else {
             pace.every
         };
-        if live.poked(wait) {
-            hurry_until = Instant::now() + pace.hurry;
+        let (poked, tag) = live.poked(wait);
+        if poked {
+            found = false;
+            until = Instant::now() + pace.hurry;
+            // Without a tag, or with a useless one, the one named before still counts.
+            named = tag.filter(|tag| tag_key(tag) > newest).or(named);
         }
     }
 }
@@ -317,7 +355,7 @@ mod tests {
         let watched = live.clone();
         thread::spawn(move || {
             let mut count = 0;
-            keep_looking(&watched, pace, || {
+            keep_looking(&watched, pace, |_| {
                 count += 1;
                 let _ = looked.send(count);
                 // GitHub shows the new release only at the third look after the poke.
@@ -341,5 +379,56 @@ mod tests {
             looks.recv_timeout(Duration::from_millis(100)).is_err(),
             "found, so it rests again"
         );
+    }
+
+    #[test]
+    fn a_named_release_is_looked_for_by_name_while_the_poke_counts() {
+        let (live, address) = started();
+        let (looked, looks) = mpsc::channel();
+        let pace = Pace {
+            every: Duration::from_millis(400),
+            apart: Duration::from_millis(1),
+            hurry: Duration::from_millis(300),
+        };
+        let watched = live.clone();
+        thread::spawn(move || {
+            keep_looking(&watched, pace, |named| {
+                let _ = looked.send(named.map(str::to_owned));
+                Some(named.unwrap_or("v0.1.0-build.8").to_owned())
+            })
+        });
+        let post = |query: &str| {
+            let mut text = String::new();
+            ask(address, &format!("POST /flexspeak/released{query}"))
+                .read_to_string(&mut text)
+                .unwrap();
+            assert!(text.starts_with("HTTP/1.1 202 "), "{text}");
+        };
+        let next = || looks.recv_timeout(LONG).unwrap();
+        let next_named = || {
+            loop {
+                if let Some(tag) = next() {
+                    return tag;
+                }
+            }
+        };
+        assert_eq!(next(), None);
+        post("?tag=v0.1.0-build.9");
+        assert_eq!(next_named(), "v0.1.0-build.9");
+        // Found, so it rests, and by the next look GitHub's own word counts again.
+        assert_eq!(next(), None);
+        // Neither one that was out before, nor an older one, nor something else is looked for:
+        // the next name to come up is the newer one.
+        for query in [
+            "?tag=v0.1.0-build.9",
+            "?tag=v0.1.0-build.7",
+            "?tag=../../x",
+            "?x",
+        ] {
+            post(query);
+            assert_eq!(next(), None, "{query}");
+        }
+        post("?tag=v0.1.0-build.10");
+        assert_eq!(next_named(), "v0.1.0-build.10");
     }
 }

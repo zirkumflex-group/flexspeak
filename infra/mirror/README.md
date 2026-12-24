@@ -18,12 +18,14 @@ so the app doesn't have to keep asking.
 
 ## How a release arrives
 
-1. The release workflow publishes the release and posts to `/flexspeak/released`. That carries
-   nothing and needs no secret: it only means "look now". Looks are at least 10 s apart however
-   often it's called, and without it the service looks every 2 min.
+1. The release workflow publishes the release and posts its tag to `/flexspeak/released?tag=<tag>`.
+   That needs no secret: it only means "look now, and for this one". Looks are at least 10 s apart
+   however often it's called, and without it the service looks every 2 min.
 2. The service asks GitHub which release is latest: where `releases/latest` redirects to, which
    doesn't count against the API's 60 anonymous requests an hour for this network (the API counts
-   unchanged answers too). If it's new, it copies and checks the files.
+   unchanged answers too). GitHub can go on naming the release before it there for 3 min and more,
+   so for 5 min after the post the named release counts as soon as its files are published, if it's
+   newer than every release seen so far. If the release is new, it copies and checks the files.
 3. It sends the tag down every open `/flexspeak/live` connection (server-sent events, a comment
    every 30 s, each connection closed after 30 min and made again by the app). If the files
    couldn't be copied it says so anyway, since the app can get them from GitHub.
@@ -40,7 +42,9 @@ so the app doesn't have to keep asking.
 - A release named on `/flexspeak/live` only makes the app check GitHub sooner. It installs what
   GitHub marks latest, whatever is named here.
 - No credentials anywhere: the sync reads public GitHub endpoints and nothing pushes files to the
-  box. CI, including the Windows runner VM, can only say "look now". The binary is built on the box from a
+  box. CI, including the Windows runner VM, can only say "look now, for this tag", and anyone else
+  who says it gets no further: the release has to be on GitHub, and one that was already out and
+  taken back isn't named again. The binary is built on the box from a
   checkout, with the lock file (`--locked`), so no build artifact is ever copied in.
 - The service can write only `/srv/flexspeak-updates/public` and its state directory, and can't change
   its own code. Caddy serves only paths shaped like `/flexspeak/<build tag>/Flexspeak-*`, no listings,
@@ -51,7 +55,7 @@ so the app doesn't have to keep asking.
 ```sh
 systemctl status flexspeak-mirror.service
 journalctl -u flexspeak-mirror.service -n 50
-curl -fsS -d '' https://updates.zirkumflex.io/flexspeak/released   # look now
+curl -fsS -d '' https://updates.zirkumflex.io/flexspeak/released   # look now (?tag=<tag>: for this one)
 curl -N https://updates.zirkumflex.io/flexspeak/live               # what the apps are told
 ss -tn state established sport = :3350 | tail -n +2 | wc -l        # open apps
 ls /srv/flexspeak-updates/public/flexspeak/
