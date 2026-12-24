@@ -273,6 +273,8 @@ pub const SCENES: &[Scene] = &[
     ("settings-shortcuts-recording", settings_shortcuts_recording),
     ("settings-shortcuts-layout", settings_shortcuts_layout),
     ("settings-shortcuts-taken", settings_shortcuts_taken),
+    ("settings-shortcuts-extra", settings_shortcuts_extra),
+    ("settings-shortcuts-extra-pad", settings_shortcuts_extra_pad),
     ("settings-permissions", settings_permissions),
     ("settings-file", settings_file),
     ("settings-search", settings_search),
@@ -4583,6 +4585,19 @@ fn settings_shortcuts_taken(s: &mut App) {
     s.keybind_draft.toggle_mute.clear();
     s.taken_shortcuts = vec![crate::shortcuts::Binding::Deafen];
     s.sync_fields();
+}
+
+/// Shortcuts that also work while Shift, Ctrl or Alt is held: `#` on a German keyboard.
+fn settings_shortcuts_extra(s: &mut App) {
+    settings_shortcuts(s);
+    s.keybind_draft.toggle_mute = "Slash".into();
+    s.keybind_draft.extra_modifiers = true;
+}
+
+/// The same with a number pad digit, which Shift makes another key on Windows.
+fn settings_shortcuts_extra_pad(s: &mut App) {
+    settings_shortcuts_extra(s);
+    s.keybind_draft.toggle_mute = "Numpad0".into();
 }
 
 /// A mix of answers, to show the same live status outside setup.
@@ -9762,6 +9777,36 @@ mod tests {
         });
         settle(&mut rt);
         assert!(rt.state.keybind_draft.push_to_talk.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extra_modifiers_are_chosen_on_the_page_and_saved_with_the_shortcuts() {
+        let mut rt = runtime(settings_shortcuts, (900.0, 790.0));
+        settle(&mut rt);
+        let root = std::env::temp_dir().join(format!("flexspeak-extra-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        rt.state.settings_path = Some(path.clone());
+        let saved = || crate::settings::load(&path).unwrap().unwrap().keybinds;
+
+        // Pressed while a key is being recorded, it ends that instead of taking the keys back.
+        click(&mut rt, "change-Mute");
+        click(&mut rt, "extra-modifiers");
+        assert!(rt.state.key_capture.is_none());
+        assert!(rt.state.keybinds.extra_modifiers && saved().extra_modifiers);
+        assert_eq!(saved().toggle_mute, "Ctrl+Shift+M");
+
+        // Recording another key keeps the choice.
+        click(&mut rt, "change-Mute");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("j".into()),
+            mods: rune::Mods::default(),
+        });
+        settle(&mut rt);
+        assert!(saved().extra_modifiers && saved().toggle_mute == "J");
+        click(&mut rt, "extra-modifiers");
+        assert!(!rt.state.keybinds.extra_modifiers && !saved().extra_modifiers);
         let _ = std::fs::remove_dir_all(root);
     }
 

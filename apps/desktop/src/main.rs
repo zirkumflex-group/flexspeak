@@ -2076,6 +2076,8 @@ enum Message {
     DropTs6Server(String),
     /// Starts listening for the next key press as this shortcut.
     RecordShortcut(shortcuts::Binding),
+    /// `Keybinds::extra_modifiers`.
+    ExtraModifiers(bool),
     Whisper(whisper_app::Msg),
     CancelRecording,
     Recorded(shortcuts::Recorded),
@@ -5624,11 +5626,7 @@ impl App {
             playback_volume_percent: self.playback_volume.percent(),
             audio_processing: self.audio_processing,
             transmission: self.transmission,
-            keybinds: shortcuts::Keybinds {
-                toggle_mute: self.keybind_draft.toggle_mute.trim().into(),
-                toggle_deafen: self.keybind_draft.toggle_deafen.trim().into(),
-                push_to_talk: self.keybind_draft.push_to_talk.trim().into(),
-            },
+            keybinds: self.keybind_draft.trimmed(),
             whisper: self.whisper.clone(),
             input_device_id: self.input.as_ref().map(|device| device.id.clone()),
             output_device_id: self.output.as_ref().map(|device| device.id.clone()),
@@ -6586,11 +6584,7 @@ impl App {
     /// Applies the shortcuts as recorded and stores only them.
     fn save_keybinds(&mut self) {
         self.alerts.begin(Source::Shortcuts);
-        let keys = shortcuts::Keybinds {
-            toggle_mute: self.keybind_draft.toggle_mute.trim().into(),
-            toggle_deafen: self.keybind_draft.toggle_deafen.trim().into(),
-            push_to_talk: self.keybind_draft.push_to_talk.trim().into(),
-        };
+        let keys = self.keybind_draft.trimmed();
         let whisper = self.whisper.clone();
         if let Err(error) = keys
             .parse_with(&whisper)
@@ -7063,6 +7057,11 @@ impl App {
                 self.settings_message = None;
             }
             Message::CancelRecording => self.end_recording(),
+            Message::ExtraModifiers(on) => {
+                self.end_recording();
+                self.keybind_draft.extra_modifiers = on;
+                self.save_keybinds();
+            }
             Message::Whisper(msg) => return self.update_whisper(msg),
             Message::Contacts(msg) => return self.update_contacts(msg),
             Message::Recorded(recorded) => {
