@@ -210,7 +210,7 @@ Appearance applies and saves immediately. It is stored as an optional `appearanc
 
 Connection, audio, command, settings, trace and streaming failures show as notices in a corner of the window, each with a close button and, where it helps, one action such as **Try Again** or **Audio Settings**; the window behind stays usable. Repeats are grouped and dismissed incidents stay suppressed until a retry or relevant recovery. Wrong channel passwords stay in the password dialog; missing telemetry remains a status/tooltip.
 
-Server commands share a bounded scheduler with acknowledgement tracking. Rapid mute/deafen changes retain only the latest unsent state while applying local protection immediately; a single one goes to the server at once. Pending/unconfirmed server state is shown separately. Flood responses pause optional work, use a 10–60 second cooldown and a single acknowledged recovery probe, and lower the command rate. Server permissions and thresholds are unchanged. See [error lifetime and pacing](error-handling.md).
+Server commands share a bounded scheduler with acknowledgement tracking. Rapid mute/deafen changes retain only the latest unsent state while applying local protection immediately; a single one goes to the server at once. Pending/unconfirmed server state is shown separately. Flood responses pause optional work, use a 10–60 second cooldown (a mute or unmute is tried again after 1.5 seconds) and a single acknowledged recovery probe, and lower the command rate. Server permissions and thresholds are unchanged. See [error lifetime and pacing](error-handling.md).
 
 ## JSON file
 

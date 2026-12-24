@@ -120,6 +120,8 @@ pub struct Flow {
     /// When the server last asked to slow down, or the pace last eased since.
     slowed: Option<Instant>,
     probe: Option<Ticket>,
+    /// How many mute or deafen updates in a row were refused since the cooldown began.
+    controls_refused: u32,
 }
 /// Commands waiting or unanswered, past which ordinary ones are turned away.
 const LIMIT: usize = 56;
@@ -131,6 +133,11 @@ const EASE: Duration = Duration::from_secs(60);
 /// How often a mute or deafen may go out without waiting for its turn: enough for a person at
 /// the button, too little for one who keeps pressing it to look like flooding.
 const CONTROL_PACE: Duration = Duration::from_secs(1);
+/// How soon a mute or deafen may go out during a cooldown, doubling each time the server
+/// refuses it again. Nobody hears you until an unmute is confirmed, so it can't wait as long as
+/// the rest.
+const CONTROL_RETRY: Duration = Duration::from_millis(1500);
+const CONTROL_RETRY_MAX: Duration = Duration::from_secs(10);
 impl Flow {
     pub fn enqueue(&mut self, command: OutCommand, operation: Operation) -> Result<Ticket> {
         let limit = if operation.priority() == 0 {
@@ -195,9 +202,26 @@ impl Flow {
             && self.probe.is_none()
             && self.optional_due(now)
     }
+    /// Whether a mute or deafen may go out although the server wants less of everything.
+    fn control_due(&self, now: Instant) -> bool {
+        let wait = (CONTROL_RETRY * 2u32.pow(self.controls_refused.min(8)))
+            .min(CONTROL_RETRY_MAX)
+            .max(Duration::from_millis(self.pace_ms));
+        self.slowed
+            .max(self.last_control)
+            .is_none_or(|at| now.saturating_duration_since(at) >= wait)
+    }
     fn next_ready(&self, now: Instant) -> Option<usize> {
-        if self.cooling_down(now) || self.probe.is_some() || self.pending.len() >= 8 {
+        if self.probe.is_some() || self.pending.len() >= 8 {
             return None;
+        }
+        let control = || {
+            self.queue
+                .iter()
+                .position(|item| item.operation == Operation::Controls)
+        };
+        if self.cooling_down(now) {
+            return self.control_due(now).then(control).flatten();
         }
         let pace = Duration::from_millis(self.pace_ms.max(250));
         let within = |at: Option<Instant>, time| {
@@ -207,11 +231,7 @@ impl Flow {
             // Your voice waits for the server to confirm an unmute, so that one goes ahead of
             // its turn.
             return (!within(self.last_control, pace.max(CONTROL_PACE)))
-                .then(|| {
-                    self.queue
-                        .iter()
-                        .position(|item| item.operation == Operation::Controls)
-                })
+                .then(control)
                 .flatten();
         }
         self.queue
@@ -227,7 +247,8 @@ impl Flow {
         };
         let item = self.queue.remove(index).unwrap();
         let handle = item.command.send_with_result(connection)?;
-        if self.cooldown.is_some() {
+        // A mute sent during the cooldown says nothing about whether the rest may go on.
+        if self.cooldown.is_some() && !self.cooling_down(now) {
             self.probe = Some(item.ticket);
         }
         self.last_send = Some(now);
@@ -269,6 +290,7 @@ impl Flow {
         if recovered {
             self.cooldown = None;
             self.backoff = 0;
+            self.controls_refused = 0;
         }
         // The slower pace is for a server that is short of patience now, not for the rest of
         // the connection: it eases while the server keeps taking commands.
@@ -294,7 +316,25 @@ impl Flow {
         let flooded = result
             .as_ref()
             .is_err_and(|error| error.error == TsError::ClientIsFlooding);
+        if item.operation == Operation::Controls {
+            // The refusal that starts a cooldown isn't one of a retry.
+            self.controls_refused = if flooded && self.cooldown.is_some() {
+                self.controls_refused + 1
+            } else {
+                0
+            };
+        }
         let recovered = self.feedback(item.ticket, flooded, result.is_ok(), now);
+        if flooded {
+            tracing::debug!(
+                target: "flexspeak::connection",
+                operation = item.operation.label(),
+                wait_s = self.wait_seconds(now),
+                pace_ms = self.pace_ms,
+                controls_refused = self.controls_refused,
+                "refused as flooding"
+            );
+        }
         Some(Reply {
             ticket: item.ticket,
             operation: item.operation,
@@ -501,6 +541,80 @@ mod tests {
             );
         }
         assert_eq!(flow.next_ready(now + ms(1000)), None);
+    }
+
+    fn sent(flow: &mut Flow, handle: u16, operation: Operation, now: Instant) {
+        let ticket = Ticket(1000 + u64::from(handle));
+        let pending = Pending {
+            ticket,
+            operation,
+            sent: now,
+        };
+        flow.pending.insert(MessageHandle(handle), pending);
+        flow.last_send = Some(now);
+        if operation == Operation::Controls {
+            flow.last_control = Some(now);
+        }
+    }
+    fn refused() -> std::result::Result<(), CommandError> {
+        Err(CommandError {
+            error: TsError::ClientIsFlooding,
+            missing_permission: None,
+        })
+    }
+
+    /// Nobody hears you until the server has confirmed an unmute, so ten seconds are too long.
+    #[test]
+    fn an_unmute_refused_as_flooding_is_tried_again_soon_and_alone() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut flow = Flow::default();
+        sent(&mut flow, 1, Operation::Controls, start);
+        assert!(flow.result(MessageHandle(1), refused(), start).is_some());
+        flow.enqueue(command(), Operation::Join).unwrap();
+        assert_eq!(flow.next_ready(at(9_999)), None, "The rest waits");
+        flow.enqueue(command(), Operation::Controls).unwrap();
+        assert_eq!(flow.next_ready(at(1_499)), None);
+        assert_eq!(flow.next_ready(at(1_500)), Some(1));
+        // Refused again, it waits twice as long, and the others no longer than before.
+        sent(&mut flow, 2, Operation::Controls, at(1_500));
+        flow.result(MessageHandle(2), refused(), at(1_500));
+        assert_eq!(flow.next_ready(at(4_499)), None);
+        assert_eq!(flow.next_ready(at(4_500)), Some(1));
+        assert!(flow.cooling_down(at(9_999)) && !flow.cooling_down(at(10_000)));
+        // Taken, it doesn't end the cooldown for the others.
+        sent(&mut flow, 3, Operation::Controls, at(4_500));
+        let reply = flow.result(MessageHandle(3), Ok(()), at(4_500)).unwrap();
+        assert!(!reply.recovered && flow.cooling_down(at(4_500)));
+        // Pressed again meanwhile, it still keeps its distance.
+        assert_eq!(flow.next_ready(at(5_999)), None);
+        assert_eq!(flow.next_ready(at(6_000)), Some(1));
+    }
+
+    /// The server counts what it refuses as well, and shuts out an address that goes on.
+    #[test]
+    fn an_unmute_refused_on_and_on_is_tried_less_and_less_often() {
+        let start = Instant::now();
+        let mut flow = Flow::default();
+        flow.enqueue(command(), Operation::Controls).unwrap();
+        let mut tries = Vec::new();
+        for ms in (0..60_000).step_by(10) {
+            let now = start + Duration::from_millis(ms);
+            if flow.next_ready(now).is_some() {
+                let handle = tries.len() as u16;
+                sent(&mut flow, handle, Operation::Controls, now);
+                if flow.cooldown.is_some() && !flow.cooling_down(now) {
+                    flow.probe = Some(Ticket(1000 + u64::from(handle)));
+                }
+                flow.result(MessageHandle(handle), refused(), now);
+                tries.push(ms);
+            }
+        }
+        assert_eq!(tries[..3], [0, 1_500, 4_500]);
+        assert!(
+            tries[2..].windows(2).all(|two| two[1] - two[0] >= 5_000),
+            "{tries:?}"
+        );
     }
 
     /// Someone hammering the mute button sends no more than the pace every command keeps to.
