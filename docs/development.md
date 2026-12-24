@@ -71,6 +71,8 @@ In `apps/desktop/src/`:
 - `notify.rs`, `tray.rs`: system notifications with what a click on one opens, and the tray icon. Windows keeps two entries for them under `HKCU\Software\Classes`: `AppUserModelId\io.venator.flexspeak` for the name on a notification, and `flexspeak-notice` for the link a click opens. Both are written with the first notification of a run and removed by `--uninstall`.
 - `chat.rs`, `chat_store.rs`, `chat_share.rs`, `chat_files.rs`, `folder_zip.rs`, `chat_preview.rs`: the conversations, their file on this computer, the channel history shared through the backend, the files sent in chat by way of Zirkumflex Files, the zipping of folders sent there (its `times_a_folder` test measures it), and the previews and downloads of files sent to you (drawn by `ui/file_card.rs`).
 - `diagnostics.rs`, `memory_log.rs`: the log file.
+- `recap.rs` with `recap/`, `recap_app.rs`: usage data. `recap.rs` counts what goes on, `store.rs` keeps it in `recap.sqlite`, `sending.rs` decides when a day goes to the account, and `recap_app.rs` ties them to the app.
+- `reports.rs`: finds crashes and problems in the logs of finished runs and sends them without names, chat or servers.
 - `updater.rs`, `install.rs`, `changelog.rs`, `resume.rs`: in-app updates and self-install (see [releases](releases.md)).
 - `monster.rs`, `monster/`, `backend_api.rs`: the Monster can collection, what its page makes of the cans (`monster/facts.rs`), what an opening tells before the card shows (`monster/clues.rs`) and the calls to the backend. The iPhone app compiles `monster.rs` too.
 

@@ -608,7 +608,7 @@ pub fn thumbnail(source: &Source, name: &str, size: u64) -> Option<crate::chat_p
 /// Why the backend gave no room, in words fit to show.
 fn refused(problem: &Problem) -> String {
     match problem.error.as_str() {
-        backend_api::OFFLINE => "The collection server can't be reached.".into(),
+        backend_api::OFFLINE => "The Flexspeak server can't be reached.".into(),
         problem::SIGNED_OUT => "Sign in again to send files.".into(),
         problem::ABSENT => {
             "The server doesn't show you in your channel yet. Try again in a moment.".into()

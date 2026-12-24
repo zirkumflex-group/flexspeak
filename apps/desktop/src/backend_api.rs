@@ -15,6 +15,10 @@ pub use flexspeak_api::{
     LinkIdentity, LoginFinish, LoginFinished, LoginStart, Me, Polled, Problem, PutSettings,
     SettingsSaved, SyncedSettings, Ticket, UnlinkIdentity, UpdateMe, problem,
 };
+use flexspeak_api::{
+    report::SendReports,
+    usage::{AgreeUsage, ReportUsage, Usage, UsageAgreement, UsageReported},
+};
 use reqwest::{Method, StatusCode, header};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -147,9 +151,7 @@ impl Server {
         self.call(Method::PATCH, "/v1/me", Some(change)).await
     }
 
-    /// Deletes the account and everything in it. Only the end-to-end test calls it until the
-    /// page has an account section.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Deletes the account and everything in it.
     pub async fn delete_me(&self) -> Result<(), Problem> {
         self.call_empty(Method::DELETE, "/v1/me", None::<&()>).await
     }
@@ -277,6 +279,36 @@ impl Server {
         self.call(Method::POST, "/v1/chat/files", Some(file)).await
     }
 
+    /// Notes that you agreed to usage data being kept in the account.
+    pub async fn agree_usage(&self, agree: &AgreeUsage) -> Result<UsageAgreement, Problem> {
+        self.call(Method::POST, "/v1/usage/agree", Some(agree))
+            .await
+    }
+
+    /// Sends days that are over.
+    pub async fn report_usage(&self, report: &ReportUsage) -> Result<UsageReported, Problem> {
+        self.call(Method::POST, "/v1/usage", Some(report)).await
+    }
+
+    /// Everything kept for the account, for the end-to-end test until there is a recap.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn usage(&self) -> Result<Usage, Problem> {
+        self.call(Method::GET, "/v1/usage", None::<&()>).await
+    }
+
+    /// Deletes the usage data and ends the agreement to it.
+    pub async fn delete_usage(&self) -> Result<(), Problem> {
+        self.call_empty(Method::DELETE, "/v1/usage", None::<&()>)
+            .await
+    }
+
+    /// Sends what went wrong in earlier runs. Goes without a session: a report isn't tied to an
+    /// account.
+    pub async fn send_reports(&self, reports: &SendReports) -> Result<(), Problem> {
+        self.call_empty(Method::POST, "/v1/reports", Some(reports))
+            .await
+    }
+
     /// The account's synced settings, or `None` when none were saved yet (404).
     pub async fn settings(&self) -> Result<Option<SyncedSettings>, Problem> {
         match self.call(Method::GET, "/v1/settings", None::<&()>).await {
@@ -367,7 +399,7 @@ fn parse<T: DeserializeOwned>(path: &str, bytes: &[u8]) -> Result<T, Problem> {
         );
         Problem {
             error: problem::SERVER.into(),
-            message: "The collection server sent an answer this version can't read.".into(),
+            message: "The Flexspeak server sent an answer this version can't read.".into(),
             tries_left: None,
         }
     })
@@ -417,7 +449,7 @@ fn offline(detail: String) -> Problem {
     tracing::debug!("Collection server: {detail}");
     Problem {
         error: OFFLINE.into(),
-        message: "Can't reach the collection server. Check your connection.".into(),
+        message: "Can't reach the Flexspeak server. Check your connection.".into(),
         tries_left: None,
     }
 }
@@ -440,7 +472,7 @@ fn problem_from(status: StatusCode, body: &[u8]) -> Problem {
     Problem {
         error: error.into(),
         message: format!(
-            "The collection server answered {}.",
+            "The Flexspeak server answered {}.",
             status.canonical_reason().map_or_else(
                 || status.as_u16().to_string(),
                 |reason| format!("{} {reason}", status.as_u16())
@@ -527,6 +559,8 @@ pub fn write_session(path: &Path, token: Option<&str>) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use flexspeak_api::usage::{Company, Day, FIRST_DAY, Room, TERMS, UsageDay, Verdict};
+
     use super::*;
 
     #[test]
@@ -779,6 +813,64 @@ mod tests {
                 .await
                 .map_err(|p| p.message)?;
             assert_eq!(second.version, 2);
+
+            // Usage data: a yes, a day that counts once, and all of it gone when asked.
+            let agreement = server
+                .agree_usage(&AgreeUsage { terms: TERMS })
+                .await
+                .map_err(|p| p.message)?;
+            let day = Day::of(chrono::Utc::now().timestamp(), 0).plus(-3);
+            let counted = UsageDay {
+                day,
+                hours: [(
+                    20,
+                    [("connected".to_owned(), 900), ("together".to_owned(), 600)].into(),
+                )]
+                .into(),
+                people: vec![Company {
+                    who: "ann=".into(),
+                    name: "Änn 🎵".into(),
+                    together: 600,
+                    ..Company::default()
+                }],
+                rooms: vec![Room {
+                    server: "home=".into(),
+                    server_name: "Home".into(),
+                    channel: u64::MAX,
+                    name: "Lobby".into(),
+                    together: 600,
+                }],
+            };
+            let report = ReportUsage {
+                key: agreement.key,
+                device: "0123456789abcdef0123456789abcdef".into(),
+                days: vec![counted.clone()],
+            };
+            // Days from before there was any usage data are turned away.
+            let expected = if day < FIRST_DAY {
+                [Verdict::Refused, Verdict::Refused]
+            } else {
+                [Verdict::Kept, Verdict::Known]
+            };
+            for expected in expected {
+                let answer = server.report_usage(&report).await.map_err(|p| p.message)?;
+                assert_eq!(answer.days, [expected]);
+            }
+            let usage = server.usage().await.map_err(|p| p.message)?;
+            assert!(usage.agreement.is_some());
+            assert_eq!(
+                usage.days,
+                if day < FIRST_DAY {
+                    vec![]
+                } else {
+                    vec![counted]
+                }
+            );
+            server.delete_usage().await.map_err(|p| p.message)?;
+            let usage = server.usage().await.map_err(|p| p.message)?;
+            assert!(usage.agreement.is_none() && usage.days.is_empty());
+            let late = server.report_usage(&report).await.expect_err("withdrawn");
+            assert_eq!(late.error, problem::WITHDRAWN);
 
             server.delete_me().await.map_err(|p| p.message)?;
             let gone = server.me().await.expect_err("the account is gone");

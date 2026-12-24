@@ -640,7 +640,9 @@ fn encode(event: Event) -> Value {
             "source": "Chat",
             "text": detail,
         }),
-        Event::Welcome { .. } | Event::Whispers { .. } => json!({ "type": "ignored" }),
+        Event::Welcome { .. } | Event::Whispers { .. } | Event::MusicBots(_) => {
+            json!({ "type": "ignored" })
+        }
         Event::Limited => json!({ "type": "limited" }),
         Event::PermissionDenied => json!({ "type": "denied" }),
         Event::Refused(refusal) => json!({ "type": "refused", "text": refusal.sentence() }),

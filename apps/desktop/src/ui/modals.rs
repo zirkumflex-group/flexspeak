@@ -772,9 +772,109 @@ fn poked(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, poke: &Poke) {
         .build(k, layer);
 }
 
+/// Before something is deleted for good: what goes, and why it didn't work the last time.
+#[allow(clippy::too_many_arguments)]
+fn delete_prompt(
+    t: &Theme,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    key: &str,
+    title: &str,
+    detail: &str,
+    problem: Option<&String>,
+    (label, message): (&str, Option<Message>),
+    cancel: fn() -> Message,
+) {
+    let body = col()
+        .w_full()
+        .px(16.0)
+        .pb(16.0)
+        .gap(14.0)
+        .child(text(detail).font(ty::BODY).color(t.text).w_full().wrap())
+        .children(
+            problem.map(|problem| error_text(t, problem.clone()).key(format!("{key}-problem"))),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(size::GAP)
+                .child(el().grow(1.0))
+                // Return leaves things as they are.
+                .child(
+                    button(
+                        t,
+                        &format!("{key}-cancel"),
+                        "Cancel",
+                        None,
+                        Variant::Secondary,
+                        // Under way, it can't be called off.
+                        message.is_some().then(cancel),
+                    )
+                    .default_button(),
+                )
+                .child(button(
+                    t,
+                    &format!("{key}-confirm"),
+                    label,
+                    None,
+                    Variant::Danger,
+                    message,
+                )),
+        );
+    Dialog::new(key, title)
+        .open(true)
+        .fit()
+        .width(440.0)
+        .on_close(move |s: &mut App| {
+            let _ = s.update(cancel());
+        })
+        .child(body)
+        .build(k, layer);
+}
+
 pub fn build(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     if s.close_prompt {
         close_prompt(s, t, k, layer);
+        return;
+    }
+    if s.ui.recap_delete {
+        let detail = "Everything counted so far is deleted, here and in your account, and counting \
+                      stops.";
+        delete_prompt(
+            t,
+            k,
+            layer,
+            "recap-delete-prompt",
+            "Delete your usage data?",
+            detail,
+            None,
+            ("Delete Data", Some(Message::RecapDelete)),
+            || Message::RecapDeleteAsk(false),
+        );
+        return;
+    }
+    if s.ui.account_delete && s.monster.session.is_some() {
+        let detail = "This deletes your collection, saved settings, linked identities, passkeys \
+                      and usage data. It can't be undone.";
+        let deleting = s.monster.deleting;
+        delete_prompt(
+            t,
+            k,
+            layer,
+            "account-delete-prompt",
+            "Delete your account?",
+            detail,
+            s.monster.account_problem.as_ref(),
+            (
+                if deleting {
+                    "Deleting\u{2026}"
+                } else {
+                    "Delete Account"
+                },
+                (!deleting).then_some(Message::Monster(crate::monster::Action::DeleteAccount)),
+            ),
+            || Message::AccountDeleteAsk(false),
+        );
         return;
     }
     if let Some(id) = s.disconnect_prompt {

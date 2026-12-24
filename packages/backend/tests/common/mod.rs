@@ -137,6 +137,14 @@ impl Server {
         (status, String::from_utf8(bytes.to_vec()).unwrap())
     }
 
+    /// Puts the server on a port of this computer, for requests that arrive bit by bit.
+    pub async fn listen(&self) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, self.app.clone()).into_future());
+        address
+    }
+
     async fn answer(&self, req: Request<Body>) -> Answer {
         let res = self.app.clone().oneshot(req).await.unwrap();
         let status = res.status();

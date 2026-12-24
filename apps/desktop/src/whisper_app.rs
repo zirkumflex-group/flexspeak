@@ -377,6 +377,10 @@ impl App {
             held = whispering.held,
             "whisper started"
         );
+        // Not when one that is running goes on with nobody or somebody else.
+        if self.whispering.is_none() {
+            self.recap_note(flexspeak_api::usage::Metric::Whispers, 1);
+        }
         let going = Going {
             server: whispering.server.map_or(0, |id| id.0),
             target: whispering.target.clone(),

@@ -1002,6 +1002,10 @@ pub struct Tracker {
     poll: u64,
     /// The identities on this computer, offered at the last sign-in step.
     pub found: Vec<FoundIdentity>,
+    /// The account is being deleted, so its button waits for the answer.
+    pub deleting: bool,
+    /// Why the account couldn't be deleted, in the server's words.
+    pub account_problem: Option<String>,
     /// Link All goes on to the next one when one is linked.
     linking_all: bool,
     /// The uid of the one on its way, and those the server refused since Link All was pressed.
@@ -1261,12 +1265,27 @@ impl Tracker {
         Some(beat)
     }
 
+    /// The account is deleted, and the collection from before there were accounts was part of it:
+    /// the next one to sign in here doesn't get it. The file stays under another name.
+    pub fn put_local_away(&mut self, settings: &Path) {
+        self.local.clear();
+        let file = path(settings);
+        if !file.exists() {
+            return;
+        }
+        let now = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let away = file.with_file_name(format!("monster-deleted-{now}.sqlite"));
+        if let Err(error) = fs::rename(&file, away) {
+            tracing::warn!(target: "flexspeak::monster", "monster.sqlite couldn't be renamed: {error}");
+        }
+    }
+
     /// Whether the part of the page on show has a stage this card is opened on: the overview,
     /// or its flavour's own page.
     pub fn opens_here(&self, identity: &str) -> bool {
         let can = self.cans.iter().find(|can| can.identity() == identity);
         can.is_some_and(|can| match self.section {
-            Section::Overview => self.gate.is_none(),
+            Section::Overview => true,
             Section::Flavour(index) => can.flavour_index() == index,
             Section::Flavours | Section::Leaderboard | Section::Person(_) => false,
         })

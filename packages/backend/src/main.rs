@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use flexspeak_backend::{AppState, Clock, Config, Mail, backup, delete_account, router};
+use flexspeak_backend::{AppState, Clock, Config, Mail, backup, delete_account, reports, router};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -9,6 +9,7 @@ async fn main() {
     match args.first().map(String::as_str) {
         Some("healthcheck") => std::process::exit(if healthy() { 0 } else { 1 }),
         Some("backup") => std::process::exit(backup_to(args.get(1))),
+        Some("reports") => std::process::exit(print_reports(args.get(1))),
         Some("delete-account") => std::process::exit(delete_account_of(args.get(1))),
         _ => {}
     }
@@ -47,6 +48,8 @@ async fn main() {
             std::process::exit(2);
         }
     };
+
+    state.sweep_in_background();
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = match tokio::net::TcpListener::bind(addr).await {
@@ -132,6 +135,31 @@ fn backup_to(dest: Option<&String>) -> i32 {
         }
         Err(problem) => {
             eprintln!("backup failed: {problem}");
+            1
+        }
+    }
+}
+
+/// `flexspeak-backend reports [days]`: prints the problem reports of the last days (7 unless it
+/// says otherwise), one JSON object on each line.
+fn print_reports(days: Option<&String>) -> i32 {
+    let days = match days.map(|days| days.parse::<i64>()) {
+        None => 7,
+        Some(Ok(days)) if days > 0 => days,
+        Some(_) => {
+            eprintln!("usage: flexspeak-backend reports [days]");
+            return 2;
+        }
+    };
+    match reports(&data_dir(), days) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+            0
+        }
+        Err(problem) => {
+            eprintln!("the reports can't be read: {problem}");
             1
         }
     }

@@ -42,6 +42,8 @@ pub enum Effect {
     Leaderboard(Ranking),
     Person(i64),
     Hide(bool),
+    /// Delete the account and everything in it.
+    DeleteAccount,
     /// End this session on the server; the app has forgotten it already.
     SignOut(String),
 }
@@ -63,6 +65,7 @@ pub enum Answer {
     Leaderboard(Ranking, Result<api::Leaderboard, Problem>),
     Person(i64, Result<api::Collection, Problem>),
     Hidden(bool, Result<api::Me, Problem>),
+    Deleted(Result<(), Problem>),
 }
 
 /// A tap on one of the sign-in or account buttons.
@@ -84,6 +87,8 @@ pub enum Action {
     /// Leave the Identity step for the page, linked or not.
     Enter,
     SignOut,
+    /// Delete the account, once that was confirmed.
+    DeleteAccount,
 }
 
 /// Someone's board, opened from the leaderboard. `cans` is `None` until it arrives.
@@ -179,6 +184,8 @@ impl Tracker {
         self.gate_problem = None;
         self.linking_all = false;
         self.identities_asked = false;
+        self.deleting = false;
+        self.account_problem = None;
         self.poll += 1;
         self.loading = false;
         self.adding = false;
@@ -216,10 +223,6 @@ impl Tracker {
             if self.gate.is_none() {
                 self.gate = Some(Gate::Email);
             }
-            return Vec::new();
-        }
-        if self.gate.is_some() {
-            // Halfway through the identity step: carry on there.
             return Vec::new();
         }
         self.loading = self.cans.is_empty();
@@ -371,6 +374,14 @@ impl Tracker {
                 let mut effects = vec![Effect::Keep(None)];
                 effects.extend(session.map(Effect::SignOut));
                 effects
+            }
+            Action::DeleteAccount => {
+                if self.session.is_none() || self.deleting {
+                    return Vec::new();
+                }
+                self.deleting = true;
+                self.account_problem = None;
+                vec![Effect::DeleteAccount]
             }
         }
     }
@@ -724,6 +735,23 @@ impl Tracker {
                 // Offline, the page carries on with what it has.
                 _ => Vec::new(),
             },
+            Answer::Deleted(result) => {
+                if !std::mem::take(&mut self.deleting) || !signed {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(()) => {
+                        self.leave();
+                        self.gate = Some(Gate::Email);
+                        vec![Effect::Keep(None)]
+                    }
+                    Err(problem) if signed_out(&problem) => self.ended(),
+                    Err(problem) => {
+                        self.account_problem = Some(problem.message);
+                        Vec::new()
+                    }
+                }
+            }
             Answer::Cans(result) => {
                 if !signed {
                     return Vec::new();
@@ -969,6 +997,15 @@ mod tests {
         let mut t = online();
         assert!(t.connect(None).is_empty());
         assert_eq!(t.gate, Some(Gate::Email));
+    }
+
+    /// Signing in happens in Settings, so its last step may still be open there.
+    #[test]
+    fn the_page_loads_the_collection_while_the_identity_step_is_open() {
+        let mut t = signed_in();
+        t.gate = Some(Gate::Identity(Vec::new()));
+        assert_eq!(t.connect(None), [Effect::Me, Effect::Cans]);
+        assert!(matches!(t.gate, Some(Gate::Identity(_))));
     }
 
     #[test]

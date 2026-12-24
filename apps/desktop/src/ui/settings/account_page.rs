@@ -1,0 +1,185 @@
+//! Settings > Account: signing in, what is in the account, and what Flexspeak sends about how
+//! you use it.
+
+use rune_kit::Kit;
+
+use super::super::theme::Theme;
+use super::super::widgets::{Variant, button, flush_start, form_row};
+use super::super::{icons, monster};
+use super::{Row, Section, item, switch};
+use crate::monster::{Action, Gate};
+use crate::{App, Message};
+
+pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
+    let mut sections = Vec::new();
+    if let Some(choice) = monster::sync_choice(s, t) {
+        sections.push(
+            Section::open(
+                "account-sync",
+                "Settings Sync",
+                "sync settings account other computer keep choose",
+                vec![item("", "", choice)],
+            )
+            .untitled(),
+        );
+    }
+    sections.push(account(s, t, k));
+    sections.push(privacy(s, t, k));
+    sections
+}
+
+/// Who is signed in and the way out, or the way in.
+fn account(s: &App, t: &Theme, k: &Kit) -> Section {
+    let section = |boxed: bool, rows| {
+        let new = if boxed { Section::boxed } else { Section::open };
+        new(
+            "account",
+            "Account",
+            "account sign in log in login register email passkey",
+            rows,
+        )
+        .untitled()
+    };
+    let form = match &s.monster.gate {
+        // Signed out, before the page has asked for it.
+        None if s.monster.session.is_none() => Some(&Gate::Email),
+        gate => gate.as_ref(),
+    };
+    if let Some(gate) = form {
+        let form = monster::sign_in(s, t, k, gate, false);
+        return section(false, vec![item("", "", form)]);
+    }
+    let email = s.monster.me.as_ref().map(|me| me.email.clone());
+    let mut rows: Vec<Row> = vec![item(
+        "Signed in",
+        "sign out log out logout email sync",
+        form_row(
+            t,
+            // The server hasn't said whose it is yet.
+            email.unwrap_or_else(|| "Signed in".into()),
+            monster::sync_status(s).as_deref(),
+            button(
+                t,
+                "account-sign-out",
+                "Sign Out",
+                None,
+                Variant::Secondary,
+                Some(Message::Monster(Action::SignOut)),
+            ),
+        ),
+    )];
+    rows.push(item(
+        "TeamSpeak identities",
+        "link identity identities teamspeak collection",
+        form_row(
+            t,
+            "TeamSpeak identities",
+            None,
+            button(
+                t,
+                "account-identities",
+                "Link Identities",
+                Some(&icons::LINK),
+                Variant::Secondary,
+                (s.monster.me.is_some()).then_some(Message::Monster(Action::Identities)),
+            ),
+        ),
+    ));
+    rows.push(item(
+        "Delete account",
+        "delete remove account data gdpr",
+        form_row(
+            t,
+            "Delete account",
+            None,
+            button(
+                t,
+                "account-delete",
+                "Delete Account",
+                None,
+                Variant::Secondary,
+                Some(Message::AccountDeleteAsk(true)),
+            ),
+        ),
+    ));
+    section(true, rows)
+}
+
+/// The usage data and the problem reports, each with its own switch.
+fn privacy(s: &App, t: &Theme, k: &Kit) -> Section {
+    let mut rows = vec![
+        item(
+            "Usage data",
+            "usage data statistics recap telemetry analytics tracking count privacy opt out",
+            form_row(
+                t,
+                "Usage data",
+                Some("Time, streams, people and channels, saved to your account for recaps."),
+                switch(
+                    "recap-count",
+                    "Usage data",
+                    // On until it is switched off, though nothing counts before the OK.
+                    s.recap.counting() || s.recap.asks(),
+                    s.recap.works(),
+                    k,
+                    |_, on| Message::RecapCount(on),
+                ),
+            ),
+        ),
+        item(
+            "Crash and problem reports",
+            "crash problem reports errors bugs telemetry diagnostics logs send privacy opt out",
+            form_row(
+                t,
+                "Crash and problem reports",
+                Some("No names, chat or servers."),
+                switch(
+                    "problem-reports",
+                    "Crash and problem reports",
+                    s.problem_reports != Some(false),
+                    true,
+                    k,
+                    |_, on| Message::ProblemReports(on),
+                ),
+            ),
+        ),
+    ];
+    let holds = s.recap.holds();
+    if holds || s.recap.erasing() {
+        rows.push(item(
+            "Delete usage data",
+            "delete usage data statistics recap erase gdpr",
+            form_row(
+                t,
+                "Delete usage data",
+                (!holds).then_some("Deleted here. Your account follows once the server answers."),
+                button(
+                    t,
+                    "recap-delete",
+                    "Delete Data",
+                    None,
+                    Variant::Secondary,
+                    holds.then_some(Message::RecapDeleteAsk(true)),
+                ),
+            ),
+        ));
+    }
+    Section::boxed(
+        "privacy",
+        "Privacy",
+        "privacy data telemetry sent collect gdpr",
+        rows,
+    )
+    .note(
+        flush_start(button(
+            t,
+            "privacy-whats-sent",
+            "What Is Sent",
+            None,
+            Variant::Ghost,
+            Some(Message::WhatIsSent),
+        ))
+        .ml(2.0 - 12.0)
+        .self_start(),
+    )
+}

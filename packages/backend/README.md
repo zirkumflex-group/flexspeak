@@ -100,7 +100,7 @@ Everything is in `flexspeak.sqlite`:
 | --- | --- |
 | `users` | Email address, display name, when the account was made, whether it is hidden, whether local cans were imported, the account's secret roll key, its passkey user handle, and the last can number handed out. |
 | `login_codes` | For each address with a pending code: the code's SHA-256 hash, when it runs out (10 minutes), and the tries left (5). |
-| `hits` | One row each time a rate-limited thing happens (a code sent to an address, a code or passkey sign-in asked for from a network address, a settings save by an account, a read or save of channel chat or room for a chat file asked for by an account), kept for an hour. |
+| `hits` | One row each time a rate-limited thing happens (a code sent to an address, a code or passkey sign-in asked for from a network address, a settings save by an account, a read or save of channel chat or room for a chat file asked for by an account, usage data sent or read by an account, runs in the problem reports sent from a network address), kept for an hour. |
 | `sessions` | The SHA-256 of each session token, whose it is, and when it runs out (30 days after it was last used). |
 | `tickets` | The SHA-256 of each passkey ticket, its kind, whose it is once known, and whether the passkey page finished it. 15 minutes, used once. |
 | `passkeys` | Each passkey's credential id and public key, as `webauthn-rs` stores it, with when it was made and last used. |
@@ -111,7 +111,12 @@ Everything is in `flexspeak.sqlite`:
 | `chat_lines` | Saved channel chat: the TeamSpeak server's uid, the channel, when it was said (by the backend's clock), the writer's uid and name as the server listed them, the text, and the account whose app sent it first. Writers include people who never use Flexspeak. Kept 30 days, at most 500 lines per channel. |
 | `chat_claims` | Which identity's app sent which line, under the key the app gave it, so each app's copy is matched once and a resent line isn't kept twice. Kept an hour. |
 | `chat_files` | When an account was given room for a chat file on Files, and its size, to hold it to its allowance. No name, token or link. Kept a day. |
+| `usage_agreements` | Who said yes to usage data, to which terms and when, and the key their apps report under. |
+| `usage_days` | What one computer of an account counted on one day, as JSON: totals by the hour, and the time with each person and in each channel, by id and name. The people include some who never use Flexspeak, so only the account itself ever gets it back. Kept until the person deletes it. |
+| `reports` | Crashes and problems in runs of the app, as JSON, under a random number for each computer. No account, names or servers. Kept 90 days, at most 20 000. |
 
-Sign-in codes, session tokens and tickets are only stored as hashes, and none of them, nor email bodies, nor settings, nor chat, are logged. `DELETE /v1/me` removes the account's row and, with it, everything above that belongs to it, including the chat lines its identities said; lines its app sent for others stay, no longer tied to it.
+`flexspeak-backend reports [days]` prints the problem reports of the last days, one JSON line each.
+
+Sign-in codes, session tokens and tickets are only stored as hashes, and none of them, nor email bodies, nor settings, nor chat, nor usage data, are logged. `DELETE /v1/me` removes the account's row and, with it, everything above that belongs to it, including the chat lines its identities said; lines its app sent for others stay, no longer tied to it.
 
 Backups are copies of this file; see [Backups](#backups) above and [`DEPLOY.md`](DEPLOY.md).

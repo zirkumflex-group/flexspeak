@@ -1,7 +1,8 @@
 //! The Flexspeak backend: accounts and sign-in, linked TeamSpeak identities, settings sync, the
-//! Monster collection (the cans people add, the cards they roll, the leaderboard), and the saved
-//! chat of one TeamSpeak server's channels, with room on Zirkumflex Files for the files sent
-//! there. Every call it answers is specified in the `flexspeak_api` crate.
+//! Monster collection (the cans people add, the cards they roll, the leaderboard), the usage data
+//! of those who agreed to it, problem reports, and the saved chat of one TeamSpeak server's
+//! channels, with room on Zirkumflex Files for the files sent there. Every call it answers is
+//! specified in the `flexspeak_api` crate.
 
 mod chat;
 pub mod config;
@@ -13,10 +14,12 @@ mod login;
 mod mail;
 mod me;
 mod passkey;
+mod reports;
 mod secret;
 mod settings;
 mod shelf;
 pub mod teamspeak;
+mod usage;
 
 use std::{
     collections::HashMap,
@@ -26,22 +29,23 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicI64, Ordering},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     Router,
-    extract::{ConnectInfo, FromRequestParts, Request},
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Request},
     http::{StatusCode, request::Parts},
     middleware::{self, Next},
     response::Response,
     routing::{delete, get, post},
 };
+use flexspeak_api::report::REPORT_BYTES;
 use rusqlite::Connection;
 use webauthn_rs::{Webauthn, WebauthnBuilder};
 
 pub use config::{Config, Mail};
-pub use db::{backup, delete_account};
+pub use db::{backup, delete_account, reports};
 use error::ApiError;
 
 /// The server's sense of time, in Unix seconds. Tests set and move it by hand.
@@ -189,6 +193,23 @@ impl AppState {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Drops what has run out, now and every ten minutes. Without it, rate-limit rows with a
+    /// network address or an email address in them would stay until the next sign-in.
+    pub fn sweep_in_background(&self) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            loop {
+                {
+                    let db = state.db();
+                    if let Err(err) = db::sweep(&db, state.now()).and_then(|()| db::tidy(&db)) {
+                        tracing::error!("sweeping the database: {err}");
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(600)).await;
+            }
+        });
+    }
+
     fn now(&self) -> i64 {
         self.clock.now()
     }
@@ -224,7 +245,19 @@ pub fn router(state: AppState) -> Router {
         .route("/passkeys/finish", post(passkey::finish))
         .route("/chat/server", get(chat::server))
         .route("/chat/lines", get(chat::lines).post(chat::save))
-        .route("/chat/files", post(chat::file));
+        .route("/chat/files", post(chat::file))
+        .route(
+            "/usage",
+            get(usage::get)
+                .post(usage::report)
+                .delete(usage::delete)
+                .layer(DefaultBodyLimit::max(usage::BYTES)),
+        )
+        .route("/usage/agree", post(usage::agree))
+        .route(
+            "/reports",
+            post(reports::receive).layer(DefaultBodyLimit::max(REPORT_BYTES)),
+        );
     Router::new()
         .nest("/v1", v1)
         .route("/passkey", get(passkey::page))

@@ -2,7 +2,7 @@
 
 ## First launch
 
-When `settings.json` does not exist, the app opens setup: username, one saved server, OS permissions, audio devices/local testing, the chat layout, hotkeys, and last your account. The account step signs in to the backend or creates an account, the same way as the Monster page; a large button skips it, since for now an account is only used for caffeine tracking. Builds without a backend leave that step out. The configuration is written when the hotkeys step is done (or after **Finish Setup** without an account step), so leaving the account step either way only closes setup. Closing an unfinished setup leaves no default file behind, so the next launch starts setup again. A valid existing configuration skips setup. A malformed or unreadable file is preserved and opens **Settings → General** with an error instead of being replaced by onboarding.
+When `settings.json` does not exist, the app opens setup: username, one saved server, OS permissions, audio devices/local testing, the chat layout, hotkeys, and last your account. The account step signs in to the backend or creates an account, the same way as **Settings → Account**; a large button skips it. Builds without a backend leave that step out. The configuration is written when the hotkeys step is done (or after **Finish Setup** without an account step), so leaving the account step either way only closes setup. Closing an unfinished setup leaves no default file behind, so the next launch starts setup again. A valid existing configuration skips setup. A malformed or unreadable file is preserved and opens **Settings → General** with an error instead of being replaced by onboarding.
 
 If a TeamSpeak 6 install is found, the first step offers to carry over its settings. Nothing is read until that button is pressed. The display name, saved server addresses, the microphone and speakers (matched by name) and push-to-talk with its release delay are then filled in, and the Nickname, Server and Audio steps show each value under **From TeamSpeak 6**, with **Use** to return to it after a change. Every imported server is saved unless removed there. The display name shares a record with login data: only that field is copied out, and the rest is neither kept nor logged. Your [identities](#teamspeak-identities) come over with the same button, TeamSpeak 3's too, and the Server step has a picker for the one to use on the server you enter and the others setup adds. Run again later, it starts with the one that server is saved with and leaves the others alone; servers it adds then start with the one TeamSpeak uses by default, if you import. If TeamSpeak 3 is installed too, its [friends and blocked people](#friends-and-blocked-people) come over with it. With TeamSpeak 3 alone, the first step offers what that has: your identities, friends and blocked people. Server passwords and shortcuts are not imported. TeamSpeak does not document this file, so anything unexpected is skipped. The location is confirmed on macOS (`~/Library/Preferences/TeamSpeak/Default/settings.db`) and Windows (`%APPDATA%\TeamSpeak\Default\settings.db`); the Linux equivalent is assumed.
 
@@ -32,7 +32,7 @@ Then choose one for each server, under **Identity** in its Add or Edit dialog. A
 
 An identity can be removed (a second press confirms) once no saved server uses it. That removes Flexspeak's copy only. If the file of a chosen identity is missing, Flexspeak doesn't connect to that server and says so, rather than arriving as someone else. The choice and the identities stay on this computer and are not part of settings sync: a server added on another computer starts here with the one all the others use. A server lets one identity connect only so often at a time, so TeamSpeak running with the same one there can keep you out, as can an earlier connection the server hasn't dropped yet; the card then says so.
 
-Someone signed in to the Monster page finds **Identities** beside their address there, to link the ones brought over. Shared channel history and your collection go by the identity you are on the server with, so link the one you use.
+**Settings → Account → Link Identities** links the ones brought over to your account. Shared channel history and your collection go by the identity you are on the server with, so link the one you use.
 
 Identities are kept as one file each in `identities`, beside Flexspeak's own `identity.txt` (`--identity-path` shows where), saved with owner-only permissions on Unix. They are private keys: whoever has the file can be you on a server. They are never logged and not part of Save Diagnostics.
 
@@ -219,6 +219,15 @@ Appearance applies and saves immediately. It is stored as an optional `appearanc
 ```json
 "appearance": { "scheme": "system", "light_theme": "grove", "dark_theme": "ember" }
 ```
+
+## Account and privacy
+
+**Settings → Account** signs you in and out, links TeamSpeak identities and deletes the account. The Monster page leads there while you are signed out. Builds without a backend don't have the page.
+
+Under **Privacy** are two switches, both preset to on: **Usage data** (statistics for a recap) and **Crash and problem reports**. Nothing is counted or sent before you press OK on the card about them, or switch one on yourself; what they hold is in the [README](../README.md#usage-data-and-problem-reports).
+
+- Usage data is counted into `recap.sqlite` beside `settings.json` and sent to the account a day at a time. Each account signed in on a computer has its own counts and its own switch. Switching it off keeps what was counted; **Delete Data** removes it here and from the account, and stops the account's other computers too.
+- The reports' switch is `problem_reports` in `settings.json` (`true`, `false`, or absent before you answered), for this computer only. `reports.json` beside it holds a random number for this computer and which runs were looked at; switching reports off deletes it.
 
 ## Errors and rate limiting
 
