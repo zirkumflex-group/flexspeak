@@ -40,7 +40,7 @@ Identities are kept as one file each in `identities`, beside Flexspeak's own `id
 
 **Settings → Server → Mark friends and blocked people** is off at first, and until it is on nothing about it shows anywhere. On, the menu on a person in the channel tree has **Add Friend** and **Block**:
 
-- A friend's name is green and a blocked person's red, in the channel tree and in the chat.
+- A friend's name is green and a blocked person's red, in the channel tree and in the chat. Both stay the same in every theme.
 - Each has a sound of their own for joining and leaving your channel, whether they switched, connected or were moved. Being kicked, banned or losing the connection keeps its own sound, since that says more. **Settings → Sounds** has a group for the four while marks are on.
 - Blocking someone also mutes them. The mute stays a setting of its own: **Unmute** in the same menu lets you hear them, and they are still blocked. Unblocking them, or making them a friend, unmutes them. Blocking doesn't hide what they write or stop their pokes.
 

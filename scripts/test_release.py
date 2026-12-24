@@ -121,16 +121,16 @@ class HomebrewReleaseTests(unittest.TestCase):
             (self.root / name).write_bytes(b"test artifact")
         switches = self.root / "platforms.json"
         with patch.object(release, "OUTPUT", self.root), patch.object(release, "SWITCHES", switches):
-            switches.write_text('{"windows": true, "macos": true, "linux": true}', encoding="utf-8")
+            switches.write_text('{"windows": true, "macos": true, "linux": true, "ios": false}', encoding="utf-8")
             with self.assertRaises(ValueError):
                 release.checksums()
             self.assertFalse((self.root / "SHA256SUMS.txt").exists())
             # With Linux off, a release is complete without its packages.
-            switches.write_text('{"windows": true, "macos": true, "linux": false}', encoding="utf-8")
+            switches.write_text('{"windows": true, "macos": true, "linux": false, "ios": false}', encoding="utf-8")
             release.checksums()
             listed = (self.root / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(listed), 4)
-            switches.write_text('{"windows": true, "macos": true, "linux": true}', encoding="utf-8")
+            switches.write_text('{"windows": true, "macos": true, "linux": true, "ios": false}', encoding="utf-8")
             for name in ("Flexspeak-linux-x64.tar.gz", "Flexspeak-linux-x64.pkg.tar.zst"):
                 (self.root / name).write_bytes(b"linux artifact")
             release.checksums()
@@ -288,6 +288,8 @@ class PlatformSwitchTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def outputs(self, switches, **options):
+        if isinstance(switches, dict):
+            switches = {"ios": False, **switches}
         self.switches.write_text(json.dumps(switches), encoding="utf-8")
         return release.platform_outputs(**options)
 
@@ -304,6 +306,23 @@ class PlatformSwitchTests(unittest.TestCase):
         self.assertEqual((outputs["test-os"], outputs["test-cache"]), ("windows-2022", "windows-checks"))
         self.assertEqual(outputs["macos"], "true")
         self.assertEqual(self.outputs({"windows": True, "macos": False, "linux": False})["macos"], "false")
+
+    def test_the_iphone_app_has_a_switch_and_is_in_no_release(self):
+        desktop = {"windows": True, "macos": False, "linux": False}
+        off, on = (self.outputs({**desktop, "ios": built}) for built in (False, True))
+        self.assertEqual((off["ios"], on["ios"]), ("false", "true"))
+        self.assertEqual(off["matrix"], on["matrix"])
+        self.assertEqual(self.outputs(desktop, everything=True)["ios"], "true")
+        # It can't stand in for a platform a release is built for.
+        with self.assertRaises(ValueError):
+            self.outputs({"windows": False, "macos": False, "linux": False, "ios": True})
+        # Nothing takes a Mac before the switch was asked.
+        workflow = (release.ROOT / ".github/workflows/ios.yml").read_text(encoding="utf-8")
+        jobs = re.split(r"\n  (?=\w+:\n)", workflow.split("\njobs:\n")[1])
+        for job in jobs:
+            if "runs-on: macos" in job:
+                self.assertIn("needs: [platforms, ", job)
+                self.assertIn("&& needs.platforms.outputs.ios == 'true' &&", job)
 
     def test_linux_runs_the_release_test_while_it_is_on(self):
         outputs = self.outputs({"windows": True, "macos": True, "linux": True})
@@ -370,7 +389,7 @@ class InAppUpdaterContractTests(unittest.TestCase):
         packages = {name for platform in release.PLATFORMS.values() for name in platform["packages"]}
         self.assertTrue(set(names.values()) <= packages)
         switches = self.root / "platforms.json"
-        switches.write_text(json.dumps(dict.fromkeys(release.PLATFORMS, True)), encoding="utf-8")
+        switches.write_text(json.dumps({**dict.fromkeys(release.PLATFORMS, True), "ios": False}), encoding="utf-8")
         with patch.object(release, "OUTPUT", self.root), patch.object(release, "SWITCHES", switches):
             release.checksums()
         listed = {line.split("  ", 1)[1] for line in (self.root / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()}

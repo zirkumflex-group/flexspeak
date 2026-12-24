@@ -314,9 +314,11 @@ pub const SCENES: &[Scene] = &[
     ("member-menu-blocked", member_menu_blocked),
     ("contacts-tree", contacts_tree),
     ("contacts-tree-light", contacts_tree_light),
+    ("contacts-tree-hackerman", contacts_tree_hackerman),
     ("contacts-chat", contacts_chat),
     ("settings-contacts", settings_contacts),
     ("settings-contacts-off", settings_contacts_off),
+    ("settings-contacts-hackerman", settings_contacts_hackerman),
     ("settings-contacts-many", settings_contacts_many),
     ("settings-contacts-import", settings_contacts_import),
     (
@@ -5012,6 +5014,28 @@ fn contacts_tree(s: &mut App) {
 fn contacts_chat(s: &mut App) {
     contacts_tree(s);
     chat_talk(s);
+}
+
+/// In a theme whose own red is a green.
+fn contacts_tree_hackerman(s: &mut App) {
+    contacts_tree(s);
+    hackerman(s);
+}
+
+fn settings_contacts_hackerman(s: &mut App) {
+    settings_contacts(s);
+    hackerman(s);
+}
+
+fn hackerman(s: &mut App) {
+    let theme = s.theme_library.find("omarchy-hackerman");
+    s.omarchy = theme
+        .and_then(|t| t.dark)
+        .map(|colors| crate::omarchy::Current {
+            name: "Hackerman".into(),
+            dark: true,
+            colors,
+        });
 }
 
 fn contacts_tree_light(s: &mut App) {
