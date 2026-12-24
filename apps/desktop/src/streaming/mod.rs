@@ -13,6 +13,8 @@ mod process_audio;
 mod protocol;
 mod publish_media;
 pub mod publishing;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios", test))]
+mod room;
 mod rtc;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios", test))]
 mod sdp;
@@ -33,7 +35,7 @@ pub use publish_media::sources as share_sources;
 pub use publish_media::still as share_still;
 
 pub(crate) use rtc::Output as MediaEvent;
-pub use session::{SESSION_ENDED, Session, connection_ended, ended_as_expected, publisher_said_no};
+pub use session::{SESSION_ENDED, Session, ended_as_expected, publisher_said_no};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -145,7 +147,7 @@ pub struct Stats {
 }
 
 /// A watched stream's video on the way in: what went missing and what was done about it.
-/// Totals since the watch began, except `jitter_ms` and `rtt_ms`.
+/// Totals since the watch began, except `buffer_ms`, `jitter_ms` and `rtt_ms`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Receive {
     /// Packets lost on the way.
@@ -163,6 +165,8 @@ pub struct Receive {
     /// app measures itself (see [`health::Stillness`]).
     pub freezes: u32,
     pub freeze_seconds: f64,
+    /// How long pictures lately waited in the receiver's own buffer.
+    pub buffer_ms: f64,
     /// Packet arrival jitter, and the round trip to the streamer.
     pub jitter_ms: f64,
     pub rtt_ms: f64,
@@ -183,7 +187,8 @@ pub struct Sound {
     pub buffer_ms: f64,
     /// How much later than the picture belonging to it the sound is heard, by the publisher's
     /// clocks and what the output device says about itself; negative is earlier. `None` while
-    /// there is nothing to go by.
+    /// there is nothing to go by, and while the picture isn't kept with it, as on a stream
+    /// nobody hears.
     pub behind_ms: Option<f64>,
     /// How long the picture is made to wait for the sound, 0 when it isn't (see [`sync`]).
     pub hold_ms: f64,
@@ -196,6 +201,9 @@ pub struct Sound {
 
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// The connection to the server was lost. Comes before the events that end your shares and
+    /// each watched stream for it, and before the empty list of streams.
+    Lost,
     Publishing(publishing::Status),
     Catalog(Vec<StreamInfo>),
     /// Everyone the server says is streaming, in any channel you can see, so the channel tree
@@ -824,6 +832,8 @@ impl View {
     }
     pub fn update(&mut self, event: Event) {
         match event {
+            // The app notes what ran, to take it up again.
+            Event::Lost => {}
             Event::Publishing(status) => {
                 self.sharing.update(status);
                 self.sync_own();
@@ -1140,6 +1150,9 @@ struct SurfaceState {
     picture: Option<Arc<dyn Planes>>,
     #[cfg(test)]
     image: Option<Image>,
+    /// Whether the picture was taken by a test already.
+    #[cfg(test)]
+    taken: bool,
 }
 
 /// Stream audio, apart from the pictures: the voice tick that mixes it never waits behind a
@@ -1329,29 +1342,8 @@ impl Surface {
         let (width, height) = size;
         #[cfg(test)]
         {
-            // Where a chroma sample lies in its row, by plane format.
-            let ([(y, sy), (u, su), (v, sv)], step) = match picture.planes() {
-                PlaneData::I420(planes) => (planes, 1),
-                PlaneData::Nv12([luma, (uv, stride)]) => {
-                    ([luma, (uv, stride), (&uv[1..], stride)], 2)
-                }
-            };
-            let mut pixels = Vec::with_capacity((width * height * 4) as usize);
-            for row in 0..height as usize {
-                for x in 0..width as usize {
-                    let chroma = row / 2;
-                    pixels.extend(i601_pixel(
-                        y[row * sy + x],
-                        u[chroma * su + x / 2 * step],
-                        v[chroma * sv + x / 2 * step],
-                    ));
-                }
-            }
-            state.image = Some(Image {
-                width,
-                height,
-                pixels,
-            });
+            state.image = None;
+            state.taken = false;
         }
         let previous = state.picture.replace(picture);
         state.sequence += 1;
@@ -1442,7 +1434,38 @@ impl Surface {
     /// The newest decoded image, once. Test builds keep a copy for checking decoded pixels.
     #[cfg(test)]
     pub fn take(&self) -> Option<Image> {
-        self.state.lock().unwrap().image.take()
+        let mut state = self.state.lock().unwrap();
+        if std::mem::replace(&mut state.taken, true) {
+            return None;
+        }
+        if let Some(image) = state.image.take() {
+            return Some(image);
+        }
+        // Converted only now: for a large picture that takes longer than it is shown.
+        let (frame, picture) = (state.frame?, state.picture.clone()?);
+        drop(state);
+        let (width, height) = (frame.width, frame.height);
+        // Where a chroma sample lies in its row, by plane format.
+        let ([(y, sy), (u, su), (v, sv)], step) = match picture.planes() {
+            PlaneData::I420(planes) => (planes, 1),
+            PlaneData::Nv12([luma, (uv, stride)]) => ([luma, (uv, stride), (&uv[1..], stride)], 2),
+        };
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for row in 0..height as usize {
+            for x in 0..width as usize {
+                let chroma = row / 2;
+                pixels.extend(i601_pixel(
+                    y[row * sy + x],
+                    u[chroma * su + x / 2 * step],
+                    v[chroma * sv + x / 2 * step],
+                ));
+            }
+        }
+        Some(Image {
+            width,
+            height,
+            pixels,
+        })
     }
     pub fn set_audio_enabled(&self, enabled: bool) {
         let mut audio = self.audio();

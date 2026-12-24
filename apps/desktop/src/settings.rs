@@ -57,8 +57,8 @@ pub struct Settings {
     /// New releases download in the background; installing still waits for Restart.
     #[serde(skip_serializing_if = "is_true")]
     pub auto_download_updates: bool,
-    /// Settings > Updates: what you share as an update restarts the app goes live again
-    /// afterwards (`crate::resume::Share`).
+    /// Settings > Streaming: what you share as an update restarts the app, or as the connection
+    /// drops, goes live again afterwards (`crate::resume::Share`).
     #[serde(skip_serializing_if = "is_true")]
     pub share_after_update: bool,
     /// Saved straight away when changed.

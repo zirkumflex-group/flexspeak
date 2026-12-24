@@ -1,5 +1,5 @@
 //! With debug logging on, how a server is laid out: its channel tree and its roles go to the log
-//! when you join and whenever they change, and the roles' icons into a folder beside the logs.
+//! once you have joined and whenever they change, and the roles' icons into a folder beside the logs.
 //! Nobody's name is in either.
 
 use crate::client::Channel;

@@ -60,6 +60,9 @@ pub struct Server {
     /// Moves on with every sign-in and sign-out, so an answer from before is dropped.
     generation: u64,
     state: Lookup,
+    /// What it last named, and whether that takes files, as logged: it is asked again and
+    /// again, and mostly says the same.
+    logged: Option<Option<(String, bool)>>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -117,6 +120,7 @@ impl Server {
     pub fn reset(&mut self) {
         self.generation += 1;
         self.state = Lookup::Unknown;
+        self.logged = None;
     }
 
     /// Whether to ask the backend now. `wanted` when the answer matters: signed in, sharing
@@ -149,6 +153,7 @@ impl Server {
         if generation != self.generation {
             return false;
         }
+        self.log(&answer);
         let held = match &self.state {
             Lookup::Rechecking { uid, files } => Some((uid.clone(), *files)),
             _ => None,
@@ -182,6 +187,32 @@ impl Server {
         };
         self.state = state;
         ended
+    }
+
+    fn log(&mut self, answer: &Result<Option<ChatServer>, Problem>) {
+        let named = match answer {
+            Ok(server) => server
+                .as_ref()
+                .map(|server| (server.uid.clone(), server.files)),
+            Err(problem) => {
+                tracing::debug!(
+                    "The backend didn't say whose channel history it keeps: {}",
+                    problem.error
+                );
+                return;
+            }
+        };
+        if self.logged.as_ref() == Some(&named) {
+            return;
+        }
+        match &named {
+            Some((_, files)) => tracing::info!(
+                files,
+                "The backend keeps channel history for one TeamSpeak server"
+            ),
+            None => tracing::info!("The backend keeps no channel history"),
+        }
+        self.logged = Some(named);
     }
 }
 

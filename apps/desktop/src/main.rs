@@ -96,8 +96,8 @@ const TOAST_GAP: std::time::Duration = std::time::Duration::from_secs(10);
 /// Why system audio stayed off on a running share.
 const NO_SYSTEM_AUDIO_DEVICE: &str =
     "No output device was found to take it from. Your share carries on without sound.";
-/// How long after an update's restart your shares may still go live again. Later you may be
-/// doing something else, and don't expect your screen to be seen.
+/// How long after an update's restart or a lost connection your shares may still go live again.
+/// Later you may be doing something else, and don't expect your screen to be seen.
 const RESHARE_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 /// How long after one look for the sources to share again the next one waits.
 const RESHARE_LOOK: std::time::Duration = std::time::Duration::from_secs(5);
@@ -321,7 +321,7 @@ struct App {
     muted_notice: bool,
     /// A notice says that your microphone is on when a server connects with it open.
     mic_on_notice: bool,
-    /// What you share as an update restarts the app goes live again afterwards.
+    /// What you share as an update restarts the app, or as the connection drops, goes live again.
     share_after_update: bool,
     /// `custom_themes` as written in the settings file.
     custom_themes: Vec<serde_json::Value>,
@@ -515,6 +515,8 @@ struct ServerSession {
     /// When whatever isn't live by then is no longer waited for. Set once this server is the one
     /// shown and connected.
     rewatch_until: Option<Instant>,
+    /// How long after that first list they may still come back.
+    rewatch_wait: std::time::Duration,
     /// Streams of people you auto-watch whose watch failed, by stream, to be tried again.
     watch_retries: HashMap<String, WatchRetry>,
     /// The channel you asked to join, to tell that apart from being moved.
@@ -648,11 +650,29 @@ impl MicBack {
     }
 }
 
-/// Shares to take up again after an update's restart, once back in the channel they ran in.
-/// Starting or stopping a share by hand, leaving the channel and switching the setting off all
-/// end it: from then on only you put something on air.
+/// What ended the shares that are to go live again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Interruption {
+    Update,
+    LostConnection,
+}
+
+impl Interruption {
+    /// When they ran, as a notice says it.
+    fn before(self) -> &'static str {
+        match self {
+            Self::Update => "before the update",
+            Self::LostConnection => "before the connection dropped",
+        }
+    }
+}
+
+/// Shares to take up again after an update's restart or a lost connection, once back in the
+/// channel they ran in. Starting or stopping a share by hand, leaving the channel and switching
+/// the setting off all end it: from then on only you put something on air.
 #[derive(Debug)]
 struct Reshare {
+    after: Interruption,
     channel: u64,
     /// Whether you have been back in it: from then on, going to another one ends it.
     reached: bool,
@@ -664,23 +684,31 @@ struct Reshare {
     /// sleeps: a lid opened again hours later must not put anything on air.
     until: SystemTime,
     /// What is to be said of the ones that can't come back.
-    gone: Vec<&'static str>,
+    gone: Vec<String>,
     /// What you were told, of those and of the ones waited for.
     said: String,
 }
 
 impl Reshare {
     fn new(saved: &resume::Server, restarted: SystemTime) -> Option<Self> {
-        Some(Self {
-            channel: saved.channel?,
+        let mut reshare = Self::none(Interruption::Update, saved.channel?, restarted);
+        reshare.shares = Some(saved.shares.clone()).filter(|shares| !shares.is_empty())?;
+        Some(reshare)
+    }
+
+    /// Nothing yet to share again in this channel, after an interruption `at` this time.
+    fn none(after: Interruption, channel: u64, at: SystemTime) -> Self {
+        Self {
+            after,
+            channel,
             reached: false,
-            shares: Some(saved.shares.clone()).filter(|shares| !shares.is_empty())?,
+            shares: Vec::new(),
             look: Instant::now(),
             looking: false,
-            until: restarted + RESHARE_WAIT,
+            until: at + RESHARE_WAIT,
             gone: Vec::new(),
             said: String::new(),
-        })
+        }
     }
 }
 
@@ -738,6 +766,7 @@ impl ServerSession {
             catalog_quiet: None,
             rewatch: Vec::new(),
             rewatch_until: None,
+            rewatch_wait: REWATCH_WAIT,
             shown: 0,
             watch_retries: HashMap::new(),
             resume_until: None,
@@ -856,7 +885,7 @@ impl ServerSession {
         let again: Vec<_> = again
             .map(|watch| Again::Stream(watch.stream.id.clone()))
             .collect();
-        self.expect(again);
+        self.expect(again, REWATCH_WAIT);
         self.streaming.leave(|watch| !watch.comeback.by_hand);
         self.streaming.clear_picture();
     }
@@ -869,19 +898,32 @@ impl ServerSession {
             self.streaming.arrange(before);
         }
         let members = || self.state.channels.iter().flat_map(|c| &c.members);
-        let watched = self
+        let watched: Vec<_> = self
             .streaming
             .watches()
             .filter_map(|watch| members().find(|member| member.id == watch.stream.publisher))
             .filter(|member| !member.uid.is_empty())
             .map(|member| Again::Person(member.uid.clone()))
             .collect();
-        self.expect(watched);
+        if !watched.is_empty() {
+            tracing::info!(
+                target: "flexspeak::stream",
+                session = self.id.0,
+                streams = watched.len(),
+                "to be watched again once the connection is back"
+            );
+        }
+        self.expect(watched, REWATCH_WAIT_LOST);
         self.streaming.leave(|_| true);
     }
 
-    /// Adds to what is watched again, each thing once.
-    fn expect(&mut self, streams: Vec<Again>) {
+    /// Adds to what is watched again, each thing once, and how long it is waited for at least.
+    fn expect(&mut self, streams: Vec<Again>, wait: std::time::Duration) {
+        self.rewatch_wait = if self.rewatch.is_empty() {
+            wait
+        } else {
+            self.rewatch_wait.max(wait)
+        };
         for again in streams {
             if !self.rewatch.contains(&again) {
                 self.rewatch.push(again);
@@ -908,7 +950,7 @@ impl ServerSession {
         if self.rewatch.is_empty() {
             return Vec::new();
         }
-        let until = *self.rewatch_until.get_or_insert(now + REWATCH_WAIT);
+        let until = *self.rewatch_until.get_or_insert(now + self.rewatch_wait);
         let members = self.state.channels.iter().flat_map(|c| &c.members);
         let uids: BTreeMap<u16, &String> = members.map(|member| (member.id, &member.uid)).collect();
         let mut due = Vec::new();
@@ -1278,6 +1320,9 @@ fn trace_message(message: &Message) {
             | Message::ChatDownloadStop(_)
             | Message::ChatDownloadReveal(_)
             | Message::RoleIcons(..)
+            // Every two seconds while the share menu is open; a list that fails is worth a line.
+            | Message::RefreshQuickSources
+            | Message::QuickSources(Ok(_))
     );
     if quiet {
         return;
@@ -1314,8 +1359,10 @@ fn trace_event(id: hub::SessionId, event: &client::Event) {
             target: "flexspeak::connection", session, wait_s = wait.as_secs_f32(), ?cause,
             "reconnecting"
         ),
+        // Sent whenever something works, whether or not it had failed; what was shown as a
+        // problem and is over is logged by the alerts.
         Event::Recovered(source) => {
-            tracing::info!(target: "flexspeak::connection", session, ?source, "recovered")
+            tracing::trace!(target: "flexspeak::connection", session, ?source, "recovered")
         }
         Event::Whispers { from, .. } => {
             tracing::debug!(target: "flexspeak::whisper", session, from = from.len(), "whispers to you")
@@ -1361,9 +1408,29 @@ fn trace_event(id: hub::SessionId, event: &client::Event) {
         Event::Usage {
             network,
             connection,
-        } => tracing::debug!(
-            target: "flexspeak::connection", session, ?network, ?connection, "usage"
-        ),
+        } => {
+            let one = |value: Option<f64>| value.map(|value| (value * 10.0).round() / 10.0);
+            let loss = |value: Option<f32>| one(value.map(f64::from));
+            let kbit = |bytes: f64| (bytes * 8.0 / 1000.0).round() as u64;
+            tracing::debug!(
+                target: "flexspeak::connection",
+                session,
+                ping_ms = one(connection.ping_ms),
+                ping_deviation_ms = one(connection.ping_deviation_ms),
+                loss_in = loss(connection.packet_loss_in),
+                loss_in_voice = loss(connection.loss_in.voice),
+                loss_in_keepalive = loss(connection.loss_in.keepalive),
+                loss_in_control = loss(connection.loss_in.control),
+                loss_out = loss(connection.packet_loss_out),
+                silent_s = connection.server_silent_seconds,
+                idle_s = connection.idle_seconds,
+                up_kbit = kbit(network.upload_per_second),
+                down_kbit = kbit(network.download_per_second),
+                up_total = network.uploaded,
+                down_total = network.downloaded,
+                "usage"
+            )
+        }
         Event::Poked { from, .. } => {
             tracing::info!(target: "flexspeak::connection", session, from = from.as_str(), "poked")
         }
@@ -1383,6 +1450,9 @@ fn trace_event(id: hub::SessionId, event: &client::Event) {
 fn trace_stream(session: u64, event: &streaming::Event) {
     use streaming::Event;
     match event {
+        Event::Lost => tracing::info!(
+            target: "flexspeak::stream", session, "the lost connection ends its streams"
+        ),
         Event::Publishing(status) => trace_publishing(session, status),
         Event::Notice(notice) => {
             tracing::info!(target: "flexspeak::stream", session, notice = notice.as_str(), "notice")
@@ -1431,6 +1501,7 @@ fn trace_stream(session: u64, event: &streaming::Event) {
             frames_dropped = stats.receive.frames_dropped,
             freezes = stats.receive.freezes,
             freeze_seconds = (stats.receive.freeze_seconds * 10.0).round() / 10.0,
+            picture_buffer_ms = stats.receive.buffer_ms.round(),
             jitter_ms = stats.receive.jitter_ms.round(),
             rtt_ms = stats.receive.rtt_ms.round(),
             audio_lost = stats.sound.lost,
@@ -1461,6 +1532,7 @@ fn trace_stream(session: u64, event: &streaming::Event) {
 struct PublishingSummary {
     active: bool,
     live: bool,
+    lost: bool,
     detail: String,
     access: streaming::publishing::Access,
     kind: Option<streaming::publishing::SourceKind>,
@@ -1476,6 +1548,7 @@ impl PublishingSummary {
         Self {
             active: status.active,
             live: status.live,
+            lost: status.lost,
             detail: status.detail.clone(),
             access: status.access,
             kind: status.kind.clone(),
@@ -1517,6 +1590,7 @@ fn trace_publishing(session: u64, status: &streaming::publishing::Status) {
         key = status.key,
         active = summary.active,
         live = summary.live,
+        lost = summary.lost,
         detail = summary.detail.as_str(),
         access = ?summary.access,
         kind = ?summary.kind,
@@ -1655,6 +1729,9 @@ enum Again {
 const ALREADY_LIVE: std::time::Duration = std::time::Duration::from_secs(3);
 /// How long somebody you watched is waited for once you are back.
 const REWATCH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The same after a lost connection. What cut you off may have cut them off as well, and their
+/// app takes half a minute to notice and then has to share again.
+const REWATCH_WAIT_LOST: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Who else in your channel went live or stopped, from its list of streams: logged, and
 /// returned as the sounds for it.
@@ -2350,7 +2427,7 @@ enum Message {
     QuickShare(streaming::publishing::ShareSource),
     RefreshQuickSources,
     QuickSources(Result<Vec<streaming::publishing::ShareSource>, String>),
-    /// What can be shared now, for the shares to take up again on this server after an update.
+    /// What can be shared now, for the shares to take up again on this server.
     ShareAgain(hub::SessionId, Result<Shareable, String>),
     /// Stops one share, or with `None` every one.
     StopSharing(Option<u64>),
@@ -3837,39 +3914,79 @@ impl App {
 
     /// What this server shares now, for the restart of an update.
     fn shares_to_resume(&self, session: &ServerSession) -> Vec<resume::Share> {
-        use streaming::publishing::{ShareSource, SourceKind, Subject};
-        session
-            .streaming
-            .sharing
-            .shares
-            .iter()
-            // One you stopped a moment ago says so before it has ended.
-            .filter(|share| {
-                share.active && !share.stop.as_ref().is_some_and(|stop| stop.stopped())
-            })
-            .filter_map(|share| {
-                // On a Mac the system's picker asks what to share each time, and the main
-                // screen is whichever is the main one by then.
-                let kind = share.kind.clone().filter(|kind| {
-                    !matches!(kind, SourceKind::Screen(id) if id.is_none() || cfg!(target_os = "macos"))
-                })?;
-                let monitor = match kind {
-                    SourceKind::Screen(Some(screen)) => (self.monitor)(screen),
-                    _ => None,
-                };
-                Some(resume::Share {
-                    monitor,
-                    game: self.share_subject(Some(&kind)) == Subject::Game,
-                    source: ShareSource {
-                        kind,
-                        name: share.source.clone(),
-                    },
-                    access: share.access,
-                    quality: share.quality,
-                    sound: share.output.clone(),
-                })
-            })
+        let shares = session.streaming.sharing.shares.iter();
+        shares
+            .filter_map(|share| self.share_to_resume(share))
             .collect()
+    }
+
+    /// What it takes to put this share on air again as it is, if it is on.
+    fn share_to_resume(&self, share: &streaming::publishing::Status) -> Option<resume::Share> {
+        use streaming::publishing::{ShareSource, SourceKind, Subject};
+        // One you stopped a moment ago says so before it has ended.
+        if !share.active || share.stop.as_ref().is_some_and(|stop| stop.stopped()) {
+            return None;
+        }
+        // On a Mac the system's picker asks what to share each time, and the main screen is
+        // whichever is the main one by then.
+        let kind = share.kind.clone().filter(|kind| {
+            !matches!(kind, SourceKind::Screen(id) if id.is_none() || cfg!(target_os = "macos"))
+        })?;
+        let monitor = match kind {
+            SourceKind::Screen(Some(screen)) => (self.monitor)(screen),
+            _ => None,
+        };
+        Some(resume::Share {
+            monitor,
+            game: self.share_subject(Some(&kind)) == Subject::Game,
+            source: ShareSource {
+                kind,
+                name: share.source.clone(),
+            },
+            access: share.access,
+            quality: share.quality,
+            sound: share.output.clone(),
+        })
+    }
+
+    /// One of your shares ended with the connection. It goes live again once the connection is
+    /// back, unless you don't want that; then you are told, as nothing else says it is over.
+    fn share_lost(&mut self, id: hub::SessionId, key: u64) {
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        let mut shares = session.streaming.sharing.shares.iter();
+        let share = shares
+            .find(|share| share.key == key)
+            .and_then(|share| self.share_to_resume(share));
+        let channel = session.state.current.as_ref().map(|channel| channel.id);
+        let (Some(share), Some(channel)) = (share, channel) else {
+            return;
+        };
+        if !self.share_after_update {
+            self.raise_for(
+                id,
+                Source::StreamResume,
+                "Your share ended as the connection dropped. Share again to go live.",
+            );
+            return;
+        }
+        let now = SystemTime::now();
+        let Some(session) = self.session_mut(id) else {
+            return;
+        };
+        // Another share may still wait for its window, from before the drop.
+        let mut reshare = session
+            .reshare
+            .take()
+            .filter(|reshare| reshare.channel == channel)
+            .unwrap_or_else(|| Reshare::none(Interruption::LostConnection, channel, now));
+        reshare.after = Interruption::LostConnection;
+        reshare.reached = false;
+        reshare.look = Instant::now();
+        reshare.until = now + RESHARE_WAIT;
+        reshare.shares.push(share);
+        session.reshare = Some(reshare);
     }
 
     /// Whether something you share now goes live again after an update's restart.
@@ -3881,8 +3998,8 @@ impl App {
                 .any(|session| !self.shares_to_resume(session).is_empty())
     }
 
-    /// Once a second: looks for what ran before an update's restart, on each server that is back
-    /// in the channel it ran in. What is there comes back as `Message::ShareAgain`.
+    /// Once a second: looks for what ran before an interruption, on each server that is back in
+    /// the channel it ran in. What is there comes back as `Message::ShareAgain`.
     fn share_again(&mut self, now: Instant) -> Vec<Task> {
         let ids: Vec<_> = self.sessions.iter().map(|session| session.id).collect();
         ids.into_iter()
@@ -3901,16 +4018,27 @@ impl App {
                 target: "flexspeak::stream",
                 session = id.0,
                 shares = reshare.shares.len(),
-                "gave up on sharing again after the update"
+                after = ?reshare.after,
+                "gave up on sharing again"
             );
             let told = !reshare.said.is_empty();
+            let after = reshare.after;
             let mut gone = std::mem::take(&mut reshare.gone);
             self.end_reshare(id);
             if told {
+                gone.push(format!(
+                    "The window you shared {} didn't come back in time. Share it again to go \
+                     live.",
+                    after.before()
+                ));
+            } else if after == Interruption::LostConnection {
                 gone.push(
-                    "The window you shared before the update didn't come back in time. Share it \
-                     again to go live.",
+                    "Your share ended as the connection dropped, and that was too long ago to \
+                     start it again by itself. Share again to go live."
+                        .into(),
                 );
+            }
+            if !gone.is_empty() {
                 self.raise_for(id, Source::StreamResume, gone.join(" "));
             }
             return None;
@@ -3941,9 +4069,9 @@ impl App {
         ))
     }
 
-    /// Takes the shares from before the update up again, each as it ran, with what can be shared
-    /// now, and says which isn't there. A window that is minimized is waited for: a full-screen
-    /// game minimizes itself as you leave it to press Restart.
+    /// Takes the shares from before the interruption up again, each as it ran, with what can be
+    /// shared now, and says which isn't there. A window that is minimized is waited for: a
+    /// full-screen game minimizes itself as you leave it to press Restart.
     fn shares_found(&mut self, id: hub::SessionId, found: Result<Shareable, String>) {
         use streaming::{WindowState, publishing::SourceKind};
         let (window_state, monitor) = (self.window_state, self.monitor);
@@ -3976,8 +4104,10 @@ impl App {
             session = id.0,
             found = found.len(),
             gone = gone.len(),
-            "sharing again after the update"
+            after = ?reshare.after,
+            "sharing again"
         );
+        let before = reshare.after.before();
         for share in found {
             self.share_as_before(id, reshare.channel, share, &now);
         }
@@ -3985,24 +4115,27 @@ impl App {
         for share in gone {
             let (detail, waits) = match share.source.kind {
                 SourceKind::Screen(_) => (
-                    "The screen you shared before the update isn't connected any more.",
+                    format!("The screen you shared {before} isn't connected any more."),
                     false,
                 ),
                 SourceKind::Camera(_) => (
-                    "The camera you shared before the update isn't connected any more.",
+                    format!("The camera you shared {before} isn't connected any more."),
                     false,
                 ),
                 SourceKind::Window(_) if !(self.screen_allowed)() => (
                     "macOS doesn't let the updated Flexspeak record your screen yet. Allow it \
-                     under Settings → Permissions, then share again.",
+                     under Settings → Permissions, then share again."
+                        .into(),
                     false,
                 ),
                 SourceKind::Window(window) if window_state(window) == WindowState::Closed => {
-                    ("The window you shared before the update was closed.", false)
+                    (format!("The window you shared {before} was closed."), false)
                 }
                 SourceKind::Window(_) => (
-                    "The window you shared before the update is minimized or hidden. Bring it \
-                     back within two minutes and it goes live again.",
+                    format!(
+                        "The window you shared {before} is minimized or hidden. Bring it back \
+                         within two minutes and it goes live again."
+                    ),
                     true,
                 ),
             };
@@ -4013,7 +4146,7 @@ impl App {
                 reshare.gone.push(detail);
             }
         }
-        let said: Vec<_> = reshare.gone.iter().copied().chain(waiting).collect();
+        let said: Vec<_> = reshare.gone.iter().cloned().chain(waiting).collect();
         let said = said.join(" ");
         if said != reshare.said {
             self.alerts.begin_in(id.0, Source::StreamResume);
@@ -7302,18 +7435,6 @@ impl App {
                 return self.with_settings_sync(|sync, ctx| sync.answer(now, answer, ctx));
             }
             Message::ChatServerAnswer(generation, answer) => {
-                if generation == self.chat_server.generation() {
-                    match &answer {
-                        Ok(Some(_)) => tracing::info!(
-                            "The backend keeps channel history for one TeamSpeak server"
-                        ),
-                        Ok(None) => tracing::info!("The backend keeps no channel history"),
-                        Err(problem) => tracing::debug!(
-                            "The backend didn't say whose channel history it keeps: {}",
-                            problem.error
-                        ),
-                    }
-                }
                 if self.chat_server.answer(generation, answer, Instant::now()) {
                     let effects = self.monster.session_ended();
                     return self.monster_effects(effects);
@@ -9269,6 +9390,12 @@ impl App {
     /// marked places also touch what the window is showing.
     fn backend(&mut self, id: hub::SessionId, event: client::Event) -> Task {
         trace_event(id, &event);
+        // Read before the event below takes the share away.
+        if let client::Event::Streaming(streaming::Event::Publishing(status)) = &event
+            && status.lost
+        {
+            self.share_lost(id, status.key);
+        }
         let Some(index) = self.sessions.iter().position(|session| session.id == id) else {
             return Task::none();
         };
@@ -9684,6 +9811,15 @@ impl App {
                     // you are there.
                     if active && session.connected {
                         rewatch_streams = session.watch_again(catalog, Instant::now());
+                        if !(rewatch_streams.is_empty() && auto.is_empty()) {
+                            tracing::info!(
+                                target: "flexspeak::stream",
+                                session = id.0,
+                                watched_before = rewatch_streams.len(),
+                                always_watched = auto.len(),
+                                "streams open by themselves"
+                            );
+                        }
                         for stream in auto {
                             if !rewatch_streams.contains(&stream) {
                                 session.show_what_opens(&stream);
@@ -9691,7 +9827,8 @@ impl App {
                             }
                         }
                     } else {
-                        session.expect(auto.into_iter().map(Again::Stream).collect());
+                        let auto = auto.into_iter().map(Again::Stream).collect();
+                        session.expect(auto, REWATCH_WAIT);
                     }
                 }
                 // A streamer's stream starts at the volume saved for them, and muted if that
@@ -9715,12 +9852,11 @@ impl App {
                         session.streaming.volumes.insert(stream.id.clone(), volume);
                     }
                 }
-                // As the connection drops, its streams end one by one before it says so itself:
-                // with the first of them, all are still there to be noted, and go together. One
-                // by one, the last would count as all there is, and come out of hiding for it.
-                if matches!(&event, streaming::Event::State { phase: streaming::Phase::Stopped, detail, .. }
-                    if streaming::connection_ended(detail))
-                {
+                // As the connection drops, its streams end one by one before it says so itself, and
+                // the list of streams empties. Here all are still there to be noted, one that
+                // broke off and waits to be tried again too, and go together. One by one, the last
+                // would count as all there is, and come out of hiding for it.
+                if matches!(event, streaming::Event::Lost) {
                     let before = self.ui.fullscreen.take_if(|_| active);
                     session.lose_streams(before);
                     session.streaming.clear_picture();
@@ -12824,7 +12960,51 @@ mod tests {
         }
     }
 
-    /// As the client sends it: each stream ends first, then the connection is said to be lost.
+    /// When a whole line goes dead, a watched stream breaks off first and waits to be tried again.
+    /// The server connection is given up later, and the list of streams empties before it says so.
+    #[test]
+    fn a_stream_that_broke_off_before_the_connection_dropped_comes_back_too() {
+        let (mut app, (first, mut to_first), _second, streams) = watching_two();
+        let state = app.server().state.clone();
+        let tell = |app: &mut App, event| {
+            let _ = app.update(Message::Backend(first, event));
+        };
+        for (slot, stream) in streams[..2].iter().enumerate() {
+            let generation = app
+                .server()
+                .streaming
+                .watching(&stream.id)
+                .unwrap()
+                .generation;
+            let failed = streaming::Event::State {
+                generation,
+                slot,
+                stream: stream.clone(),
+                phase: streaming::Phase::Failed,
+                detail: "The video connection was interrupted".into(),
+            };
+            streaming(&mut app, first, failed);
+        }
+        assert_eq!(app.server().streaming.held().count(), 2);
+        streaming(&mut app, first, streaming::Event::Lost);
+        streaming(&mut app, first, streaming::Event::Catalog(Vec::new()));
+        tell(
+            &mut app,
+            client::Event::Status(client::CONNECTION_LOST.into()),
+        );
+        tell(&mut app, client::Event::Connected("".into()));
+        tell(&mut app, client::Event::State(state));
+        streaming(&mut app, first, streaming::Event::Catalog(Vec::new()));
+        let _ = asked_for(&mut to_first);
+        // Their own connection took longer, but not a minute.
+        let left = app.server().rewatch_until.unwrap() - Instant::now();
+        assert!(left > std::time::Duration::from_secs(50), "{left:?}");
+        streaming(&mut app, first, streaming::Event::Catalog(streams));
+        let asked = asked_for(&mut to_first);
+        assert!(asked.contains(&"a".into()) && asked.contains(&"b".into()));
+    }
+
+    /// As the client sends it: the streams end, one by one, then the connection is said to be lost.
     #[test]
     fn a_dropped_connection_brings_the_streams_back_as_they_were_laid_out() {
         let (mut app, (first, mut to_first), _second, streams) = watching_two();
@@ -12836,6 +13016,7 @@ mod tests {
         assert!(app.ui.fullscreen.is_some());
         let view = &app.server().streaming;
         let generations = [0, 1].map(|n| view.watching(&streams[n].id).unwrap().generation);
+        streaming(&mut app, first, streaming::Event::Lost);
         for (slot, generation) in generations.into_iter().enumerate() {
             let stream = &streams[slot];
             let ended = streaming::Event::State {
@@ -14783,6 +14964,115 @@ mod tests {
         };
         back.session().reshare = Reshare::new(&saved, SystemTime::now() - RESHARE_WAIT);
         assert!(!back.looks(NOW) && !back.waits());
+    }
+
+    fn dropped_while_sharing(on: bool) -> Back {
+        let mut back = Back::in_the_lobby(&[]);
+        back.enter(4);
+        back.app.share_after_update = on;
+        drops_while_sharing(&mut back);
+        back
+    }
+
+    /// The connection drops while the screen and a game are shared, and each share ends with it.
+    fn drops_while_sharing(back: &mut Back) {
+        let tell = |back: &mut Back, event| {
+            let _ = back.app.update(Message::Backend(back.id, event));
+        };
+        let share = |key, source: &streaming::publishing::ShareSource, lost: bool| {
+            client::Event::Streaming(streaming::Event::Publishing(
+                streaming::publishing::Status {
+                    key,
+                    active: !lost,
+                    live: !lost,
+                    lost,
+                    source: source.name.clone(),
+                    kind: Some(source.kind.clone()),
+                    quality: Back::quality(),
+                    output: (key == 2).then(|| output("headset")),
+                    ..Default::default()
+                },
+            ))
+        };
+        let (screen, game) = (back.screen.clone(), back.game.clone());
+        for lost in [false, true] {
+            if lost {
+                tell(back, client::Event::Streaming(streaming::Event::Lost));
+            }
+            tell(back, share(1, &screen, lost));
+            tell(back, share(2, &game, lost));
+        }
+        tell(back, client::Event::Status(client::CONNECTION_LOST.into()));
+    }
+
+    #[test]
+    fn what_a_lost_connection_ended_goes_live_again_once_it_is_back() {
+        let mut back = dropped_while_sharing(true);
+        assert!(back.waits() && back.told().is_none());
+        assert!(!back.looks(NOW), "nothing goes on air without a server");
+        // Back in the lobby first, as when the server puts you there, and then moved.
+        back.session().connected = true;
+        back.enter(1);
+        assert!(!back.looks(NOW) && back.waits());
+        back.enter(4);
+        assert!(back.looks(NOW));
+        let (screen, game) = (back.screen.clone(), back.game.clone());
+        back.find(&[&screen, &game]);
+        let started = back.started();
+        let sources: Vec<_> = started.iter().map(|share| share.source.clone()).collect();
+        assert_eq!(sources, [screen, game]);
+        assert_eq!(started[0].quality, Back::quality());
+        assert_eq!(started[1].audio, Some(output("headset")));
+        assert!(!back.waits() && back.told().is_none());
+
+        // The network goes once more right after, and again while the sources are being listed.
+        drops_while_sharing(&mut back);
+        assert!(back.waits() && !back.looks(NOW));
+        back.session().connected = true;
+        back.enter(4);
+        assert!(back.looks(NOW));
+        let _ = back.app.update(Message::Backend(
+            back.id,
+            client::Event::Status(client::CONNECTION_LOST.into()),
+        ));
+        let (screen, game) = (back.screen.clone(), back.game.clone());
+        back.find(&[&screen, &game]);
+        assert!(back.started().is_empty() && back.waits());
+        back.session().connected = true;
+        back.enter(4);
+        assert!(back.looks(NOW));
+        back.find(&[&screen, &game]);
+        assert_eq!(back.started().len(), 2);
+        assert!(!back.waits() && back.told().is_none());
+
+        // Gone for too long, you are told: nothing else says that nobody sees you any more.
+        let mut back = dropped_while_sharing(true);
+        back.session().reshare.as_mut().unwrap().until = SystemTime::now();
+        assert!(!back.looks(NOW) && !back.waits());
+        assert!(back.told().unwrap().contains("connection dropped"));
+
+        // A drop while a window is still waited for keeps waiting for it.
+        let mut back = dropped_while_sharing(true);
+        back.session().connected = true;
+        back.enter(4);
+        let screen = back.screen.clone();
+        back.find(&[&screen]);
+        assert_eq!(back.started().len(), 1);
+        assert!(
+            back.told()
+                .unwrap()
+                .contains("before the connection dropped")
+        );
+        let _ = back.app.update(Message::Backend(
+            back.id,
+            client::Event::Status(client::CONNECTION_LOST.into()),
+        ));
+        assert!(back.waits());
+
+        // Not wanted, it only says so.
+        let mut back = dropped_while_sharing(false);
+        assert!(!back.waits());
+        assert!(back.told().unwrap().contains("Share again"));
     }
 
     #[test]

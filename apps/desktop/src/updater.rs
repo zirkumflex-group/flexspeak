@@ -1449,7 +1449,7 @@ async fn download_into(
             Ok(()) => break,
             Err(error) if error == REPLACED => break,
             Err(error) if url != github.0 => {
-                tracing::warn!("Update mirror failed, downloading from GitHub instead: {error}");
+                tracing::warn!(target: "flexspeak::update", "Update mirror failed, downloading from GitHub instead: {error}");
             }
             Err(_) => {}
         }

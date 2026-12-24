@@ -51,11 +51,6 @@ pub fn ended_as_expected(detail: &str) -> bool {
     .contains(&detail)
 }
 
-/// Whether a watch stopped because the connection to the server dropped.
-pub fn connection_ended(detail: &str) -> bool {
-    detail == CONNECTION_ENDED
-}
-
 /// Whether a failed watch ended on the publisher's say: they declined the request, or let it
 /// go unanswered. Asking again by itself would only pester them.
 pub fn publisher_said_no(detail: &str) -> bool {
@@ -509,7 +504,9 @@ impl Session {
         }
     }
 
+    /// The connection to the server was lost, and everything here goes with it.
     pub fn reset(&mut self) {
+        self.emit(Event::Lost);
         self.publisher.reset();
         for watch in std::mem::take(&mut self.watches) {
             self.emit(Event::State {

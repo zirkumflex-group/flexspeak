@@ -1389,6 +1389,8 @@ pub struct Status {
     pub stop: Option<publish_media::Stop>,
     pub active: bool,
     pub live: bool,
+    /// It ended with the connection to the server, not because anybody stopped it.
+    pub lost: bool,
     pub detail: String,
     /// Who may watch the running share. A quick share is public whatever the dialog says.
     pub access: Access,
@@ -2593,9 +2595,13 @@ impl Publisher {
     }
     pub fn reset(&mut self) {
         for mut share in std::mem::take(&mut self.shares) {
+            let lost = share.active();
             share.worker = None;
             share.hide();
-            share.status = Status::default();
+            share.status = Status {
+                lost,
+                ..Status::default()
+            };
             share.emit(&self.link);
         }
         for ticket in self.link.pending.keys() {

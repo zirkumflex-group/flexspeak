@@ -224,8 +224,6 @@ extern "C" int flex_apm_set_output_muted(void* processor, bool muted) noexcept {
 struct FlexEchoStats {
     double erl;
     double erle;
-    double divergent_filter_fraction;
-    double residual_echo_likelihood;
     int32_t delay_ms;
     // Bit per field above, in order, set when WebRTC reported it.
     uint32_t present;
@@ -248,9 +246,7 @@ extern "C" int flex_apm_stats(void* processor, FlexEchoStats* out) noexcept {
         *self->echo = {.sent = self->echo->sent};
         if (stats.echo_return_loss) { out->erl = *stats.echo_return_loss; out->present |= 1; }
         if (stats.echo_return_loss_enhancement) { out->erle = *stats.echo_return_loss_enhancement; out->present |= 2; }
-        if (stats.divergent_filter_fraction) { out->divergent_filter_fraction = *stats.divergent_filter_fraction; out->present |= 4; }
-        if (stats.residual_echo_likelihood) { out->residual_echo_likelihood = *stats.residual_echo_likelihood; out->present |= 8; }
-        if (stats.delay_ms) { out->delay_ms = *stats.delay_ms; out->present |= 16; }
+        if (stats.delay_ms) { out->delay_ms = *stats.delay_ms; out->present |= 4; }
         return 0;
     } catch (...) { return -1; }
 }

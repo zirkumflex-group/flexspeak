@@ -312,6 +312,7 @@ mod native {
             let mut health = crate::streaming::health::Tracker::default();
             let mut still = crate::streaming::health::Stillness::default();
             let mut heard = Heard::default();
+            let mut seen = Waited::default();
             // The picture is kept with the sound, by telling libwebrtc this.
             let mut together = Together::default();
             let mut told = Told::default();
@@ -418,8 +419,11 @@ mod native {
                             summary.receive.freeze_seconds = still.seconds(Instant::now());
                             summary.audio = summary.sound.packets > heard.packets;
                             summary.sound.buffer_ms = heard.buffer_ms(&stats, summary.sound.packets);
+                            summary.receive.buffer_ms = seen.lately_ms(&stats, "video").0;
                             let to_ear = surface.to_ear_ms();
-                            summary.sound.behind_ms = summary.sound.behind_ms.map(|ms| together.behind(ms, to_ear));
+                            summary.sound.behind_ms = summary.sound.behind_ms
+                                .filter(|_| told.hold.is_some())
+                                .map(|ms| together.behind(ms, to_ear));
                             // Nothing is shown while decoding rests, so nothing waits either.
                             if first_frame && !resting {
                                 let next = together.next(Instant::now(), summary.sound.buffer_ms - heard.for_picture_ms, to_ear);
@@ -547,13 +551,34 @@ mod native {
         })
     }
 
+    /// What waited in one of the receiver's buffers, up to the last report.
+    #[derive(Default)]
+    struct Waited {
+        /// Seconds every picture or sample waited, added up, and how many did.
+        waited: f64,
+        count: u64,
+    }
+
+    impl Waited {
+        /// How long the `kind` of media waited since the last report, on average, and how much of
+        /// it there was.
+        fn lately_ms(&mut self, stats: &[RtcStats], kind: &str) -> (f64, u64) {
+            let Some(media) = inbound(stats, kind) else {
+                return (0.0, 0);
+            };
+            let waited = media.inbound.jitter_buffer_delay;
+            let count = media.inbound.jitter_buffer_emitted_count;
+            let since = (waited - self.waited, count.saturating_sub(self.count));
+            *self = Self { waited, count };
+            (since.0 * 1000.0 / since.1.max(1) as f64, since.1)
+        }
+    }
+
     /// The sound's running totals at the last report.
     #[derive(Default)]
     struct Heard {
         packets: u64,
-        /// Seconds every sample waited in the receiver's buffer, added up, and how many did.
-        waited: f64,
-        samples: u64,
+        samples: Waited,
         /// The same for how long they were to wait, and were to if only the line counted.
         target: f64,
         least: f64,
@@ -568,20 +593,13 @@ mod native {
             let Some(audio) = inbound(stats, "audio") else {
                 return 0.0;
             };
-            let waited = audio.inbound.jitter_buffer_delay;
-            let samples = audio.inbound.jitter_buffer_emitted_count;
-            let since = (waited - self.waited, samples.saturating_sub(self.samples));
-            (self.waited, self.samples) = (waited, samples);
+            let (waited, samples) = self.samples.lately_ms(stats, "audio");
             let target = audio.inbound.jitter_buffer_target_delay;
             let least = audio.inbound.jitter_buffer_minimum_delay;
             let more = (target - self.target) - (least - self.least);
             (self.target, self.least) = (target, least);
-            self.for_picture_ms = more.max(0.0) * 1000.0 / since.1.max(1) as f64;
-            if since.1 == 0 {
-                0.0
-            } else {
-                since.0 * 1000.0 / since.1 as f64
-            }
+            self.for_picture_ms = more.max(0.0) * 1000.0 / samples.max(1) as f64;
+            if samples == 0 { 0.0 } else { waited }
         }
     }
 
@@ -633,6 +651,7 @@ mod native {
                 // The binding looks for this one under a name libwebrtc doesn't use, so it is
                 // measured here instead.
                 freeze_seconds: 0.0,
+                buffer_ms: 0.0,
                 jitter_ms: inbound.received.jitter * 1000.0,
                 rtt_ms: 0.0,
             };

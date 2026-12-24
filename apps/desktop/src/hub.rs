@@ -1036,6 +1036,7 @@ impl Core {
         let input = crate::audio::stand_in(&self.open.input, true);
         let output = crate::audio::stand_in(&self.open.output, false);
         let opened = match (&input, &output) {
+            (None, None) => Err(anyhow!("No microphone or playback device is connected")),
             (None, _) => Err(anyhow!("No microphone is connected")),
             (_, None) => Err(anyhow!("No playback device is connected")),
             (Some(input), Some(output)) => AudioEngine::open(

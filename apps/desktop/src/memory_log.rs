@@ -149,6 +149,7 @@ fn log(reason: &str, figures: &Figures, activity: &Activity) {
         threads = figures.threads,
         gdi = figures.gdi,
         user = figures.user,
+        system_free_mb = crate::memory::free().map(|bytes| bytes / MIB),
         watches = activity.watches.join("; "),
         shares = activity.shares.join("; "),
         unseen = activity.unseen,
