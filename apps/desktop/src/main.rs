@@ -21,6 +21,7 @@ mod icon_downloads;
 mod icons;
 mod identities;
 mod install;
+mod keyboard;
 mod leveler;
 mod lyl;
 mod memory;
@@ -6570,8 +6571,8 @@ impl App {
         let shortcuts: Vec<String> = taken
             .iter()
             .map(|binding| match binding {
-                shortcuts::Binding::Whisper(_) => self.whisper_key(*binding).trim().to_owned(),
-                _ => keys.get(*binding).trim().to_owned(),
+                shortcuts::Binding::Whisper(_) => keyboard::in_words(&self.whisper_key(*binding)),
+                _ => keyboard::in_words(keys.get(*binding)),
             })
             .collect();
         let actions: Vec<String> = taken
@@ -6977,6 +6978,10 @@ impl App {
                     shortcuts::Recorded::Ignored => return Task::none(),
                     shortcuts::Recorded::Cancel => {
                         self.end_recording();
+                        return Task::none();
+                    }
+                    shortcuts::Recorded::Unusable => {
+                        capture.error = Some("This key can't be a shortcut. Press another.".into());
                         return Task::none();
                     }
                     // Any shortcut may be left unset.

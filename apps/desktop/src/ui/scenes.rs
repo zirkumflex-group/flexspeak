@@ -261,6 +261,7 @@ pub const SCENES: &[Scene] = &[
     ("home-connecting-waiting", home_connecting_waiting),
     ("settings-shortcuts", settings_shortcuts),
     ("settings-shortcuts-recording", settings_shortcuts_recording),
+    ("settings-shortcuts-layout", settings_shortcuts_layout),
     ("settings-shortcuts-taken", settings_shortcuts_taken),
     ("settings-permissions", settings_permissions),
     ("settings-file", settings_file),
@@ -4458,7 +4459,20 @@ fn settings_shortcuts(s: &mut App) {
     settings_at(s, SettingsPage::Shortcuts);
     s.keybind_draft.toggle_mute = "Ctrl+Shift+M".into();
     s.keybind_draft.toggle_deafen = "Ctrl+Shift+D".into();
+    // A Flexspeak running meanwhile holds the ones in the settings file.
+    s.taken_shortcuts.clear();
     s.sync_fields();
+}
+
+/// Keys that are named by what this computer's keyboard layout types with them: on a German one
+/// `#` and `Ctrl+^`. The one just pressed for deafen can't be a shortcut.
+fn settings_shortcuts_layout(s: &mut App) {
+    settings_shortcuts_recording(s);
+    s.keybinds.toggle_mute = "Slash".into();
+    s.keybinds.push_to_talk = "Ctrl+Backslash".into();
+    s.keybind_draft = s.keybinds.clone();
+    let unusable = crate::shortcuts::Recorded::Unusable;
+    let _ = s.update(crate::Message::Recorded(unusable));
 }
 
 /// Mute cleared, and another app holding the deafen shortcut.
@@ -9503,6 +9517,43 @@ mod tests {
         settle(&mut rt);
         assert!(rt.state.keybind_draft.push_to_talk.is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A dead key, `^` on a German keyboard, reaches the window only as a physical key: it types
+    /// nothing until the next letter.
+    #[test]
+    fn a_dead_key_is_recorded_and_shown_as_what_is_printed_on_it() {
+        use crate::keyboard;
+        use global_hotkey::hotkey::Code;
+        use rune::{PhysicalInput, PhysicalKeyCode};
+        let mut rt = runtime(settings_shortcuts, (900.0, 790.0));
+        settle(&mut rt);
+        let press = |rt: &mut Runtime<App>, key| {
+            let input = PhysicalInput::Key {
+                key,
+                mods: rune::Mods::default(),
+                pressed: true,
+                repeat: false,
+                text: None,
+                consumed_mods: rune::Mods::default(),
+            };
+            rt.physical_key_input_with_modifier(input, None, None, None);
+            settle(rt);
+        };
+        click(&mut rt, "change-Mute");
+        press(&mut rt, PhysicalKeyCode::Backquote);
+        let Some(key) = keyboard::key_at(Code::Backquote) else {
+            // Not on this computer's keyboard.
+            assert!(rt.state.key_capture.as_ref().unwrap().error.is_some());
+            return;
+        };
+        assert!(rt.state.key_capture.is_none(), "it was heard");
+        let saved = rt.state.keybind_draft.toggle_mute.clone();
+        assert_eq!(saved, keyboard::name(key));
+        // The push-to-talk hint and the buttons' tooltips call it what the row does.
+        rt.state.keybinds.toggle_mute = saved.clone();
+        let help = crate::ui::home::microphone_help(&rt.state);
+        assert!(help.contains(&keyboard::label(&saved)), "{help}");
     }
 
     #[test]

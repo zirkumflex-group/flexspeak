@@ -1245,7 +1245,7 @@ pub(super) fn microphone_help(s: &App) -> String {
     let mut help = format!("{state}\n{action}");
     match s.transmission.mode {
         crate::transmission::Mode::PushToTalk => {
-            let key = s.keybinds.push_to_talk.trim();
+            let key = crate::keyboard::label(&s.keybinds.push_to_talk);
             help.push_str(if key.is_empty() {
                 "
 Push-to-talk · no key set"
@@ -1253,7 +1253,7 @@ Push-to-talk · no key set"
                 "
 Push-to-talk · hold "
             });
-            help.push_str(key);
+            help.push_str(&key);
         }
         crate::transmission::Mode::VoiceActivation => help.push_str(
             "
@@ -1280,10 +1280,10 @@ pub(super) fn deafen_help(s: &App) -> String {
 
 /// A control's help with the global key bound to it, as "Settings · Ctrl+," reads.
 fn with_key(mut help: String, key: &str) -> String {
-    let key = key.trim();
+    let key = crate::keyboard::label(key);
     if !key.is_empty() {
         help.push_str(" · ");
-        help.push_str(key);
+        help.push_str(&key);
     }
     help
 }

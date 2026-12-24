@@ -18,6 +18,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use rusqlite::{Connection, OpenFlags};
 
+use crate::keyboard;
 use crate::ts6_import::{Field, fields, server_address};
 use crate::whisper::{Entry, Group, GroupKind, List, Scope, Whom};
 
@@ -358,36 +359,18 @@ pub fn key_name(keys: &[String], windows: bool) -> Option<String> {
 
 /// A DirectInput scan code's key, named as the shortcut grammar names it.
 fn scan_code(code: u32) -> Option<String> {
-    const ROWS: [(u32, &str); 4] = [
-        (0x10, "QWERTYUIOP"),
-        (0x1e, "ASDFGHJKL"),
-        (0x2c, "ZXCVBNM"),
-        (0x02, "1234567890"),
-    ];
-    for (start, keys) in ROWS {
-        if let Some(key) = code
-            .checked_sub(start)
-            .and_then(|at| keys.chars().nth(at as usize))
-        {
-            return Some(key.to_string());
-        }
+    // TeamSpeak goes by where a key sits, a shortcut by what the keyboard layout has there.
+    if let Some(key) = u16::try_from(code)
+        .ok()
+        .and_then(keyboard::key_with_scan_code)
+    {
+        return Some(keyboard::name(key));
     }
     let name = match code {
         0x01 => "Escape",
-        0x0c => "Minus",
-        0x0d => "Equal",
         0x0e => "Backspace",
         0x0f => "Tab",
-        0x1a => "BracketLeft",
-        0x1b => "BracketRight",
         0x1c => "Enter",
-        0x27 => "Semicolon",
-        0x28 => "Quote",
-        0x29 => "Backquote",
-        0x2b => "Backslash",
-        0x33 => "Comma",
-        0x34 => "Period",
-        0x35 => "Slash",
         0x37 => "NumpadMultiply",
         0x39 => "Space",
         0x3b..=0x44 => return Some(format!("F{}", code - 0x3a)),
@@ -612,6 +595,9 @@ mod tests {
         };
         assert_eq!(key(&[0x21]).as_deref(), Some("F"));
         assert_eq!(key(&[0x1d, 0x38, 0x3b]).as_deref(), Some("Ctrl+Alt+F1"));
+        // The key beside the left Shift on European keyboards.
+        let beside_shift = keyboard::key_with_scan_code(0x56).map(keyboard::name);
+        assert_eq!(key(&[0x56]), beside_shift);
         assert_eq!(key(&[0x1d]), None);
         assert_eq!(key(&[0x21, 0x22]), None);
         assert_eq!(key_name(&["Keyboard:33".into()], false), None);
