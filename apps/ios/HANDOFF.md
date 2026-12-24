@@ -226,7 +226,10 @@ bound to the app brings the app forward first and taps inside it.
 ## Checks
 
 `.github/workflows/ios.yml` lints the Rust library for the simulator and builds the app, on a
-macOS runner. It is not a required check and runs only when something under `apps/ios` changes
+macOS runner, while `ios` is on in `.github/platforms.json`. It has been off since 2026-12-24, so
+nothing on GitHub builds the app: tick **Also build it** on a run started by hand
+(`gh workflow run ios.yml --ref <branch> -f build-anyway=true`), or turn it on there. It is not a
+required check, and while it is on it runs only when something under `apps/ios` changes
 (or by hand from the Actions tab), since a macOS runner costs ten times a Linux one. A change
 to the session's sources in `apps/desktop/src` does not start it; see below.
 

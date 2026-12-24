@@ -88,7 +88,7 @@ def consequences(files):
         says.append("Backend image: published only. The live backend is pinned until someone deploys it.")
     if triggers("mirror.yml", files):
         says.append("Update mirror: checked only. The running one is rebuilt on its server by hand.")
-    if triggers("ios.yml", files):
+    if triggers("ios.yml", files) and release.switches()[release.IPHONE]:
         says.append("iPhone app: built as a check that isn't required. Nothing is released.")
     return says or ["Nothing: no release and no image."]
 
@@ -367,7 +367,7 @@ def follow(options):
         run = wait("the backend image", finished("backend.yml"), 60)
         ok &= run["conclusion"] == "success"
         print(f"Backend image {commit}: {run['conclusion']} ({run['url']}). The live backend still runs the old one.")
-    if triggers("ios.yml", files):
+    if triggers("ios.yml", files) and release.switches()[release.IPHONE]:
         print("The iPhone app's build isn't waited for: gh run list --workflow ios.yml --limit 1")
     sys.exit(not ok)
 
