@@ -292,7 +292,7 @@ fn fullscreen_button(s: &App, t: &Theme, id: &str) -> El {
 
 /// Your microphone and your sound, for full screen: the sidebar that has them is away.
 fn voice_buttons(s: &App, t: &Theme) -> El {
-    let on = !s.switchable().is_empty();
+    let on = s.voice_server().is_some();
     // The rail is away as well, so a struck microphone here must not read as heard by nobody.
     // The tooltip names those who do hear you.
     let microphone = el()

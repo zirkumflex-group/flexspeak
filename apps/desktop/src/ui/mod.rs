@@ -870,8 +870,8 @@ fn tray_action(handle: &rune::AppHandle<App>, action: crate::tray::Action) {
     use crate::tray::Action;
     let message = match action {
         Action::Show => return handle.open(),
-        Action::Mute => Message::MuteKey,
-        Action::Deafen => Message::DeafenKey,
+        Action::Mute => Message::Mute,
+        Action::Deafen => Message::Deafen,
         Action::Disconnect => Message::TrayDisconnect,
         Action::Quit => Message::Quit,
     };

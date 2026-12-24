@@ -242,11 +242,6 @@ struct App {
     audio_processing: audio_processing::Settings,
     transmission: transmission::Settings,
     ptt: Arc<AtomicBool>,
-    /// The servers the mute key muted, all at once, while it is still in charge of them: pressed
-    /// again it opens these, and none you muted by hand. Muting any by hand ends that.
-    muted_by_key: Vec<hub::SessionId>,
-    /// The same for the deafen key.
-    deafened_by_key: Vec<hub::SessionId>,
     channel_health_visible: Arc<AtomicBool>,
     subscribe_all: Arc<AtomicBool>,
     /// Settings > Server > Hide system clients, as the connections read it. Saved straight
@@ -634,9 +629,6 @@ struct ServerSession {
 struct MicBack {
     muted: bool,
     deafened: bool,
-    /// The key did that everywhere, and undoes it.
-    muted_by_key: bool,
-    deafened_by_key: bool,
 }
 
 impl MicBack {
@@ -644,8 +636,6 @@ impl MicBack {
         (!saved.untouched).then_some(Self {
             muted: saved.muted,
             deafened: saved.deafened,
-            muted_by_key: saved.muted_by_key,
-            deafened_by_key: saved.deafened_by_key,
         })
     }
 }
@@ -2121,12 +2111,10 @@ enum Message {
     Stop,
     /// Connect again now, from the unstable connection banner.
     Reconnect,
-    /// The mute and deafen buttons in the window: the server on screen always changes.
+    /// The mute and deafen buttons in the window, their keys and the tray's items: the server on
+    /// screen, and no other.
     Mute,
     Deafen,
-    /// What their keys do, for the tray and the notice that you are muted.
-    MuteKey,
-    DeafenKey,
     Join(u64),
     ToggleChannel(u64),
     /// Opens or closes the section under this spacer of a large server's tree.
@@ -2647,8 +2635,6 @@ impl App {
             audio_processing: audio_processing::Settings::default(),
             transmission: transmission::Settings::default(),
             ptt: Arc::new(AtomicBool::new(false)),
-            muted_by_key: Vec::new(),
-            deafened_by_key: Vec::new(),
             channel_health_visible: Arc::new(AtomicBool::new(true)),
             subscribe_all: Arc::new(AtomicBool::new(true)),
             hide_system_clients: Arc::new(AtomicBool::new(true)),
@@ -2819,9 +2805,6 @@ impl App {
             .filter(|session| session.connected && !session.stopping)
             .collect();
         let deafened = servers.iter().all(|session| session.deafened);
-        // The ticks are what a click would undo, by the keys' rule.
-        let mute_undone = servers.is_empty() || !self.mute_key().1;
-        let deafen_undone = servers.is_empty() || !self.deafen_key().1;
         // Of the servers whose microphone is on: a server that hears you is never hidden
         // behind another one that doesn't.
         let open: Vec<_> = servers
@@ -2846,10 +2829,11 @@ impl App {
         Some(tray::Status {
             state,
             server: listed(&names),
-            // Which one the menu disconnects, where that isn't plain.
-            leaves: (self.rail_sessions().count() > 1).then(|| shown.title().to_owned()),
-            muted: mute_undone,
-            deafened: deafen_undone,
+            // Which one the menu is about, where that isn't plain.
+            shown: (self.rail_sessions().count() > 1).then(|| shown.title().to_owned()),
+            switchable: self.voice_server().is_some(),
+            muted: shown.muted,
+            deafened: shown.deafened,
             unread: self.missed.iter().map(|missed| missed.count).sum(),
         })
     }
@@ -3296,12 +3280,12 @@ impl App {
             .collect()
     }
 
-    /// Mutes or unmutes you on one server: its mark on the rail did.
+    /// Mutes or unmutes you on one server: its mark on the rail did, or the mute button, its key
+    /// or the tray while it is on screen.
     fn toggle_mute(&mut self, id: hub::SessionId) {
         let servers = self.switchable();
         if let Some(session) = servers.iter().find(|session| session.id == id) {
             let value = !session.muted;
-            self.end_key_mute(false);
             self.mute_on(&[id], value);
         }
     }
@@ -3310,35 +3294,19 @@ impl App {
         let servers = self.switchable();
         if let Some(session) = servers.iter().find(|session| session.id == id) {
             let value = !session.deafened;
-            self.end_key_deafen(false);
             self.deafen_on(&[id], value);
         }
     }
 
-    /// The servers the mute key switches, and whether it mutes them. There is one microphone,
-    /// and the key is pressed inside a game, whichever server is on screen: so it mutes wherever
-    /// you are unmuted, and opens again only what it muted; with nothing of its own to open, the
-    /// server on screen.
-    fn mute_key(&self) -> (Vec<hub::SessionId>, bool) {
-        let servers = self.switchable();
-        let ids = |keep: &dyn Fn(&ServerSession) -> bool| -> Vec<_> {
-            let kept = servers.iter().filter(|session| keep(session));
-            kept.map(|session| session.id).collect()
-        };
-        let heard = servers.iter().any(|s| !s.muted && !s.deafened);
-        let its_own = ids(&|session| session.muted && self.muted_by_key.contains(&session.id));
-        if !heard && !its_own.is_empty() {
-            return (its_own, false);
-        }
-        let shown = servers.iter().find(|s| Some(s.id) == self.active);
-        match shown.or(servers.first()) {
-            Some(shown) if !heard && shown.muted => (vec![shown.id], false),
-            _ => (ids(&|session| !session.muted), true),
-        }
+    /// Whether you are muted on the server on screen and no other hears you either: what you say
+    /// goes nowhere, and unmuting there changes that.
+    fn muted_everywhere(&self) -> bool {
+        let heard = self.switchable().iter().any(|s| !s.muted && !s.deafened);
+        !heard && self.voice_server().is_some_and(|session| session.muted)
     }
 
-    /// The server the voice buttons in the window are about: the one on screen, unless its
-    /// microphone can't be switched yet.
+    /// The server the voice buttons, their keys and the tray are about: the one on screen, unless
+    /// its microphone can't be switched yet.
     fn voice_server(&self) -> Option<&ServerSession> {
         let shown = Some(self.server());
         shown.filter(|session| !self.loopback && session.controls_reachable())
@@ -3349,124 +3317,11 @@ impl App {
         self.voice_server().is_some_and(ServerSession::blocks_you)
     }
 
-    /// The server on screen, where the mute button switches that one alone, as its mark on the
-    /// rail does: you are muted there and the mute key didn't do it, or you are deafened there
-    /// while another hears you. The key's rule would reach past it, to the servers that hear
-    /// you, and leave what you are looking at as it was.
-    fn mute_here(&self) -> Option<hub::SessionId> {
-        let session = self.voice_server()?;
-        let alone = if session.muted {
-            !self.muted_by_key.contains(&session.id)
-        } else {
-            session.deafened && self.microphone_open_anywhere()
-        };
-        alone.then_some(session.id)
-    }
-
     /// Whether another server hears you while the one on screen doesn't.
     fn heard_elsewhere(&self) -> bool {
         self.voice_server()
             .is_some_and(|session| !session.hears_you())
             && self.microphone_open_anywhere()
-    }
-
-    /// The same for your sound.
-    fn deafened_here(&self) -> Option<hub::SessionId> {
-        self.voice_server()
-            .filter(|session| session.deafened && !self.deafened_by_key.contains(&session.id))
-            .map(|session| session.id)
-    }
-
-    /// The servers the mute button in the window switches, and whether it mutes them: what its
-    /// key does, but the server on screen is always one of them.
-    fn mute_button(&self) -> (Vec<hub::SessionId>, bool) {
-        match self.mute_here() {
-            Some(id) => (vec![id], !self.server().muted),
-            None => self.mute_key(),
-        }
-    }
-
-    fn deafen_button(&self) -> (Vec<hub::SessionId>, bool) {
-        match self.deafened_here() {
-            Some(id) => (vec![id], false),
-            None => self.deafen_key(),
-        }
-    }
-
-    /// The mute key and the tray's item.
-    fn toggle_mute_everywhere(&mut self) {
-        let (ids, value) = self.mute_key();
-        if !ids.is_empty() {
-            self.mute_on(&ids, value);
-            if value {
-                self.muted_by_key = ids;
-            } else {
-                self.end_key_mute(true);
-            }
-        }
-    }
-
-    /// Whether the mute key has you muted everywhere, or had before an update's restart from
-    /// which the server isn't back yet.
-    fn key_muted(&self) -> bool {
-        let mut coming = self.sessions.iter().filter_map(|session| session.mic);
-        !self.muted_by_key.is_empty() || coming.any(|mic| mic.muted && mic.muted_by_key)
-    }
-
-    fn key_deafened(&self) -> bool {
-        let mut coming = self.sessions.iter().filter_map(|session| session.mic);
-        !self.deafened_by_key.is_empty() || coming.any(|mic| mic.deafened && mic.deafened_by_key)
-    }
-
-    /// The mute key's own is over: `undone` by the key, which opens a server that isn't back yet
-    /// as well, or because you switched one by hand, which leaves that server as it is.
-    fn end_key_mute(&mut self, undone: bool) {
-        self.muted_by_key.clear();
-        for mic in self.sessions.iter_mut().filter_map(|s| s.mic.as_mut()) {
-            mic.muted &= !(undone && mic.muted_by_key);
-            mic.muted_by_key = false;
-        }
-    }
-
-    fn end_key_deafen(&mut self, undone: bool) {
-        self.deafened_by_key.clear();
-        for mic in self.sessions.iter_mut().filter_map(|s| s.mic.as_mut()) {
-            mic.deafened &= !(undone && mic.deafened_by_key);
-            mic.deafened_by_key = false;
-        }
-    }
-
-    /// The servers the deafen button and its key switch, by the same rule, and whether they
-    /// deafen them.
-    fn deafen_key(&self) -> (Vec<hub::SessionId>, bool) {
-        let servers = self.switchable();
-        let ids = |keep: &dyn Fn(&ServerSession) -> bool| -> Vec<_> {
-            let kept = servers.iter().filter(|session| keep(session));
-            kept.map(|session| session.id).collect()
-        };
-        let hearing = ids(&|session| !session.deafened);
-        if !hearing.is_empty() {
-            return (hearing, true);
-        }
-        let its_own = ids(&|session| self.deafened_by_key.contains(&session.id));
-        if !its_own.is_empty() {
-            return (its_own, false);
-        }
-        let shown = servers.iter().find(|s| Some(s.id) == self.active);
-        let shown = shown.or(servers.first()).map(|session| session.id);
-        (shown.into_iter().collect(), shown.is_none())
-    }
-
-    fn toggle_deafen_everywhere(&mut self) {
-        let (ids, value) = self.deafen_key();
-        if !ids.is_empty() {
-            self.deafen_on(&ids, value);
-            if value {
-                self.deafened_by_key = ids;
-            } else {
-                self.end_key_deafen(true);
-            }
-        }
     }
 
     /// Servers in a sentence, in the rail's order: their names, or how many past three.
@@ -3491,13 +3346,11 @@ impl App {
         let others = servers.iter().filter(|s| s.id != id && !s.muted);
         let others: Vec<_> = others.map(|session| session.id).collect();
         let deafened = servers.iter().any(|s| s.id == id && s.deafened);
-        self.end_key_mute(false);
         for other in others {
             self.set_muted(other, true);
             self.note_microphone(other);
         }
         if deafened {
-            self.end_key_deafen(false);
             self.set_deafened(id, false);
         }
         self.mute_those_coming(id);
@@ -4716,17 +4569,14 @@ impl App {
 
     /// Once a second: puts up the notice that you're muted when you talk all the same, at most
     /// once a minute, and has the microphone listened to for it only while the notice could
-    /// come up. True when it did. Heard on any server, you are talking to somebody.
+    /// come up. True when it did.
     fn watch_muted_talk(&mut self, now: Instant) -> bool {
-        let (would_open, mutes) = self.mute_key();
-        let could_talk = would_open.iter().any(|id| {
-            self.session(*id).is_some_and(|session| {
-                session.connected && !session.deafened && !session.state.silenced
-            })
+        let could_talk = self.voice_server().is_some_and(|session| {
+            session.connected && !session.deafened && !session.state.silenced
         });
         let listen = self.muted_notice
             && !self.ui.unseen
-            && !mutes
+            && self.muted_everywhere()
             && could_talk
             && self.ui.muted_talk_after.is_none_or(|at| now >= at);
         self.hub.listen_while_muted(listen);
@@ -6467,8 +6317,6 @@ impl App {
                         password: session.password.clone(),
                         muted: mic.muted,
                         deafened: mic.deafened,
-                        muted_by_key: mic.muted_by_key,
-                        deafened_by_key: mic.deafened_by_key,
                         untouched: session.mic.is_none(),
                         shares: Vec::new(),
                         ..going
@@ -6492,8 +6340,6 @@ impl App {
                         .unwrap_or_default(),
                     muted: session.muted,
                     deafened: session.deafened,
-                    muted_by_key: self.muted_by_key.contains(&session.id),
-                    deafened_by_key: self.deafened_by_key.contains(&session.id),
                     untouched: false,
                     shares,
                 }
@@ -7070,8 +6916,8 @@ impl App {
             }
             Message::DismissAlert(id) => self.alerts.dismiss(id),
             Message::Shortcut(action) => match action {
-                shortcuts::Action::Mute => self.toggle_mute_everywhere(),
-                shortcuts::Action::Deafen => self.toggle_deafen_everywhere(),
+                shortcuts::Action::Mute => return self.update(Message::Mute),
+                shortcuts::Action::Deafen => return self.update(Message::Deafen),
                 shortcuts::Action::PushToTalk(_) => {}
                 shortcuts::Action::Whisper(key, pressed) => self.whisper_shortcut(key, pressed),
             },
@@ -8649,16 +8495,16 @@ impl App {
                     self.activate(Some(id));
                 }
             }
-            Message::Mute => match self.mute_here() {
-                Some(id) => self.toggle_mute(id),
-                None => self.toggle_mute_everywhere(),
-            },
-            Message::Deafen => match self.deafened_here() {
-                Some(id) => self.toggle_deafen(id),
-                None => self.toggle_deafen_everywhere(),
-            },
-            Message::MuteKey => self.toggle_mute_everywhere(),
-            Message::DeafenKey => self.toggle_deafen_everywhere(),
+            Message::Mute => {
+                if let Some(id) = self.active {
+                    self.toggle_mute(id);
+                }
+            }
+            Message::Deafen => {
+                if let Some(id) = self.active {
+                    self.toggle_deafen(id);
+                }
+            }
             Message::MuteOn(id) => self.toggle_mute(id),
             Message::DeafenOn(id) => self.toggle_deafen(id),
             Message::TalkOnlyOn(id) => self.talk_only_on(id),
@@ -9521,31 +9367,14 @@ impl App {
                 if let Some((muted, deafened)) = restored
                     && !loopback
                 {
-                    // The key muted or deafened you everywhere: that goes for a server that
-                    // comes up meanwhile, and the key opens it with the others.
-                    if !muted && self.key_muted() {
-                        self.muted_by_key.push(id);
-                    } else if !muted {
+                    if !muted {
                         self.set_muted(id, false);
                     }
                     if deafened {
                         self.set_deafened(id, true);
                     }
                 }
-                if !back && !loopback && self.key_deafened() {
-                    if !self.session(id).is_some_and(|session| session.deafened) {
-                        self.deafened_by_key.push(id);
-                    }
-                    self.set_deafened(id, true);
-                }
-                // What the key did before an update's restart it still undoes.
-                if let Some(mic) = mic.filter(|_| !loopback) {
-                    if mic.muted && mic.muted_by_key {
-                        self.muted_by_key.push(id);
-                    }
-                    if mic.deafened && mic.deafened_by_key {
-                        self.deafened_by_key.push(id);
-                    }
+                if mic.is_some() && !loopback {
                     self.note_microphone(id);
                 }
                 let mode = self.transmission.mode;
@@ -10116,8 +9945,6 @@ impl App {
                 self.sessions.remove(index);
                 self.whisper_server_gone(id);
                 self.disconnect_prompt.take_if(|asked| *asked == id);
-                self.muted_by_key.retain(|other| *other != id);
-                self.deafened_by_key.retain(|other| *other != id);
                 // Nothing is left to read there. Its notifications still go when you're back.
                 for missed in &mut self.missed {
                     if missed.session == id {
@@ -11771,8 +11598,7 @@ impl App {
     /// Whether the server on screen hears you, as the button under its channels says. The rail
     /// has the others.
     fn microphone_icon(&self) -> Icon {
-        let here = self.voice_server().map(ServerSession::hears_you);
-        if here.unwrap_or_else(|| self.microphone_open_anywhere()) {
+        if self.loopback && self.microphone_open_anywhere() || self.server().hears_you() {
             Icon::Mic
         } else {
             Icon::MicOff
@@ -11781,13 +11607,7 @@ impl App {
 
     /// Whether you hear the server on screen.
     fn playback_icon(&self) -> Icon {
-        let servers = self.switchable();
-        let deafened = match self.voice_server() {
-            Some(session) => session.deafened,
-            None if servers.is_empty() => self.server().deafened,
-            None => servers.iter().all(|session| session.deafened),
-        };
-        if deafened {
+        if self.server().deafened {
             Icon::HeadphoneOff
         } else {
             Icon::Headphones
@@ -13351,102 +13171,59 @@ mod tests {
         assert_eq!(deafened(&app, [first, second]), [true, true]);
     }
 
+    /// The buttons, their keys and the tray are about what you are looking at, and about nothing
+    /// else, whoever hears you elsewhere.
     #[test]
-    fn the_mute_key_mutes_everywhere_and_opens_only_what_it_muted() {
-        let (mut app, (first, _a), (second, mut to_second)) = two_servers();
-        let both = [first, second];
-        let key = |app: &mut App| {
-            let _ = app.update(Message::Shortcut(shortcuts::Action::Mute));
-        };
-        // Heard on a server that isn't on screen: the key reaches it all the same.
-        let _ = app.update(Message::MuteOn(second));
-        while to_second.try_recv().is_ok() {}
-        key(&mut app);
-        assert!(matches!(
-            to_second.try_recv(),
-            Ok(client::Command::Mute(true))
-        ));
-        assert_eq!(muted(&app, both), [true, true]);
-        key(&mut app);
-        assert_eq!(
-            muted(&app, both),
-            [true, false],
-            "the first was muted by hand"
-        );
-        let _ = app.update(Message::MuteOn(first));
-        app.played_sounds.clear();
-        key(&mut app);
-        assert_eq!(muted(&app, both), [true, true]);
-        assert_eq!(app.played_sounds, [sounds::Sound::MicOff], "one for both");
-        key(&mut app);
-        assert_eq!(muted(&app, both), [false, false]);
-        // Unmuted by hand after it: the key starts over from there.
-        key(&mut app);
-        let _ = app.update(Message::MuteOn(second));
-        key(&mut app);
-        key(&mut app);
-        assert_eq!(muted(&app, both), [true, false]);
-        // With nothing of its own to open, it opens the server on screen.
-        let _ = app.update(Message::MuteOn(second));
-        key(&mut app);
-        assert_eq!(muted(&app, both), [false, true]);
-        // Deafened there, you aren't heard, but you would be once you undeafen.
-        let _ = app.update(Message::DeafenOn(first));
-        key(&mut app);
-        assert_eq!(muted(&app, both), [true, true]);
-    }
+    fn muting_changes_the_server_on_screen_alone() {
+        for press in [Message::Mute, Message::Shortcut(shortcuts::Action::Mute)] {
+            let (mut app, (first, _a), (second, mut to_second)) = two_servers();
+            let both = [first, second];
+            let _ = app.update(Message::MuteOn(first));
+            let _ = app.update(Message::SwitchServer(second));
+            assert_eq!(muted(&app, both), [false, true]);
+            assert_eq!(app.microphone_icon(), Icon::MicOff, "not heard here");
+            assert!(app.microphone_open_anywhere());
 
-    /// Heard on one server, you switch to another that came up muted: the button there is about
-    /// what you are looking at. By the key's rule it muted and opened only the first.
-    #[test]
-    fn the_mute_button_always_changes_the_server_on_screen() {
-        let (mut app, (first, _a), (second, _b)) = two_servers();
-        let both = [first, second];
-        let _ = app.update(Message::MuteOn(first));
-        let _ = app.update(Message::SwitchServer(second));
-        assert_eq!(muted(&app, both), [false, true]);
-        assert_eq!(app.microphone_icon(), Icon::MicOff, "not heard here");
-        assert!(app.microphone_open_anywhere());
-        assert_eq!(app.mute_button(), (vec![second], false));
+            let _ = app.update(press.clone());
+            assert_eq!(muted(&app, both), [false, false]);
+            assert_eq!(app.microphone_icon(), Icon::Mic);
+            let _ = app.update(press.clone());
+            assert_eq!(muted(&app, both), [false, true], "still heard on the first");
+            assert!(!app.muted_everywhere(), "so you talk to somebody");
+            assert!(matches!(
+                to_second.try_recv(),
+                Ok(client::Command::Mute(false))
+            ));
+            assert!(matches!(
+                to_second.try_recv(),
+                Ok(client::Command::Mute(true))
+            ));
 
-        let _ = app.update(Message::Mute);
-        assert_eq!(muted(&app, both), [false, false]);
-        assert_eq!(app.microphone_icon(), Icon::Mic);
-        let _ = app.update(Message::Mute);
-        assert_eq!(muted(&app, both), [true, true], "quiet everywhere");
-        let _ = app.update(Message::Mute);
-        assert_eq!(muted(&app, both), [false, false], "and back");
+            // Muted by its mark, the other stays so.
+            let _ = app.update(Message::MuteOn(first));
+            assert!(app.muted_everywhere());
+            let _ = app.update(press.clone());
+            assert_eq!(muted(&app, both), [true, false]);
 
-        // Muted here by hand and there by the key: it opens this one, and no other behind it.
-        let _ = app.update(Message::MuteOn(second));
-        let _ = app.update(Message::MuteKey);
-        assert_eq!(muted(&app, both), [true, true]);
-        assert_eq!(app.mute_key(), (vec![first], false));
-        let _ = app.update(Message::Mute);
-        assert_eq!(muted(&app, both), [true, false]);
+            // Deafened here you aren't heard, but you would be once you undeafen.
+            let _ = app.update(Message::MuteOn(first));
+            let _ = app.update(Message::DeafenOn(second));
+            assert_eq!(app.microphone_icon(), Icon::MicOff);
+            assert!(app.heard_elsewhere());
+            let _ = app.update(press.clone());
+            assert_eq!(muted(&app, both), [false, true]);
+            let _ = app.update(press.clone());
+            assert_eq!(muted(&app, both), [false, false]);
 
-        // The key is pressed without a look at the window: heard anywhere, it mutes.
-        let _ = app.update(Message::SwitchServer(first));
-        let _ = app.update(Message::Shortcut(shortcuts::Action::Mute));
-        assert_eq!(muted(&app, both), [true, true]);
-
-        // Deafened here, the button is struck though the microphone is on. Pressing it must not
-        // take you off the other server, where people hear you.
-        let _ = app.update(Message::TalkOnlyOn(second));
-        let _ = app.update(Message::MuteOn(first));
-        let _ = app.update(Message::DeafenOn(first));
-        assert_eq!(muted(&app, both), [false, false]);
-        assert_eq!(app.microphone_icon(), Icon::MicOff);
-        assert!(app.heard_elsewhere());
-        assert_eq!(app.mute_button(), (vec![first], true));
-        let _ = app.update(Message::Mute);
-        assert_eq!(muted(&app, both), [true, false]);
-        let _ = app.update(Message::Mute);
-        assert_eq!(muted(&app, both), [false, false]);
-        // With nobody left to hear you it goes by the key's rule again.
-        let _ = app.update(Message::DeafenOn(second));
-        assert!(!app.heard_elsewhere());
-        assert_eq!(app.mute_button(), app.mute_key());
+            // One that isn't through yet has no microphone to switch; the others keep theirs.
+            app.session_mut(second).unwrap().connected = false;
+            assert!(app.microphone_open_anywhere());
+            assert_eq!(app.microphone_icon(), Icon::MicOff, "not heard here yet");
+            app.played_sounds.clear();
+            let _ = app.update(press);
+            assert_eq!(muted(&app, both), [false, false]);
+            assert!(app.played_sounds.is_empty());
+        }
     }
 
     /// Find Me, from the menu of a server off screen: it is shown, and nothing stays folded over
@@ -13517,75 +13294,35 @@ mod tests {
     }
 
     #[test]
-    fn the_deafen_button_always_changes_the_server_on_screen() {
-        let (mut app, (first, _a), (second, _b)) = two_servers();
-        let both = [first, second];
-        let _ = app.update(Message::DeafenOn(second));
-        assert_eq!(app.playback_icon(), Icon::Headphones, "the first is shown");
-        let _ = app.update(Message::SwitchServer(second));
-        assert_eq!(app.playback_icon(), Icon::HeadphoneOff);
-        let _ = app.update(Message::Deafen);
-        assert_eq!(deafened(&app, both), [false, false]);
-        let _ = app.update(Message::Deafen);
-        assert_eq!(deafened(&app, both), [true, true]);
-        let _ = app.update(Message::Deafen);
-        assert_eq!(deafened(&app, both), [false, false]);
-    }
-
-    #[test]
-    fn the_deafen_key_deafens_everywhere_and_undoes_only_that() {
-        let (mut app, (first, _a), (second, _b)) = two_servers();
-        let both = [first, second];
-        let key = |app: &mut App| {
-            let _ = app.update(Message::Shortcut(shortcuts::Action::Deafen));
-        };
-        key(&mut app);
-        assert_eq!(deafened(&app, both), [true, true]);
-        key(&mut app);
-        assert_eq!(deafened(&app, both), [false, false]);
-        let _ = app.update(Message::DeafenOn(first));
-        key(&mut app);
-        assert_eq!(deafened(&app, both), [true, true]);
-        key(&mut app);
-        assert_eq!(deafened(&app, both), [true, false], "that one by hand");
-    }
-
-    #[test]
-    fn a_server_that_comes_up_while_the_key_muted_you_stays_quiet_until_it_opens() {
-        let (mut app, (first, _a), (second, _b)) = two_servers();
-        let _ = app.update(Message::Mute);
-        let _ = app.update(Message::Mute);
-        let _ = app.update(Message::Deafen);
-        let session = app.session_mut(second).unwrap();
-        session.connected = false;
-        session.mic = Some(MicBack::default());
-        let _ = app.update(Message::Backend(
-            second,
-            client::Event::Connected(String::new()),
-        ));
-        assert_eq!(muted(&app, [first, second]), [true, true]);
-        assert_eq!(deafened(&app, [first, second]), [true, true]);
-        assert!(app.ui.mic_open.is_none());
-        let _ = app.update(Message::Deafen);
-        let _ = app.update(Message::Mute);
-        assert_eq!(deafened(&app, [first, second]), [false, false]);
-        assert_eq!(muted(&app, [first, second]), [false, false]);
-        // The key has nothing left to open where a server went.
-        let _ = app.update(Message::Mute);
-        for id in [first, second] {
-            let _ = app.update(Message::Backend(id, client::Event::Stopped(None)));
+    fn deafening_changes_the_server_on_screen_alone() {
+        for press in [
+            Message::Deafen,
+            Message::Shortcut(shortcuts::Action::Deafen),
+        ] {
+            let (mut app, (first, _a), (second, _b)) = two_servers();
+            let both = [first, second];
+            let _ = app.update(press.clone());
+            assert_eq!(deafened(&app, both), [true, false]);
+            assert_eq!(app.playback_icon(), Icon::HeadphoneOff);
+            let _ = app.update(Message::SwitchServer(second));
+            assert_eq!(app.playback_icon(), Icon::Headphones, "you hear this one");
+            let _ = app.update(press.clone());
+            assert_eq!(deafened(&app, both), [true, true]);
+            let _ = app.update(press);
+            assert_eq!(deafened(&app, both), [true, false]);
         }
-        assert!(app.muted_by_key.is_empty() && app.deafened_by_key.is_empty());
     }
 
+    /// Each server comes back from an update's restart as you had it there, whichever is first.
     #[test]
-    fn an_update_keeps_what_the_key_muted_and_a_server_that_never_got_through() {
+    fn an_update_keeps_each_servers_microphone_and_one_that_never_got_through() {
         let (mut app, (first, _a), (second, _b)) = two_servers();
         for (id, address) in [(first, "a.example"), (second, "b.example")] {
             app.session_mut(id).unwrap().address = address.into();
             app.set_muted(id, false);
         }
         let _ = app.update(Message::Mute);
+        let _ = app.update(Message::DeafenOn(second));
         // One more waits for the network since sign-in, on its way to a channel.
         let (waiting, _c) = connection(&mut app);
         let session = app.session_mut(waiting).unwrap();
@@ -13597,8 +13334,9 @@ mod tests {
         });
         let saved = app.resume_snapshot().servers;
         assert_eq!(saved.len(), 3);
-        assert!(saved[0].muted && saved[0].muted_by_key && !saved[0].untouched);
+        assert!(saved[0].muted && !saved[0].untouched);
         assert!(saved[2].untouched && saved[2].channel == Some(9));
+        assert_eq!(MicBack::new(&saved[2]), None);
 
         let (mut back, (first, _a), (second, _b)) = two_servers();
         for (id, saved) in [(first, &saved[0]), (second, &saved[1])] {
@@ -13613,66 +13351,8 @@ mod tests {
                 client::Event::Connected(String::new()),
             ));
         }
-        assert_eq!(muted(&back, [first, second]), [true, true]);
-        let _ = back.update(Message::Mute);
-        assert_eq!(muted(&back, [first, second]), [false, false], "both again");
-        assert_eq!(MicBack::new(&saved[2]), None);
-    }
-
-    /// The key muted you everywhere, and that holds whichever server is back first.
-    #[test]
-    fn after_an_update_the_key_goes_on_for_servers_that_are_not_back_yet() {
-        let connected = || client::Event::Connected(String::new());
-        let start = |mic: MicBack| {
-            let (mut app, (first, a), (second, b)) = two_servers();
-            for id in [first, second] {
-                let session = app.session_mut(id).unwrap();
-                (session.connected, session.muted) = (false, true);
-            }
-            app.session_mut(first).unwrap().mic = Some(mic);
-            // This one was to come up with the microphone open.
-            app.session_mut(second).unwrap().mic = Some(MicBack::default());
-            let _ = app.update(Message::Backend(second, connected()));
-            (app, [first, second], (a, b))
-        };
-        let by_key = MicBack {
-            muted: true,
-            muted_by_key: true,
-            deafened: true,
-            deafened_by_key: true,
-        };
-        let (mut app, both, _kept) = start(by_key);
-        assert_eq!(muted(&app, both), [true, true]);
-        assert!(app.session(both[1]).unwrap().deafened);
-        let _ = app.update(Message::Backend(both[0], connected()));
-        let _ = app.update(Message::Deafen);
-        let _ = app.update(Message::Mute);
-        assert_eq!(deafened(&app, both), [false, false]);
-        assert_eq!(muted(&app, both), [false, false]);
-
-        // The key pressed before the other is back opens that one as well.
-        let (mut app, both, _kept) = start(by_key);
-        let _ = app.update(Message::Deafen);
-        let _ = app.update(Message::Mute);
-        let _ = app.update(Message::Backend(both[0], connected()));
-        assert_eq!(deafened(&app, both), [false, false]);
-        assert_eq!(muted(&app, both), [false, false]);
-
-        // One opened by hand leaves it muted.
-        let (mut app, both, _kept) = start(by_key);
-        let _ = app.update(Message::DeafenOn(both[1]));
-        let _ = app.update(Message::MuteOn(both[1]));
-        let _ = app.update(Message::Backend(both[0], connected()));
-        assert_eq!(deafened(&app, both), [true, false]);
-        assert_eq!(muted(&app, both), [true, false]);
-        assert!(app.muted_by_key.is_empty() && app.deafened_by_key.is_empty());
-
-        // What was muted by hand holds nobody else back.
-        let (app, both, _kept) = start(MicBack {
-            muted: true,
-            ..MicBack::default()
-        });
-        assert_eq!(muted(&app, both), [true, false]);
+        assert_eq!(muted(&back, [first, second]), [true, false]);
+        assert_eq!(deafened(&back, [first, second]), [false, true]);
     }
 
     #[test]
@@ -16257,7 +15937,7 @@ mod tests {
         let status = app.tray_status().unwrap();
         assert_eq!(status.state, tray::State::Deafened);
         assert!(status.muted && status.deafened);
-        assert_eq!(status.leaves, None);
+        assert_eq!(status.shown, None);
         // Another server hears you while the one on screen doesn't: that is what counts.
         let shown = app.active;
         let _other = connection(&mut app);
@@ -16268,10 +15948,10 @@ mod tests {
         app.server_mut().name = "Zirkumflex".into();
         let status = app.tray_status().unwrap();
         assert_eq!(status.state, tray::State::Muted, "deafened on one alone");
-        assert!(status.muted && !status.deafened);
+        assert!(status.muted && status.deafened);
         assert_eq!(status.server, "Zirkumflex and Raid Night");
-        assert_eq!(status.leaves.as_deref(), Some("Zirkumflex"));
-        // The ticks say what a click does. With the other unmuted but deafened, it unmutes.
+        assert_eq!(status.shown.as_deref(), Some("Zirkumflex"));
+        // The ticks are the server on screen's, however the other has you.
         let (one, two) = (shown.unwrap(), other);
         let set = |app: &mut App, id, muted, deafened| {
             let session = app.session_mut(id).unwrap();
@@ -16281,14 +15961,18 @@ mod tests {
         set(&mut app, two, false, true);
         assert!(app.tray_status().unwrap().muted);
         set(&mut app, two, false, false);
-        assert!(!app.tray_status().unwrap().muted);
-        // One on its way back counts too: a click mutes and deafens it.
+        assert!(app.tray_status().unwrap().muted);
+        // On its way back it can be switched all the same.
         set(&mut app, one, false, false);
         set(&mut app, two, true, true);
         app.server_mut().connected = false;
         app.server_mut().reconnecting = true;
         let status = app.tray_status().unwrap();
-        assert!(!status.muted && !status.deafened);
+        assert!(!status.muted && !status.deafened && status.switchable);
+        // On its way for the first time it can't.
+        app.server_mut().reconnecting = false;
+        assert!(!app.tray_status().unwrap().switchable);
+        app.server_mut().reconnecting = true;
         set(&mut app, one, true, false);
         set(&mut app, two, true, false);
         // The microphone test is no server, and nothing is deafened by it.
@@ -16297,7 +15981,7 @@ mod tests {
         app.loopback = false;
         // Down for a moment, it is still the one Disconnect leaves.
         assert_eq!(
-            app.tray_status().unwrap().leaves.as_deref(),
+            app.tray_status().unwrap().shown.as_deref(),
             Some("Zirkumflex")
         );
         app.server_mut().connected = true;
@@ -16305,7 +15989,7 @@ mod tests {
         let status = app.tray_status().unwrap();
         assert_eq!(status.state, tray::State::Open);
         assert_eq!(status.server, "Raid Night");
-        assert!(!status.muted);
+        assert!(status.muted, "on the one on screen");
         app.closing = true;
         assert!(
             app.tray_status().is_none(),

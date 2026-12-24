@@ -81,9 +81,6 @@ pub struct Server {
     pub channel_password: String,
     pub muted: bool,
     pub deafened: bool,
-    /// The mute or deafen key did that, on every server at once, and undoes it on all of them.
-    pub muted_by_key: bool,
-    pub deafened_by_key: bool,
     /// It hadn't got through even once: `muted` and `deafened` say nothing, and the microphone
     /// starts there as on any new connection.
     pub untouched: bool,
