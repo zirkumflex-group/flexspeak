@@ -24,7 +24,6 @@ mod icons;
 mod identities;
 mod install;
 mod keyboard;
-mod leveler;
 mod lyl;
 mod memory;
 mod memory_log;

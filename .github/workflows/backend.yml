@@ -18,20 +18,24 @@ on:
 permissions:
   contents: read
 
+# A newer commit replaces a pull request's run. On main one run waits for the one before it and
+# is never cancelled halfway, so :latest always ends on the newest commit.
 concurrency:
-  group: backend-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  group: backend-${{ github.event.pull_request.number || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Whether this pull request touches the backend: the same paths as the push filter above. On a
   # pull request the checkout is the merge commit, so its first parent is the base branch. A push
-  # to main only gets here through that filter.
+  # to main only gets here through that filter. `dockerfile` is whether it touches what decides
+  # if the Dockerfile compiles by itself.
   changes:
     name: Backend changes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       backend: ${{ steps.diff.outputs.backend }}
+      dockerfile: ${{ steps.diff.outputs.dockerfile }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request'
@@ -42,12 +46,21 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
         run: |
-          if [ "$EVENT" != pull_request ] || ! git diff --quiet HEAD^1 HEAD -- \
-            packages/backend packages/api .dockerignore .github/workflows/backend.yml; then
-            echo "backend=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "backend=false" >> "$GITHUB_OUTPUT"
+          backend=true
+          dockerfile=false
+          if [ "$EVENT" = pull_request ]; then
+            if git diff --quiet HEAD^1 HEAD -- \
+              packages/backend packages/api .dockerignore .github/workflows/backend.yml; then
+              backend=false
+            fi
+            if ! git diff --quiet HEAD^1 HEAD -- \
+              packages/backend/Dockerfile packages/backend/Cargo.toml packages/backend/Cargo.lock \
+              packages/api/Cargo.toml .dockerignore .github/workflows/backend.yml; then
+              dockerfile=true
+            fi
           fi
+          echo "backend=$backend" >> "$GITHUB_OUTPUT"
+          echo "dockerfile=$dockerfile" >> "$GITHUB_OUTPUT"
 
   check:
     name: Lint and test
@@ -65,9 +78,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
-        with:
-          components: rustfmt, clippy
+      # The runner comes with the newest stable Rust. While that is the version the repository
+      # names, downloading it again only costs 8 s. The override is set for this folder and not
+      # in a variable, which would change the cache's key.
+      - name: Pick the Rust toolchain
+        working-directory: .
+        run: |
+          version=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          [ -n "$version" ]
+          toolchain=stable
+          if [ "$(rustc +stable --version | cut -d ' ' -f 2)" != "$version" ]; then
+            toolchain=$version
+            rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          fi
+          rustup component add --toolchain "$toolchain" rustfmt clippy
+          rustup override set "$toolchain"
+          rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: packages/backend
@@ -80,29 +106,106 @@ jobs:
       # The shared crate's own tests run with the app's, in ci.yml.
       - run: cargo test --locked
 
-  # On a pull request. On main the publish job builds and starts the image itself, so it is
-  # built once.
+  # The image, on a pull request and on main alike. Cargo compiles the server here and Docker only
+  # packs it: Cargo's cache keeps what a changed dependency doesn't touch, where Docker's layer
+  # started from nothing, which took two minutes on almost every pull request. The runner's
+  # glibc (2.39) is older than the image's (2.41), so the program runs there.
   image:
     name: Docker image
     needs: [changes]
-    if: github.event_name == 'pull_request' && needs.changes.outputs.backend == 'true'
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # Only what the Dockerfile copies: code that needs any other file fails here as it does there.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.dockerignore
+            /packages/api/Cargo.toml
+            /packages/api/src/
+            /packages/backend/Cargo.toml
+            /packages/backend/Cargo.lock
+            /packages/backend/Dockerfile
+            /packages/backend/src/
+      # As in the check job, with the version the Dockerfile names.
+      - name: Pick the Rust toolchain
+        run: |
+          version=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' packages/backend/Dockerfile)
+          [ -n "$version" ]
+          toolchain=stable
+          if [ "$(rustc +stable --version | cut -d ' ' -f 2)" != "$version" ]; then
+            toolchain=$version
+            rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          fi
+          rustup override set "$toolchain"
+          rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: packages/backend
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The clean leaves the dependencies: our own code is always compiled from this commit.
+      - name: Compile
+        working-directory: packages/backend
+        run: |
+          cargo clean --release --locked -p flexspeak-backend -p flexspeak-api
+          cargo build --release --locked
+          mkdir "$RUNNER_TEMP/binary"
+          cp target/release/flexspeak-backend "$RUNNER_TEMP/binary/"
+      # The source label links the package to this repository on GitHub.
+      - name: Pack
+        run: |
+          docker build -f packages/backend/Dockerfile -t flexspeak-backend --provenance=false \
+            --build-context "binary=$RUNNER_TEMP/binary" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.description=Flexspeak backend" \
+            .
+      - name: Start it
+        run: |
+          docker run -d --name backend -e DEV_CODE=000000 -e PUBLIC_URL=http://localhost:8787 -p 8787:8787 flexspeak-backend
+          for attempt in $(seq 1 20); do
+            curl -fsS http://localhost:8787/health && exit 0
+            sleep 1
+          done
+          docker logs backend
+          exit 1
+      # For the publish job: the very image that just started. bash, so a failed save fails the step.
+      - name: Save it
+        if: github.event_name == 'push'
+        shell: bash
+        run: docker save flexspeak-backend | zstd -T0 -o image.tar.zst
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
+        with:
+          name: backend-image
+          path: image.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          # So the job can be run again in the same run.
+          overwrite: true
+
+  # The Dockerfile must also build by itself, for people who host their own backend. Only the files
+  # that decide that start this job; a change to the code alone is covered by the image job,
+  # which compiles from the same files. Unoptimised, because the program is only started once.
+  self-build:
+    name: Dockerfile by itself
+    needs: [changes]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.dockerfile == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Built, never pushed: this only proves the image still builds and starts. The layers with
-      # the dependencies come from the last image main published.
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: packages/backend/Dockerfile
-          load: true
-          tags: flexspeak-backend
-          cache-from: type=gha,scope=backend-image
       - run: |
+          docker build -f packages/backend/Dockerfile -t flexspeak-backend \
+            --build-arg CARGO_PROFILE_RELEASE_OPT_LEVEL=0 .
+      - name: Start it
+        run: |
           docker run -d --name backend -e DEV_CODE=000000 -e PUBLIC_URL=http://localhost:8787 -p 8787:8787 flexspeak-backend
           for attempt in $(seq 1 20); do
             curl -fsS http://localhost:8787/health && exit 0
@@ -115,7 +218,7 @@ jobs:
   # Skipped jobs pass only when the changes job found nothing to check.
   passed:
     name: Backend passed
-    needs: [changes, check, image]
+    needs: [changes, check, image, self-build]
     if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -125,69 +228,46 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           CHECK: ${{ needs.check.result }}
           IMAGE: ${{ needs.image.result }}
+          SELF_BUILD: ${{ needs.self-build.result }}
           EXPECTED: ${{ needs.changes.outputs.backend == 'true' && 'success' || 'skipped' }}
+          EXPECTED_SELF_BUILD: ${{ needs.changes.outputs.dockerfile == 'true' && 'success' || 'skipped' }}
         run: |
           echo "Changes: $CHANGES, lint and test: $CHECK, image: $IMAGE (expected $EXPECTED)"
-          [ "$CHANGES" = success ] && [ "$CHECK" = "$EXPECTED" ] && [ "$IMAGE" = "$EXPECTED" ]
+          echo "Dockerfile by itself: $SELF_BUILD (expected $EXPECTED_SELF_BUILD)"
+          [ "$CHANGES" = success ] && [ "$CHECK" = "$EXPECTED" ] && [ "$IMAGE" = "$EXPECTED" ] \
+            && [ "$SELF_BUILD" = "$EXPECTED_SELF_BUILD" ]
 
   # Every push to main that changes the backend (the paths above) publishes its image, after
   # the checks pass and the image it built starts. Hosts running packages/backend/deploy/compose.yaml pick up
   # :latest by themselves; :<commit sha> stays, so a host can go back to any earlier build.
+  # This job alone may write to the registry, and it runs no code of ours.
   publish:
     name: Publish image
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [check]
+    needs: [check, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
       packages: write
-    # One publish at a time, never cancelled, so :latest always ends on the newest commit.
-    concurrency:
-      group: backend-publish
-      cancel-in-progress: false
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
+          name: backend-image
       # Registry names must be lowercase; the owner is taken from the repository, so a fork
       # or a renamed organisation publishes under its own name.
-      - name: Name the image
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/flexspeak-backend" >> "$GITHUB_ENV"
+      - name: Load and name the image
+        shell: bash
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/flexspeak-backend"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          zstd -dc image.tar.zst | docker load
+          docker tag flexspeak-backend "$image:$GITHUB_SHA"
+          docker tag flexspeak-backend "$image:latest"
       - name: Sign in to the registry
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-      # Saves every layer, the ones that build the dependencies included, for the next build. The
-      # source label links the package to this repository on GitHub.
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: packages/backend/Dockerfile
-          load: true
-          provenance: false
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.description=Flexspeak backend
-          tags: |
-            ${{ env.IMAGE }}:${{ github.sha }}
-            ${{ env.IMAGE }}:latest
-            flexspeak-backend
-          cache-from: type=gha,scope=backend-image
-          cache-to: type=gha,scope=backend-image,mode=max
-      # As the image job does on a pull request: nothing is pushed unless it starts.
-      - name: Start it
-        run: |
-          docker run -d --name backend -e DEV_CODE=000000 -e PUBLIC_URL=http://localhost:8787 -p 8787:8787 flexspeak-backend
-          for attempt in $(seq 1 20); do
-            curl -fsS http://localhost:8787/health && exit 0
-            sleep 1
-          done
-          docker logs backend
-          exit 1
       # The commit's tag first, so :latest never names an image that isn't there yet.
       - name: Push
         run: |

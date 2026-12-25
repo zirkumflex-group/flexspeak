@@ -27,6 +27,8 @@ cpu-time = "1"
 crossbeam-queue = "0.3"
 directories = "6"
 flexspeak-api = { path = "../../../packages/api" }
+flexspeak-leveler = { path = "../../desktop/leveler" }
+flexspeak-synth = { path = "../../desktop/synth" }
 futures = "0.3"
 getrandom = "0.4"
 libc = "0.2"

@@ -3,7 +3,7 @@
 //! whether someone who sounds quiet arrives quiet or is turned down on your end. Only what is
 //! heard is measured, since the people talking may use another client. A person reads
 //! "1:23 -43.2/-29.0 x1.50 auto+18.0 music": server and client id, their level and peak as
-//! decoded, your volume for them, the gain evening them out (`crate::leveler`, only while it is
+//! decoded, your volume for them, the gain evening them out (`flexspeak_leveler`, only while it is
 //! on for them), and whether they send with the music codec. Then what became of their packets
 //! in that second (`Packets`): "packets 48 rebuilt 1 late 1 +20ms" is 48 played as received,
 //! one rebuilt from the packet after it, one that came after its turn, and a jitter buffer 20 ms

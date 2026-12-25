@@ -1145,6 +1145,8 @@ dependencies = [
  "flate2",
  "flexspeak-api",
  "flexspeak-fluid",
+ "flexspeak-leveler",
+ "flexspeak-synth",
  "futures",
  "getrandom 0.4.4",
  "global-hotkey",
@@ -1215,6 +1217,8 @@ dependencies = [
  "crossbeam-queue",
  "directories",
  "flexspeak-api",
+ "flexspeak-leveler",
+ "flexspeak-synth",
  "futures",
  "getrandom 0.4.4",
  "libc",
@@ -1237,6 +1241,14 @@ dependencies = [
  "tsproto-types",
  "webrtc-sys",
 ]
+
+[[package]]
+name = "flexspeak-leveler"
+version = "0.1.0"
+
+[[package]]
+name = "flexspeak-synth"
+version = "0.1.0"
 
 [[package]]
 name = "fnv"

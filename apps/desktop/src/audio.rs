@@ -1281,65 +1281,8 @@ fn tones(notes: &[(f32, usize)], gain: f32) -> Vec<f32> {
         .collect()
 }
 
-/// The character of a Soft sound. Each kind of action has its own, so it can be told by ear.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Voice {
-    Felt,
-    Wood,
-    Hum,
-    Bell,
-    Glass,
-    Drop,
-}
-
-/// Attack and length in seconds, then each partial's frequency ratio, level and decay.
-struct Shape {
-    attack: f32,
-    seconds: f32,
-    partials: [(f32, f32, f32); 3],
-}
-
-impl Voice {
-    fn shape(self) -> Shape {
-        let (attack, seconds, partials) = match self {
-            Self::Felt => (
-                0.014,
-                0.62,
-                [(1.0, 1.0, 7.0), (2.0, 0.16, 16.0), (3.0, 0.04, 30.0)],
-            ),
-            Self::Wood => (
-                0.003,
-                0.24,
-                [(1.0, 1.0, 24.0), (4.0, 0.22, 70.0), (2.0, 0.0, 1.0)],
-            ),
-            Self::Hum => (
-                0.06,
-                0.7,
-                [(1.0, 1.0, 4.5), (2.0, 0.22, 7.0), (3.0, 0.0, 1.0)],
-            ),
-            Self::Bell => (
-                0.004,
-                0.85,
-                [(1.0, 1.0, 5.0), (2.76, 0.22, 9.0), (5.4, 0.06, 18.0)],
-            ),
-            Self::Glass => (
-                0.004,
-                0.5,
-                [(1.0, 1.0, 9.0), (3.0, 0.18, 22.0), (4.2, 0.06, 40.0)],
-            ),
-            Self::Drop => (
-                0.006,
-                0.22,
-                [(1.0, 1.0, 14.0), (2.0, 0.1, 30.0), (3.0, 0.0, 1.0)],
-            ),
-        };
-        Shape {
-            attack,
-            seconds,
-            partials,
-        }
-    }
-}
+pub use flexspeak_synth::Voice;
+use flexspeak_synth::soft_note;
 
 /// One Soft sound: MIDI notes this far apart, each bending by `glide` semitones.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1349,27 +1292,6 @@ pub struct SoftCue {
     pub step_ms: usize,
     pub glide: f32,
     pub gain: f32,
-}
-
-pub(crate) fn soft_note(voice: Voice, frequency: f32, glide: f32, gain: f32) -> Vec<f32> {
-    let shape = voice.shape();
-    let length = (RATE as f32 * shape.seconds) as usize;
-    let tau = std::f32::consts::TAU;
-    let mut phases = [0.0_f32; 3];
-    (0..length)
-        .map(|i| {
-            let t = i as f32 / RATE as f32;
-            let bend = 2_f32.powf(glide / 12.0 * (t / (shape.seconds * 0.5)).min(1.0));
-            let attack = 0.5 - 0.5 * (std::f32::consts::PI * (t / shape.attack).min(1.0)).cos();
-            let fade = ((length - i) as f32 / (RATE as f32 * 0.05)).min(1.0);
-            let mut sample = 0.0;
-            for (phase, (ratio, level, decay)) in phases.iter_mut().zip(shape.partials) {
-                *phase = (*phase + tau * frequency * bend * ratio / RATE as f32) % tau;
-                sample += phase.sin() * level * (-t * decay).exp();
-            }
-            sample * attack * fade * gain
-        })
-        .collect()
 }
 
 /// The notes overlap and settle, each a little quieter than the last.

@@ -34,7 +34,7 @@ compares, and copy the hook into the VM (`C:\ci\allow-job.ps1`).
 ## The VM
 
 [dockur/windows](https://github.com/dockur/windows) runs it as a container with KVM:
-12 cores at a quarter of the CPU weight of anything else on the box, 12 GB of RAM, a disk
+all 16 threads at a quarter of the CPU weight of anything else on the box, 12 GB of RAM, a disk
 of up to 128 GB. It reaches the internet and nothing else: `firewall.sh`
 (`flexspeak-ci-firewall.service`) drops what it sends to private networks and to the
 Beelink itself. Its ports are bound to the Beelink's localhost.

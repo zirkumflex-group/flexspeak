@@ -1023,11 +1023,11 @@ fn read_wav(folder: &Path, name: &str) -> Option<Vec<f32>> {
 /// the way hearing is (the filter of ITU-R BS.1770, whose numbers are for 48 kHz).
 fn loudness(samples: &[f32]) -> Option<f32> {
     const _: () = assert!(RATE == 48_000);
-    let mut filter = crate::leveler::K_WEIGHTING;
+    let mut filter = flexspeak_leveler::K_WEIGHTING;
     let power: Vec<f64> = samples
         .iter()
         .map(|&sample| {
-            let weighted = crate::leveler::k_weighted(&mut filter, sample);
+            let weighted = flexspeak_leveler::k_weighted(&mut filter, sample);
             weighted * weighted
         })
         .collect();

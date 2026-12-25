@@ -14,7 +14,7 @@ resolver = "3"
 # apps/ios/rust is the iOS app's Rust library: the desktop app's voice session, compiled again
 # behind a C interface. It is a member so it shares this lock file and the patches below, and so
 # `cargo check -p flexspeak-ios` on any computer shows when a desktop change breaks it.
-members = ["apps/desktop", "apps/desktop/fluid", "apps/ios/rust", "packages/api", "vendor/tsclientlib", "vendor/tsproto"]
+members = ["apps/desktop", "apps/desktop/fluid", "apps/desktop/leveler", "apps/desktop/synth", "apps/ios/rust", "packages/api", "vendor/tsclientlib", "vendor/tsproto"]
 # `cargo run`, `cargo build` and `--features tooling` from the root mean the app.
 default-members = ["apps/desktop"]
 exclude = ["packages/backend", "infra/mirror"]
@@ -27,6 +27,16 @@ opt-level = 2
 # The same for the liquid of a can being opened, which is a crate of its own for this: worked out
 # unoptimized it took a quarter of the time of all tests.
 [profile.dev.package.flexspeak-fluid]
+opt-level = 3
+
+# And for the leveler, which goes through every sample you hear. In a release it is a crate of its
+# own for another reason too: there the app's crate is compiled without the pass over all its parts
+# (`APP_FLAGS` in scripts/release.py), which made this three times slower.
+[profile.dev.package.flexspeak-leveler]
+opt-level = 3
+
+# And for what makes up the app's sounds.
+[profile.dev.package.flexspeak-synth]
 opt-level = 3
 
 [profile.release]

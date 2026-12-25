@@ -1,6 +1,6 @@
 # Working on the desktop app
 
-The root `Cargo.toml` is the workspace for `apps/desktop`, its `fluid` crate, `packages/api` and the vendored protocol crates, with one `Cargo.lock` and one `target/`. `cargo run`, `cargo build` and `cargo test` from the root mean the desktop app. The backend is a workspace of its own; see [`packages/backend/README.md`](../packages/backend/README.md).
+The root `Cargo.toml` is the workspace for `apps/desktop`, its `fluid`, `leveler` and `synth` crates, `packages/api` and the vendored protocol crates, with one `Cargo.lock` and one `target/`. `cargo run`, `cargo build` and `cargo test` from the root mean the desktop app. The backend is a workspace of its own; see [`packages/backend/README.md`](../packages/backend/README.md).
 
 ## Building
 
@@ -21,11 +21,11 @@ python scripts/ship.py check
 runs what CI runs, for the parts the branch changes (uncommitted files included): formatting, Clippy and tests for the app (Clippy beside the running tests), the backend and the update mirror, and the release scripts' own tests. The output goes to `target/ship/`. Files that already passed aren't checked twice. While working, the single commands are quicker:
 
 ```sh
-cargo test --locked -p flexspeak -p flexspeak-api -p flexspeak-fluid <name>
-cargo clippy --locked -p flexspeak -p flexspeak-api -p flexspeak-fluid --all-targets -- -D warnings
+cargo test --locked -p flexspeak -p flexspeak-api -p flexspeak-fluid -p flexspeak-leveler -p flexspeak-synth <name>
+cargo clippy --locked -p flexspeak -p flexspeak-api -p flexspeak-fluid -p flexspeak-leveler -p flexspeak-synth --all-targets -- -D warnings
 ```
 
-Dependencies are built optimized in debug builds too, because the UI tests spend their time there: the first build in a new `target/` takes several minutes longer, and every test run after it a fraction. The liquid of a can being opened (`apps/desktop/fluid`) is a crate of its own for the same reason. The live-server and native-media tests are opt-in and skipped by default. The vendored jitter buffer has tests CI doesn't run: after editing `vendor/tsclientlib`, run `cargo test --release --features audio --lib audio::` in that folder.
+Dependencies are built optimized in debug builds too, because the UI tests spend their time there: the first build in a new `target/` takes several minutes longer, and every test run after it a fraction. The liquid of a can being opened (`apps/desktop/fluid`), the leveler (`apps/desktop/leveler`) and what makes up the app's sounds (`apps/desktop/synth`) are crates of their own for the same reason. The live-server and native-media tests are opt-in and skipped by default. The vendored jitter buffer has tests CI doesn't run: after editing `vendor/tsclientlib`, run `cargo test --release --features audio --lib audio::` in that folder.
 
 ## Command-line tools
 
@@ -57,7 +57,7 @@ In `apps/desktop/src/`:
 - `client.rs`: the connection worker for one server, channel state, identity storage and the muted network probe.
 - `network.rs`, `pacing.rs`: noticing a new network or a wake from sleep and marking voice packets for the Wi-Fi's voice class (Windows); how fast a file sent in chat may go up beside a call.
 - `hub.rs`, `audio.rs`, `audio_processing.rs`, `transmission.rs`, `native_audio.rs`: shared audio devices, callback queues, Opus, resampling and playback, WebRTC processing and the transmission gate. `apps/desktop/native/audio.cpp` is the C interface to WebRTC's audio processing.
-- `leveler.rs`, `voice_memory.rs`, `voice_levels.rs`: evening out voices and streams, the file that remembers people's levels, and the log's `levels` line.
+- the crate `apps/desktop/leveler`, `voice_memory.rs`, `voice_levels.rs`: evening out voices and streams, the file that remembers people's levels, and the log's `levels` line.
 - `streaming/`: watching and sharing streams over WebRTC (see [streaming](streaming.md)). `sdp.rs` has the edits to the session descriptions, `pace.rs` what a share sends when and to whom, both without a connection so their tests run anywhere.
 - `command_flow.rs`, `alerts.rs`: paced server commands and the notices (see [error handling](error-handling.md)).
 - `usage.rs`, `memory.rs`, `profiler.rs`, `connection_charts.rs`: process and connection metrics, allocation accounting and traces (see [statistics](statistics.md)).

@@ -38,8 +38,6 @@ mod diagnostics {
 mod hub;
 #[path = "../../../desktop/src/icon_downloads.rs"]
 mod icon_downloads;
-#[path = "../../../desktop/src/leveler.rs"]
-mod leveler;
 #[path = "../../../desktop/src/memory.rs"]
 mod memory;
 #[path = "../../../desktop/src/monster.rs"]
