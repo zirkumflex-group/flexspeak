@@ -1,8 +1,8 @@
 //! The Flexspeak backend: accounts and sign-in, linked TeamSpeak identities, settings sync, the
 //! Monster collection (the cans people add, the cards they roll, the leaderboard), the usage data
 //! of those who agreed to it, problem reports, and the saved chat of one TeamSpeak server's
-//! channels, with room on Zirkumflex Files for the files sent there. Every call it answers is
-//! specified in the `flexspeak_api` crate.
+//! channels, with room on Zirkumflex Files for the files sent there. Every call the app makes is
+//! specified in the `flexspeak_api` crate, and those only the website makes in [`site`].
 
 mod chat;
 pub mod config;
@@ -14,11 +14,14 @@ mod login;
 mod mail;
 mod me;
 mod passkey;
+mod release;
 mod reports;
 mod secret;
 mod settings;
 mod shelf;
+mod site;
 pub mod teamspeak;
+mod totals;
 mod usage;
 
 use std::{
@@ -35,7 +38,7 @@ use std::{
 use axum::{
     Router,
     extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Request},
-    http::{StatusCode, request::Parts},
+    http::{HeaderValue, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::Response,
     routing::{delete, get, post},
@@ -45,7 +48,7 @@ use rusqlite::Connection;
 use webauthn_rs::{Webauthn, WebauthnBuilder};
 
 pub use config::{Config, Mail};
-pub use db::{backup, delete_account, reports};
+pub use db::{admins, backup, delete_account, reports, set_admin};
 use error::ApiError;
 
 /// The server's sense of time, in Unix seconds. Tests set and move it by hand.
@@ -106,6 +109,10 @@ pub struct Shared {
     presence: Option<teamspeak::Presence>,
     /// Where files sent in that chat go, and how many bytes an account may send in a day.
     files: Option<(Arc<dyn files::Files>, u64)>,
+    /// The website, if there is one, and what it shows.
+    site: Option<site::Site>,
+    releases: release::Releases,
+    totals: totals::Cache,
 }
 
 impl Deref for AppState {
@@ -168,7 +175,14 @@ impl AppState {
             .ok_or("PUBLIC_URL has no host")?
             .to_string();
         let webauthn = WebauthnBuilder::new(&rp_id, &config.public_url)
-            .and_then(|b| b.rp_name("Flexspeak").build())
+            .and_then(|b| {
+                let b = b.rp_name("Flexspeak");
+                match &config.site_url {
+                    Some(site) => b.append_allowed_origin(site),
+                    None => b,
+                }
+                .build()
+            })
             .map_err(|e| format!("PUBLIC_URL doesn't work for passkeys: {e}"))?;
         let daily_bytes = config
             .chat_files
@@ -179,12 +193,15 @@ impl AppState {
         Ok(Self(Arc::new(Shared {
             db: Mutex::new(db),
             mailer: mail::Mailer::new(config.mail.clone()),
+            site: config.site_url.as_ref().map(site::Site::new),
             config,
             clock,
             webauthn,
             ceremonies: Mutex::default(),
             presence: server.map(teamspeak::Presence::new),
             files: files.map(|files| (files, daily_bytes)),
+            releases: release::Releases::default(),
+            totals: totals::Cache::default(),
         })))
     }
 
@@ -210,6 +227,34 @@ impl AppState {
         });
     }
 
+    /// Keeps up with the app's releases for the website, now and every five minutes. Without a
+    /// website, nobody asks.
+    pub fn follow_releases(&self) {
+        if self.site.is_none() {
+            return;
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            let http = match release::client() {
+                Ok(http) => http,
+                Err(err) => return tracing::error!("{err}"),
+            };
+            let from = release::Sources::default();
+            let mut failing = false;
+            loop {
+                let looked = state.releases.look(&http, &from).await;
+                // Once for each time it starts.
+                if let Err(err) = &looked
+                    && !failing
+                {
+                    tracing::warn!("looking for the newest release: {err}");
+                }
+                failing = looked.is_err();
+                tokio::time::sleep(Duration::from_secs(300)).await;
+            }
+        });
+    }
+
     fn now(&self) -> i64 {
         self.clock.now()
     }
@@ -221,7 +266,7 @@ impl AppState {
 
 /// Every route the server answers.
 pub fn router(state: AppState) -> Router {
-    let v1 = Router::new()
+    let mut v1 = Router::new()
         .route("/login/start", post(login::start))
         .route("/login/finish", post(login::finish))
         .route("/login/passkey", post(login::with_passkey))
@@ -258,8 +303,14 @@ pub fn router(state: AppState) -> Router {
             "/reports",
             post(reports::receive).layer(DefaultBodyLimit::max(REPORT_BYTES)),
         );
-    Router::new()
-        .nest("/v1", v1)
+    let mut root = Router::new();
+    if state.site.is_some() {
+        v1 = v1.nest("/site", site::calls());
+        root = root
+            .route("/download", get(site::download))
+            .route("/.well-known/webauthn", get(site::related_origins));
+    }
+    root.nest("/v1", v1.layer(middleware::map_response(not_kept)))
         .route("/passkey", get(passkey::page))
         .route("/health", get(health))
         .fallback(|| async { ApiError::not_found("There's nothing here.") })
@@ -271,8 +322,16 @@ async fn health() -> StatusCode {
     StatusCode::OK
 }
 
+/// Answers are somebody's own, so nothing on the way and no browser keeps one that doesn't say it may.
+async fn not_kept(mut res: Response) -> Response {
+    res.headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
+    res
+}
+
 /// One line for each request: method, path, status and time. Paths never hold a secret:
-/// tickets ride in bodies and the page's fragment, sessions in a header.
+/// tickets ride in bodies and the page's fragment, sessions in headers.
 async fn log_request(req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -308,6 +367,17 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
                 .map(|ConnectInfo(addr)| addr.ip().to_string())
         };
         Ok(Self(forwarded.or_else(peer)))
+    }
+}
+
+/// What a network address is counted as: an IPv6 caller has a whole /64 to pick from.
+fn network(ip: &str) -> String {
+    match ip.parse() {
+        Ok(std::net::IpAddr::V6(ip)) if ip.to_ipv4_mapped().is_none() => {
+            let [a, b, c, d, ..] = ip.segments();
+            format!("{a:x}:{b:x}:{c:x}:{d:x}::/64")
+        }
+        _ => ip.to_owned(),
     }
 }
 

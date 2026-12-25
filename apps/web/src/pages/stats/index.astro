@@ -1,0 +1,18 @@
+---
+import Page from '../../layouts/Page.astro';
+import Stats from '../../app/Stats';
+---
+
+<Page
+  title="Your stats, Flexspeak"
+  description="Sign in to see where your evenings went: how long you were on, when, with whom and in which channel."
+  current="stats"
+  hidden
+>
+  <div class="frame">
+    <Stats client:load />
+    <noscript>
+      <p class="pt-24 text-muted">This page needs JavaScript.</p>
+    </noscript>
+  </div>
+</Page>

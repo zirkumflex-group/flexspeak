@@ -1,0 +1,50 @@
+---
+import shelf from '../assets/shots/shelf.webp';
+import flavours from '../data/flavours.json';
+
+/** The app's collection of energy drinks. It shows real flavours by their names, because those
+ * are what people log; the brand itself stays out of the headings, the page's title and its
+ * description. To drop the section, take it out of src/pages/index.astro. */
+const TEXT = `Log an energy drink and you get a card for it, from common to legendary. There are ${flavours.length} flavours to find, a leaderboard, and a curve of the caffeine that is still in you. If you are on the board, your friends see your milligrams beside your name.`;
+---
+
+<section class="cans mt-36 sm:mt-48" aria-labelledby="cans">
+  <div class="frame grid gap-x-14 gap-y-4 pt-16 pb-12 sm:pt-20 lg:grid-cols-[300px_minmax(0,1fr)]">
+    <h2 id="cans" class="text-[1.75rem] sm:text-[2.125rem]">
+      It counts your cans, too
+    </h2>
+    <p class="max-w-[60ch] text-[1.0625rem] text-[#a6a9b7]">{TEXT}</p>
+  </div>
+  <div class="shelf" tabindex="0" role="group" aria-label="A shelf from the app">
+    <img
+      src={shelf.src}
+      width={shelf.width}
+      height={shelf.height}
+      loading="lazy"
+      decoding="async"
+      alt="Thirteen drawn cans on a shelf, each in the colours of its flavour, with dots for the rarities found and how often it was logged."
+    />
+  </div>
+</section>
+
+<style>
+  /* The app keeps its shelf dark in every theme, so the page does too. */
+  .cans {
+    background: #0b0c10;
+    color: #ecedf2;
+    padding-bottom: 20px;
+  }
+
+  .shelf {
+    overflow-x: auto;
+    scrollbar-width: none;
+
+    & img {
+      display: block;
+      width: 100%;
+      min-width: 1180px;
+      max-width: none;
+      height: auto;
+    }
+  }
+</style>

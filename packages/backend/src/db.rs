@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 /// The database's file name inside the data folder.
 pub const FILE: &str = "flexspeak.sqlite";
@@ -56,7 +56,9 @@ CREATE TABLE IF NOT EXISTS users (
     -- What a passkey stores to say whose it is.
     handle TEXT NOT NULL UNIQUE,
     -- The last can number handed out, so a removed can's number is never given again.
-    last_can INTEGER NOT NULL DEFAULT 0
+    last_can INTEGER NOT NULL DEFAULT 0,
+    -- May see the website's totals over everyone. Set on the server only: `flexspeak-backend admin`.
+    admin INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS login_codes (
@@ -213,6 +215,12 @@ CREATE TABLE IF NOT EXISTS reports (
     UNIQUE (device, run)
 );
 CREATE INDEX IF NOT EXISTS reports_by_time ON reports (received_at);
+
+-- How often the app was downloaded from the website on each day. A number and nothing else.
+CREATE TABLE IF NOT EXISTS site_downloads (
+    day TEXT PRIMARY KEY,
+    count INTEGER NOT NULL
+);
 "#;
 
 /// Opens (and if need be creates) the database in `dir`, moving it to its new name first.
@@ -221,6 +229,17 @@ pub fn open(dir: &Path) -> Result<Connection, String> {
     let conn =
         Connection::open(&path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
     prepare(&conn).map_err(|e| format!("could not prepare {}: {e}", path.display()))?;
+    Ok(conn)
+}
+
+/// A second connection to the database in `dir` that can only read. Long sums run on it, so nobody
+/// waits for them.
+pub fn open_reading(dir: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        dir.join(FILE),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(BUSY)?;
     Ok(conn)
 }
 
@@ -237,17 +256,22 @@ fn prepare(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA)?;
     add_uid6(conn)?;
     add_named(conn)?;
+    if !has_column(conn, "users", "admin")? {
+        conn.execute_batch("ALTER TABLE users ADD COLUMN admin INTEGER NOT NULL DEFAULT 0")?;
+    }
     Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    conn.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+        .exists([table, column])
 }
 
 /// Takes the email address out of the names in a database from when a new account was named
 /// after the part before the `@`: others saw it. Those accounts get a made-up name and are
 /// asked for a username; a name somebody changed stays.
 fn add_named(conn: &Connection) -> rusqlite::Result<()> {
-    let has_column = conn
-        .prepare("SELECT 1 FROM pragma_table_info('users') WHERE name = 'named'")?
-        .exists([])?;
-    if has_column {
+    if has_column(conn, "users", "named")? {
         return Ok(());
     }
     // Both or neither: with the column there, this never looks at the names again.
@@ -270,10 +294,7 @@ fn add_named(conn: &Connection) -> rusqlite::Result<()> {
 /// Gives `identities` its TeamSpeak 6 uid column, in a database made before it, and fills it
 /// in from each row's key.
 fn add_uid6(conn: &Connection) -> rusqlite::Result<()> {
-    let has_column = conn
-        .prepare("SELECT 1 FROM pragma_table_info('identities') WHERE name = 'uid6'")?
-        .exists([])?;
-    if !has_column {
+    if !has_column(conn, "identities", "uid6")? {
         conn.execute_batch("ALTER TABLE identities ADD COLUMN uid6 TEXT")?;
     }
     let missing: Vec<(String, String)> = conn
@@ -346,24 +367,25 @@ pub fn backup(dir: &Path, dest: &Path) -> Result<(), String> {
 /// The problem reports received in the last `days`, oldest first, each as one line of JSON, for
 /// a server owner looking into them. Safe while the server is running.
 pub fn reports(dir: &Path, days: i64) -> Result<Vec<String>, String> {
+    let since = crate::Clock::system().now() - days.saturating_mul(86_400);
+    crate::reports::list(&existing(dir)?, since).map_err(|e| e.to_string())
+}
+
+/// The database in `dir`, for a command run beside the server, which makes no new one.
+fn existing(dir: &Path) -> Result<Connection, String> {
     let source = path(dir)?;
     if !source.is_file() {
         return Err(format!("there is no database at {}", source.display()));
     }
-    let since = crate::Clock::system().now() - days.saturating_mul(86_400);
-    crate::reports::list(&open(dir)?, since).map_err(|e| e.to_string())
+    open(dir)
 }
 
 /// Removes the account with `email` and everything in it, as `DELETE /v1/me` does, for a
 /// server owner answering a request to delete someone's data. Safe while the server is
 /// running. Answers whether there was such an account.
 pub fn delete_account(dir: &Path, email: &str) -> Result<bool, String> {
-    let source = path(dir)?;
-    if !source.is_file() {
-        return Err(format!("there is no database at {}", source.display()));
-    }
     let email = email.trim().to_lowercase();
-    let mut conn = open(dir)?;
+    let mut conn = existing(dir)?;
     let user: Option<i64> = conn
         .query_row("SELECT id FROM users WHERE email = ?1", [&email], |row| {
             row.get(0)
@@ -375,6 +397,27 @@ pub fn delete_account(dir: &Path, email: &str) -> Result<bool, String> {
     };
     crate::me::delete_account(&mut conn, user).map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+/// Lets the account with `email` see the website's totals, or no longer. Safe while the server is
+/// running. Answers whether there is such an account.
+pub fn set_admin(dir: &Path, email: &str, admin: bool) -> Result<bool, String> {
+    let changed = existing(dir)?.execute(
+        "UPDATE users SET admin = ?1 WHERE email = ?2",
+        rusqlite::params![admin, email.trim().to_lowercase()],
+    );
+    changed.map(|rows| rows > 0).map_err(|e| e.to_string())
+}
+
+/// The addresses of the accounts that see the website's totals.
+pub fn admins(dir: &Path) -> Result<Vec<String>, String> {
+    let conn = existing(dir)?;
+    let read = || {
+        conn.prepare("SELECT email FROM users WHERE admin ORDER BY id")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()
+    };
+    read().map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

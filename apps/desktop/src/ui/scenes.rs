@@ -440,6 +440,7 @@ pub const SCENES: &[Scene] = &[
     ("evening-watching", evening_watching),
     ("evening-watching-light", evening_watching_light),
     ("evening-talking", evening_talking),
+    ("evening-four", evening_four),
     ("evening-game", evening_game),
     ("evening-share-open", evening_share_open),
     ("evening-share-open-light", evening_share_open_light),
@@ -674,10 +675,15 @@ pub const SCENES: &[Scene] = &[
 ];
 
 /// Scenes keep a fixed scheme, so previews don't depend on the machine's appearance.
+/// `FLEXSPEAK_DEMO_APPEARANCE` gives them another for one run, written as `appearance` is in
+/// settings.json: `{"scheme":"dark","dark_theme":"ember"}`.
 fn dark(s: &mut App) {
-    s.appearance = settings::Appearance {
-        scheme: settings::ColorScheme::Dark,
-        ..Default::default()
+    s.appearance = match std::env::var("FLEXSPEAK_DEMO_APPEARANCE") {
+        Ok(chosen) => serde_json::from_str(&chosen).expect("the demo appearance reads"),
+        Err(_) => settings::Appearance {
+            scheme: settings::ColorScheme::Dark,
+            ..Default::default()
+        },
     };
 }
 
@@ -6328,6 +6334,10 @@ fn share_another(s: &mut App) {
 /// arrives.
 fn watch(s: &mut App, streams: &[(&str, u16, &str, crate::streaming::Phase)]) {
     connected(s);
+    play(s, streams);
+}
+
+fn play(s: &mut App, streams: &[(&str, u16, &str, crate::streaming::Phase)]) {
     for (slot, (id, publisher, name, phase)) in streams.iter().enumerate() {
         let info = crate::streaming::StreamInfo {
             id: (*id).into(),
@@ -6388,7 +6398,21 @@ fn publish_demo(surface: &crate::streaming::Surface, generation: u64, slot: usiz
 
 /// A stand-in for decoded video: each stream its own colour, and the fourth a 4:3 source. A light
 /// line runs round its very edge, so a render shows whether any of the picture is cut off.
+///
+/// `FLEXSPEAK_DEMO_PICTURES` names a folder whose `1.png` to `5.png` are shown instead, for renders
+/// that are to look like an evening: the website's (`apps/web/scripts/shots.mjs`).
 fn demo_picture(slot: usize) -> crate::streaming::Image {
+    if let Some(folder) = std::env::var_os("FLEXSPEAK_DEMO_PICTURES") {
+        let file = std::path::Path::new(&folder).join(format!("{}.png", slot + 1));
+        let picture = image::open(&file)
+            .expect("a demo picture opens")
+            .into_rgba8();
+        return crate::streaming::Image {
+            width: picture.width(),
+            height: picture.height(),
+            pixels: picture.into_raw(),
+        };
+    }
     const COLOURS: [[u8; 3]; DEMO_PICTURES] = [
         [46, 96, 168],
         [168, 72, 60],
@@ -6648,6 +6672,37 @@ fn evening_talking(s: &mut App) {
     s.level = 0.3;
     s.server_mut().transmitting = true;
     s.server_mut().talking = [1].into();
+}
+
+/// Later the same evening: Ines, Theo and Kai came over from the lobby, and all but the music
+/// bot show something. The four streams side by side, with your own microphone on.
+fn evening_four(s: &mut App) {
+    use crate::streaming::Phase;
+    evening_talking(s);
+    let server = s.server_mut();
+    let own = server
+        .state
+        .channels
+        .iter_mut()
+        .find(|channel| channel.id == 2)
+        .expect("the evening has its channel");
+    own.members.extend([
+        member(4, "Ines", false, false),
+        member(5, "Theo", false, false),
+        member(6, "Kai", false, true),
+    ]);
+    server.state.current = Some(own.clone());
+    server.streaming.streamers.extend([4, 5, 6]);
+    server.talking = [1, 5].into();
+    play(
+        s,
+        &[
+            ("s1", 2, "Screen share", Phase::Receiving),
+            ("s2", 5, "Screen share", Phase::Receiving),
+            ("s3", 4, "Screen share", Phase::Receiving),
+            ("s4", 6, "Screen share", Phase::Receiving),
+        ],
+    );
 }
 
 /// The evening with a few lines said in the channel and the chat folded away.

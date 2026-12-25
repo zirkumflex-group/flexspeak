@@ -1,0 +1,96 @@
+---
+import Cans from '../components/Cans.astro';
+import Download from '../components/Download.astro';
+import Evening from '../components/Evening.astro';
+import Rest from '../components/Rest.astro';
+import Themes from '../components/Themes.astro';
+import Year from '../components/Year.astro';
+import Page from '../layouts/Page.astro';
+---
+
+<Page
+  title="Flexspeak: talk, stream and hang out on TeamSpeak"
+  description="A fast Windows app for the TeamSpeak server you already use: clear voice, up to five streams side by side, and chat over the picture. Free to download."
+>
+  <a slot="nav" href="/download" class="button ml-2 max-sm:hidden" data-download>
+    Download
+  </a>
+
+  <section class="hero frame">
+    <h1>Talk, stream and hang out on your TeamSpeak server.</h1>
+    <div>
+      <p class="text-[1.0625rem] text-muted">
+        Flexspeak is a fast Windows app for the server you already use. Friends on the official client hear
+        you as before.
+      </p>
+      <div class="mt-5 flex flex-wrap items-center gap-x-4 gap-y-3">
+        <a href="/download" class="button button-main min-h-11 px-5 text-base" data-download>
+          Download for Windows
+        </a>
+        <p class="text-sm text-muted" data-release>
+          Free, for 64-bit Windows
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <Evening />
+  <Themes />
+  <Rest />
+  <Cans />
+  <section class="numbers frame mt-32 sm:mt-44" aria-label="Flexspeak in numbers" data-numbers hidden>
+    <p></p>
+  </section>
+  <Year />
+  <Download />
+
+  <Fragment slot="fine-print">
+    The drinks’ names belong to Monster Energy Company, which has no part in Flexspeak either.
+  </Fragment>
+</Page>
+
+<style>
+  .hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 360px;
+    align-items: end;
+    gap: 28px 64px;
+    padding-block: clamp(20px, 4.5vh, 48px) clamp(28px, 5vh, 52px);
+
+    & h1 {
+      font-size: clamp(2.5rem, 5.1vw, 4.5rem);
+    }
+  }
+
+  .numbers p {
+    max-width: 24ch;
+    font-size: clamp(1.875rem, 4.6vw, 3.75rem);
+    font-weight: 560;
+    line-height: 1.12;
+    letter-spacing: -0.035em;
+    color: var(--zx-faint);
+    text-wrap: balance;
+
+    & :global(strong) {
+      font-weight: inherit;
+      color: var(--zx-text);
+    }
+  }
+
+  @media (max-width: 899px) {
+    .hero {
+      grid-template-columns: minmax(0, 1fr);
+      padding-block: 28px 40px;
+    }
+  }
+</style>
+
+<script>
+  import { evening } from '../lib/evening';
+  import { stages } from '../lib/stage';
+  import { welcome } from '../lib/welcome';
+
+  const [first] = stages();
+  evening(document.querySelector('[data-evening]')!, first!);
+  void welcome();
+</script>

@@ -30,7 +30,8 @@ class PublishTests(unittest.TestCase):
                      "README.md", "scripts/release.py", ".github/platforms.json", ".github/workflows/release.yml"):
             self.assertTrue(releases(path), path)
         for path in ("AGENTS.md", "docs/shipping.md", "packages/backend/src/db.rs", "infra/mirror/src/main.rs",
-                     "apps/ios/project.yml", "scripts/ship.py", "scripts/test_release.py", ".gitattributes"):
+                     "apps/ios/project.yml", "apps/web/src/pages/index.astro", "scripts/ship.py",
+                     "scripts/test_release.py", ".gitattributes"):
             self.assertFalse(releases(path), path)
         # A new workflow that only checks belongs on release.yml's list too.
         for workflow in ship.WORKFLOWS.glob("*.yml"):
@@ -42,6 +43,9 @@ class PublishTests(unittest.TestCase):
         contract = " ".join(ship.consequences(["packages/api/src/lib.rs"]))
         for part in ("App release", "Backend image"):
             self.assertIn(part, contract)
+        website = ship.consequences(["apps/web/src/pages/index.astro"])
+        self.assertEqual(len(website), 1)
+        self.assertIn("Website: checked only", website[0])
 
     def test_the_iphone_build_runs_only_for_the_iphone_app(self):
         for path in ("apps/ios/project.yml", "apps/ios/rust/src/lib.rs", ".github/workflows/ios.yml"):
@@ -87,8 +91,10 @@ class CheckTests(unittest.TestCase):
             self.assertEqual(self.names("infra/mirror/src/main.rs"), {"scripts", "mirror-format", "mirror"})
         with patch.object(ship.os, "name", "nt"):
             self.assertEqual(self.names("infra/mirror/src/main.rs"), {"scripts"})
-        self.assertEqual(self.names("packages/api/src/lib.rs"),
-                         {"scripts", "format", "app", "backend-format", "backend"})
+        contract = {"scripts", "format", "app", "backend-format", "backend"}
+        self.assertEqual(self.names("packages/api/src/lib.rs"), contract)
+        self.assertEqual(self.names("apps/web/src/pages/index.astro"), {"scripts", "web"})
+        self.assertEqual(self.names("packages/api/src/monster.rs"), contract | {"web"})
 
     def test_quick_leaves_what_compiles_to_the_pull_request_and_is_no_pass(self):
         ran = []
@@ -117,13 +123,26 @@ class CheckTests(unittest.TestCase):
 
     def test_the_commands_are_the_ones_ci_runs(self):
         with patch.object(ship.os, "name", "posix"):
-            _, heavy = ship.checks(["packages/api/src/lib.rs", "infra/mirror/src/main.rs"])
-        workflows = {"app": "ci.yml", "backend": "backend.yml", "mirror": "mirror.yml"}
-        for name, _, commands in heavy:
+            quick, heavy = ship.checks(["packages/api/src/monster.rs", "infra/mirror/src/main.rs"])
+        workflows = {"app": "ci.yml", "backend": "backend.yml", "mirror": "mirror.yml", "web": "web.yml"}
+        found = [check for check in (*quick, *heavy) if check[0] in workflows]
+        self.assertEqual({name for name, _, _ in found}, set(workflows))
+        names = {sys.executable: "python", ship.PNPM: "pnpm"}
+        for name, _, commands in found:
             workflow = (ship.WORKFLOWS / workflows[name]).read_text(encoding="utf-8")
             for command in commands:
-                command = ["python" if part == sys.executable else part for part in command]
+                command = [names.get(part, part) for part in command]
                 self.assertIn(f"run: {' '.join(command)}\n", workflow)
+
+    def test_the_website_is_checked_for_what_it_is_made_of(self):
+        """Its check and its workflow start for the same files."""
+        for path in ("apps/web/src/pages/index.astro", "apps/web/pnpm-lock.yaml", "packages/api/src/monster.rs",
+                     "packages/api/src/lib.rs", "apps/desktop/src/main.rs", "docs/shipping.md"):
+            self.assertEqual(ship.triggers("web.yml", [path]), "web" in self.names(path), path)
+        workflow = (ship.WORKFLOWS / "web.yml").read_text(encoding="utf-8")
+        lists = re.findall(r"    paths:\n((?:      .+\n)+)", workflow)
+        self.assertEqual(len(lists), 2)
+        self.assertEqual(lists[0], lists[1])
 
 
 class AppTests(unittest.TestCase):

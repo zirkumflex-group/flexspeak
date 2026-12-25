@@ -12,7 +12,7 @@ Work on a branch from an up-to-date `main`, stage the files that belong to the c
 python scripts/ship.py check --quick
 ```
 
-It checks the formatting and the scripts, in a few seconds. The pull request runs the rest, the same tests and Clippy on the same system, and nothing merges before they pass, so running them here first only takes the time twice. Without `--quick` it runs everything here too, and skips files that already passed: do that when you finish a change without shipping it, or when you doubt it. If a check fails, here or there, fix the cause; a test that only fails now and then is a bug to fix too, because it holds up the next pull request just the same.
+It checks the formatting and the scripts, and the website if that changed, in a few seconds. The pull request runs the rest, the same tests and Clippy on the same system, and nothing merges before they pass, so running them here first only takes the time twice. Without `--quick` it runs everything here too, and skips files that already passed: do that when you finish a change without shipping it, or when you doubt it. If a check fails, here or there, fix the cause; a test that only fails now and then is a bug to fix too, because it holds up the next pull request just the same.
 
 ## 2. Open the pull request
 
@@ -52,7 +52,7 @@ waits for the merge, then for the release, and prints the published build with i
 
 Then bring the checkout back: `git switch main && git pull --ff-only`, and delete the branch (`git branch -D`, since a squash merge doesn't count as merged) and its worktree and build folder (`~/.fs-builds/<name>`), if it had them.
 
-A new backend image, or a change to the update mirror, is not live after the merge. Someone deploys those on the server by hand.
+A new backend image, or a change to the update mirror or the website, is not live after the merge. Someone deploys those on the server by hand.
 
 ## When a release is bad
 

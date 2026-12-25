@@ -1,0 +1,145 @@
+---
+import { Font } from 'astro:assets';
+import lockup from '../brand/lockup.svg?raw';
+import { LEGAL, REPOSITORY } from '../lib/site';
+import '../styles/global.css';
+
+interface Props {
+  title: string;
+  description: string;
+  /** Kept out of search engines: pages that hold something only once you are signed in. */
+  hidden?: boolean;
+  current?: 'stats' | 'admin';
+}
+
+const { title, description, hidden = false, current } = Astro.props;
+const address = new URL(Astro.url.pathname, Astro.site);
+const card = new URL('/card.png', Astro.site);
+---
+
+<!doctype html>
+<html lang="en" data-theme="system">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    {hidden ? <meta name="robots" content="noindex" /> : <link rel="canonical" href={address} />}
+    <meta name="theme-color" content="#14161c" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f3f4f6" media="(prefers-color-scheme: light)" />
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Flexspeak" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={address} />
+    <meta property="og:image" content={card} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="The Flexspeak window: a channel list, and a friend's game filling the rest."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <Font cssVariable="--font-inter" preload={[{ subset: 'latin' }]} />
+    <Font cssVariable="--font-funnel" preload />
+    <slot name="head" />
+  </head>
+  <body class="flex min-h-dvh flex-col">
+    <a href="#content" class="button button-main absolute top-3 left-3 z-50 not-focus:sr-only">
+      Skip to content
+    </a>
+    <header class="frame flex h-[72px] items-center justify-between gap-6">
+      <a href="/" class="lockup -m-2 rounded-control p-2" aria-label="Flexspeak, home">
+        <Fragment set:html={lockup} />
+      </a>
+      <nav
+        aria-label="Main"
+        class:list={[
+          'flex items-center gap-1 text-[15px]',
+          Astro.slots.has('nav') ? 'max-sm:-mr-3' : '-mr-3',
+        ]}
+      >
+        <a
+          href="/stats/"
+          class="rounded-control px-3 py-2 whitespace-nowrap text-muted transition-colors hover:text-text aria-[current]:text-text"
+          aria-current={current === 'stats' ? 'page' : undefined}
+        >
+          Your stats
+        </a>
+        <a
+          href={REPOSITORY}
+          class="rounded-control px-3 py-2 text-muted transition-colors hover:text-text max-sm:hidden"
+        >
+          GitHub
+        </a>
+        <span id="account" class="contents"></span>
+        <slot name="nav" />
+      </nav>
+    </header>
+    <main id="content" class="flex-1">
+      <slot />
+    </main>
+    <footer class="frame mt-24 border-t border-hairline py-10 text-sm text-muted">
+      <div class="flex flex-wrap items-start justify-between gap-x-12 gap-y-6">
+        <p class="max-w-[52ch]">
+          Flexspeak is made by Zirkumflex. It is a project of its own, with no connection to TeamSpeak Systems
+          GmbH.
+          <slot name="fine-print" />
+        </p>
+        <ul class="flex flex-wrap gap-x-6 gap-y-2">
+          <li>
+            <a class="link" href="/stats/">
+              Your stats
+            </a>
+          </li>
+          <li>
+            <a class="link" href={REPOSITORY}>
+              GitHub
+            </a>
+          </li>
+          <li>
+            <a class="link" href={`${REPOSITORY}/releases`}>
+              Release notes
+            </a>
+          </li>
+          {LEGAL && (
+            <>
+              <li>
+                <a class="link" href="/privacy/">
+                  Privacy
+                </a>
+              </li>
+              <li>
+                <a class="link" href="/imprint/">
+                  Imprint
+                </a>
+              </li>
+            </>
+          )}
+        </ul>
+      </div>
+    </footer>
+  </body>
+</html>
+
+<style>
+  .lockup :global(svg) {
+    height: 30px;
+    width: auto;
+  }
+
+  /* Signed in there is more beside it: on a phone, the badge alone is left. */
+  @media (max-width: 479px) {
+    header:has(#account:not(:empty)) .lockup {
+      width: 46px;
+      overflow: hidden;
+
+      & :global(svg) {
+        max-width: none;
+      }
+    }
+  }
+</style>

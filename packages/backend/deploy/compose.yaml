@@ -23,6 +23,8 @@ services:
       RESEND_API_KEY: ${RESEND_API_KEY:?Set RESEND_API_KEY in .env}
       MAIL_FROM: ${MAIL_FROM:?Set MAIL_FROM in .env}
       RUST_LOG: ${RUST_LOG:-info}
+      # The website, off unless set in .env (see .env.example).
+      SITE_URL: ${SITE_URL:-}
       # Saved channel chat, off unless set in .env (see .env.example).
       TEAMSPEAK_WEBQUERY_URL: ${TEAMSPEAK_WEBQUERY_URL:-}
       TEAMSPEAK_WEBQUERY_KEY: ${TEAMSPEAK_WEBQUERY_KEY:-}

@@ -1,0 +1,111 @@
+---
+import { date, time } from '../lib/format';
+import { faces, marks, placed, range } from '../lib/peaks';
+import { evenings } from '../lib/sample';
+import { stretch } from '../lib/usage';
+
+/** A made-up year, drawn like the stats page draws a real one. */
+const LAST = '2026-12-20';
+const { spans } = stretch(evenings(LAST, 364), LAST, 364);
+const values = spans.map(({ totals }) => totals.connected ?? 0);
+const most = Math.max(...values);
+const top = values.indexOf(most);
+const across = (index: number) => `${((index + 0.5) / values.length) * 100}%`;
+---
+
+<section class="mt-36 sm:mt-48" aria-labelledby="evenings">
+  <div class="frame grid items-end gap-x-14 gap-y-6 md:grid-cols-[minmax(0,1fr)_auto]">
+    <div>
+      <h2 id="evenings" class="text-[1.75rem] sm:text-[2.125rem]">
+        See where your evenings went
+      </h2>
+      <p class="mt-3 max-w-[58ch] text-muted">
+        Sign in to see how long you were on, when, with whom and in which channel. Only you see it. What
+        anyone says, writes or shows is never part of it.
+      </p>
+    </div>
+    <a href="/stats/" class="button">
+      Your stats
+    </a>
+  </div>
+  <figure class="mt-20">
+    <div class="range">
+      <svg viewBox={`0 0 ${values.length} 1`} preserveAspectRatio="none" aria-hidden="true">
+        {range(values, most).map((peak) => {
+          const { light, dark } = faces(peak.index);
+          return (
+            <g transform={placed(peak)}>
+              <path class="edge" d={light} />
+              <path class="edge" d={dark} />
+              <path class="front" d={light} />
+              <path class="back" d={dark} />
+            </g>
+          );
+        })}
+      </svg>
+      <p class="most" style={`left:${across(top)}`}>
+        {time(most)}
+        <span>week of {date(spans[top]!.day)}</span>
+      </p>
+    </div>
+    <ol class="months" aria-hidden="true">
+      {marks(spans.map(({ day }) => day)).map(({ index, text }) => (
+        <li style={`left:${across(index)}`}>{text}</li>
+      ))}
+    </ol>
+    <figcaption class="frame mt-3 text-sm text-muted">
+      A made-up year as an example: each peak is a week, and its height the hours on a server.
+    </figcaption>
+  </figure>
+</section>
+
+<style>
+  .range {
+    position: relative;
+    border-bottom: 1px solid var(--zx-hairline);
+
+    & svg {
+      display: block;
+      width: 100%;
+      height: clamp(150px, 24vw, 340px);
+      overflow: visible;
+    }
+  }
+
+  .most {
+    position: absolute;
+    bottom: 100%;
+    transform: translateX(-50%);
+    padding-bottom: 8px;
+    text-align: center;
+    white-space: nowrap;
+    font-weight: 600;
+    line-height: 1.3;
+
+    & span {
+      display: block;
+      font-size: 0.8125rem;
+      font-weight: 400;
+      color: var(--zx-muted);
+    }
+  }
+
+  .months {
+    position: relative;
+    height: 28px;
+    margin-top: 8px;
+    font-size: 0.8125rem;
+    color: var(--zx-muted);
+
+    & li {
+      position: absolute;
+      transform: translateX(-50%);
+    }
+  }
+
+  @media (max-width: 639px) {
+    .months li:nth-child(even) {
+      display: none;
+    }
+  }
+</style>

@@ -1,0 +1,52 @@
+---
+const REST = [
+  [
+    'Several servers at once',
+    'A rail shows every server you are on. You hear them all, and you choose which ones hear you.',
+  ],
+  [
+    'Keys that work in games',
+    'Mute and deafen from inside a full-screen game. Push to talk with a mouse button if you like.',
+  ],
+  [
+    'Clear voices',
+    'Noise suppression takes out fans and keyboards. Loud and quiet friends come out at the same level.',
+  ],
+  [
+    'You stay who you are',
+    'Bring your identities from TeamSpeak 3 or 6, and servers know you, your name and your groups.',
+  ],
+  [
+    'Whisper lists',
+    'Talk to a few people while the rest of the channel hears nothing. Lists from TeamSpeak 3 come along.',
+  ],
+  [
+    'Friends and blocked people',
+    'Friends’ names are green, and whoever you block is muted, on every server. Both lists come over from TeamSpeak 3.',
+  ],
+  [
+    'It comes back by itself',
+    'When the connection drops, you return to your channel and your stream goes on.',
+  ],
+  [
+    'Always the newest',
+    'Updates arrive on their own. After one you are back in your channel, with your share live again.',
+  ],
+] as const;
+---
+
+<section class="frame mt-36 sm:mt-48" aria-labelledby="rest">
+  <div class="grid gap-x-14 gap-y-8 lg:grid-cols-[300px_minmax(0,1fr)]">
+    <h2 id="rest" class="text-[1.75rem] sm:text-[2.125rem]">
+      What you notice after a week
+    </h2>
+    <dl class="grid gap-x-12 sm:grid-cols-2">
+      {REST.map(([name, text]) => (
+        <div class="border-t border-hairline pt-4 pb-7">
+          <dt class="font-semibold tracking-[-0.012em]">{name}</dt>
+          <dd class="mt-1 text-[0.9375rem] leading-normal text-muted">{text}</dd>
+        </div>
+      ))}
+    </dl>
+  </div>
+</section>

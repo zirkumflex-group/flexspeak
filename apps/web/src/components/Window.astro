@@ -1,0 +1,176 @@
+---
+import { getImage } from 'astro:assets';
+import type { ImageMetadata } from 'astro';
+import shots from '../data/shots.json';
+
+/** The app's window, as rendered by the app, over its streams. Each shot has holes where a
+ * stream shows, so the pictures behind can play (src/lib/stage.ts). */
+interface Props {
+  /** Names in src/assets/shots, without the theme; the first is what shows. */
+  names: string[];
+  size?: 'wide' | 'narrow';
+  /** What plays in the first hole, the second and so on. */
+  art?: string[];
+  /** One picture for both colour schemes. */
+  fixed?: boolean;
+  alt: string;
+  /** Loaded at once, and only on screens this query fits. */
+  first?: string;
+  sizes: string;
+}
+
+const { names, size = 'wide', art = ['ridge'], fixed, alt, first, sizes } = Astro.props;
+
+const files = import.meta.glob<{ default: ImageMetadata }>('../assets/shots/*.webp', { eager: true });
+const file = (name: string) => files[`../assets/shots/${name}.webp`]!.default;
+
+type Place = [number, number, number, number];
+const places = names.map((name) => {
+  const known = shots.places as unknown as Record<string, Place[]>;
+  return known[name] ?? known.theme!;
+});
+/** A stream that comes later waits where it will appear. */
+const start = art.map((_, i) => places[0]![i] ?? places.find((p) => p[i])![i]!);
+const box = ([x, y, w, h]: Place) => `left:${x}%;top:${y}%;width:${w}%;height:${h}%`;
+
+const stills = await Promise.all(
+  art.map(async (name) => {
+    const src = file(`still-${name}`);
+    const widths = [640, 1100, 1920].filter((w) => w <= src.width);
+    const made = await Promise.all(
+      widths.map((width) => getImage({ src, width, format: 'webp', quality: 82 })),
+    );
+    return made.map((image, i) => `${image.src} ${widths[i]}w`).join(', ');
+  }),
+);
+
+const BLANK = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
+const [width, height] = size === 'wide' ? [2560, 1286] : [1520, 1120];
+const only = (query?: string) => [first, query].filter(Boolean).join(' and ') || undefined;
+---
+
+<div class:list={['window', size]} data-window data-places={JSON.stringify(places)}>
+  <canvas class="glow" width="32" height="18" aria-hidden="true"></canvas>
+  <div class="inside">
+    {art.map((name, i) => (
+      <div class="stream" data-art={name} style={`${box(start[i]!)}${places[0]![i] ? '' : ';opacity:0'}`}>
+        <picture>
+          {first && <source media={first} srcset={stills[i]} sizes={sizes} />}
+          <img
+            src={first ? BLANK : stills[i]!.split(' ')[0]}
+            srcset={first ? undefined : stills[i]}
+            sizes={sizes}
+            alt=""
+            decoding="async"
+            loading={first && i === 0 ? 'eager' : 'lazy'}
+            fetchpriority={first && i === 0 ? 'high' : undefined}
+          />
+        </picture>
+      </div>
+    ))}
+    {names.map((name, i) => {
+      const [dark, light] = fixed ? [name, name] : [`${name}-dark`, `${name}-light`];
+      return (
+        <picture class:list={['shot', i === 0 && 'on']}>
+          {!fixed && <source media={only('(prefers-color-scheme: light)')} srcset={file(light).src} />}
+          {first && <source media={first} srcset={file(dark).src} />}
+          <img
+            src={first ? BLANK : file(dark).src}
+            alt={i === 0 ? alt : ''}
+            width={width}
+            height={height}
+            decoding="async"
+            loading={first && i === 0 ? 'eager' : 'lazy'}
+            fetchpriority={first && i === 0 ? 'high' : undefined}
+          />
+        </picture>
+      );
+    })}
+  </div>
+</div>
+
+<style>
+  .window {
+    position: relative;
+    aspect-ratio: 2560 / 1286;
+
+    &.narrow {
+      aspect-ratio: 1520 / 1120;
+    }
+  }
+
+  /* What the stream throws into the room. */
+  .glow {
+    position: absolute;
+    inset: -7% -5%;
+    width: 110%;
+    height: 114%;
+    filter: blur(56px) saturate(1.25);
+    opacity: 0;
+    transition: opacity 1.2s;
+    pointer-events: none;
+
+    &:global(.on) {
+      opacity: 0.5;
+    }
+  }
+
+  .inside {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    border-radius: var(--zx-radius-card);
+    background: var(--zx-stage);
+    box-shadow:
+      0 0 0 1px var(--zx-hairline),
+      0 24px 60px -12px rgb(0 0 0 / 0.5);
+  }
+
+  .stream {
+    position: absolute;
+    overflow: hidden;
+    transition:
+      left 0.8s cubic-bezier(0.3, 0.7, 0.1, 1),
+      top 0.8s cubic-bezier(0.3, 0.7, 0.1, 1),
+      width 0.8s cubic-bezier(0.3, 0.7, 0.1, 1),
+      height 0.8s cubic-bezier(0.3, 0.7, 0.1, 1),
+      opacity 0.5s;
+
+    & img,
+    & :global(canvas) {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+  }
+
+  .shot {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    transition: opacity 0.45s;
+
+    &:global(.on) {
+      opacity: 1;
+    }
+
+    & img {
+      width: 100%;
+      height: 100%;
+    }
+  }
+
+  @media (prefers-color-scheme: light) {
+    .glow:global(.on) {
+      opacity: 0.38;
+    }
+
+    .inside {
+      box-shadow:
+        0 0 0 1px var(--zx-hairline),
+        0 24px 60px -16px rgb(28 32 72 / 0.32);
+    }
+  }
+</style>

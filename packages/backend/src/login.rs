@@ -104,6 +104,11 @@ pub async fn finish(
     State(state): State<AppState>,
     Body(req): Body<LoginFinish>,
 ) -> ApiResult<Json<LoginFinished>> {
+    check_code(&state, &req).map(Json)
+}
+
+/// What `login/finish` does, for the app and the website alike.
+pub fn check_code(state: &AppState, req: &LoginFinish) -> ApiResult<LoginFinished> {
     let email = normalise_email(&req.email)?;
     let now = state.now();
     let mut db = state.db();
@@ -150,7 +155,7 @@ pub async fn finish(
         }
     };
     tx.commit()?;
-    Ok(Json(answer))
+    Ok(answer)
 }
 
 /// The account for `email`, made now if this is its first sign-in.
@@ -206,6 +211,11 @@ pub async fn poll(
     State(state): State<AppState>,
     Body(req): Body<Ticket>,
 ) -> ApiResult<Json<Polled>> {
+    check_ticket(&state, &req).map(Json)
+}
+
+/// What `login/poll` does, for the app and the website alike.
+pub fn check_ticket(state: &AppState, req: &Ticket) -> ApiResult<Polled> {
     let now = state.now();
     let mut db = state.db();
     let hash = secret::sha256(req.ticket.as_bytes());
@@ -225,7 +235,7 @@ pub async fn poll(
         return Err(ran_out());
     }
     let (true, Some(user)) = (done, user) else {
-        return Ok(Json(Polled::Pending));
+        return Ok(Polled::Pending);
     };
     // The ticket goes as the session is made, so a second poll can't get another.
     let tx = db.transaction()?;
@@ -235,7 +245,7 @@ pub async fn poll(
         me: load_me(&tx, user)?,
     };
     tx.commit()?;
-    Ok(Json(answer))
+    Ok(answer)
 }
 
 #[cfg(test)]

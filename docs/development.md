@@ -1,6 +1,6 @@
 # Working on the desktop app
 
-The root `Cargo.toml` is the workspace for `apps/desktop`, its `fluid`, `leveler` and `synth` crates, `packages/api` and the vendored protocol crates, with one `Cargo.lock` and one `target/`. `cargo run`, `cargo build` and `cargo test` from the root mean the desktop app. The backend is a workspace of its own; see [`packages/backend/README.md`](../packages/backend/README.md).
+The root `Cargo.toml` is the workspace for `apps/desktop`, its `fluid`, `leveler` and `synth` crates, `packages/api` and the vendored protocol crates, with one `Cargo.lock` and one `target/`. `cargo run`, `cargo build` and `cargo test` from the root mean the desktop app. The backend is a workspace of its own; see [`packages/backend/README.md`](../packages/backend/README.md). So is the website, with pnpm; see [`apps/web/README.md`](../apps/web/README.md).
 
 ## Building
 
@@ -18,7 +18,7 @@ On Windows the app is a GUI-subsystem executable, so a release launch opens no c
 python scripts/ship.py check
 ```
 
-runs what CI runs, for the parts the branch changes (uncommitted files included): formatting, Clippy and tests for the app (Clippy beside the running tests), the backend and the update mirror, and the release scripts' own tests. The output goes to `target/ship/`. Files that already passed aren't checked twice. While working, the single commands are quicker:
+runs what CI runs, for the parts the branch changes (uncommitted files included): formatting, Clippy and tests for the app (Clippy beside the running tests), the backend and the update mirror, the website's lint, types, tests and build, and the release scripts' own tests. The output goes to `target/ship/`. Files that already passed aren't checked twice. While working, the single commands are quicker:
 
 ```sh
 cargo test --locked -p flexspeak -p flexspeak-api -p flexspeak-fluid -p flexspeak-leveler -p flexspeak-synth <name>
@@ -47,6 +47,8 @@ cargo run --release --locked --features tooling -- --snap out.png --scene connec
 renders a screen headlessly with demo data. `--list-scenes` lists every scene; they are defined in `apps/desktop/src/ui/scenes.rs`, and a new UI state gets a new scene there. Common starting points are `setup`, `home`, `servers`, `connected`, `settings`, `statistics`, `sharing`, `watching` and `alert`. `--size 760x560` and `--at 1.5` set the window size and scale. Shipped builds leave the tooling out.
 
 A scene shows the switches and output device of the settings it loads. For a before and after that compare fairly, point `NATIVE_VOICE_SETTINGS` at one scratch copy of `settings.json` (without `backend_session`) for both, and `NATIVE_VOICE_LOGS` at a scratch folder.
+
+The website shows the app with pictures of its own on the streams. Two variables are there for that, and only in builds with the tooling: `FLEXSPEAK_DEMO_PICTURES` names a folder whose `1.png` to `5.png` replace the demo streams, and `FLEXSPEAK_DEMO_APPEARANCE` is an `appearance` as in `settings.json`, for a scene in another theme.
 
 ## Source map
 

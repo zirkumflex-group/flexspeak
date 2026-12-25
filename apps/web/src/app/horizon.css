@@ -1,0 +1,29 @@
+/* Mountains far away, where a page has little else. */
+main:has(.horizon) {
+  position: relative;
+  padding-bottom: clamp(120px, 22vh, 260px);
+
+  & + footer {
+    margin-top: 0;
+  }
+}
+
+.horizon {
+  position: absolute;
+  inset: auto 0 0;
+  z-index: -1;
+
+  & svg {
+    display: block;
+    width: 100%;
+    height: clamp(110px, 20vh, 230px);
+  }
+
+  & .front {
+    fill: color-mix(in oklab, var(--peak-light) 13%, var(--zx-canvas));
+  }
+
+  & .back {
+    fill: color-mix(in oklab, var(--peak-dark) 9%, var(--zx-canvas));
+  }
+}

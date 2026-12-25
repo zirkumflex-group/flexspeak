@@ -1,7 +1,7 @@
 """Takes a change to main: checks it, says what merging publishes, and follows it out.
 
 docs/shipping.md has the whole way from a branch to a release. Needs git, cargo and a signed-in
-gh; nothing outside the standard library."""
+gh, and pnpm for the website; nothing outside the standard library."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,11 +30,14 @@ APP = ("apps/desktop/", "packages/api/", "vendor/", ".cargo/", "Cargo.toml", "Ca
 # .cargo/config.toml reaches the projects inside the folder too.
 BACKEND = ("packages/backend/", "packages/api/", ".cargo/", "rust-toolchain.toml")
 MIRROR = ("infra/mirror/", ".cargo/", "rust-toolchain.toml")
+# The cans it shows are packages/api's.
+WEB = ("apps/web/", "packages/api/src/monster.rs")
 
 CRATES = ["--locked", "-p", "flexspeak", "-p", "flexspeak-api", "-p", "flexspeak-fluid",
           "-p", "flexspeak-leveler", "-p", "flexspeak-synth"]
 APP_LINT = ["cargo", "clippy", *CRATES, "--all-targets", "--", "-D", "warnings"]
 APP_TEST = ["cargo", "test", *CRATES]
+PNPM = shutil.which("pnpm") or "pnpm"  # Windows only finds pnpm.cmd by its whole path
 
 
 def output(*args, **kwargs):
@@ -89,6 +93,8 @@ def consequences(files):
         says.append("Backend image: published only. The live backend is pinned until someone deploys it.")
     if triggers("mirror.yml", files):
         says.append("Update mirror: checked only. The running one is rebuilt on its server by hand.")
+    if triggers("web.yml", files):
+        says.append("Website: checked only. The live one is put on its server by hand.")
     if triggers("ios.yml", files) and release.switches()[release.IPHONE]:
         says.append("iPhone app: built as a check that isn't required. Nothing is released.")
     return says or ["Nothing: no release and no image."]
@@ -128,6 +134,10 @@ def checks(files):
     heavy = []
     if touches(files, (*APP, "apps/ios/rust/")):
         quick.append(("format", ".", [["cargo", "fmt", "--check"]]))
+    if touches(files, WEB):
+        # Takes seconds, and GitHub merges without waiting for it, so it always runs here.
+        quick.append(("web", "apps/web", [[PNPM, *command.split()] for command in (
+            "install --frozen-lockfile", "lint", "exec oxfmt --check", "check", "test", "build")]))
     if touches(files, APP):
         heavy.append(("app", ".", [[sys.executable, "scripts/ship.py", "app"]]))
     for name, parts, folder, scope in (("backend", BACKEND, "packages/backend", ["--all"]),

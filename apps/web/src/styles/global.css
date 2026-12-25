@@ -1,0 +1,192 @@
+@import 'tailwindcss';
+@import '../brand/tokens.css';
+
+/* The group's palette under short names. The accent fills one main action and marks what is
+   chosen; green, amber and red are for status only. */
+@theme inline {
+  --color-*: initial;
+  --color-canvas: var(--zx-canvas);
+  --color-stage: var(--zx-stage);
+  --color-chrome: var(--zx-chrome);
+  --color-surface: var(--zx-surface);
+  --color-raised: var(--zx-raised);
+  --color-text: var(--zx-text);
+  --color-muted: var(--zx-muted);
+  --color-faint: var(--zx-faint);
+  --color-accent: var(--zx-accent);
+  --color-on-accent: var(--zx-on-accent);
+  --color-wash: var(--zx-wash);
+  --color-hairline: var(--zx-hairline);
+  --color-recess: var(--zx-recess);
+  --color-good: var(--zx-good);
+  --color-fair: var(--zx-fair);
+  --color-poor: var(--zx-poor);
+  --color-chart-1: var(--zx-chart-1);
+  --color-chart-2: var(--zx-chart-2);
+  --color-chart-3: var(--zx-chart-3);
+  --color-chart-4: var(--zx-chart-4);
+  --color-chart-5: var(--zx-chart-5);
+  --font-sans: var(--font-inter);
+  --font-display: var(--font-funnel);
+  --radius-control: var(--zx-radius-control);
+  --radius-card: var(--zx-radius-card);
+}
+
+/* The two faces of a peak in the charts, folded like the mark. */
+:root {
+  --peak-light: var(--zx-logo-ribbon-back);
+  --peak-dark: var(--zx-logo-ribbon-shade);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --peak-light: #5f7fec;
+    --peak-dark: var(--zx-chart-1);
+  }
+}
+
+@layer base {
+  html {
+    background: var(--zx-canvas);
+    scrollbar-gutter: stable;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    color: var(--zx-text);
+    font-family: var(--font-inter);
+    font-size: 1rem;
+    line-height: 1.55;
+    font-optical-sizing: auto;
+    -webkit-font-smoothing: antialiased;
+    /* The streams' light reaches past the page's sides. */
+    overflow-x: clip;
+  }
+
+  h1 {
+    font-family: var(--font-funnel);
+    font-weight: 560;
+    letter-spacing: -0.035em;
+    line-height: 1.02;
+    text-wrap: balance;
+  }
+
+  h2 {
+    font-weight: 620;
+    letter-spacing: -0.028em;
+    line-height: 1.12;
+    text-wrap: balance;
+  }
+
+  h3 {
+    font-weight: 600;
+    letter-spacing: -0.012em;
+    line-height: 1.35;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  button,
+  [role='button'],
+  summary {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--zx-accent);
+    outline-offset: 3px;
+    border-radius: 4px;
+  }
+
+  ::selection {
+    background: var(--zx-wash);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+/* The page's width and its sides. */
+@utility frame {
+  width: min(100% - 2 * clamp(20px, 4vw, 40px), 1200px);
+  margin-inline: auto;
+}
+
+@utility button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5em;
+  min-height: 40px;
+  padding-inline: 16px;
+  border-radius: var(--zx-radius-control);
+  background: var(--zx-raised);
+  color: var(--zx-text);
+  font-size: 0.9375rem;
+  font-weight: 560;
+  white-space: nowrap;
+  transition:
+    background-color var(--zx-motion-quick),
+    color var(--zx-motion-quick);
+
+  &:hover {
+    background: color-mix(in oklab, var(--zx-raised), var(--zx-text) 10%);
+  }
+
+  &:disabled {
+    color: var(--zx-faint);
+    cursor: default;
+  }
+}
+
+@utility button-main {
+  background: var(--zx-accent);
+  color: var(--zx-on-accent);
+
+  &:hover {
+    background: color-mix(in oklab, var(--zx-accent), var(--zx-text) 16%);
+  }
+
+  &:disabled {
+    background: var(--zx-raised);
+  }
+}
+
+@utility link {
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, currentColor, transparent 60%);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.22em;
+  transition: text-decoration-color var(--zx-motion-quick);
+
+  &:hover {
+    text-decoration-color: currentColor;
+  }
+}
+
+/* The faces of a peak, and the line between it and the one behind. */
+@layer components {
+  .edge {
+    fill: var(--zx-canvas);
+    stroke: var(--zx-canvas);
+    stroke-width: 3px;
+    vector-effect: non-scaling-stroke;
+  }
+
+  .front {
+    fill: var(--peak-light);
+  }
+
+  .back {
+    fill: var(--peak-dark);
+  }
+}

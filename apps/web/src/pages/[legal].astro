@@ -1,0 +1,95 @@
+---
+import type { GetStaticPaths } from 'astro';
+import Page from '../layouts/Page.astro';
+import { type Legal, LEGAL } from '../lib/site';
+
+export const getStaticPaths = (() =>
+  LEGAL ? ['imprint', 'privacy'].map((legal) => ({ params: { legal } })) : []) satisfies GetStaticPaths;
+
+const { name, street, town, country, email, logDays } = LEGAL as unknown as Legal;
+const imprint = Astro.params.legal === 'imprint';
+---
+
+<Page
+  title={imprint ? 'Imprint, Flexspeak' : 'Privacy, Flexspeak'}
+  description={imprint ? 'Who runs this site.' : 'What this site knows about you, and what for.'}
+>
+  <div class="legal frame">
+    <h1>{imprint ? 'Imprint' : 'Privacy'}</h1>
+    <h2>{imprint ? 'Who runs this site' : 'Who is responsible'}</h2>
+    <address>
+      {name}
+      <br />
+      {street}
+      <br />
+      {town}
+      <br />
+      {country}
+      <br />
+      <a class="link" href={`mailto:${email}`}>
+        {email}
+      </a>
+    </address>
+    {!imprint && (
+      <>
+        <h2>Looking around</h2>
+        <p>
+          Requests reach the site through Cloudflare, which sees them on the way. The web server writes each
+          one into a log, with your IP address, the time and the page. It is there to keep the site running
+          and safe, and is deleted after {logDays} days. The site has no trackers and no ads, and loads
+          nothing from anywhere else.
+        </p>
+        <h2>Downloading</h2>
+        <p>
+          Each download adds one to that day’s count. So that you are counted once, your IP address is kept
+          for about an hour, apart from the count. The file may come from GitHub, which then sees your IP
+          address.
+        </p>
+        <h2>Signing in</h2>
+        <p>
+          You sign in with the email address of your Flexspeak account. The code is sent through Resend, which
+          gets the address for that. To stop people from guessing codes or sending them without end, your
+          email and IP address are kept with each try for about an hour. Your browser then keeps one cookie
+          that says you are signed in. It is needed for nothing else, and is gone when you sign out or stay
+          away for 30 days.
+        </p>
+        <h2>Your stats</h2>
+        <p>
+          The page shows what the app saved to your account while usage data was on in its settings: how long
+          you were on, when, with whom and in which channel, but never what was said, written or shown. Only
+          you see it. Added up over everyone, and never over fewer than three people, it also makes the
+          numbers on the front page and the totals that those who run Flexspeak see. Delete Data in the app’s
+          settings under Account removes it, and so does deleting your account there.
+        </p>
+        <h2>Your rights</h2>
+        <p>
+          You can ask what is stored about you, have it corrected or deleted, get a copy of it, or object to
+          its use. Write to the address above. You can also complain to a data protection authority.
+        </p>
+      </>
+    )}
+  </div>
+</Page>
+
+<style>
+  .legal {
+    padding-top: clamp(24px, 6vh, 64px);
+
+    & h1 {
+      font-size: clamp(2.25rem, 4vw, 3rem);
+    }
+
+    & h2 {
+      margin-top: 40px;
+      font-size: 1.25rem;
+    }
+
+    & p,
+    & address {
+      max-width: 64ch;
+      margin-top: 8px;
+      font-style: normal;
+      color: var(--zx-muted);
+    }
+  }
+</style>

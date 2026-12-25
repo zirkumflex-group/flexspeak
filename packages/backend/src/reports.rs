@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::{
     AppState, ClientIp,
     error::{ApiError, ApiResult, Body},
-    hit, hits,
+    hit, hits, network,
 };
 
 /// Runs taken from one network address in an hour. An app sends those since its last launch,
@@ -21,17 +21,6 @@ use crate::{
 pub const RUNS_PER_IP_HOUR: i64 = 30;
 /// The most reports kept; the oldest go first.
 pub const KEPT: i64 = 20_000;
-
-/// What a network address is counted as: an IPv6 caller has a whole /64 to pick from.
-fn network(ip: &str) -> String {
-    match ip.parse() {
-        Ok(std::net::IpAddr::V6(ip)) if ip.to_ipv4_mapped().is_none() => {
-            let [a, b, c, d, ..] = ip.segments();
-            format!("{a:x}:{b:x}:{c:x}:{d:x}::/64")
-        }
-        _ => ip.to_owned(),
-    }
-}
 
 pub async fn receive(
     State(state): State<AppState>,

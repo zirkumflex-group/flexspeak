@@ -7,14 +7,15 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::{
     AppState, chat,
     error::{ApiError, ApiResult, Body},
-    secret, settings, usage,
+    secret, settings, site, usage,
 };
 use axum::{Json, extract::State};
 
 /// How long a session lasts without being used.
 pub const SESSION_SECONDS: i64 = 30 * 24 * 3600;
 
-/// The account a request's session belongs to. Using a session renews it.
+/// The account a request's session belongs to. Using a session renews it. The app sends its
+/// session as a header, the website as a cookie.
 pub struct Caller {
     pub user: i64,
     session_hash: Vec<u8>,
@@ -31,6 +32,7 @@ impl FromRequestParts<AppState> for Caller {
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim)
             .filter(|t| !t.is_empty())
+            .or_else(|| site::session(parts, state))
             .ok_or_else(ApiError::signed_out)?;
         let session_hash = secret::sha256(token.as_bytes());
         let now = state.now();

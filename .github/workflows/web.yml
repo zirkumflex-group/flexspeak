@@ -1,0 +1,48 @@
+name: Website
+
+# The website (apps/web): a pnpm project of its own. Someone puts it on its server by hand, so
+# nothing here deploys it. Not a required check, so it runs only when the website changes, or the
+# cans it shows, which are packages/api's.
+on:
+  pull_request:
+    paths:
+      - apps/web/**
+      - packages/api/src/monster.rs
+      - .github/workflows/web.yml
+  push:
+    branches: [main]
+    paths:
+      - apps/web/**
+      - packages/api/src/monster.rs
+      - .github/workflows/web.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Lint, test and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The pnpm that package.json names. The Node the runner comes with is new enough.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: apps/web/package.json
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm exec oxfmt --check
+      - run: pnpm check
+      # The tests need no backend.
+      - run: pnpm test
+      - run: pnpm build

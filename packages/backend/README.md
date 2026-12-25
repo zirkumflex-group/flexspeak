@@ -1,10 +1,10 @@
 # Flexspeak backend
 
-The server behind Flexspeak's online features. It holds accounts and sign-in (codes by email, passkeys), linked TeamSpeak identities and synced settings, and for the Monster collection it rolls each can's card with a secret only it knows, stores collections and answers the leaderboard. It can also keep what is said in the channels of one TeamSpeak server, so someone who joins a channel later sees what was said there. It is one Rust process with one SQLite file.
+The server behind Flexspeak's online features. It holds accounts and sign-in (codes by email, passkeys), linked TeamSpeak identities and synced settings, and for the Monster collection it rolls each can's card with a secret only it knows, stores collections and answers the leaderboard. It can also keep what is said in the channels of one TeamSpeak server, so someone who joins a channel later sees what was said there, and it answers the [website](../../apps/web/README.md). It is one Rust process with one SQLite file.
 
 To host it, see [`DEPLOY.md`](DEPLOY.md): a step-by-step guide for a server owner, with the production setup in [`deploy/`](deploy/). This file is for working on the server.
 
-Every call the app makes is specified in [`packages/api/src/lib.rs`](../api/src/lib.rs); the Monster rules both sides share (flavours, rarities, the roll, the rankings) are in [`packages/api/src/monster.rs`](../api/src/monster.rs).
+Every call the app makes is specified in [`packages/api/src/lib.rs`](../api/src/lib.rs), and those only the website makes in [`src/site.rs`](src/site.rs); the Monster rules both sides share (flavours, rarities, the roll, the rankings) are in [`packages/api/src/monster.rs`](../api/src/monster.rs).
 
 ## Running it locally
 
@@ -32,6 +32,7 @@ Checks, all from this folder: `cargo fmt --check`, `cargo clippy --all-targets -
 | `PORT` | `8787` | Port to listen on, on all interfaces. |
 | `DATA_DIR` | `/data` | Folder for `flexspeak.sqlite`; created if missing. A `monster.sqlite` from before the rename is renamed to it on start. |
 | `PUBLIC_URL` | `http://localhost:$PORT` | The server's own origin as people's browsers reach it, such as `https://collection.example.com`. Passkeys are tied to its host name, so changing it later makes existing passkeys stop working. |
+| `SITE_URL` | | Turns on the website's calls: its origin, such as `https://flexspeak.example.com`. It must be `https`, or `http://localhost`. See [The website](#the-website). |
 | `PASSKEYS` | `required` | `required`: a sign-in code leads to creating a passkey, which then signs in. `off`: a code alone signs in, and passkey sign-in is turned off. |
 | `RESEND_API_KEY` | | Sends sign-in codes through [Resend](https://resend.com). Needs `MAIL_FROM`. |
 | `MAIL_FROM` | | The sender, such as `Flexspeak <flexspeak@example.com>`, on a domain verified with Resend. |
@@ -69,6 +70,17 @@ Each account may ask for room for 500 files and `CHAT_FILES_DAILY_GB` GB in a da
 
 As with the WebQuery, keep the key out of the container: a proxy on the host listens on a Unix socket, passes only `POST /api/v1/chat/uploads` and adds the key itself. Mount that socket's folder, readable by user 10001, and set `CHAT_FILES_SOCKET` with a URL such as `http://files-chat`. The backend never sees a file's bytes, and logs neither its name nor the upload token or link.
 
+## The website
+
+[`apps/web`](../../apps/web/README.md) is static pages on a name of their own. Their web server passes `/v1/*` and `/download` on to this one, so a browser sees one origin and there is no CORS. Without `SITE_URL` the calls below answer 404 and no cookie signs anyone in.
+
+- **Signing in** works as in the app, with the same accounts, codes and passkeys. The session is in a cookie no script can read, and counts only on requests the browser says the website's own pages made. Passkeys belong to `PUBLIC_URL`'s name; `/.well-known/webauthn` there tells browsers that the website may use them too, and browsers that don't ask are sent to the passkey page here.
+- **`GET /v1/site/numbers`**, for anyone, has the few numbers on the front page and the newest release. A number is left out until it is worth showing (25 people, 500 hours, 100 cans, 50 releases), and people and hours are rounded down to two digits.
+- **`GET /v1/site/overview`**, for admins, has everyone's totals by day. Usage is only added up where at least three people are in it, and nothing in it says who. The sums of both are kept for five minutes.
+- **`GET /download`** leads to the newest Windows build, on the update mirror if that has it and on GitHub otherwise, and counts one more for the day.
+
+An admin is made on the server, with `flexspeak-backend admin <email>`; `off` after it takes it back, and without an address it lists them. No call can do that.
+
 ## Docker
 
 The image is built from the repository root, since it needs the shared crate:
@@ -98,9 +110,9 @@ Everything is in `flexspeak.sqlite`:
 
 | Table | Holds |
 | --- | --- |
-| `users` | Email address, username (made up until the person picks one, never from the address) and whether it was picked, when the account was made, whether it is hidden, whether local cans were imported, the account's secret roll key, its passkey user handle, and the last can number handed out. |
+| `users` | Email address, username (made up until the person picks one, never from the address) and whether it was picked, when the account was made, whether it is hidden, whether local cans were imported, the account's secret roll key, its passkey user handle, the last can number handed out, and whether it is an admin's. |
 | `login_codes` | For each address with a pending code: the code's SHA-256 hash, when it runs out (10 minutes), and the tries left (5). |
-| `hits` | One row each time a rate-limited thing happens (a code sent to an address, a code or passkey sign-in asked for from a network address, a settings save by an account, a read or save of channel chat or room for a chat file asked for by an account, usage data sent or read by an account, runs in the problem reports sent from a network address), kept for an hour. |
+| `hits` | One row each time a rate-limited thing happens (a code sent to an address, a code or passkey sign-in asked for from a network address, a settings save by an account, a read or save of channel chat or room for a chat file asked for by an account, usage data sent or read by an account, runs in the problem reports sent from a network address, a download from the website by a network address), kept for an hour. |
 | `sessions` | The SHA-256 of each session token, whose it is, and when it runs out (30 days after it was last used). |
 | `tickets` | The SHA-256 of each passkey ticket, its kind, whose it is once known, and whether the passkey page finished it. 15 minutes, used once. |
 | `passkeys` | Each passkey's credential id and public key, as `webauthn-rs` stores it, with when it was made and last used. |
@@ -112,8 +124,9 @@ Everything is in `flexspeak.sqlite`:
 | `chat_claims` | Which identity's app sent which line, under the key the app gave it, so each app's copy is matched once and a resent line isn't kept twice. Kept an hour. |
 | `chat_files` | When an account was given room for a chat file on Files, and its size, to hold it to its allowance. No name, token or link. Kept a day. |
 | `usage_agreements` | Who said yes to usage data, to which terms and when, and the key their apps report under. |
-| `usage_days` | What one computer of an account counted on one day, as JSON: totals by the hour, and the time with each person and in each channel, by id and name. The people include some who never use Flexspeak, so only the account itself ever gets it back. Kept until the person deletes it. |
+| `usage_days` | What one computer of an account counted on one day, as JSON: totals by the hour, and the time with each person and in each channel, by id and name. The people include some who never use Flexspeak, so only the account itself ever gets it back. The website shows totals of the hours over at least three people. Kept until the person deletes it. |
 | `reports` | Crashes and problems in runs of the app, as JSON, under a random number for each computer. No account, names or servers. Kept 90 days, at most 20 000. |
+| `site_downloads` | How many downloads the website counted on each day. A number and nothing else. |
 
 `flexspeak-backend reports [days]` prints the problem reports of the last days, one JSON line each.
 

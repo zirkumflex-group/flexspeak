@@ -1,0 +1,221 @@
+---
+import Window from './Window.astro';
+
+/** One window through an evening: it stays while the page scrolls, and goes through the steps
+ * below it. On a small screen, and without scripts, each step has a picture of its own. */
+const STEPS = [
+  {
+    name: 'talking',
+    time: '20:14',
+    title: 'Someone is always on',
+    text: 'Join the channel and you hear each other. Mara goes live, and one click puts her game on the whole stage, with its own volume.',
+    alt: 'The Flexspeak window. On the left, a list of voice channels with Jan talking in Night shift. The rest is Mara’s stream of a ski game.',
+  },
+  {
+    name: 'share-open',
+    time: '20:41',
+    title: 'Your turn',
+    text: 'Share a screen, a single window or your camera, with your PC’s sound if you want. You always see who is watching.',
+    alt: 'The same window while you share too: a red Live bar, and above it a small menu that says Mara is watching.',
+  },
+  {
+    name: 'chat-open',
+    time: '21:06',
+    title: 'Chat without looking away',
+    text: 'It opens on top of the stream, so nothing shrinks. Fold it away, and a new message still shows for a moment.',
+    alt: 'The same window with the chat open in its lower right corner, over the stream.',
+  },
+  {
+    name: 'four',
+    time: '22:30',
+    title: 'Everyone at once',
+    text: 'Watch up to five streams side by side. Click one to make it large, and hide the ones you’ve seen enough of.',
+    alt: 'The same window with four streams in a grid: a ski game, a night drive, an island map and a pixel platformer.',
+  },
+];
+const ART = ['ridge', 'drive', 'islands', 'pixels'];
+const WIDE = '(min-width: 900px) and (min-height: 560px)';
+const SMALL = `(not (${WIDE}))`;
+---
+
+<section class="evening" aria-label="An evening on Flexspeak" data-evening>
+  <div class="pin">
+    <div class="large">
+      <Window
+        names={STEPS.map(({ name }) => `${name}-wide`)}
+        art={ART}
+        alt={STEPS[0]!.alt}
+        first={WIDE}
+        sizes="min(1000px, 84vw)"
+      />
+    </div>
+    <ol>
+      {STEPS.map(({ name, time, title, text, alt }, i) => (
+        <li class:list={[i === 0 && 'on']}>
+          <div class="small">
+            <Window
+              names={[`${name}-narrow`]}
+              size="narrow"
+              art={name === 'four' ? ART : ['ridge']}
+              alt={alt}
+              first={i === 0 ? SMALL : undefined}
+              sizes="100vw"
+            />
+          </div>
+          <button type="button" aria-current={i === 0 ? 'step' : undefined}>
+            <span class="bar" aria-hidden="true" />
+            <time>{time}</time>
+            <span class="title">{title}</span>
+            <span class="text">{text}</span>
+          </button>
+        </li>
+      ))}
+    </ol>
+  </div>
+</section>
+
+<style>
+  .pin {
+    --side: clamp(20px, 4vw, 40px);
+    /* As large as fits together with the steps. */
+    width: min(100% - 2 * var(--side), 1200px, (100svh - 236px) * 1.99);
+    margin-inline: auto;
+  }
+
+  ol {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 28px;
+    margin-top: 28px;
+    position: relative;
+  }
+
+  .small {
+    display: none;
+  }
+
+  button {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding-top: 14px;
+    position: relative;
+  }
+
+  .bar {
+    position: absolute;
+    inset: 0 0 auto;
+    height: 2px;
+    background: var(--zx-hairline);
+
+    &::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      background: var(--zx-text);
+      transform: scaleX(var(--done, 0));
+      transform-origin: left;
+    }
+  }
+
+  time,
+  .title,
+  .text {
+    display: block;
+  }
+
+  time {
+    font-size: 0.8125rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--zx-muted);
+  }
+
+  .title {
+    margin-top: 2px;
+    font-weight: 600;
+    letter-spacing: -0.012em;
+    color: var(--zx-muted);
+    transition: color 0.3s;
+  }
+
+  .on .title,
+  button:hover .title {
+    color: var(--zx-text);
+  }
+
+  .text {
+    margin-top: 4px;
+    font-size: 0.875rem;
+    line-height: 1.5;
+    color: var(--zx-muted);
+    text-wrap: pretty;
+  }
+
+  /* With scripts, there is a way to go: three quarters of a screen for each further step. */
+  .evening:global(.moves) {
+    height: calc(100svh + 3 * 72svh);
+
+    & .pin {
+      position: sticky;
+      top: 24px;
+    }
+  }
+
+  @media not ((min-width: 900px) and (min-height: 560px)) {
+    .evening:global(.moves) {
+      height: auto;
+    }
+
+    .pin {
+      width: 100%;
+      position: static !important;
+    }
+
+    .large {
+      display: none;
+    }
+
+    ol {
+      display: block;
+      margin: 0;
+    }
+
+    li + li {
+      margin-top: 56px;
+    }
+
+    /* On a phone the window runs off the screen's right side, so its text stays readable. */
+    .small {
+      display: block;
+      width: max(100% - 2 * var(--side), 560px);
+      margin-left: var(--side);
+    }
+
+    li {
+      overflow: clip;
+      padding-top: 2px;
+    }
+
+    li:nth-child(3) .small {
+      margin-left: min(var(--side), 100% - 560px - var(--side));
+    }
+
+    button {
+      padding: 18px var(--side) 0;
+      cursor: default;
+    }
+
+    .title {
+      color: var(--zx-text);
+    }
+
+    .bar {
+      display: none;
+    }
+
+    .text {
+      font-size: 0.9375rem;
+      max-width: 54ch;
+    }
+  }
+</style>

@@ -331,7 +331,7 @@ For each account, the server stores:
 - passkeys: their public key and when they were made and last used (no secrets: the private part of a passkey never leaves the person's device);
 - linked TeamSpeak identities: their ID and public key, never a private key;
 - the person's collection;
-- usage data, if the person has it switched on: for each day, totals such as time in calls by the hour, and with whom and in which channels, by name and TeamSpeak ID. The people named may not use Flexspeak. Only the person whose account it is can fetch it, and they can delete it in the app;
+- usage data, if the person has it switched on: for each day, totals such as time in calls by the hour, and with whom and in which channels, by name and TeamSpeak ID. The people named may not use Flexspeak. Only the person whose account it is can fetch it, and they can delete it in the app. If you host the website too, it shows totals of the hours over at least three people, without saying who;
 - the app's settings, as the app sends them. The server never looks inside them; which settings these are is decided by the app;
 - sessions and sign-in codes, only as hashes (scrambled one-way, so they can't be read back), which run out after 30 days and 10 minutes respectively.
 
@@ -344,7 +344,7 @@ cd /opt/flexspeak
 sudo docker compose exec backend flexspeak-backend reports 7
 ```
 
-For its rate limits (for example, at most 5 sign-in codes per address per hour), it also keeps short-lived records naming an email address or a network (IP) address, for about an hour.
+For its rate limits (for example, at most 5 sign-in codes per address per hour), and so that a download from the website counts once, it also keeps short-lived records naming an email address or a network (IP) address, for about an hour. How many downloads there were on a day is kept as a number.
 
 The server's log lists each request's method, path and result. It doesn't record settings, codes or session tokens. Caddy, as set up here, keeps no access log.
 

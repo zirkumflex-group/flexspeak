@@ -1,6 +1,8 @@
 use std::net::SocketAddr;
 
-use flexspeak_backend::{AppState, Clock, Config, Mail, backup, delete_account, reports, router};
+use flexspeak_backend::{
+    AppState, Clock, Config, Mail, admins, backup, delete_account, reports, router, set_admin,
+};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -11,6 +13,7 @@ async fn main() {
         Some("backup") => std::process::exit(backup_to(args.get(1))),
         Some("reports") => std::process::exit(print_reports(args.get(1))),
         Some("delete-account") => std::process::exit(delete_account_of(args.get(1))),
+        Some("admin") => std::process::exit(admin(&args[1..])),
         _ => {}
     }
     tracing_subscriber::fmt()
@@ -50,6 +53,7 @@ async fn main() {
     };
 
     state.sweep_in_background();
+    state.follow_releases();
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = match tokio::net::TcpListener::bind(addr).await {
@@ -183,6 +187,39 @@ fn delete_account_of(email: Option<&String>) -> i32 {
         }
         Err(problem) => {
             eprintln!("could not delete: {problem}");
+            1
+        }
+    }
+}
+
+/// `flexspeak-backend admin [<email> [off]]`: lets that account see the website's totals over
+/// everyone, or no longer; without an address, lists those that do.
+fn admin(args: &[String]) -> i32 {
+    let done = match args {
+        [] => admins(&data_dir()).map(|emails| match emails.as_slice() {
+            [] => "no account is an admin".into(),
+            emails => emails.join("\n"),
+        }),
+        [email, rest @ ..] if rest.is_empty() || rest == ["off"] => {
+            let on = rest.is_empty();
+            set_admin(&data_dir(), email, on).and_then(|found| match (found, on) {
+                (false, _) => Err(format!("there is no account with the address {email}")),
+                (true, true) => Ok(format!("{email} is an admin")),
+                (true, false) => Ok(format!("{email} is no longer an admin")),
+            })
+        }
+        _ => {
+            eprintln!("usage: flexspeak-backend admin [<email> [off]]");
+            return 2;
+        }
+    };
+    match done {
+        Ok(said) => {
+            println!("{said}");
+            0
+        }
+        Err(problem) => {
+            eprintln!("{problem}");
             1
         }
     }

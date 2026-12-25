@@ -26,6 +26,9 @@ on:
       # The update mirror runs on the Beelink and is built there, not shipped in the app.
       - '!infra/**'
       - '!.github/workflows/mirror.yml'
+      # The website is put on its server by hand.
+      - '!apps/web/**'
+      - '!.github/workflows/web.yml'
       # What only checks, describes or ships a change is not in the app.
       - '!.github/workflows/ci.yml'
       - '!.github/workflows/ios.yml'

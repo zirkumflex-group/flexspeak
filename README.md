@@ -9,6 +9,7 @@ A native Rust desktop client for TeamSpeak servers: voice, text chat and, on TS6
 ```
 apps/desktop/      the desktop app (crate `flexspeak`)
 apps/ios/          the iPhone app, work in progress (see its HANDOFF.md)
+apps/web/          the website (Astro): the download, your own stats, everyone's totals for admins
 packages/backend/  the backend server (axum + SQLite): accounts, settings sync, the Monster collection, usage data
 packages/api/      the app↔backend contract (crate `flexspeak-api`)
 vendor/            vendored tsclientlib and tsproto (TeamSpeak protocol)
@@ -38,6 +39,16 @@ DEV_CODE=123456 PASSKEYS=off PUBLIC_URL=http://localhost:8787 DATA_DIR=./data ca
 
 Every sign-in code is then `123456` and no email is sent. See [`packages/backend/README.md`](packages/backend/README.md) for its settings and Docker image.
 
+## Run the website
+
+```sh
+cd apps/web
+pnpm install
+pnpm dev
+```
+
+Its numbers and signed-in pages need the backend beside it. [`apps/web/README.md`](apps/web/README.md) says how, and fills it with made-up people.
+
 ## Usage data and problem reports
 
 Flexspeak saves usage statistics to your account for a monthly and yearly recap, and sends crash and problem reports. Both are preset to on. A card says so after setup or the first update that has them, and nothing is counted or sent before you press **OK** there. Turn either off in **Settings → Account**.
@@ -50,7 +61,7 @@ Flexspeak saves usage statistics to your account for a monthly and yearly recap,
 - the channels and servers you were together in for a minute or more, by name, and for how long
 - a random number for the computer, so that several add up
 
-What is said, written, shared or shown is never part of it, and private messages aren't counted. Days go to your Flexspeak account once they are over; without an account they stay on your computer. Only you can get them back out. **Settings → Account → Delete Data** deletes them from your computer and your account, and so does deleting the account.
+What is said, written, shared or shown is never part of it, and private messages aren't counted. Days go to your Flexspeak account once they are over; without an account they stay on your computer. Only you can get them back out, in the app or on the website. Added up over everyone, and never over fewer than three people, the hours also make the numbers on the website's front page and the totals that those who run Flexspeak see there. **Settings → Account → Delete Data** deletes them from your computer and your account, and so does deleting the account.
 
 **Problem reports**, after a run with a crash or a problem: the day and length of the run, the version, operating system, processor and memory size, what failed and where in the code, the last places in the code before a crash, error codes, memory use, and how many streams were watched and shared. A random number tells computers apart until you turn reports off. They hold no names, addresses, chat or servers, aren't tied to your account, and are deleted after 90 days. Your own log shows each one in full.
 

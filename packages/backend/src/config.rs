@@ -72,6 +72,9 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// The server's own origin. The passkey relying party's id and origin come from it.
     pub public_url: Url,
+    /// The website's origin (`apps/web`), if this server has one. Without it the website's calls
+    /// answer 404 and no cookie signs anyone in.
+    pub site_url: Option<Url>,
     /// Whether a sign-in by code must be finished by creating a passkey.
     pub passkeys: bool,
     pub mail: Mail,
@@ -83,9 +86,9 @@ pub struct Config {
 }
 
 impl Config {
-    /// Reads `PORT`, `DATA_DIR`, `PUBLIC_URL`, `PASSKEYS`, `RESEND_API_KEY`, `MAIL_FROM`,
-    /// `DEV_CODE`, the `TEAMSPEAK_WEBQUERY_*` three and the `CHAT_FILES_*` four. The error says,
-    /// in words fit for a log, what is wrong.
+    /// Reads `PORT`, `DATA_DIR`, `PUBLIC_URL`, `SITE_URL`, `PASSKEYS`, `RESEND_API_KEY`,
+    /// `MAIL_FROM`, `DEV_CODE`, the `TEAMSPEAK_WEBQUERY_*` three and the `CHAT_FILES_*` four. The
+    /// error says, in words fit for a log, what is wrong.
     pub fn from_env() -> Result<Self, String> {
         Self::from_lookup(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
     }
@@ -106,6 +109,7 @@ impl Config {
         if public_url.host_str().is_none() {
             return Err("PUBLIC_URL must name a host, such as https://example.com".into());
         }
+        let site_url = var("SITE_URL").map(|url| site_url(&url)).transpose()?;
         let passkeys = match var("PASSKEYS").as_deref().map(str::trim) {
             None | Some("required") => true,
             Some("off") => false,
@@ -152,12 +156,31 @@ impl Config {
             port,
             data_dir,
             public_url,
+            site_url,
             passkeys,
             mail,
             webquery,
             chat_files,
         })
     }
+}
+
+/// `SITE_URL`: an origin and nothing more. People sign in there with a cookie, so it has to be
+/// `https` anywhere but on this computer.
+fn site_url(text: &str) -> Result<Url, String> {
+    let wrong = "SITE_URL must be the website's address and nothing more, such as \
+        https://flexspeak.example.com";
+    let url = Url::parse(text.trim()).map_err(|e| format!("{wrong}: {e}"))?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+    let secure = url.scheme() == "https" || (url.scheme() == "http" && local);
+    if !secure {
+        return Err("SITE_URL must start with https://, or be http://localhost".into());
+    }
+    let bare = url.path() == "/" && url.query().is_none() && url.fragment().is_none();
+    if !bare || !url.username().is_empty() {
+        return Err(wrong.into());
+    }
+    Ok(url)
 }
 
 /// `CHAT_FILES_URL`, with `CHAT_FILES_SOCKET`, `CHAT_FILES_KEY` and `CHAT_FILES_DAILY_GB` beside
@@ -265,6 +288,32 @@ mod tests {
         let off = config(&[("DEV_CODE", "123456"), ("PASSKEYS", "off")]).unwrap();
         assert!(!off.passkeys);
         assert!(config(&[("DEV_CODE", "123456"), ("PASSKEYS", "maybe")]).is_err());
+    }
+
+    #[test]
+    fn the_website_is_optional_and_only_an_origin() {
+        let site = |url: &str| {
+            config(&[("DEV_CODE", "123456"), ("SITE_URL", url)]).map(|config| config.site_url)
+        };
+        assert!(
+            config(&[("DEV_CODE", "123456")])
+                .unwrap()
+                .site_url
+                .is_none()
+        );
+        for fine in ["https://flexspeak.example.com", "http://localhost:4321/"] {
+            assert!(site(fine).unwrap().is_some(), "{fine}");
+        }
+        for wrong in [
+            "flexspeak.example.com",
+            "http://flexspeak.example.com",
+            "https://flexspeak.example.com/stats",
+            "https://flexspeak.example.com/?a=b",
+            "https://sam@flexspeak.example.com",
+            "ftp://localhost",
+        ] {
+            assert!(site(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

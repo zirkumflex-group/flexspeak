@@ -1,0 +1,73 @@
+# Flexspeak's website. Runbook: /srv/flexspeak-web/OPERATIONS.md
+# The pages are plain files. /v1 and /download are the backend's (flexspeak-monster.caddy) and are
+# passed on from here, so a browser sees one origin and the sign-in cookie works.
+# Cloudflare-proxied and origin-locked; the cloudflare_only snippet is in /etc/caddy/Caddyfile.
+
+# What scripts may do is in the pages themselves (security.csp in astro.config.mjs).
+(flexspeak_web_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}
+
+http://flexspeak.zirkumflex.io {
+	import security_access_log
+	route {
+		header -Server
+		import cloudflare_only
+		redir https://{host}{uri} permanent
+	}
+}
+
+flexspeak.zirkumflex.io {
+	import security_access_log
+	root * /srv/flexspeak-web/site
+
+	# In a route, what is written first also runs first.
+	route {
+		import flexspeak_web_headers
+		import cloudflare_only
+		encode zstd gzip
+
+		@backend path /v1/* /download
+		handle @backend {
+			request_body {
+				max_size 64KiB
+			}
+			# The backend's limits go by the last address in X-Forwarded-For. Behind Cloudflare that
+			# would be Cloudflare's, so it is overwritten with the visitor's.
+			reverse_proxy 127.0.0.1:8787 {
+				header_up X-Forwarded-For {client_ip}
+			}
+		}
+
+		# Pages are asked for again each time, so a new build shows at once. What they load has a
+		# name made from its content and never changes.
+		header Cache-Control "no-cache"
+		@named path /_astro/*
+		header @named Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
+
+	handle_errors {
+		route {
+			import flexspeak_web_headers
+			header Cache-Control "no-store"
+
+			# While the backend is away, the download still works.
+			@download path /download
+			redir @download https://github.com/zirkumflex-group/flexspeak/releases/latest/download/Flexspeak-windows-x64.zip 302
+
+			# The pages have their own words for a call that failed.
+			@calls path /v1/*
+			respond @calls "" {err.status_code}
+
+			rewrite /404.html
+			file_server
+		}
+	}
+}

@@ -5,7 +5,8 @@
 use axum::{
     Router,
     body::{Body, to_bytes},
-    http::{Method, Request, StatusCode},
+    http::{HeaderMap, Method, Request, StatusCode},
+    response::Response,
 };
 use std::sync::Arc;
 
@@ -21,6 +22,8 @@ use tower::ServiceExt;
 
 pub const CODE: &str = "123456";
 pub const ORIGIN: &str = "http://localhost:8787";
+/// The website, on another name as it is in real life.
+pub const SITE: &str = "https://flexspeak.example";
 /// 2026-11-12, so times in tests look like times.
 pub const START: i64 = 1_794_441_600;
 
@@ -44,22 +47,28 @@ impl Answer {
 
 impl Server {
     pub fn new(passkeys: bool) -> Self {
-        Self::build(passkeys, None, None)
+        Self::build(passkeys, Some(SITE), None, None)
+    }
+
+    /// A server without a website, passkeys off.
+    pub fn without_site() -> Self {
+        Self::build(false, None, None, None)
     }
 
     /// A server, passkeys off, that keeps channel chat for the TeamSpeak server `teamspeak`.
     pub fn with_teamspeak(teamspeak: Arc<dyn TeamSpeak>) -> Self {
-        Self::build(false, Some(teamspeak), None)
+        Self::build(false, Some(SITE), Some(teamspeak), None)
     }
 
     /// The same, with room for chat files asked of `files`, `daily_gb` GB a day for each
     /// account.
     pub fn with_files(teamspeak: Arc<dyn TeamSpeak>, files: Arc<dyn Files>, daily_gb: u64) -> Self {
-        Self::build(false, Some(teamspeak), Some((files, daily_gb)))
+        Self::build(false, Some(SITE), Some(teamspeak), Some((files, daily_gb)))
     }
 
     fn build(
         passkeys: bool,
+        site: Option<&str>,
         teamspeak: Option<Arc<dyn TeamSpeak>>,
         files: Option<(Arc<dyn Files>, u64)>,
     ) -> Self {
@@ -68,6 +77,7 @@ impl Server {
             port: 8787,
             data_dir: dir.path().join("data"),
             public_url: ORIGIN.parse().unwrap(),
+            site_url: site.map(|site| site.parse().unwrap()),
             passkeys,
             mail: Mail::Dev(CODE.into()),
             webquery: None,
@@ -124,6 +134,30 @@ impl Server {
         self.answer(req).await
     }
 
+    /// A request with these headers, and the headers of its answer.
+    pub async fn with_headers(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (HeaderMap, Answer) {
+        let mut req = Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let body = match body {
+            Some(body) => {
+                req = req.header("content-type", "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let res = self.app.clone().oneshot(req.body(body).unwrap()).await;
+        let res = res.unwrap();
+        (res.headers().clone(), read(res).await)
+    }
+
     /// A GET whose answer comes back as the text it was sent as.
     pub async fn get_text(&self, path: &str, session: &str) -> (StatusCode, String) {
         let req = Request::builder()
@@ -146,16 +180,7 @@ impl Server {
     }
 
     async fn answer(&self, req: Request<Body>) -> Answer {
-        let res = self.app.clone().oneshot(req).await.unwrap();
-        let status = res.status();
-        let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
-        let body = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes)
-                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()))
-        };
-        Answer { status, body }
+        read(self.app.clone().oneshot(req).await.unwrap()).await
     }
 
     pub async fn get(&self, path: &str, session: &str) -> Answer {
@@ -225,6 +250,18 @@ impl Server {
     }
 }
 
+async fn read(res: Response) -> Answer {
+    let status = res.status();
+    let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()))
+    };
+    Answer { status, body }
+}
+
 fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
@@ -275,21 +312,28 @@ pub struct SoftPasskey {
     pub credential_id: Vec<u8>,
     user_handle: Vec<u8>,
     counter: u32,
+    /// The page the browser is on.
+    pub origin: &'static str,
 }
 
 const UP: u8 = 0x01;
 const UV: u8 = 0x04;
 const AT: u8 = 0x40;
 
-fn client_data(kind: &str, challenge: &str) -> Vec<u8> {
-    json!({ "type": kind, "challenge": challenge, "origin": ORIGIN, "crossOrigin": false })
+fn client_data(kind: &str, challenge: &str, origin: &str) -> Vec<u8> {
+    json!({ "type": kind, "challenge": challenge, "origin": origin, "crossOrigin": false })
         .to_string()
         .into_bytes()
 }
 
 impl SoftPasskey {
-    /// Answers `navigator.credentials.create({ publicKey })`.
+    /// Answers `navigator.credentials.create({ publicKey })` on the backend's own page.
     pub fn create(public_key: &Value) -> (Self, Value) {
+        Self::create_on(ORIGIN, public_key)
+    }
+
+    /// The same on another page.
+    pub fn create_on(origin: &'static str, public_key: &Value) -> (Self, Value) {
         let key = loop {
             let mut bytes = [0u8; 32];
             getrandom::fill(&mut bytes).unwrap();
@@ -304,6 +348,7 @@ impl SoftPasskey {
             credential_id,
             user_handle: unb64(public_key["user"]["id"].as_str().unwrap()),
             counter: 0,
+            origin,
         };
         let rp_id = public_key["rp"]["id"].as_str().unwrap();
         let point = passkey.key.verifying_key().to_sec1_point(false);
@@ -345,7 +390,7 @@ impl SoftPasskey {
             "type": "public-key",
             "response": {
                 "attestationObject": b64(&attestation),
-                "clientDataJSON": b64(&client_data("webauthn.create", challenge)),
+                "clientDataJSON": b64(&client_data("webauthn.create", challenge, origin)),
             },
             "extensions": {},
         });
@@ -359,7 +404,8 @@ impl SoftPasskey {
         let mut auth_data = Sha256::digest(rp_id.as_bytes()).to_vec();
         auth_data.push(UP | UV);
         auth_data.extend(self.counter.to_be_bytes());
-        let client_data = client_data("webauthn.get", public_key["challenge"].as_str().unwrap());
+        let challenge = public_key["challenge"].as_str().unwrap();
+        let client_data = client_data("webauthn.get", challenge, self.origin);
         let mut signed = auth_data.clone();
         signed.extend(Sha256::digest(&client_data));
         let signature: Signature = self.key.sign(&signed);
