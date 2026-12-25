@@ -24,15 +24,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Which platforms are checked: the ones .github/platforms.json turns on (runners and caches
-  # are in scripts/release.py). A manual run can check all of them, to see how far a platform
-  # that is off has drifted before turning it back on.
+  # Which platforms are checked on GitHub's runners: the ones .github/platforms.json turns on
+  # (runners and caches are in scripts/release.py), without the one the Beelink takes. A manual
+  # run can check all of them, to see how far a platform that is off has drifted before turning
+  # it back on.
   platforms:
     name: Platforms
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.platforms.outputs.matrix }}
+      self-hosted: ${{ steps.platforms.outputs.self-hosted }}
       tree: ${{ steps.tree.outputs.tree }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,8 +46,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - id: platforms
         env:
-          # --hosted: after a merge, only the platforms on GitHub's runners (see the top).
-          ALL: ${{ inputs.all-platforms && '--all' || github.event_name == 'push' && '--hosted' || '' }}
+          ALL: ${{ inputs.all-platforms && '--all' || '' }}
           # The Beelink's Windows runner (.github/runner/README.md), named in the repo variable
           # WINDOWS_RUNNER, takes runs by the people it trusts and never a fork's pull request;
           # everything else stays on GitHub's runner. The runner's own job hook checks again.
@@ -54,13 +55,14 @@ jobs:
             && contains(fromJSON('["yungtristxn","Jan-GJ"]'), github.actor)
             && contains(fromJSON('["yungtristxn","Jan-GJ"]'), github.triggering_actor)
             && vars.WINDOWS_RUNNER || '' }}
-        run: python3 scripts/release.py platforms $ALL | tee -a "$GITHUB_OUTPUT"
-      # The checked-out files as one hash, for the mark `passed` leaves.
+        run: python3 scripts/release.py platforms --hosted $ALL | tee -a "$GITHUB_OUTPUT"
+      # The checked-out files as one hash, for the mark they get below.
       - id: tree
         run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
-  # Formatting is the same everywhere, so it is checked once, whichever platforms are on. It
-  # needs no system packages and no dependencies.
+  # Formatting and the release scripts are the same everywhere, so they are checked once,
+  # whichever platforms are on. This needs no system packages and no dependencies, and ends long
+  # before the app's tests do.
   format:
     name: Format
     runs-on: ubuntu-24.04
@@ -73,13 +75,143 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --check
+      - name: Release script tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
+  # Windows on the Beelink's runner. By itself, so that it starts at once instead of waiting for
+  # the platforms job on another machine: that took 10 seconds of every pull request. `if` is the
+  # rule for whom that runner works (FLEXSPEAK_WINDOWS_RUNNER above); the runner checks it again.
+  # Not after a merge: it has no cache to save.
+  beelink:
+    name: Lint and test (Beelink)
+    if: >-
+      vars.WINDOWS_RUNNER != '' && github.event_name != 'push'
+      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && contains(fromJSON('["yungtristxn","Jan-GJ"]'), github.actor)
+      && contains(fromJSON('["yungtristxn","Jan-GJ"]'), github.triggering_actor)
+    runs-on: ${{ vars.WINDOWS_RUNNER }}-checks
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      # Plain git instead of actions/checkout, which starts forty processes for things this
+      # repository doesn't have: 8 seconds on Windows, where this takes 2. The folder is the last
+      # job's, so everything git doesn't know goes, and files that are the same keep their dates,
+      # which Cargo goes by. When that fails, it starts over once with an empty folder: GitHub
+      # may not have answered, or the machine went down while git was writing.
+      - name: Check out
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
+          GCM_INTERACTIVE: never
+        run: |
+          # Signed in, because GitHub turns others away when it is busy. Only for this step: the
+          # token isn't written into .git.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          get() {
+            rm -f .git/*.lock && git init --quiet . &&
+              git fetch --quiet --depth 1 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" &&
+              git checkout --quiet --force --detach FETCH_HEAD && git clean -ffdx --quiet
+          }
+          get || { sleep 10; find . -mindepth 1 -delete; get; }
+          bash .github/runner/toolchain.sh
+      # Whether Windows is checked at all, by the same rule as in the platforms job.
+      - id: platforms
+        shell: bash
+        run: python scripts/release.py platforms ${{ inputs.all-platforms && '--all' || '' }} | tee -a "$GITHUB_OUTPUT"
+      # Keeps Cargo's output between jobs instead of restoring a cache.
+      - name: Self-hosted build directory
+        shell: pwsh
+        run: ./.github/runner/build-directory.ps1 checks
+      - name: Fetch Rust dependencies
+        timeout-minutes: 10
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+          GIT_TERMINAL_PROMPT: '0'
+          GCM_INTERACTIVE: never
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
+        run: cargo fetch --locked
+      - name: Tests and Clippy
+        if: steps.platforms.outputs.windows == 'true'
+        run: python scripts/ship.py app
+
+  # The release this pull request will be, compiled while its checks run. Only the build number
+  # and the notes are missing from it, which exist after the merge; scripts/publish.py writes them
+  # in and publishes it (release.yml). Not needed to merge: without it, the release is built then.
+  prebuild:
+    name: Release build
+    if: >-
+      vars.WINDOWS_RUNNER != '' && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && contains(fromJSON('["yungtristxn","Jan-GJ"]'), github.actor)
+      && contains(fromJSON('["yungtristxn","Jan-GJ"]'), github.triggering_actor)
+    runs-on: ${{ vars.WINDOWS_RUNNER }}-release
+    # Releases that have to be built after their merge wait for this runner too.
+    timeout-minutes: 25
+    steps:
+      - name: Check out
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
+          GCM_INTERACTIVE: never
+        run: |
+          # Signed in, because GitHub turns others away when it is busy. Only for this step: the
+          # token isn't written into .git.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          get() {
+            rm -f .git/*.lock && git init --quiet . &&
+              git fetch --quiet --depth 1 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" &&
+              git checkout --quiet --force --detach FETCH_HEAD && git clean -ffdx --quiet
+          }
+          get || { sleep 10; find . -mindepth 1 -delete; get; }
+          bash .github/runner/toolchain.sh
+      # Whether a release can be finished from what is built here, and the name it is found by.
+      - id: platforms
+        shell: bash
+        run: |
+          python scripts/release.py platforms | tee -a "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - name: Self-hosted build directory
+        shell: pwsh
+        run: ./.github/runner/build-directory.ps1 release
+      # From here on as in the build job of release.yml, whose folder this is too.
+      - name: Fetch Rust dependencies
+        timeout-minutes: 10
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+          GIT_TERMINAL_PROMPT: '0'
+          GCM_INTERACTIVE: never
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
+        run: python scripts/release.py fetch
+      - name: Build
+        if: steps.platforms.outputs.prebuilt == 'true'
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          PYTHONUTF8: '1'
+        run: python scripts/release.py prebuild
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.platforms.outputs.prebuilt == 'true'
+        with:
+          name: prebuilt-${{ steps.platforms.outputs.tree }}
+          path: dist/prebuilt/*
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
+          overwrite: true
 
   check:
     # Windows and macOS compile code Linux never sees (libwebrtc, NVENC, Windows capture,
     # the macOS app), so every platform that ships lints and tests before anything merges.
     name: Lint and test (${{ matrix.os }})
     needs: [platforms]
-    # Empty after a merge while the Beelink's runner takes every platform that is on.
+    # Empty while the Beelink's runner takes every platform that is on.
     if: needs.platforms.outputs.matrix != '{"include":[]}'
     strategy:
       fail-fast: false
@@ -95,7 +227,7 @@ jobs:
           persist-credentials: false
       # As in the release build: Windows is slow with the many small files Cargo writes.
       - name: Windows Dev Drive
-        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        if: runner.os == 'Windows'
         uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
         with:
           drive-size: 20GB
@@ -106,24 +238,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
         with:
           components: rustfmt, clippy
-      - name: Release script tests
-        shell: bash
-        working-directory: ${{ env.DEV_DRIVE_WORKSPACE || github.workspace }}
-        run: |
-          if command -v python3 > /dev/null; then python=python3; else python=python; fi
-          "$python" -m unittest discover -s scripts -p 'test_*.py'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: runner.environment == 'github-hosted'
         with:
           workspaces: ${{ env.DEV_DRIVE_WORKSPACE || '.' }}
           shared-key: ${{ matrix.cache }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The self-hosted runner keeps Cargo's output between jobs instead of restoring a cache
-      # (the Dev Drive and rust-cache steps are GitHub's runner only).
-      - name: Self-hosted build directory
-        if: runner.environment == 'self-hosted'
-        shell: pwsh
-        run: ./.github/runner/build-directory.ps1 checks
       - name: Linux native dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends cmake pkg-config libasound2-dev libopus-dev libxkbcommon-dev libwayland-dev
@@ -144,10 +263,11 @@ jobs:
         working-directory: ${{ env.DEV_DRIVE_WORKSPACE || github.workspace }}
         run: python scripts/ship.py app
 
-  # The one status check main requires: its name stays the same whichever platforms are on.
+  # The one status check main requires: its name stays the same whichever platforms are on, and
+  # wherever Windows is checked.
   passed:
     name: Checks passed
-    needs: [platforms, format, check]
+    needs: [platforms, format, beelink, check]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -159,19 +279,33 @@ jobs:
           RESULT: ${{ needs.check.result }}
           # Nothing to lint and test (see the check job), which is not a failure.
           EXPECTED: ${{ needs.platforms.outputs.matrix == '{"include":[]}' && 'skipped' || 'success' }}
+          BEELINK: ${{ needs.beelink.result }}
+          # The platforms job left Windows to the Beelink, so there it has to have passed. Only
+          # after a merge did nobody check it again.
+          NEEDED: ${{ needs.platforms.outputs.self-hosted == 'true' && github.event_name != 'push' }}
         run: |
-          echo "Platforms: $PLATFORMS, format: $FORMAT, lint and test: $RESULT (expected $EXPECTED)"
-          [ "$PLATFORMS" = success ] && [ "$FORMAT" = success ] && [ "$RESULT" = "$EXPECTED" ]
-      # Says that exactly these files passed. A pull request's checkout is what its merge will
-      # be, so when nothing else reached main in between, the release finds this mark and
-      # doesn't run the same tests on the same files again (`ship.py tested`, release.yml).
-      - name: Mark these files as passed
-        if: github.event_name == 'pull_request'
-        run: echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > passed.txt
+          echo "Platforms: $PLATFORMS, format: $FORMAT, lint and test: $RESULT (expected $EXPECTED)," \
+            "on the Beelink: $BEELINK (needed: $NEEDED)"
+          # One command: only the last one's answer counts.
+          [ "$PLATFORMS" = success ] && [ "$FORMAT" = success ] && [ "$RESULT" = "$EXPECTED" ] &&
+            { [ "$BEELINK" = success ] || { [ "$BEELINK" = skipped ] && [ "$NEEDED" = false ]; }; }
+
+  # Says that exactly these files passed. A pull request's checkout is what its merge will be, so
+  # when nothing else reached main in between, the release finds this mark and doesn't run the
+  # same tests on the same files again (`ship.py tested`, release.yml). A job of its own, because
+  # the merge waits for the end of the one above. Without the mark the release only tests again.
+  mark:
+    name: Mark for the release
+    needs: [platforms, passed]
+    # !cancelled() because one of the check jobs is always skipped, and GitHub otherwise skips
+    # everything that comes after a skipped job, however far down.
+    if: ${{ !cancelled() && needs.passed.result == 'success' && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      - run: echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > passed.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'pull_request'
-        # Without the mark the release only tests again.
-        continue-on-error: true
         with:
           name: passed-ci.yml-${{ needs.platforms.outputs.tree }}
           path: passed.txt

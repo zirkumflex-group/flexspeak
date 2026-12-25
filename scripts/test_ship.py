@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import io
 import json
@@ -88,6 +89,31 @@ class CheckTests(unittest.TestCase):
             self.assertEqual(self.names("infra/mirror/src/main.rs"), {"scripts"})
         self.assertEqual(self.names("packages/api/src/lib.rs"),
                          {"scripts", "format", "app", "backend-format", "backend"})
+
+    def test_quick_leaves_what_compiles_to_the_pull_request_and_is_no_pass(self):
+        ran = []
+
+        def run_check(check):
+            ran.append(check[0])
+            return check[0] != broken
+
+        with tempfile.TemporaryDirectory() as logs, contextlib.redirect_stdout(io.StringIO()) as said:
+            with (patch.object(ship, "changed_files", lambda: ["packages/api/src/lib.rs"]),
+                  patch.object(ship, "tree", lambda: "abc"), patch.object(ship, "LOGS", Path(logs)),
+                  patch.object(ship, "run_check", run_check)):
+                broken = None
+                ship.check(argparse.Namespace(quick=True, again=False))
+                self.assertEqual(set(ran), {"scripts", "format", "backend-format"})
+                self.assertIn("Left to the pull request: app, backend.", said.getvalue())
+                self.assertFalse(Path(logs, "passed").exists())
+                broken = "format"
+                with self.assertRaises(SystemExit):
+                    ship.check(argparse.Namespace(quick=True, again=False))
+                broken = None
+                ran.clear()
+                ship.check(argparse.Namespace(quick=False, again=False))
+                self.assertEqual(ran[-2:], ["app", "backend"])
+                self.assertEqual(Path(logs, "passed").read_text(), "abc")
 
     def test_the_commands_are_the_ones_ci_runs(self):
         with patch.object(ship.os, "name", "posix"):
@@ -187,8 +213,10 @@ class PassedAlreadyTests(unittest.TestCase):
             self.assertIn(f"          name: passed-{name}-${{{{ ", texts[name])
             self.assertIn(f"python3 scripts/ship.py tested {name} | tee", texts[reader])
         # Left last, once everything before it passed.
-        passed = texts["ci.yml"].split("\n  passed:\n")[1]
-        self.assertLess(passed.index('[ "$RESULT" = "$EXPECTED" ]'), passed.index("name: passed-ci.yml-"))
+        mark = texts["ci.yml"].split("\n  mark:\n")[1]
+        self.assertIn("if: ${{ !cancelled() && needs.passed.result == 'success' && github.event_name == 'pull_request' }}\n",
+                      mark)
+        self.assertIn("name: passed-ci.yml-", mark)
         self.assertLess(texts["ios.yml"].index("xcodebuild -project"), texts["ios.yml"].index("name: passed-ios.yml-"))
 
 

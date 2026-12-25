@@ -402,7 +402,7 @@ fn stats_without(
 /// "flexspeak/0.1.0+412", or "flexspeak/0.1.0" for a development build.
 fn own_metadata() -> String {
     let version = env!("CARGO_PKG_VERSION");
-    match option_env!("NATIVE_VOICE_BUILD_NUMBER") {
+    match crate::stamp::build() {
         Some(build) => format!("{METADATA_PREFIX}{version}+{build}"),
         None => format!("{METADATA_PREFIX}{version}"),
     }

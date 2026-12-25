@@ -1,5 +1,6 @@
-//! The release history on the Updates page, compiled in from `CHANGELOG.md` so it works offline
-//! and matches this build. `scripts/release.py` adds each release's notes before building.
+//! The release history on the Updates page, part of the program so it works offline and matches
+//! this build: `CHANGELOG.md`, compiled in, and above it the notes of every later build, which
+//! `scripts/release.py` writes into the finished program (`stamp.rs`).
 
 use std::sync::LazyLock;
 
@@ -12,7 +13,11 @@ pub struct Entry {
     pub notes: Notes,
 }
 
-static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| parse(include_str!("../CHANGELOG.md")));
+static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
+    let mut entries = parse(crate::stamp::changelog());
+    entries.extend(parse(include_str!("../CHANGELOG.md")));
+    entries
+});
 
 /// Every release, newest first.
 pub fn entries() -> &'static [Entry] {

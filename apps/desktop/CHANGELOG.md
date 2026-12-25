@@ -1,6 +1,6 @@
-<!-- Compiled into the app and shown under Settings → Updates, newest first. Each release build
-adds itself and any build missing here from its commit's New:/Fixed:/Changed: lines
-(`scripts/release.py`), so this file only needs editing to reword an entry. -->
+<!-- Compiled into the app and shown under Settings → Updates, newest first. Each release adds
+itself and any build missing here, from its commit's New:/Fixed:/Changed: lines, to the finished
+app (`scripts/release.py`), so this file only needs editing to reword an entry. -->
 
 # v0.1.0-build.29 · 2026-11-08
 

@@ -9,12 +9,14 @@ Shipping starts when the change is finished: what was approved is what ships. If
 Work on a branch from an up-to-date `main`, stage the files that belong to the change by name, and leave the others alone. Then:
 
 ```sh
-python scripts/ship.py check
+python scripts/ship.py check --quick
 ```
 
-It skips files that already passed, so run it once on the final state. If a check fails, fix the cause; a test that only fails now and then is a bug to fix too, because the same test runs again before the release is published.
+It checks the formatting and the scripts, in a few seconds. The pull request runs the rest, the same tests and Clippy on the same system, and nothing merges before they pass, so running them here first only takes the time twice. Without `--quick` it runs everything here too, and skips files that already passed: do that when you finish a change without shipping it, or when you doubt it. If a check fails, here or there, fix the cause; a test that only fails now and then is a bug to fix too, because it holds up the next pull request just the same.
 
 ## 2. Open the pull request
+
+Open it as soon as the branch is pushed. Its checks start with it, and beside them the release itself is compiled. Screenshots can follow: editing the description repeats nothing but `Description passed`.
 
 The title says what is different, as `Area: result`: "Connection: comes back by itself after a server restart". The description starts with one line for each change people can notice:
 
@@ -28,7 +30,7 @@ Fixed: While reconnecting, the app no longer says the server is too old.
 - Below them, under a heading: what changed and why, for the other developer, and what was checked and what wasn't. Lines below the first heading never reach the changelog.
 - For a UI change, a `## Screenshots` section. `python scripts/ship.py shots <file>.png …` uploads the pictures (to the `pr-screenshots` branch, so `main` stays free of them) and prints the section. One per changed state, named after its scene.
 
-`Description passed` checks the lines on the pull request. `apps/desktop/CHANGELOG.md` is written by the release build; edit it only to reword an old entry.
+`Description passed` checks the lines on the pull request. The release writes them into the finished app; `apps/desktop/CHANGELOG.md` has only old entries, and is edited only to reword one.
 
 ## 3. Merge
 
@@ -46,7 +48,7 @@ If a required check goes red, read its log, fix it and push. The merge still hap
 python scripts/ship.py follow <number>
 ```
 
-waits for the merge, then for the release, and prints the published build with its notes. It takes about five minutes from opening the pull request, so run it in the background. A change is shipped when its build is the latest release, not when it is merged. If the release run fails, nobody has the change: read the log, and rerun the failed job or ship the fix.
+waits for the merge, then for the release, and prints the published build with its notes. It takes two to three minutes from opening the pull request, so run it in the background. It takes about two more when something else was merged in between: the pull request then compiled other files than `main` has, and the release is built and tested again ([Automation](releases.md#automation)). A change is shipped when its build is the latest release, not when it is merged. A release also waits when another pull request's release build has the build machine: after a change of dependencies or of the Rust version that can take ten minutes, and cancelling that pull request's **Checks** run lets the release through. If the release run fails, nobody has the change: read the log, and rerun the failed job or ship the fix. When a workflow file on `main` changed in between, GitHub refuses the release with a 403 on every rerun, and only a new run helps: `gh workflow run release.yml --ref main`.
 
 Then bring the checkout back: `git switch main && git pull --ff-only`, and delete the branch (`git branch -D`, since a squash merge doesn't count as merged) and its worktree and build folder (`~/.fs-builds/<name>`), if it had them.
 

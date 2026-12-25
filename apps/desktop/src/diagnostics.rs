@@ -231,7 +231,7 @@ fn session_start(debug_logging: bool) {
         }
         Err(_) => (String::new(), 0, 0),
     };
-    let build = option_env!("NATIVE_VOICE_BUILD_NUMBER").unwrap_or("development");
+    let build = crate::stamp::build().unwrap_or("development");
     let args: Vec<String> = std::env::args().skip(1).collect();
     tracing::info!(
         target: "flexspeak::session",
@@ -975,7 +975,7 @@ pub fn save_bundle(report: Report) -> Result<PathBuf> {
         "format": FORMAT,
         "saved": chrono::Local::now().to_rfc3339(),
         "version": env!("CARGO_PKG_VERSION"),
-        "build": option_env!("NATIVE_VOICE_BUILD_NUMBER"),
+        "build": crate::stamp::build(),
         "os": sysinfo::System::long_os_version().ok(),
         "arch": std::env::consts::ARCH,
         "debug_logging": DEBUG_ON.load(Ordering::Relaxed),
