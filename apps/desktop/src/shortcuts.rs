@@ -403,6 +403,16 @@ impl Edges {
         self.down = down;
     }
 
+    /// The same for a key heard without its hotkey. Held since the hotkey fired, it only repeats.
+    #[cfg(windows)]
+    fn heard(&mut self, event: GlobalHotKeyEvent) -> Option<Action> {
+        let index = (self.keys.iter()).position(|(_, key)| key.id() == event.id)?;
+        if event.state == HotKeyState::Pressed && self.down[index] {
+            return None;
+        }
+        self.event(event)
+    }
+
     fn event(&mut self, event: GlobalHotKeyEvent) -> Option<Action> {
         let index = (self.keys.iter()).position(|(_, key)| key.id() == event.id)?;
         let (binding, key) = self.keys[index];
@@ -448,13 +458,17 @@ pub struct Shortcuts {
     ptt: Arc<AtomicBool>,
     /// How you talk is push-to-talk, so its key matters.
     ptt_used: bool,
-    /// Listens for the push-to-talk key on Windows, started the first time it's needed. Without
-    /// it the key is a hotkey like the others.
+    /// Listens for the push-to-talk key on Windows, and for the hotkeys while a game has those
+    /// turned off. Started the first time it's needed. Without it the push-to-talk key is a
+    /// hotkey like the others.
     #[cfg(windows)]
     listener: Option<crate::push_to_talk::Listener>,
     /// It couldn't listen, so it isn't tried again before the next launch.
     #[cfg(windows)]
     listener_failed: bool,
+    /// What the listener tells of the hotkeys it hears.
+    #[cfg(windows)]
+    heard: crate::push_to_talk::Heard,
 }
 
 pub fn supported() -> bool {
@@ -471,9 +485,10 @@ impl Shortcuts {
         let edges = Arc::new(Mutex::new(Edges::default()));
         let callback_edges = edges.clone();
         let callback_ptt = ptt.clone();
-        GlobalHotKeyEvent::set_event_handler(Some(move |event| {
+        type Take = fn(&mut Edges, GlobalHotKeyEvent) -> Option<Action>;
+        let act = Arc::new(move |event, take: Take| {
             if let Ok(mut edges) = callback_edges.lock()
-                && let Some(action) = edges.event(event)
+                && let Some(action) = take(&mut edges, event)
             {
                 // Releases reach the audio worker even if the UI is busy or its queue is backed up.
                 if let Action::PushToTalk(pressed) = action {
@@ -485,7 +500,13 @@ impl Shortcuts {
                 // Human key presses wake the UI directly; no idle polling or repeat messages.
                 let _ = sender.send(action);
             }
-        }));
+        });
+        #[cfg(windows)]
+        let heard = {
+            let act = act.clone();
+            Arc::new(move |event| act(event, Edges::heard))
+        };
+        GlobalHotKeyEvent::set_event_handler(Some(move |event| act(event, Edges::event)));
         (
             Self {
                 manager: None,
@@ -500,6 +521,8 @@ impl Shortcuts {
                 listener: None,
                 #[cfg(windows)]
                 listener_failed: false,
+                #[cfg(windows)]
+                heard,
             },
             receiver,
         )
@@ -566,6 +589,12 @@ impl Shortcuts {
         self.bindings = bindings;
         self.hotkeys = next;
         self.taken = taken;
+        #[cfg(windows)]
+        if let Err(error) = self.hear() {
+            self.stop_listening(&error);
+            // Once more, with push-to-talk as a hotkey if it is a key.
+            return self.bind(self.bindings.clone());
+        }
         if cfg!(windows) && self.ptt_used && self.mouse_ptt() && !self.has_ptt() {
             bail!(
                 "Windows doesn't tell Flexspeak about mouse buttons right now. Choose a key for push-to-talk."
@@ -598,8 +627,8 @@ impl Shortcuts {
         if self.listener_failed {
             return keys;
         }
-        if self.listener.is_none() && want.is_some() {
-            match Listener::start(self.ptt.clone()) {
+        if self.listener.is_none() && (want.is_some() || !others.is_empty()) {
+            match Listener::start(self.ptt.clone(), self.heard.clone()) {
                 Ok(listener) => self.listener = Some(listener),
                 Err(error) => self.stop_listening(&error),
             }
@@ -615,12 +644,27 @@ impl Shortcuts {
         keys
     }
 
+    /// Has the listener hear the hotkeys that are ours, for games that turn hotkeys off.
+    #[cfg(windows)]
+    fn hear(&self) -> Result<()> {
+        let Some(listener) = &self.listener else {
+            return Ok(());
+        };
+        let ours: Vec<HotKey> = self
+            .hotkeys
+            .iter()
+            .map(|(_, key)| *key)
+            .filter(|key| !self.taken.contains(key))
+            .collect();
+        listener.hear(&ours)
+    }
+
     /// Goes back to a hotkey for push-to-talk, until the next launch.
     #[cfg(windows)]
     fn stop_listening(&mut self, error: &anyhow::Error) {
         tracing::warn!(
             error = %format!("{error:#}"),
-            "can't listen for push-to-talk; its key is a hotkey for now"
+            "can't listen for push-to-talk and shortcuts; they are only hotkeys for now"
         );
         self.listener = None;
         self.listener_failed = true;
@@ -666,7 +710,13 @@ impl Shortcuts {
         };
         let before = self.taken.len();
         self.taken.retain(|key| manager.register(*key).is_err());
-        self.taken.len() != before
+        let freed = self.taken.len() != before;
+        #[cfg(windows)]
+        if freed && let Err(error) = self.hear() {
+            // The next look, a second from now, tries again and gives up properly.
+            tracing::warn!(error = %format!("{error:#}"), "can't listen for a freed shortcut");
+        }
+        freed
     }
 
     /// The actions whose keys another app holds. One that only misses a combination with extra
@@ -685,6 +735,7 @@ impl Shortcuts {
     pub fn suspend(&mut self) {
         #[cfg(windows)]
         if let Some(listener) = &self.listener {
+            let _ = listener.hear(&[]);
             let _ = listener.listen(None);
         }
         let released = self.manager.as_ref().is_none_or(|manager| {
