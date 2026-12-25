@@ -109,6 +109,8 @@ A shortcut needs exactly its own modifiers, so with `#` for mute, `Shift+#` does
 
 Global shortcuts use the native event loop on macOS and Windows, and X11 on Linux. Native Wayland is not supported by the selected hotkey library and is reported as unavailable; settings can still be saved there. The app's event bridge is driven by key presses, with no periodic hotkey polling.
 
+A Windows game can turn off every other program's hotkeys while it is in front (`RIDEV_NOHOTKEYS`, or taking the keyboard for itself in DirectInput). Flexspeak therefore also hears the mute, deafen and whisper keys through the raw input thread that push-to-talk uses. It works out by itself: Windows doesn't send a press that sets off a hotkey as raw input, so one press never counts twice. In such a game the key isn't taken, so the game gets it as well. The modifier rules are the same as for the hotkey. If the game also runs as administrator, neither way works, unless Flexspeak runs as administrator too.
+
 ### Keys and keyboard layouts
 
 The settings file names keys as a US keyboard does (`Slash`, `Backslash`, `Z`). On Windows each name stands for a virtual key code, which is what hotkeys are registered with, and the keyboard layout decides which key has it: on a German one `Slash` is `#`, `Backslash` is `^`, and Y and Z are where they are printed. `keyboard.rs` translates both ways. Recording asks Windows for the code of the key that was pressed, and the app shows a saved name as what its key types. If you switch to another layout, a shortcut stays with its code, as Windows' own shortcuts do, and is shown as what that types there.
