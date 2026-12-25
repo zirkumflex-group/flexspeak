@@ -635,11 +635,13 @@ mod tests {
                 identity: "a+b=".into(),
                 lines: vec![],
             };
-            Ok::<_, String>((
-                server.chat_server().await.map(drop),
-                server.chat_lines(1, "a+b=").await.map(drop),
-                server.save_chat_lines(&lines).await.map(drop),
-            ))
+            // At once: Windows takes two seconds to give up on each.
+            let (listed, read, saved) = tokio::join!(
+                server.chat_server(),
+                server.chat_lines(1, "a+b="),
+                server.save_chat_lines(&lines),
+            );
+            Ok::<_, String>((listed.map(drop), read.map(drop), saved.map(drop)))
         })
         .unwrap();
         assert_eq!(answers.0.unwrap_err().error, OFFLINE);

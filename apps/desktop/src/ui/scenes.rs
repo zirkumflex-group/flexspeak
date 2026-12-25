@@ -3,6 +3,7 @@
 
 pub mod lyl;
 
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::permissions::{Kind, Status};
@@ -2580,7 +2581,9 @@ fn chat_file_viewer(s: &mut App) {
     chat_file_cards(s);
     let token = format!("{:A<43}", "scene1");
     s.previews.open(&token);
-    s.previews.full(&token, Ok(scene_picture(1920, 1080)));
+    static SENT: LazyLock<crate::chat_preview::Picture> =
+        LazyLock::new(|| scene_picture(1920, 1080));
+    s.previews.full(&token, Ok(SENT.clone()));
 }
 
 /// Settings › Chat with Clear History pressed once. History is low on the page, and the panel
@@ -6168,7 +6171,8 @@ fn show_own(s: &mut App, mut status: crate::streaming::publishing::Status, n: us
     status.preview = true;
     status.shown = Some((slot, generation));
     add_share(s, status);
-    surface.publish(generation, camera_picture(), 0.0);
+    static DRAWN: Drawn = Drawn::new();
+    publish_once(&surface, generation, &DRAWN, camera_picture);
     s.server_mut().streaming.sync_frame();
 }
 
@@ -6345,7 +6349,7 @@ fn watch(s: &mut App, streams: &[(&str, u16, &str, crate::streaming::Phase)]) {
                 detail: "Receiving stream · audio follows playback volume and deafen".into(),
             });
         if *phase == crate::streaming::Phase::Receiving {
-            surface.publish(generation, demo_picture(slot), 0.0);
+            publish_demo(&surface, generation, slot);
         }
     }
     if streams.len() > 1 {
@@ -6354,17 +6358,45 @@ fn watch(s: &mut App, streams: &[(&str, u16, &str, crate::streaming::Phase)]) {
     s.server_mut().streaming.sync_frame();
 }
 
+/// How many streams have a demo picture of their own.
+const DEMO_PICTURES: usize = 5;
+
+/// A stand-in's size and planes, once it was drawn.
+type Drawn = OnceLock<((u32, u32), std::sync::Arc<dyn crate::streaming::Planes>)>;
+
+/// Shows a stand-in for video, drawn and converted only the first time: many scenes have some,
+/// and in the tests that took longer than the rest of the scene.
+fn publish_once(
+    surface: &crate::streaming::Surface,
+    generation: u64,
+    drawn: &Drawn,
+    draw: impl FnOnce() -> crate::streaming::Image,
+) {
+    let (size, planes) = drawn.get_or_init(|| {
+        let picture = draw();
+        ((picture.width, picture.height), picture.planes())
+    });
+    surface.publish_planes(generation, *size, planes.clone(), 0.0);
+}
+
+/// Shows a stream's demo picture.
+fn publish_demo(surface: &crate::streaming::Surface, generation: u64, slot: usize) {
+    static DRAWN: [Drawn; DEMO_PICTURES] = [const { Drawn::new() }; DEMO_PICTURES];
+    let slot = slot % DEMO_PICTURES;
+    publish_once(surface, generation, &DRAWN[slot], || demo_picture(slot));
+}
+
 /// A stand-in for decoded video: each stream its own colour, and the fourth a 4:3 source. A light
 /// line runs round its very edge, so a render shows whether any of the picture is cut off.
 fn demo_picture(slot: usize) -> crate::streaming::Image {
-    const COLOURS: [[u8; 3]; 5] = [
+    const COLOURS: [[u8; 3]; DEMO_PICTURES] = [
         [46, 96, 168],
         [168, 72, 60],
         [52, 130, 96],
         [132, 92, 170],
         [176, 132, 48],
     ];
-    let [r, g, b] = COLOURS[slot % COLOURS.len()];
+    let [r, g, b] = COLOURS[slot];
     let (width, height) = if slot == 3 { (320, 240) } else { (480, 270) };
     let mut pixels = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
@@ -6589,9 +6621,10 @@ fn stream_playing(s: &mut App) {
     };
     let surface = streaming.surfaces.get(watched.slot).clone();
     let generation = watched.generation;
-    let pictures = std::array::from_fn::<_, 4, _>(crate::streaming::moving_picture);
+    static PICTURES: LazyLock<[std::sync::Arc<dyn crate::streaming::Planes>; 4]> =
+        LazyLock::new(|| std::array::from_fn(crate::streaming::moving_picture));
     let mut show = {
-        let mut next = pictures.into_iter().cycle();
+        let mut next = PICTURES.iter().cloned().cycle();
         move || surface.publish_planes(generation, (1920, 1080), next.next().unwrap(), 0.0)
     };
     show();
@@ -6908,6 +6941,13 @@ fn watching_1440p(s: &mut App) {
     let Some(frame) = surface.latest() else {
         return;
     };
+    static DRAWN: Drawn = Drawn::new();
+    publish_once(&surface, frame.generation, &DRAWN, sharp_picture);
+    s.server_mut().streaming.sync_frame();
+}
+
+/// Lines one pixel wide, which show whether a picture is drawn sharp.
+fn sharp_picture() -> crate::streaming::Image {
     let (width, height) = (2560_u32, 1440_u32);
     let mut pixels = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
@@ -6924,13 +6964,11 @@ fn watching_1440p(s: &mut App) {
             pixels.extend([v, v, v, 255]);
         }
     }
-    let image = crate::streaming::Image {
+    crate::streaming::Image {
         width,
         height,
         pixels,
-    };
-    surface.publish(frame.generation, image, 0.0);
-    s.server_mut().streaming.sync_frame();
+    }
 }
 
 /// Streams running in the channel that you haven't joined.
@@ -7802,10 +7840,31 @@ mod tests {
     fn runtime(scene: fn(&mut App), size: (f32, f32)) -> Runtime<App> {
         let mut app = App::with_devices(crate::audio::Devices::default(), None);
         scene(&mut app);
-        let mut rt = Runtime::new(app, super::super::view, size, Env::new(true, 2.0));
+        let mut rt = shown(app, size);
         rt.on_key = Some(super::super::on_key);
         rt.frame(0.0);
         rt
+    }
+
+    thread_local! {
+        /// The text a window before this one had shaped and drawn.
+        static TEXT: std::cell::Cell<Option<rune::text::TextSystem>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// A window on `app`, with the fonts and glyphs of the last one [`put_away`] on this thread.
+    fn shown(app: App, size: (f32, f32)) -> Runtime<App> {
+        let env = Env::new(true, 2.0);
+        match TEXT.take() {
+            Some(text) => Runtime::with_text(app, super::super::view, size, env, text),
+            None => Runtime::new(app, super::super::view, size, env),
+        }
+    }
+
+    /// Keeps a window's fonts and glyphs for the next one. The app reads its fonts and draws its
+    /// glyphs once too, and a test of many scenes took most of its time doing it for each.
+    fn put_away(mut rt: Runtime<App>) {
+        TEXT.set(Some(std::mem::take(rt.split_state_and_text_mut().1)));
     }
 
     thread_local! {
@@ -7854,9 +7913,7 @@ mod tests {
         connected(&mut app);
         let good = app.server().connection_usage;
         let mut rt = Runtime::new(app, counted_view, (1180.0, 790.0), Env::new(true, 1.0));
-        for _ in 0..60 {
-            rt.frame(1.0 / 30.0);
-        }
+        run(&mut rt, 60, 1.0 / 30.0);
         // Room noise and speech alike. The tick once a second is what is left.
         let speech = |tenth: u64| 0.1 + 0.05 * tenth as f32;
         assert_eq!(a_second_in_a_call(&mut rt, speech, good), 1);
@@ -7901,13 +7958,12 @@ mod tests {
                 scope.spawn(|| {
                     while let Some(&((name, scene), size)) = take() {
                         let mut rt = runtime(*scene, size);
-                        for _ in 0..30 {
-                            rt.frame(1.0 / 30.0);
-                        }
+                        run(&mut rt, 30, 1.0 / 30.0);
                         assert!(
                             rt.find("content").is_some(),
                             "{name} at {size:?} has no content"
                         );
+                        put_away(rt);
                     }
                 });
             }
@@ -8371,7 +8427,7 @@ mod tests {
             (watch.slot, watch.generation)
         };
         let surface = rt.state.server().streaming.surfaces.get(slot).clone();
-        surface.publish(generation, demo_picture(slot), 0.0);
+        publish_demo(&surface, generation, slot);
         rt.frame(1.0 / 60.0);
         assert!(
             away(&rt).is_some_and(|after| after <= 0.0),
@@ -8386,7 +8442,7 @@ mod tests {
         );
         // A picture nothing draws asks for no frame.
         surface.set_shown(false);
-        surface.publish(generation, demo_picture(slot), 0.0);
+        publish_demo(&surface, generation, slot);
         rt.frame(1.0 / 60.0);
         assert!(
             away(&rt).is_some_and(|after| after > 60.0),
@@ -8961,7 +9017,7 @@ mod tests {
                 app.ui.fullscreen = Some(app.server().streaming.arrangement());
                 app.ui.window_fullscreen = true;
             }
-            let mut rt = Runtime::new(app, super::super::view, size, Env::new(true, 2.0));
+            let mut rt = shown(app, size);
             settle(&mut rt);
             let handle = rect(&rt, "fold-streams");
             let apart = |other: [f32; 4]| {
@@ -8983,6 +9039,7 @@ mod tests {
                     && handle[side] + handle[side + 2] <= pane[side] + pane[side + 2] + 0.5
             });
             assert!(inside, "{case:?}: {handle:?} in {pane:?}");
+            put_away(rt);
         }
     }
 
@@ -9051,9 +9108,7 @@ mod tests {
     #[test]
     fn sharing_dialog_fits_small_windows_and_keeps_actions_visible_while_scrolling() {
         let mut rt = runtime(share_advanced, crate::MIN_SIZE);
-        for _ in 0..30 {
-            rt.frame(1.0 / 60.0);
-        }
+        run(&mut rt, 30, 1.0 / 60.0);
         let panel = rt.presented("share-dialog").unwrap().0;
         assert!(
             panel[1] >= 0.0 && panel[1] + panel[3] <= crate::MIN_SIZE.1,
@@ -9067,9 +9122,7 @@ mod tests {
             rt.wheel(x, y, -120.0);
             rt.frame(1.0 / 60.0);
         }
-        for _ in 0..30 {
-            rt.frame(1.0 / 60.0);
-        }
+        run(&mut rt, 30, 1.0 / 60.0);
         let audio_after = rt.presented("share-audio-bitrate").unwrap().0[1];
         assert!(
             audio_after < audio_before - 40.0,
@@ -10455,9 +10508,7 @@ mod tests {
     }
 
     fn settle(rt: &mut Runtime<App>) {
-        for _ in 0..30 {
-            rt.frame(1.0 / 60.0);
-        }
+        run(rt, 30, 1.0 / 60.0);
     }
 
     /// Scrolls `body` a notch at a time until `key` sits wholly inside it.
@@ -11880,6 +11931,7 @@ mod tests {
                 assert!(rt.find(&format!("showcase-{identity}")).is_some(), "{way}");
                 assert!(rt.find("stage-drink").is_none(), "{way}");
                 assert_eq!(rt.state.monster.cans.len(), cans, "{way}");
+                put_away(rt);
             }
         }
     }
@@ -12904,8 +12956,26 @@ mod tests {
     }
 
     fn frames(rt: &mut Runtime<App>, count: usize) {
-        for _ in 0..count {
-            rt.frame(1.0 / 60.0);
+        run(rt, count, 1.0 / 60.0);
+    }
+
+    /// Lets `count` frames of `dt` seconds go by. As the window does, it draws none while nothing
+    /// moves and nothing is due: that time goes by in one frame, up to the next that is due.
+    fn run(rt: &mut Runtime<App>, count: usize, dt: f64) {
+        let mut left = count;
+        while left > 0 {
+            rt.frame(dt);
+            left -= 1;
+            if rt.animating() || rt.needs_commit() || rt.stale() {
+                continue;
+            }
+            let until_due = rt.wake_deadline().map_or(f64::MAX, |at| at - rt.clock());
+            // The frame in which something is due is one of its own, as is the one before it.
+            let at_rest = ((until_due / dt).ceil() - 1.0).clamp(0.0, left as f64) as usize;
+            if at_rest > 1 {
+                rt.frame(at_rest as f64 * dt);
+                left -= at_rest;
+            }
         }
     }
 
@@ -13649,9 +13719,7 @@ mod tests {
         let mut rt = runtime(home, (900.0, 790.0));
         assert!(rt.find("server-2").is_some());
         // The card fades in before it takes presses.
-        for _ in 0..30 {
-            rt.frame(1.0 / 60.0);
-        }
+        run(&mut rt, 30, 1.0 / 60.0);
         // The + opens Settings on the server list with a new server.
         press(&mut rt, "add-server");
         assert_eq!(rt.state.settings_page, Some(SettingsPage::Server));
@@ -13839,9 +13907,7 @@ mod tests {
                 rt.wheel(x, y, -120.0);
                 rt.frame(1.0 / 60.0);
             }
-            for _ in 0..30 {
-                rt.frame(1.0 / 60.0);
-            }
+            run(&mut rt, 30, 1.0 / 60.0);
             let after = rt.presented(probe).unwrap().0[1];
             assert!(
                 (after - before).abs() > 40.0,

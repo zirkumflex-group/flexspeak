@@ -1,9 +1,13 @@
 # Built from the repository root, which holds the shared crate:
 #   docker build -f packages/backend/Dockerfile -t flexspeak-backend .
 
-# The same Rust as rust-toolchain.toml, so the image builds what CI checks.
-FROM rust:1.100.1-trixie AS build
+# The same Rust as rust-toolchain.toml, so the image builds what CI checks; CI reads the version
+# from this line. The slim image has the C compiler SQLite and the TLS library need, at about
+# half the download.
+FROM rust:1.100.1-slim-trixie AS build
 WORKDIR /src
+# Cargo's own default for a release. CI passes 0 where it only proves that this file builds.
+ARG CARGO_PROFILE_RELEASE_OPT_LEVEL=3
 
 # Dependencies first, against stand-ins for the server's code and the shared crate's, so a
 # change to either reuses this layer.
@@ -23,6 +27,11 @@ RUN cd packages/backend \
     && touch src/main.rs src/lib.rs ../api/src/lib.rs \
     && cargo build --release --locked
 
+# The finished program alone. CI compiles it outside Docker, where Cargo's cache is, and puts it
+# here with `--build-context binary=<folder>`; then the stage above isn't built at all.
+FROM scratch AS binary
+COPY --from=build /src/packages/backend/target/release/flexspeak-backend /flexspeak-backend
+
 FROM debian:trixie-slim
 # The server's group is 10001 as well as its user: a host hands it a socket folder (the
 # WebQuery's, chat files') by giving the folder to group 10001, and `useradd --user-group`
@@ -34,7 +43,7 @@ RUN apt-get update \
     && useradd --system --uid 10001 --gid backend --home-dir /data --shell /usr/sbin/nologin backend \
     && mkdir /data \
     && chown backend:backend /data
-COPY --from=build /src/packages/backend/target/release/flexspeak-backend /usr/local/bin/flexspeak-backend
+COPY --from=binary /flexspeak-backend /usr/local/bin/flexspeak-backend
 
 USER backend
 ENV PORT=8787 DATA_DIR=/data

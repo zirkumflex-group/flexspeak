@@ -120,7 +120,7 @@ const RELEASE: f32 = 1.0 / 150.0;
 
 /// A second-order filter section in transposed direct form II.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Section {
+pub struct Section {
     b: [f64; 3],
     a: [f64; 2],
     z: [f64; 2],
@@ -141,7 +141,7 @@ impl Section {
 
 /// BS.1770's K-weighting for 48 kHz, with the standard's coefficients: a shelf that lifts
 /// what the ear hears best, then a high-pass that takes rumble out of the measurement.
-pub(crate) const K_WEIGHTING: [Section; 2] = [
+pub const K_WEIGHTING: [Section; 2] = [
     Section::new(
         [1.53512485958697, -2.69169618940638, 1.19839281085285],
         [-1.69065929318241, 0.73248077421585],
@@ -150,7 +150,7 @@ pub(crate) const K_WEIGHTING: [Section; 2] = [
 ];
 
 /// One sample through both stages of a [`K_WEIGHTING`] filter.
-pub(crate) fn k_weighted(filter: &mut [Section; 2], sample: f32) -> f64 {
+pub fn k_weighted(filter: &mut [Section; 2], sample: f32) -> f64 {
     let shelved = filter[0].run(f64::from(sample));
     filter[1].run(shelved)
 }

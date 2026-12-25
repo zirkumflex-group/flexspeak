@@ -54,6 +54,12 @@ SWITCHES = ROOT / ".github/platforms.json"
 # On the switch file too, but no platform above: ios.yml only checks that the iPhone app builds,
 # and no release carries it.
 IPHONE = "ios"
+# How a Windows release compiles the app's own crate, which is nearly all there is to compile: in
+# more parts at once, and without the pass that afterwards optimizes across these parts. That pass
+# took 19 of 51 seconds and a third of the CPU time (2026-12-25). Without it the tests' audio and
+# drawing code runs 2% slower, all but the leveler, which is a crate of its own for that reason.
+# The other crates aren't touched, so nothing of theirs has to be compiled again.
+APP_FLAGS = ["-C", "lto=off", "-C", "codegen-units=48"]
 # What a pull request says when people using the app see nothing of it.
 NO_CHANGE = "No app change."
 
@@ -395,7 +401,8 @@ def compile_app(stage, env):
     with ThreadPoolExecutor(max_workers=1) as pool:
         notices = pool.submit(write_notices, stage / "THIRD-PARTY-LICENSES.txt", opus_source)
         if os.name == "nt":
-            run("cargo", "build", "--release", "--locked", "--target", target(), env=env)
+            run("cargo", "rustc", "-p", "flexspeak", "--release", "--locked", "--target", target(), "--", *APP_FLAGS,
+                env=env)
         elif sys.platform == "darwin":
             run("sh", "scripts/macos-app.sh", "release", env=env)
         else:

@@ -172,6 +172,32 @@ class AppTests(unittest.TestCase):
         self.assertEqual(printed.split("\n")[-5:], ["Running unittests; a test broke", "", "Clippy:", "Finished", ""])
 
 
+class FollowTests(unittest.TestCase):
+    """Nothing else watches the pull request, so what keeps it from merging has to end the wait."""
+
+    def ends(self, **pr):
+        pr = {"number": 7, "state": "OPEN", "title": "", "body": "", "autoMergeRequest": {}, "mergeable": "MERGEABLE",
+              "statusCheckRollup": [], **pr}
+        with (patch.object(ship, "gh", lambda *_: json.dumps(pr)), patch.object(ship.time, "sleep", side_effect=EOFError),
+              contextlib.redirect_stdout(io.StringIO())):
+            try:
+                ship.follow(argparse.Namespace(number=7))
+            except EOFError:
+                return None  # it would have asked again
+            except SystemExit as end:
+                return str(end)
+
+    def test_it_stops_at_once_when_nothing_will_merge(self):
+        waiting = {"autoMergeRequest": {"mergeMethod": "SQUASH"}}
+        self.assertIsNone(self.ends(**waiting))
+        # GitHub works that out after every push, and says so meanwhile.
+        self.assertIsNone(self.ends(**waiting, mergeable="UNKNOWN"))
+        self.assertIn("conflicts with main", self.ends(**waiting, mergeable="CONFLICTING"))
+        self.assertIn("Checks passed", self.ends(**waiting, statusCheckRollup=[
+            {"name": "Checks passed", "conclusion": "FAILURE"}]))
+        self.assertIn("not set to merge", self.ends())
+
+
 class PassedAlreadyTests(unittest.TestCase):
     """The runs on main skip their tests only for files a pull request here passed on."""
 

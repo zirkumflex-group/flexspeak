@@ -23,12 +23,12 @@ pub struct Settings {
     pub server_address: String,
     pub nickname: String,
     pub playback_volume_percent: u8,
-    /// Brings everyone you hear to one level (`crate::leveler`). People can be left out one
+    /// Brings everyone you hear to one level (`flexspeak_leveler`). People can be left out one
     /// by one in `user_audio`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub even_out_voices: bool,
     /// Brings every watched stream's sound to one level, a little under voices
-    /// (`crate::leveler::STREAMS`).
+    /// (`flexspeak_leveler::STREAMS`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub even_out_streams: bool,
     /// Turns every watched stream down while someone talks (`crate::streaming::duck`).

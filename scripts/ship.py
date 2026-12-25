@@ -30,7 +30,8 @@ APP = ("apps/desktop/", "packages/api/", "vendor/", ".cargo/", "Cargo.toml", "Ca
 BACKEND = ("packages/backend/", "packages/api/", ".cargo/", "rust-toolchain.toml")
 MIRROR = ("infra/mirror/", ".cargo/", "rust-toolchain.toml")
 
-CRATES = ["--locked", "-p", "flexspeak", "-p", "flexspeak-api", "-p", "flexspeak-fluid"]
+CRATES = ["--locked", "-p", "flexspeak", "-p", "flexspeak-api", "-p", "flexspeak-fluid",
+          "-p", "flexspeak-leveler", "-p", "flexspeak-synth"]
 APP_LINT = ["cargo", "clippy", *CRATES, "--all-targets", "--", "-D", "warnings"]
 APP_TEST = ["cargo", "test", *CRATES]
 
@@ -337,13 +338,15 @@ def wait(what, ready, minutes):
 def follow(options):
     """Waits for the merge, then for what it publishes, and says how each ended."""
     def merged():
-        pr = pull_request(options.number, "mergeCommit", "autoMergeRequest", "statusCheckRollup")
+        pr = pull_request(options.number, "mergeCommit", "autoMergeRequest", "mergeable", "statusCheckRollup")
         if pr["state"] == "MERGED":
             return pr
         failed = [job["name"] for job in pr["statusCheckRollup"]
                   if job.get("conclusion") in ("FAILURE", "TIMED_OUT") and job.get("name", "").endswith(" passed")]
         if pr["state"] == "CLOSED" or failed or not pr["autoMergeRequest"]:
             sys.exit(f"#{pr['number']} won't merge: " + (", ".join(failed) or "closed, or not set to merge") + ".")
+        if pr["mergeable"] == "CONFLICTING":
+            sys.exit(f"#{pr['number']} conflicts with main. Merge origin/main into its branch and push.")
 
     pr = wait("the merge", merged, 40)
     commit = pr["mergeCommit"]["oid"]

@@ -822,35 +822,41 @@ mod tests {
 
     /// Something like a voice, at about -18 dBFS: a gliding pitch with its overtones shaped by
     /// two resonances, in syllables of 200 ms with 100 ms between.
-    fn voice(blocks: usize) -> Vec<f32> {
-        let mut phase = 0.0_f32;
-        (0..SAMPLES * blocks)
-            .map(|i| {
-                let t = i as f32 / RATE as f32;
-                let pitch = 130.0 + 25.0 * (t * 7.0).sin();
-                phase = (phase + pitch / RATE as f32) % 1.0;
-                let shape = |hz: f32, at: f32, width: f32| (-((hz - at) / width).powi(2)).exp();
-                let vowel = if ((t / 0.3) as usize).is_multiple_of(2) {
-                    1100.0
-                } else {
-                    1900.0
-                };
-                let sum: f32 = (1..30)
-                    .map(|k| {
-                        let hz = k as f32 * pitch;
-                        let loud = shape(hz, 500.0, 300.0) + 0.5 * shape(hz, vowel, 300.0) + 0.02;
-                        loud * (TAU * phase * k as f32).sin()
-                    })
-                    .sum();
-                let within = (t % 0.3) / 0.2;
-                let envelope = if within < 1.0 {
-                    (within * std::f32::consts::PI).sin()
-                } else {
-                    0.0
-                };
-                0.14 * sum * envelope
-            })
-            .collect()
+    fn voice(blocks: usize) -> &'static [f32] {
+        // Worked out once for all tests, as long as the longest of them needs: it took most of
+        // their time.
+        static VOICE: std::sync::LazyLock<Vec<f32>> = std::sync::LazyLock::new(|| {
+            let mut phase = 0.0_f32;
+            (0..SAMPLES * 2000)
+                .map(|i| {
+                    let t = i as f32 / RATE as f32;
+                    let pitch = 130.0 + 25.0 * (t * 7.0).sin();
+                    phase = (phase + pitch / RATE as f32) % 1.0;
+                    let shape = |hz: f32, at: f32, width: f32| (-((hz - at) / width).powi(2)).exp();
+                    let vowel = if ((t / 0.3) as usize).is_multiple_of(2) {
+                        1100.0
+                    } else {
+                        1900.0
+                    };
+                    let sum: f32 = (1..30)
+                        .map(|k| {
+                            let hz = k as f32 * pitch;
+                            let loud =
+                                shape(hz, 500.0, 300.0) + 0.5 * shape(hz, vowel, 300.0) + 0.02;
+                            loud * (TAU * phase * k as f32).sin()
+                        })
+                        .sum();
+                    let within = (t % 0.3) / 0.2;
+                    let envelope = if within < 1.0 {
+                        (within * std::f32::consts::PI).sin()
+                    } else {
+                        0.0
+                    };
+                    0.14 * sum * envelope
+                })
+                .collect()
+        });
+        &VOICE[..SAMPLES * blocks]
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -956,7 +962,7 @@ mod tests {
     #[test]
     fn gain_comes_after_the_noise_is_gone_and_so_still_raises_a_quiet_voice() -> Result<()> {
         // A voice at -34 dBFS beside a fan at -44: gain won't raise that noise with it.
-        let speech = scaled(&voice(1000), -16.0);
+        let speech = scaled(voice(1000), -16.0);
         let fan = scaled(&rumble(1000), -44.0 - decibels(&rumble(1000)) as f32);
         let input: Vec<f32> = speech.iter().zip(&fan).map(|(s, f)| s + f).collect();
         let raised = |settings: Settings| -> Result<f64> {
@@ -995,7 +1001,7 @@ mod tests {
             }
             Ok(likely)
         };
-        let speech = likely(&voice(300))?;
+        let speech = likely(voice(300))?;
         assert_eq!(speech.len(), 150);
         let sure =
             |likely: &[Option<f32>]| likely.iter().filter(|likely| likely.unwrap() > 0.8).count();
@@ -1026,7 +1032,7 @@ mod tests {
         for level in [-28.0, -10.0, 0.0] {
             // A second of a quiet room, then twenty of speech.
             let mut input = scaled(&rumble(100), -40.0);
-            input.extend(scaled(&voice(2000), level));
+            input.extend(scaled(voice(2000), level));
             // The mean output level of one second, from `at` seconds of speech on.
             let second =
                 |output: &[f32], at: usize| decibels(&output[(at + 1) * 48_000..][..48_000]);
@@ -1052,7 +1058,7 @@ mod tests {
         // What nobody hears says nothing: WebRTC's gain stands still then.
         let mut muted = Processor::new(settings)?;
         muted.set_output_muted(true)?;
-        run(&mut muted, &voice(1000))?;
+        run(&mut muted, voice(1000))?;
         assert_eq!(muted.settled_gain(), None);
         Ok(())
     }

@@ -1,0 +1,6 @@
+[package]
+name = "flexspeak-synth"
+version = "0.1.0"
+edition = "2024"
+description = "What the app's sounds are made of"
+publish = false

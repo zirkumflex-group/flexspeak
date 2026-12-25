@@ -201,7 +201,7 @@ jobs:
           GIT_HTTP_LOW_SPEED_TIME: '60'
         run: cargo fetch --locked
       - working-directory: ${{ env.DEV_DRIVE_WORKSPACE || github.workspace }}
-        run: cargo test --locked -p flexspeak -p flexspeak-api -p flexspeak-fluid
+        run: cargo test --locked -p flexspeak -p flexspeak-api -p flexspeak-fluid -p flexspeak-leveler -p flexspeak-synth
 
   # Builds run alongside the tests, when there are any; nothing publishes unless both pass.
   build:

@@ -1,0 +1,6 @@
+[package]
+name = "flexspeak-leveler"
+version = "0.1.0"
+edition = "2024"
+description = "Evens out how loud the people and streams you hear are"
+publish = false

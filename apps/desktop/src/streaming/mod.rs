@@ -1012,7 +1012,7 @@ impl Surfaces {
         for surface in &self.slots {
             let mut audio = surface.audio();
             audio.playout = Default::default();
-            audio.leveler = crate::leveler::Leveler::new(crate::leveler::STREAMS);
+            audio.leveler = flexspeak_leveler::Leveler::new(flexspeak_leveler::STREAMS);
         }
     }
     /// The window is in the tray or minimized: no stream shows until a painter draws it again.
@@ -1079,6 +1079,51 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+}
+
+impl Image {
+    /// The picture as a decoder hands one over.
+    pub(crate) fn planes(&self) -> Arc<dyn Planes> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let cw = w.div_ceil(2);
+        let mut planes = [
+            vec![0; w * h],
+            vec![0; cw * h.div_ceil(2)],
+            vec![0; cw * h.div_ceil(2)],
+        ];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let [r, g, b] =
+                    [self.pixels[i], self.pixels[i + 1], self.pixels[i + 2]].map(i32::from);
+                planes[0][y * w + x] =
+                    (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+            }
+        }
+        for y in (0..h).step_by(2) {
+            for x in (0..w).step_by(2) {
+                let mut rgb = [0i32; 3];
+                let mut count = 0;
+                for yy in y..(y + 2).min(h) {
+                    for xx in x..(x + 2).min(w) {
+                        for (c, sum) in rgb.iter_mut().enumerate() {
+                            *sum += i32::from(self.pixels[(yy * w + xx) * 4 + c]);
+                        }
+                        count += 1;
+                    }
+                }
+                let [r, g, b] = rgb.map(|v| (v + count / 2) / count);
+                let i = (y / 2) * cw + x / 2;
+                planes[1][i] =
+                    (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                planes[2][i] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            }
+        }
+        Arc::new(Packed {
+            planes,
+            strides: [w, cw, cw],
+        })
+    }
 }
 
 /// Picture metadata; the planar pixels live in the surface mailbox.
@@ -1163,7 +1208,7 @@ struct AudioState {
     playout: playout::Playout,
     disabled: bool,
     /// This stream's level and the gain evening it out, learned anew for each watch.
-    leveler: crate::leveler::Leveler,
+    leveler: flexspeak_leveler::Leveler,
 }
 
 impl Default for AudioState {
@@ -1173,7 +1218,7 @@ impl Default for AudioState {
             active: false,
             playout: Default::default(),
             disabled: false,
-            leveler: crate::leveler::Leveler::new(crate::leveler::STREAMS),
+            leveler: flexspeak_leveler::Leveler::new(flexspeak_leveler::STREAMS),
         }
     }
 }
@@ -1207,7 +1252,7 @@ pub struct Surface {
     lowered: Volume,
     /// How long the mix takes from here to the ear, in microseconds, the same for every stream.
     output_delay: std::sync::atomic::AtomicU32,
-    /// This stream's sound is brought to one level with the others (`crate::leveler::STREAMS`).
+    /// This stream's sound is brought to one level with the others (`flexspeak_leveler::STREAMS`).
     even_out: std::sync::atomic::AtomicBool,
     /// Set while no painter draws this stream: a new frame of the same shape then doesn't
     /// wake the window, which would redraw everything for a picture nobody sees.
@@ -1278,7 +1323,7 @@ impl Surface {
         audio.generation = generation;
         audio.active = true;
         audio.playout.begin();
-        audio.leveler = crate::leveler::Leveler::new(crate::leveler::STREAMS);
+        audio.leveler = flexspeak_leveler::Leveler::new(flexspeak_leveler::STREAMS);
         drop(audio);
         self.presented.store(0, Ordering::Relaxed);
         generation
@@ -1373,58 +1418,18 @@ impl Surface {
         let state = self.state.lock().unwrap();
         Some((state.frame?, state.picture.clone()?))
     }
-    /// Synthetic scene pictures take the same GPU path as received video.
+    /// Shows a picture and keeps it for `take`. It takes the same GPU path as received video.
+    #[cfg(test)]
     pub fn publish(&self, generation: u64, image: Image, rotation: f32) {
-        let (w, h) = (image.width as usize, image.height as usize);
-        let cw = w.div_ceil(2);
-        let mut planes = [
-            vec![0; w * h],
-            vec![0; cw * h.div_ceil(2)],
-            vec![0; cw * h.div_ceil(2)],
-        ];
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) * 4;
-                let [r, g, b] =
-                    [image.pixels[i], image.pixels[i + 1], image.pixels[i + 2]].map(i32::from);
-                planes[0][y * w + x] =
-                    (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
-            }
-        }
-        for y in (0..h).step_by(2) {
-            for x in (0..w).step_by(2) {
-                let mut rgb = [0i32; 3];
-                let mut count = 0;
-                for yy in y..(y + 2).min(h) {
-                    for xx in x..(x + 2).min(w) {
-                        for (c, sum) in rgb.iter_mut().enumerate() {
-                            *sum += i32::from(image.pixels[(yy * w + xx) * 4 + c]);
-                        }
-                        count += 1;
-                    }
-                }
-                let [r, g, b] = rgb.map(|v| (v + count / 2) / count);
-                let i = (y / 2) * cw + x / 2;
-                planes[1][i] =
-                    (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-                planes[2][i] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-            }
-        }
         self.publish_planes(
             generation,
             (image.width, image.height),
-            Arc::new(Packed {
-                planes,
-                strides: [w, cw, cw],
-            }),
+            image.planes(),
             rotation,
         );
-        #[cfg(test)]
-        {
-            let mut state = self.state.lock().unwrap();
-            if state.active && state.generation == generation {
-                state.image = Some(image);
-            }
+        let mut state = self.state.lock().unwrap();
+        if state.active && state.generation == generation {
+            state.image = Some(image);
         }
     }
     /// The newest frame's description, if a session is showing one.

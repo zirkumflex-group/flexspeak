@@ -28,10 +28,10 @@ use tsclientlib::{ClientId, audio::AudioHandler};
 use tsproto_packets::packets::{AudioData, CodecType, InAudioBuf};
 
 use crate::audio::{AudioEngine, Chime, DeviceChoice, PlaybackVolume, Spoken, VoiceEncoder};
-use crate::leveler::Leveler;
 use crate::profiler::{self, Category};
 use crate::streaming::Surfaces;
 use crate::whisper::{Going, Target};
+use flexspeak_leveler::Leveler;
 
 /// Half a second of 20 ms frames, so a stalled connection drops audio rather than grows memory.
 const VOICE_BACKLOG: usize = 25;
