@@ -200,6 +200,14 @@ def check(options):
         print("These exact files already passed. --again runs the checks anyway.")
         return
     quick, heavy = checks(files)
+    if options.quick:
+        # Not noted as passed: that is said of all of them.
+        with ThreadPoolExecutor() as pool:
+            if not all(pool.map(run_check, quick)):
+                sys.exit(1)
+        if heavy:
+            print(f"Left to the pull request: {', '.join(name for name, _, _ in heavy)}.")
+        return
     with ThreadPoolExecutor() as pool:
         first = list(pool.map(run_check, quick))
     # One at a time: each of these uses every core.
@@ -317,12 +325,12 @@ def merge(options):
 
 
 def wait(what, ready, minutes):
-    """Asks every 10 seconds until `ready` answers."""
+    """Asks every 3 seconds until `ready` answers."""
     deadline = time.monotonic() + minutes * 60
     while not (answer := ready()):
         if time.monotonic() > deadline:
             sys.exit(f"Gave up waiting for {what} after {minutes} minutes.")
-        time.sleep(10)
+        time.sleep(3)
     return answer
 
 
@@ -381,8 +389,10 @@ def main():
         added.set_defaults(action=action)
         return added
 
-    command("check", check, "Run CI's checks for the parts this branch changes.").add_argument(
-        "--again", action="store_true", help="also when these files already passed")
+    local = command("check", check, "Run CI's checks for the parts this branch changes.")
+    local.add_argument("--again", action="store_true", help="also when these files already passed")
+    local.add_argument("--quick", action="store_true",
+                       help="only what needs no compiling; the pull request runs the rest anyway")
     command("app", app, "Run the app's tests, with Clippy beside them (CI, and part of check).")
     command("plan", plan, "Say what merging this branch, or a pull request, publishes.").add_argument(
         "number", nargs="?")

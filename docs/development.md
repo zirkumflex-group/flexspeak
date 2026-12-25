@@ -73,7 +73,7 @@ In `apps/desktop/src/`:
 - `diagnostics.rs`, `memory_log.rs`: the log file.
 - `recap.rs` with `recap/`, `recap_app.rs`: usage data. `recap.rs` counts what goes on, `store.rs` keeps it in `recap.sqlite`, `sending.rs` decides when a day goes to the account, and `recap_app.rs` ties them to the app.
 - `reports.rs`: finds crashes and problems in the logs of finished runs and sends them without names, chat or servers.
-- `updater.rs`, `install.rs`, `changelog.rs`, `resume.rs`: in-app updates and self-install (see [releases](releases.md)).
+- `updater.rs`, `install.rs`, `changelog.rs`, `resume.rs`: in-app updates and self-install (see [releases](releases.md)). `stamp.rs` reads the build number and the newest notes, which a release writes into the finished program.
 - `monster.rs`, `monster/`, `backend_api.rs`: the Monster can collection, what its page makes of the cans (`monster/facts.rs`), what an opening tells before the card shows (`monster/clues.rs`) and the calls to the backend. The iPhone app compiles `monster.rs` too.
 
 Audio callbacks only convert and copy samples through bounded queues; encoding, decoding and resampling run on the session worker. The UI receives session updates through a bounded event channel.

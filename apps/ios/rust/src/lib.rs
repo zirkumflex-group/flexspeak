@@ -50,6 +50,8 @@ mod network;
 mod profiler;
 #[path = "../../../desktop/src/server_layout.rs"]
 mod server_layout;
+#[path = "../../../desktop/src/stamp.rs"]
+mod stamp;
 #[path = "../../../desktop/src/streaming/mod.rs"]
 mod streaming;
 #[path = "../../../desktop/src/transmission.rs"]

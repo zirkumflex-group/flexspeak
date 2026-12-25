@@ -1,13 +1,19 @@
+import contextlib
 import copy
+import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
+import textwrap
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 import zipfile
 
+import publish
 import release
 import ship
 
@@ -38,37 +44,106 @@ class ChangelogTests(unittest.TestCase):
             return "".join(f"{commit}\n2026-11-09\n{messages[commit]}\0\n" for commit in input.split())
 
         with patch.object(release, "git_output", git):
-            release.changelog("0.1.0", number, self.path)
-        return self.path.read_text(encoding="utf-8")
+            return release.changelog("0.1.0", number, self.path)
 
-    def test_this_build_and_a_missed_one_go_on_top_newest_first(self):
-        text = self.changelog(26, ["v0.1.0-build.24", "v0.1.0-build.25"])
-        self.assertLess(text.index("build.26 · 2026-11-09"), text.index("build.25 · 2026-11-09"))
-        self.assertLess(text.index("build.25 · 2026-11-09"), text.index("build.24 · 2026-11-08"))
-        self.assertIn("## Fixed\n\n- Head fix\n", text)
-        self.assertIn("## Changed\n\n- A subject\n", text)
-        self.assertTrue(text.startswith("<!-- note -->"))
+    def test_this_build_and_a_missed_one_come_newest_first_without_the_files_own(self):
+        self.assertEqual(self.changelog(26, ["v0.1.0-build.24", "v0.1.0-build.25"]), [
+            "# v0.1.0-build.26 · 2026-11-09\n\n## Fixed\n\n- Head fix\n\n",
+            "# v0.1.0-build.25 · 2026-11-09\n\n## Changed\n\n- A subject\n\n",
+        ])
 
     def test_commits_without_a_release_of_their_own_are_listed_under_this_build(self):
         # Build 25 was still building (or failed) when build 26 started.
-        text = self.changelog(26, ["v0.1.0-build.23", "v0.1.0-build.24"], (
+        entries = self.changelog(26, ["v0.1.0-build.23", "v0.1.0-build.24"], (
             "Add themes (#31)\n\nNew: Themes\nFixed: Head fix\n\0\n"
             "Reword the docs (#30)\n\nProse.\n\0\n"
         ))
-        self.assertTrue(text.startswith(
-            "<!-- note -->\n\n# v0.1.0-build.26 · 2026-11-09\n\n"
-            "## New\n\n- Themes\n\n## Fixed\n\n- Head fix\n\n# v0.1.0-build.24 · 2026-11-08\n"
-        ), text)
+        self.assertEqual(entries, [
+            "# v0.1.0-build.26 · 2026-11-09\n\n## New\n\n- Themes\n\n## Fixed\n\n- Head fix\n\n"])
 
     def test_two_tags_on_one_commit_both_get_their_entry(self):
         # A manual run releases the same commit again.
-        text = self.changelog(27, ["v0.1.0-build.24", "v0.1.0-build.26"])
-        self.assertEqual(text.count("- Head fix\n"), 2)
-        self.assertLess(text.index("build.27 · 2026-11-09"), text.index("build.26 · 2026-11-09"))
+        entries = self.changelog(27, ["v0.1.0-build.24", "v0.1.0-build.26"])
+        self.assertEqual([entry.split(" · ")[0] for entry in entries], ["# v0.1.0-build.27", "# v0.1.0-build.26"])
+        for entry in entries:
+            self.assertIn("- Head fix\n", entry)
 
-    def test_a_build_already_in_the_file_is_left_alone(self):
-        before = self.path.read_text(encoding="utf-8")
-        self.assertEqual(self.changelog(24, ["v0.1.0-build.24"]), before)
+    def test_a_build_already_in_the_file_is_not_listed_again(self):
+        self.assertEqual(self.changelog(24, ["v0.1.0-build.24"]), [])
+
+
+class StampTests(unittest.TestCase):
+    """The build number and notes go into a program that is finished already."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.program = Path(directory.name) / "flexspeak"
+        self.space = release.STAMP_MARK.ljust(release.STAMP_ROOM, b"\0")
+
+    def written(self):
+        data = self.program.read_bytes()
+        at = data.index(release.STAMP_MARK) + len(release.STAMP_MARK)
+        length = int.from_bytes(data[at:at + 4], "little")
+        return data[at + 4:at + 4 + length].decode()
+
+    def test_only_the_empty_space_changes(self):
+        self.program.write_bytes(b"code" + self.space + b"more code")
+        release.stamp(self.program, 180, ["# a\n\n", "# b · ü\n\n"])
+        self.assertEqual(self.written(), "180\n# a\n\n# b · ü\n\n")
+        data = self.program.read_bytes()
+        self.assertEqual(len(data), 4 + release.STAMP_ROOM + 9)
+        self.assertTrue(data.startswith(b"code" + release.STAMP_MARK) and data.endswith(b"\0more code"))
+
+    def test_a_program_without_exactly_one_empty_space_is_refused(self):
+        self.program.write_bytes(self.space)
+        release.stamp(self.program, 1)
+        stamped = self.program.read_bytes()
+        for data in (b"an older program", self.space * 2, stamped, self.space[:-1]):
+            self.program.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "empty space"):
+                release.stamp(self.program, 2)
+            self.assertEqual(self.program.read_bytes(), data)
+
+    def test_the_oldest_notes_make_room(self):
+        self.program.write_bytes(self.space)
+        entries = [f"# {number} {'x' * 90_000}\n" for number in (3, 2, 1)]
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            release.stamp(self.program, 3, entries)
+        self.assertEqual(self.written(), "3\n" + entries[0] + entries[1])
+        self.assertIn("::warning::", said.getvalue())
+
+    def test_the_app_and_the_script_agree_on_the_space(self):
+        source = (release.APP / "src/stamp.rs").read_text(encoding="utf-8")
+        mark = re.search(r'let mark: &\[u8; MARK\] = b"([^"]+)";', source)[1]
+        self.assertEqual(mark.replace("\\0", "\0").encode(), release.STAMP_MARK)
+        self.assertIn(f"const MARK: usize = {len(release.STAMP_MARK)};", source)
+        self.assertIn(f"const ROOM: usize = {release.STAMP_ROOM // 1024} * 1024;", source)
+        # A number compiled in would be the pull request's, or none.
+        for path in (release.APP / "src").rglob("*.rs"):
+            self.assertNotIn("NATIVE_VOICE_BUILD_NUMBER", path.read_text(encoding="utf-8"), path)
+
+    def test_a_program_that_ignores_its_stamp_is_not_released(self):
+        self.program.write_bytes(self.space)
+        for said, fine in (("Flexspeak 0.1.0 · build 987654\nChanges up to build 987654\n", True),
+                           ("Flexspeak 0.1.0 · development\nChanges up to build 29\n", False)):
+            with patch.object(release, "run") as run:
+                run.return_value.stdout = said
+                if fine:
+                    release.check_stamp(self.program)
+                else:
+                    with self.assertRaisesRegex(ValueError, "build number"):
+                        release.check_stamp(self.program)
+        self.assertEqual(self.program.read_bytes(), self.space)  # a copy was stamped
+
+    def test_a_package_says_what_it_is(self):
+        stage = self.program.parent
+        self.program.write_bytes(self.space)
+        release.write_info(stage, {"version": "0.1.0", "platform": "win32"})
+        release.number_package(stage, self.program, 180, "abc", ["# notes\n"])
+        self.assertEqual(json.loads((stage / "BUILD-INFO.json").read_text(encoding="utf-8")),
+                         {"version": "0.1.0", "build": 180, "commit": "abc", "platform": "win32"})
+        self.assertEqual(self.written(), "180\n# notes\n")
 
 
 class HomebrewReleaseTests(unittest.TestCase):
@@ -152,8 +227,6 @@ class HomebrewReleaseTests(unittest.TestCase):
         self.assertEqual((self.root / "Flexspeak-windows-x64.exe").read_text(), "this is Flexspeak.exe")
         self.assertEqual((self.root / "THIRD-PARTY-LICENSES.txt").read_text(), "this is THIRD-PARTY-LICENSES.txt")
         self.assertFalse((self.root / "README.md").exists())
-        workflow = (release.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        self.assertLess(workflow.index("release.py unpack\n"), workflow.index("release.py checksums\n"))
 
 
 class NotesTests(unittest.TestCase):
@@ -267,7 +340,10 @@ class OpusBuildTests(unittest.TestCase):
         self.assertEqual(self.build(), 0)
         stamp = self.work / "install/flexspeak-build.json"
         stamp.write_text(stamp.read_text(encoding="utf-8").replace(release.OPUS_VERSION, "0.0.0"), encoding="utf-8")
+        (self.work / "build").mkdir()
         self.assertEqual(self.build(), 3)
+        # CMake refuses the folder of another version, and on the Beelink it is still there.
+        self.assertFalse((self.work / "build").exists())
 
     def test_a_program_with_another_opus_is_not_released(self):
         program = self.work / "flexspeak"
@@ -355,10 +431,23 @@ class PlatformSwitchTests(unittest.TestCase):
             alone = self.outputs({"windows": True, "macos": False, "linux": False}, hosted=True)
         self.assertEqual([entry["os"] for entry in json.loads(both["matrix"])["include"]], ["macos-26"])
         self.assertEqual(alone["matrix"], '{"include":[]}')
+        # Then the job for that runner has to have passed instead (ci.yml).
+        self.assertEqual((both["self-hosted"], alone["self-hosted"]), ("true", "true"))
         # Without a self-hosted runner nothing is left out.
         with patch.dict(os.environ, {"FLEXSPEAK_WINDOWS_RUNNER": ""}):
             hosted = self.outputs({"windows": True, "macos": False, "linux": False}, hosted=True)
         self.assertEqual(json.loads(hosted["matrix"])["include"][0]["os"], "windows-2022")
+        self.assertEqual(hosted["self-hosted"], "false")
+        # Nor is there anything for it to pass while Windows is off.
+        with patch.dict(os.environ, {"FLEXSPEAK_WINDOWS_RUNNER": "flexspeak-win"}):
+            off = self.outputs({"windows": False, "macos": True, "linux": False}, hosted=True)
+        self.assertEqual((off["self-hosted"], off["windows"]), ("false", "false"))
+
+    def test_only_windows_alone_is_released_from_what_the_checks_compiled(self):
+        for switches, wanted in (({"windows": True, "macos": False, "linux": False}, "true"),
+                                 ({"windows": True, "macos": True, "linux": False}, "false"),
+                                 ({"windows": False, "macos": False, "linux": True}, "false")):
+            self.assertEqual(self.outputs(switches)["prebuilt"], wanted, switches)
 
     def test_a_manual_check_of_everything_ignores_the_switches(self):
         outputs = self.outputs({"windows": True, "macos": False, "linux": False}, everything=True)
@@ -402,8 +491,10 @@ class InAppUpdaterContractTests(unittest.TestCase):
 
     def test_updater_reads_the_tag_the_workflow_creates(self):
         workflow = (release.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        self.assertIn('tag="v${version}-build.${GITHUB_RUN_NUMBER}"', workflow)
-        self.assertIn('-f tag_name="$tag" -F draft=false -f make_latest="$latest"', workflow)
+        self.assertIn("run: python3 scripts/publish.py prebuilt\n", workflow)
+        self.assertIn("run: python3 scripts/publish.py built\n", workflow)
+        self.assertIn('tag = f"v{version}-build.{number}"',
+                      (release.ROOT / "scripts/publish.py").read_text(encoding="utf-8"))
 
     def test_publishing_takes_turns_and_never_goes_backwards(self):
         workflow = (release.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -412,7 +503,11 @@ class InAppUpdaterContractTests(unittest.TestCase):
         self.assertNotIn("\nconcurrency:\n", before)
         self.assertIn("    concurrency:\n      group: release-test\n      cancel-in-progress: true\n", before)
         self.assertIn("      group: release-build-${{ matrix.platform }}\n      cancel-in-progress: true\n", before)
-        self.assertIn("    concurrency:\n      group: release-publish\n      queue: max\n", publish)
+        # Both ways to a release take the same turns, and only main's.
+        quick = before.split("\n  prebuilt:\n")[1].split("\n  platforms:\n")[0]
+        for job in (quick, publish):
+            self.assertIn("    concurrency:\n      group: release-publish\n      queue: max\n", job)
+            self.assertIn("    environment: release\n", job)
         self.assertIn("    needs: [platforms, test, build]\n", publish)
         # The test may be skipped, but only for files a pull request already passed on. Nothing
         # else may be missing.
@@ -422,9 +517,14 @@ class InAppUpdaterContractTests(unittest.TestCase):
             "&& needs.platforms.result == 'success' && needs.build.result == 'success' "
             "&& (needs.test.result == 'success' "
             "|| (needs.test.result == 'skipped' && needs.platforms.outputs.tested == 'true'))"))
-        self.assertIn("    if: github.ref == 'refs/heads/main' && needs.platforms.outputs.tested != 'true'\n", before)
-        # A quick build can publish before an older, slower one.
-        self.assertIn("(( BASH_REMATCH[1] > GITHUB_RUN_NUMBER ))", publish)
+        self.assertIn("&& github.ref == 'refs/heads/main' && needs.platforms.outputs.tested != 'true'\n", before)
+        # The slow way is taken when the quick one has said it did nothing, never after it failed
+        # halfway, and a manual run, which skips the quick one, still gets there.
+        self.assertIn("&& (needs.prebuilt.result == 'skipped' || needs.prebuilt.outputs.published == 'false')\n",
+                      before)
+        for job in ("test", "build"):
+            text = before.split(f"\n  {job}:\n")[1].split("\n    steps:\n")[0]
+            self.assertIn("!cancelled() && needs.platforms.result == 'success'", text)
         self.assertIn("(( GITHUB_RUN_NUMBER < $(cat homebrew-tap/.release-run) ))", publish)
 
     def test_a_release_is_tested_on_one_platform_from_the_checks_cache(self):
@@ -441,22 +541,28 @@ class InAppUpdaterContractTests(unittest.TestCase):
         # rust-cache keys on Cargo's environment and the workspace: the cache is only found
         # with the checks' own setup, on whichever platform the test lands.
         checks = (release.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        beelink = checks.split("\n  beelink:\n")[1].split("\n  prebuild:\n")[0]
+        prebuild = checks.split("\n  prebuild:\n")[1].split("\n  check:\n")[0]
         check = checks.split("\n  check:\n")[1].split("\n  passed:\n")[0]
-        env = re.search(r"\n    env:\n((?:      .+\n)+)", check)[1]
-        for line in env.splitlines():
-            if not line.lstrip().startswith("#"):
-                self.assertIn(line + "\n", test)
+        for job in (beelink, check):
+            env = re.search(r"\n    env:\n((?:      .+\n)+)", job)[1]
+            for line in env.splitlines():
+                if not line.lstrip().startswith("#"):
+                    self.assertIn(line + "\n", test)
+            self.assertIn("run: python scripts/ship.py app\n", job)
         for setup in ("drive-size: 20GB",
                       "workspaces: ${{ env.DEV_DRIVE_WORKSPACE || '.' }}"):
             self.assertIn(setup, check)
             self.assertIn(setup, test)
         self.assertIn("shared-key: ${{ matrix.cache }}\n", check)
-        self.assertIn("run: python scripts/ship.py app\n", check)
-        self.assertIn(directory, check)
+        self.assertIn(directory, beelink)
         # Both workflows build their matrix from the switch file.
         self.assertIn("matrix: ${{ fromJSON(needs.platforms.outputs.matrix) }}\n", check)
         build = workflow.split("\n  build:\n")[1].split("\n  publish:\n")[0]
-        self.assertIn("run: ./.github/runner/build-directory.ps1 release\n", build)
+        # What a pull request compiles for its release is in the folder a release builds in.
+        for job in (prebuild, build):
+            self.assertIn("run: ./.github/runner/build-directory.ps1 release\n", job)
+            self.assertIn("run: python scripts/release.py fetch\n", job)
         self.assertIn("matrix: ${{ fromJSON(needs.platforms.outputs.matrix) }}\n", build)
 
     def test_documentation_alone_releases_nothing_but_shipped_files_do(self):
@@ -474,13 +580,94 @@ class InAppUpdaterContractTests(unittest.TestCase):
         checks = (release.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("\n  pull_request:\n  push:\n    branches: [main]\n", checks)
         self.assertNotIn("workflow_call", checks)
-        self.assertIn("    name: Checks passed\n    needs: [platforms, format, check]\n    if: always()\n", checks)
-        self.assertIn('[ "$PLATFORMS" = success ] && [ "$FORMAT" = success ] && [ "$RESULT" = "$EXPECTED" ]', checks)
-        # After a merge the self-hosted runner's platform is left out; an empty matrix skips
-        # the job, and only then does a skipped job pass.
-        self.assertIn("github.event_name == 'push' && '--hosted'", checks)
+        self.assertIn(
+            "    name: Checks passed\n    needs: [platforms, format, beelink, check]\n    if: always()\n", checks)
+        # The self-hosted runner's platform has a job of its own; an empty matrix skips the job
+        # for the others, and only then does a skipped job pass.
+        self.assertIn("release.py platforms --hosted $ALL | tee", checks)
         self.assertIn("""    if: needs.platforms.outputs.matrix != '{"include":[]}'\n""", checks)
         self.assertIn("""EXPECTED: ${{ needs.platforms.outputs.matrix == '{"include":[]}' && 'skipped' || 'success' }}""", checks)
+        self.assertIn("NEEDED: ${{ needs.platforms.outputs.self-hosted == 'true' && github.event_name != 'push' }}", checks)
+
+    @unittest.skipIf(shutil.which("bash") is None, "no bash")
+    def test_nothing_merges_unless_every_job_that_counts_passed(self):
+        checks = (release.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        passed = checks.split("\n  passed:\n")[1].split("\n  mark:\n")[0]
+        script = textwrap.dedent(passed.split("        run: |\n")[1])
+        good = {"PLATFORMS": "success", "FORMAT": "success", "RESULT": "skipped", "EXPECTED": "skipped",
+                "BEELINK": "success", "NEEDED": "true"}
+        cases = [(good, True)]
+        for name in ("PLATFORMS", "FORMAT", "RESULT", "BEELINK"):
+            cases += [({**good, name: result}, False) for result in ("failure", "cancelled")]
+        # Skipped is fine only for what had nothing to do.
+        cases += [({**good, "PLATFORMS": "skipped"}, False), ({**good, "BEELINK": "skipped"}, False),
+                  ({**good, "BEELINK": "skipped", "NEEDED": "false"}, True),
+                  ({**good, "BEELINK": "failure", "NEEDED": "false"}, False),
+                  ({**good, "RESULT": "success"}, False), ({**good, "RESULT": "success", "EXPECTED": "success"}, True),
+                  ({**good, "EXPECTED": "success"}, False)]
+        # All in one bash, as GitHub runs each: starting one takes a moment on Windows.
+        steps = "\n".join(
+            "(" + " ".join(f"export {name}={value};" for name, value in case.items())
+            + f' bash -e -c "$SCRIPT" > /dev/null; echo $?)' for case, _ in cases)
+        done = subprocess.run([shutil.which("bash"), "-c", steps], env={**os.environ, "SCRIPT": script},
+                              capture_output=True, text=True, timeout=120)
+        answers = [line == "0" for line in done.stdout.split()]
+        self.assertEqual(len(answers), len(cases), done.stderr)
+        for (case, fine), answer in zip(cases, answers):
+            self.assertEqual(answer, fine, case)
+
+    def test_no_job_is_skipped_only_because_one_far_before_it_was(self):
+        # GitHub puts success() before an `if` that has no such function, and that is false as soon
+        # as any job in the whole chain before it was skipped, as one always is in both of these.
+        for name in ("ci.yml", "release.yml"):
+            text = (release.ROOT / ".github/workflows" / name).read_text(encoding="utf-8").split("\njobs:\n")[1]
+            parts = re.split(r"^  ([\w-]+):\n", text, flags=re.M)[1:]
+            jobs = {}
+            for job, body in zip(parts[::2], parts[1::2]):
+                needs = re.search(r"^    needs: \[(.+)\]$", body, re.M)
+                rule = re.search(r"^    if: (.+(?:\n      .+)*)", body, re.M)
+                jobs[job] = (needs[1].split(", ") if needs else [], rule[1] if rule else "")
+
+            def before(job):
+                return {found for need in jobs[job][0] for found in {need, *before(need)}}
+
+            self.assertGreater(len(jobs), 4)
+            for job, (_, rule) in jobs.items():
+                if any(jobs[earlier][1] for earlier in before(job)):
+                    self.assertRegex(rule, r"!cancelled\(\)|always\(\)", f"{job} in {name}")
+
+    def test_the_checks_check_out_the_same_way(self):
+        checks = (release.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        steps = re.findall(r"      - name: Check out\n((?:        .+\n)+)", checks)
+        self.assertEqual(len(steps), 2)
+        self.assertEqual(steps[0], steps[1])
+        self.assertIn("TOKEN: ${{ github.token }}\n", steps[0])
+
+    def test_only_required_checks_are_called_passed(self):
+        # `ship.py follow` gives up when a check with such a name fails.
+        for path in sorted((release.ROOT / ".github/workflows").glob("*.yml")):
+            names = re.findall(r"^    name: (.+ passed)$", path.read_text(encoding="utf-8"), re.M)
+            self.assertLessEqual(set(names), {"Checks passed", "Backend passed", "Description passed"}, path.name)
+
+    def test_the_beelink_works_for_the_same_people_everywhere(self):
+        lists = []
+        for path in ("workflows/ci.yml", "workflows/release.yml"):
+            text = (release.ROOT / ".github" / path).read_text(encoding="utf-8")
+            lists += re.findall(r"contains\(fromJSON\('(\[.+?\])'\), github\.(actor|triggering_actor)\)", text)
+        # The platforms job of both, and the checks' two jobs on that runner.
+        self.assertEqual([who for _, who in lists], ["actor", "triggering_actor"] * 4)
+        hook = (release.ROOT / ".github/runner/oem/allow-job.ps1").read_text(encoding="utf-8")
+        allowed = re.findall(r"'([^']+)'", re.search(r"\$allowed = @\((.+)\)", hook)[1])
+        for people, _ in lists:
+            self.assertEqual(json.loads(people), allowed)
+        self.assertEqual(list(publish.TRUSTED), allowed)
+        checks = (release.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        for job in ("beelink", "prebuild"):
+            condition = checks.split(f"\n  {job}:\n")[1].split("\n    runs-on:")[0]
+            self.assertIn("vars.WINDOWS_RUNNER != ''", condition)
+            self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", condition)
+
+    def test_the_app_reads_the_tags_and_the_latest_release(self):
         source = (release.APP / "src/updater.rs").read_text(encoding="utf-8")
         self.assertIn('split_once("-build.")', source)
         self.assertIn("releases/latest", source)

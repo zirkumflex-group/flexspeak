@@ -40,17 +40,70 @@ on:
 permissions:
   contents: read
 
-# No workflow-wide concurrency, which would cancel a publish halfway. A newer push cancels
-# the older one's test and builds (their own concurrency groups), so that push is never
-# released by itself: its commits are in the next release's notes. Publishing takes turns
-# (see the publish job).
+# No workflow-wide concurrency, which would cancel a publish halfway. A newer push that tests
+# and builds here cancels the older one's test and builds (their own concurrency groups), so
+# that push is never released by itself: its commits are in the next release's notes.
+# Publishing takes turns (see the publish job).
 
 jobs:
+  # The quick way, and nearly always the one taken: the pull request's checks have compiled this
+  # release already (`prebuild` in ci.yml) and passed on exactly these files. All in one job,
+  # because each further one costs ten seconds. When there is no such build, for whatever reason,
+  # it says so and the jobs below do the work. A manual run always takes those.
+  prebuilt:
+    name: Publish what the checks built
+    if: github.repository == 'zirkumflex-group/flexspeak' && github.event_name == 'push'
+    # As in the publish job below, whose turns it takes.
+    environment: release
+    concurrency:
+      group: release-publish
+      queue: max
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      actions: read # the pull request's run, and the program it left
+      pull-requests: read
+    outputs:
+      published: ${{ steps.release.outputs.published }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The release tags' commit messages are the changelog (scripts/release.py), so it needs
+          # the history, but of the files only what the scripts read.
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: |
+            .github/platforms.json
+            apps/desktop/Cargo.toml
+            apps/desktop/CHANGELOG.md
+            scripts/
+          sparse-checkout-cone-mode: false
+      - name: Publish complete release
+        id: release
+        run: python3 scripts/publish.py prebuilt
+      # The mirror copies the release and tells every open app (infra/mirror/README.md). It also
+      # looks by itself every two minutes, so a failure here only costs that.
+      - name: Tell the update mirror
+        if: steps.release.outputs.published == 'true'
+        continue-on-error: true
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: curl -fsS --max-time 10 --retry 2 --data '' "https://updates.zirkumflex.io/flexspeak/released?tag=$RELEASE_TAG"
+
   # Which platforms are built and published: the ones .github/platforms.json turns on (runners
   # and packages are in scripts/release.py). A release leaves the others out; their installs
   # see no update until they are back.
   platforms:
-    if: github.repository == 'zirkumflex-group/flexspeak'
+    needs: [prebuilt]
+    # Not when the job above failed: it may have been halfway through publishing. Rerunning it
+    # goes on where it stopped (its log says when only a new run helps).
+    if: >-
+      !cancelled() && github.repository == 'zirkumflex-group/flexspeak'
+      && (needs.prebuilt.result == 'skipped' || needs.prebuilt.outputs.published == 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -93,7 +146,10 @@ jobs:
   # platform (the first that is on, Linux when it is), from the cache the checks save.
   test:
     needs: [platforms]
-    if: github.ref == 'refs/heads/main' && needs.platforms.outputs.tested != 'true'
+    # !cancelled() because GitHub otherwise also skips what comes after a skipped job's successor.
+    if: >-
+      !cancelled() && needs.platforms.result == 'success'
+      && github.ref == 'refs/heads/main' && needs.platforms.outputs.tested != 'true'
     runs-on: ${{ needs.platforms.outputs.test-os }}
     timeout-minutes: 45
     concurrency:
@@ -151,6 +207,7 @@ jobs:
   build:
     name: Build (${{ matrix.platform }})
     needs: [platforms]
+    if: ${{ !cancelled() && needs.platforms.result == 'success' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.platforms.outputs.matrix) }}
@@ -284,82 +341,7 @@ jobs:
           path: dist/releases
       - name: Publish complete release
         id: release
-        shell: bash
-        run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("apps/desktop/Cargo.toml", "rb"))["package"]["version"])')
-          export tag="v${version}-build.${GITHUB_RUN_NUMBER}"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          python3 scripts/release.py unpack
-          python3 scripts/release.py checksums
-          files=(dist/releases/*)
-          # GitHub sometimes answers with an error, or lets an upload hang for minutes, so a call
-          # gets two minutes and three tries. What a failed one printed is dropped: gh puts
-          # GitHub's error where the answer would be.
-          attempt() {
-            local answer
-            answer=$(timeout 120 "$@") && { [[ -z "$answer" ]] || echo "$answer"; return 0; }
-            echo "::warning::$1 $2 $3 failed with exit code $? (124: no answer in two minutes)" >&2
-            return 1
-          }
-          # Only for what can be done twice.
-          retry() {
-            local pause
-            for pause in 5 10 0; do
-              if attempt "$@"; then return 0; fi
-              sleep "$pause"
-            done
-            return 1
-          }
-          # Every release with this tag, drafts too: whether it is a draft, its number of files
-          # and its id. `gh release view` says "not found" for an error as well, and taking that
-          # for "none" would end in a second release or in files replaced in a published one.
-          releases() {
-            retry gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[]
-              | select(.tag_name == env.tag)
-              | "\(.draft) \(.assets | map(select(.state == "uploaded")) | length) \(.id)"'
-          }
-          found=$(releases)
-          if [[ "$found" == *false* ]]; then
-            echo "$tag is already published and stays as it is."
-            # A full rerun has built the packages again, and the Homebrew step needs the published ones.
-            retry gh release download "$tag" --dir dist/releases --clobber
-            exit 0
-          fi
-          if [[ -z "$found" ]]; then
-            git log -1 --format=%B "$GITHUB_SHA" > "$RUNNER_TEMP/commit.txt"
-            python3 scripts/release.py notes "$RUNNER_TEMP/commit.txt" "$RUNNER_TEMP/notes.md" "$GITHUB_RUN_NUMBER"
-            for pause in 5 10 0; do
-              if attempt gh release create "$tag" --draft --target "$GITHUB_SHA" \
-                --title "Flexspeak ${version} — build ${GITHUB_RUN_NUMBER}" \
-                --notes-file "$RUNNER_TEMP/notes.md"; then break; fi
-              sleep "$pause"
-              # The release can be there although GitHub answered with an error.
-              found=$(releases)
-              if [[ -n "$found" ]]; then break; fi
-            done
-          fi
-          retry gh release upload "$tag" "${files[@]}" --clobber
-          # Published by its id, and only with every file in it: after an error there can be two
-          # drafts for the tag, one of them empty.
-          for pause in 5 10 20 0; do
-            id=$(releases | awk -v files="${#files[@]}" '$1 == "true" && $2 == files { id = $3 } END { print id }')
-            if [[ -n "$id" ]]; then break; fi
-            sleep "$pause"
-          done
-          if [[ -z "$id" ]]; then
-            echo "::error::No draft of $tag has all ${#files[@]} files."
-            exit 1
-          fi
-          # Latest as soon as every package is up, so in-app updates never wait for the
-          # Homebrew step below. An older build that publishes late never moves the mark back.
-          # Without an answer it stops here: taking that for "no newer one" would move it back too.
-          latest=true
-          current=$(retry gh release view --json tagName --jq .tagName)
-          if [[ "$current" =~ -build\.([0-9]+)$ ]] && (( BASH_REMATCH[1] > GITHUB_RUN_NUMBER )); then
-            latest=false
-          fi
-          retry gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" --silent \
-            -f tag_name="$tag" -F draft=false -f make_latest="$latest"
+        run: python3 scripts/publish.py built
       # The mirror copies the release and tells every open app (infra/mirror/README.md). It also
       # looks by itself every two minutes, so a failure here only costs that.
       - name: Tell the update mirror

@@ -1,6 +1,7 @@
 """Build native release packages and generate the Homebrew cask."""
 
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ from string import Template
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import tomllib
 import urllib.request
@@ -22,6 +24,12 @@ ROOT = Path(__file__).resolve().parent.parent
 # test_release.py can read which shipped files they are).
 APP = ROOT / "apps/desktop"
 OUTPUT = ROOT / "dist/releases"
+# A Windows release before it has a number: what a pull request's checks compile and hand over
+# (ci.yml), to be finished once the change is on main (scripts/publish.py).
+PREBUILT = ROOT / "dist/prebuilt"
+# The empty space in the program for its build number and notes (apps/desktop/src/stamp.rs).
+STAMP_MARK = b"flexspeak release stamp, v1 ->\0\0"
+STAMP_ROOM = 256 * 1024
 # In its own file so CI can key the Opus cache on it alone.
 OPUS = json.loads((ROOT / "scripts/opus.json").read_text(encoding="utf-8"))
 OPUS_VERSION = OPUS["version"]
@@ -160,20 +168,20 @@ def unreleased(last):
 
 
 def changelog(version, number, path=None):
-    """Adds this build and any released build CHANGELOG.md doesn't have yet, newest first, so
-    the app embeds its own notes. Rewrites the checkout's copy; nothing commits it.
+    """The entries of this build and of any released build CHANGELOG.md doesn't have, newest
+    first, for the program to show above the ones compiled into it.
 
     The push before this one may have no release yet, or never get one: a newer push
     cancels its build, and a build can fail. This build carries those commits
     all the same, so their changelog lines go into its own entry."""
-    path = path or ROOT / "apps/desktop/CHANGELOG.md"
-    text = path.read_bytes().decode("utf-8")
+    path = path or APP / "CHANGELOG.md"
+    text = path.read_text(encoding="utf-8")
     newest = max(map(int, re.findall(r"^# v\S+-build\.(\d+) · ", text, re.M)), default=0)
     missing = [("HEAD", f"v{version}-build.{number}", number)] if number > newest else []
     released = released_before(number)
     missing += [(tag, tag, built) for built, tag in released.items() if built > newest]
     if not missing:
-        return
+        return []
     missing.sort(key=lambda entry: entry[2], reverse=True)
     # All of them in one call: Windows took 8 seconds of every release to start git for each.
     # Two tags can sit on one commit, which git then lists once, so this goes by commit. The
@@ -192,9 +200,38 @@ def changelog(version, number, path=None):
         date, message = described[commits[ref]]
         earlier = unreleased(released[max(released)]) if ref == "HEAD" and released else ()
         entries.append(f"# {tag} · {date}\n\n{release_notes(message, earlier)}\n")
-    match = re.search(r"^# v\S+-build\.", text, re.M)
-    at = match.start() if match else len(text)
-    path.write_bytes((text[:at] + "".join(entries) + text[at:]).encode("utf-8"))
+    return entries
+
+
+def stamp(program, number, entries=()):
+    """Writes the build number, and the changelog entries the program doesn't have, into the space
+    it carries for them. Nothing else in it changes. Entries that don't fit are left out, oldest
+    first; moving some into CHANGELOG.md makes room again."""
+    data = bytearray(Path(program).read_bytes())
+    at = data.find(STAMP_MARK)
+    space = slice(at + len(STAMP_MARK), at + STAMP_ROOM)
+    if at < 0 or data.find(STAMP_MARK, at + 1) >= 0 or data[space].strip(b"\0") or len(data) < space.stop:
+        raise ValueError(f"{Path(program).name} doesn't have exactly one empty space for its build number")
+    entries, listed = list(entries), len(entries)
+    while len(text := f"{number}\n{''.join(entries)}".encode()) > STAMP_ROOM - len(STAMP_MARK) - 4:
+        entries.pop()
+    if len(entries) < listed:
+        print(f"::warning::No room for the oldest {listed - len(entries)} changelog entries. Move some into "
+              "apps/desktop/CHANGELOG.md.")
+    data[space] = (len(text).to_bytes(4, "little") + text).ljust(space.stop - space.start, b"\0")
+    Path(program).write_bytes(data)
+
+
+def check_stamp(program):
+    """Whether a program on this computer shows what `stamp` wrote into a copy of it. Where the
+    compiler put the space, and whether it still reads it, is seen nowhere else."""
+    with tempfile.TemporaryDirectory() as directory:
+        copy = Path(directory, Path(program).name)
+        shutil.copy2(program, copy)
+        stamp(copy, 987654, ["# v0.1.0-build.987654 · 2026-01-01\n\n## New\n\n- A test\n\n"])
+        said = run(copy, "--version", capture_output=True, encoding="utf-8").stdout
+    if "build 987654\n" not in said or "Changes up to build 987654\n" not in said:
+        raise ValueError(f"The program doesn't show the build number written into it, but: {said!r}")
 
 
 def download(url, destination, attempts=5):
@@ -242,6 +279,8 @@ def build_opus(env):
     settings = json.dumps({"version": OPUS_VERSION, "options": options})
     if not stamp.is_file() or stamp.read_text(encoding="utf-8") != settings:
         shutil.rmtree(install, ignore_errors=True)
+        # Kept between jobs too, and CMake refuses one it made from another version's sources.
+        shutil.rmtree(work / "build", ignore_errors=True)
         run("cmake", "-S", source, "-B", work / "build", *options, env=env)
         run("cmake", "--build", work / "build", "--config", "Release", "--parallel", "3", env=env)
         run("cmake", "--install", work / "build", "--config", "Release", env=env)
@@ -325,24 +364,15 @@ flexspeak --help
     shutil.copy2(packages[0], OUTPUT / "Flexspeak-linux-x64.pkg.tar.zst")
 
 
-def build():
-    if sys.platform not in ("darwin", "win32", "linux"):
-        raise ValueError("Release packaging needs a native macOS, Windows or Linux runner")
-    if sys.platform == "darwin" and platform.machine() != "arm64":
-        raise ValueError("macOS releases require an Apple Silicon runner")
-    if sys.platform == "linux" and platform.machine() != "x86_64":
-        raise ValueError("Linux releases require an x86_64 runner")
-    env = os.environ.copy()
-    version = tomllib.loads((APP / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
-    number = int(env.get("GITHUB_RUN_NUMBER", "1"))
-    if "GITHUB_RUN_NUMBER" in env:
-        changelog(version, number)
-    env.update(MACOSX_DEPLOYMENT_TARGET="14.2", NATIVE_VOICE_APP_VERSION=version,
-               NATIVE_VOICE_BUILD_NUMBER=str(number))
+def app_version():
+    return tomllib.loads((APP / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+
+
+def compile_app(stage, env):
+    """Compiles the program and puts into `stage` what a package has beside it. Nothing here
+    depends on the build number, the commit or the date, so a pull request's checks can do it
+    for the release its merge will be. Gives the program's path."""
     opus_source = build_opus(env)
-    cargo_target = ROOT / env.get("CARGO_TARGET_DIR", "target")
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    stage = ROOT / "target/release-package"
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True)
@@ -352,38 +382,102 @@ def build():
         return run(*args, capture_output=True, encoding="utf-8").stdout.strip()
 
     info = {
-        "version": version, "build": number,
-        "commit": env.get("GITHUB_SHA") or output("git", "rev-parse", "HEAD"),
-        "platform": sys.platform, "architecture": platform.machine(), "opus": OPUS_VERSION,
-        "rustc": output("rustc", "--version"),
+        "version": app_version(), "platform": sys.platform, "architecture": platform.machine(),
+        "opus": OPUS_VERSION, "rustc": output("rustc", "--version"),
     }
     if sys.platform == "darwin":
         # The runner image's default Xcode builds the app; record which one it was.
         info["xcode"] = output("xcodebuild", "-version").replace("\n", ", ")
-    (stage / "BUILD-INFO.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    write_info(stage, info)
     fetch(env)
     # Collecting license files walks every dependency's source tree, which takes
     # most of a minute on Windows; do it while Cargo compiles. Both run offline now.
     with ThreadPoolExecutor(max_workers=1) as pool:
         notices = pool.submit(write_notices, stage / "THIRD-PARTY-LICENSES.txt", opus_source)
         if os.name == "nt":
-            run("cargo", "build", "--release", "--locked", "--target", "x86_64-pc-windows-msvc", env=env)
+            run("cargo", "build", "--release", "--locked", "--target", target(), env=env)
         elif sys.platform == "darwin":
             run("sh", "scripts/macos-app.sh", "release", env=env)
         else:
             run("cargo", "build", "--release", "--locked", env=env)
         notices.result()
+    if sys.platform == "darwin":
+        return ROOT / "dist/Flexspeak.app"  # checked once it has its files and its signature
+    built = ROOT / env.get("CARGO_TARGET_DIR", "target")
+    program = built / (f"{target()}/release/flexspeak.exe" if os.name == "nt" else "release/flexspeak")
+    run(program, "--help")
+    check_opus(program)
+    check_stamp(program)
+    return program
+
+
+def write_info(stage, info):
+    (stage / "BUILD-INFO.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+
+
+def compile_windows(stage, env):
+    shutil.copy2(compile_app(stage, env), stage / "Flexspeak.exe")
+
+
+def number_package(stage, program, number, commit, entries):
+    """Makes what `compile_app` left this build: its number, commit and notes."""
+    stamp(program, number, entries)
+    info = json.loads((stage / "BUILD-INFO.json").read_text(encoding="utf-8"))
+    write_info(stage, {"version": info.pop("version"), "build": number, "commit": commit, **info})
+
+
+def pack_windows(stage):
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(OUTPUT / "Flexspeak-windows-x64.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(stage.iterdir()):
+            archive.write(path, path.name)
+
+
+def prebuild():
+    """What a pull request's checks hand over to the release (see PREBUILT)."""
+    if os.name != "nt":
+        raise ValueError("Only the Windows package can be finished on another computer")
+    # The checks run beside this on the same computer, and the merge waits for them alone. With
+    # this behind them they take 65 seconds instead of 89, nearly as if they were by themselves,
+    # and this takes as long as before (12 CPUs, 2026-12-25). What it starts gets its priority.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    if not kernel.SetPriorityClass(kernel.GetCurrentProcess(), subprocess.BELOW_NORMAL_PRIORITY_CLASS):
+        print(f"::warning::Compiling at normal priority: {ctypes.WinError(ctypes.get_last_error())}")
+    compile_windows(PREBUILT, os.environ.copy())
+
+
+def build():
+    if sys.platform not in ("darwin", "win32", "linux"):
+        raise ValueError("Release packaging needs a native macOS, Windows or Linux runner")
+    if sys.platform == "darwin" and platform.machine() != "arm64":
+        raise ValueError("macOS releases require an Apple Silicon runner")
+    if sys.platform == "linux" and platform.machine() != "x86_64":
+        raise ValueError("Linux releases require an x86_64 runner")
+    env = os.environ.copy()
+    version = app_version()
+    number = int(env.get("GITHUB_RUN_NUMBER", "1"))
+    entries = changelog(version, number) if "GITHUB_RUN_NUMBER" in env else []
+    commit = env.get("GITHUB_SHA") or git_output("rev-parse", "HEAD").strip()
+    if sys.platform == "darwin":
+        # The numbers are for Info.plist (macos-app.sh); the program itself is stamped.
+        env.update(MACOSX_DEPLOYMENT_TARGET="14.2", NATIVE_VOICE_APP_VERSION=version,
+                   NATIVE_VOICE_BUILD_NUMBER=str(number))
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    stage = ROOT / "target/release-package"
     if os.name == "nt":
-        executable = cargo_target / "x86_64-pc-windows-msvc/release/flexspeak.exe"
-        run(executable, "--help")
-        check_opus(executable)
-        shutil.copy2(executable, stage / "Flexspeak.exe")
-        with zipfile.ZipFile(OUTPUT / "Flexspeak-windows-x64.zip", "w", zipfile.ZIP_DEFLATED) as archive:
-            for path in sorted(stage.iterdir()):
-                archive.write(path, path.name)
-    elif sys.platform == "darwin":
+        compile_windows(stage, env)
+        number_package(stage, stage / "Flexspeak.exe", number, commit, entries)
+        pack_windows(stage)
+        return
+    built = compile_app(stage, env)
+    if sys.platform == "darwin":
         app = stage / "Flexspeak.app"
-        shutil.copytree(ROOT / "dist/Flexspeak.app", app)
+        shutil.copytree(built, app)
+        binary = app / "Contents/MacOS/flexspeak"
+        # Before the signature, which covers the program and BUILD-INFO.json.
+        number_package(stage, binary, number, commit, entries)
         resources = app / "Contents/Resources"
         # Build 16 shipped without an icon: CI's actool exited 0 but wrote nothing.
         if not (resources / "Flexspeak.icns").is_file():
@@ -394,11 +488,12 @@ def build():
             shutil.copy2(stage / name, resources)
         run("codesign", "--force", "--sign", "-", app)
         run("codesign", "--verify", "--strict", app)
-        binary = app / "Contents/MacOS/flexspeak"
         dependencies = run("otool", "-L", binary, capture_output=True, encoding="utf-8").stdout
         if any(path in dependencies for path in ("/opt/homebrew/", "/usr/local/")):
             raise ValueError("App links to a Homebrew library instead of being standalone")
         run(binary, "--help")
+        if f"build {number}\n" not in run(binary, "--version", capture_output=True, encoding="utf-8").stdout:
+            raise ValueError("The program doesn't show the build number written into it")
         check_opus(binary)
         dmg = OUTPUT / "Flexspeak-macos-arm64.dmg"
         # dmgbuild writes Finder's layout directly, including icon positions and the
@@ -408,10 +503,8 @@ def build():
             "-D", f"background={APP / 'assets/installer/background.png'}", "Flexspeak", dmg)
         run("hdiutil", "verify", dmg)
     else:
-        executable = cargo_target / "release/flexspeak"
-        run(executable, "--help")
-        check_opus(executable)
-        shutil.copy2(executable, stage / "flexspeak")
+        shutil.copy2(built, stage / "flexspeak")
+        number_package(stage, stage / "flexspeak", number, commit, entries)
         shutil.copy2(ROOT / "scripts/flexspeak.desktop", stage)
         shutil.copy2(APP / "assets/icon/flexspeak.svg", stage)
         run("desktop-file-validate", stage / "flexspeak.desktop")
@@ -463,8 +556,8 @@ def platform_outputs(everything=False, hosted=False, builds=False):
     (.github/runner/README.md), and without it Windows stays on GitHub's runner. One of the
     machines behind that name takes the checks and the release's test, the other the release's
     `builds`, so each finds what its last run of the same kind compiled. `hosted` leaves the
-    self-hosted runner's platform out of the matrix, which can then be empty: the checks on
-    main only save GitHub's caches, and that runner has none to save."""
+    self-hosted runner's platform out of the matrix, which can then be empty, and says so in
+    `self-hosted`: the checks have a job of its own for it, which waits for no other."""
     names = enabled_platforms(everything)
     runner = os.environ.get("FLEXSPEAK_WINDOWS_RUNNER", "").strip()
 
@@ -480,7 +573,16 @@ def platform_outputs(everything=False, hosted=False, builds=False):
         "test-cache": PLATFORMS[names[0]]["cache"],
         "macos": json.dumps("macos" in names),
         "ios": json.dumps(everything or switches()[IPHONE]),
+        "windows": json.dumps("windows" in names),
+        "self-hosted": json.dumps(bool(hosted and runner and "windows" in names)),
+        "prebuilt": json.dumps(prebuilt_counts()),
     }
+
+
+def prebuilt_counts():
+    """Whether a release can be made of what a pull request's checks compiled (see PREBUILT). Only
+    the Windows package is finished on any computer, so no other platform may be on."""
+    return enabled_platforms() == ["windows"]
 
 
 def unpack():
@@ -509,21 +611,22 @@ if __name__ == "__main__":
     os.chdir(ROOT)
     if sys.argv[1:] == ["build"]:
         build()
+    elif sys.argv[1:] == ["prebuild"]:
+        prebuild()
     elif sys.argv[1:] == ["fetch"]:
         fetch()
     elif sys.argv[1:] == ["unpack"]:
         unpack()
     elif sys.argv[1:] == ["checksums"]:
         checksums()
-    elif sys.argv[1:2] == ["platforms"] and sys.argv[2:] in ([], ["--all"], ["--hosted"], ["--builds"]):
-        for key, value in platform_outputs(everything=sys.argv[2:] == ["--all"],
-                                           hosted=sys.argv[2:] == ["--hosted"],
-                                           builds=sys.argv[2:] == ["--builds"]).items():
+    elif sys.argv[1:2] == ["platforms"] and set(sys.argv[2:]) <= {"--all", "--hosted", "--builds"}:
+        for key, value in platform_outputs(everything="--all" in sys.argv, hosted="--hosted" in sys.argv,
+                                           builds="--builds" in sys.argv).items():
             print(f"{key}={value}")
     elif len(sys.argv) in (4, 5) and sys.argv[1] == "notes":
         notes(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]) if len(sys.argv) == 5 else None)
     elif len(sys.argv) == 4 and sys.argv[1] == "cask":
         cask(json.loads(Path(sys.argv[2]).read_text(encoding="utf-8")), Path(sys.argv[3]))
     else:
-        sys.exit("Usage: release.py build | fetch | unpack | checksums | platforms [--all | --hosted | --builds]"
+        sys.exit("Usage: release.py build | prebuild | fetch | unpack | checksums | platforms [--all] [--hosted] [--builds]"
                  " | notes COMMIT OUTPUT [BUILD] | cask RELEASE_JSON OUTPUT_RB")

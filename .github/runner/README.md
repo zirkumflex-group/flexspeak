@@ -15,7 +15,9 @@ gh variable set WINDOWS_RUNNER --body flexspeak-win   # Beelink
 gh variable delete WINDOWS_RUNNER                     # back to GitHub's runner
 ```
 
-Jobs wait in the queue while the Beelink is down; delete the variable to move them back.
+Jobs wait in the queue while the Beelink is down; delete the variable to move them back. A
+release that was waiting for a build there gives up after three minutes and then builds on
+GitHub's runner; pull requests that were waiting have to be rerun.
 GitHub's runner still restores its caches when it takes over, though they are as old as
 the last run it made.
 
@@ -25,8 +27,9 @@ Only `yungtristxn` and `Jan-GJ`, and never a pull request from a fork. The workf
 every other run to GitHub's runner (`FLEXSPEAK_WINDOWS_RUNNER` in their `platforms` job).
 A pull request can edit its own workflow, so the runner checks again before every job
 (`oem/allow-job.ps1`, a job-started hook) and fails one it doesn't trust before any of its
-code runs. To change who it trusts, edit both lists and copy the hook into the VM
-(`C:\ci\allow-job.ps1`).
+code runs. A release also only takes a program that a run by these two compiled
+(`scripts/publish.py`). To change who it trusts, edit all of these lists, which a script test
+compares, and copy the hook into the VM (`C:\ci\allow-job.ps1`).
 
 ## The VM
 
@@ -44,7 +47,8 @@ Beelink itself. Its ports are bound to the Beelink's localhost.
 | `storage/` | the VM's disk |
 
 Two runners run as services under the VM's user `ci`: `beelink-1` takes the checks and the
-release's test, `beelink-2` the release builds. That way each always has what the last run of
+release's test, `beelink-2` the release builds, which pull requests already make while their
+checks run (`Release build` in `ci.yml`). That way each always has what the last run of
 its kind compiled. When either could take any job, the one that hadn't seen the latest
 dependencies compiled them all over again. If one is out of order, give the other its label
 too (Settings → Actions → Runners).

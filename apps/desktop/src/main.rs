@@ -56,6 +56,7 @@ mod settings_sync;
 mod settings_writer;
 mod shortcuts;
 mod sounds;
+mod stamp;
 mod streaming;
 mod system_appearance;
 mod themes;
@@ -164,8 +165,19 @@ fn main() -> anyhow::Result<()> {
         }
         Some("--help" | "-h") => {
             println!(
-                "Flexspeak\n\nNo arguments       Open the client\n--list-devices     List audio inputs and outputs\n--probe ADDRESS    Connect muted, report server state, disconnect\n--identity-path    Print the local identity file path\n--settings-path    Print the portable settings JSON path\n--uninstall        Remove the installed Windows copy (settings stay)"
+                "Flexspeak\n\nNo arguments       Open the client\n--list-devices     List audio inputs and outputs\n--probe ADDRESS    Connect muted, report server state, disconnect\n--identity-path    Print the local identity file path\n--settings-path    Print the portable settings JSON path\n--uninstall        Remove the installed Windows copy (settings stay)\n--version          Print the build and the newest change it lists"
             );
+            return Ok(());
+        }
+        // A release is asked this before it goes out (`check_stamp` in scripts/release.py).
+        Some("--version") => {
+            match updater::Build::running() {
+                Some(build) => println!("Flexspeak {}", build.label()),
+                None => println!("Flexspeak {} · development", env!("CARGO_PKG_VERSION")),
+            }
+            if let Some(newest) = changelog::entries().first() {
+                println!("Changes up to build {}", newest.build.number);
+            }
             return Ok(());
         }
         Some("--identity-path") => {

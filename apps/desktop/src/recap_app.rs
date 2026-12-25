@@ -14,7 +14,7 @@ use crate::{Message, backend_api, reports};
 
 /// This build, as `session start` names it.
 pub fn build() -> &'static str {
-    option_env!("NATIVE_VOICE_BUILD_NUMBER").unwrap_or("development")
+    crate::stamp::build().unwrap_or("development")
 }
 
 /// What is going on in the channel you are in on a server.

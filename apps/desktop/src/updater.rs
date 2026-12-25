@@ -4,9 +4,9 @@
 //! runs on a worker thread ([`check`], [`download`], [`install`]). It does no I/O itself, so every
 //! transition is testable without a network.
 //!
-//! The release workflow tags builds `v{Cargo version}-build.{run number}`, publishes them with
-//! `--latest=false`, and marks one "latest" only after every package and the Homebrew tap are
-//! out. That mark is the newest *complete* release and never moves backwards, so the app reads
+//! The release workflow tags builds `v{Cargo version}-build.{run number}`. Every package goes into
+//! a draft, which is published and marked "latest" in one step, before the Homebrew tap is updated.
+//! That mark is the newest *complete* release and never moves backwards, so the app reads
 //! `releases/latest` rather than guessing from the list. A release is an update when its
 //! `(version, build)` is greater than the running one's and it carries this platform's package:
 //! a platform can be left out of releases (`.github/platforms.json`), and its installs then stay
@@ -114,10 +114,7 @@ impl Build {
     /// The running executable's build. Only release builds carry a build number, so a local
     /// `cargo run` never offers to replace itself.
     pub fn running() -> Option<Build> {
-        Self::parse(
-            env!("CARGO_PKG_VERSION"),
-            option_env!("NATIVE_VOICE_BUILD_NUMBER")?,
-        )
+        Self::parse(env!("CARGO_PKG_VERSION"), crate::stamp::build()?)
     }
 
     pub fn label(&self) -> String {
@@ -2069,10 +2066,7 @@ mod tests {
         assert!(at("v1.0.0-build.1") > at("v0.10.0-build.1"));
         assert_eq!(RUNNING.label(), "0.1.0 · build 6");
         // A plain `cargo build` has no build number and never updates itself.
-        assert_eq!(
-            Build::running().is_some(),
-            option_env!("NATIVE_VOICE_BUILD_NUMBER").is_some()
-        );
+        assert_eq!(Build::running().is_some(), crate::stamp::build().is_some());
     }
 
     #[test]
