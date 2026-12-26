@@ -50,11 +50,19 @@ pub const AVAILABLE: bool = cfg!(any(
 pub const MAX_SDP_BYTES: usize = 64 * 1024;
 pub const MAX_CANDIDATES: usize = 256;
 
-/// The handle of a share that was told to stop.
+/// The handle of a share you stopped.
 #[cfg(test)]
 pub fn stopped_share() -> publish_media::Stop {
+    let stop = ended_share();
+    stop.stop();
+    stop
+}
+
+/// The handle of a share whose capture is over, as the window has it by the time it hears that
+/// the share ended.
+#[cfg(test)]
+pub fn ended_share() -> publish_media::Stop {
     let (worker, ..) = publish_media::test_worker();
-    worker.stop.stop();
     worker.stop.clone()
 }
 
@@ -104,7 +112,7 @@ pub enum Phase {
 impl Phase {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Requesting => "Waiting for the publisher",
+            Self::Requesting => "Waiting to be let in",
             Self::Negotiating => "Connecting video",
             Self::Receiving => "Receiving video",
             Self::Stopped => "Not watching",
@@ -229,6 +237,15 @@ pub const MAX_VOLUME: u16 = 300;
 
 /// The most streams watched at once; each has its own picture and audio.
 pub const MAX_WATCHES: usize = 5;
+
+/// Why no further stream can be watched while that many are.
+pub fn watching_the_most() -> String {
+    format!("You can watch {MAX_WATCHES} streams at once. Stop one first.")
+}
+
+/// Why a stream can't be watched that doesn't come straight from the streamer's computer.
+pub const THROUGH_THE_SERVER: &str =
+    "This stream goes through the server, which Flexspeak can't play yet";
 
 /// The most streams you share at once on one server, such as a screen and a camera. Each
 /// is its own stream, with its own viewers.
@@ -755,13 +772,19 @@ impl View {
     }
     pub fn reset(&mut self) {
         self.sharing.shares.clear();
-        self.sharing.editing = None;
+        self.close_share();
         self.clear_picture();
         self.sync_own();
         self.catalog.clear();
         self.streamers.clear();
         self.notice.clear();
+    }
+    /// Takes the share dialog away, whatever it shows.
+    pub fn close_share(&mut self) {
         self.share_open = false;
+        self.sharing.editing = None;
+        self.sharing.audio_device = None;
+        self.sharing.previews.clear();
     }
     /// Ends every watched stream's picture and forgets them; the session stops them too.
     /// Your own shares' pictures stay.

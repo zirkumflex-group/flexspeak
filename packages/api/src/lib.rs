@@ -68,8 +68,9 @@
 //!   [`PutSettings::base`] (0 if it has seen none).
 //! - If `base` is still the server's version, the save is taken and answered with the new
 //!   version. If another computer saved in between, the answer is 409 `conflict`: the app
-//!   fetches the newer copy, takes it, and its own unsaved change is lost. Two computers
-//!   changing settings in the same moment is rare enough for that.
+//!   fetches the newer copy, keeps in it what was changed here since both had the same
+//!   settings, and saves the result. Where both changed the same thing, the copy that was
+//!   saved first wins.
 //! - A computer that finds a version above the one it remembers takes that copy.
 //!
 //! # Linking a TeamSpeak identity

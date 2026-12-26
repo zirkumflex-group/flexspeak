@@ -437,6 +437,75 @@ fn lost_items(
 	}
 }
 
+/// What the kicks and bans in a message came with, which their book events leave out.
+fn sent_away(msg: &InMessage) -> Vec<StreamItem> {
+	let item = |client, message: &Option<String>, ban_time: Option<time::Duration>| {
+		let message = message.clone().unwrap_or_default();
+		(!message.is_empty() || ban_time.is_some()).then_some(StreamItem::SentAway {
+			client,
+			message,
+			ban_time,
+		})
+	};
+	match msg {
+		InMessage::ClientLeftView(msg) => msg
+			.iter()
+			.filter(|msg| {
+				matches!(
+					msg.reason,
+					Some(Reason::KickChannel | Reason::KickServer | Reason::KickServerBan)
+				)
+			})
+			.filter_map(|msg| item(msg.client_id, &msg.reason_message, msg.ban_time))
+			.collect(),
+		InMessage::ClientMoved(msg) => msg
+			.iter()
+			.filter(|msg| msg.reason == Reason::KickChannel)
+			.filter_map(|msg| item(msg.client_id, &msg.reason_message, None))
+			.collect(),
+		_ => Vec::new(),
+	}
+}
+
+/// The server doesn't say that we are subscribed to the channel we are in, and the book only
+/// knows it of one we move to. With a subscription to every channel, the one we started in has
+/// to count as well, or it reads as closed to us once we have left it.
+fn subscribe_own_channel(book: &mut data::Connection) {
+	let own = book.clients.get(&book.own_client).map(|client| client.channel);
+	if let Some(channel) = own.and_then(|channel| book.channels.get_mut(&channel)) {
+		channel.subscribed = true;
+	}
+}
+
+/// Takes in the new message of someone who was away already. The book leaves the old one where
+/// an update says once more that they are away.
+fn follow_away_messages(
+	book: &mut data::Connection,
+	msg: &InMessage,
+	events: &mut Vec<events::Event>,
+) {
+	let msg = match msg {
+		InMessage::ClientUpdated(msg) => msg,
+		_ => return,
+	};
+	for msg in msg.iter().filter(|msg| msg.is_away == Some(true)) {
+		let message = match &msg.away_message {
+			Some(message) => message,
+			None => continue,
+		};
+		if let Some(away) = book.clients.get_mut(&msg.client_id).map(|c| &mut c.away_message) {
+			if away.as_ref().is_some_and(|before| before != message) {
+				events.push(events::Event::PropertyChanged {
+					id: events::PropertyId::ClientAwayMessage(msg.client_id),
+					old: events::PropertyValue::OptionString(away.replace(message.clone())),
+					invoker: msg.get_invoker(),
+					extra: Default::default(),
+				});
+			}
+		}
+	}
+}
+
 pub trait OutCommandExt {
 	/// Adds a `return_code` to the command and returns if the corresponding
 	/// answer is received. If an error occurs, the future will return an error.
@@ -476,8 +545,8 @@ pub enum AudioEvent {
 	/// If this client can send audio or is muted.
 	///
 	/// If the client is muted, the server will drop any sent audio packets. A client counts as
-	/// muted if input or output is muted, he is marked away or the talk power is less than the
-	/// needed talk power in the current channel. Temporary disconnects also count as mutes.
+	/// muted if input or output is muted or the talk power is less than the needed talk power in
+	/// the current channel, but not for being away. Temporary disconnects also count as mutes.
 	///
 	/// Every time the mute state changes, this event is emitted.
 	CanSendAudio(bool),
@@ -501,6 +570,10 @@ pub enum StreamItem {
 	/// This client, whom the next [`BookEvents`](Self::BookEvents) add, was on the server already
 	/// and comes from a channel we aren't subscribed to. Someone connecting has the same reason.
 	CameFromChannel(ClientId),
+	/// What the kick or ban in the next [`BookEvents`](Self::BookEvents) came with for this
+	/// client: the message they were given, and how long a ban lasts, which is zero for one
+	/// without an end. The event itself says who did it.
+	SentAway { client: ClientId, message: String, ban_time: Option<time::Duration> },
 	/// All incoming messages that are not related to the book.
 	///
 	/// This contains messages like `ChannelListFinished` or `ClientChatComposing`.
@@ -1040,6 +1113,7 @@ impl Connection {
 
 			if cmd_name == b"channelsubscribeall" {
 				con.subscribed = true;
+				subscribe_own_channel(book);
 			} else if cmd_name == b"channelunsubscribeall" {
 				con.subscribed = false;
 			} else if cmd_name == b"clientupdate" {
@@ -1340,8 +1414,9 @@ impl Connection {
 			if packet.header().packet_type() == PacketType::Voice
 				&& !Self::intern_can_send_audio(book, &self.options)
 			{
+				// The packet that ends what was being said goes out after the mute.
 				let span = self.span.clone();
-				warn!(parent: span, "Sending audio while muted");
+				debug!(parent: span, "Sending audio while muted");
 			}
 			con.client.send_packet(packet).map_err(Error::SendPacket)?;
 			Ok(())
@@ -1463,8 +1538,8 @@ impl Connection {
 	/// If this client can send audio or is muted.
 	///
 	/// If the client is muted, the server will drop any sent audio packets. A client counts as
-	/// muted if input or output is muted, he is marked away or the talk power is less than the
-	/// needed talk power in the current channel. Temporary disconnects also count as mutes.
+	/// muted if input or output is muted or the talk power is less than the needed talk power in
+	/// the current channel, but not for being away. Temporary disconnects also count as mutes.
 	///
 	/// If this changes, the [`AudioEvent::CanSendAudio`] event is emitted.
 	pub fn can_send_audio(&self) -> bool {
@@ -1479,7 +1554,6 @@ impl Connection {
 		if let Some(own_client) = book.clients.get(&book.own_client) {
 			if own_client.input_muted
 				|| !own_client.input_hardware_enabled
-				|| own_client.away_message.is_some()
 				|| own_client.output_muted
 				|| !own_client.output_hardware_enabled
 			{
@@ -1495,7 +1569,6 @@ impl Connection {
 		} else {
 			!options.input_muted
 				&& options.input_hardware_enabled
-				&& options.away.is_none()
 				&& !options.output_muted
 				&& options.output_hardware_enabled
 		}
@@ -2018,6 +2091,7 @@ impl ConnectedConnection {
 
 			handled = book_handled;
 			self.client.hand_back_buffer(cmd.into_buffer());
+			follow_away_messages(book, &msg, &mut events);
 			if !events.is_empty() {
 				// Ignore mute state update for own client
 				let own_id = book.own_client;
@@ -2057,6 +2131,7 @@ impl ConnectedConnection {
 						stream_items.push_back(Ok(StreamItem::CameFromChannel(msg.client_id)));
 					}
 				}
+				stream_items.extend(sent_away(&msg).into_iter().map(Ok));
 				stream_items.push_back(Ok(StreamItem::BookEvents(events)));
 			}
 		}

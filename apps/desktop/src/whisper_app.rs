@@ -9,10 +9,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::alerts::Source;
 use crate::ts3_import::Found;
 use crate::whisper::{self, Entry, Going, Group, GroupKind, Key, List, Scope, Target, Whom};
-use crate::{App, Task, client, hub, shortcuts};
+use crate::{App, Task, client, file_words, hub, settings, shortcuts};
 
 /// The place the list being edited records its key under, which no saved list has.
 pub const EDITOR: usize = usize::MAX;
@@ -22,8 +21,9 @@ pub struct Editor {
     /// The saved list being changed; `None` for a new one.
     pub index: Option<usize>,
     pub list: List,
-    /// Its people and channels while "Whisper to" is a group, to have them back.
-    entries: Vec<Entry>,
+    /// Its people and channels, and the server they are for, while "Whisper to" is a group, to
+    /// have them back.
+    aside: Option<(Vec<Entry>, String)>,
     pub error: Option<String>,
     pub remove_armed: bool,
 }
@@ -90,15 +90,24 @@ pub enum Msg {
     },
     Edit(usize),
     Name(String),
-    Server(usize),
+    /// The address of the server the list is for; empty for any.
+    Server(String),
     Toggle(bool),
-    AddPerson(usize),
-    AddChannel(usize),
+    AddPerson {
+        uid: String,
+        name: String,
+    },
+    /// By its path.
+    AddChannel(String),
     Remove(usize),
     Subchannels(usize, bool),
     /// Whisper to a group instead of people and channels, or back.
     GroupKind(Option<GroupKind>),
-    GroupId(usize),
+    /// One of a server's groups, with that server's address.
+    GroupId {
+        server: String,
+        id: u64,
+    },
     Scope(usize),
     Save,
     Cancel,
@@ -111,6 +120,8 @@ pub enum Msg {
     /// The same for a channel.
     ToChannel(u64),
     ImportOpen,
+    /// The lists in TeamSpeak's settings.
+    ImportFound(Vec<Found>),
     ImportChoose,
     ImportFiles(Vec<PathBuf>),
     ImportPick(usize, bool),
@@ -120,6 +131,8 @@ pub enum Msg {
 
 /// People and channels on a server, as the editor offers them.
 pub struct Offer {
+    /// The server's address.
+    pub server: String,
     pub people: Vec<(String, String)>,
     pub channels: Vec<String>,
     pub server_groups: Vec<(u64, String)>,
@@ -127,34 +140,49 @@ pub struct Offer {
 }
 
 impl App {
-    /// The saved servers a list can be for, after "Any server".
-    pub(crate) fn whisper_servers(&self) -> Vec<(String, String)> {
-        self.servers
-            .iter()
-            .map(|server| {
-                let address = server.address.trim().to_owned();
-                (address, server.title().to_owned())
-            })
-            .collect()
+    /// The addresses of the servers a list can be for: the saved ones, those you are on, and its
+    /// own whether it's saved or not. An empty one is any server. A list for a server's group
+    /// has a server, unless it is an older one without.
+    pub(crate) fn whisper_servers(&self, list: &List) -> Vec<String> {
+        let own = list.server.trim();
+        let any = numbered_group(list).is_none_or(|id| id != 0 && own.is_empty());
+        let saved = self.servers.iter().map(|server| server.address.trim());
+        let on = self.sessions.iter().filter(|_| !self.loopback);
+        let on = on.map(|session| session.address.trim());
+        let mut servers: Vec<String> = any.then(String::new).into_iter().collect();
+        for address in saved.chain(on).chain([own]) {
+            let known = |known: &String| known.eq_ignore_ascii_case(address);
+            if !address.is_empty() && !servers.iter().any(known) {
+                servers.push(address.to_owned());
+            }
+        }
+        servers
     }
 
     /// The name a list's server is shown by.
     pub(crate) fn whisper_server_name(&self, address: &str) -> String {
+        let address = address.trim();
         if address.is_empty() {
             return "Any server".into();
         }
-        self.whisper_servers()
-            .into_iter()
-            .find(|(saved, _)| saved.eq_ignore_ascii_case(address))
-            .map_or_else(|| address.to_owned(), |(_, name)| name)
+        let saved = self
+            .servers
+            .iter()
+            .find(|server| server.address.trim().eq_ignore_ascii_case(address))
+            .map(settings::Server::title);
+        let on = || {
+            let mut sessions = self.sessions.iter();
+            sessions
+                .find(|session| session.address.trim().eq_ignore_ascii_case(address))
+                .map(crate::ServerSession::title)
+        };
+        saved.or_else(on).unwrap_or(address).to_owned()
     }
 
-    /// Who and what the connected server has to add to a list.
-    pub(crate) fn whisper_offer(&self) -> Option<Offer> {
-        if !self.live() {
-            return None;
-        }
-        let state = &self.server().state;
+    /// Who and what a list's server has to add to it, while you are connected there.
+    pub(crate) fn whisper_offer(&self, list: &List) -> Option<Offer> {
+        let server = self.session(self.whisper_server(list)?)?;
+        let state = &server.state;
         let nodes = channel_nodes(&state.channels);
         let mut people: Vec<(String, String)> = state
             .channels
@@ -179,6 +207,7 @@ impl App {
                 .collect()
         };
         Some(Offer {
+            server: server.address.trim().to_owned(),
             people,
             channels,
             server_groups: groups(&state.server_groups),
@@ -189,20 +218,27 @@ impl App {
     /// A list's key, or the reply's, as the shortcut rows show it.
     pub(crate) fn whisper_key(&self, binding: shortcuts::Binding) -> String {
         match binding {
-            shortcuts::Binding::Whisper(Key::Reply) => self.whisper.reply_key.clone(),
             shortcuts::Binding::Whisper(Key::List(EDITOR)) => self
                 .whisper_editor
                 .as_ref()
                 .map(|editor| editor.list.key.clone())
                 .unwrap_or_default(),
-            shortcuts::Binding::Whisper(Key::List(index)) => self
-                .whisper
-                .lists
-                .get(index)
-                .map(|list| list.key.clone())
-                .unwrap_or_default(),
+            shortcuts::Binding::Whisper(key) => self.whisper.shortcut(key).to_owned(),
             other => self.keybind_draft.get(other).to_owned(),
         }
+    }
+
+    /// Another app holds this shortcut. The list being edited has its saved one, until another
+    /// is recorded.
+    pub(crate) fn shortcut_taken(&self, binding: shortcuts::Binding) -> bool {
+        let list = |index| shortcuts::Binding::Whisper(Key::List(index));
+        let editor = self.whisper_editor.as_ref();
+        let edited = editor.filter(|_| binding == list(EDITOR));
+        let saved = edited.and_then(|editor| editor.index).map_or(binding, list);
+        let key = self.whisper_key(saved);
+        self.taken_shortcuts.contains(&saved)
+            && !key.trim().is_empty()
+            && key == self.whisper_key(binding)
     }
 
     /// You are whispering on the server shown.
@@ -260,6 +296,9 @@ impl App {
             let how = if server.deafened { "deafened" } else { "muted" };
             return status(format!("You're {how}, so nobody hears you"), false);
         }
+        if let Some(missing) = server.voiceless() {
+            return status(format!("{missing}, so nobody hears you"), false);
+        }
         let (channels, clients, own) = nodes(&server.state);
         let to = whisper::resolve(&whispering.target, &channels, &clients, own);
         let on = if self.active == Some(server.id) {
@@ -292,8 +331,10 @@ impl App {
     /// The server a list is for: the one on screen if it can be, whichever one is connected
     /// otherwise. Your voice goes to every server you are unmuted on, whatever is on screen, and
     /// so does a whisper.
-    fn whisper_server(&self, list: &List) -> Option<hub::SessionId> {
-        let up = |session: &&crate::ServerSession| session.connected && !session.stopping;
+    pub(crate) fn whisper_server(&self, list: &List) -> Option<hub::SessionId> {
+        let up = |session: &&crate::ServerSession| {
+            session.connected && !session.stopping && !self.loopback
+        };
         let shown = self.sessions.iter().filter(|s| Some(s.id) == self.active);
         shown
             .chain(self.rail_sessions())
@@ -346,6 +387,7 @@ impl App {
                     return;
                 };
                 let to = match self.whisper_server(&list) {
+                    _ if numbered_group(&list) == Some(0) => nobody(list.summary()),
                     Some(server) => (Some(server), Target::List(list.clone()), None),
                     None => nobody(format!(
                         "You aren't connected to {}",
@@ -366,8 +408,10 @@ impl App {
     }
 
     fn whisper_to(&mut self, whispering: Whispering) {
-        // Nobody could hear you anyway, whatever you say.
-        if self.loopback || !self.sessions.iter().any(|session| session.connected) {
+        // Nobody could hear you anyway, whatever you say. One that is running still changes: its
+        // server may be coming back.
+        let heard = !self.loopback && self.sessions.iter().any(|session| session.connected);
+        if !heard && self.whispering.is_none() {
             return;
         }
         tracing::debug!(
@@ -401,19 +445,63 @@ impl App {
     /// would let the others hear the rest.
     pub(crate) fn whisper_server_gone(&mut self, id: hub::SessionId) {
         let title = self.session(id).map(|server| server.title().to_owned());
-        let others = |session: &crate::ServerSession| session.id != id && session.connected;
-        let Some(whispering) = self.whispering.clone().filter(|w| w.server == Some(id)) else {
-            return;
+        // One that is coming back would hear you as well.
+        let others = |session: &crate::ServerSession| {
+            session.id != id && !session.stopping && (session.connected || session.reconnecting)
         };
+        // With the last one gone nobody is left to hear it, wherever it went.
         if !self.sessions.iter().any(others) {
             return self.stop_whisper();
         }
+        let Some(whispering) = self.whispering.clone().filter(|w| w.server == Some(id)) else {
+            return;
+        };
         self.whisper_to(Whispering {
             server: None,
             target: Arc::new(Target::Nobody),
             trouble: Some(format!("Disconnected from {}", title.unwrap_or_default())),
             ..whispering
         });
+    }
+
+    /// The whisper going on stays with its list as the settings change from `before`: ending it
+    /// would let your channel hear the rest of what you say. So does the editor with its own.
+    pub(crate) fn whisper_follows(&mut self, before: &whisper::Settings) {
+        if let Some(editor) = &mut self.whisper_editor
+            && let Some(old) = editor.index.and_then(|at| before.lists.get(at))
+        {
+            // Deleted meanwhile, it is a new list if you save it.
+            editor.index = (self.whisper.lists.iter()).position(|list| list.id == old.id);
+            editor.remove_armed &= editor.index.is_some();
+        }
+        let Some(whispering) = self.whispering.clone() else {
+            return;
+        };
+        // The reply and what was picked from a menu are no list's.
+        let Some(Key::List(at)) = whispering.key else {
+            return;
+        };
+        let Some(old) = before.lists.get(at) else {
+            return;
+        };
+        let lists = &self.whisper.lists;
+        let Some(now) = lists.iter().position(|list| list.id == old.id) else {
+            return self.whisper_to(Whispering {
+                server: None,
+                key: None,
+                target: Arc::new(Target::Nobody),
+                trouble: Some("This list was deleted".into()),
+                held: false,
+                ..whispering
+            });
+        };
+        let list = &lists[now];
+        if (now, list) == (at, old) {
+            return;
+        }
+        // Letting go of another key than the one held ends nothing, so Stop has to.
+        let same_key = list.key.trim() == old.key.trim() && !list.toggle;
+        self.start_whisper(Key::List(now), whispering.held && same_key);
     }
 
     /// Who whispers to you on a server right now, and who started last.
@@ -460,7 +548,7 @@ impl App {
         }
         if let Err(error) = self.keybinds.parse_with(&next) {
             if let Some(capture) = &mut self.key_capture {
-                capture.error = Some(format!("{error:#}"));
+                capture.refuse(format!("{error:#}"));
             }
             return;
         }
@@ -480,22 +568,20 @@ impl App {
 
     /// Applies new whisper settings, their keys, and saves them. False when they can't apply.
     pub(crate) fn save_whisper(&mut self, next: whisper::Settings) -> bool {
-        self.alerts.begin(Source::Shortcuts);
-        if let Err(error) = self.keybinds.parse_with(&next) {
-            self.alerts.raise(Source::Shortcuts, format!("{error:#}"));
-            return false;
-        }
-        // A whisper going on stops when its list changes under it.
-        self.stop_whisper();
         let keys = self.keybinds.clone();
-        if self.key_capture.is_none()
-            && let Err(error) = self.configure_shortcuts(&keys, &next)
-        {
-            self.alerts.raise(Source::Shortcuts, format!("{error:#}"));
+        let applied = keys.parse_with(&next).and_then(|_| {
+            if self.key_capture.is_some() {
+                return Ok(());
+            }
+            self.configure_shortcuts(&keys, &next)
+        });
+        if let Err(error) = applied {
+            self.shortcuts_refused(&error);
             return false;
         }
         self.whisper_shared.configure(&next);
-        self.whisper = next.clone();
+        let before = std::mem::replace(&mut self.whisper, next.clone());
+        self.whisper_follows(&before);
         self.save_preference(
             |saved| saved.whisper = next,
             "The whisper settings apply for now but were not saved",
@@ -539,16 +625,10 @@ impl App {
                     editor.error = None;
                 }
             }
-            Msg::Server(index) => {
-                let servers = self.whisper_servers();
+            Msg::Server(address) => {
+                let offer = self.editor_offer();
                 if let Some(editor) = &mut self.whisper_editor {
-                    editor.list.server = match index {
-                        0 => String::new(),
-                        index => servers
-                            .get(index - 1)
-                            .map(|(address, _)| address.clone())
-                            .unwrap_or_default(),
-                    };
+                    editor.set_server(address, offer);
                 }
             }
             Msg::Toggle(toggle) => {
@@ -556,19 +636,13 @@ impl App {
                     editor.list.toggle = toggle;
                 }
             }
-            Msg::AddPerson(index) => {
-                let person = self
-                    .whisper_offer()
-                    .and_then(|offer| offer.people.get(index).cloned());
-                if let (Some((uid, name)), Some(editor)) = (person, &mut self.whisper_editor) {
+            Msg::AddPerson { uid, name } => {
+                if let Some(editor) = &mut self.whisper_editor {
                     editor.add(Entry::Client { uid, name });
                 }
             }
-            Msg::AddChannel(index) => {
-                let path = self
-                    .whisper_offer()
-                    .and_then(|offer| offer.channels.get(index).cloned());
-                if let (Some(path), Some(editor)) = (path, &mut self.whisper_editor) {
+            Msg::AddChannel(path) => {
+                if let Some(editor) = &mut self.whisper_editor {
                     editor.add(Entry::Channel {
                         path,
                         subchannels: false,
@@ -592,54 +666,23 @@ impl App {
                 }
             }
             Msg::GroupKind(kind) => {
-                let first = self.whisper_offer().map(|offer| {
-                    (
-                        offer.server_groups.first().map(|g| g.0),
-                        offer.channel_groups.first().map(|g| g.0),
-                    )
-                });
+                let offer = self.editor_offer();
                 if let Some(editor) = &mut self.whisper_editor {
                     editor.error = None;
-                    let group = kind.map(|kind| Group {
-                        kind,
-                        id: match (kind, first) {
-                            (GroupKind::ServerGroup, Some((Some(id), _))) => id,
-                            (GroupKind::ChannelGroup, Some((_, Some(id)))) => id,
-                            _ => 0,
-                        },
-                        scope: match &editor.list.to {
-                            Whom::Group(group) => group.scope,
-                            Whom::Listed(_) => Scope::Everywhere,
-                        },
-                    });
-                    // The people and channels are set aside, for when you come back to them.
-                    match (group, &mut editor.list.to) {
-                        (Some(group), Whom::Listed(entries)) => {
-                            editor.entries = std::mem::take(entries);
-                            editor.list.to = Whom::Group(group);
-                        }
-                        (Some(group), Whom::Group(now)) => *now = group,
-                        (None, Whom::Group(_)) => {
-                            editor.list.to = Whom::Listed(std::mem::take(&mut editor.entries));
-                        }
-                        (None, Whom::Listed(_)) => {}
+                    match kind {
+                        Some(kind) => editor.aim_at_group(kind, offer),
+                        None => editor.aim_at_people(),
                     }
                 }
             }
-            Msg::GroupId(index) => {
-                let offer = self.whisper_offer();
+            Msg::GroupId { server, id } => {
                 if let Some(editor) = &mut self.whisper_editor
                     && let Whom::Group(group) = &mut editor.list.to
-                    && let Some(offer) = offer
                 {
-                    let groups = if group.kind == GroupKind::ServerGroup {
-                        &offer.server_groups
-                    } else {
-                        &offer.channel_groups
-                    };
-                    if let Some((id, _)) = groups.get(index) {
-                        group.id = *id;
-                    }
+                    group.id = id;
+                    editor.list.server = server;
+                    editor.list.server_uid.clear();
+                    editor.error = None;
                 }
             }
             Msg::Scope(index) => {
@@ -721,19 +764,23 @@ impl App {
                 self.save_whisper(next);
             }
             Msg::ImportOpen => {
-                let mut import = Import::default();
-                for path in crate::identities::databases() {
-                    match crate::ts3_import::read_settings(&path) {
-                        Ok(found) => import.add(found),
-                        Err(error) => {
-                            tracing::info!(target: "flexspeak::whisper", %error, "TeamSpeak settings unreadable")
-                        }
-                    }
+                if !std::mem::replace(&mut self.whisper_reading, true) {
+                    return Task::Perform(Box::new(|| {
+                        crate::Message::Whisper(Msg::ImportFound(teamspeak_lists()))
+                    }));
                 }
+            }
+            Msg::ImportFound(found) => {
+                self.whisper_reading = false;
+                // You went elsewhere meanwhile.
+                let waiting = self.settings_page == Some(crate::SettingsPage::Whisper);
+                if !waiting || self.whisper_editor.is_some() {
+                    return Task::none();
+                }
+                let import = self.whisper_import.get_or_insert_with(Import::default);
+                import.add(found);
                 // With nothing found here, a file it exported is all there is to choose.
-                let nothing = import.found.is_empty();
-                self.whisper_import = Some(import);
-                if nothing {
+                if import.found.is_empty() {
                     return Task::ChooseWhisperLists;
                 }
             }
@@ -744,7 +791,7 @@ impl App {
                 for path in paths.iter().take(32) {
                     match crate::ts3_import::read_file(path) {
                         Ok(found) => import.add(found),
-                        Err(error) => import.error = Some(format!("{error:#}")),
+                        Err(error) => import.error = Some(file_words::sentence(&error)),
                     }
                 }
             }
@@ -768,15 +815,7 @@ impl App {
                     .into_iter()
                     .filter(|candidate| candidate.picked)
                 {
-                    let mut list = candidate.found.list;
-                    if !list.server.is_empty()
-                        && !self
-                            .servers
-                            .iter()
-                            .any(|server| server.address.trim().eq_ignore_ascii_case(&list.server))
-                    {
-                        list.server = String::new();
-                    }
+                    let mut list = self.imported(&candidate.found);
                     let mut keyed = next.clone();
                     keyed.lists.retain(|saved| saved.id != list.id);
                     keyed.lists.push(list.clone());
@@ -799,6 +838,63 @@ impl App {
         Task::none()
     }
 
+    /// An imported list as it is kept here. TeamSpeak's file names its server without an address.
+    /// People and channels are found on any server that has them, but a group is a number, which
+    /// every server has for another one: its list never whispers anywhere else. So it keeps the
+    /// ID of a server you aren't on and goes by its name, until you are (`place_lists`).
+    pub(crate) fn imported(&self, found: &Found) -> List {
+        let mut list = found.list.clone();
+        let Whom::Group(group) = &mut list.to else {
+            return list;
+        };
+        if !group.kind.has_id() || !list.server.is_empty() {
+            return list;
+        }
+        let (uid, name) = (found.server_uid.as_str(), found.server_name.trim());
+        let on = self.sessions.iter().find(|session| session.has_uid(uid));
+        if let Some(session) = on {
+            list.server = session.address.trim().to_owned();
+        } else if name.is_empty() {
+            // Nobody knows on which server it means which group.
+            group.id = 0;
+        } else {
+            list.server = name.to_owned();
+            list.server_uid = uid.to_owned();
+        }
+        list
+    }
+
+    /// You are on a server that lists were imported for before its address was known: they are
+    /// for that from here on.
+    pub(crate) fn place_lists(&mut self, server: hub::SessionId) {
+        let Some(session) = self.session(server).filter(|_| !self.loopback) else {
+            return;
+        };
+        let waiting = |list: &List| session.has_uid(&list.server_uid);
+        let edited = self.whisper_editor.as_ref();
+        let edited = edited.is_some_and(|editor| waiting(&editor.list));
+        if !edited && !self.whisper.lists.iter().any(waiting) {
+            return;
+        }
+        let address = session.address.trim().to_owned();
+        let mut next = self.whisper.clone();
+        for list in next.lists.iter_mut().filter(|list| waiting(list)) {
+            place(list, &address);
+        }
+        // The one being edited is a copy, which would be saved over it as it was.
+        if let Some(editor) = self.whisper_editor.as_mut().filter(|_| edited) {
+            place(&mut editor.list, &address);
+        }
+        if next != self.whisper {
+            self.save_whisper(next);
+        }
+    }
+
+    /// What the list being edited can be given.
+    fn editor_offer(&self) -> Option<Offer> {
+        self.whisper_offer(&self.whisper_editor.as_ref()?.list)
+    }
+
     /// Whispers to what was picked from a menu on the server shown, until stopped.
     fn whisper_once(&mut self, name: String, target: Target) {
         self.whisper_to(Whispering {
@@ -818,7 +914,7 @@ impl App {
         self.whisper_editor = Some(Editor {
             index,
             list,
-            entries: Vec::new(),
+            aside: None,
             error: None,
             remove_armed: false,
         });
@@ -846,7 +942,7 @@ impl App {
             && group.id == 0
         {
             if let Some(editor) = &mut self.whisper_editor {
-                editor.error = Some("Choose a group. Its server has to be connected.".into());
+                editor.error = Some("Choose a group.".into());
             }
             return;
         }
@@ -867,7 +963,78 @@ impl App {
     }
 }
 
+/// The list is for the server at `address`, which its ID was waiting for.
+fn place(list: &mut List, address: &str) {
+    address.clone_into(&mut list.server);
+    list.server_uid.clear();
+}
+
+impl Offer {
+    /// The groups a whisper of this kind can go to, by their number.
+    pub fn groups(&self, kind: GroupKind) -> &[(u64, String)] {
+        match kind {
+            GroupKind::ServerGroup => &self.server_groups,
+            GroupKind::ChannelGroup => &self.channel_groups,
+            GroupKind::ChannelCommanders | GroupKind::Everyone => &[],
+        }
+    }
+}
+
 impl Editor {
+    /// Whispers to a group from here on, of the server `offer` is from if it's one a server has.
+    fn aim_at_group(&mut self, kind: GroupKind, offer: Option<Offer>) {
+        let scope = match &self.list.to {
+            Whom::Group(now) if now.kind == kind => return,
+            Whom::Group(now) => now.scope,
+            Whom::Listed(_) => Scope::Everywhere,
+        };
+        let first = offer.as_ref().and_then(|offer| offer.groups(kind).first());
+        let group = Whom::Group(Group {
+            kind,
+            id: first.map_or(0, |(id, _)| *id),
+            scope,
+        });
+        let server = self.list.server.clone();
+        if first.is_some() {
+            self.list.server = offer.map(|offer| offer.server).unwrap_or_default();
+        }
+        if let Whom::Listed(entries) = std::mem::replace(&mut self.list.to, group) {
+            self.aside = Some((entries, server));
+        }
+    }
+
+    /// Goes back to people and channels, as they were.
+    fn aim_at_people(&mut self) {
+        if matches!(self.list.to, Whom::Listed(_)) {
+            return;
+        }
+        let mut entries = Vec::new();
+        if let Some((aside, server)) = self.aside.take() {
+            (entries, self.list.server) = (aside, server);
+        }
+        self.list.to = Whom::Listed(entries);
+    }
+
+    /// Makes the list one for this server. A group is a number, which means another one there,
+    /// unless `offer`, which its name was shown from, is that server's.
+    fn set_server(&mut self, address: String, offer: Option<Offer>) {
+        let same = |known: &str| known.trim().eq_ignore_ascii_case(&address);
+        if let Whom::Group(group) = &mut self.list.to
+            && group.kind.has_id()
+            && !same(&self.list.server)
+            && !offer.is_some_and(|offer| same(&offer.server))
+        {
+            group.id = 0;
+        }
+        if let Some((_, server)) = &mut self.aside {
+            server.clone_from(&address);
+        }
+        if !same(&self.list.server) {
+            self.list.server_uid.clear();
+        }
+        self.list.server = address;
+    }
+
     fn add(&mut self, entry: Entry) {
         let Whom::Listed(entries) = &mut self.list.to else {
             return;
@@ -901,8 +1068,34 @@ impl Import {
     }
 }
 
+/// The number of the server or channel group a list whispers to; 0 while none is chosen.
+pub(crate) fn numbered_group(list: &List) -> Option<u64> {
+    match &list.to {
+        Whom::Group(group) => group.kind.has_id().then_some(group.id),
+        Whom::Listed(_) => None,
+    }
+}
+
+/// The lists in the settings of every TeamSpeak on this computer. Waits for the disk, and up to
+/// a second for a TeamSpeak that is writing.
+fn teamspeak_lists() -> Vec<Found> {
+    let mut all = Vec::new();
+    for path in crate::identities::databases() {
+        match crate::ts3_import::read_settings(&path) {
+            Ok(found) => all.extend(found),
+            Err(error) => {
+                tracing::info!(target: "flexspeak::whisper", %error, "TeamSpeak settings unreadable")
+            }
+        }
+    }
+    all
+}
+
 /// A group whisper's target in words, with the group's name when the server has said it.
 pub(crate) fn group_title(state: &client::Snapshot, group: &Group) -> String {
+    if group.unchosen() {
+        return group.title();
+    }
     let named = |groups: &[client::Group], kind: &str| {
         groups
             .iter()

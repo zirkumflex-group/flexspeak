@@ -5,21 +5,25 @@
 //! `Tx`, and mirrors the app's text values into the fields that edit them.
 
 mod can3d;
+pub mod channel_info;
 mod charts;
 mod chat;
 mod connection;
 mod file_card;
+mod file_lists;
 mod fx;
 mod home;
 pub mod icons;
 mod log;
 pub mod lyl;
 mod members;
+mod menus;
 mod modals;
 pub mod monster;
 pub mod notices;
 mod onboarding;
 mod opening;
+mod places;
 mod rail;
 pub mod scenes;
 pub mod sections;
@@ -39,8 +43,8 @@ use tokio::sync::mpsc;
 
 use crate::{App, Message, Tab, client, shortcuts, usage};
 
-pub use chat::SHOWN as CHAT_LINES;
-pub use streams::{fullscreen_allowed, others};
+pub use chat::{SHOWN as CHAT_LINES, view as chat_view};
+pub use streams::{fullscreen_allowed, others, share_in_words};
 pub use theme::Theme;
 
 /// A [`Task::Stream`] job: interim messages go to the callback, the result is the last one.
@@ -49,6 +53,10 @@ pub type StreamJob = dyn FnOnce(&dyn Fn(Message)) -> Message + Send;
 /// What an update asks the window or a worker thread to do after it returns.
 /// How often the one-click share suggestions look for a game again.
 const QUICK_SOURCE_REFRESH: Duration = Duration::from_secs(15);
+/// How often the devices are read while a page lists them.
+pub const DEVICE_REFRESH: Duration = Duration::from_secs(2);
+/// How often your voice moves in the voice threshold's slider, as often as the meters do.
+const VOICE_REFRESH: Duration = Duration::from_millis(100);
 
 /// A list that hangs open while the pointer rests on what opens it, or on the list: the chat's
 /// grouped tabs, its To line and the title bar's connection card. Derived from when the pointer
@@ -151,7 +159,7 @@ impl HoverList {
         }
     }
 
-    /// A click opens it at once; from the keyboard it stays until it's pressed again or Escape.
+    /// A click opens it at once; from the keyboard it stays until it's pressed again.
     fn press(&mut self) {
         if self.inside() {
             self.was_open = true;
@@ -166,8 +174,18 @@ impl HoverList {
         std::mem::replace(&mut self.drawn, open) != open
     }
 
-    fn unpin(&mut self) -> bool {
-        std::mem::take(&mut self.pinned)
+    fn unpin(&mut self) {
+        self.pinned = false;
+    }
+
+    /// Closes it for Escape, if it is open. Under the pointer it stays away until that has left
+    /// and come back.
+    fn put_away(&mut self) -> bool {
+        let open = self.open(Instant::now());
+        if open {
+            self.close();
+        }
+        open
     }
 }
 
@@ -271,10 +289,7 @@ impl Task {
             match output {
                 Ok(value) => map(value),
                 // Report through the normal alert path rather than losing the request.
-                Err(error) => Message::Alert(
-                    crate::alerts::Source::Worker,
-                    format!("Could not start a background task: {error}"),
-                ),
+                Err(error) => Message::Alert(crate::alerts::Source::Worker, not_started(&error)),
             }
         }))
     }
@@ -291,6 +306,7 @@ impl Task {
 pub enum Field {
     ChannelPassword,
     PokeMessage,
+    AwayMessage,
     ModerationReason,
 }
 
@@ -385,6 +401,7 @@ pub struct UiState {
     /// The password prompt a server's refusal opens.
     pub prompt_password: TextEdit,
     pub poke_message: TextEdit,
+    pub away_message: TextEdit,
     pub moderation_reason: TextEdit,
     /// The device or source picker whose list is open.
     pub open: Option<&'static str>,
@@ -396,6 +413,8 @@ pub struct UiState {
     pub rail_menu: Option<(crate::hub::SessionId, rune::PointerPress)>,
     /// The channel a context menu is open for, and where it opened.
     pub channel_menu: Option<(u64, rune::PointerPress)>,
+    /// It shows About Channel instead of its actions.
+    pub channel_about: bool,
     /// The context menu's Move submenu is open.
     pub move_menu: bool,
     /// The member menu's Whisper submenu is open.
@@ -411,6 +430,8 @@ pub struct UiState {
     pub chat_line_menu: Option<(u64, rune::PointerPress)>,
     /// The history is scrolled back from its newest line, so new lines stay unread.
     pub chat_back: bool,
+    /// What the chat showed when that was last known (`chat::view`).
+    pub chat_view: String,
     /// Where the side-by-side bar and its tabs lie, to find tabs scrolled out of sight.
     pub chat_strip: ChatStrip,
     /// When the chat's button opened it, whose second click lands on what is under it by then.
@@ -435,8 +456,12 @@ pub struct UiState {
     pub chat_lists: [HoverList; 3],
     /// Clear History was pressed once and waits for the press that confirms it.
     pub chat_clear_armed: bool,
+    /// It couldn't clear the history the last time, which its row says.
+    pub chat_clear_failed: bool,
     /// Files are being dragged over the chat, to send there.
     pub chat_drop: bool,
+    /// The lists of files over the message box that were opened or folded by hand.
+    pub chat_files: file_lists::Picked,
     /// What one click can share, refreshed while you could go live.
     pub quick_sources: Vec<crate::streaming::publishing::ShareSource>,
     /// The game windows shared so far. The list above has a game only while its window is open
@@ -444,6 +469,13 @@ pub struct UiState {
     pub shared_games: Vec<crate::streaming::publishing::SourceKind>,
     pub quick_checking: bool,
     pub next_quick_check: Instant,
+    /// The devices are being read (`App::read_devices`), and when to do so next while a page
+    /// that lists them is on screen.
+    pub reading_devices: bool,
+    pub next_device_read: Instant,
+    /// Whether the page with the sound packs was open when TeamSpeak's were last looked for;
+    /// `None` before the first look, at launch.
+    pub sounds_listed: Option<bool>,
     /// Which group submenu is open in the member menu's Manage.
     pub groups_menu: Option<GroupsMenu>,
     pub drag: Option<MemberDrag>,
@@ -499,10 +531,15 @@ pub struct UiState {
     pub unseen: bool,
     /// Settings → Updates lists every release, not only the latest.
     pub changelog_open: bool,
-    /// The groups of sounds opened to their single sounds in Settings → Audio.
+    /// The groups of sounds opened to their single sounds in Settings → Sound.
     pub sound_groups: std::collections::BTreeSet<crate::sounds::Group>,
-    /// Settings lists everyone you marked, rather than the first few.
-    pub all_contacts: bool,
+    /// Whether More Themes in Settings stands open. Until it is pressed, it does for whoever
+    /// uses one of them.
+    pub more_themes: Option<bool>,
+    /// Statistics shows what the app itself spends its time and memory on.
+    pub app_internals: bool,
+    /// The lists in Settings > Friends that show everyone, rather than the first few.
+    pub all_contacts: std::collections::BTreeSet<crate::contacts::Standing>,
     /// Where the current press started, in window points.
     pub press_point: (f32, f32),
     /// The window position of the member row or stream last under the pointer, to place drags.
@@ -515,12 +552,18 @@ pub struct UiState {
     /// What the microphone meters show; see `App::microphone_meter` and `App::input_meter`.
     pub microphone_meter: rune::Live<f32>,
     pub input_meter: rune::Live<f32>,
+    /// Your voice as the voice gate last compared it, in dBFS, while the voice threshold is on
+    /// screen and the devices are open; and where that is in the threshold's slider: under the
+    /// handle, and past it.
+    pub voice_db: Option<f32>,
+    pub voice_meter: [rune::Live<f32>; 2],
 }
 
 impl UiState {
     /// Closes the chat's lists, wherever the pointer is.
     pub fn close_chat_lists(&mut self) {
         self.chat_lists.iter_mut().for_each(HoverList::close);
+        self.chat_files = file_lists::Picked::default();
     }
 }
 
@@ -560,18 +603,21 @@ impl Default for UiState {
             server_password: TextEdit::new("").secure(),
             prompt_password: TextEdit::new("").secure(),
             poke_message: TextEdit::new(""),
+            away_message: TextEdit::new(""),
             moderation_reason: TextEdit::new(""),
             open: None,
             member_menu: None,
             member_stats: false,
             rail_menu: None,
             channel_menu: None,
+            channel_about: false,
             move_menu: false,
             whisper_menu: false,
             manage_menu: false,
             chat_input: TextEdit::new(""),
             chat_line_menu: None,
             chat_back: false,
+            chat_view: String::new(),
             chat_strip: ChatStrip::default(),
             chat_opened: None,
             streams_unfolded: None,
@@ -586,11 +632,16 @@ impl Default for UiState {
             // The message box's list opens over what is being read, on the way into the field.
             chat_lists: [HoverList::quick(), HoverList::quick(), HoverList::default()],
             chat_clear_armed: false,
+            chat_clear_failed: false,
             chat_drop: false,
+            chat_files: file_lists::Picked::default(),
             quick_sources: Vec::new(),
             shared_games: Vec::new(),
             quick_checking: false,
             next_quick_check: Instant::now(),
+            reading_devices: false,
+            next_device_read: Instant::now(),
+            sounds_listed: None,
             groups_menu: None,
             drag: None,
             tile_drag: None,
@@ -622,10 +673,14 @@ impl Default for UiState {
             reduced_motion: false,
             microphone_meter: rune::Live::new(0.0),
             input_meter: rune::Live::new(0.0),
+            voice_db: None,
+            voice_meter: [rune::Live::new(0.0), rune::Live::new(0.0)],
             unseen: false,
             changelog_open: false,
             sound_groups: std::collections::BTreeSet::new(),
-            all_contacts: false,
+            more_themes: None,
+            app_internals: false,
+            all_contacts: Default::default(),
             user_volume: None,
             press_point: (0.0, 0.0),
             row_origin: (0.0, 0.0),
@@ -673,6 +728,9 @@ pub struct ChatStrip {
     /// The row of tabs inside it, which moves as it scrolls.
     pub content: [f32; 4],
     pub tabs: std::collections::HashMap<String, [f32; 4]>,
+    /// The open conversation's tab is kept in view: from when it comes up until the tabs are
+    /// scrolled by hand.
+    pub follows: bool,
 }
 
 impl ChatStrip {
@@ -736,8 +794,8 @@ impl App {
             .map_or(String::new(), |editor| editor.list.name.clone());
         mirror(&mut self.ui.whisper_name, &whisper_name);
         let prompt = self
-            .server_password_prompt
-            .as_ref()
+            .server_password_prompts
+            .front()
             .map_or(String::new(), |prompt| prompt.password.clone());
         mirror(&mut self.ui.prompt_password, &prompt);
         let poke = self
@@ -746,6 +804,8 @@ impl App {
             .as_ref()
             .map_or(String::new(), |draft| draft.message.clone());
         mirror(&mut self.ui.poke_message, &poke);
+        let away = self.server().away_draft.clone().unwrap_or_default();
+        mirror(&mut self.ui.away_message, &away);
         let reason = self
             .server()
             .moderation
@@ -754,6 +814,50 @@ impl App {
         mirror(&mut self.ui.moderation_reason, &reason);
         let draft = self.server().chat.draft.clone();
         mirror(&mut self.ui.chat_input, &draft);
+        let there = file_lists::Files::ALL.map(|list| list.count(self) > 0);
+        self.ui.chat_files.keep(there);
+    }
+}
+
+impl UiState {
+    /// Closes the member menu, with its Stats page and submenus.
+    pub fn close_member_menu(&mut self) {
+        self.member_menu = None;
+        self.member_stats = false;
+        self.move_menu = false;
+        self.whisper_menu = false;
+        self.manage_menu = false;
+        self.groups_menu = None;
+    }
+
+    /// Closes everything that is about people or channels of the server on screen.
+    pub fn close_people(&mut self) {
+        self.close_member_menu();
+        self.close_channel_menu();
+        self.drag = None;
+    }
+
+    pub fn close_channel_menu(&mut self) {
+        self.channel_menu = None;
+        self.channel_about = false;
+    }
+
+    /// Closes what is about somebody or a channel that is no longer in the tree. Left open, it
+    /// would come up again by itself with the next one to get that number.
+    pub fn close_absent(&mut self, state: &client::Snapshot) {
+        let members = state.channels.iter().flat_map(|channel| &channel.members);
+        let here = |id: u16| members.clone().any(|member| member.id == id);
+        if self.member_menu.is_some_and(|(id, _)| !here(id)) {
+            self.close_member_menu();
+        }
+        // The next move of the pointer picks up whoever is left.
+        if (self.drag.as_ref()).is_some_and(|drag| !drag.ids.iter().all(|id| here(*id))) {
+            self.drag = None;
+        }
+        let there = |id: u64| state.channels.iter().any(|channel| channel.id == id);
+        if self.channel_menu.is_some_and(|(id, _)| !there(id)) {
+            self.close_channel_menu();
+        }
     }
 }
 
@@ -798,8 +902,20 @@ fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
         _ => false,
     };
     let connection = connection_shown(s);
-    let chatting = matches!(message, Message::Chat(_));
-    let target = chatting.then(|| s.server().chat.target.clone());
+    // Which tab is open, and what stands around the bar of tabs: under another page, in full
+    // screen or after a search it is a new one, which starts at its first tab.
+    let conversation = |s: &App| {
+        let chat = &s.server().chat;
+        let tab = (!chat.everything).then(|| chat.target.clone());
+        let around = (
+            s.chat_options.hidden,
+            chat.searching,
+            s.tab,
+            s.ui.fullscreen.is_some(),
+        );
+        (s.active, tab, around)
+    };
+    let open = conversation(s);
     let place = (s.active, s.server().own_place());
     let finds = s.ui.finds;
     let task = s.update(message);
@@ -814,11 +930,11 @@ fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
             tx.scroll_into_view_in("channel-scroll", row);
         }
     }
-    // A conversation opened from elsewhere may have its tab scrolled out of the bar.
-    if let Some(before) = target
-        && s.server().chat.target != before
-    {
-        tx.scroll_into_view_in("chat-bar-strip", chat::tab_key(&s.server().chat.target));
+    // Its tab may be scrolled out of the bar, however the conversation came up: a poke's Reply,
+    // a notification, the chat unfolding.
+    if conversation(s) != open {
+        s.ui.chat_strip.follows = true;
+        chat::show_open_tab(s, tx);
     }
     if let Some(id) = s.ui.chat_reveal.take() {
         tx.scroll_center(format!("chat-{id}"));
@@ -840,6 +956,20 @@ fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
     sync_tray(s);
     sync_fullscreen(s, tx);
     !invisible || (!s.ui.unseen && connection != connection_shown(s))
+}
+
+/// The system has no room for another job beside the window's own.
+fn not_started(error: &std::io::Error) -> String {
+    format!(
+        "Flexspeak can't work in the background: {}.",
+        crate::file_words::why(error)
+    )
+}
+
+/// The system's own dialog for choosing a file.
+fn no_dialog(error: &rune::FileDialogError) -> String {
+    tracing::warn!(%error, "no file dialog");
+    "The dialog for choosing a file didn't open. Try again.".into()
 }
 
 /// How the connection looks outside its own card: the header's dot, and the band over a server
@@ -886,7 +1016,7 @@ fn tray_action(handle: &rune::AppHandle<App>, action: crate::tray::Action) {
         Action::Mute => Message::Mute,
         Action::Deafen => Message::Deafen,
         Action::Disconnect => Message::TrayDisconnect,
-        Action::Quit => Message::Quit,
+        Action::Quit => Message::TrayQuit,
     };
     handle.update(move |s, tx| dispatch(s, tx, message));
 }
@@ -920,7 +1050,7 @@ fn execute(s: &mut App, tx: &mut Tx, task: Task) {
                 Ok(None) => {}
                 Err(error) => {
                     if let Some(import) = &mut s.whisper_import {
-                        import.error = Some(format!("The file dialog didn't open: {error}"));
+                        import.error = Some(no_dialog(&error));
                     }
                 }
             });
@@ -937,10 +1067,7 @@ fn execute(s: &mut App, tx: &mut Tx, task: Task) {
                 Err(error) => dispatch(
                     s,
                     tx,
-                    Message::Alert(
-                        crate::alerts::Source::Chat,
-                        format!("The file picker didn't open: {error}"),
-                    ),
+                    Message::Alert(crate::alerts::Source::Chat, no_dialog(&error)),
                 ),
             });
         }
@@ -953,7 +1080,7 @@ fn execute(s: &mut App, tx: &mut Tx, task: Task) {
                 Ok(Some(paths)) => dispatch(s, tx, Message::IdentityFiles(paths)),
                 Ok(None) => {}
                 Err(error) => {
-                    s.identities.note = Some(Err(format!("The file picker didn't open: {error}")));
+                    s.identities.note = Some(Err(no_dialog(&error)));
                 }
             });
         }
@@ -971,8 +1098,7 @@ fn execute(s: &mut App, tx: &mut Tx, task: Task) {
             tx.open_file(options, move |s: &mut App, picked, tx| match picked {
                 Ok(path) => dispatch(s, tx, Message::ServerIconFile(pick, path)),
                 Err(error) => {
-                    let error = format!("The file picker didn't open: {error}");
-                    dispatch(s, tx, Message::ServerIconRead(pick, Err(error)));
+                    dispatch(s, tx, Message::ServerIconRead(pick, Err(no_dialog(&error))));
                 }
             });
         }
@@ -984,33 +1110,32 @@ fn execute(s: &mut App, tx: &mut Tx, task: Task) {
                 file_name: Some(name),
                 ..Default::default()
             };
-            tx.save_file(options, move |s: &mut App, picked, tx| match picked {
-                Ok(path) => dispatch(s, tx, Message::ChatDownloadTo(token, path)),
-                Err(error) => {
-                    dispatch(s, tx, Message::ChatDownloadTo(token, None));
-                    dispatch(
-                        s,
-                        tx,
-                        Message::Alert(
-                            crate::alerts::Source::Chat,
-                            format!("The save dialog didn't open: {error}"),
-                        ),
-                    );
-                }
+            tx.save_file(options, move |s: &mut App, picked, tx| {
+                let place = picked.map_err(|error| {
+                    tracing::warn!(%error, "no file dialog");
+                    "The dialog for saving it didn't open.".to_owned()
+                });
+                dispatch(s, tx, Message::ChatDownloadTo(token, place));
             });
         }
-        Task::OpenUrl(url) => {
-            if let Err(error) = tx.open_url(&url) {
-                tracing::info!(target: "flexspeak::ui", %error, "a link didn't open");
-            }
-        }
+        Task::OpenUrl(url) => open_link(s, &url, tx),
         Task::Reveal(path) => {
-            if let Err(error) = tx.reveal_path(&path) {
-                tracing::info!(target: "flexspeak::ui", %error, "a folder didn't open");
+            // The system says nothing of a file that has gone since.
+            let detail = if path.exists() {
+                tx.reveal_path(&path).err().map(|error| {
+                    tracing::warn!(%error, "a folder didn't open");
+                    format!("Look for {} yourself.", path.display())
+                })
+            } else {
+                Some("The file isn't there any more.".into())
+            };
+            if let Some(detail) = detail {
+                dispatch(s, tx, Message::Alert(crate::alerts::Source::Folder, detail));
             }
         }
         Task::Focus(Field::ChannelPassword) => s.ui.channel_password.focused = true,
         Task::Focus(Field::PokeMessage) => s.ui.poke_message.focused = true,
+        Task::Focus(Field::AwayMessage) => s.ui.away_message.focused = true,
         Task::Focus(Field::ModerationReason) => s.ui.moderation_reason.focused = true,
         Task::Perform(job) => {
             let handle = s.handle.clone();
@@ -1023,10 +1148,7 @@ fn execute(s: &mut App, tx: &mut Tx, task: Task) {
                     }
                 });
             if let Err(error) = spawned {
-                s.alerts.raise(
-                    crate::alerts::Source::Worker,
-                    format!("Could not start a background task: {error}"),
-                );
+                (s.alerts).raise(crate::alerts::Source::Worker, not_started(&error));
             }
         }
         Task::Stream(job) => {
@@ -1043,10 +1165,7 @@ fn execute(s: &mut App, tx: &mut Tx, task: Task) {
                     deliver(message);
                 });
             if let Err(error) = spawned {
-                s.alerts.raise(
-                    crate::alerts::Source::Worker,
-                    format!("Could not start a background task: {error}"),
-                );
+                (s.alerts).raise(crate::alerts::Source::Worker, not_started(&error));
             }
         }
         Task::Events(id, mut events) => {
@@ -1075,12 +1194,32 @@ fn execute(s: &mut App, tx: &mut Tx, task: Task) {
                     }
                 });
             if let Err(error) = spawned {
-                s.alerts.raise(
-                    crate::alerts::Source::Worker,
-                    format!("Could not receive audio worker events: {error}"),
-                );
+                (s.alerts).raise(crate::alerts::Source::Worker, not_started(&error));
             }
         }
+    }
+}
+
+/// Opens a web or mail link, or says why it didn't open. It doesn't say which link: it may come
+/// from a chat, and problems are written to the log.
+pub(super) fn open_link(s: &mut App, url: &str, tx: &mut Tx) {
+    let failed = |s: &mut App, tx: &mut Tx, error: rune::OpenUrlError| {
+        let detail = match error {
+            rune::OpenUrlError::Failed(why) => format!("The system said: {why}"),
+            rune::OpenUrlError::UnsupportedScheme(kind) => {
+                format!("Flexspeak opens web and mail links, not {kind}: links.")
+            }
+            _ => "It isn't a complete link.".into(),
+        };
+        dispatch(s, tx, Message::Alert(crate::alerts::Source::Link, detail));
+    };
+    let asked = tx.open_url_then(url, move |s: &mut App, opened, tx| {
+        if let Err(error) = opened {
+            failed(s, tx, error);
+        }
+    });
+    if let Err(error) = asked {
+        failed(s, tx, error);
     }
 }
 
@@ -1145,25 +1284,30 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if appeared {
         // The quick-share buttons are checked again at once; they weren't while it was away.
         s.ui.next_quick_check = now;
-        // It says so for as long as if you had been there.
+        // These say so for as long as if you had been there.
         if let Some(open) = &mut s.ui.mic_open {
             open.until = now + MIC_NOTICE;
+        }
+        s.alerts.seen_again(now);
+        // Minimized with nothing to take over, it kept the focus, so none comes back with it.
+        if s.window_focused {
+            dispatch(s, tx, Message::WindowFocus(true));
         }
     }
     if unseen {
         s.server().streaming.surfaces.set_unseen();
+        s.end_recording();
     }
     if now >= s.next_usage_tick {
         let connection = s.connection_status();
         let old_style = style(s);
         // Histories and time-dependent member health remain visible on these pages, and so does
-        // the countdown to a dropped server's next try.
+        // the countdown to a server's next try, on whichever of them it is.
+        let waits = |session: &crate::ServerSession| session.outage.is_some() && !session.connected;
         let ticking_view = s.tab == Tab::Statistics
             || s.server().connected
             || connection::open(s)
-            || (s.server().outage.is_some()
-                && !s.server().connected
-                && matches!(s.tab, Tab::Home | Tab::Monster))
+            || (matches!(s.tab, Tab::Home | Tab::Monster) && s.sessions.iter().any(waits))
             || s.onboarding.is_some()
             || s.settings_page.is_some()
             || s.recording.is_some();
@@ -1191,7 +1335,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             dispatch(s, tx, message);
             changed = true;
         }
-        changed |= s.watch_muted_talk(now);
+        changed |= s.watch_muted_talk(now, crate::window_place::behind_full_screen());
         changed |= ticking_view
             || connection != s.connection_status()
             || !std::rc::Rc::ptr_eq(&old_style, &style(s));
@@ -1238,8 +1382,22 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         s.ui.next_quick_check = now + QUICK_SOURCE_REFRESH;
         dispatch(s, tx, Message::RefreshQuickSources);
     }
-    // One-off failures fade on their own.
-    changed |= s.alerts.expire(now);
+    // A run that only draws shows the devices its scene gave it.
+    if now >= s.ui.next_device_read && s.devices_listed() && !unseen && !headless() {
+        s.ui.next_device_read = now + DEVICE_REFRESH;
+        dispatch(s, tx, Message::ReadDevices);
+    }
+    // TeamSpeak's sound packs are looked for at launch, and again as the page opens that lists
+    // them, by when there may be another.
+    let listed = s.settings_page == Some(crate::SettingsPage::Sound);
+    let before = s.ui.sounds_listed.replace(listed);
+    if before.is_none_or(|before| listed && !before) && !headless() && !cfg!(test) {
+        dispatch(s, tx, Message::FindSounds);
+    }
+    // One-off failures fade on their own, once somebody could have read them.
+    if !unseen {
+        changed |= s.alerts.expire(now);
+    }
     // Previews of files sent in chat wait while Files is busy, or its claims are spent.
     let jobs = s.previews.due(now);
     if !jobs.is_empty() {
@@ -1261,13 +1419,19 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if !unseen {
-        changed |= s.ui.mic_open.take_if(|open| now >= open.until).is_some();
+        if s.ui.mic_open.take_if(|open| now >= open.until).is_some() {
+            s.settle_notices();
+            changed = true;
+        }
         changed |= s.ui.muted_talk.take_if(|until| now >= *until).is_some();
     }
     for list in &mut s.ui.chat_lists {
         changed |= list.expired(now);
     }
     changed |= s.ui.connection_card.expired(now);
+    // Your voice moves in the threshold's slider while you are muted as well, when no server has
+    // anything to say of it.
+    let voice = settings::follow_voice(s).then(|| now + VOICE_REFRESH);
     let (stepped_aside, overlays_until) = streams::tick(s, now);
     changed |= stepped_aside;
     sync_fullscreen(s, tx);
@@ -1280,10 +1444,11 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let wake = [
         s.updater.next_check,
         s.updater.next_listen,
-        s.alerts.next_expiry(),
+        s.alerts.next_expiry().filter(|_| !unseen),
         toast_expiry,
         overlays_until,
         taskbar_look,
+        voice,
     ]
     .into_iter()
     .flatten()
@@ -1306,8 +1471,18 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     (changed && !unseen) || appeared
 }
 
-fn on_close(s: &mut App, tx: &mut Tx) {
+/// Alt+F4 and the taskbar's Close do what the title bar's X does. Rune is told to leave the
+/// window alone: it would take it off the screen first, with the question it may have.
+fn on_close_request(s: &mut App, tx: &mut Tx) -> rune::CloseResponse {
     dispatch(s, tx, Message::Close);
+    rune::CloseResponse::Defer
+}
+
+/// The app is about to end. Quitting has saved everything by now; Windows signing out or shutting
+/// down hasn't asked before.
+fn on_quit(s: &mut App, _: &mut Tx) {
+    s.save_rest();
+    s.previews.give_up();
 }
 
 /// Whether AltGr is held, which a key's own modifiers leave out.
@@ -1354,6 +1529,11 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         let size = step_interface_size(s.interface_size, step);
         dispatch(s, tx, Message::InterfaceSize(size));
         return true;
+    }
+    // Every other key means something to what is under the dialog for a server, which takes its
+    // own.
+    if s.server_editor.is_some() && s.settings_page.is_none() {
+        return false;
     }
     // Ctrl and a number shows the server on that place of the rail, in full screen too.
     if s.onboarding.is_none()
@@ -1402,13 +1582,13 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         dispatch(s, tx, Message::Chat(crate::chat::Action::Search(false)));
         return true;
     }
-    // Escape closes a list held open from the keyboard.
+    // Escape closes a list or the connection's card, however it was opened.
     if key.key == rune::Key::Escape
         && s.ui
             .chat_lists
             .iter_mut()
             .chain([&mut s.ui.connection_card])
-            .fold(false, |any, list| list.unpin() | any)
+            .fold(false, |any, list| list.put_away() | any)
     {
         return true;
     }
@@ -1614,7 +1794,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let k = &style.1;
     let mut layer = Vec::new();
     let content = if let Some(step) = s.onboarding {
-        onboarding::view(s, cx, &t, k, &mut layer, step)
+        onboarding::view(s, &t, k, &mut layer, step)
     } else {
         home::normal(s, cx, &t, k, &mut layer)
     };
@@ -1631,14 +1811,15 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     // Over Settings, so a problem there shows; under any dialog, whose scrim covers it too.
     let notices = notices::stack(s, &t, k);
     if s.settings_page.is_some() {
-        settings::window(s, cx, &t, k, notices, &mut layer);
+        settings::window(s, &t, k, notices, &mut layer);
         layer.push(notices::over_settings());
     } else {
         layer.extend(notices);
+        settings::server_dialog(s, &t, k, &mut layer);
     }
-    modals::build(s, &t, k, &mut layer);
-    // Over everything: a picture from chat, full size.
+    // Over everything but a dialog, which may be about closing: a picture from chat, full size.
     layer.extend(file_card::viewer(s, &t, k, reduced));
+    modals::build(s, &t, k, &mut layer);
     let base = el()
         .key("window")
         .w_full()
@@ -1679,14 +1860,10 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         })
 }
 
-/// Takes a press of a mouse button anywhere in `el` as push-to-talk's new shortcut, while that is
-/// being recorded. Only Windows tells the app about the mouse while it's in another window.
+/// Takes a press of a mouse button anywhere in `el` as the new shortcut, while one is being
+/// recorded. Only Windows tells the app about the mouse while it's in another window.
 pub(super) fn take_buttons(s: &App, el: El) -> El {
-    let recording = s
-        .key_capture
-        .as_ref()
-        .is_some_and(|capture| capture.binding == shortcuts::Binding::PushToTalk);
-    if !cfg!(windows) || !recording {
+    if !cfg!(windows) || s.key_capture.is_none() {
         return el;
     }
     el.on_button(|s: &mut App, button, tx: &mut Tx| {
@@ -1783,7 +1960,8 @@ pub fn run(launch: Launch) {
         })
         .keep_running()
         .on_key_capture(on_key_capture)
-        .on_close(on_close)
+        .on_close_request(on_close_request)
+        .on_quit(on_quit)
         .run();
 }
 
@@ -1871,8 +2049,8 @@ pub fn is_tool_flag(arg: &str) -> bool {
     )
 }
 
-/// Keep native window actions reachable in setup, Settings and modal dialogs too. They follow
-/// Windows 11's caption buttons: 46 pt wide, thin 10 pt glyphs, a soft wash on hover, and the
+/// Keep native window actions reachable in setup, Settings and modal dialogs too, where a press
+/// outside only closes what is open. They follow Windows 11's caption buttons: 46 pt wide, thin 10 pt glyphs, a soft wash on hover, and the
 /// system's red under a white glyph on Close. Maximize turns into Restore while maximized.
 #[cfg(windows)]
 fn window_controls(s: &App, t: &Theme) -> El {
@@ -1897,6 +2075,7 @@ fn window_controls(s: &App, t: &Theme) -> El {
     };
     row()
         .key("window-controls")
+        .modal_exempt(true)
         .pin(None, Some(0.0), Some(0.0), None)
         .child(
             control("window-minimize", "Minimize")

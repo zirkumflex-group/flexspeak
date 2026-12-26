@@ -6,7 +6,7 @@ Date: **2026-11-12**. The design the backend (`packages/backend`, first built as
 
 **Built:** the server (now `packages/backend`, see its README), the rules shared with the app (now `packages/api`, crate `flexspeak-api`: the crate root is the contract and wins where this document differs, the rules are its `monster` module), and the app's side: a collection server address built into the app (`FLEXSPEAK_BACKEND_URL` in `.cargo/config.toml`), sign-in by email code, a passkey made on a page the server hosts while the app waits, linking Flexspeak's own identity, the collection, the one-time upload of cans kept on the computer, the leaderboard and other people's boards.
 
-**Not built yet:** the sign-in link in the email (the code only), invites, review flags and the events table, the offline queue and "unopened" cans, removing a passkey or unlinking an identity from the page, Passkeys go through the browser on every system; the system dialogs described under Passkey are not used.
+**Not built yet:** the sign-in link in the email (the code only), invites, review flags and the events table, the offline queue and "unopened" cans, removing a passkey from the page. Passkeys go through the browser on every system; the system dialogs described under Passkey are not used.
 
 **Added since:** settings sync (`/v1/settings`), so an account is no longer only for the Monster page, and a production setup with dated backups in `packages/backend/deploy` (see `packages/backend/DEPLOY.md`).
 
@@ -221,10 +221,10 @@ The roll needs the server, so an offline add can't show a card.
 
 ## Moving existing cans
 
-On first sign-in the app uploads the local collection once.
+On first sign-in the app uploads the local collection once, and tries again as long as that fails.
 
 - **Assumed: keep their rarity.** The server stores what the app rolled and marks those cans `legacy`. Rerolling would change cards people have already seen. Cans from the scanning version were already moved into the same shape on the computer (schema 2), keeping their cards.
-- The local file stays as a cache and a backup.
+- The local file stays as a backup. Once the account has all of it, it is renamed to `monster-moved-<time>.sqlite`, so the next account to sign in there doesn't get the same cans.
 
 ## Privacy
 

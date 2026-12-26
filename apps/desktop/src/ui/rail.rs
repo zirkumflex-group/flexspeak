@@ -8,12 +8,12 @@
 use std::time::Instant;
 
 use rune::{El, PointerPress, Tx, col, el, icon, row, text};
-use rune_kit::{Kit, Menu, MenuItem, context_menu};
+use rune_kit::{Kit, Menu, MenuItem};
 
 use super::home::{INSET, SERVERS_RAIL, initials, reconnect_detail};
-use super::theme::{Theme, motion, radius, ty};
+use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{blocked_microphone, lit_dot, pulse, scroll_page, struck};
-use super::{ServersMenu, chat, dispatch, icons, send};
+use super::{ServersMenu, chat, dispatch, icons, menus, send};
 use crate::{App, Message, ServerSession, hub::SessionId};
 
 const TILE: f32 = 40.0;
@@ -109,6 +109,8 @@ enum Heard {
     Deafened,
     /// Your microphone is on, but the channel you are in doesn't let you talk.
     Silenced,
+    /// It is on, but a device is missing that your voice needs.
+    Lacking,
 }
 
 fn heard(session: &ServerSession) -> Option<Heard> {
@@ -119,6 +121,8 @@ fn heard(session: &ServerSession) -> Option<Heard> {
         Heard::Deafened
     } else if session.muted {
         Heard::Muted
+    } else if session.voiceless().is_some() {
+        Heard::Lacking
     } else if session.blocks_you() {
         Heard::Silenced
     } else {
@@ -162,6 +166,19 @@ fn mark(t: &Theme, session: &ServerSession) -> El {
         Heard::Silenced => (
             blocked_microphone(t, 16.0),
             format!("Your channel on {name} doesn't let you talk · mute"),
+            Message::MuteOn(session.id),
+        ),
+        Heard::Lacking => (
+            struck(
+                t,
+                &icons::MIC_DEACTIVATED_GLYPH,
+                &icons::MIC_DEACTIVATED_CROSS,
+                16.0,
+            ),
+            format!(
+                "{} · mute on {name}",
+                session.voiceless().unwrap_or("Nobody hears you")
+            ),
             Message::MuteOn(session.id),
         ),
     };
@@ -222,30 +239,17 @@ fn about(session: &ServerSession, place: usize, shown: bool) -> String {
             Some(Heard::Muted) => "You're muted here".to_owned(),
             Some(Heard::Deafened) => "You're deafened here".to_owned(),
             Some(Heard::Silenced) => "Your channel doesn't let you talk".to_owned(),
+            Some(Heard::Lacking) => "Nobody hears you here".to_owned(),
         });
         state.extend(talking(session));
     } else {
-        let wait = session.retry_in(Instant::now());
-        state.push(if session.reconnecting {
-            let cause = session.outage.map(|outage| outage.cause);
-            format!(
-                "Connection lost\n{}",
-                reconnect_detail(cause, wait, "reconnecting…")
-            )
-        } else {
-            super::home::connect_status(session)
-        });
+        state.extend(down(session));
     }
     lines.push(state.join(" · "));
-    let some = |count: usize, one: &str, many: &str| match count {
-        0 => None,
-        1 => Some(format!("1 {one}")),
-        count => Some(format!("{count} {many}")),
-    };
-    let mut waiting = Vec::new();
+    let mut waits = Vec::new();
     if session.streaming.sharing.active() {
         let shares = session.streaming.sharing.shares.iter();
-        waiting.push(
+        waits.push(
             match shares.map(|share| share.viewers.len()).sum::<usize>() {
                 0 => "You're live here".to_owned(),
                 count => format!("You're live here, {count} watching"),
@@ -253,40 +257,98 @@ fn about(session: &ServerSession, place: usize, shown: bool) -> String {
         );
     }
     if !shown {
-        waiting.extend(some(
-            requests(session),
-            "request to watch",
-            "requests to watch",
-        ));
-        waiting.extend(some(session.unseen_pokes as usize, "poke", "pokes"));
-        waiting.extend(some(
-            session.chat.unread_private() as usize,
-            "private message",
-            "private messages",
-        ));
-        waiting.extend(some(
-            session.unseen_mentions as usize,
-            "mention",
-            "mentions",
-        ));
+        waits.extend(waiting(session).words());
     }
-    if !waiting.is_empty() {
-        lines.push(waiting.join(" · "));
+    if !waits.is_empty() {
+        lines.push(waits.join(" · "));
     }
     lines.join("\n")
 }
 
-/// How many people wait to be let in to a stream of yours there.
-fn requests(session: &ServerSession) -> usize {
-    let shares = session.streaming.sharing.shares.iter();
-    shares.map(|share| share.requests.len()).sum()
+/// Why a server that isn't up isn't, and what is being done about it.
+pub(super) fn down(session: &ServerSession) -> Option<String> {
+    if session.connected {
+        return None;
+    }
+    if !session.reconnecting {
+        return Some(super::home::connect_status(session));
+    }
+    let cause = session.outage.map(|outage| outage.cause);
+    let wait = session.retry_in(Instant::now());
+    let detail = reconnect_detail(cause, wait, "reconnecting…");
+    Some(format!("Connection lost\n{detail}"))
 }
 
-/// What waits for you on a server off screen, over its tile's corner. Pokes and requests to
-/// watch come before messages: somebody is waiting for an answer.
+/// The mark of a server that isn't up. It pulses only during an attempt, so one that is away for
+/// hours doesn't keep the window drawing.
+pub(super) fn down_dot(t: &Theme, session: &ServerSession) -> El {
+    if session.retry_in(Instant::now()).is_some() {
+        lit_dot(t.fair)
+    } else {
+        pulse(t.fair)
+    }
+}
+
+/// What a server has waiting for you while you look at another one.
+pub(super) struct Waiting {
+    /// People who want to be let in to a stream of yours.
+    requests: u32,
+    pokes: u32,
+    private: u32,
+    mentions: u32,
+}
+
+pub(super) fn waiting(session: &ServerSession) -> Waiting {
+    let shares = session.streaming.sharing.shares.iter();
+    Waiting {
+        requests: shares.map(|share| share.requests.len() as u32).sum(),
+        pokes: session.unseen_pokes,
+        private: session.chat.unread_private(),
+        mentions: session.unseen_mentions,
+    }
+}
+
+impl Waiting {
+    /// Pokes and requests to watch: somebody is waiting for an answer.
+    fn asked(&self) -> u32 {
+        self.requests + self.pokes
+    }
+
+    /// What there is to read.
+    fn unread(&self) -> u32 {
+        self.private + self.mentions
+    }
+
+    /// The number on its badge: of those who wait for an answer, or else of what there is to
+    /// read.
+    pub(super) fn count(&self) -> u32 {
+        match self.asked() {
+            0 => self.unread(),
+            asked => asked,
+        }
+    }
+
+    /// All of it in words, if there is any.
+    pub(super) fn words(&self) -> Option<String> {
+        let all = [
+            (self.requests, "request to watch", "requests to watch"),
+            (self.pokes, "poke", "pokes"),
+            (self.private, "private message", "private messages"),
+            (self.mentions, "mention", "mentions"),
+        ];
+        let words: Vec<_> = (all.into_iter())
+            .filter(|(count, ..)| *count > 0)
+            .map(|(count, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
+            .collect();
+        (!words.is_empty()).then(|| words.join(" · "))
+    }
+}
+
+/// What waits for you on a server off screen, over its tile's corner. Those who wait for an
+/// answer come before messages.
 fn badge(t: &Theme, session: &ServerSession) -> Option<El> {
-    let asked = session.unseen_pokes + requests(session) as u32;
-    let unread = session.chat.unread_private() + session.unseen_mentions;
+    let waiting = waiting(session);
+    let (asked, unread) = (waiting.asked(), waiting.unread());
     // Held by its right edge, so two digits grow over the tile and not over the sidebar.
     let held = |mark: El| mark.pin(None, Some(-5.0), Some(-6.0), None);
     if asked > 0 {
@@ -330,13 +392,7 @@ fn entry(s: &App, t: &Theme, session: &ServerSession, place: usize) -> El {
     // The connection, or that you are live there; they hardly ever come together, and the
     // connection says more.
     let corner = if !there {
-        // It pulses only during an attempt, so a server away for hours doesn't keep the window
-        // drawing.
-        Some(if session.retry_in(Instant::now()).is_some() {
-            lit_dot(t.fair)
-        } else {
-            pulse(t.fair)
-        })
+        Some(down_dot(t, session))
     } else if session.streaming.sharing.active() && !shown {
         Some(icon(&icons::SCREEN_SHARE, 12.0).color(t.live))
     } else {
@@ -412,7 +468,7 @@ pub fn stands(s: &App) -> bool {
 
 /// Right-clicking a server in the rail, or its name in the title bar: where you are on it, how
 /// you are heard there, and leaving it.
-pub fn menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
+pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let Some((id, point)) = s.ui.rail_menu else {
         return;
     };
@@ -425,15 +481,27 @@ pub fn menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
             dispatch(s, tx, message.clone());
         })
     };
-    let mut menu = context_menu("rail-menu", el(), Some(point))
+    let k = &menus::kit(t, k);
+    let title = session.title().to_owned();
+    let mut menu = menus::at_pointer(s, "rail-menu", point, layer)
+        .label(title.clone())
         .min_width(200.0)
         .on_close(|s: &mut App| s.ui.rail_menu = None)
-        .group_label(session.title().to_owned());
+        .custom(menus::heading(t, "rail-menu-title", title))
+        .separator();
+    if session.keeps_trying() {
+        menu = menu.item(pick(
+            MenuItem::new("Try Now")
+                .key("rail-menu-try-now")
+                .lead(menus::glyph(t, &icons::ROTATE_CW)),
+            Message::Reconnect(id),
+        ));
+    }
     // Shows the server and your row in its channels, however many it has and however they are
     // folded. The channel's name may already be the answer.
     let mut find = MenuItem::new("Find Me")
         .key("rail-menu-find")
-        .icon(&icons::LOCATE)
+        .lead(menus::glyph(t, &icons::LOCATE))
         .disabled(session.own_place().is_none());
     if let Some(channel) = &session.state.current {
         find = find.description(channel.title().to_owned());
@@ -445,53 +513,68 @@ pub fn menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .item(pick(
                 MenuItem::new("Mute Microphone")
                     .key("rail-menu-mute")
-                    .icon(&icons::MIC_OFF)
+                    .lead(menus::glyph(t, &icons::MIC_OFF))
                     .checked(session.muted),
                 Message::MuteOn(id),
             ))
             .item(pick(
                 MenuItem::new("Deafen")
                     .key("rail-menu-deafen")
-                    .icon(&icons::HEADPHONE_OFF)
+                    .lead(menus::glyph(t, &icons::HEADPHONE_OFF))
                     .checked(session.deafened),
                 Message::DeafenOn(id),
             ))
             .item(pick(
                 MenuItem::new("Talk Only Here")
                     .key("rail-menu-only")
-                    .icon(&icons::MIC),
+                    .lead(menus::glyph(t, &icons::MIC)),
                 Message::TalkOnlyOn(id),
             ));
         if session.streaming.sharing.active() {
             menu = menu.item(pick(
                 MenuItem::new("Stop Sharing")
                     .key("rail-menu-stop-sharing")
-                    .icon(&icons::SCREEN_SHARE),
+                    .lead(menus::glyph(t, &icons::SCREEN_SHARE)),
                 Message::StopSharingOn(id),
             ));
         }
         menu = menu.separator();
     }
-    let address = session.address.trim();
-    let saved = s.servers.iter();
-    let saved = saved.map(|server| server.address.trim());
-    if let Some(index) = saved.into_iter().position(|saved| saved == address) {
-        menu = menu.item(pick(
-            MenuItem::new("Edit Server…")
-                .key("rail-menu-edit")
-                .icon(&icons::PENCIL),
-            Message::EditServer(index),
-        ));
+    for (item, message) in leaving(s, t, session, "rail-menu") {
+        menu = menu.item(pick(item, message));
     }
-    let menu = menu.item(pick(
-        MenuItem::new("Disconnect")
-            .key("rail-menu-disconnect")
-            .icon(&icons::DISCONNECT)
-            .danger(true)
-            .disabled(session.stopping),
-        Message::StopServer(id),
-    ));
     let _ = menu.build(k, layer);
+}
+
+/// What both menus about a server end in, this one and the one under its name: how it is set up,
+/// for a saved one, and the way out. The entries' keys start with `key`.
+pub(super) fn leaving(
+    s: &App,
+    t: &Theme,
+    session: &ServerSession,
+    key: &str,
+) -> Vec<(MenuItem, Message)> {
+    let address = session.address.trim();
+    let mut saved = s.servers.iter().map(|server| server.address.trim());
+    let edit = saved.position(|saved| saved == address).map(|index| {
+        let item = MenuItem::new("Edit Server…")
+            .key(format!("{key}-edit"))
+            .lead(menus::glyph(t, &icons::PENCIL));
+        (item, Message::EditServer(index))
+    });
+    // One that never got through has nothing to disconnect from.
+    let label = if session.connected || session.reconnecting {
+        "Disconnect"
+    } else {
+        "Stop Connecting"
+    };
+    let leave = MenuItem::new(label)
+        .key(format!("{key}-disconnect"))
+        .lead(menus::danger_glyph(t, &icons::DISCONNECT))
+        .danger(true)
+        .disabled(session.stopping);
+    let leave = (leave, Message::StopServer(session.id));
+    edit.into_iter().chain([leave]).collect()
 }
 
 /// The servers you're connected to, down the left of the window, and the way to one more.
@@ -541,4 +624,13 @@ pub(super) fn small_tile(s: &App, name: &str, address: &str, size: f32) -> El {
     face(s, name, address, size, font)
         .radius(size / 2.0)
         .a11y_hidden()
+}
+
+/// The tile of a server you are on at that size, marked as the rail marks one that isn't up.
+pub(super) fn menu_tile(s: &App, t: &Theme, session: &ServerSession) -> El {
+    let there = session.connected || session.stopping;
+    let tile = small_tile(s, session.title(), &session.address, size::LEAD);
+    el().size(size::LEAD, size::LEAD)
+        .child(tile.opacity(if there { 1.0 } else { 0.45 }))
+        .children((!there).then(|| el().absolute(11.0, 11.0).child(down_dot(t, session))))
 }

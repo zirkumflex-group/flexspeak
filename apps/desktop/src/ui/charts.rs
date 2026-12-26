@@ -77,7 +77,7 @@ fn readings(quality: usage::ConnectionUsage) -> [Reading; 4] {
             value: percent(quality.packet_loss_in),
             health: usage::Health::loss(quality.packet_loss_in),
             status: None,
-            explanation: "Server → this client. Good: below 1%; Fair: 1–5%; Poor: 5% or more.",
+            explanation: "From the server to you. Fair from 1%, poor from 5%.",
         },
         Reading {
             metric: Metric::LossOut,
@@ -86,7 +86,7 @@ fn readings(quality: usage::ConnectionUsage) -> [Reading; 4] {
             value: percent(quality.packet_loss_out),
             health: usage::Health::loss(quality.packet_loss_out),
             status: None,
-            explanation: "This client → server. Good: below 1%; Fair: 1–5%; Poor: 5% or more.",
+            explanation: "From you to the server. Fair from 1%, poor from 5%.",
         },
         Reading {
             metric: Metric::Ping,
@@ -95,7 +95,7 @@ fn readings(quality: usage::ConnectionUsage) -> [Reading; 4] {
             value: quality.ping_text(),
             health: quality.ping_health(),
             status: None,
-            explanation: "Round-trip latency ± variation. Fair: 100 ms or variation 20 ms; Poor: 200 ms or variation 50 ms.",
+            explanation: "To the server and back, ± how much it varies. Fair from 100 ms or ± 20 ms, poor from 200 ms or ± 50 ms.",
         },
         Reading {
             metric: Metric::Idle,
@@ -108,7 +108,7 @@ fn readings(quality: usage::ConnectionUsage) -> [Reading; 4] {
             status: quality
                 .idle_seconds
                 .map(|seconds| if seconds < 60 { "Active" } else { "Idle" }),
-            explanation: "Time since voice activity. Being idle is not a connection problem.",
+            explanation: "How long they have done nothing. It says nothing about the connection.",
         },
     ]
 }
@@ -118,10 +118,12 @@ const SPARK_WIDTH: f32 = 84.0;
 const SPARK_HEIGHT: f32 = 18.0;
 
 fn help(reading: &Reading, status: &str) -> String {
+    let drawn = match reading.metric {
+        Metric::Ping => "The last 60 s; the band is how much it varied",
+        _ => "The last 60 s",
+    };
     format!(
-        "{} · {status}
-{}
-Last 60 s · auto-scaled · shaded band: ping variation",
+        "{} · {status}\n{}\n{drawn}",
         reading.label, reading.explanation
     )
 }
@@ -237,6 +239,6 @@ pub fn connection(
     }
     card(t).padding(12.0).gap(8.0).child(column).child(faint(
         t,
-        "Last 60 s → · auto-scaled · shaded band: ping variation",
+        "The last 60 s. The band around the ping is how much it varied.",
     ))
 }

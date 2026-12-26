@@ -2,10 +2,11 @@
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-use rune::{Color, El, LineCap, Shape, Transition, canvas, col, el, icon, row, text};
+use rune::{El, LineCap, Shape, Transition, canvas, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use super::icons;
+use super::monster::words::day;
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{Variant, button, divider, faint, form_row, pulse};
 use crate::changelog::{self, Entry};
@@ -25,7 +26,7 @@ pub fn ring(t: &Theme, key: &str, progress: &Progress, diameter: f32, label: boo
     let point = |angle: f32| [centre + r * angle.cos(), centre + r * angle.sin()];
     let track: Vec<_> = (0..72).map(|i| point(i as f32 / 72.0 * TAU)).collect();
     let mut shape =
-        Shape::new().stroke_with(track, true, stroke, LineCap::Butt, Color::WHITE.alpha(0.10));
+        Shape::new().stroke_with(track, true, stroke, LineCap::Butt, t.text.alpha(0.12));
     let fraction = progress.fraction();
     // Without a known size, a quarter arc says "working" without claiming an amount.
     let sweep = fraction.unwrap_or(0.25);
@@ -161,6 +162,18 @@ fn notes_toggle(t: &Theme, open: bool) -> El {
         )
 }
 
+/// What Restart says it does, since it asks nothing first.
+fn what_restarting_does(s: &App) -> String {
+    let back = if s.shares_go_on() {
+        "Reopens Flexspeak, rejoins your servers and shares again what you share now"
+    } else {
+        "Reopens Flexspeak and rejoins your servers"
+    };
+    // A file on its way doesn't go on afterwards.
+    super::modals::files_on_their_way(s.cut_off(None))
+        .fold(back.to_owned(), |said, files| format!("{said}\n{files}"))
+}
+
 /// The floating notice, while there's an update to act on and it hasn't been dismissed. It keeps
 /// its size under the pointer: what's new opens with a press, on the far side of the buttons
 /// from the card's fixed edge, so the buttons stay where they are.
@@ -175,68 +188,65 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
         u.phase,
         Phase::Available | Phase::Downloading(_) | Phase::Ready
     ) && !release.notes.is_empty();
-    let (glyph, tint, title, detail) = match &u.phase {
+    let badged = |glyph, tint, title: &'static str, detail: String| {
+        let close = send(Event::Dismiss);
+        let top = super::notices::top(t, glyph, tint, title, detail, "dismiss-update", close);
+        (title, top)
+    };
+    let (title, top) = match &u.phase {
         Phase::Idle => return None,
-        Phase::Available | Phase::Downloading(_) => {
-            (&icons::DOWNLOAD, t.accent, "Update available", version)
+        Phase::Available => badged(&icons::DOWNLOAD, t.accent, "Update available", version),
+        // The ring stands where the other cards have their badge, a little larger than it.
+        Phase::Downloading(progress) => {
+            let title = "Downloading update";
+            let ring = ring(t, "update-ring", progress, 36.0, true);
+            let ring = ring.mt(-2.0).mb(-2.0).ml(-2.0).mr(-2.0);
+            let detail = format!("{} · {}", amount(progress), speed(progress));
+            let top = super::notices::heading(t, ring, title, detail).child(
+                super::notices::close_button(t, "dismiss-update", send(Event::Dismiss)),
+            );
+            (title, top)
         }
-        Phase::Ready => (&icons::ROTATE_CW, t.good, "Update ready", version),
-        Phase::Installing => (
-            &icons::ROTATE_CW,
-            t.accent,
-            "Installing update…",
-            "Flexspeak reopens in a moment.".into(),
+        Phase::Ready => badged(&icons::ROTATE_CW, t.good, "Update ready", version),
+        // Nothing can be put off any more, so there is nothing to press.
+        Phase::Installing => {
+            let title = "Installing update…";
+            let detail = "Flexspeak reopens in a moment.".to_owned();
+            let busy = super::notices::busy_badge(t);
+            (title, super::notices::heading(t, busy, title, detail))
+        }
+        Phase::Installed => badged(
+            &icons::CHECK,
+            t.good,
+            "Update installed",
+            "Flexspeak can't reopen itself. Quit it, then open it again.".into(),
         ),
-        Phase::Failed { retry, detail } => (
+        Phase::Failed { retry, detail } => badged(
             &icons::TRIANGLE_ALERT,
             t.poor,
             match retry {
-                Retry::Download => "Update download failed",
-                Retry::Install => "Update could not be installed",
+                Retry::Download => "Couldn't download the update",
+                Retry::Install => "Couldn't install the update",
             },
             shorten(detail),
         ),
     };
-    let top = super::notices::top(
-        t,
-        glyph,
-        tint,
-        title,
-        detail,
-        "dismiss-update",
-        send(Event::Dismiss),
-    );
-    let later = || {
-        button(
-            t,
-            "later",
-            "Later",
-            None,
-            Variant::Ghost,
-            send(Event::Dismiss),
-        )
-    };
     let open = has_notes && s.ui.update_notes;
-    let whats_new_toggle = || has_notes.then(|| notes_toggle(t, open));
     let in_settings = s.settings_page.is_some();
-    let actions = |primary: El| {
+    // What it offers is never the window's default button: Return in a search field, or with
+    // nothing focused, must not restart the app.
+    let actions = |action: El| {
         row()
             .key("update-actions")
             .w_full()
             .gap(size::GAP)
-            .children(whats_new_toggle())
+            .children(has_notes.then(|| notes_toggle(t, open)))
             .child(el().grow(1.0))
-            .child(later())
-            // Return in one of Settings' fields must not restart the app.
-            .child(if in_settings {
-                primary
-            } else {
-                primary.default_button()
-            })
+            .child(action)
     };
-    let footer = match &u.phase {
-        Phase::Idle => return None,
-        Phase::Available => actions(button(
+    let footer = Some(match &u.phase {
+        Phase::Idle | Phase::Installing => None,
+        Phase::Available => Some(button(
             t,
             "download-update",
             "Download",
@@ -244,27 +254,15 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
             Variant::Primary,
             send(Event::Download),
         )),
-        Phase::Downloading(progress) => row()
-            .key("update-progress")
-            .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(ring(t, "update-ring", progress, 36.0, true))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(
-                        text(amount(progress))
-                            .font(ty::NUMERIC)
-                            .color(t.text)
-                            .truncate(),
-                    )
-                    .child(text(speed(progress)).font(ty::NUMERIC).color(t.faint)),
-            )
-            .children(whats_new_toggle().map(|toggle| toggle.mr(-8.0))),
-        Phase::Ready => actions(
+        Phase::Downloading(_) => Some(button(
+            t,
+            "cancel-update",
+            "Cancel",
+            None,
+            Variant::Ghost,
+            send(Event::Cancel),
+        )),
+        Phase::Ready => Some(
             button(
                 t,
                 "restart-update",
@@ -273,20 +271,17 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
                 Variant::Primary,
                 send(Event::Restart),
             )
-            .help(if s.shares_go_on() {
-                "Reopens Flexspeak, rejoins your servers and shares again what you share now"
-            } else {
-                "Reopens Flexspeak and rejoins your servers"
-            }),
+            .help(what_restarting_does(s)),
         ),
-        Phase::Installing => row()
-            .w_full()
-            .gap(10.0)
-            .center_y()
-            .justify_end()
-            .child(pulse(t.accent))
-            .child(text("Installing…").font(ty::SMALL).color(t.muted)),
-        Phase::Failed { retry, .. } => actions(button(
+        Phase::Installed => Some(button(
+            t,
+            "quit-for-update",
+            "Quit",
+            None,
+            Variant::Primary,
+            send(Event::Quit),
+        )),
+        Phase::Failed { retry, .. } => Some(button(
             t,
             "retry-update",
             "Retry",
@@ -297,7 +292,9 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
                 Retry::Install => Event::Restart,
             }),
         )),
-    };
+    })
+    .flatten()
+    .map(actions);
     let notes = open.then(|| {
         col()
             .key("update-notes-pane")
@@ -320,9 +317,9 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
     let card = super::notices::card(t, "update-notice", title).child(top);
     // Under the title bar the card hangs from its top edge, over Settings it stands on its foot.
     Some(if in_settings {
-        card.children(notes).child(footer)
+        card.children(notes).children(footer)
     } else {
-        card.child(footer)
+        card.children(footer)
             .children(open.then(|| divider(t)))
             .children(notes)
     })
@@ -353,6 +350,9 @@ pub fn status_row(s: &App, t: &Theme) -> El {
                 format!("{next} is ready.")
             }
             Phase::Installing => format!("Installing {next}…"),
+            Phase::Installed => {
+                format!("{next} is installed. Quit Flexspeak, then open it again.")
+            }
             Phase::Failed { detail, .. } => shorten(detail),
             Phase::Idle if u.checking => "Checking for updates…".into(),
             Phase::Idle => match &u.check_error {
@@ -372,14 +372,38 @@ pub fn status_row(s: &App, t: &Theme) -> El {
             Variant::Primary,
             send(Event::Download),
         )),
-        Phase::Downloading(progress) => Some(ring(t, "settings-ring", progress, 24.0, false)),
-        Phase::Ready => Some(button(
+        Phase::Downloading(progress) => Some(
+            row()
+                .gap(size::GAP)
+                .center_y()
+                .child(ring(t, "settings-ring", progress, 24.0, false))
+                .child(button(
+                    t,
+                    "settings-cancel-download",
+                    "Cancel",
+                    None,
+                    Variant::Secondary,
+                    send(Event::Cancel),
+                )),
+        ),
+        Phase::Ready => Some(
+            button(
+                t,
+                "settings-restart",
+                "Restart",
+                Some(&icons::ROTATE_CW),
+                Variant::Primary,
+                send(Event::Restart),
+            )
+            .help(what_restarting_does(s)),
+        ),
+        Phase::Installed => Some(button(
             t,
-            "settings-restart",
-            "Restart",
-            Some(&icons::ROTATE_CW),
+            "settings-quit-for-update",
+            "Quit",
+            None,
             Variant::Primary,
-            send(Event::Restart),
+            send(Event::Quit),
         )),
         Phase::Failed { retry, .. } => Some(button(
             t,
@@ -397,15 +421,20 @@ pub fn status_row(s: &App, t: &Theme) -> El {
     if u.checking {
         controls = controls.child(pulse(t.accent));
     }
-    let can_check = u.unsupported().is_none() && !u.checking && u.phase != Phase::Installing;
-    controls = controls.child(button(
-        t,
-        "check-updates",
-        "Check Now",
-        None,
-        Variant::Secondary,
-        can_check.then_some(Message::Updater(Event::Check)),
-    ));
+    let can_check = u.unsupported().is_none()
+        && !u.checking
+        && !matches!(u.phase, Phase::Installing | Phase::Installed);
+    // While one is on its way there is nothing to look for.
+    if !matches!(u.phase, Phase::Downloading(_)) {
+        controls = controls.child(button(
+            t,
+            "check-updates",
+            "Check Now",
+            None,
+            Variant::Secondary,
+            can_check.then_some(Message::Updater(Event::Check)),
+        ));
+    }
     if let Some(action) = action {
         controls = controls.child(action);
     }
@@ -430,9 +459,17 @@ fn release(t: &Theme, entry: &Entry) -> El {
                         .color(t.text)
                         .grow(1.0),
                 )
-                .child(faint(t, entry.date)),
+                .child(faint(t, released(entry.date))),
         )
         .child(whats_new(t, &entry.notes))
+}
+
+/// The day of a release as the app writes one everywhere, from the `2026-01-31` in the changelog.
+fn released(date: &str) -> String {
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").map_or_else(
+        |_| date.to_owned(),
+        |date| day(date, chrono::Local::now().date_naive()),
+    )
 }
 
 /// The row that shows or hides every release before the latest.

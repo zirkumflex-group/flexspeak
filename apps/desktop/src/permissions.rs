@@ -19,14 +19,14 @@ impl Kind {
         match self {
             Self::Microphone => "Microphone",
             Self::Screen => "Screen sharing",
-            Self::SystemAudio => "System audio",
+            Self::SystemAudio => "Your PC's sound",
         }
     }
     pub fn detail(self) -> &'static str {
         match self {
             Self::Microphone => "For voice chat.",
             Self::Screen => "For the screen or window you share.",
-            Self::SystemAudio => "For your PC's sound in a share.",
+            Self::SystemAudio => "For your viewers to hear.",
         }
     }
 }
@@ -276,12 +276,12 @@ pub async fn request(
                 Ok(if allowed { "Screen recording access allowed." } else { "Enable Flexspeak in System Settings → Privacy & Security → Screen & System Audio Recording. macOS may ask you to restart the app." }.into())
             }
             Kind::SystemAudio => {
-                let device = output_device.ok_or_else(||anyhow::anyhow!("Choose a playback device in the Devices step or Audio settings, then request system-audio access again."))?;
+                let device = output_device.ok_or_else(||anyhow::anyhow!("Choose a playback device in Settings → Sound, then ask for your PC's sound again."))?;
                 tokio::task::spawn_blocking(move || {
                     crate::streaming::request_system_audio_access(device)
                 })
                 .await??;
-                Ok("System-audio access requested. Confirm the macOS prompt if shown; verify the audio meter when you share. Samples from this check are discarded; nothing is saved or transmitted.".into())
+                Ok("Access to your PC's sound requested. Confirm the macOS prompt if shown; verify the audio meter when you share. Samples from this check are discarded; nothing is saved or transmitted.".into())
             }
         }
     }
@@ -302,9 +302,7 @@ pub async fn request(
             Kind::Microphone => {
                 "Use the device test to check microphone access through your system audio service."
             }
-            _ => {
-                "Native screen and system-audio sharing are currently available on Mac and Windows."
-            }
+            _ => "Sharing your screen and your PC's sound works on Mac and Windows only for now.",
         }
         .into())
     }
@@ -327,7 +325,7 @@ pub fn open_settings(kind: Kind) -> Result<()> {
         let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
         anyhow::ensure!(
             open(&[url.as_str()]) || open(&["-b", "com.apple.systempreferences"]),
-            "Could not open System Settings"
+            "Couldn't open System Settings."
         );
         Ok(())
     }
@@ -338,7 +336,7 @@ pub fn open_settings(kind: Kind) -> Result<()> {
         } else {
             "ms-settings:privacy"
         };
-        anyhow::ensure!(shell_open(uri), "Could not open Windows privacy settings");
+        anyhow::ensure!(shell_open(uri), "Couldn't open Windows' privacy settings.");
         Ok(())
     }
     #[cfg(not(any(target_os = "macos", windows)))]

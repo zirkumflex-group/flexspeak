@@ -1,8 +1,9 @@
 use super::{
-    AVAILABLE, Event, MAX_CANDIDATES, MAX_WATCHES, Phase, StreamInfo, Surfaces,
+    AVAILABLE, Event, MAX_CANDIDATES, MAX_WATCHES, Phase, StreamInfo, Surfaces, THROUGH_THE_SERVER,
     protocol::{self, Input},
     rtc,
     signals::Backlog,
+    watching_the_most,
 };
 use crate::{
     alerts::Source,
@@ -25,23 +26,31 @@ use tokio::sync::mpsc;
 use tsclientlib::{ChannelId, ClientId, CommandError, Connection};
 use tsproto_packets::packets::OutCommand;
 
-/// Why watches end that need no notice: you, or the publisher, ended them, or the connection
+/// Why watches end that need no notice: you, or the streamer, ended them, or the connection
 /// went, which has its own.
-const PUBLISHER_STOPPED: &str = "The publisher stopped sharing";
-const LEFT_STREAM: &str = "You or the publisher left the stream";
+const LEFT_STREAM: &str = "You or the streamer left the stream";
 const CHANGED_CHANNELS: &str = "Stopped after changing channels";
 const LEFT_VIEW: &str = "Stopped when switching servers or leaving the server view";
 const CONNECTION_ENDED: &str = "The server connection ended";
 /// You left the server or quit, or the session failed, which has its own notice.
 pub const SESSION_ENDED: &str = "The voice session ended";
-const DECLINED: &str = "The publisher declined the viewing request";
-/// How a request to watch that was never answered ends, after who it went to.
+/// What a streamer did to end a watch, after their name.
+const STOPPED_SHARING: &str = "stopped sharing.";
+/// The window tells you of this one by itself, if they aren't back within a few seconds: most
+/// often their app only restarts for an update.
+const LEFT_CHANNEL: &str = "left your channel.";
+const DECLINED: &str = "didn't let you in.";
 const UNANSWERED: &str = "didn't answer your request.";
+
+/// What went wrong with a watch, in words for whoever watches. The log has the rest.
+const NO_ANSWER: &str = "The server didn't answer. Try again.";
+const REFUSED: &str = "The server refused it. The stream may have ended.";
+const NOT_PERMITTED: &str = "You don't have permission to watch streams here.";
+const CONNECTION_FAILED: &str = "The connection to this stream failed. Try again.";
 
 /// Whether a watch that stopped this way ended as expected, so it may end without a word.
 pub fn ended_as_expected(detail: &str) -> bool {
     [
-        PUBLISHER_STOPPED,
         LEFT_STREAM,
         CHANGED_CHANNELS,
         LEFT_VIEW,
@@ -49,16 +58,25 @@ pub fn ended_as_expected(detail: &str) -> bool {
         SESSION_ENDED,
     ]
     .contains(&detail)
+        || detail.ends_with(STOPPED_SHARING)
+        || detail.ends_with(LEFT_CHANNEL)
 }
 
-/// Whether a failed watch ended on the publisher's say: they declined the request, or let it
-/// go unanswered. Asking again by itself would only pester them.
+/// Whether a failed watch ended on the streamer's say: they didn't let you in, or let the
+/// request go unanswered. Asking again by itself would only pester them.
 pub fn publisher_said_no(detail: &str) -> bool {
-    detail == DECLINED || detail.ends_with(UNANSWERED)
+    detail.ends_with(DECLINED) || detail.ends_with(UNANSWERED)
+}
+
+/// A nickname as it may be shown.
+fn nickname(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).take(160).collect()
 }
 
 struct Watch {
     info: StreamInfo,
+    /// The streamer's nickname, kept here for when they have left and nobody has it any more.
+    name: String,
     generation: u64,
     slot: usize,
     started: Instant,
@@ -67,6 +85,16 @@ struct Watch {
     /// Our own connection candidates still to reach the publisher.
     outgoing: Backlog,
     receiver: Option<rtc::Receiver>,
+}
+
+impl Watch {
+    /// That the streamer did `what`, by name where it is known.
+    fn streamer(&self, what: &str) -> String {
+        match self.name.as_str() {
+            "" => format!("The streamer {what}"),
+            name => format!("{name} {what}"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -204,6 +232,30 @@ impl Session {
             self.stop_one(connection, generation, phase, detail);
         }
     }
+    /// Ends a watch because its streamer did `what`.
+    fn end_by_streamer(
+        &mut self,
+        connection: &mut Connection,
+        generation: u64,
+        phase: Phase,
+        what: &str,
+    ) {
+        if let Some(detail) = self.find(generation).map(|watch| watch.streamer(what)) {
+            self.stop_one(connection, generation, phase, &detail);
+        }
+    }
+    /// Ends a watch for an `error` that says nothing to whoever watches, so only the log has it.
+    fn fail(&mut self, connection: &mut Connection, generation: u64, error: &str) {
+        if let Some(watch) = self.find(generation) {
+            tracing::info!(
+                target: "flexspeak::stream",
+                publisher = watch.info.publisher,
+                error,
+                "watch ended by an error"
+            );
+        }
+        self.stop_one(connection, generation, Phase::Failed, CONNECTION_FAILED);
+    }
 
     pub fn sync(&mut self, connection: &mut Connection) {
         let Ok(state) = connection.get_state() else {
@@ -214,22 +266,17 @@ impl Session {
             .get(&state.own_client)
             .map(|client| client.channel);
         let own = state.own_client;
-        let names = state
+        let names: HashMap<u16, String> = state
             .clients
             .values()
             .filter(|client| Some(client.channel) == channel && client.id != own)
-            .map(|client| {
-                (
-                    client.id.0,
-                    client
-                        .name
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(160)
-                        .collect(),
-                )
-            })
+            .map(|client| (client.id.0, nickname(&client.name)))
             .collect();
+        for watch in &mut self.watches {
+            if let Some(name) = names.get(&watch.info.publisher) {
+                watch.name.clone_from(name);
+            }
+        }
         self.supported = state.server.version.starts_with("6.");
         self.streaming_flags
             .retain(|id, _| state.clients.contains_key(&ClientId(*id)));
@@ -241,10 +288,7 @@ impl Session {
             .map(|client| client.id.0)
             .collect();
         if channel != self.channel {
-            if self.publisher.active() {
-                self.publisher
-                    .stop(None, "Sharing stopped after changing channels");
-            }
+            self.publisher.left_channel();
             self.stop(connection, None, Phase::Stopped, CHANGED_CHANNELS);
             self.channel = channel;
             self.catalog.clear();
@@ -252,12 +296,9 @@ impl Session {
             self.members.clear();
             self.publish_catalog();
         }
-        self.stop_where(
-            connection,
-            |watch| !members.contains(&watch.info.publisher),
-            Phase::Stopped,
-            "The publisher left your channel",
-        );
+        for generation in self.matching(|watch| !members.contains(&watch.info.publisher)) {
+            self.end_by_streamer(connection, generation, Phase::Stopped, LEFT_CHANNEL);
+        }
         let previous = self.catalog.len();
         self.catalog
             .retain(|_, info| members.contains(&info.publisher));
@@ -382,34 +423,32 @@ impl Session {
 
     pub fn watch(&mut self, connection: &mut Connection, id: &str) -> Result<()> {
         self.sync(connection);
-        ensure!(
-            AVAILABLE,
-            "The native stream receiver is currently available on Mac and Windows"
-        );
-        ensure!(
-            self.supported && self.foreground(),
-            "Open your server view on a TeamSpeak 6 server"
-        );
+        ensure!(AVAILABLE, "Streams can be watched on Windows and Mac only.");
+        ensure!(self.supported, "Streams need a TeamSpeak 6 server.");
+        ensure!(self.foreground(), "Open this server to watch its streams.");
         if self.watches.iter().any(|watch| watch.info.id == id) {
             return Ok(());
         }
         let Some(slot) = (0..MAX_WATCHES).find(|slot| self.watches.iter().all(|w| w.slot != *slot))
         else {
-            anyhow::bail!("You can watch up to {MAX_WATCHES} streams at once. Stop one first.");
+            anyhow::bail!(watching_the_most());
         };
         let info = self
             .catalog
             .get(id)
             .filter(|info| self.members.contains(&info.publisher))
             .cloned()
-            .ok_or_else(|| anyhow!("This stream is no longer in your channel"))?;
-        ensure!(
-            !info.server_relayed,
-            "This proof supports peer-to-peer streams only"
-        );
+            .ok_or_else(|| anyhow!("This stream is no longer in your channel."))?;
+        ensure!(!info.server_relayed, THROUGH_THE_SERVER);
+        let name = connection
+            .get_state()
+            .ok()
+            .and_then(|state| state.clients.get(&ClientId(info.publisher)))
+            .map_or_else(String::new, |client| nickname(&client.name));
         let generation = self.surfaces.get(slot).begin();
         self.watches.push(Watch {
             info: info.clone(),
+            name,
             generation,
             slot,
             started: Instant::now(),
@@ -418,19 +457,17 @@ impl Session {
             outgoing: Backlog::default(),
             receiver: None,
         });
-        self.state(generation, Phase::Requesting, "The publisher may need to accept your request. Stream audio follows playback volume and deafen.");
+        let asked = self.find(generation).map_or_else(String::new, |watch| {
+            watch.streamer("may have to let you in")
+        });
+        self.state(generation, Phase::Requesting, asked);
         if let Err(error) = self.send(
             protocol::join(&info, false),
             Pending::Control(generation),
             Operation::StreamJoin,
         ) {
-            self.stop_one(
-                connection,
-                generation,
-                Phase::Failed,
-                "Could not request the stream",
-            );
-            return Err(error);
+            self.fail(connection, generation, &error.to_string());
+            return Ok(());
         }
         let _ = self.send(
             protocol::client_version(info.publisher),
@@ -493,7 +530,7 @@ impl Session {
             });
             // A stream the server has already ended has nothing left to leave: TeamSpeak 6
             // answers a leave for it with an error (id 0x1603).
-            if detail != PUBLISHER_STOPPED {
+            if !detail.ends_with(STOPPED_SHARING) {
                 let _ = self.send(
                     protocol::join(&watch.info, true),
                     Pending::Control(watch.generation),
@@ -547,21 +584,11 @@ impl Session {
         }
         self.was_visible = visible;
         self.publisher.tick(visible);
-        // A request to watch that the publisher's client never answered, by name.
         let unanswered = self.matching(|watch| {
             watch.receiver.is_none() && watch.started.elapsed() > Duration::from_secs(45)
         });
         for generation in unanswered {
-            let name = self.find(generation).and_then(|watch| {
-                let state = connection.get_state().ok()?;
-                let client = state.clients.get(&ClientId(watch.info.publisher))?;
-                Some(client.name.to_string())
-            });
-            let detail = match name.filter(|name| !name.is_empty()) {
-                Some(name) => format!("{name} {UNANSWERED}"),
-                None => format!("The streamer {UNANSWERED}"),
-            };
-            self.stop_one(connection, generation, Phase::Failed, &detail);
+            self.end_by_streamer(connection, generation, Phase::Failed, UNANSWERED);
         }
         let expired: Vec<_> = self
             .pending
@@ -575,22 +602,12 @@ impl Session {
             if let Pending::Candidate(generation) = kind {
                 // One that never left, as while the server asks to slow down, waits on.
                 if self.candidate_reply(generation, handle, unsent) {
-                    self.stop_one(
-                        connection,
-                        generation,
-                        Phase::Failed,
-                        "The server did not acknowledge stream signaling",
-                    );
+                    self.stop_one(connection, generation, Phase::Failed, NO_ANSWER);
                 }
             } else if let Pending::Control(generation) = kind
                 && self.find(generation).is_some()
             {
-                self.stop_one(
-                    connection,
-                    generation,
-                    Phase::Failed,
-                    "The server did not acknowledge stream signaling",
-                );
+                self.stop_one(connection, generation, Phase::Failed, NO_ANSWER);
             }
         }
         self.send_candidates();
@@ -651,12 +668,7 @@ impl Session {
             if self.candidate_reply(generation, handle, again)
                 && let Err(error) = result
             {
-                self.stop_one(
-                    connection,
-                    generation,
-                    Phase::Failed,
-                    &format!("The server rejected stream signaling: {}", error.error),
-                );
+                self.stop_one(connection, generation, Phase::Failed, refusal(error));
             }
             return true;
         }
@@ -665,7 +677,12 @@ impl Session {
                 if let Pending::Control(generation) = kind
                     && self.find(generation).is_some()
                 {
-                    self.stop_one(connection, generation, Phase::Stopped, "Viewing stopped while the server limits requests. Try Watch after the cooldown.");
+                    self.stop_one(
+                        connection,
+                        generation,
+                        Phase::Stopped,
+                        "The server asked Flexspeak to slow down. Try again in a moment.",
+                    );
                 }
                 return true;
             }
@@ -676,10 +693,7 @@ impl Session {
                 } if channel == self.channel => {
                     if error.missing_permission.is_some() {
                         self.discovery_failed = true;
-                        self.emit(Event::Notice(format!(
-                            "The server denied stream discovery: {}",
-                            error.error
-                        )));
+                        self.emit(Event::Notice(refusal(error).into()));
                     }
                     let old_len = self.catalog.len();
                     self.catalog.retain(|_, info| info.publisher != id);
@@ -689,12 +703,7 @@ impl Session {
                 }
                 Pending::Discovery { .. } => {}
                 Pending::Control(generation) if self.find(generation).is_some() => {
-                    self.stop_one(
-                        connection,
-                        generation,
-                        Phase::Failed,
-                        &format!("The server rejected stream signaling: {}", error.error),
-                    );
+                    self.stop_one(connection, generation, Phase::Failed, refusal(error));
                 }
                 Pending::Control(_) | Pending::Candidate(_) | Pending::Metadata => {}
             }
@@ -722,26 +731,16 @@ impl Session {
         };
         if let Pending::Candidate(generation) = kind {
             if self.candidate_reply(generation, ticket, false) {
-                self.stop_one(
-                    connection,
-                    generation,
-                    Phase::Failed,
-                    "The server did not acknowledge video negotiation",
-                );
+                self.stop_one(connection, generation, Phase::Failed, NO_ANSWER);
             }
         } else if let Pending::Control(generation) = kind
             && self.find(generation).is_some()
         {
-            self.stop_one(
-                connection,
-                generation,
-                Phase::Failed,
-                "The server did not acknowledge video negotiation",
-            );
+            self.stop_one(connection, generation, Phase::Failed, NO_ANSWER);
         } else if matches!(kind, Pending::Discovery { .. }) {
             self.discovery_failed = true;
             self.emit(Event::Notice(
-                "Stream discovery timed out. Refresh streams to try again.".into(),
+                "The server didn't answer, so some streams may be missing.".into(),
             ));
         }
         true
@@ -777,12 +776,14 @@ impl Session {
                             self.cancel_discovery(id);
                             self.catalog.retain(|_, info| info.publisher != id);
                             self.publish_catalog();
-                            self.stop_where(
-                                connection,
-                                |watch| watch.info.publisher == id,
-                                Phase::Stopped,
-                                PUBLISHER_STOPPED,
-                            );
+                            for generation in self.matching(|watch| watch.info.publisher == id) {
+                                self.end_by_streamer(
+                                    connection,
+                                    generation,
+                                    Phase::Stopped,
+                                    STOPPED_SHARING,
+                                );
+                            }
                         }
                     }
                 }
@@ -812,12 +813,14 @@ impl Session {
                             self.cancel_discovery(info.publisher);
                         }
                         self.publish_catalog();
-                        self.stop_where(
-                            connection,
-                            |watch| watch.info.id == *id,
-                            Phase::Stopped,
-                            PUBLISHER_STOPPED,
-                        );
+                        for generation in self.matching(|watch| watch.info.id == *id) {
+                            self.end_by_streamer(
+                                connection,
+                                generation,
+                                Phase::Stopped,
+                                STOPPED_SHARING,
+                            );
+                        }
                     }
                 }
                 "notifystreamclientleft" => {
@@ -851,7 +854,7 @@ impl Session {
                     }
                     let signal = if name == "notifyrespondjoinstreamrequest" {
                         if args.get("decision").map(String::as_str) != Some("1") {
-                            self.stop_one(connection, generation, Phase::Failed, DECLINED);
+                            self.end_by_streamer(connection, generation, Phase::Failed, DECLINED);
                             continue;
                         }
                         protocol::offer(args.get("offer").map_or("", String::as_str)).map(Some)
@@ -861,21 +864,11 @@ impl Session {
                     match signal {
                         Ok(Some(signal)) => {
                             if let Err(error) = self.media_input(generation, signal) {
-                                self.stop_one(
-                                    connection,
-                                    generation,
-                                    Phase::Failed,
-                                    &error.to_string(),
-                                );
+                                self.fail(connection, generation, &error.to_string());
                             }
                         }
                         Ok(None) => {}
-                        Err(_) => self.stop_one(
-                            connection,
-                            generation,
-                            Phase::Failed,
-                            "Invalid stream offer or connection candidate",
-                        ),
+                        Err(error) => self.fail(connection, generation, &error.to_string()),
                     }
                 }
                 _ => {}
@@ -912,11 +905,7 @@ impl Session {
                 self.surfaces.get(watch.slot).clone(),
             )?);
             watch.phase = Phase::Negotiating;
-            self.state(
-                generation,
-                Phase::Negotiating,
-                "Negotiating a receive-only media connection",
-            );
+            self.state(generation, Phase::Negotiating, "Setting up the connection");
         } else if matches!(input, Input::Candidate { .. }) {
             ensure!(
                 watch.candidates.len() < MAX_CANDIDATES,
@@ -973,22 +962,14 @@ impl Session {
                     return;
                 }
                 let packet = protocol::signal(&watch.info, &value);
-                if packet
-                    .and_then(|packet| {
-                        self.send(
-                            packet,
-                            Pending::Control(generation),
-                            Operation::StreamSignal,
-                        )
-                    })
-                    .is_err()
-                {
-                    self.stop_one(
-                        connection,
-                        generation,
-                        Phase::Failed,
-                        "Could not send video connection signaling",
-                    );
+                if let Err(error) = packet.and_then(|packet| {
+                    self.send(
+                        packet,
+                        Pending::Control(generation),
+                        Operation::StreamSignal,
+                    )
+                }) {
+                    self.fail(connection, generation, &error.to_string());
                 }
             }
             Some(rtc::Output::TransportConnected) => {
@@ -1011,7 +992,7 @@ impl Session {
                 self.state(
                     generation,
                     Phase::Negotiating,
-                    "Video transport connected; waiting for decoded frames",
+                    "Connected, waiting for the first picture",
                 );
             }
             Some(rtc::Output::Playing) => {
@@ -1022,11 +1003,7 @@ impl Session {
                 {
                     watch.phase = Phase::Receiving;
                 }
-                self.state(
-                    generation,
-                    Phase::Receiving,
-                    "Receiving stream · audio follows playback volume and deafen",
-                );
+                self.state(generation, Phase::Receiving, "");
             }
             Some(rtc::Output::Stats(mut stats)) => {
                 if let Some(data) = connection
@@ -1046,15 +1023,34 @@ impl Session {
                 });
             }
             Some(rtc::Output::Failed(error)) => {
-                self.stop_one(connection, generation, Phase::Failed, &error)
+                if [rtc::INTERRUPTED, rtc::NO_PICTURE].contains(&error.as_str()) {
+                    self.stop_one(connection, generation, Phase::Failed, &error);
+                } else {
+                    self.fail(connection, generation, &error);
+                }
             }
             None => self.stop_one(
                 connection,
                 generation,
                 Phase::Stopped,
-                "The video receiver stopped",
+                "The picture stopped. Watch again to reconnect.",
             ),
         }
+    }
+}
+
+/// Why the server refused what a watch needs, for whoever watches. Its own words go to the log.
+fn refusal(error: &CommandError) -> &'static str {
+    tracing::info!(
+        target: "flexspeak::stream",
+        error = ?error.error,
+        missing_permission = ?error.missing_permission,
+        "the server refused a request about streams"
+    );
+    if error.missing_permission.is_some() {
+        NOT_PERMITTED
+    } else {
+        REFUSED
     }
 }
 
@@ -1108,6 +1104,7 @@ mod tests {
         let generation = session.surfaces.get(0).begin();
         session.watches.push(Watch {
             info,
+            name: "Mara".into(),
             generation,
             slot: 0,
             started: Instant::now(),
@@ -1324,6 +1321,117 @@ mod tests {
             "notifyrespondjoinstreamrequest",
             "notifyrespondjoinstreamrequest id=stream-a invokerid=7 decision=0",
         );
+        assert!(session.watches.is_empty());
+    }
+
+    /// How the watches ended that did since the last look.
+    fn endings(output: &mut mpsc::Receiver<client::Event>) -> Vec<String> {
+        let mut endings = Vec::new();
+        while let Ok(event) = output.try_recv() {
+            if let client::Event::Streaming(Event::State { phase, detail, .. }) = event
+                && !phase.active()
+            {
+                endings.push(detail);
+            }
+        }
+        endings
+    }
+
+    #[test]
+    fn a_watch_its_streamer_ended_says_who_they_are() {
+        let (mut session, mut connection, mut output) = fixture();
+        let share = "notifystreaminfo id=stream-a clid=7 name=Window";
+        for (event, ending, said_no) in [
+            (
+                "notifyrespondjoinstreamrequest id=stream-a invokerid=7 decision=0",
+                "Mara didn't let you in.",
+                true,
+            ),
+            (
+                "notifystreamstopped id=stream-a",
+                "Mara stopped sharing.",
+                false,
+            ),
+            (
+                "notifyclientupdated clid=7 client_is_streaming=0",
+                "Mara stopped sharing.",
+                false,
+            ),
+        ] {
+            session.notification(&mut connection, "notifystreaminfo", share);
+            active(&mut session);
+            let name = event.split(' ').next().unwrap();
+            session.notification(&mut connection, name, event);
+            assert_eq!(endings(&mut output), [ending]);
+            assert_eq!(publisher_said_no(ending), said_no, "{ending}");
+            assert_eq!(ended_as_expected(ending), !said_no, "{ending}");
+        }
+
+        session.notification(&mut connection, "notifystreaminfo", share);
+        let generation = active(&mut session);
+        session.end_by_streamer(&mut connection, generation, Phase::Stopped, LEFT_CHANNEL);
+        let ending = endings(&mut output);
+        assert_eq!(ending, ["Mara left your channel."]);
+        assert!(ended_as_expected(&ending[0]), "the window tells it later");
+
+        // Whoever was never seen by name is still the streamer.
+        active(&mut session);
+        session.watches[0].name.clear();
+        session.watches[0].started -= Duration::from_secs(46);
+        session.tick(&mut connection);
+        assert_eq!(
+            endings(&mut output),
+            ["The streamer didn't answer your request."]
+        );
+    }
+
+    #[test]
+    fn what_ends_a_watch_is_told_without_the_words_of_the_server_or_the_video() {
+        let (mut session, mut connection, mut output) = fixture();
+        session.notification(
+            &mut connection,
+            "notifystreaminfo",
+            "notifystreaminfo id=stream-a clid=7 name=Window",
+        );
+        for (permission, ending) in [
+            (None, REFUSED),
+            (Some(tsproto_types::Permission(1)), NOT_PERMITTED),
+        ] {
+            let generation = active(&mut session);
+            let join = protocol::join(&session.watches[0].info, false);
+            let ticket = session
+                .send(join, Pending::Control(generation), Operation::StreamJoin)
+                .unwrap();
+            let refused = Err(CommandError {
+                error: tsclientlib::TsError::ClientInvalidId,
+                missing_permission: permission,
+            });
+            assert!(session.message_result(&mut connection, ticket, &refused));
+            assert_eq!(endings(&mut output), [ending]);
+        }
+        for (failure, ending) in [
+            ("The video offer could not be parsed", CONNECTION_FAILED),
+            (rtc::INTERRUPTED, rtc::INTERRUPTED),
+        ] {
+            let generation = active(&mut session);
+            let failed = Some(rtc::Output::Failed(failure.into()));
+            session.media_event(&mut connection, generation, failed);
+            assert_eq!(endings(&mut output), [ending]);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_stream_through_the_server_says_why_it_cant_be_watched() {
+        let (mut session, mut connection, _output) = fixture();
+        session.notification(
+            &mut connection,
+            "notifystreaminfo",
+            "notifystreaminfo id=stream-a clid=7 name=Window",
+        );
+        session.catalog.get_mut("stream-a").unwrap().server_relayed = true;
+        let refused = session.watch(&mut connection, "stream-a").unwrap_err();
+        assert_eq!(refused.to_string(), THROUGH_THE_SERVER);
         assert!(session.watches.is_empty());
     }
 

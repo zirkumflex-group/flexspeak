@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
@@ -96,10 +96,10 @@ impl Keybinds {
             if shortcut.is_empty() {
                 continue;
             }
-            let key =
+            let mut key =
                 Trigger::parse(shortcut).with_context(|| format!("Invalid {what} shortcut"))?;
-            if binding != Binding::PushToTalk && matches!(key, Trigger::Mouse(..)) {
-                bail!("Only push-to-talk can use a mouse button.");
+            if binding == Binding::PushToTalk {
+                key = key.or_modifier();
             }
             if keys.iter().any(|(_, other)| *other == key) {
                 bail!("Mute, deafen and push-to-talk must use different shortcuts.");
@@ -120,9 +120,6 @@ impl Keybinds {
                     format!("Invalid shortcut for “{}”", whisper.lists[index].name)
                 }
             })?;
-            if matches!(key, Trigger::Mouse(..)) {
-                bail!("Only push-to-talk can use a mouse button.");
-            }
             if let Some((other, _)) = keys.iter().find(|(_, other)| *other == key) {
                 let other = match other {
                     Binding::Mute => "mute".to_owned(),
@@ -144,7 +141,7 @@ impl Keybinds {
     }
 }
 
-/// The mouse buttons push-to-talk can use, named as in most games' settings.
+/// The mouse buttons a shortcut can be on, named as in most games' settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {
     /// The wheel.
@@ -154,7 +151,7 @@ pub enum MouseButton {
 }
 
 impl MouseButton {
-    const ALL: [Self; 3] = [Self::Middle, Self::Back, Self::Forward];
+    pub const ALL: [Self; 3] = [Self::Middle, Self::Back, Self::Forward];
 
     fn name(self) -> &'static str {
         match self {
@@ -169,13 +166,17 @@ impl MouseButton {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
     Key(HotKey),
-    /// Only for push-to-talk, and heard only on Windows. In the settings file it is written
-    /// like a key, as in `Shift+Mouse4`. Builds before it refuse a file that has one.
+    /// Heard only on Windows, by listening for it: the system has no hotkeys for it. In the
+    /// settings file it is written like a key, as in `Shift+Mouse4`. Builds before it refuse a
+    /// file that has one.
     Mouse(MouseButton, Modifiers),
+    /// Shift, Ctrl or Alt by itself, the left or the right one, as in `ControlLeft`. Only for
+    /// push-to-talk, and heard as a mouse button is.
+    Modifier(Code),
 }
 
 impl Trigger {
-    fn parse(shortcut: &str) -> Result<Self> {
+    pub fn parse(shortcut: &str) -> Result<Self> {
         let (mods, last) = shortcut
             .rsplit_once('+')
             .map_or((None, shortcut), |(mods, last)| (Some(mods), last.trim()));
@@ -194,6 +195,43 @@ impl Trigger {
             Some(mods) => format!("{mods}+A").parse::<HotKey>()?.mods,
         };
         Ok(Self::Mouse(button, mods))
+    }
+
+    /// The same for push-to-talk, which can also be Shift, Ctrl or Alt by itself.
+    fn or_modifier(self) -> Self {
+        match self {
+            Self::Key(key) if key.mods.is_empty() && keyboard::modifier(key.key).is_some() => {
+                Self::Modifier(key.key)
+            }
+            other => other,
+        }
+    }
+
+    /// What a [`GlobalHotKeyEvent`] calls it: its hotkey's own id, or one no hotkey has.
+    pub fn id(self) -> u32 {
+        match self {
+            Self::Key(key) => key.id(),
+            // Below the modifiers a hotkey's id is the number of its key, of a few hundred.
+            Self::Mouse(button, mods) => (mods.bits() << 16) | 0xff00 | button as u32,
+            Self::Modifier(key) => HotKey::new(None, key).id(),
+        }
+    }
+
+    fn mods(self) -> Modifiers {
+        match self {
+            Self::Key(key) => key.mods,
+            Self::Mouse(_, mods) => mods,
+            Self::Modifier(_) => Modifiers::empty(),
+        }
+    }
+
+    /// The same key or button with these held.
+    fn with_mods(self, mods: Modifiers) -> Self {
+        match self {
+            Self::Key(key) => Self::Key(HotKey::new(Some(mods), key.key)),
+            Self::Mouse(button, _) => Self::Mouse(button, mods),
+            Self::Modifier(_) => self,
+        }
     }
 }
 
@@ -335,8 +373,8 @@ fn shortcut(mods: rune::Mods, alt_gr: bool, key: &str) -> Recorded {
     Recorded::Shortcut(parts.join("+"))
 }
 
-/// Turns a press of a mouse button into a shortcut, for push-to-talk. The left and right ones
-/// stay what they are: they press buttons and open menus.
+/// Turns a press of a mouse button into a shortcut. The left and right ones stay what they are:
+/// they press buttons and open menus.
 pub fn record_button(button: PointerButton, mods: rune::Mods, alt_gr: bool) -> Recorded {
     let button = match button {
         PointerButton::Middle => MouseButton::Middle,
@@ -373,6 +411,76 @@ fn held(mods: rune::Mods, alt_gr: bool) -> Vec<&'static str> {
     parts
 }
 
+/// What is held while a shortcut is being recorded, before a key completes it.
+#[derive(Debug, Default)]
+pub struct Held {
+    /// Shift, Ctrl, Alt and the like, as the shortcut would name them.
+    mods: Vec<&'static str>,
+    /// The only one of them held, if nothing else was pressed meanwhile: what push-to-talk is
+    /// set to if it's let go now.
+    alone: Option<Code>,
+}
+
+impl Held {
+    /// Follows a key as the keyboard reports it. `None` leaves it to [`record`]. `lone` says
+    /// whether Shift, Ctrl or Alt by itself can be the shortcut: only letting go tells that from
+    /// the start of a combination.
+    pub fn follow(&mut self, input: &PhysicalInput, alt_gr: bool, lone: bool) -> Option<Recorded> {
+        match input {
+            PhysicalInput::Modifiers(mods) => self.mods = held(*mods, alt_gr),
+            PhysicalInput::FocusLost => {
+                *self = Self::default();
+                return None;
+            }
+            PhysicalInput::Key { repeat: true, .. } => return None,
+            PhysicalInput::Key {
+                key,
+                mods,
+                pressed: true,
+                ..
+            } => {
+                let modifier = modifier_code(*key);
+                // `mods` has the pressed one in it already, but never AltGr.
+                let named = held(*mods, false).len();
+                let single = if alt_gr {
+                    named == 0 && modifier == Some(Code::AltRight)
+                } else {
+                    named == 1
+                };
+                self.alone = modifier.filter(|_| lone && single);
+                self.mods = held(*mods, alt_gr);
+                modifier?;
+            }
+            PhysicalInput::Key { key, .. } => {
+                let modifier = modifier_code(*key)?;
+                if self.alone.take_if(|alone| *alone == modifier).is_some() {
+                    return Some(Recorded::Shortcut(keyboard::name(modifier)));
+                }
+            }
+        }
+        Some(Recorded::Ignored)
+    }
+
+    /// A key or button was pressed along with them, so none of them is the shortcut by itself.
+    pub fn used(&mut self) {
+        self.alone = None;
+    }
+
+    /// `Ctrl + …` while a key is still missing, or the one that letting go now records.
+    pub fn shown(&self) -> Option<String> {
+        if let Some(alone) = self.alone {
+            return Some(keyboard::label(&keyboard::name(alone)));
+        }
+        (!self.mods.is_empty()).then(|| format!("{} + …", self.mods.join(" + ")))
+    }
+}
+
+/// The left or right Shift, Ctrl or Alt.
+fn modifier_code(key: PhysicalKeyCode) -> Option<Code> {
+    let key = format!("{key:?}").parse::<HotKey>().ok()?.key;
+    keyboard::modifier(key).map(|_| key)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Mute,
@@ -384,12 +492,12 @@ pub enum Action {
 
 #[derive(Default)]
 struct Edges {
-    keys: Vec<(Binding, HotKey)>,
+    keys: Vec<(Binding, Trigger)>,
     down: Vec<bool>,
 }
 
 impl Edges {
-    fn bind(&mut self, keys: Vec<(Binding, HotKey)>) {
+    fn bind(&mut self, keys: Vec<(Binding, Trigger)>) {
         let down = keys
             .iter()
             .map(|(_, key)| {
@@ -403,7 +511,8 @@ impl Edges {
         self.down = down;
     }
 
-    /// The same for a key heard without its hotkey. Held since the hotkey fired, it only repeats.
+    /// The same for a key or mouse button heard without a hotkey. Held since its hotkey fired, a
+    /// key only repeats.
     #[cfg(windows)]
     fn heard(&mut self, event: GlobalHotKeyEvent) -> Option<Action> {
         let index = (self.keys.iter()).position(|(_, key)| key.id() == event.id)?;
@@ -421,7 +530,9 @@ impl Edges {
         // MOD_NOREPEAT doesn't stop those. It's still the one press.
         let held_already = || {
             let mut others = self.keys.iter().zip(&self.down);
-            others.any(|((_, other), down)| *down && other.key == key.key && *other != key)
+            others.any(|((_, other), down)| {
+                *down && *other != key && other.with_mods(key.mods()) == key
+            })
         };
         if pressed && held_already() {
             return None;
@@ -448,8 +559,9 @@ pub struct Shortcuts {
     manager: Option<GlobalHotKeyManager>,
     /// The keys asked for, each with its action; one left empty has none.
     bindings: Vec<(Binding, Trigger)>,
-    /// Those of them the system watches for us as hotkeys.
-    hotkeys: Vec<(Binding, HotKey)>,
+    /// What sets them off: keys, which the system watches for us as hotkeys, and mouse buttons,
+    /// which are only listened for.
+    watched: Vec<(Binding, Trigger)>,
     /// The hotkeys another app holds. The rest work, and these are tried again until free.
     taken: Vec<HotKey>,
     edges: Arc<Mutex<Edges>>,
@@ -458,15 +570,15 @@ pub struct Shortcuts {
     ptt: Arc<AtomicBool>,
     /// How you talk is push-to-talk, so its key matters.
     ptt_used: bool,
-    /// Listens for the push-to-talk key on Windows, and for the hotkeys while a game has those
-    /// turned off. Started the first time it's needed. Without it the push-to-talk key is a
-    /// hotkey like the others.
+    /// Listens for the push-to-talk key and for mouse buttons on Windows, and for the hotkeys
+    /// while a game has those turned off. Started the first time it's needed. Without it the
+    /// push-to-talk key is a hotkey like the others, and nothing hears mouse buttons.
     #[cfg(windows)]
     listener: Option<crate::push_to_talk::Listener>,
     /// It couldn't listen, so it isn't tried again before the next launch.
     #[cfg(windows)]
     listener_failed: bool,
-    /// What the listener tells of the hotkeys it hears.
+    /// What the listener tells of the shortcuts it hears.
     #[cfg(windows)]
     heard: crate::push_to_talk::Heard,
 }
@@ -511,7 +623,7 @@ impl Shortcuts {
             Self {
                 manager: None,
                 bindings: Vec::new(),
-                hotkeys: Vec::new(),
+                watched: Vec::new(),
                 taken: Vec::new(),
                 edges,
                 extra_modifiers: false,
@@ -555,24 +667,23 @@ impl Shortcuts {
 
     fn bind(&mut self, bindings: Vec<(Binding, Trigger)>) -> Result<()> {
         if self.manager.is_none() {
-            self.manager =
-                Some(GlobalHotKeyManager::new().context("Cannot initialize global shortcuts")?);
+            let manager = GlobalHotKeyManager::new().map_err(|error| {
+                tracing::warn!(%error, "no global shortcuts");
+                anyhow!("Global shortcuts don't work now. Restart Flexspeak to try again.")
+            })?;
+            self.manager = Some(manager);
         }
-        let next = self.hotkeys_for(&bindings);
+        let next = self.watched_for(&bindings);
         let manager = self.manager.as_ref().unwrap();
-        let held: Vec<HotKey> = self
-            .hotkeys
-            .iter()
-            .map(|(_, key)| *key)
-            .filter(|key| !self.taken.contains(key))
-            .collect();
+        let held = self.registered();
         // Release old keys first, so a key moving to another action is free to take again.
-        let wanted: Vec<HotKey> = next.iter().map(|(_, key)| *key).collect();
+        let wanted: Vec<HotKey> = hotkeys(&next).into_iter().map(|(_, key)| key).collect();
         for key in held.iter().filter(|key| !wanted.contains(key)) {
             if let Err(error) = manager.unregister(*key) {
+                tracing::warn!(%key, %error, "an old shortcut stays taken");
                 self.disable();
                 bail!(
-                    "Cannot release an old shortcut: {error}. Global shortcuts are disabled; try saving again."
+                    "An old shortcut couldn't be released, so none works now. Restart Flexspeak to try again."
                 );
             }
         }
@@ -587,7 +698,7 @@ impl Shortcuts {
         self.edges.lock().unwrap().bind(next.clone());
         self.ptt.store(false, Ordering::Release);
         self.bindings = bindings;
-        self.hotkeys = next;
+        self.watched = next;
         self.taken = taken;
         #[cfg(windows)]
         if let Err(error) = self.hear() {
@@ -595,39 +706,44 @@ impl Shortcuts {
             // Once more, with push-to-talk as a hotkey if it is a key.
             return self.bind(self.bindings.clone());
         }
-        if cfg!(windows) && self.ptt_used && self.mouse_ptt() && !self.has_ptt() {
-            bail!(
-                "Windows doesn't tell Flexspeak about mouse buttons right now. Choose a key for push-to-talk."
-            );
+        #[cfg(windows)]
+        if self.listener_failed {
+            let in_use = |binding| binding != Binding::PushToTalk || self.ptt_used;
+            for (binding, trigger) in &self.bindings {
+                match trigger {
+                    Trigger::Mouse(..) if in_use(*binding) => bail!(
+                        "Windows doesn't tell Flexspeak about mouse buttons right now. Choose a key instead."
+                    ),
+                    Trigger::Modifier(_) if in_use(*binding) => bail!(
+                        "Windows doesn't tell Flexspeak about Shift, Ctrl and Alt by themselves right now. Choose another key for push-to-talk."
+                    ),
+                    _ => {}
+                }
+            }
         }
         Ok(())
     }
 
-    /// The keys to register as hotkeys. Push-to-talk's isn't one where it can be listened for.
+    /// What sets off these shortcuts. Push-to-talk isn't among them where it is listened for.
     #[cfg(windows)]
-    fn hotkeys_for(&mut self, bindings: &[(Binding, Trigger)]) -> Vec<(Binding, HotKey)> {
+    fn watched_for(&mut self, bindings: &[(Binding, Trigger)]) -> Vec<(Binding, Trigger)> {
         use crate::push_to_talk::{Listener, Want};
-        let mut keys = self.combinations(bindings);
-        let trigger = bindings
-            .iter()
-            .find(|(binding, _)| *binding == Binding::PushToTalk)
-            .map(|(_, trigger)| *trigger);
-        let others: Vec<HotKey> = keys
+        let mut watched = self.combinations(bindings);
+        let others: Vec<Trigger> = watched
             .iter()
             .filter(|(binding, _)| *binding != Binding::PushToTalk)
-            .map(|(_, key)| *key)
+            .map(|(_, trigger)| *trigger)
             .collect();
-        let want = match trigger {
-            Some(Trigger::Key(key)) => Want::key(key, &others),
-            Some(Trigger::Mouse(button, mods)) => Some(Want::button(button, mods)),
-            None => None,
-        };
+        let want = bindings
+            .iter()
+            .find(|(binding, _)| *binding == Binding::PushToTalk)
+            .and_then(|(_, trigger)| Want::new(*trigger, &others));
         let listened = want.is_some();
         let want = want.filter(|_| self.ptt_used);
-        if self.listener_failed {
-            return keys;
-        }
-        if self.listener.is_none() && (want.is_some() || !others.is_empty()) {
+        if !self.listener_failed
+            && self.listener.is_none()
+            && (want.is_some() || !others.is_empty())
+        {
             match Listener::start(self.ptt.clone(), self.heard.clone()) {
                 Ok(listener) => self.listener = Some(listener),
                 Err(error) => self.stop_listening(&error),
@@ -638,23 +754,28 @@ impl Shortcuts {
         {
             self.stop_listening(&error);
         }
-        if listened && !self.listener_failed {
-            keys.retain(|(binding, _)| *binding != Binding::PushToTalk);
+        if self.listener_failed {
+            watched.retain(|(_, trigger)| matches!(trigger, Trigger::Key(_)));
+        } else if listened {
+            watched.retain(|(binding, _)| *binding != Binding::PushToTalk);
         }
-        keys
+        watched
     }
 
-    /// Has the listener hear the hotkeys that are ours, for games that turn hotkeys off.
+    /// Has the listener hear the mouse buttons, and the hotkeys that are ours for games that turn
+    /// hotkeys off.
     #[cfg(windows)]
     fn hear(&self) -> Result<()> {
         let Some(listener) = &self.listener else {
             return Ok(());
         };
-        let ours: Vec<HotKey> = self
-            .hotkeys
+        let taken =
+            |trigger: &Trigger| matches!(trigger, Trigger::Key(key) if self.taken.contains(key));
+        let ours: Vec<Trigger> = self
+            .watched
             .iter()
-            .map(|(_, key)| *key)
-            .filter(|key| !self.taken.contains(key))
+            .map(|(_, trigger)| *trigger)
+            .filter(|trigger| !taken(trigger))
             .collect();
         listener.hear(&ours)
     }
@@ -671,13 +792,24 @@ impl Shortcuts {
     }
 
     #[cfg(not(windows))]
-    fn hotkeys_for(&mut self, bindings: &[(Binding, Trigger)]) -> Vec<(Binding, HotKey)> {
-        self.combinations(bindings)
+    fn watched_for(&mut self, bindings: &[(Binding, Trigger)]) -> Vec<(Binding, Trigger)> {
+        let mut watched = self.combinations(bindings);
+        watched.retain(|(_, trigger)| matches!(trigger, Trigger::Key(_)));
+        watched
     }
 
-    /// The bindings that are keys, with extra modifiers as well if that is chosen.
-    fn combinations(&self, bindings: &[(Binding, Trigger)]) -> Vec<(Binding, HotKey)> {
-        let mut keys = hotkeys(bindings);
+    /// The hotkeys the system watches for us: all but those another app holds.
+    fn registered(&self) -> Vec<HotKey> {
+        hotkeys(&self.watched)
+            .into_iter()
+            .map(|(_, key)| key)
+            .filter(|key| !self.taken.contains(key))
+            .collect()
+    }
+
+    /// The bindings, with extra modifiers as well if that is chosen.
+    fn combinations(&self, bindings: &[(Binding, Trigger)]) -> Vec<(Binding, Trigger)> {
+        let mut keys = bindings.to_vec();
         if self.extra_modifiers {
             // Listened for, the push-to-talk key works with any modifiers, so those are its own.
             // While it isn't how you talk, it stands in no other shortcut's way.
@@ -722,11 +854,11 @@ impl Shortcuts {
     /// The actions whose keys another app holds. One that only misses a combination with extra
     /// modifiers works, so it isn't among them.
     pub fn taken(&self) -> Vec<Binding> {
-        self.hotkeys
-            .iter()
+        hotkeys(&self.watched)
+            .into_iter()
             .filter(|(_, key)| self.taken.contains(key))
             .filter(|(binding, key)| self.bindings.contains(&(*binding, Trigger::Key(*key))))
-            .map(|(binding, _)| *binding)
+            .map(|(binding, _)| binding)
             .collect()
     }
 
@@ -739,10 +871,8 @@ impl Shortcuts {
             let _ = listener.listen(None);
         }
         let released = self.manager.as_ref().is_none_or(|manager| {
-            self.hotkeys
-                .iter()
-                .filter(|(_, key)| !self.taken.contains(key))
-                .all(|(_, key)| manager.unregister(*key).is_ok())
+            let mut registered = self.registered().into_iter();
+            registered.all(|key| manager.unregister(key).is_ok())
         });
         if !released {
             self.disable();
@@ -751,7 +881,7 @@ impl Shortcuts {
         self.ptt.store(false, Ordering::Release);
         self.edges.lock().unwrap().bind(Vec::new());
         self.bindings.clear();
-        self.hotkeys.clear();
+        self.watched.clear();
         self.taken.clear();
     }
 
@@ -762,20 +892,14 @@ impl Shortcuts {
 
     /// Whether push-to-talk has something to hold that is heard here.
     pub fn has_ptt(&self) -> bool {
+        // Without it only keys are heard.
         #[cfg(windows)]
-        let mouse_heard = !self.listener_failed;
+        let listening = !self.listener_failed;
         #[cfg(not(windows))]
-        let mouse_heard = false;
-        self.bindings
-            .iter()
-            .any(|(binding, _)| *binding == Binding::PushToTalk)
-            && (mouse_heard || !self.mouse_ptt())
-    }
-
-    fn mouse_ptt(&self) -> bool {
-        self.bindings
-            .iter()
-            .any(|(_, trigger)| matches!(trigger, Trigger::Mouse(..)))
+        let listening = false;
+        self.bindings.iter().any(|(binding, trigger)| {
+            *binding == Binding::PushToTalk && (listening || matches!(trigger, Trigger::Key(_)))
+        })
     }
 
     fn disable(&mut self) {
@@ -786,7 +910,7 @@ impl Shortcuts {
             self.listener = None;
         }
         self.bindings.clear();
-        self.hotkeys.clear();
+        self.watched.clear();
         self.taken.clear();
         self.manager = None;
     }
@@ -798,18 +922,18 @@ fn hotkeys(bindings: &[(Binding, Trigger)]) -> Vec<(Binding, HotKey)> {
         .iter()
         .filter_map(|(binding, trigger)| match trigger {
             Trigger::Key(key) => Some((*binding, *key)),
-            Trigger::Mouse(..) => None,
+            Trigger::Mouse(..) | Trigger::Modifier(_) => None,
         })
         .collect()
 }
 
-/// The same keys, and each of them with Shift, Ctrl and Alt held along as well. A combination
-/// someone set stays with its own action, and one that could be two shortcuts' goes to the one
-/// that names more of it. The Windows and Command keys are the system's and are left out.
-fn with_extra_modifiers(keys: Vec<(Binding, HotKey)>) -> Vec<(Binding, HotKey)> {
+/// The same keys and buttons, and each of them with Shift, Ctrl and Alt held along as well. A
+/// combination someone set stays with its own action, and one that could be two shortcuts' goes to
+/// the one that names more of it. The Windows and Command keys are the system's and are left out.
+fn with_extra_modifiers(keys: Vec<(Binding, Trigger)>) -> Vec<(Binding, Trigger)> {
     const EXTRA: [Modifiers; 3] = [Modifiers::SHIFT, Modifiers::CONTROL, Modifiers::ALT];
     let mut closest = keys.clone();
-    closest.sort_by_key(|(_, key)| std::cmp::Reverse(key.mods.bits().count_ones()));
+    closest.sort_by_key(|(_, key)| std::cmp::Reverse(key.mods().bits().count_ones()));
     let mut all = keys;
     for (binding, key) in closest {
         for chosen in 1..1 << EXTRA.len() {
@@ -817,12 +941,14 @@ fn with_extra_modifiers(keys: Vec<(Binding, HotKey)>) -> Vec<(Binding, HotKey)> 
                 .iter()
                 .enumerate()
                 .filter(|(bit, _)| chosen & (1 << bit) != 0)
-                .fold(key.mods, |mods, (_, extra)| mods | *extra);
+                .fold(key.mods(), |mods, (_, extra)| mods | *extra);
             // Alt+F4 goes on closing windows.
-            if key.key == Code::F4 && (mods - key.mods).contains(Modifiers::ALT) {
+            if matches!(key, Trigger::Key(HotKey { key: Code::F4, .. }))
+                && (mods - key.mods()).contains(Modifiers::ALT)
+            {
                 continue;
             }
-            let more = HotKey::new(Some(mods), key.key);
+            let more = key.with_mods(mods);
             if !all.iter().any(|(_, other)| *other == more) {
                 all.push((binding, more));
             }
@@ -1067,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mouse_button_is_recorded_saved_and_read_back_for_push_to_talk_only() {
+    fn a_mouse_button_is_recorded_saved_and_read_back_for_every_shortcut() {
         let shift = rune::Mods {
             shift: true,
             ..rune::Mods::default()
@@ -1080,26 +1206,27 @@ mod tests {
         ] {
             let recorded = record_button(button, mods, false);
             assert_eq!(recorded, Recorded::Shortcut(shortcut.into()));
-            let keys = Keybinds {
-                push_to_talk: shortcut.into(),
-                ..Keybinds::default()
-            };
-            let read = keys.parse().unwrap();
             let expected = if mods.shift {
                 Modifiers::SHIFT
             } else {
                 Modifiers::empty()
             };
-            assert!(
-                matches!(read[2], (Binding::PushToTalk, Trigger::Mouse(_, mods)) if mods == expected)
-            );
-            assert_eq!(hotkeys(&read).len(), 2, "never registered as a hotkey");
-            let mute = Keybinds {
-                toggle_mute: shortcut.into(),
-                ..Keybinds::default()
-            };
-            let refused = mute.parse().unwrap_err().to_string();
-            assert!(refused.contains("Only push-to-talk"), "{refused}");
+            for binding in [Binding::Mute, Binding::Deafen, Binding::PushToTalk] {
+                let keys = Keybinds::default().with(binding, shortcut.into());
+                let read = keys.parse().unwrap();
+                assert!(read.iter().any(|read| matches!(
+                    read,
+                    (on, Trigger::Mouse(_, mods)) if *on == binding && *mods == expected
+                )));
+                assert_eq!(hotkeys(&read).len(), 2, "never registered as a hotkey");
+            }
+            let mut whisper = whispering_on(shortcut);
+            let read = Keybinds::default().parse_with(&whisper).unwrap();
+            let list = Binding::Whisper(WhisperKey::List(0));
+            assert!(matches!(read[3], (binding, Trigger::Mouse(..)) if binding == list));
+            // One button is one shortcut's, as one key is.
+            whisper.reply_key = shortcut.into();
+            assert!(Keybinds::default().parse_with(&whisper).is_err());
         }
         // The buttons that work the window stay out of it.
         for button in [PointerButton::Primary, PointerButton::Secondary] {
@@ -1108,6 +1235,145 @@ mod tests {
         for broken in ["Mouse1", "Mouse6", "Nonsense+Mouse4", "+Mouse4"] {
             assert!(Trigger::parse(broken).is_err(), "{broken}");
         }
+    }
+
+    /// The settings with one whisper list on this key.
+    fn whispering_on(key: &str) -> crate::whisper::Settings {
+        let mut list = crate::whisper::List::new("list".into(), "Officers".into());
+        list.key = key.into();
+        crate::whisper::Settings {
+            lists: vec![list],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mouse_buttons_have_ids_no_hotkey_has() {
+        let mut ids = Vec::new();
+        for shortcut in ["Mouse3", "Mouse4", "Mouse5", "Shift+Mouse4", "M", "Shift+M"] {
+            ids.push(trigger(shortcut).id());
+        }
+        for (at, id) in ids.iter().enumerate() {
+            assert!(!ids[..at].contains(id));
+        }
+        assert_eq!(trigger("Shift+M").id(), hotkey("Shift+M").id());
+        // Far from the number of any key.
+        assert!((Code::F35 as u32) < 0xff00);
+    }
+
+    /// Only push-to-talk is ever set to one. Written into the file for another by hand, it stays
+    /// what it was: a hotkey the system doesn't have, and no reason to refuse the file.
+    #[test]
+    fn a_modifier_by_itself_is_push_to_talks_alone() {
+        for (saved, key) in [
+            ("ControlLeft", Code::ControlLeft),
+            ("ShiftRight", Code::ShiftRight),
+            ("AltRight", Code::AltRight),
+        ] {
+            let keys = Keybinds::default().with(Binding::PushToTalk, saved.into());
+            let read = keys.parse().unwrap();
+            assert_eq!(read[2], (Binding::PushToTalk, Trigger::Modifier(key)));
+            assert_eq!(hotkeys(&read).len(), 2, "never registered as a hotkey");
+            assert_eq!(
+                with_extra_modifiers(vec![read[2]]),
+                [read[2]],
+                "it is no combination"
+            );
+            let mute = Keybinds::default().with(Binding::Mute, saved.into());
+            let read = mute.parse().unwrap();
+            assert!(matches!(read[0], (Binding::Mute, Trigger::Key(_))));
+        }
+        let with_shift = Keybinds::default().with(Binding::PushToTalk, "Shift+ControlLeft".into());
+        assert!(matches!(
+            with_shift.parse().unwrap()[2],
+            (_, Trigger::Key(_))
+        ));
+    }
+
+    fn key_input(key: PhysicalKeyCode, mods: rune::Mods, pressed: bool) -> PhysicalInput {
+        PhysicalInput::Key {
+            key,
+            mods,
+            pressed,
+            repeat: false,
+            text: None,
+            consumed_mods: rune::Mods::default(),
+        }
+    }
+
+    #[test]
+    fn a_modifier_let_go_by_itself_is_recorded_where_it_can_be_the_shortcut() {
+        use PhysicalKeyCode::*;
+        let none = rune::Mods::default();
+        let ctrl = rune::Mods { ctrl: true, ..none };
+        let ctrl_shift = rune::Mods {
+            shift: true,
+            ..ctrl
+        };
+        let mut held = Held::default();
+        let went = Some(Recorded::Ignored);
+        assert_eq!(held.shown(), None);
+        // The modifiers are news before the key is.
+        assert_eq!(
+            held.follow(&PhysicalInput::Modifiers(ctrl), false, true),
+            went
+        );
+        let down = key_input(ControlRight, ctrl, true);
+        assert_eq!(held.follow(&down, false, true), went);
+        assert_eq!(held.shown().as_deref(), Some("Right Ctrl"));
+        assert_eq!(
+            held.follow(&PhysicalInput::Modifiers(none), false, true),
+            went
+        );
+        let up = key_input(ControlRight, none, false);
+        assert_eq!(
+            held.follow(&up, false, true),
+            Some(Recorded::Shortcut("ControlRight".into()))
+        );
+        assert_eq!(held.shown(), None);
+
+        // For the other shortcuts a key is still missing.
+        assert_eq!(held.follow(&down, false, false), went);
+        assert_eq!(held.shown().as_deref(), Some("Ctrl + …"));
+        assert_eq!(held.follow(&up, false, false), went);
+
+        // Two of them are the start of a combination, whichever is let go first.
+        held.follow(&down, false, true);
+        held.follow(&key_input(ShiftLeft, ctrl_shift, true), false, true);
+        assert_eq!(held.shown().as_deref(), Some("Ctrl + Shift + …"));
+        held.follow(&key_input(ShiftLeft, ctrl, false), false, true);
+        assert_eq!(held.follow(&up, false, true), went);
+
+        // So is one with a key or a button pressed along with it, which is recorded elsewhere.
+        held.follow(&down, false, true);
+        let key = key_input(KeyM, ctrl, true);
+        assert_eq!(held.follow(&key, false, true), None, "left to `record`");
+        assert_eq!(held.follow(&up, false, true), went);
+        held.follow(&down, false, true);
+        held.used();
+        assert_eq!(held.follow(&up, false, true), went);
+        assert_eq!(held.follow(&PhysicalInput::FocusLost, false, true), None);
+        assert_eq!(held.shown(), None);
+    }
+
+    /// AltGr is one key and two modifiers, and Windows sometimes shows its Ctrl as a key as well.
+    #[cfg(windows)]
+    #[test]
+    fn alt_gr_by_itself_is_the_right_alt() {
+        use PhysicalKeyCode::*;
+        let none = rune::Mods::default();
+        let ctrl = rune::Mods { ctrl: true, ..none };
+        let mut held = Held::default();
+        held.follow(&key_input(ControlLeft, ctrl, true), false, true);
+        held.follow(&key_input(AltRight, none, true), true, true);
+        assert_eq!(held.shown().as_deref(), Some("Right Alt"));
+        held.follow(&key_input(ControlLeft, none, false), true, true);
+        assert_eq!(
+            held.follow(&key_input(AltRight, none, false), false, true),
+            Some(Recorded::Shortcut("AltRight".into()))
+        );
+        held.follow(&key_input(AltRight, none, true), true, false);
+        assert_eq!(held.shown().as_deref(), Some("Ctrl + Alt + …"));
     }
 
     #[test]
@@ -1171,16 +1437,20 @@ mod tests {
         shortcut.parse().unwrap()
     }
 
+    fn trigger(shortcut: &str) -> Trigger {
+        Trigger::parse(shortcut).unwrap()
+    }
+
     /// Keys for mute, deafen and push-to-talk, in that order.
-    fn bound(keys: &[&str]) -> Vec<(Binding, HotKey)> {
+    fn bound(keys: &[&str]) -> Vec<(Binding, Trigger)> {
         [Binding::Mute, Binding::Deafen, Binding::PushToTalk]
             .into_iter()
-            .zip(keys.iter().map(|key| hotkey(key)))
+            .zip(keys.iter().map(|key| trigger(key)))
             .collect()
     }
 
     fn event(shortcut: &str, state: HotKeyState) -> GlobalHotKeyEvent {
-        let id = hotkey(shortcut).id();
+        let id = trigger(shortcut).id();
         GlobalHotKeyEvent { id, state }
     }
 
@@ -1262,6 +1532,29 @@ mod tests {
         assert_eq!(edges.event(release("Ctrl+F10")), None);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_mouse_button_sets_off_whatever_it_is_set_to() {
+        let press = |key| event(key, HotKeyState::Pressed);
+        let release = |key| event(key, HotKeyState::Released);
+        let list = WhisperKey::List(0);
+        let mut keys = bound(&["Mouse4", "Ctrl+Mouse4"]);
+        keys.push((Binding::Whisper(list), trigger("Mouse5")));
+        let mut edges = Edges::default();
+        edges.bind(with_extra_modifiers(keys));
+        assert_eq!(edges.heard(press("Mouse4")), Some(Action::Mute));
+        assert_eq!(edges.heard(press("Mouse4")), None);
+        assert_eq!(edges.heard(release("Mouse4")), None);
+        // Shift held for something else, as extra modifiers allow.
+        assert_eq!(edges.heard(press("Shift+Mouse4")), Some(Action::Mute));
+        assert_eq!(edges.heard(release("Shift+Mouse4")), None);
+        assert_eq!(edges.heard(press("Ctrl+Mouse4")), Some(Action::Deafen));
+        assert_eq!(edges.heard(release("Ctrl+Mouse4")), None);
+        let whisper = |on| Some(Action::Whisper(list, on));
+        assert_eq!(edges.heard(press("Mouse5")), whisper(true));
+        assert_eq!(edges.heard(release("Mouse5")), whisper(false));
+    }
+
     /// The whole way from a press to the action, as Windows has it: Shift held, the key repeating
     /// as it does when held, and Shift let go first.
     #[cfg(windows)]
@@ -1328,7 +1621,7 @@ mod tests {
         // reach the window in front.
         keys.extra_modifiers = false;
         shortcuts.configure(&keys, &whisper).unwrap();
-        assert_eq!(shortcuts.hotkeys, [(Binding::Mute, hotkey("F22"))]);
+        assert_eq!(shortcuts.watched, [(Binding::Mute, trigger("F22"))]);
         press(VK_F22, false);
         press(VK_F22, true);
         assert_eq!(actions(), [Action::Mute]);
@@ -1350,7 +1643,7 @@ mod tests {
         shortcuts.extra_modifiers = true;
         let mutes = |shortcuts: &Shortcuts, key| {
             let keys = shortcuts.combinations(&bindings);
-            keys.contains(&(Binding::Mute, hotkey(key)))
+            keys.contains(&(Binding::Mute, trigger(key)))
         };
         assert!(mutes(&shortcuts, "Shift+F21"));
         shortcuts.ptt_used = true;
@@ -1364,11 +1657,8 @@ mod tests {
     fn only_the_shortcut_as_it_was_set_can_be_in_use_by_another_app() {
         let (mut shortcuts, _heard) = Shortcuts::new(Arc::default(), Arc::default());
         let set = bound(&["F8", "F9"]);
-        shortcuts.bindings = set
-            .iter()
-            .map(|(b, key)| (*b, Trigger::Key(*key)))
-            .collect();
-        shortcuts.hotkeys = with_extra_modifiers(set);
+        shortcuts.bindings = set.clone();
+        shortcuts.watched = with_extra_modifiers(set);
         shortcuts.taken = vec![hotkey("Shift+F8")];
         assert_eq!(shortcuts.taken(), []);
         shortcuts.taken.push(hotkey("F9"));
@@ -1381,7 +1671,7 @@ mod tests {
             let all = with_extra_modifiers(bound(keys));
             let found: Vec<Binding> = all
                 .iter()
-                .filter(|(_, key)| *key == hotkey(shortcut))
+                .filter(|(_, key)| *key == trigger(shortcut))
                 .map(|(binding, _)| *binding)
                 .collect();
             assert!(found.len() < 2, "{shortcut} is registered twice");

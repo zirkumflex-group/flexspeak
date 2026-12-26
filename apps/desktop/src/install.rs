@@ -12,6 +12,8 @@
 //! The Arch package and Homebrew already install system-wide and are left alone. Settings and
 //! the identity live in the per-user data directory either way, so nothing is lost.
 
+use crate::file_words;
+use crate::updater::{Stopped, still_there, unwritable};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -62,6 +64,16 @@ pub fn offer() -> Option<Offer> {
     crate::updater::Build::running()?;
     let exe = std::env::current_exe().ok()?;
     plan(std::env::consts::OS, &exe, &Places::current())
+}
+
+/// Whether this process is the installed copy on Windows, not one from Downloads or a build
+/// folder.
+pub fn is_installed() -> bool {
+    let places = Places::current();
+    cfg!(windows)
+        && crate::updater::Build::running().is_some()
+        && windows_copy(&places).is_some()
+        && std::env::current_exe().is_ok_and(|exe| plan("windows", &exe, &places).is_none())
 }
 
 /// Where Windows keeps the installed copy: `%LOCALAPPDATA%\Programs\Flexspeak\Flexspeak.exe`.
@@ -128,27 +140,22 @@ pub fn plan(os: &str, exe: &Path, places: &Places) -> Option<Offer> {
 
 /// Copies this build into place and registers it, then starts a helper that opens the
 /// installed copy once this process has exited. The running copy is left where it was.
-pub fn install(offer: &Offer) -> Result<(), String> {
+pub fn install(offer: &Offer) -> Result<(), Stopped> {
     let pid = std::process::id();
     let parent = offer
         .to
         .parent()
-        .ok_or("The install location has no parent folder.")?;
-    let denied = |error: String| {
-        format!(
-            "Cannot install to {}: {error}. Check that you can write there.",
-            parent.display()
-        )
-    };
-    fs::create_dir_all(parent).map_err(|error| denied(error.to_string()))?;
+        .ok_or_else(|| "The install location has no parent folder.".to_owned())?;
+    still_there(&offer.from, "This copy of Flexspeak")?;
+    fs::create_dir_all(parent).map_err(|error| unwritable(parent, &error))?;
     if cfg!(target_os = "macos") {
-        install_app(offer, parent).map_err(denied)?;
+        install_app(offer, parent)?;
         crate::updater::relaunch_unix(
             "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"$2\"",
             &[pid.to_string().as_ref(), offer.to.as_os_str()],
         )
     } else {
-        replace_file(&offer.from, &offer.to).map_err(denied)?;
+        replace_file(&offer.from, &offer.to)?;
         if cfg!(windows) {
             if let Err(error) = register_windows(&offer.to) {
                 tracing::warn!("Installed, but the Start menu entry is missing: {error}");
@@ -169,12 +176,13 @@ pub fn install(offer: &Offer) -> Result<(), String> {
 /// Copies `from` beside `to` and renames it over, so a failed copy leaves `to` as it was.
 fn replace_file(from: &Path, to: &Path) -> Result<(), String> {
     let incoming = to.with_extension("install");
-    fs::copy(from, &incoming).map_err(|error| error.to_string())?;
+    let folder = to.parent().unwrap_or(to);
+    fs::copy(from, &incoming).map_err(|error| unwritable(folder, &error))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&incoming, fs::Permissions::from_mode(0o755))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| unwritable(folder, &error))?;
     }
     if cfg!(windows) && to.exists() {
         // A running copy can't be overwritten on Windows, but it can be renamed aside.
@@ -182,12 +190,15 @@ fn replace_file(from: &Path, to: &Path) -> Result<(), String> {
         let _ = fs::remove_file(&old);
         if let Err(error) = fs::rename(to, &old) {
             let _ = fs::remove_file(&incoming);
-            return Err(format!("{error}. Quit the installed Flexspeak first"));
+            return Err(format!(
+                "The installed Flexspeak can't be replaced: {}. Quit it first.",
+                file_words::why(&error)
+            ));
         }
     }
     fs::rename(&incoming, to).map_err(|error| {
         let _ = fs::remove_file(&incoming);
-        error.to_string()
+        unwritable(folder, &error)
     })
 }
 
@@ -200,7 +211,7 @@ fn install_app(offer: &Offer, parent: &Path) -> Result<(), String> {
         Command::new("/usr/bin/ditto")
             .arg(&offer.from)
             .arg(&incoming),
-        "copy failed",
+        &format!("Flexspeak can't write to {}.", parent.display()),
     )?;
     // The user already opened this build; the installed copy shouldn't be translocated again.
     let _ = Command::new("/usr/bin/xattr")
@@ -214,14 +225,14 @@ fn install_app(offer: &Offer, parent: &Path) -> Result<(), String> {
     let replacing = offer.to.exists();
     if replacing && let Err(error) = fs::rename(&offer.to, &old) {
         let _ = fs::remove_dir_all(&incoming);
-        return Err(error.to_string());
+        return Err(unwritable(parent, &error));
     }
     if let Err(error) = fs::rename(&incoming, &offer.to) {
         if replacing {
             let _ = fs::rename(&old, &offer.to);
         }
         let _ = fs::remove_dir_all(&incoming);
-        return Err(error.to_string());
+        return Err(unwritable(parent, &error));
     }
     if replacing {
         let _ = fs::remove_dir_all(&old);
@@ -279,7 +290,7 @@ fn powershell(script: &str, env: &[(&str, &std::ffi::OsStr)]) -> Result<(), Stri
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    crate::updater::run(&mut command, "PowerShell failed")
+    crate::updater::run(&mut command, "PowerShell failed.")
 }
 
 /// A launcher entry for desktops that follow the XDG layout.
@@ -322,9 +333,11 @@ fn removal(exe: &Path, places: &Places) -> Option<Removal> {
 }
 
 /// Only the files Flexspeak puts there are deleted (the updater's `.new` and `.old`, the
-/// installer's `.install`), and the folder only when that leaves it empty. The cleanup gets
-/// the folder through the environment and its script as -EncodedCommand, so no path or
-/// quote can change what it runs.
+/// installer's `.install`), and the folder only when that leaves it empty. A copy still running
+/// from there, usually in the notification area, is ended first: Windows keeps the file of a
+/// running program. Its Start with Windows entry goes too, unless it opens another copy. The
+/// cleanup gets the folder through the environment and its script as -EncodedCommand, so no
+/// path or quote can change what it runs.
 pub(crate) const UNINSTALL: &str = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 Remove-Item -Path (Join-Path ([Environment]::GetFolderPath('Programs')) 'Flexspeak.lnk') -Force
@@ -332,9 +345,20 @@ Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Fle
 Remove-Item -Path 'HKCU:\Software\Classes\AppUserModelId\io.venator.flexspeak' -Recurse -Force
 Remove-Item -Path 'HKCU:\Software\Classes\flexspeak-notice' -Recurse -Force
 if ($env:FLEXSPEAK_FOLDER) {
+  $startup = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+  $entry = (Get-ItemProperty -Path $startup -Name 'Flexspeak').Flexspeak
+  if ($entry -like ('"' + [WildcardPattern]::Escape($env:FLEXSPEAK_FOLDER) + '\*')) {
+    Remove-ItemProperty -Path $startup -Name 'Flexspeak' -Force
+    Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run' -Name 'Flexspeak' -Force
+  }
   $cleanup = {
     $ErrorActionPreference = 'SilentlyContinue'
     if ($env:FLEXSPEAK_WAIT -eq '1') { Wait-Process -Id $env:FLEXSPEAK_PID }
+    $installed = Join-Path $env:FLEXSPEAK_FOLDER 'Flexspeak.exe'
+    Get-Process -Name 'Flexspeak' | Where-Object { $_.Path -eq $installed } | ForEach-Object {
+      $_.Kill()
+      [void]$_.WaitForExit(10000)
+    }
     foreach ($name in 'Flexspeak.exe', 'Flexspeak.exe.old', 'Flexspeak.exe.new', 'Flexspeak.install') {
       Remove-Item -LiteralPath (Join-Path $env:FLEXSPEAK_FOLDER $name) -Force
     }

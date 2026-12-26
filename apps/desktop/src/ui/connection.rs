@@ -89,9 +89,20 @@ pub(super) fn resources(s: &App) -> Resources {
         ),
         cpu_help: usage::cpu_detail(usage.cpu_percent),
         ram: (
-            usage::format_mib(usage.memory_bytes),
+            usage::format_memory(usage.memory_bytes),
             usage::memory_health(usage.memory_bytes),
         ),
+    }
+}
+
+/// The reading as a screen reader says it: the word for the connection and its figure, once
+/// where they are the same.
+fn spoken(status: &Status) -> String {
+    match status.glance.as_str() {
+        "—" => "Connection: no reading yet".to_owned(),
+        glance if glance != status.label => format!("Connection {}, {glance}", status.label),
+        glance if glance.starts_with("Connection") => glance.to_owned(),
+        glance => format!("Connection: {glance}"),
     }
 }
 
@@ -104,7 +115,7 @@ pub fn reading(s: &App, t: &Theme) -> El {
     row()
         .key(KEY)
         .role("button")
-        .label(format!("Connection {}, {}", status.label, status.glance))
+        .label(spoken(&status))
         .expanded(opened)
         .h(size::CONTROL)
         .px(9.0)

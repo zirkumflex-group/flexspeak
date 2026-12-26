@@ -9,7 +9,7 @@ use rune_kit::{Dialog, Kit};
 use super::super::can3d::{HOVERED, SHOWCASE};
 use super::super::icons;
 use super::super::theme::{Theme, radius, rgb, size, ty};
-use super::super::widgets::{Variant, button, choice_with_help, icon_button, muted};
+use super::super::widgets::{Variant, button, choice_of, icon_button, muted};
 use super::cards::{
     CARD_RATIO, CORNER, LARGE_CARD, SMALL_CARD, cabinet, card, card_label, dot, hovering, pressable,
 };
@@ -57,6 +57,9 @@ impl Viewing {
 const TILE: f32 = SMALL_CARD + TILE_PAD * 2.0;
 const TILE_PAD: f32 = 3.0;
 const TILE_GAP: f32 = 12.0;
+/// With less room than this the two choices over the cards go without their icons, which has
+/// them share a line still.
+const ICONS: f32 = 530.0;
 
 /// Cards that are alike: one flavour at one rarity.
 pub struct Stack<'a> {
@@ -148,16 +151,21 @@ pub fn collection(
     let only = page.rarity;
     let stacks = stacks(cans, only, page.order, page.every);
     let among: Rc<[String]> = stacks.iter().map(|stack| stack.top.identity()).collect();
+    // On a line of its own what comes second starts at the left too.
     let controls = row()
         .key("monster-sorting")
         .w_full()
         .gap(12.0)
         .center_y()
+        .justify_between()
         .flex_wrap()
-        .child(rarities(t, cans, only))
-        .child(el().grow(1.0))
-        .child(order_choice(t, page.order))
-        .child(every_choice(t, page.every));
+        .child(rarities(t, cans, only).shrink().min_w(0.0))
+        .child(
+            row()
+                .gap(12.0)
+                .child(order_choice(t, page.order, room >= ICONS))
+                .child(every_choice(t, page.every, room >= ICONS)),
+        );
     let shown = s.monster.shown;
     let tiles = tiles(s, t, &stacks, &among, whose, shown, reduced);
     section
@@ -248,52 +256,50 @@ fn odds(rarity: Rarity) -> String {
     format!("{}%", rarity.permille() as f32 / 10.0)
 }
 
-fn order_choice(t: &Theme, order: Order) -> El {
-    choice_with_help(
+fn order_choice(t: &Theme, order: Order, icons: bool) -> El {
+    let option = |glyph, name: &str, help, order| {
+        let message = Message::MonsterLook(Look::Order(order));
+        (icons.then_some(glyph), name.to_owned(), help, message)
+    };
+    choice_of(
         t,
         "monster-order",
         "Sort cards by",
         vec![
-            (
-                &icons::CLOCK,
-                "Newest",
-                "",
-                Message::MonsterLook(Look::Order(Order::Newest)),
-            ),
-            (
-                &icons::SPARKLES,
-                "Rarest",
-                "",
-                Message::MonsterLook(Look::Order(Order::Rarest)),
-            ),
-            (
+            option(&icons::CLOCK, "Newest", "", Order::Newest),
+            option(&icons::SPARKLES, "Rarest", "", Order::Rarest),
+            option(
                 &icons::CAN,
                 "Flavour",
                 "The flavours drunk most first",
-                Message::MonsterLook(Look::Order(Order::Flavour)),
+                Order::Flavour,
             ),
         ],
         Order::ALL.iter().position(|one| *one == order),
     )
 }
 
-fn every_choice(t: &Theme, every: bool) -> El {
-    choice_with_help(
+fn every_choice(t: &Theme, every: bool, icons: bool) -> El {
+    let option = |glyph, name: &str, help, every| {
+        let message = Message::MonsterLook(Look::Every(every));
+        (icons.then_some(glyph), name.to_owned(), help, message)
+    };
+    choice_of(
         t,
         "monster-every",
         "Cards that are alike",
         vec![
-            (
+            option(
                 &icons::COPY,
                 "Stacked",
                 "Cards that are alike lie on one another",
-                Message::MonsterLook(Look::Every(false)),
+                false,
             ),
-            (
+            option(
                 &icons::LAYOUT_GRID,
                 "Every Can",
                 "A card for each can",
-                Message::MonsterLook(Look::Every(true)),
+                true,
             ),
         ],
         Some(usize::from(every)),
@@ -546,13 +552,13 @@ pub fn viewer(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let steps = row()
         .gap(size::GAP)
         .center_y()
-        .child(step(t, "viewer-back", "Previous Card", true))
+        .child(step(t, "viewer-back", "Previous card", true))
         .child(
             text(format!("{} of {count}", viewing.at + 1))
                 .font(ty::NUMERIC)
                 .color(t.muted),
         )
-        .child(step(t, "viewer-on", "Next Card", false));
+        .child(step(t, "viewer-on", "Next card", false));
     let body = row()
         .w_full()
         .px(16.0)

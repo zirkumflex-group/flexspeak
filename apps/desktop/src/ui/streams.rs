@@ -14,7 +14,7 @@
 use rune::{
     Align, Color, Cx, Drag, El, Phase, Side, SurfaceFit, Transition, Tx, col, el, icon, row, text,
 };
-use rune_kit::{Dialog, Kit, Menu, MenuItem, Placement, Switch, context_menu};
+use rune_kit::{Dialog, Kit, Menu, MenuItem, Placement, Switch};
 
 use super::home::VOICE_BUTTON;
 use super::theme::{Theme, motion, radius, shadow, size, ty};
@@ -24,6 +24,7 @@ use super::widgets::{
     slider_with_home, switch_line, vertical_divider,
 };
 use super::{BarHold, ShareMenu, StreamMenu, TileClick, TileDrag, chat, dispatch, icons, theme};
+use crate::monster::facts::thousands;
 use crate::streaming::{
     self, Strip, Watching, health, publishing,
     publishing::{
@@ -44,6 +45,12 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) 
         let header = !floating && !solo(s);
         let room = pane_size(s, cx);
         let chat = chat::place(s, cx);
+        // With the bar of a stream on its own. One you don't watch yet has no picture for the
+        // button to be in the way of.
+        let corner = solo(s).then(|| {
+            let main = s.server().streaming.stage();
+            chat::corner_button(s, t, main.is_none_or(|watch| lone_bar_up(s, watch)))
+        });
         pane = pane.child(
             col()
                 .key("stage-area")
@@ -63,11 +70,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) 
                 .child(stage(s, t, k, supported, room, chat))
                 .children((floating && !solo(s) && overlays(s)).then(|| stage_tools(s, t, k)))
                 // Several streams have it among the stage's tools.
-                .children(
-                    solo(s)
-                        .then(|| chat::corner_button(s, t, overlays(s)))
-                        .flatten(),
-                )
+                .children(corner.flatten())
                 .children(second_press(s)),
         );
     } else {
@@ -329,10 +332,19 @@ pub fn can_share(s: &App) -> bool {
     supported(s) && streaming::AVAILABLE
 }
 
+/// Whether the ways to go live stand in the window: where you can, and where you could until the
+/// connection dropped. They are out of reach then, but nothing moves as it goes and comes back.
+pub fn offers_share(s: &App) -> bool {
+    let session = s.server();
+    let dropped = session.coming_back() && !session.stopping;
+    can_share(s)
+        || (streaming::AVAILABLE && dropped && session.state.server_version.starts_with("6."))
+}
+
 /// What can go live with one click right now: your main screen, then the game you're playing.
 /// Nothing while you share, or where sharing isn't on offer.
 pub fn quick_sources(s: &App) -> &[ShareSource] {
-    let sources = if can_share(s) && !s.server().streaming.sharing.active() {
+    let sources = if offers_share(s) && !s.server().streaming.sharing.active() {
         s.ui.quick_sources.as_slice()
     } else {
         &[]
@@ -348,8 +360,7 @@ pub fn quick_share_help(s: &App, source: &ShareSource) -> String {
         source.name
     );
     if s.share_defaults.audio {
-        help.push_str(" With sound: ");
-        help.push_str(SYSTEM_AUDIO_NOTE);
+        help.push_str(" With sound: everything your PC plays, except Flexspeak.");
     }
     help
 }
@@ -380,8 +391,8 @@ fn backdrop(s: &App, t: &Theme) -> Color {
 }
 
 /// The line over several streams: the channel and how many streams run in it, your own share
-/// while you are live, and the stage's tools, which then stay off the pictures. A lone stream
-/// needs none of it and gets the whole pane.
+/// while you are live, and the stage's tools, which then stay off the pictures. A lone stream,
+/// watched or not, needs none of it and gets the whole pane.
 fn stage_header(s: &App, t: &Theme, k: &Kit) -> El {
     let streaming = &s.server().streaming;
     let streams = streaming.watched() + unwatched(s).len() + streaming.sharing.shares.len();
@@ -390,6 +401,9 @@ fn stage_header(s: &App, t: &Theme, k: &Kit) -> El {
     } else {
         format!("{streams} streams")
     };
+    let live = own_live(s, t);
+    // Who watches yours is said nowhere else at a glance; the streams are right below.
+    let count = (live.is_none() || s.window_size.0 >= ROOM_FOR_COUNT).then_some(count);
     row()
         .key("stage-header")
         .w_full()
@@ -399,10 +413,13 @@ fn stage_header(s: &App, t: &Theme, k: &Kit) -> El {
         .gap(16.0)
         .center_y()
         .child(channel_title(s, t, count))
-        .children(own_live(s, t))
+        .children(live)
         .child(el().grow(1.0))
         .child(tools(s, t, k))
 }
+
+/// The narrowest window with room for how many streams there are beside your own.
+const ROOM_FOR_COUNT: f32 = 870.0;
 
 /// Your own shares, on the stage where the streams are: that you are live, and who watches.
 /// The controls for them stay beside the voice buttons.
@@ -419,17 +436,22 @@ fn own_live(s: &App, t: &Theme) -> Option<El> {
             format!("{} and {last}", rest.join(", "))
         }
     };
+    let words = if live { "You're live" } else { "Going live" };
     let line = row()
         .key("own-live")
         .gap(6.0)
         .center_y()
+        // Where the line gets too long, who watches gives way first, then the channel's name.
+        .shrink_by(1000.0)
+        .min_w(text_width(words, 13.0) + 14.0)
         .child(if live { lit_dot(t.live) } else { pulse(t.live) })
-        .child(
-            text(if live { "You're live" } else { "Going live" })
-                .font(ty::BODY_STRONG)
-                .color(t.text),
-        )
-        .children(live.then(|| text(format!("· {note}")).font(ty::SMALL).color(t.muted)));
+        .child(text(words).font(ty::BODY_STRONG).color(t.text))
+        .children(live.then(|| {
+            text(format!("· {note}"))
+                .font(ty::SMALL)
+                .color(t.muted)
+                .truncate_fade()
+        }));
     let help: Vec<String> = shares.iter().map(share_summary_text).collect();
     Some(line.help(help.join("\n")))
 }
@@ -449,6 +471,21 @@ fn share_title(share: &Status) -> &'static str {
         Some(SourceGroup::Window) => "Your window",
         _ => "Your screen",
     }
+}
+
+/// A share in a sentence about it: a window by its name, shortened, and anything else by what
+/// it is.
+pub fn share_in_words(share: &Status) -> String {
+    const LONGEST: usize = 40;
+    let name = share.source.trim();
+    if share.kind.as_ref().map(SourceGroup::of) != Some(SourceGroup::Window) || name.is_empty() {
+        return format!("your {}", share_kind(share));
+    }
+    if name.chars().count() <= LONGEST {
+        return name.to_owned();
+    }
+    let short: String = name.chars().take(LONGEST).collect();
+    format!("{}…", short.trim_end())
 }
 
 /// What a share shows, in one word.
@@ -582,7 +619,7 @@ fn tools(s: &App, t: &Theme, k: &Kit) -> El {
 /// Whether the button a ⋯ menu hangs from is still there.
 pub fn has_menu(s: &App, menu: &StreamMenu) -> bool {
     match menu {
-        StreamMenu::Stage => s.server().streaming.active() && !solo(s),
+        StreamMenu::Stage => on_stage(s) && !solo(s),
         StreamMenu::Stream(id) => s
             .server()
             .streaming
@@ -653,7 +690,7 @@ fn right_click(tile: El, menu: StreamMenu) -> El {
 
 /// The menu that is open, over everything on the stage: at its ⋯ button, or where a right-click
 /// opened it. That one starts with what the bar has as buttons, because a small stream's bar
-/// has no room for them and one you haven't joined has none.
+/// has no room for them and one you don't watch has none.
 fn open_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let Some(open) = &s.ui.stream_menu else {
         return;
@@ -668,7 +705,7 @@ fn open_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let several = streaming.shown().count() > 1;
     let pointed = s.ui.stream_menu_at;
     let mut menu = match pointed {
-        Some(point) => context_menu("stream-menu", el(), Some(point)),
+        Some(point) => super::menus::at_pointer(s, "stream-menu", point, layer),
         None => Menu::new(menu_key(open))
             .open(true)
             .gutter(8.0)
@@ -682,15 +719,10 @@ fn open_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
     .on_close(close_menu);
     if matches!(open, StreamMenu::Hidden) {
         for stream in hidden(s) {
-            let who = publisher_name(s, stream.publisher);
-            let name = own_name(stream, &who).map(str::to_owned);
             menu = menu.item(pick(
-                MenuItem::new(short(&match name {
-                    Some(name) => format!("{who} · {name}"),
-                    None => who,
-                }))
-                .key(format!("show-{}", stream.id))
-                .icon(&icons::EYE),
+                MenuItem::new(short(&in_one_line(names(s, stream))))
+                    .key(format!("show-{}", stream.id))
+                    .icon(&icons::EYE),
                 Message::ShowStream(Some(stream.id.clone())),
             ));
         }
@@ -841,14 +873,15 @@ fn open_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
     if !unwatched(s).is_empty() {
         let hide = s.stream_view.hide_unjoined;
         menu = menu.item(pick(
-            MenuItem::new("Show Streams You Haven't Joined")
+            MenuItem::new("Hide Streams You Don't Watch")
                 .key("hide-unjoined")
-                .checked(!hide),
+                .checked(hide),
             Message::HideUnjoinedStreams(!hide),
         ));
     }
-    // About the channel rather than the stream that was right-clicked.
-    if pointed.is_none() {
+    // About the channel rather than the stream that was right-clicked, unless that one is all
+    // there is and has no button for it yet.
+    if pointed.is_none() || lone_offer(s).is_some() {
         menu = menu.item(pick(
             MenuItem::new("Look for Streams Again")
                 .key("refresh-streams")
@@ -878,8 +911,8 @@ fn open_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
 }
 
 /// The channel you are in, and beside it on its baseline how many streams or people are there.
-fn channel_title(s: &App, t: &Theme, count: String) -> El {
-    let mut title = row().key("stage-title").gap(10.0).min_w(0.0);
+fn channel_title(s: &App, t: &Theme, count: Option<String>) -> El {
+    let mut title = row().key("stage-title").gap(10.0).min_w(0.0).shrink();
     if let Some(channel) = s.server().state.current.as_ref() {
         title = title.child(
             text(channel.title().to_owned())
@@ -889,14 +922,14 @@ fn channel_title(s: &App, t: &Theme, count: String) -> El {
                 .min_w(0.0),
         );
     }
-    title.child(
+    title.children(count.map(|count| {
         text(count)
             .font(ty::SMALL)
             .color(t.muted)
             // On the name's baseline, not centred against its taller line.
             .self_end()
-            .pb(2.0),
-    )
+            .pb(2.0)
+    }))
 }
 
 /// Streams in the channel that you aren't watching yet.
@@ -909,8 +942,8 @@ fn unwatched(s: &App) -> Vec<&streaming::StreamInfo> {
         .collect()
 }
 
-/// The streams you haven't joined that get a box of their own: all you haven't put away, or
-/// none while Hide streams you haven't joined is on.
+/// The streams you don't watch that get a box of their own: all you haven't put away, or none
+/// while Hide streams you don't watch is on.
 fn offered(s: &App) -> Vec<&streaming::StreamInfo> {
     if s.stream_view.hide_unjoined {
         return Vec::new();
@@ -932,7 +965,7 @@ fn hidden(s: &App) -> Vec<&streaming::StreamInfo> {
     hidden
 }
 
-/// The streams you haven't joined that are hidden, each down to a button in the "Also live" row.
+/// The streams you don't watch that are hidden, each down to a button in the "Also live" row.
 fn tucked(s: &App) -> Vec<&streaming::StreamInfo> {
     if s.stream_view.hide_unjoined {
         unwatched(s)
@@ -941,15 +974,42 @@ fn tucked(s: &App) -> Vec<&streaming::StreamInfo> {
     }
 }
 
-/// A stream's name where it says more than whose screen it is: not "Screen share", and not
-/// "Mara's screen" beside Mara's name.
-fn own_name<'a>(stream: &'a streaming::StreamInfo, who: &str) -> Option<&'a str> {
+/// What a stream calls itself where that says more than whose screen it is: not "Screen share",
+/// and not "Mara's screen" beside Mara's name. Of "Mara's game" it is the "Game"; any other name
+/// stays as it is written ("osu!"). A camera is worth a word, as somebody may run one beside their
+/// screen.
+fn own_name(stream: &streaming::StreamInfo, who: &str) -> Option<String> {
     let name = stream.name.trim();
-    let rest = name
+    let theirs = name
         .strip_prefix(who)
-        .and_then(|rest| rest.strip_prefix("'s ").or(rest.strip_prefix("\u{2019}s ")))
-        .unwrap_or(name);
-    (!publishing::generic_name(rest)).then_some(name)
+        .and_then(|rest| rest.strip_prefix("'s ").or(rest.strip_prefix("\u{2019}s ")));
+    let rest = theirs.unwrap_or(name).trim();
+    let camera = rest.eq_ignore_ascii_case("camera");
+    if (publishing::generic_name(rest) && !camera) || rest == who {
+        return None;
+    }
+    if theirs.is_none() && !camera {
+        return Some(rest.to_owned());
+    }
+    let mut letters = rest.chars();
+    let first = letters.next()?;
+    Some(first.to_uppercase().chain(letters).collect())
+}
+
+/// Whose stream it is, which is what it goes by everywhere, and what it calls itself where that
+/// adds something.
+fn names(s: &App, stream: &streaming::StreamInfo) -> (String, Option<String>) {
+    let who = publisher_name(s, stream.publisher);
+    let own = own_name(stream, &who);
+    (who, own)
+}
+
+/// A name and what adds to it, where both share a line.
+fn in_one_line((name, more): (String, Option<String>)) -> String {
+    match more {
+        Some(more) => format!("{name} · {more}"),
+        None => name,
+    }
 }
 
 fn publisher_name(s: &App, id: u16) -> String {
@@ -961,20 +1021,35 @@ fn publisher_name(s: &App, id: u16) -> String {
         .map_or_else(|| "Someone".to_owned(), |member| member.name.clone())
 }
 
-/// Why Watch is unavailable for this stream, if it is.
-fn watch_blocked(s: &App, supported: bool, stream: &streaming::StreamInfo) -> Option<&'static str> {
-    if !supported || !streaming::AVAILABLE {
-        Some("Unavailable here")
-    } else if stream.server_relayed {
-        Some("Server relay unavailable")
-    } else if s.server().streaming.watched() >= streaming::MAX_WATCHES {
-        Some("Watching the most at once")
-    } else {
-        None
-    }
+/// Why a stream can't be watched now.
+struct Blocked {
+    /// In a few words, for where Watch would be.
+    words: String,
+    why: String,
 }
 
-/// A source's name, cut short so its button stays a button.
+/// Why Watch is unavailable for this stream, if it is.
+fn watch_blocked(s: &App, supported: bool, stream: &streaming::StreamInfo) -> Option<Blocked> {
+    let (words, why) = if !supported || !streaming::AVAILABLE {
+        let words = "Unavailable here".to_owned();
+        (words.clone(), words)
+    } else if stream.server_relayed {
+        (
+            "Can't be played yet".to_owned(),
+            streaming::THROUGH_THE_SERVER.to_owned(),
+        )
+    } else if s.server().streaming.watched() >= streaming::MAX_WATCHES {
+        (
+            format!("{} streams at most", streaming::MAX_WATCHES),
+            streaming::watching_the_most(),
+        )
+    } else {
+        return None;
+    };
+    Some(Blocked { words, why })
+}
+
+/// A stream's or source's name, cut short so that what it stands on stays small.
 fn short(name: &str) -> String {
     const MAX: usize = 28;
     if name.chars().count() <= MAX {
@@ -1075,27 +1150,18 @@ fn empty_words(s: &App, hidden: &[&streaming::StreamInfo]) -> (String, Option<St
         return (
             hidden_words(s, hidden),
             match hidden {
-                [stream] => {
-                    own_name(stream, &publisher_name(s, stream.publisher)).map(str::to_owned)
-                }
+                [stream] => names(s, stream).1,
                 _ => None,
             },
         );
     }
-    if let [share] = shares.as_slice() {
-        return (
-            if share.live {
-                "You're live"
-            } else {
-                "Going live"
-            }
-            .to_owned(),
-            Some(share_summary_text(share)),
-        );
-    }
     if !shares.is_empty() {
+        let live = shares.iter().any(|share| share.live);
         let lines: Vec<String> = shares.iter().map(share_summary_text).collect();
-        return ("You're live".to_owned(), Some(lines.join("\n")));
+        return (
+            if live { "You're live" } else { "Going live" }.to_owned(),
+            Some(lines.join("\n")),
+        );
     }
     // Whoever you always watch is worth waiting for by name.
     let waiting: Vec<&str> = s
@@ -1131,27 +1197,40 @@ fn no_streams(s: &App, t: &Theme, supported: bool, width: f32) -> El {
         .filter(|stream| watch_blocked(s, supported, stream).is_none())
         .count();
     let (title, line) = empty_words(s, &hidden);
-    let details: Vec<&str> = shares
-        .iter()
-        .map(|share| share.detail.as_str())
-        .filter(|detail| !detail.is_empty())
-        .collect();
+    // Shares that start together say the same.
+    let mut details: Vec<&str> = Vec::new();
+    for share in shares {
+        if !share.detail.is_empty() && !details.contains(&share.detail.as_str()) {
+            details.push(&share.detail);
+        }
+    }
     let mut words = col()
         .key("no-streams-words")
+        .max_w_full()
         .gap(6.0)
         .center()
         .child(
             row()
+                .max_w_full()
                 .gap(9.0)
                 .center_y()
-                .children(shares.first().filter(|_| hidden.is_empty()).map(|share| {
-                    if share.live {
+                .children((sharing && hidden.is_empty()).then(|| {
+                    if shares.iter().any(|share| share.live) {
                         lit_dot(t.live)
                     } else {
                         pulse(t.live)
                     }
                 }))
-                .child(text(title).font(ty::TITLE).color(t.text)),
+                .child(
+                    text(title)
+                        .font(ty::TITLE)
+                        .color(t.text)
+                        .align(rune::Align::Center)
+                        .wrap()
+                        .wrap_anywhere()
+                        .shrink()
+                        .min_w(0.0),
+                ),
         )
         .children(line.map(|line| {
             text(line)
@@ -1159,6 +1238,8 @@ fn no_streams(s: &App, t: &Theme, supported: bool, width: f32) -> El {
                 .color(t.muted)
                 .align(rune::Align::Center)
                 .wrap()
+                .wrap_anywhere()
+                .max_w_full()
         }));
     if !details.is_empty() {
         words = words.help(details.join("\n"));
@@ -1178,6 +1259,7 @@ fn no_streams(s: &App, t: &Theme, supported: bool, width: f32) -> El {
         .children((!hidden.is_empty()).then(|| {
             row()
                 .key("hidden-live")
+                .max_w_full()
                 .mt(6.0)
                 .gap(8.0)
                 .center()
@@ -1209,11 +1291,11 @@ fn no_streams(s: &App, t: &Theme, supported: bool, width: f32) -> El {
                 Some(Message::PreviewShare(None, true)),
             )
             .mt(14.0)
-            .help("Only you see it, here on the stage."),
+            .help("Only you see it, here on the stage"),
         );
     } else {
         state = state
-            .children(can_share(s).then(|| go_live(s, t, joinable == 0)))
+            .children(offers_share(s).then(|| go_live(s, t, joinable == 0)))
             .children(live_elsewhere(s, t));
     }
     state
@@ -1222,7 +1304,7 @@ fn no_streams(s: &App, t: &Theme, supported: bool, width: f32) -> El {
 /// About how wide the empty stage's words and buttons run.
 const EMPTY_WIDTH: f32 = 460.0;
 
-/// What the empty stage says while the streams you haven't joined are hidden.
+/// What the empty stage says while the streams you don't watch are hidden.
 fn hidden_words(s: &App, hidden: &[&streaming::StreamInfo]) -> String {
     match hidden {
         [stream] => format!("{} is live", publisher_name(s, stream.publisher)),
@@ -1266,7 +1348,7 @@ fn live_elsewhere(s: &App, t: &Theme) -> Option<El> {
         );
     for (channel, member) in live {
         let id = channel.id;
-        let can_join = s.can_request_join(id);
+        let can_join = s.server().can_request_join_channel(s.loopback, channel);
         let avatar = el()
             .size(26.0, 26.0)
             .radius(13.0)
@@ -1302,7 +1384,11 @@ fn live_elsewhere(s: &App, t: &Theme) -> Option<El> {
             Variant::Secondary,
             can_join.then_some(Message::Join(id)),
         )
-        .help(format!("Join {} to watch {}", channel.title(), member.name));
+        .help(if channel.join_access == crate::client::JoinAccess::Full {
+            "It's full".to_owned()
+        } else {
+            format!("Join {} to watch {}", channel.title(), member.name)
+        });
         list = list.child(
             row()
                 .key(format!("live-elsewhere-{}", member.id))
@@ -1323,16 +1409,17 @@ fn live_elsewhere(s: &App, t: &Theme) -> Option<El> {
 const LIVE_ELSEWHERE_WIDTH: f32 = 360.0;
 
 /// Your own share in a few words: how many watch it and who may. Until it is live, what it is
-/// waiting for. The encoder and capture details move to the tooltip and the share dialog.
+/// waiting for. The encoder and capture details are in the live bar's tooltip.
 fn share_summary_text(status: &Status) -> String {
-    if !status.live && !status.detail.is_empty() {
-        return status.detail.clone();
-    }
-    let watching = watching_words(status);
-    if status.source.is_empty() {
-        format!("{watching} · {}", status.access.label())
+    let now = if !status.live && !status.detail.is_empty() {
+        status.detail.clone()
     } else {
-        format!("{} · {watching} · {}", status.source, status.access.label())
+        format!("{} · {}", watching_words(status), status.access.label())
+    };
+    if status.source.is_empty() {
+        now
+    } else {
+        format!("{} · {now}", status.source)
     }
 }
 
@@ -1361,7 +1448,7 @@ pub fn live_bar(s: &App, t: &Theme, k: &Kit) -> El {
             .children(share_another(s, t, k))
             .child(el().grow(1.0))
             .child(share_controls(t, share, false));
-        return bar.child(share_lines(t, share, line));
+        return bar.child(share_lines(s, t, share, line));
     }
     let mut bar = bar.pb(LIVE_INSET).child(
         first
@@ -1385,7 +1472,7 @@ pub fn live_bar(s: &App, t: &Theme, k: &Kit) -> El {
             .center_y()
             .child(share_name_button(s, t, k, share, name).grow(1.0).min_w(0.0))
             .child(share_controls(t, share, true));
-        bar = bar.child(share_lines(t, share, line));
+        bar = bar.child(share_lines(s, t, share, line));
     }
     bar
 }
@@ -1411,7 +1498,7 @@ fn live_words(mark: Option<El>, words: El) -> El {
 }
 
 /// A share's own line, and under it who asks to watch.
-fn share_lines(t: &Theme, status: &Status, line: El) -> El {
+fn share_lines(s: &App, t: &Theme, status: &Status, line: El) -> El {
     let mut lines = col()
         .key(format!("sharing-status-{}", status.key))
         .w_full()
@@ -1419,7 +1506,7 @@ fn share_lines(t: &Theme, status: &Status, line: El) -> El {
         .child(line);
     for (id, name) in &status.requests {
         lines = lines.child(
-            request_row(t, status, *id, name)
+            request_row(s, t, status, *id, name)
                 .pl(size::LEAD + size::LEAD_GAP)
                 .pr(size::LEAD_GAP)
                 .pt(2.0)
@@ -1466,13 +1553,18 @@ fn line_name(status: &Status, shares: &[Status]) -> String {
         .filter(|share| word(share) == word(status))
         .count();
     if same > 1 {
-        share_name(status)
+        let name = share_name(status);
+        // Beside "Screen 2", where the whole of it doesn't fit.
+        match name.as_str() {
+            "Main screen" => "Main".to_owned(),
+            _ => name,
+        }
     } else {
         word(status).to_owned()
     }
 }
 
-/// The start of a share's line, which opens who watches and the way to the stream settings. The
+/// The start of a share's line, which opens who watches and the way to the share options. The
 /// tooltip has the source's full name and who watches.
 fn share_name_button(s: &App, t: &Theme, k: &Kit, status: &Status, name: El) -> El {
     let of = ShareMenu::Share(status.key);
@@ -1488,7 +1580,7 @@ fn share_name_button(s: &App, t: &Theme, k: &Kit, status: &Status, name: El) -> 
         .key("share-name")
         .role("button")
         .label(format!(
-            "{}, {}: who watches, and the stream settings",
+            "{}, {}: who watches, and the share options",
             share_title(status),
             share_viewers_text(status)
         ))
@@ -1530,6 +1622,12 @@ fn share_another(s: &App, t: &Theme, k: &Kit) -> Option<El> {
         button = button.fill(t.wash(0.07));
     }
     Some(share_menu_trigger(s, k, of, button))
+}
+
+/// Whether the live bar of the shares on `server` is in view, and with it who asks to watch
+/// them.
+pub(super) fn live_bar_showing(s: &App, server: crate::hub::SessionId) -> bool {
+    s.active == Some(server) && super::home::stage_showing(s) && !fullscreen(s)
 }
 
 /// The key a share's menu and what it hangs from have in common.
@@ -1635,9 +1733,7 @@ pub fn share_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 menu = menu.custom(viewer_row(t, Some(viewer)));
             }
             menu = menu.separator().item(pick(
-                MenuItem::new("Stream Settings…")
-                    .key("manage-share")
-                    .help("Performance or Quality, sound, and who may watch"),
+                MenuItem::new("Share Options…").key("manage-share"),
                 vec![Message::OpenShare(Some(key))],
             ));
         }
@@ -1754,7 +1850,7 @@ pub fn watches_you(s: &App, id: u16) -> Option<String> {
 }
 
 /// What a share sends, by name: the source as the system names it, or its kind.
-fn share_name(status: &Status) -> String {
+pub(super) fn share_name(status: &Status) -> String {
     if status.source.is_empty() {
         share_title(status).to_owned()
     } else {
@@ -1805,40 +1901,76 @@ fn preview_toggle(t: &Theme, status: &Status) -> El {
     )
 }
 
-/// Whether your share sends system audio, lit while it does and crossed out while it doesn't, as
-/// on the Share button before; a press turns it on or off without stopping the share. A camera
-/// rarely sends any, so its toggle shows once it does. `lit` is how it looks while on: on the live
-/// bar its ink says so, on a stream's bar its box.
+/// Whether your share sends your PC's sound, lit while it does and crossed out while it doesn't,
+/// as on the Share button before; a press turns it on or off without stopping the share. Until it
+/// is known whether the sound can be recorded, it is neither. A camera rarely sends any, so its
+/// toggle shows once it does. `lit` is how it looks while on: on the live bar its ink says so, on
+/// a stream's bar its box.
 fn sound_toggle(t: &Theme, status: &Status, lit: Variant) -> Option<El> {
-    let on = status.system_audio;
-    if status.kind.as_ref().is_some_and(SourceKind::is_camera) && !status.asks_sound() {
+    let asked = status.asks_sound();
+    if status.kind.as_ref().is_some_and(SourceKind::is_camera) && !asked {
         return None;
     }
     let help = if status.sound_lost {
-        "System audio stopped: its output is gone. Try again"
-    } else if !on {
-        "System audio is not shared. Share it"
+        "Your PC's sound can't be recorded right now. Try again"
+    } else if status.sound_starting {
+        "Your PC's sound is about to go out. Stop sharing it"
+    } else if !asked {
+        "Your PC's sound isn't shared. Share it"
     } else if status.audio_level > 0.01 {
-        "Sharing system audio: sound is going out. Stop sharing it"
+        "Your PC's sound is shared. Stop sharing it"
     } else {
-        "Sharing system audio: nothing is playing right now. Stop sharing it"
+        "Your PC's sound is shared, and nothing is playing right now. Stop sharing it"
     };
+    let quiet = status.sound_lost || !asked;
     Some(icon_button(
         t,
         "share-audio-toggle",
-        if on {
-            &icons::VOLUME_2
-        } else {
+        if quiet {
             &icons::VOLUME_OFF
+        } else {
+            &icons::VOLUME_2
         },
         help,
-        if on { lit } else { Variant::Ghost },
-        Some(Message::ShareSystemAudio(status.key, !on)),
+        if status.system_audio {
+            lit
+        } else {
+            Variant::Ghost
+        },
+        Some(Message::ShareSystemAudio(status.key, quiet)),
     ))
 }
 
+/// What stands for Allow once nobody else fits: "4 of 4 are watching".
+pub(super) fn full_words(status: &Status) -> Option<String> {
+    const MOST: usize = publishing::MAX_VIEWERS;
+    (status.viewers.len() >= MOST).then(|| format!("{MOST} of {MOST} are watching"))
+}
+
+/// The buttons that answer someone who asks to watch a share of yours on `server`. Once nobody
+/// else fits, only Deny.
+pub(super) fn request_answers(
+    t: &Theme,
+    server: crate::hub::SessionId,
+    status: &Status,
+    viewer: u16,
+) -> El {
+    let answer = |key, label, variant, allow| {
+        let message = Message::DecideViewer(server, status.key, viewer, allow);
+        button(t, key, label, None, variant, Some(message))
+    };
+    row()
+        .gap(size::GAP)
+        .children(
+            full_words(status)
+                .is_none()
+                .then(|| answer("allow", "Allow", Variant::Primary, true)),
+        )
+        .child(answer("deny", "Deny", Variant::Secondary, false))
+}
+
 /// A request to watch on one line, for the wide share dialog.
-fn request_inline(t: &Theme, status: &Status, id: u16, name: &str) -> El {
+fn request_inline(s: &App, t: &Theme, status: &Status, id: u16, name: &str) -> El {
     row()
         .key(format!("request-{id}"))
         .w_full()
@@ -1854,26 +1986,12 @@ fn request_inline(t: &Theme, status: &Status, id: u16, name: &str) -> El {
                 .min_w(0.0)
                 .truncate_fade(),
         )
-        .child(button(
-            t,
-            "allow",
-            "Allow",
-            None,
-            Variant::Primary,
-            (status.viewers.len() < streaming::publishing::MAX_VIEWERS)
-                .then_some(Message::DecideViewer(status.key, id, true)),
-        ))
-        .child(button(
-            t,
-            "deny",
-            "Deny",
-            None,
-            Variant::Secondary,
-            Some(Message::DecideViewer(status.key, id, false)),
-        ))
+        .children(full_words(status).map(|words| muted(t, words)))
+        .child(request_answers(t, s.server().id, status, id))
 }
 
-fn request_row(t: &Theme, status: &Status, id: u16, name: &str) -> El {
+/// The same in the live bar, which is too narrow for one line.
+fn request_row(s: &App, t: &Theme, status: &Status, id: u16, name: &str) -> El {
     col()
         .key(format!("request-{id}"))
         .w_full()
@@ -1885,32 +2003,11 @@ fn request_row(t: &Theme, status: &Status, id: u16, name: &str) -> El {
                 .color(t.text)
                 .truncate_fade(),
         )
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .child(el().grow(1.0))
-                .child(button(
-                    t,
-                    "allow",
-                    "Allow",
-                    None,
-                    Variant::Primary,
-                    (status.viewers.len() < streaming::publishing::MAX_VIEWERS)
-                        .then_some(Message::DecideViewer(status.key, id, true)),
-                ))
-                .child(button(
-                    t,
-                    "deny",
-                    "Deny",
-                    None,
-                    Variant::Secondary,
-                    Some(Message::DecideViewer(status.key, id, false)),
-                )),
-        )
+        .children(full_words(status).map(|words| muted(t, words).mt(-4.0)))
+        .child(request_answers(t, s.server().id, status, id).self_end())
 }
 
-/// Streams watched and not yet joined: one on the stage with the rest beneath it, or a grid.
+/// Streams you watch and streams you could: one on the stage with the rest beneath it, or a grid.
 /// Every box sits on one canvas at a place worked out here, so a box is the same element in
 /// every layout and glides from its old place to its new one when the layout changes.
 /// `chat` is the open chat's top left corner on the pane.
@@ -1937,6 +2034,13 @@ fn stage(
         area = area.pt(0.0);
     }
     let canvas = col().key("tiles").grow(1.0).min_h(0.0).w_full();
+    let pane = [0.0, 0.0, space.0, space.1];
+    if let Some(stream) = lone_offer(s) {
+        let offer = preview(s, t, stream, supported, Mode::Solo, pane, chat);
+        return area
+            .padding(0.0)
+            .child(canvas.child(offer.absolute(0.0, 0.0).w_full().h_full()));
+    }
     if solo(s) {
         // One stream and nothing else to show: it fills the pane edge to edge, as a player does.
         let main = s
@@ -1944,7 +2048,7 @@ fn stage(
             .streaming
             .stage()
             .expect("a lone watched stream is on the stage");
-        let picture = wheel_volume(tile(s, t, k, main, Mode::Solo, space.0), main);
+        let picture = wheel_volume(tile(s, t, k, main, Mode::Solo, pane, chat), main);
         let folded = tucked_away(s);
         let beside = s.server().streaming.strip == Strip::Beside;
         let handle = (beside && folded > 0 && lone_bar_up(s, main)).then(|| {
@@ -1961,6 +2065,13 @@ fn stage(
                 .children(handle),
         );
     }
+    // From the pane to the canvas.
+    let top = if header {
+        size::PANEL_HEADER
+    } else {
+        STAGE_PAD
+    };
+    let chat = chat.map(|(x, y)| (x - STAGE_PAD, y - top));
     let Some(main) = s.server().streaming.stage() else {
         let shapes: Vec<f32> = watching
             .iter()
@@ -1969,11 +2080,13 @@ fn stage(
             .collect();
         let layout = grid_layout(shapes.len(), space);
         let (places, tall) = grid_places(&shapes, &layout, space);
+        // A grid that scrolls passes under the chat: nothing in it has a place beside it to keep.
+        let chat = chat.filter(|_| layout.fitted);
         let boxes = watching
             .iter()
             .zip(&places)
             .map(|(watch, place)| {
-                let tile = tile(s, t, k, watch, Mode::Grid, place[2]);
+                let tile = tile(s, t, k, watch, Mode::Grid, *place, chat);
                 // A grid that scrolls needs the wheel for that.
                 let tile = if layout.fitted {
                     wheel_volume(tile, watch)
@@ -1987,7 +2100,8 @@ fn stage(
                     .iter()
                     .zip(&places[watching.len()..])
                     .map(|(stream, place)| {
-                        placed(preview(s, t, stream, supported, Mode::Grid), *place)
+                        let offer = preview(s, t, stream, supported, Mode::Grid, *place, chat);
+                        placed(offer, *place)
                     }),
             );
         let canvas = if layout.fitted {
@@ -2031,13 +2145,12 @@ fn stage(
                 (FOLD_ALONG, FOLD_ACROSS - 4.0),
             ),
         };
-        // From the pane to the canvas, and below the toolbar that floats in full screen.
-        let (top, free) = if header {
-            (size::PANEL_HEADER, 0.0)
+        // Below the toolbar that floats in full screen.
+        let free = if header {
+            0.0
         } else {
-            (STAGE_PAD, TOOLS_CLEARANCE - STAGE_PAD)
+            TOOLS_CLEARANCE - STAGE_PAD
         };
-        let chat = chat.map(|(x, y)| (x - STAGE_PAD, y - top));
         let [x, y] = clear_of_chat(at, (across, along), chat, free, BAR_GAP);
         let handle = wheel_volume(fold_handle(s, t, 0), main);
         placed(handle, [x, y, across, along])
@@ -2046,13 +2159,13 @@ fn stage(
         // Over the small ones where they cross on the way to their places.
         .child(
             placed(
-                wheel_volume(tile(s, t, k, main, Mode::Stage, large[2]), main),
+                wheel_volume(tile(s, t, k, main, Mode::Stage, large, chat), main),
                 large,
             )
             .paint_order(1),
         )
         .children(others.iter().zip(&small).map(|(watch, place)| {
-            let tile = tile(s, t, k, watch, Mode::Thumbnail, place[2]);
+            let tile = tile(s, t, k, watch, Mode::Thumbnail, *place, chat);
             placed(wheel_volume(tile, watch), *place)
         }))
         .children(
@@ -2066,7 +2179,7 @@ fn stage(
                     } else {
                         Mode::Thumbnail
                     };
-                    placed(preview(s, t, stream, supported, mode), *place)
+                    placed(preview(s, t, stream, supported, mode, *place, chat), *place)
                 }),
         )
         .children(handle);
@@ -2076,7 +2189,7 @@ fn stage(
 }
 
 /// A row of buttons, one per stream with no box of its own on the stage: those past what fits
-/// under the large one, and every one you haven't joined while those are hidden.
+/// under the large one, and every one you don't watch while those are hidden.
 fn also_live(
     s: &App,
     t: &Theme,
@@ -2099,7 +2212,10 @@ fn also_live(
     Some(chips)
 }
 
-/// One stream as a button that joins it: who, and what they share. `lead` makes it the pane's
+/// The widest a button named after a stream gets.
+const LIVE_CHIP: f32 = 360.0;
+
+/// One stream as a button that opens it: who, and what they share. `lead` makes it the pane's
 /// main button.
 fn live_chip(
     s: &App,
@@ -2110,18 +2226,14 @@ fn live_chip(
     only: bool,
 ) -> El {
     let blocked = watch_blocked(s, supported, stream);
-    button(
+    let chip = button(
         t,
         &format!("watch-{}", stream.id),
         // The words above already say whose the only one is.
-        if only {
-            "Watch".to_owned()
-        } else {
-            let who = publisher_name(s, stream.publisher);
-            match own_name(stream, &who) {
-                Some(name) => format!("{who} · {name}"),
-                None => who,
-            }
+        match &blocked {
+            Some(blocked) if only => blocked.words.clone(),
+            None if only => "Watch".to_owned(),
+            _ => in_one_line(names(s, stream)),
         },
         Some(&icons::MONITOR_PLAY),
         if lead && blocked.is_none() {
@@ -2132,21 +2244,48 @@ fn live_chip(
         blocked
             .is_none()
             .then(|| Message::WatchStream(stream.id.clone())),
-    )
-    .help(blocked.unwrap_or(if s.server().streaming.watched() == 0 {
-        "Watch this stream"
-    } else {
-        "Watch beside the others"
-    }))
+    );
+    let help = watch_help(s, blocked);
+    if only {
+        return match help {
+            Some(help) => chip.help(help),
+            None => chip,
+        };
+    }
+    // It has only a name on it, and of a long one no more than fits.
+    let does = help.unwrap_or_else(|| "Watch this stream".to_owned());
+    chip.max_w(LIVE_CHIP)
+        .help(format!("{}\n{does}", in_one_line(names(s, stream))))
+}
+
+/// What there is to say about the button that opens a stream besides "Watch", or why it can't.
+fn watch_help(s: &App, blocked: Option<Blocked>) -> Option<String> {
+    match blocked {
+        Some(blocked) => Some(blocked.why),
+        None if s.server().streaming.watched() > 0 => Some("Watch beside the others".to_owned()),
+        None => None,
+    }
 }
 
 /// The margin around several streams on the stage.
 const STAGE_PAD: f32 = 12.0;
 
-/// Whether the stream on the stage is all the pane shows: it is the only one, or the others
-/// are tucked away.
+/// The only stream there is, while you don't watch it yet. It has the pane to itself then as it
+/// will once you do, so nothing moves for that.
+fn lone_offer(s: &App) -> Option<&streaming::StreamInfo> {
+    if s.server().streaming.active() {
+        return None;
+    }
+    let mut offered = offered(s).into_iter();
+    offered.next().filter(|_| offered.next().is_none())
+}
+
+/// Whether one stream is all the pane shows: it is the only one, whether you watch it yet or
+/// not, or the others are tucked away.
 fn solo(s: &App) -> bool {
-    s.server().streaming.stage().is_some() && (others(s) == 0 || s.server().streaming.others_hidden)
+    let streaming = &s.server().streaming;
+    lone_offer(s).is_some()
+        || (streaming.stage().is_some() && (others(s) == 0 || streaming.others_hidden))
 }
 
 /// What the stage keeps clear at its top for its own header or full screen's toolbar, which the
@@ -2346,6 +2485,45 @@ fn clear_of_chat(
     }
 }
 
+/// What of a stream's box is to stay clear of the open chat.
+#[derive(Clone, Copy)]
+enum Part {
+    /// What is said in the middle of it while it has no picture.
+    Words,
+    /// The bar over its foot.
+    Bar,
+}
+
+/// What the open chat takes off the right of a stream's box, for a part of it that is centred
+/// and would run under the chat: it is centred in what the chat leaves then. Nothing where there
+/// is room for both, or where too little is left to stand in. `chat` is the chat's top left
+/// corner, measured as the box is.
+fn under_chat(
+    mode: Mode,
+    part: Part,
+    [x, y, width, height]: Place,
+    chat: Option<(f32, f32)>,
+) -> f32 {
+    // How far down the box it reaches, how wide it gets, and the least it can do with.
+    let (down, wide, least) = match (mode, part) {
+        // All of a lone stream stands on one line, so what it says is where its bar will be.
+        (Mode::Solo, _) => (height, SOLO_BAR, 0.0),
+        (Mode::Stage, Part::Bar) => (height, SOLO_BAR, MIN_PICTURE_WIDTH),
+        (Mode::Grid, Part::Bar) => (height, GRID_BAR, MIN_PICTURE_WIDTH),
+        (Mode::Thumbnail, Part::Bar) => (height, width, 104.0),
+        (_, Part::Words) => (height / 2.0 + 60.0, 300.0, 120.0),
+    };
+    let Some((left, _)) = chat.filter(|(_, top)| *top < y + down) else {
+        return 0.0;
+    };
+    let free = left - x;
+    if free < least || (width + wide.min(width)) / 2.0 <= free {
+        0.0
+    } else {
+        width - free
+    }
+}
+
 /// Takes the second press of a double one on the handle that brought the small streams back:
 /// they lie under the pointer then, with their buttons, and none of that was meant.
 fn second_press(s: &App) -> Option<El> {
@@ -2360,7 +2538,7 @@ fn second_press(s: &App) -> Option<El> {
     )
 }
 
-/// Tiles that fit beneath the stage; further unjoined streams become "Also live" chips.
+/// Tiles that fit beneath the stage; further streams on offer become "Also live" chips.
 const MAX_STRIP: usize = 4;
 /// The least height the streams under the large one get: a picture this tall.
 const STRIP_HEIGHT: f32 = 120.0;
@@ -2621,10 +2799,13 @@ fn watched_in_path(s: &App, path: &str) -> Option<String> {
 
 /// A click makes the stream the large one, a double-click takes it full screen on its own (or
 /// back), and a drag onto another stream trades their places.
-fn movable(s: &App, video: El, stream: &streaming::StreamInfo, mode: Mode) -> El {
-    moves(s, video, stream, mode)
+fn movable(s: &App, video: El, watch: &Watching, mode: Mode) -> El {
+    moves(s, video, &watch.stream, mode)
         .role("button")
-        .label(format!("Move or focus {}", stream.name))
+        .label(format!(
+            "Move or focus {}",
+            in_one_line(bar_lines(s, watch))
+        ))
 }
 
 /// What a press on a stream does, without naming the element: the picture is the stream's
@@ -2752,20 +2933,27 @@ fn drag_ghost(s: &App, t: &Theme, layer: &mut Vec<El>) {
         return;
     };
     let name = |id: &str| {
-        s.server()
-            .streaming
-            .watching(id)
-            .map_or_else(|| "Stream".to_owned(), |watch| watch.stream.name.clone())
+        s.server().streaming.watching(id).map_or_else(
+            || "Stream".to_owned(),
+            |watch| in_one_line(bar_lines(s, watch)),
+        )
     };
     let label = match &drag.target {
         Some(target) => format!("{} ⇄ {}", name(&drag.id), name(target)),
         None => name(&drag.id),
     };
-    // Offset from the pointer, so picking the stream underneath never finds the label.
+    // Beside the pointer, so picking the stream underneath never finds the label: on its other
+    // side where the window ends.
+    let (window, wide) = (s.window_size, text_width(&label, 12.0) + 42.0);
+    let left = if drag.at.0 + 14.0 + wide > window.0 {
+        (drag.at.0 - 14.0 - wide).max(0.0)
+    } else {
+        drag.at.0 + 14.0
+    };
     layer.push(
         row()
             .key("stream-drag")
-            .absolute(drag.at.0 + 14.0, drag.at.1 + 12.0)
+            .absolute(left, (drag.at.1 + 12.0).min(window.1 - 32.0))
             .gap(6.0)
             .px(10.0)
             .py(5.0)
@@ -2792,8 +2980,19 @@ enum Mode {
     Thumbnail,
 }
 
-/// `width` is the tile's, which decides whether its volume slider fits beside the name.
-fn tile(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f32) -> El {
+/// A watched stream in its `place`, whose width decides what fits on its bar. `chat` is the open
+/// chat's top left corner, measured as the place is.
+fn tile(
+    s: &App,
+    t: &Theme,
+    k: &Kit,
+    watch: &Watching,
+    mode: Mode,
+    place: Place,
+    chat: Option<(f32, f32)>,
+) -> El {
+    let width = place[2];
+    let beside_chat = |part: Part| under_chat(mode, part, place, chat);
     let id = watch.stream.id.clone();
     let several = s.server().streaming.watching.len() > 1;
     let receiving = watch.phase == streaming::Phase::Receiving;
@@ -2810,9 +3009,10 @@ fn tile(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f32) -
                 .w_full()
                 .h_full(),
         ),
-        // Lit from above as an unjoined stream's box is, so a stream still connecting reads as
-        // a screen waiting rather than a hole in the pane.
+        // Lit from above as the box of a stream on offer is, so a stream still connecting reads
+        // as a screen waiting rather than a hole in the pane.
         None if mode != Mode::Solo => video
+            .pr(beside_chat(Part::Words))
             .linear_gradient(
                 std::f32::consts::PI,
                 [
@@ -2820,15 +3020,15 @@ fn tile(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f32) -
                     (1.0, Color::WHITE.alpha(0.0)),
                 ],
             )
-            // A small tile's bar shows it connecting with its pulsing dot.
-            .child(col().gap(10.0).center().child(pulse(t.accent)).children(
-                (mode != Mode::Thumbnail).then(|| {
+            // A small tile's bar shows it connecting, with a pulsing dot of its own.
+            .children((mode != Mode::Thumbnail).then(|| {
+                col().gap(10.0).center().child(pulse(t.accent)).child(
                     text(watch.label())
                         .font(ty::SMALL)
-                        .color(Color::WHITE.alpha(0.7))
-                }),
-            )),
-        None => video.child(
+                        .color(Color::WHITE.alpha(0.7)),
+                )
+            })),
+        None => video.pr(beside_chat(Part::Words)).child(
             col().gap(10.0).center().child(pulse(t.accent)).child(
                 text(watch.label())
                     .font(ty::SMALL)
@@ -2837,7 +3037,7 @@ fn tile(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f32) -
         ),
     };
     if several {
-        video = movable(s, video, &watch.stream, mode);
+        video = movable(s, video, watch, mode);
     } else {
         video = double_click_fullscreen(video, &id);
     }
@@ -2893,7 +3093,7 @@ fn tile(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f32) -
         let bar = lone_bar_up(s, watch);
         // The bar stays clear of the chat's button, and where it would run under the open chat
         // it is centred in what the chat leaves. The picture never moves.
-        let chat = chat::clearance(s, width, SOLO_BAR);
+        let chat = beside_chat(Part::Bar);
         let button = if s.chat_options.hidden {
             2.0 * (chat::BUTTON + BAR_GAP)
         } else {
@@ -2940,16 +3140,7 @@ fn tile(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f32) -
                 )
                 .transition(bar_transition())
         });
-        let frame = col()
-            .key(format!("tile-{id}"))
-            .grow(1.0)
-            .min_w(0.0)
-            .min_h(0.0)
-            .fill(backdrop(s, t))
-            .transition(Transition::opacity())
-            .motion(motion::SETTLE)
-            .child(video)
-            .children(overlay);
+        let frame = pane_frame(s, t, &id, video).children(overlay);
         return right_click(frame, StreamMenu::Stream(id));
     }
     let mut frame = tile_frame(t, &id, video);
@@ -2958,6 +3149,7 @@ fn tile(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f32) -
     }
     frame = hovered(frame, &id);
     frame = right_click(frame, StreamMenu::Stream(id.clone()));
+    let chat = beside_chat(Part::Bar);
     // A small tile's bar is just who it is and their sound; a larger one's has the controls.
     let thumbnail = mode == Mode::Thumbnail;
     let bar = if thumbnail {
@@ -2995,7 +3187,7 @@ fn tile(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f32) -
             }
         }
     } else {
-        controls(s, t, k, watch, mode, width - 16.0)
+        controls(s, t, k, watch, mode, width - chat - 2.0 * TILE_PAD)
     };
     let bar = if several {
         moves(s, bar, &watch.stream, mode)
@@ -3004,6 +3196,7 @@ fn tile(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f32) -
     };
     // The bar floats over the bottom of the picture while the pointer is over this stream, and
     // stays while it connects, so the picture has the whole box.
+    let pad = if thumbnail { 4.0 } else { TILE_PAD };
     let overlay = (bar_up(s, &id) || !receiving).then(|| {
         col()
             // A bar of its own in each size, so when the stream changes size one bar fades into
@@ -3017,7 +3210,8 @@ fn tile(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f32) -
             .w_full()
             .h_full()
             .justify_end()
-            .padding(if thumbnail { 4.0 } else { 8.0 })
+            .padding(pad)
+            .pr(pad + chat)
             .child(
                 frosted(t, holds_overlays("bar", bar))
                     .key("tile-bar")
@@ -3031,6 +3225,20 @@ fn tile(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f32) -
             .transition(bar_transition())
     });
     frame.children(overlay)
+}
+
+/// The frame of a stream that has the pane to itself, which is the pane. As with the box of one
+/// among several, a preview and its watched tile share the key.
+fn pane_frame(s: &App, t: &Theme, id: &str, video: El) -> El {
+    col()
+        .key(format!("tile-{id}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(backdrop(s, t))
+        .transition(Transition::opacity())
+        .motion(motion::SETTLE)
+        .child(video)
 }
 
 /// The box around a stream's picture. A preview and its watched tile share the key, so pressing
@@ -3087,47 +3295,64 @@ fn label_row(t: &Theme, name: String, dot: El) -> El {
         )
 }
 
-/// A running stream you haven't joined: the box it will play in, with Watch in the centre. A
-/// press anywhere on the box is that button's.
-fn preview(s: &App, t: &Theme, stream: &streaming::StreamInfo, supported: bool, mode: Mode) -> El {
+/// The least height of a box with room for the circle over an offer's words.
+const OFFER_CIRCLE: f32 = 160.0;
+
+/// A running stream you don't watch: the box it will play in, with Watch in the centre. A press
+/// anywhere on the box is that button's. `chat` is the open chat's top left corner, measured as
+/// the place is.
+fn preview(
+    s: &App,
+    t: &Theme,
+    stream: &streaming::StreamInfo,
+    supported: bool,
+    mode: Mode,
+    place: Place,
+    chat: Option<(f32, f32)>,
+) -> El {
     let blocked = watch_blocked(s, supported, stream);
+    let open = blocked.is_none();
     let thumbnail = mode == Mode::Thumbnail;
     let watch = button(
         t,
         &format!("watch-{}", stream.id),
-        // A thumbnail is too narrow for the reason, which stays in the tooltip.
-        if thumbnail {
-            "Watch"
-        } else {
-            blocked.unwrap_or("Watch")
+        match &blocked {
+            // A thumbnail is too narrow for the reason, which stays in the tooltip.
+            Some(blocked) if !thumbnail => blocked.words.clone(),
+            _ => "Watch".to_owned(),
         },
-        blocked.is_none().then_some(&icons::MONITOR_PLAY),
-        if blocked.is_none() {
+        open.then_some(&icons::MONITOR_PLAY),
+        if open {
             Variant::Primary
         } else {
             Variant::Secondary
         },
-        blocked
-            .is_none()
-            .then(|| Message::WatchStream(stream.id.clone())),
-    )
-    .help(blocked.unwrap_or("Join this stream"));
-    // Lit from above, so the box reads as a screen waiting rather than a hole in the pane.
-    let video = el()
+        open.then(|| Message::WatchStream(stream.id.clone())),
+    );
+    let watch = match watch_help(s, blocked) {
+        Some(help) => watch.help(help),
+        None => watch,
+    };
+    let mut video = el()
         .key("video")
         .grow(1.0)
         .min_h(0.0)
         .w_full()
         .fill(t.screen)
-        .linear_gradient(
+        .pr(under_chat(mode, Part::Words, place, chat))
+        .center();
+    // Lit from above, so the box reads as a screen waiting rather than a hole in the pane. A
+    // stream with the pane to itself is the pane, before you watch it as after.
+    if mode != Mode::Solo {
+        video = video.linear_gradient(
             std::f32::consts::PI,
             [
                 (0.0, Color::WHITE.alpha(0.07)),
                 (1.0, Color::WHITE.alpha(0.0)),
             ],
-        )
-        .center();
-    let video = if blocked.is_none() {
+        );
+    }
+    let video = if open {
         video
             .cursor(rune::Cursor::Pointer)
             .hover(Color::WHITE.alpha(0.05))
@@ -3140,6 +3365,7 @@ fn preview(s: &App, t: &Theme, stream: &streaming::StreamInfo, supported: bool, 
     // stream has the same button.
     let around = s.server().streaming.active();
     let hide = (around && bar_up(s, &stream.id)).then(|| {
+        let pad = if thumbnail { 4.0 } else { TILE_PAD };
         col()
             .key("offer-overlay")
             .absolute(0.0, 0.0)
@@ -3147,7 +3373,8 @@ fn preview(s: &App, t: &Theme, stream: &streaming::StreamInfo, supported: bool, 
             .h_full()
             .justify_end()
             .items_end()
-            .padding(if thumbnail { 4.0 } else { 8.0 })
+            .padding(pad)
+            .pr(pad + under_chat(mode, Part::Bar, place, chat))
             .child(
                 frosted(t, holds_overlays("bar", hide_button(t, stream, false)))
                     .radius(radius::CONTROL),
@@ -3157,6 +3384,7 @@ fn preview(s: &App, t: &Theme, stream: &streaming::StreamInfo, supported: bool, 
     if thumbnail {
         // Who it is over the way in, inside the box, so the box is all picture once watched.
         let name = row()
+            .max_w_full()
             .gap(6.0)
             .center_y()
             .min_w(0.0)
@@ -3169,7 +3397,13 @@ fn preview(s: &App, t: &Theme, stream: &streaming::StreamInfo, supported: bool, 
                     .truncate_fade()
                     .min_w(0.0),
             );
-        let offer = col().gap(8.0).center().min_w(0.0).child(name).child(watch);
+        let offer = col()
+            .max_w_full()
+            .gap(8.0)
+            .center()
+            .min_w(0.0)
+            .child(name)
+            .child(watch);
         let frame = tile_frame(t, &stream.id, video.child(offer)).children(hide);
         return right_click(hovered(frame, &stream.id), menu);
     }
@@ -3178,47 +3412,55 @@ fn preview(s: &App, t: &Theme, stream: &streaming::StreamInfo, supported: bool, 
         count => format!("{count} viewers"),
     };
     let audio = if stream.has_audio {
-        "Includes audio"
+        "With sound"
     } else {
-        "No audio"
+        "No sound"
     };
-    let (title, subtitle) = stream_lines(s, stream);
-    let publisher = publisher_name(s, stream.publisher);
+    let (who, what) = names(s, stream);
+    let full_name = in_one_line((who.clone(), what.clone()));
+    let about: Vec<String> = what
+        .into_iter()
+        .chain([viewers, audio.to_owned()])
+        .collect();
     // Who is sharing, what, and the way in, together where the picture will be. The screen is
     // dark on every palette, so its ink is white rather than the theme's.
     let offer = col()
         .key("controls")
         .max_w(420.0)
+        .min_w(0.0)
+        .shrink()
         .px(16.0)
         .gap(12.0)
         .center()
-        .child(
+        .children((place[3] >= OFFER_CIRCLE).then(|| {
             el().size(44.0, 44.0)
                 .radius(22.0)
                 .center()
-                .fill(super::rail::person_colour(&publisher))
+                .fill(super::rail::person_colour(&who))
                 .a11y_hidden()
                 .child(
-                    text(super::home::initials(&publisher))
+                    text(super::home::initials(&who))
                         .font(ty::BODY_STRONG)
                         .color(Color::WHITE),
-                ),
-        )
+                )
+        }))
         .child(
             col()
                 .key("stream-name")
+                .max_w_full()
                 .gap(3.0)
                 .center()
                 .min_w(0.0)
-                .help(format!("{} · {publisher}", stream.name))
+                .help(full_name)
                 .child(
                     row()
+                        .max_w_full()
                         .gap(8.0)
                         .center_y()
                         .min_w(0.0)
                         .child(lit_dot(t.live))
                         .child(
-                            text(title)
+                            text(who)
                                 .font(ty::TITLE)
                                 .color(Color::WHITE.alpha(0.94))
                                 .truncate_fade()
@@ -3226,16 +3468,22 @@ fn preview(s: &App, t: &Theme, stream: &streaming::StreamInfo, supported: bool, 
                         ),
                 )
                 .child(
-                    text(format!("{subtitle} · {viewers} · {audio}"))
+                    text(about.join(" · "))
                         .font(ty::SMALL)
                         .color(Color::WHITE.alpha(0.6))
+                        .max_w_full()
                         .truncate_fade()
                         .min_w(0.0),
                 ),
         )
         .child(watch);
-    let frame = tile_frame(t, &stream.id, video.child(offer)).children(hide);
-    right_click(hovered(frame, &stream.id), menu)
+    let video = video.child(offer);
+    let frame = if mode == Mode::Solo {
+        pane_frame(s, t, &stream.id, video)
+    } else {
+        tile_frame(t, &stream.id, video)
+    };
+    right_click(hovered(frame.children(hide), &stream.id), menu)
 }
 
 /// A stream's volume slider: up to 300%. Each stream has its own, and each streamer's streams
@@ -3247,20 +3495,8 @@ const STREAM_VOLUME: Range = Range {
     key_step: 5,
 };
 
-/// A stream's two lines: what it shows over who shares it, or the publisher first when the
-/// stream's own name only says it is a screen share.
-fn stream_lines(s: &App, stream: &streaming::StreamInfo) -> (String, String) {
-    let publisher = publisher_name(s, stream.publisher);
-    if publishing::generic_name(&stream.name) {
-        (publisher, stream.name.clone())
-    } else {
-        (stream.name.clone(), publisher)
-    }
-}
-
-/// What a watched stream's bar calls it, and the few words after that: only what the name
-/// doesn't say already, so nothing for a plain screen share. Of several shares of yours, each
-/// says what it sends.
+/// What a watched stream's bar calls it, and the few words after that, if there are any to add.
+/// Of several shares of yours, each says what it sends.
 fn bar_lines(s: &App, watch: &Watching) -> (String, Option<String>) {
     if let Some(key) = watch.own {
         let shares = &s.server().streaming.sharing.shares;
@@ -3274,9 +3510,7 @@ fn bar_lines(s: &App, watch: &Watching) -> (String, Option<String>) {
             },
         );
     }
-    let (title, subtitle) = stream_lines(s, &watch.stream);
-    let plain = publishing::generic_name(&watch.stream.name);
-    (title, (!plain).then_some(subtitle))
+    names(s, &watch.stream)
 }
 
 /// One of your shares, by key.
@@ -3418,6 +3652,8 @@ fn text_width(line: &str, points: f32) -> f32 {
 
 /// The gap between the groups on a stream's bar.
 const BAR_GAP: f32 = 10.0;
+/// How far a bar stands off the edges of a stream's box.
+const TILE_PAD: f32 = 8.0;
 /// Room for the volume in figures, up to 300%.
 const VOLUME_FIGURES: f32 = 32.0;
 /// The widest a stream's name gets before it is cut short.
@@ -3545,18 +3781,12 @@ fn controls(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f3
 
     let (title, words) = bar_lines(s, watch);
     let lines = watch.frame.as_ref().map_or(0, |frame| frame.height);
-    let detail = if receiving {
-        let quality = (large && lines > 0 && watch.own.is_none()).then(|| format!("{lines}p"));
-        let parts: Vec<String> = words.into_iter().chain(quality).collect();
-        parts.join(" · ")
-    } else {
-        watch.label().to_owned()
-    };
+    let quality = (large && lines > 0 && watch.own.is_none()).then(|| format!("{lines}p"));
+    // Not what the stream is waiting for: its box says that until it has a picture.
+    let parts = [words.map(|words| short(&words)), quality];
     let title_width = |title: &str| text_width(title, 13.0);
-    let detail_width = 8.0 + text_width(&detail, 11.5);
     let wants = if large {
-        // Until a picture is there, the words say what the stream is waiting for.
-        title_width(&title) + if receiving { 0.0 } else { detail_width }
+        title_width(&title)
     } else {
         // Tiles in a grid answer together, from the longest name, so neighbours look alike.
         s.server()
@@ -3600,9 +3830,17 @@ fn controls(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f3
     let slider_width = if large { 116.0 } else { 64.0 };
     let slider = fits(sound, slider_width + 10.0);
     let figure = fits(slider && large, VOLUME_FIGURES + 8.0);
-    let detail = (!detail.is_empty()
-        && (!receiving || title_width(&title) + detail_width <= room.max(wants)))
-    .then_some(detail);
+    let room = room
+        .max(wants)
+        .min(if large { LARGE_NAME } else { GRID_BAR });
+    let detail = parts.into_iter().flatten().fold(None, |said, part| {
+        let more = in_one_line(match &said {
+            Some(said) => (String::clone(said), Some(part)),
+            None => (part, None),
+        });
+        let fits = title_width(&title) + 8.0 + text_width(&more, 11.5) <= room;
+        if fits { Some(more) } else { said }
+    });
 
     let name = row()
         .key("stream-name")
@@ -3615,11 +3853,7 @@ fn controls(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f3
                 "{}\nYour own picture, as viewers get it. Only you see it here.",
                 share_name(share)
             ),
-            None => format!(
-                "{} · {}",
-                watch.stream.name,
-                publisher_name(s, watch.stream.publisher)
-            ),
+            None => in_one_line(names(s, &watch.stream)),
         })
         .child(
             text(title)
@@ -3679,7 +3913,7 @@ fn controls(s: &App, t: &Theme, k: &Kit, watch: &Watching, mode: Mode, width: f3
                 t,
                 "own-options",
                 &icons::SLIDERS,
-                "Share options: Performance or Quality, sound, and who watches",
+                "Share options",
                 Variant::Floating,
                 Some(Message::OpenShare(Some(share.key))),
             )
@@ -3794,9 +4028,9 @@ fn stats(s: &App, watch: &Watching) -> El {
         )
         .child(line(format!(
             "{} packets · {} frames · {} shown · {}",
-            stats.packets,
-            stats.decoded_frames,
-            s.server().streaming.surfaces.get(watch.slot).presented(),
+            thousands(stats.packets),
+            thousands(stats.decoded_frames),
+            thousands(s.server().streaming.surfaces.get(watch.slot).presented()),
             usage::format_bytes(stats.bytes as f64)
         )))
         .child(line(format!(
@@ -3816,7 +4050,7 @@ fn stats(s: &App, watch: &Watching) -> El {
         panel = panel.child(line(stats.codec_parameters.clone()));
     }
     if !stats.publisher_version.is_empty() {
-        panel = panel.child(line(format!("Publisher: {}", stats.publisher_version)));
+        panel = panel.child(line(format!("Streamer's app: {}", stats.publisher_version)));
     }
     if !watch.detail.is_empty() {
         panel = panel.child(line(watch.detail.clone()));
@@ -3827,8 +4061,9 @@ fn stats(s: &App, watch: &Watching) -> El {
 
 /// What to share, laid out rather than behind a menu: Screen, Window or Camera, then the
 /// screens as small pictures to click, or the windows or cameras as rows beside a picture of the
-/// chosen one. The main screen starts chosen, so Go Live works at once.
-fn source_picker(s: &App, t: &Theme, k: &Kit) -> El {
+/// chosen one. The main screen starts chosen, so Go Live works at once. `rows` is how many of
+/// those rows show at a time.
+fn source_picker(s: &App, t: &Theme, k: &Kit, rows: f32) -> El {
     let sharing = &s.server().streaming.sharing;
     let groups: Vec<SourceGroup> = SourceGroup::ALL
         .into_iter()
@@ -3885,7 +4120,7 @@ fn source_picker(s: &App, t: &Theme, k: &Kit) -> El {
     let picker = col().key("share-source").w_full().gap(12.0).child(header);
     match current {
         Some(SourceGroup::Screen) => picker.child(screen_tiles(s, t)),
-        Some(group) => picker.child(source_rows(s, t, k, group)),
+        Some(group) => picker.child(source_rows(s, t, k, group, rows)),
         None => picker,
     }
 }
@@ -3998,7 +4233,7 @@ fn source_frame(s: &App, t: &Theme, source: Option<&ShareSource>, on: bool) -> E
 }
 
 /// Windows or cameras as rows, the game being played first, beside a picture of the chosen one.
-fn source_rows(s: &App, t: &Theme, k: &Kit, group: SourceGroup) -> El {
+fn source_rows(s: &App, t: &Theme, k: &Kit, group: SourceGroup, shown: f32) -> El {
     let sharing = &s.server().streaming.sharing;
     let game = |source: &ShareSource| {
         group == SourceGroup::Window && s.ui.quick_sources.iter().any(|q| q.kind == source.kind)
@@ -4072,7 +4307,7 @@ fn source_rows(s: &App, t: &Theme, k: &Kit, group: SourceGroup) -> El {
                     col()
                         .key("share-rows-scroll")
                         .w_full()
-                        .max_h(SHARE_ROW * 4.5 + 8.0)
+                        .max_h(SHARE_ROW * shown + 8.0)
                         .scroll(rune::ScrollSpec {
                             stick_bottom: false,
                         })
@@ -4088,7 +4323,11 @@ const IN_USE: &str = "Sharing";
 const IN_USE_HELP: &str =
     "You share this already. Its line above the voice buttons changes or stops it.";
 
-/// Choosing what to share, its quality and audio; or, for a running share, who watches.
+/// How wide the dialog is that chooses and changes what you share.
+pub(super) const SHARE_DIALOG: f32 = 560.0;
+
+/// Choosing what to share, who may watch, its sound and its quality; or, for a running share,
+/// who watches, and what of that can change while it is live.
 pub fn share_dialog(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     if !s.server().streaming.share_open {
         return;
@@ -4100,62 +4339,17 @@ pub fn share_dialog(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut V
         .layout_size("window")
         .map_or(s.window_size.1, |size| size[1]);
     let actions;
-    let mut body = col().key("share-body").w_full().px(16.0).pb(16.0).gap(14.0);
+    let mut body = col().key("share-body").w_full().px(16.0).pb(4.0).gap(14.0);
     if let Some(status) = editing {
         // One line on what runs, then who watches, then the settings that change live.
-        let mut summary = row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(lit_dot(t.live))
-            .child(
-                text(if status.source.is_empty() {
-                    format!(
-                        "{} / {} watching",
-                        status.viewers.len(),
-                        streaming::publishing::MAX_VIEWERS
-                    )
-                } else {
-                    format!(
-                        "{} · {} / {} watching",
-                        status.source,
-                        status.viewers.len(),
-                        streaming::publishing::MAX_VIEWERS
-                    )
-                })
-                .font(ty::BODY_STRONG)
-                .color(t.text)
-                .min_w(0.0)
-                .truncate_fade(),
-            );
-        if !status.detail.is_empty() {
-            summary = summary.child(
-                faint(t, format!("· {}", status.detail))
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate_fade(),
-            );
-        }
-        body = body.child(summary);
-        if sharing.audio {
-            body = body.child(meter(
-                t,
-                "share-audio-level",
-                status.audio_level.min(1.0),
-                t.live,
-            ));
-        }
+        body = body.child(running_line(t, status));
         for (id, name, ready) in &status.viewers {
             body = body.child(
                 row()
                     .key(format!("viewer-{id}"))
                     .gap(8.0)
                     .center_y()
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(if *ready {
-                        t.good
-                    } else {
-                        t.fair
-                    }))
+                    .child(lit_dot(if *ready { t.good } else { t.fair }))
                     .child(
                         text(format!(
                             "{name} · {}",
@@ -4167,11 +4361,11 @@ pub fn share_dialog(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut V
             );
         }
         for (id, name) in &status.requests {
-            body = body.child(request_inline(t, status, *id, name));
+            body = body.child(request_inline(s, t, status, *id, name));
         }
-        body = body.child(divider(t));
-        // Quality and sound change while live; what is shared and who may watch stay.
-        body = quality_fields(s, t, k, body, false, &mut menus).child(audio_field(s, t, k));
+        // Sound and quality change while live; what is shared and who may watch stay.
+        body = body.child(divider(t)).child(audio_field(s, t, k));
+        body = quality_fields(s, t, k, body, &mut menus);
         actions = row()
             .w_full()
             .gap(size::GAP)
@@ -4193,17 +4387,20 @@ pub fn share_dialog(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut V
                 Some(Message::StopSharing(Some(status.key))),
             ));
     } else {
-        body = body.child(source_picker(s, t, k));
-        body = quality_fields(s, t, k, body, true, &mut menus).child(audio_field(s, t, k));
+        // What people get to see and who they are comes first, and stays in view in the
+        // smallest window.
+        let rows = if height < 600.0 { 3.5 } else { 4.5 };
+        body = body
+            .child(source_picker(s, t, k, rows))
+            .child(privacy_field(s, t))
+            .child(audio_field(s, t, k));
         if sharing.audio && sharing.shares.iter().any(|share| share.asks_sound()) {
             body = body.child(faint(
                 t,
                 "Your other share sends your PC's sound already; whoever watches both hears it twice.",
             ));
         }
-        if !sharing.ended.is_empty() {
-            body = body.child(muted(t, sharing.ended.clone()));
-        }
+        body = quality_fields(s, t, k, body, &mut menus);
         let ready = sharing
             .selected
             .as_ref()
@@ -4228,22 +4425,22 @@ pub fn share_dialog(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut V
                     "Go Live",
                     Some(&icons::SCREEN_SHARE),
                     Variant::Primary,
-                    (!sharing.loading && ready && !sharing.full()).then_some(Message::StartSharing),
+                    (ready && !sharing.full()).then_some(Message::StartSharing),
                 )
                 .default_button(),
             );
     }
     Dialog::new(
         "share",
-        match editing {
-            Some(status) => share_title(status),
-            None if sharing.active() => "Share another screen or camera",
-            None => "Share screen or camera",
+        if editing.is_none() && sharing.active() {
+            "Share Something Else"
+        } else {
+            "Share Options"
         },
     )
     .open(true)
     .fit()
-    .width(560.0)
+    .width(SHARE_DIALOG)
     .on_close(|s: &mut App| {
         let _ = s.update(Message::CloseShare);
         s.sync_fields();
@@ -4254,8 +4451,7 @@ pub fn share_dialog(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut V
                 .key("share-scroll")
                 .w_full()
                 .min_h(0.0)
-                // The centred dialog stays below Windows' in-app window buttons.
-                .max_h((height - 180.0 - if cfg!(windows) { 72.0 } else { 0.0 }).max(220.0))
+                .max_h((height - SHARE_FRAME - 2.0 * SHARE_MARGIN).max(220.0))
                 .scroll(rune::ScrollSpec {
                     stick_bottom: false,
                 })
@@ -4268,11 +4464,74 @@ pub fn share_dialog(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut V
     layer.extend(menus);
 }
 
-/// Performance or Quality, and while choosing a share also who may watch at the far end,
-/// with one line saying what it sends and a toggle for every value one by one. Editing a value
-/// there makes the line read "Custom" until a preset is picked again. For a camera, what one
-/// starts with comes first.
-fn quality_fields(s: &App, t: &Theme, k: &Kit, body: El, privacy: bool, menus: &mut Vec<El>) -> El {
+/// What the share dialog's title and its buttons take of its height.
+const SHARE_FRAME: f32 = 110.0;
+/// What stays free over and under the centred dialog. On Windows that is where the in-app
+/// window buttons are.
+const SHARE_MARGIN: f32 = if cfg!(windows) {
+    size::HEADER + 4.0
+} else {
+    16.0
+};
+
+/// A running share in one line: what it shows, how many watch and who may, or that it is on its
+/// way and what it waits for.
+fn running_line(t: &Theme, status: &Status) -> El {
+    let note = if status.live {
+        format!("{} · {}", watching_words(status), status.access.label())
+    } else {
+        format!("Going live · {}", status.detail)
+    };
+    let part = |words: String| text(words).shrink().min_w(0.0).truncate_fade();
+    row()
+        .key("share-running")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(if status.live {
+            lit_dot(t.live)
+        } else {
+            pulse(t.live)
+        })
+        .child(part(share_name(status)).font(ty::BODY_STRONG).color(t.text))
+        .child(part(format!("· {note}")).font(ty::SMALL).color(t.muted))
+}
+
+/// Who may watch what you are about to share, with what that means beside it.
+fn privacy_field(s: &App, t: &Theme) -> El {
+    let access = s.server().streaming.sharing.access;
+    let options = Access::ALL.iter().map(|access| {
+        let glyph = match access {
+            Access::Public => &icons::GLOBE,
+            Access::Private => &icons::LOCK,
+        };
+        (glyph, access.label(), Message::ShareAccess(*access))
+    });
+    col()
+        .key("share-privacy-field")
+        .w_full()
+        .gap(10.0)
+        .child(field_label(t, "Privacy"))
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(choice(
+                    t,
+                    "share-privacy",
+                    "Privacy",
+                    options.collect(),
+                    Access::ALL.iter().position(|a| *a == access),
+                ))
+                .child(faint(t, access.help()).grow(1.0).min_w(0.0).truncate_fade()),
+        )
+}
+
+/// Performance or Quality, with one line saying what it sends and a toggle for every value one
+/// by one. Editing a value there makes the line read "Custom" until a preset is picked again.
+/// For a camera, what one starts with comes first.
+fn quality_fields(s: &App, t: &Theme, k: &Kit, body: El, menus: &mut Vec<El>) -> El {
     let sharing = &s.server().streaming.sharing;
     let quality = sharing.quality;
     let camera = (sharing.subject == Subject::Camera).then(|| {
@@ -4319,42 +4578,6 @@ fn quality_fields(s: &App, t: &Theme, k: &Kit, body: El, privacy: bool, menus: &
                 preset,
             )),
     );
-    // Set once and left alone, so it comes after the preset, with what it means beside it.
-    let privacy = privacy.then(|| {
-        col()
-            .key("share-privacy-field")
-            .w_full()
-            .gap(10.0)
-            .child(field_label(t, "Privacy"))
-            .child(
-                row()
-                    .w_full()
-                    .gap(12.0)
-                    .center_y()
-                    .child(choice(
-                        t,
-                        "share-privacy",
-                        "Privacy",
-                        Access::ALL
-                            .iter()
-                            .map(|access| {
-                                let glyph = match access {
-                                    Access::Public => &icons::GLOBE,
-                                    Access::Private => &icons::LOCK,
-                                };
-                                (glyph, access.label(), Message::ShareAccess(*access))
-                            })
-                            .collect(),
-                        Access::ALL.iter().position(|a| *a == sharing.access),
-                    ))
-                    .child(
-                        faint(t, sharing.access.help())
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate_fade(),
-                    ),
-            )
-    });
     let mut line = format!(
         "{} · {} fps · up to {:.1} Mbit/s per viewer",
         quality.resolution.label(),
@@ -4380,26 +4603,33 @@ fn quality_fields(s: &App, t: &Theme, k: &Kit, body: El, privacy: bool, menus: &
                     .min_w(0.0)
                     .child(faint(t, line).truncate_fade().help(total)),
             )
-            .child(flush_end(button(
-                t,
-                "share-advanced",
-                "Advanced",
-                Some(if advanced {
-                    &icons::CHEVRON_UP
-                } else {
-                    &icons::CHEVRON_DOWN
+            .child(
+                flush_end(button(
+                    t,
+                    "share-advanced",
+                    "Advanced",
+                    Some(if advanced {
+                        &icons::CHEVRON_UP
+                    } else {
+                        &icons::CHEVRON_DOWN
+                    }),
+                    Variant::Ghost,
+                    Some(Message::ShareAdvanced(!advanced)),
+                ))
+                // In a small window they open under the dialog's edge: bring them up.
+                .chain_on_press(move |_: &mut App, tx: &mut Tx| {
+                    if !advanced {
+                        tx.scroll_to_bottom("share-scroll");
+                    }
                 }),
-                Variant::Ghost,
-                Some(Message::ShareAdvanced(!advanced)),
-            ))),
+            ),
     );
     // Right under the toggle that opens them.
-    let body = if advanced {
+    if advanced {
         advanced_fields(s, t, k, body, menus)
     } else {
         body
-    };
-    body.children(privacy)
+    }
 }
 
 /// Resolution, frame rate, bitrates, what gives way, and the audio output, one by one.
@@ -4440,7 +4670,7 @@ fn advanced_fields(s: &App, t: &Theme, k: &Kit, body: El, menus: &mut Vec<El>) -
             "share-video-bitrate",
             "Video bitrate per viewer",
             quality.video_kbps as i32,
-            format!("{} kbps", quality.video_kbps),
+            format!("{} kbit/s", thousands(quality.video_kbps)),
             Range {
                 min: 250,
                 max: 20_000,
@@ -4465,11 +4695,14 @@ fn advanced_fields(s: &App, t: &Theme, k: &Kit, body: El, menus: &mut Vec<El>) -
         );
     if sharing.audio {
         let outputs: Vec<String> = s.devices.outputs.iter().map(|d| d.name.clone()).collect();
-        let current = sharing
-            .audio_device
-            .as_ref()
-            .or(s.devices.output.as_ref())
-            .map(|device| device.name.clone());
+        // A chosen output that's unplugged stays chosen, and says so.
+        let current = s.share_sound_output().map(|device| {
+            if s.devices.outputs.contains(&device) {
+                device.name
+            } else {
+                format!("{} (not connected)", device.name)
+            }
+        });
         body = body
             .child(field_label(t, "Take the sound from"))
             .child(picker(
@@ -4490,9 +4723,9 @@ fn advanced_fields(s: &App, t: &Theme, k: &Kit, body: El, menus: &mut Vec<El>) -
             .child(quality_slider(
                 t,
                 "share-audio-bitrate",
-                "Audio bitrate per viewer",
+                "Sound bitrate per viewer",
                 quality.audio_kbps as i32,
-                format!("{} kbps", quality.audio_kbps),
+                format!("{} kbit/s", quality.audio_kbps),
                 Range {
                     min: 32,
                     max: 320,
@@ -4506,33 +4739,33 @@ fn advanced_fields(s: &App, t: &Theme, k: &Kit, body: El, menus: &mut Vec<El>) -
     body
 }
 
-/// Whether your PC's sound goes along, in the words the stage's switch has; Flexspeak's own
-/// voices and sounds are left out of it.
+/// Whether your PC's sound goes along, in the words the stage's switch has. While a share runs
+/// with it, how loud it is shows right under, or that it can't be had at the moment.
 fn audio_field(s: &App, t: &Theme, k: &Kit) -> El {
     let sharing = &s.server().streaming.sharing;
-    let lost = sharing
-        .editing_share()
-        .is_some_and(|share| share.sound_lost);
-    let note = if lost {
-        "Its output is gone. The sound comes back with the next one that works."
-    } else {
-        SYSTEM_AUDIO_NOTE
-    };
-    row()
-        .key("share-audio-field")
+    let now = sharing.editing_share().and_then(|share| {
+        if share.sound_lost {
+            let words = "It can't be recorded right now. It follows as soon as it can.";
+            Some(faint(t, words))
+        } else {
+            let level = share.audio_level.min(1.0);
+            (share.system_audio).then(|| meter(t, "share-audio-level", level, t.live))
+        }
+    });
+    let line = row()
         .w_full()
         .gap(16.0)
         .center_y()
+        .help(SYSTEM_AUDIO_NOTE)
         .child(
-            col()
+            text(INCLUDE_SOUND)
+                .font(ty::BODY)
+                .color(t.text)
                 .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text(INCLUDE_SOUND).font(ty::BODY).color(t.text))
-                .child(faint(t, note)),
+                .min_w(0.0),
         )
         .child(
-            Switch::new(s.server().streaming.sharing.audio)
+            Switch::new(sharing.audio)
                 .label(INCLUDE_SOUND)
                 .hide_label()
                 .on_toggle_tx(move |s: &mut App, tx| {
@@ -4541,7 +4774,13 @@ fn audio_field(s: &App, t: &Theme, k: &Kit) -> El {
                 })
                 .build(k)
                 .key("share-audio"),
-        )
+        );
+    col()
+        .key("share-audio-field")
+        .w_full()
+        .gap(8.0)
+        .child(line)
+        .children(now)
 }
 
 fn resolution_picker(s: &App, k: &Kit, menus: &mut Vec<El>) -> El {
@@ -4563,7 +4802,7 @@ fn resolution_picker(s: &App, k: &Kit, menus: &mut Vec<El>) -> El {
 }
 
 /// The width inside the share dialog's edges, which its pickers span.
-const SHARE_WIDTH: f32 = 528.0;
+const SHARE_WIDTH: f32 = SHARE_DIALOG - 32.0;
 /// Three source pictures fill the dialog's width, 16:9 like most screens.
 const SHARE_TILE_GAP: f32 = 12.0;
 const SHARE_TILE_WIDTH: f32 = (SHARE_WIDTH - 2.0 * SHARE_TILE_GAP) / 3.0;

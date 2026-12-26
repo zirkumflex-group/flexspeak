@@ -132,6 +132,8 @@ struct Page {
     /// What the cans last sent were, so they travel only when they change.
     sent_cans: Option<(usize, i64)>,
     sent_visit: Option<(i64, usize)>,
+    /// The can whose card opens with the next state sent.
+    opened: Option<i64>,
 }
 
 impl Page {
@@ -151,6 +153,7 @@ impl Page {
             beside_names: true,
             sent_cans: None,
             sent_visit: None,
+            opened: None,
         }
     }
 
@@ -228,7 +231,7 @@ impl Page {
             "add" => {
                 let id = text("flavour");
                 match FLAVOURS.iter().position(|flavour| flavour.id == id) {
-                    Some(index) => tracker.add_online(index),
+                    Some(index) => tracker.add_online(index, now()),
                     None => Vec::new(),
                 }
             }
@@ -275,13 +278,13 @@ impl Page {
     }
 
     fn answered(&mut self, answer: Answer) -> Vec<Effect> {
-        let added = matches!(&answer, Answer::Added(Ok(_)));
-        let had = self.tracker.cans.len();
         let effects = self.tracker.answer(answer);
-        // A new card: your channel hears of it, if the account has this identity linked.
-        if added && self.tracker.cans.len() > had {
+        // A new card opens, also one found again after its answer was lost. Your channel hears
+        // of it, if the account has this identity linked.
+        if std::mem::take(&mut self.tracker.fresh) {
             self.levels.stale(Instant::now());
-            if let Some(can) = self.tracker.cans.last()
+            self.opened = self.tracker.featured().map(|can| can.id);
+            if let Some(can) = self.tracker.featured()
                 && self.linked()
             {
                 self.sink.send(&json!({
@@ -331,6 +334,7 @@ impl Page {
                     name: self.nickname.trim().to_owned(),
                     uid: identity.key().to_pub().get_uid(),
                     linked: false,
+                    here: true,
                 });
                 self.tracker.found(found.into_iter().collect());
             }
@@ -362,6 +366,10 @@ impl Page {
                         tries_left: None,
                     }),
                 };
+                reply(Answer::Linked(uid, result));
+            })),
+            Effect::Unlink(uid) => drop(tokio::spawn(async move {
+                let result = server.unlink(&uid).await;
                 reply(Answer::Linked(uid, result));
             })),
             Effect::Cans => drop(tokio::spawn(async move {
@@ -491,6 +499,9 @@ impl Page {
         if self.sent_cans != Some(cans) {
             self.sent_cans = Some(cans);
             state["cans"] = t.cans.iter().map(can).collect();
+        }
+        if let Some(id) = self.opened.take() {
+            state["opened"] = json!(id);
         }
         match &t.visit {
             Some(visit) => {

@@ -35,6 +35,15 @@ fn filed(scope: &Scope, room: u64) -> (i64, String) {
     }
 }
 
+/// How a line's kind is stored. One a newer version added reads as a message.
+fn stored(kind: Kind) -> i64 {
+    match kind {
+        Kind::Message | Kind::Notice => 0,
+        Kind::Poke => 1,
+        Kind::Unsent => 2,
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(folder) = path.parent() {
@@ -101,7 +110,7 @@ impl Store {
                     server,
                     scope,
                     key,
-                    i64::from(entry.kind == Kind::Poke),
+                    stored(entry.kind),
                     entry.own,
                     entry.from,
                     entry.who,
@@ -134,7 +143,7 @@ impl Store {
                     server,
                     scope,
                     key,
-                    i64::from(entry.kind == Kind::Poke),
+                    stored(entry.kind),
                     entry.own,
                     entry.text,
                     entry.at,
@@ -193,10 +202,10 @@ impl Store {
                             1 => Scope::Server,
                             _ => Scope::Private(key),
                         },
-                        kind: if row.get::<_, i64>(2)? == 1 {
-                            Kind::Poke
-                        } else {
-                            Kind::Message
+                        kind: match row.get(2)? {
+                            1 => Kind::Poke,
+                            2 => Kind::Unsent,
+                            _ => Kind::Message,
                         },
                         own: row.get(3)?,
                         from: row.get(4)?,
@@ -513,6 +522,46 @@ mod tests {
 
         store.clear().unwrap();
         assert!(store.load("ts:abc").unwrap().tabs.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_message_that_wasnt_sent_comes_back_as_one_and_a_kind_from_later_as_a_message() {
+        let root = folder("unsent");
+        let path = root.join(FILE);
+        let mut chat = Chat::default();
+        chat.enter(1, "Lobby");
+        chat.draft = "[b]pull[/b]".into();
+        let number = chat.number();
+        chat.sent(
+            number,
+            Scope::Channel,
+            "[b]pull[/b]",
+            std::time::Instant::now(),
+        );
+        chat.draft = "next".into();
+        chat.refused(Some(number), true);
+        let lines = chat.unsaved();
+        {
+            let mut store = Store::open(&path).unwrap();
+            store.append("one.example", &lines).unwrap();
+            store
+                .db
+                .execute(
+                    "INSERT INTO lines (server, scope, key, kind, own, sender, place, body, at)
+                     VALUES ('one.example', 1, '', 99, 0, 'Lukas', '', 'restart at 4', 1)",
+                    [],
+                )
+                .unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let loaded = store.load("one.example").unwrap();
+        let kinds: Vec<_> = loaded.lines.iter().map(|line| line.kind).collect();
+        assert_eq!(kinds, [Kind::Unsent, Kind::Message]);
+        assert_eq!(loaded.lines[0].text, "[b]pull[/b]", "As it was typed");
+        // Sent after all, it leaves the file as well.
+        store.forget("one.example", &lines).unwrap();
+        assert_eq!(store.load("one.example").unwrap().lines.len(), 1);
         let _ = std::fs::remove_dir_all(root);
     }
 

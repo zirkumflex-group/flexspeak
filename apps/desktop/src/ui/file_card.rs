@@ -11,6 +11,7 @@
 use rune::{El, Span, TextStyle, Tx, col, el, icon, rich, row, text};
 use rune_kit::{Kit, Markdown, MarkdownStyle};
 
+use super::file_lists::{self, Files, Look};
 use super::theme::{Theme, ty};
 use super::widgets::{Variant, button, divider, icon_button, meter, well};
 use super::{dispatch, icons, send};
@@ -109,9 +110,9 @@ pub fn card(t: &Theme, k: &Kit, previews: &Previews, shared: &Shared) -> El {
             "copy",
             &icons::COPY,
             if cut {
-                "Copy the First 64 KB"
+                "Copy the first 64 KB"
             } else {
-                "Copy Text"
+                "Copy the text"
             },
             Variant::Ghost,
             Some(Message::ChatPreviewCopy(shared.token.clone())),
@@ -134,7 +135,7 @@ pub fn card(t: &Theme, k: &Kit, previews: &Previews, shared: &Shared) -> El {
             t,
             "browser",
             &icons::EXTERNAL_LINK,
-            "Open in Browser",
+            "Open in the browser",
             Variant::Ghost,
             (!gone).then(|| Message::ChatFileLink(shared.link.clone())),
         ));
@@ -278,11 +279,11 @@ fn text_preview(
             .style(markdown_style(t, k))
             .selectable(true)
             .wrap_anywhere(true)
-            .on_link_tx(|_: &mut App, url: &str, tx: &mut Tx| {
+            .on_link_tx(|s: &mut App, url: &str, tx: &mut Tx| {
                 // Someone else's file: web addresses only, never mail or anything local.
                 let lower = url.trim_start().to_ascii_lowercase();
                 if lower.starts_with("https://") || lower.starts_with("http://") {
-                    let _ = tx.open_url(url);
+                    super::open_link(s, url, tx);
                 }
             })
             .build(k)
@@ -427,25 +428,13 @@ fn zip_list(t: &Theme, files: &[(String, u64)], count: usize) -> El {
 
 // ---- downloads ----
 
-/// Files being saved from chat, over the message box under a hairline, as files on their
-/// way out are.
-pub fn downloads(s: &App, t: &Theme) -> Option<El> {
-    let rows: Vec<El> = s
-        .previews
-        .downloads()
-        .map(|(token, download)| download_row(t, token, download))
-        .collect();
-    (!rows.is_empty()).then(|| {
-        col()
-            .key("chat-downloads")
-            .role("list")
-            .label("Downloads")
-            .w_full()
-            .px(12.0)
-            .pt(8.0)
-            .child(divider(t).mb(4.0))
-            .children(rows)
-    })
+/// Files being saved from chat, over the message box as files on their way out are.
+pub fn downloads(s: &App, t: &Theme, k: &Kit, look: Look) -> Option<El> {
+    let files = s.previews.downloads();
+    let words = file_lists::saving(files.map(|(_, download)| download));
+    let files = s.previews.downloads();
+    let rows = files.map(|(token, download)| download_row(t, token, download));
+    file_lists::over_box(t, k, Files::Saving, look, words, rows.collect())
 }
 
 /// One file being saved: its name, how far it got, where it went or why it stopped.
@@ -468,7 +457,7 @@ fn download_row(t: &Theme, token: &str, download: &Download) -> El {
             t,
             "reveal",
             &icons::FOLDER_OPEN,
-            "Show in Folder",
+            "Show in its folder",
             Variant::Ghost,
             Some(Message::ChatDownloadReveal(token.to_owned())),
         ));
@@ -478,7 +467,7 @@ fn download_row(t: &Theme, token: &str, download: &Download) -> El {
         "stop",
         &icons::X,
         if download.state.busy() {
-            "Stop Downloading"
+            "Stop downloading"
         } else {
             "Remove"
         },

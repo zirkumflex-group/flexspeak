@@ -2,6 +2,8 @@ use super::{
     protocol,
     publishing::{Options, ShareSource, Still},
 };
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios"))]
+use anyhow::Context as _;
 use anyhow::Result;
 use serde_json::Value;
 use std::sync::{
@@ -55,37 +57,60 @@ pub enum Output {
         audio: u64,
         level: f32,
     },
-    /// Whether system audio goes out now, for a share that asked for it.
+    /// Whether system audio goes out now, for a share that asked for it. Said whenever that
+    /// changes, and in answer to every `Configure` that asks for it.
     Sound(bool),
     /// System audio could not be opened or its output went away; the share carries on without
-    /// it. Shown as "System audio not shared", so other problems need a variant of their own.
-    Warning(String),
+    /// it. Shown as "Your PC's sound isn't shared", so other problems need a variant of their
+    /// own.
+    Warning(anyhow::Error),
     /// Fast capture gave up during the share, which carries on with the standard capture.
-    StandardCapture(String),
-    Failed(String),
+    StandardCapture(anyhow::Error),
+    /// The share is over.
+    Failed(anyhow::Error),
 }
+
+/// Words for whoever shares, given to an error where it is known what went wrong for them. An
+/// error without them is only for the log: they read a general sentence instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plain(pub &'static str);
+impl std::fmt::Display for Plain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Plain {}
 pub struct Publisher {
     pub input: mpsc::Sender<Input>,
     pub output: mpsc::Receiver<Output>,
     pub stop: Stop,
 }
+/// Stops a share's capture straight from the window.
 #[derive(Debug, Clone)]
 pub struct Stop {
     cancel: watch::Sender<bool>,
     active: Arc<AtomicBool>,
+    by_you: Arc<AtomicBool>,
 }
 impl Stop {
+    /// You stop the share.
     pub fn stop(&self) {
+        self.by_you.store(true, Ordering::Release);
+        self.end();
+    }
+    /// Whether you stopped the share. One that ended for another reason, taking its capture
+    /// with it, wasn't stopped, and may go on later.
+    pub fn stopped(&self) -> bool {
+        self.by_you.load(Ordering::Acquire)
+    }
+    fn end(&self) {
         self.active.store(false, Ordering::Release);
         self.cancel.send_replace(true);
-    }
-    pub fn stopped(&self) -> bool {
-        *self.cancel.borrow()
     }
 }
 impl Drop for Publisher {
     fn drop(&mut self) {
-        self.stop.stop();
+        self.stop.end();
     }
 }
 
@@ -107,6 +132,7 @@ pub fn test_worker() -> (
             stop: Stop {
                 cancel,
                 active: active.clone(),
+                by_you: Arc::default(),
             },
         },
         commands,
@@ -186,13 +212,20 @@ pub fn start(options: Options) -> Result<Publisher> {
                 runtime.block_on(native::run(options, commands, cancelled, running, &events))
             })();
             if let Err(error) = result {
-                let _ = events.try_send(Output::Failed(error.to_string()));
+                let _ = events.try_send(Output::Failed(error));
             }
-        })?;
+        })
+        .context(Plain(
+            "Your computer couldn't start the capture. Try again.",
+        ))?;
     Ok(Publisher {
         input,
         output,
-        stop: Stop { cancel, active },
+        stop: Stop {
+            cancel,
+            active,
+            by_you: Arc::default(),
+        },
     })
 }
 
@@ -273,8 +306,23 @@ mod native {
         options.set_include_cursor(true);
         #[cfg(target_os = "macos")]
         options.set_sck_system_picker(picker);
-        DesktopCapturer::new(options).ok_or_else(|| {
-            anyhow!("Screen capture is unavailable. Check screen-recording permission.")
+        DesktopCapturer::new(options).ok_or_else(|| anyhow!(NO_CAPTURE))
+    }
+    #[cfg(target_os = "macos")]
+    const NO_CAPTURE: Plain =
+        Plain("macOS doesn't let Flexspeak record the screen. Allow it in System Settings.");
+    #[cfg(target_os = "windows")]
+    const NO_CAPTURE: Plain = Plain("Windows didn't let Flexspeak record the screen.");
+
+    /// Why a source can't be shared any more, once it is gone.
+    #[cfg(not(target_os = "ios"))]
+    fn gone(kind: &SourceKind) -> Plain {
+        Plain(match kind {
+            SourceKind::Window(_) => "The window was closed.",
+            SourceKind::Screen(Some(_)) => "That screen isn't connected any more.",
+            // The system chose it, and ended it.
+            SourceKind::Screen(None) => "The screen or window can't be recorded any more.",
+            SourceKind::Camera(_) => "The camera isn't connected any more.",
         })
     }
     /// The capturer's id for the main screen: the screen the system calls primary, else the
@@ -662,7 +710,7 @@ mod native {
         largest: Arc<std::sync::atomic::AtomicU64>,
         intermediate: Mutex<Option<I420Buffer>>,
         latest: Arc<Mutex<Option<I420Buffer>>>,
-        failure: Arc<Mutex<Option<String>>>,
+        failure: Arc<Mutex<Option<anyhow::Error>>>,
     }
     impl Sink {
         /// Whether this picture is worth any work: asked before anything is converted.
@@ -682,7 +730,7 @@ mod native {
         fn keep(&self, picture: Result<I420Buffer>) {
             match picture {
                 Ok(buffer) => *self.latest.lock().unwrap() = Some(buffer),
-                Err(error) => *self.failure.lock().unwrap() = Some(error.to_string()),
+                Err(error) => *self.failure.lock().unwrap() = Some(error),
             }
         }
         #[cfg(not(target_os = "ios"))]
@@ -812,7 +860,9 @@ mod native {
             #[cfg(target_os = "macos")]
             ensure!(
                 !device.supports_input(),
-                "This output also exposes microphone input. Choose an output-only system-audio device, such as the Mac speakers."
+                Plain(
+                    "macOS can't record an output that has a microphone, too. Take the sound from another one, such as the Mac's speakers."
+                )
             );
             let config = device.default_output_config()?;
             ensure!(
@@ -827,10 +877,18 @@ mod native {
                 };
             }
             let stream = match config.sample_format() {
-                SampleFormat::F32 => stream!(f32), SampleFormat::I16 => stream!(i16),
-                SampleFormat::I32 => stream!(i32), SampleFormat::U16 => stream!(u16),
-                SampleFormat::F64 => stream!(f64), other => bail!("Unsupported system-audio format: {other}"),
-            }.context("Cannot capture system audio. Check system-audio recording permission and the selected output device.")?;
+                SampleFormat::F32 => stream!(f32),
+                SampleFormat::I16 => stream!(i16),
+                SampleFormat::I32 => stream!(i32),
+                SampleFormat::U16 => stream!(u16),
+                SampleFormat::F64 => stream!(f64),
+                other => bail!("Unsupported system-audio format: {other}"),
+            };
+            #[cfg(target_os = "macos")]
+            let stream = stream.context(Plain(
+                "Check that macOS lets Flexspeak record your Mac's sound, or take it from another output.",
+            ));
+            let stream = stream.context("Cannot record system audio")?;
             stream.play()?;
             Self::new(
                 Some(Recording::Output(stream)),
@@ -898,7 +956,7 @@ mod native {
     struct Speakers(Arc<AtomicBool>);
     impl Outputs for Speakers {
         fn stand_in(&self, chosen: &audio::DeviceChoice) -> audio::DeviceChoice {
-            audio::stand_in(chosen, false).unwrap_or_else(|| chosen.clone())
+            audio::stand_in(Some(chosen), false).unwrap_or_else(|| chosen.clone())
         }
         fn open(
             &self,
@@ -914,6 +972,9 @@ mod native {
     /// How long a recording runs before losing it counts as a new loss. One that opens and fails
     /// at once is a device that doesn't work, and is tried less and less often.
     const STEADY: Duration = Duration::from_secs(10);
+    /// So many recordings in a row that opened and failed at once, and the sharer hears that
+    /// there is no sound. A single one may be the computer moving everything to another output.
+    const FAILURES: u32 = 2;
 
     /// The system audio a share was asked for, recorded for as long as an output allows. Losing
     /// it never ends the share: the picture carries on, the sharer is told once, and the sound
@@ -925,8 +986,10 @@ mod native {
         voice_output: Option<audio::DeviceChoice>,
         capture: Option<SystemAudio>,
         looks: Looks,
-        /// Why the sound stopped, until the sharer is told or it is back.
-        lost: Option<String>,
+        /// What the sharer was told last: that the sound goes out, or that it doesn't.
+        told: bool,
+        /// How many recordings in a row failed right after they opened.
+        failures: u32,
         /// When it last made sure that it still records the right output.
         checked: Instant,
         /// When the running recording started.
@@ -940,7 +1003,8 @@ mod native {
                 voice_output,
                 capture: None,
                 looks: Looks::default(),
-                lost: None,
+                told: false,
+                failures: 0,
                 checked: Instant::now(),
                 opened: Instant::now(),
             }
@@ -960,7 +1024,6 @@ mod native {
             self.capture = Some(opened);
             self.opened = now;
             self.looks.found();
-            self.lost = None;
             Ok(())
         }
         /// Turns system audio on, off or to another output, as the sharer asked.
@@ -972,30 +1035,55 @@ mod native {
         ) {
             self.wanted = wanted;
             self.looks = Looks::default();
-            self.lost = None;
+            self.failures = 0;
             let opened = self.open(now);
+            self.told = self.capture.is_some();
             if self.wanted.is_none() {
                 return;
             }
-            said.push(Output::Sound(opened.is_ok()));
+            said.push(Output::Sound(self.told));
             if let Err(error) = opened {
                 self.looks.again(now);
-                said.push(Output::Warning(format!(
-                    "System audio could not be turned on: {error:#}"
-                )));
+                said.push(Output::Warning(
+                    error.context("System audio could not be turned on"),
+                ));
             }
+        }
+        /// Takes over what the share is asked for now, and answers if that is sound. `pressed`:
+        /// nothing else changed, so with no sound the sharer pressed the button to try again. A
+        /// slider's many changes don't open the output each time. Whether it started over.
+        fn configure(
+            &mut self,
+            wanted: Option<audio::DeviceChoice>,
+            pressed: bool,
+            now: Instant,
+            said: &mut Vec<Output>,
+        ) -> bool {
+            let again = wanted.is_some() && pressed && !self.told;
+            if wanted != self.wanted || again {
+                self.set(wanted, now, said);
+                return true;
+            }
+            if self.wanted.is_some() {
+                said.push(Output::Sound(self.told));
+            }
+            false
         }
         /// The recording stopped. Windows needs a moment to move what plays to another output,
         /// and only if that doesn't bring the sound back is there something to tell.
-        fn lose(&mut self, error: &anyhow::Error, now: Instant) {
+        fn lose(&mut self, error: anyhow::Error, now: Instant, said: &mut Vec<Output>) {
             tracing::warn!(target: "flexspeak::stream", %error, "system audio stopped; the share carries on");
             self.capture = None;
-            self.lost = Some(format!("{error:#}"));
             if now.saturating_duration_since(self.opened) >= STEADY {
+                self.failures = 0;
                 self.looks = Looks::default();
                 self.looks.soon(now);
-            } else {
-                self.looks.again(now);
+                return;
+            }
+            self.failures += 1;
+            self.looks.again(now);
+            if self.failures >= FAILURES {
+                self.tell_lost(error, said);
             }
         }
         /// This app plays its voices somewhere else now. A recording of that very output would
@@ -1012,7 +1100,6 @@ mod native {
                         && (output != wanted.id || Some(output) == voice)
                     {
                         self.capture = None;
-                        self.lost = Some("The output it came from changed".into());
                         self.looks.now(now);
                     }
                 }
@@ -1024,6 +1111,10 @@ mod native {
         }
         /// Looks for an output again when it is time to.
         fn look(&mut self, now: Instant, said: &mut Vec<Output>) {
+            if self.capture.is_some() && now.saturating_duration_since(self.opened) >= STEADY {
+                self.failures = 0;
+                self.tell_back(said);
+            }
             let Some(wanted) = &self.wanted else {
                 return;
             };
@@ -1036,7 +1127,6 @@ mod native {
                 {
                     self.checked = now;
                     if Some(self.outputs.stand_in(wanted).id) != capture.output {
-                        self.lost = Some("The output it came from changed".into());
                         self.capture = None;
                         self.looks.now(now);
                     }
@@ -1044,36 +1134,40 @@ mod native {
                 return;
             }
             if !self.looks.due(now) {
-                if self.looks.over() {
-                    self.tell_lost(said);
-                }
                 return;
             }
             match self.open(now) {
+                // One that opens doesn't work yet: that shows once it delivers sound, or lasts.
                 Ok(()) => {
-                    tracing::info!(target: "flexspeak::stream", "system audio is shared again");
-                    said.push(Output::Sound(true));
+                    tracing::info!(target: "flexspeak::stream", "system audio is recorded again");
                 }
                 Err(error) => {
                     self.looks.again(now);
-                    if !self.tell_lost(said) {
-                        tracing::debug!(target: "flexspeak::stream", "system audio is still unavailable: {error:#}");
-                    }
+                    self.tell_lost(error, said);
                 }
             }
         }
-        /// Tells the sharer that the sound stopped, unless they know. Returns whether it did.
-        fn tell_lost(&mut self, said: &mut Vec<Output>) -> bool {
-            let Some(lost) = self.lost.take() else {
-                return false;
-            };
-            said.push(Output::Sound(false));
-            said.push(Output::Warning(format!(
-                "System audio stopped ({}). Your share carries on, and the sound comes back as \
-                 soon as an output works.",
-                lost.trim_end_matches('.')
-            )));
-            true
+        /// The recording delivered sound.
+        fn heard(&mut self, said: &mut Vec<Output>) {
+            // After several that failed at once, a little sound proves nothing.
+            if self.failures < FAILURES {
+                self.tell_back(said);
+            }
+        }
+        /// Tells the sharer that the sound goes out again, unless they never missed it.
+        fn tell_back(&mut self, said: &mut Vec<Output>) {
+            if !std::mem::replace(&mut self.told, true) {
+                said.push(Output::Sound(true));
+            }
+        }
+        /// Tells the sharer that the sound stopped, unless they know.
+        fn tell_lost(&mut self, error: anyhow::Error, said: &mut Vec<Output>) {
+            if std::mem::take(&mut self.told) {
+                said.push(Output::Sound(false));
+                said.push(Output::Warning(error.context("System audio stopped")));
+            } else {
+                tracing::debug!(target: "flexspeak::stream", "system audio is still unavailable: {error:#}");
+            }
         }
     }
     #[cfg(target_os = "macos")]
@@ -1492,15 +1586,14 @@ mod native {
                     .get_source_list()
                     .into_iter()
                     .find(|source| source.id() == id)
-                    .ok_or_else(|| anyhow!("The selected screen or window is no longer available"))
+                    .ok_or_else(|| anyhow!(gone(kind)))
             })
             .transpose()?;
+        let over = gone(kind);
         desktop.start_capture(selected, move |frame| match frame {
             Ok(frame) => sink.bgra(frame.data(), frame.stride(), frame.width(), frame.height()),
             Err(CaptureError::Permanent) => {
-                *sink.failure.lock().unwrap() = Some(
-                    "Screen capture stopped. Check permission or select another window.".into(),
-                )
+                *sink.failure.lock().unwrap() = Some(anyhow!("The capture ended").context(over));
             }
             Err(CaptureError::Temporary) => {}
         });
@@ -1514,17 +1607,11 @@ mod native {
         kind: &SourceKind,
         sink: &Arc<Sink>,
         events: &mpsc::Sender<Output>,
-        error: &anyhow::Error,
+        error: anyhow::Error,
     ) -> Result<DesktopCapturer> {
-        tracing::warn!("Fast capture stopped, using standard capture: {error:#}");
         let desktop = start_desktop(kind, sink.clone())
             .with_context(|| format!("Fast capture stopped working ({error:#})"))?;
-        emit(
-            events,
-            Output::StandardCapture(format!(
-                "Fast capture stopped working ({error:#}). Your share carries on."
-            )),
-        )?;
+        emit(events, Output::StandardCapture(error))?;
         Ok(desktop)
     }
 
@@ -1734,6 +1821,21 @@ mod native {
         }
         Ok(())
     }
+    /// What to say when a source that opened never gave a picture.
+    fn no_picture(kind: &SourceKind) -> Plain {
+        Plain(match kind {
+            SourceKind::Camera(_) => {
+                "No picture came from the camera. Another app may be using it."
+            }
+            SourceKind::Window(_) => {
+                "No picture came from the window. If it's minimized, open it and share it again."
+            }
+            SourceKind::Screen(_) if cfg!(target_os = "macos") => {
+                "No picture arrived. Check that macOS lets Flexspeak record the screen."
+            }
+            SourceKind::Screen(_) => "No picture came from the screen.",
+        })
+    }
     /// The tick that checks the share and moves system audio along: often while there is
     /// audio to move, otherwise once a second.
     fn audio_tick(audio: bool) -> tokio::time::Interval {
@@ -1873,7 +1975,9 @@ mod native {
             tokio::select! {
                 biased;
                 _ = cancel.changed() => return Ok(()),
-                result = camera::request_access() => result?,
+                result = camera::request_access() => result.context(Plain(
+                    "Flexspeak isn't allowed to use the camera. Allow it in your system's privacy settings.",
+                ))?,
             }
             if !active.load(Ordering::Acquire) {
                 return Ok(());
@@ -1886,7 +1990,9 @@ mod native {
             let opened = camera::Capture::open(id, quality, move |data, stride, width, height| {
                 sink.bgra(data, stride, width, height)
             });
-            camera_capture = Some(opened?);
+            camera_capture = Some(opened.context(Plain(
+                "The camera can't be opened. Another app may be using it.",
+            ))?);
         } else if !fast_started {
             capture = Some(start_desktop(&options.source.kind, sink.clone())?);
         }
@@ -1976,12 +2082,8 @@ mod native {
                             },
                             Input::Remove(id) => { peers.remove(&id); adding.remove(&id); },
                             Input::Configure(live) => {
-                                // Asked for again as it was, with no sound: the sharer pressed the button.
-                                let again = live.quality == quality && sound.capture.is_none();
-                                if live.audio != sound.wanted || (live.audio.is_some() && again) {
-                                    sound.set(live.audio, Instant::now(), &mut said);
-                                    level = 0.0;
-                                }
+                                let pressed = live.quality == quality;
+                                if sound.configure(live.audio, pressed, Instant::now(), &mut said) { level = 0.0; }
                                 if live.quality != quality && live.quality.validate().is_ok() {
                                     quality = live.quality;
                                     largest.store(pack(quality.max_size()), Ordering::Relaxed);
@@ -2000,7 +2102,7 @@ mod native {
                                         && let Err(error) = running.reconfigure(quality.max_size(), frame_interval(quality))
                                     {
                                         fast = None;
-                                        capture = Some(fall_back(&options.source.kind, &sink, events, &error)?);
+                                        capture = Some(fall_back(&options.source.kind, &sink, events, error)?);
                                     }
                                     for (id, peer) in &peers {
                                         if let Err(error) = limit(&peer.pc, quality, peer.line.limits(quality)) {
@@ -2091,10 +2193,10 @@ mod native {
                                 },
                                 Ok(None) => {},
                                 // The screen or window itself is gone: nothing else can capture it.
-                                Err(error) if running.closed() => return Err(error),
+                                Err(error) if running.closed() => return Err(error.context(gone(&options.source.kind))),
                                 Err(error) => {
                                     fast = None;
-                                    capture = Some(fall_back(&options.source.kind, &sink, events, &error)?);
+                                    capture = Some(fall_back(&options.source.kind, &sink, events, error)?);
                                 },
                             }
                         }
@@ -2126,10 +2228,10 @@ mod native {
                         }
                     }
                     _ = tick.tick() => {
-                        if let Some(error) = failure.lock().unwrap().take() { bail!(error); }
-                        let stalled_camera = options.source.kind.is_camera() && frames > 0 && last_video.elapsed() > Duration::from_secs(5);
-                        ensure!(!stalled_camera, "Camera stopped delivering video. Check its connection and start sharing again.");
-                        ensure!(frames > 0 || last_video.elapsed() < Duration::from_secs(60),"No video frames arrived. Check capture permission and choose an available source.");
+                        if let Some(error) = failure.lock().unwrap().take() { return Err(error); }
+                        let stalled_camera = camera && frames > 0 && last_video.elapsed() > Duration::from_secs(5);
+                        ensure!(!stalled_camera, Plain("The camera stopped sending a picture. Check that it's connected."));
+                        ensure!(frames > 0 || last_video.elapsed() < Duration::from_secs(60), no_picture(&options.source.kind));
                         let now = Instant::now();
                         sound.look(now, &mut said);
                         let watched = !peers.is_empty();
@@ -2137,9 +2239,12 @@ mod native {
                         // Bounded by what the capture's buffer holds.
                         while let Some(capture) = &mut sound.capture {
                             match capture.next(watched) {
-                                Ok(Some((frame,peak))) => { blocks.extend(frame); level = level.max(peak); audio_frames += 1; },
+                                Ok(Some((frame,peak))) => {
+                                    blocks.extend(frame); level = level.max(peak); audio_frames += 1;
+                                    sound.heard(&mut said);
+                                },
                                 Ok(None) => break,
-                                Err(error) => sound.lose(&error, now),
+                                Err(error) => sound.lose(error, now, &mut said),
                             }
                         }
                         if watched {
@@ -2466,6 +2571,14 @@ mod native {
                 let (_, errors) = state.feed.as_ref().expect("something records");
                 errors.push("OS Error -2004287484".into()).unwrap();
             }
+            /// Something plays on the output being recorded, for a tenth of a second.
+            fn sing(&self) {
+                let state = self.0.borrow();
+                let (queue, _) = state.feed.as_ref().expect("something records");
+                for _ in 0..4800 {
+                    queue.push([0.25; 2]).unwrap();
+                }
+            }
             fn opened(&self) -> Vec<(String, bool)> {
                 std::mem::take(&mut self.0.borrow_mut().opened)
             }
@@ -2499,13 +2612,13 @@ mod native {
             }
         }
 
-        /// What the sharer is told: "on", "off" or a warning's words.
+        /// What the sharer is told: "on", "off" or what is behind a warning.
         fn told(said: &mut Vec<Output>) -> Vec<String> {
             said.drain(..)
                 .map(|event| match event {
                     Output::Sound(true) => "on".into(),
                     Output::Sound(false) => "off".into(),
-                    Output::Warning(detail) => detail,
+                    Output::Warning(error) => format!("{error:#}"),
                     _ => panic!("the sound says nothing else"),
                 })
                 .collect()
@@ -2517,9 +2630,9 @@ mod native {
                 sound.look(*now, said);
                 while let Some(capture) = &mut sound.capture {
                     match capture.next(true) {
-                        Ok(Some(_)) => {}
+                        Ok(Some(_)) => sound.heard(said),
                         Ok(None) => break,
-                        Err(error) => sound.lose(&error, *now),
+                        Err(error) => sound.lose(error, *now, said),
                     }
                 }
             }
@@ -2540,31 +2653,26 @@ mod native {
             rack.plug(&["speakers"]);
             rack.pull();
             play(&mut sound, &mut now, 2, &mut said);
-            assert_eq!(told(&mut said), ["on"]);
             assert_eq!(rack.opened(), [("speakers".into(), false)]);
             // Once the headset is back, within half a minute, it is recorded again.
             rack.plug(&["speakers", "headset"]);
             play(&mut sound, &mut now, 35, &mut said);
-            assert_eq!(told(&mut said), ["on"]);
             assert_eq!(rack.opened(), [("headset".into(), false)]);
+            assert!(told(&mut said).is_empty());
 
             // Nothing is left to record: one warning, however long it lasts.
             rack.plug(&[]);
             rack.pull();
             play(&mut sound, &mut now, 60, &mut said);
-            let words = told(&mut said);
-            assert_eq!(words.len(), 2, "{words:?}");
-            assert_eq!(words[0], "off");
-            assert!(
-                words[1].contains("OS Error -2004287484") && words[1].contains("carries on"),
-                "{words:?}"
-            );
+            assert_eq!(told(&mut said), ["off", "System audio stopped: it is gone"]);
             assert!(sound.capture.is_none() && rack.opened().is_empty());
-            // It comes back by itself.
+            // It comes back by itself, which shows once it has lasted: nothing plays yet.
             rack.plug(&["headset"]);
             play(&mut sound, &mut now, 31, &mut said);
-            assert_eq!(told(&mut said), ["on"]);
             assert_eq!(rack.opened(), [("headset".into(), false)]);
+            assert!(told(&mut said).is_empty());
+            play(&mut sound, &mut now, 10, &mut said);
+            assert_eq!(told(&mut said), ["on"]);
 
             // Turned off, nothing looks for it any more.
             sound.set(None, now, &mut said);
@@ -2581,21 +2689,83 @@ mod native {
             let mut said = Vec::new();
             let mut sound = Sound::new(rack.clone(), None);
             sound.set(Some(output("headset")), now, &mut said);
-            play(&mut sound, &mut now, 60, &mut said);
+            // Nobody hears anything, and the button has to say so within seconds.
+            play(&mut sound, &mut now, 3, &mut said);
+            let failed = "System audio stopped: OS Error -2004287484";
+            assert_eq!(told(&mut said), ["on", "off", failed]);
+            play(&mut sound, &mut now, 57, &mut said);
             assert!((3..10).contains(&rack.opened().len()));
             play(&mut sound, &mut now, 1200, &mut said);
             assert!(rack.opened().len() < 25);
-            let words = told(&mut said);
-            assert_eq!(words[words.len() - 2], "off");
-            assert!(words.last().unwrap().contains("carries on"), "{words:?}");
-            let warnings = words.iter().filter(|said| said.contains("carries on"));
-            assert_eq!(warnings.count(), 1);
+            assert!(told(&mut said).is_empty(), "said once");
             // It works again, and a press on the sound button finds that out.
             rack.0.borrow_mut().broken = false;
-            sound.set(Some(output("headset")), now, &mut said);
+            assert!(sound.configure(Some(output("headset")), true, now, &mut said));
             play(&mut sound, &mut now, 60, &mut said);
             assert_eq!(told(&mut said), ["on"]);
             assert_eq!(rack.opened().len(), 1);
+        }
+
+        /// A new recording that delivers sound works. After several that broke off at once, only
+        /// one that lasts does.
+        #[test]
+        fn sound_that_comes_back_counts_once_it_is_heard() {
+            let rack = Rack::default();
+            let mut now = Instant::now();
+            let mut said = Vec::new();
+            let mut sound = Sound::new(rack.clone(), None);
+            sound.set(Some(output("headset")), now, &mut said);
+            assert_eq!(told(&mut said)[0], "off");
+            rack.plug(&["headset"]);
+            play(&mut sound, &mut now, 1, &mut said);
+            assert_eq!(rack.opened().len(), 1);
+            assert!(told(&mut said).is_empty(), "nothing plays yet");
+            rack.sing();
+            play(&mut sound, &mut now, 1, &mut said);
+            assert_eq!(told(&mut said), ["on"]);
+
+            // It sounds for a moment each time and breaks off again.
+            for _ in 0..5 {
+                rack.pull();
+                while rack.opened().is_empty() {
+                    play(&mut sound, &mut now, 1, &mut said);
+                }
+                rack.sing();
+                play(&mut sound, &mut now, 1, &mut said);
+            }
+            let broken = "System audio stopped: OS Error -2004287484";
+            assert_eq!(told(&mut said), ["off", broken], "no going back and forth");
+            play(&mut sound, &mut now, 10, &mut said);
+            assert_eq!(told(&mut said), ["on"]);
+        }
+
+        /// A share that asks for sound always hears whether it goes out: its button waits for
+        /// that. Moving a slider doesn't open the output, however often.
+        #[test]
+        fn every_change_is_answered_and_only_a_press_tries_again() {
+            let rack = Rack::default();
+            let now = Instant::now();
+            let mut said = Vec::new();
+            let mut sound = Sound::new(rack.clone(), None);
+            let headset = Some(output("headset"));
+            assert!(sound.configure(headset.clone(), false, now, &mut said));
+            assert_eq!(told(&mut said)[0], "off");
+            rack.plug(&["headset"]);
+            for _ in 0..20 {
+                assert!(!sound.configure(headset.clone(), false, now, &mut said));
+                assert_eq!(told(&mut said), ["off"]);
+            }
+            assert!(rack.opened().is_empty());
+            assert!(sound.configure(headset.clone(), true, now, &mut said));
+            assert_eq!(told(&mut said), ["on"]);
+            assert_eq!(rack.opened().len(), 1);
+            // It works, so there is nothing to try again.
+            assert!(!sound.configure(headset, true, now, &mut said));
+            assert_eq!(told(&mut said), ["on"]);
+            assert!(rack.opened().is_empty());
+            assert!(sound.configure(None, false, now, &mut said));
+            assert!(!sound.configure(None, true, now, &mut said));
+            assert!(told(&mut said).is_empty() && sound.capture.is_none());
         }
 
         #[test]
@@ -2613,7 +2783,7 @@ mod native {
             sound.voice_moved(Some(output("speakers")), now);
             play(&mut sound, &mut now, 1, &mut said);
             assert_eq!(rack.opened(), [("speakers".into(), true)]);
-            assert_eq!(told(&mut said), ["on", "on"], "and nothing to warn about");
+            assert_eq!(told(&mut said), ["on"], "and nothing to warn about");
             // Back in the headset, every other app is still recorded, so nothing starts again.
             sound.voice_moved(Some(output("headset")), now);
             play(&mut sound, &mut now, 40, &mut said);
@@ -2627,9 +2797,8 @@ mod native {
             let mut said = Vec::new();
             let mut sound = Sound::new(rack.clone(), None);
             sound.set(Some(output("headset")), now, &mut said);
-            let words = told(&mut said);
-            assert_eq!(words[0], "off");
-            assert!(words[1].starts_with("System audio could not be turned on"));
+            let failed = "System audio could not be turned on: it is gone";
+            assert_eq!(told(&mut said), ["off", failed]);
             // It has stopped looking by now.
             play(&mut sound, &mut now, 1200, &mut said);
             rack.plug(&["headset"]);
@@ -2637,7 +2806,7 @@ mod native {
             assert!(told(&mut said).is_empty() && rack.opened().is_empty());
             // The call found an output again, so the share may, too.
             sound.voice_moved(Some(output("headset")), now);
-            play(&mut sound, &mut now, 1, &mut said);
+            play(&mut sound, &mut now, 11, &mut said);
             assert_eq!(told(&mut said), ["on"]);
             assert_eq!(rack.opened(), [("headset".into(), true)]);
         }

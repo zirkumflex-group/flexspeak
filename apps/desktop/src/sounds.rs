@@ -3,11 +3,15 @@
 //! Flexspeak's own sounds are generated in `audio.rs`. TeamSpeak's sounds are never shipped: they
 //! are read from a TeamSpeak install on this computer, and the pack only appears if one exists.
 //! TeamSpeak 6 has the newer ones and TeamSpeak 3 the ones for friends and blocked people; they
-//! are spoken by the same voice, so with both installed the pack is made of both.
+//! are spoken by the same voice, so with both installed the pack is made of both. TeamSpeak 3's
+//! other sound packs are packs of their own (`packs.rs`).
 //!
 //! One pack plays every event. Which events have a sound is a switch per group and per sound.
 
+mod packs;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::{Cue, RATE, SoftCue, Voice, cue_samples, soft_samples};
 use crate::contacts::Standing;
+use packs::ListedPack;
 
 /// Longer than any cue; anything beyond it isn't a notification sound.
 const MAX_SECONDS: usize = 4;
@@ -73,14 +78,16 @@ pub enum Sound {
     FriendLeftChannel,
     BlockedJoinedChannel,
     BlockedLeftChannel,
+    TalkingWhileMuted,
 }
 
 impl Sound {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 47] = [
         Self::MicOff,
         Self::MicOn,
         Self::Deafened,
         Self::Undeafened,
+        Self::TalkingWhileMuted,
         Self::Poke,
         Self::JoinedChannel,
         Self::MovedChannel,
@@ -128,7 +135,11 @@ impl Sound {
     /// The group it is switched on and off with in Settings.
     pub fn group(self) -> Group {
         match self {
-            Self::MicOff | Self::MicOn | Self::Deafened | Self::Undeafened => Group::Controls,
+            Self::MicOff
+            | Self::MicOn
+            | Self::Deafened
+            | Self::Undeafened
+            | Self::TalkingWhileMuted => Group::Controls,
             Self::JoinedChannel | Self::MovedChannel => Group::Channel,
             Self::PersonJoinedChannel
             | Self::PersonLeftChannel
@@ -170,6 +181,15 @@ impl Sound {
         }
     }
 
+    /// Whom it is for, where that is somebody you marked and nobody else.
+    fn about(self) -> Option<Standing> {
+        match self {
+            Self::FriendJoinedChannel | Self::FriendLeftChannel => Some(Standing::Friend),
+            Self::BlockedJoinedChannel | Self::BlockedLeftChannel => Some(Standing::Blocked),
+            _ => None,
+        }
+    }
+
     /// This having been done by somebody you marked, or by anyone else.
     pub fn by(self, standing: Option<Standing>) -> Heard {
         Heard {
@@ -208,6 +228,7 @@ impl Sound {
                 Some(Self::PersonJoinedChannel)
             }
             Self::FriendLeftChannel | Self::BlockedLeftChannel => Some(Self::PersonLeftChannel),
+            Self::TalkingWhileMuted => Some(Self::MicOff),
             _ => None,
         }
     }
@@ -249,7 +270,7 @@ impl Sound {
             Self::TalkPowerGranted => "You were given talk power",
             Self::TalkPowerRevoked => "Your talk power was taken away",
             Self::WhisperReceived => "Someone is whispering to you",
-            Self::PrivateMessage => "Private message while in the background",
+            Self::PrivateMessage => "Private message or mention while in the background",
             Self::InsufficientPermissions => "The server refused an action",
             Self::ServerGroupAssigned => "You were added to a server group",
             Self::ServerGroupRevoked => "You were removed from a server group",
@@ -260,6 +281,7 @@ impl Sound {
             Self::FriendLeftChannel => "A friend left your channel",
             Self::BlockedJoinedChannel => "Someone blocked joined your channel",
             Self::BlockedLeftChannel => "Someone blocked left your channel",
+            Self::TalkingWhileMuted => "Talking while muted",
         }
     }
 
@@ -311,6 +333,7 @@ impl Sound {
             Self::FriendLeftChannel => "sound-friend-left",
             Self::BlockedJoinedChannel => "sound-blocked-joined",
             Self::BlockedLeftChannel => "sound-blocked-left",
+            Self::TalkingWhileMuted => "sound-talking-muted",
         }
     }
 
@@ -356,6 +379,7 @@ impl Sound {
             Self::FriendLeftChannel => Cue::FriendLeft,
             Self::BlockedJoinedChannel => Cue::BlockedJoined,
             Self::BlockedLeftChannel => Cue::BlockedLeft,
+            Self::TalkingWhileMuted => Cue::StillMuted,
         }
     }
 
@@ -409,6 +433,7 @@ impl Sound {
                 Self::FriendLeftChannel => (Voice::Drop, &[86, 78, 74], 90, 0.0, 0.09),
                 Self::BlockedJoinedChannel => (Voice::Hum, &[55, 54], 140, 0.0, 0.12),
                 Self::BlockedLeftChannel => (Voice::Hum, &[54, 55], 140, 0.0, 0.12),
+                Self::TalkingWhileMuted => (Voice::Wood, &[62, 61], 95, 0.0, 0.1),
             };
         SoftCue {
             voice,
@@ -464,6 +489,7 @@ impl Sound {
             Self::MicOn => "mic_activated.wav",
             Self::Deafened => "sound_muted.wav",
             Self::Undeafened => "sound_resumed.wav",
+            Self::TalkingWhileMuted => "stop_talking.wav",
             Self::Poke => "you_were_poked.wav",
             Self::JoinedChannel => "channel_switched.wav",
             Self::MovedChannel => "you_were_moved.wav",
@@ -578,11 +604,7 @@ impl Heard {
         };
         let mut names = Vec::new();
         if let (Some(standing), Some(event)) = (self.by, name.strip_prefix("neutral_")) {
-            let who = match standing {
-                Standing::Friend => "friend",
-                Standing::Blocked => "blocked_user",
-            };
-            names.push(format!("{who}_{event}"));
+            names.push(format!("{}_{event}", recorded_as(standing)));
         }
         // Without its own recording, coming and going plays Flexspeak's sound for who it was.
         if self.listed() == self.sound {
@@ -596,54 +618,50 @@ impl Heard {
     }
 }
 
+/// What TeamSpeak's recordings call somebody you marked, in the names of their files.
+fn recorded_as(standing: Standing) -> &'static str {
+    match standing {
+        Standing::Friend => "friend",
+        Standing::Blocked => "blocked_user",
+    }
+}
+
 /// One set of sounds, used for every event.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Pack {
     #[default]
     Flexspeak,
     Soft,
+    /// The one TeamSpeak itself plays unless told otherwise.
     TeamSpeak,
+    /// Another of TeamSpeak 3's, by the name of its folder.
+    Listed(String),
 }
 
 impl Pack {
-    pub const ALL: [Self; 3] = [Self::Flexspeak, Self::Soft, Self::TeamSpeak];
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Flexspeak => "Flexspeak",
-            Self::Soft => "Soft",
-            Self::TeamSpeak => "TeamSpeak",
-        }
-    }
-
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
     /// What brings this pack's sounds, as its recipes make them, to the level every pack plays
     /// at. One figure for the pack, so the differences made between its sounds stay.
-    /// TeamSpeak's files are levelled one by one as they are read.
-    fn gain(self) -> f32 {
+    /// Files are levelled one by one as they are read.
+    fn gain(&self) -> f32 {
         let db = match self {
             Self::Flexspeak => 6.5,
             Self::Soft => 13.2,
-            Self::TeamSpeak => 0.0,
+            Self::TeamSpeak | Self::Listed(_) => 0.0,
         };
         10_f32.powf(db / 20.0)
     }
 }
 
-/// The sound for an event from the chosen pack, before the volume. TeamSpeak's pack plays
-/// Flexspeak's sound for an event it has no file for, and for all of them while TeamSpeak isn't
-/// installed.
-pub fn samples(pack: Pack, heard: impl Into<Heard>, bank: &Bank) -> Vec<f32> {
+/// The sound for an event from the chosen pack, before the volume. A pack of files plays
+/// Flexspeak's sound for an event it has no file for, and TeamSpeak's for all of them while it
+/// isn't installed.
+pub fn samples(pack: &Pack, heard: impl Into<Heard>, bank: &Bank) -> Vec<f32> {
     let heard = heard.into();
     let sound = heard.listed();
-    let (mut samples, made_by) = match (pack, bank.get(heard)) {
-        (Pack::TeamSpeak, Some(samples)) => (samples.to_vec(), Pack::TeamSpeak),
-        (Pack::Soft, _) => (soft_samples(sound.soft()), Pack::Soft),
-        _ => (cue_samples(sound.cue()), Pack::Flexspeak),
+    let (mut samples, made_by) = match bank.recording(pack, heard) {
+        Some(samples) => (samples.to_vec(), Pack::TeamSpeak),
+        None if *pack == Pack::Soft => (soft_samples(sound.soft()), Pack::Soft),
+        None => (cue_samples(sound.cue()), Pack::Flexspeak),
     };
     let gain = made_by.gain() * 10_f32.powf(-sound.under_db() / 20.0);
     samples.iter_mut().for_each(|sample| *sample *= gain);
@@ -712,18 +730,15 @@ impl Group {
 
 /// Which sounds play: one pack for all of them, and a switch for each group and each sound.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "Saved")]
+#[serde(from = "Saved", into = "Saved")]
 pub struct Settings {
     /// 0 to 100 in even steps of loudness, with 0 silent and 100 the sounds as they are.
     pub volume: u8,
-    #[serde(skip_serializing_if = "Pack::is_default")]
     pub pack: Pack,
     /// Whole groups switched off. The switches inside one are kept for when it comes back, and
     /// a sound added to it later is off with the rest.
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     off_groups: BTreeSet<Group>,
     /// Single sounds switched off.
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     off: BTreeSet<Sound>,
 }
 
@@ -755,7 +770,7 @@ impl Settings {
 
     /// The volume that sounds the same as an old one, from when the slider was a plain
     /// percentage and the packs weren't yet equally loud.
-    fn volume_from(percent: u8, pack: Pack) -> u8 {
+    fn volume_from(percent: u8, pack: &Pack) -> u8 {
         if percent == 0 {
             return 0;
         }
@@ -805,34 +820,76 @@ enum Legacy {
     Off,
 }
 
-/// The settings as written to the file, by this version or an older one.
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Saved {
-    volume: Option<u8>,
-    /// From when the volume was a plain percentage of full scale.
-    volume_percent: Option<u8>,
-    pack: Pack,
-    off_groups: BTreeSet<Group>,
-    off: BTreeSet<Sound>,
-    /// From when each sound chose its own pack, or none.
-    sources: BTreeMap<Sound, Legacy>,
-    /// From when the TeamSpeak folder was typed in; the install is now found automatically.
-    #[serde(rename = "folder")]
-    _folder: Option<String>,
+/// A pack as the file names it: one of TeamSpeak 3's others is TeamSpeak's with a folder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SavedPack {
+    #[default]
+    Flexspeak,
+    Soft,
+    TeamSpeak,
+    /// One from a later version, which plays as Flexspeak's own.
+    #[serde(other, skip_serializing)]
+    Unknown,
 }
 
-impl Default for Saved {
-    fn default() -> Self {
-        let settings = Settings::default();
+impl SavedPack {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The settings as written to the file, by this version or an older one.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Saved {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    volume: Option<u8>,
+    /// From when the volume was a plain percentage of full scale.
+    #[serde(skip_serializing)]
+    volume_percent: Option<u8>,
+    #[serde(skip_serializing_if = "SavedPack::is_default")]
+    pack: SavedPack,
+    /// The folder of the pack chosen from TeamSpeak 3's others. It was the path of TeamSpeak's
+    /// sounds once, and versions since then have passed over it: they play TeamSpeak's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
+    #[serde(deserialize_with = "known", skip_serializing_if = "BTreeSet::is_empty")]
+    off_groups: BTreeSet<Group>,
+    #[serde(deserialize_with = "known", skip_serializing_if = "BTreeSet::is_empty")]
+    off: BTreeSet<Sound>,
+    /// From when each sound chose its own pack, or none.
+    #[serde(skip_serializing)]
+    sources: BTreeMap<Sound, Legacy>,
+}
+
+/// The values in a list that this version knows. One that a later version added must not cost
+/// you all the other settings.
+fn known<'de, D, T>(deserializer: D) -> Result<BTreeSet<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Ord,
+{
+    let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    let known = |value| serde_json::from_value(value).ok();
+    Ok(values.into_iter().filter_map(known).collect())
+}
+
+impl From<Settings> for Saved {
+    fn from(settings: Settings) -> Self {
+        let (pack, folder) = match settings.pack {
+            Pack::Flexspeak => (SavedPack::Flexspeak, None),
+            Pack::Soft => (SavedPack::Soft, None),
+            Pack::TeamSpeak => (SavedPack::TeamSpeak, None),
+            Pack::Listed(folder) => (SavedPack::TeamSpeak, Some(folder)),
+        };
         Self {
-            volume: None,
-            volume_percent: None,
-            pack: settings.pack,
+            volume: Some(settings.volume),
+            pack,
+            folder,
             off_groups: settings.off_groups,
             off: settings.off,
-            sources: BTreeMap::new(),
-            _folder: None,
+            ..Self::default()
         }
     }
 }
@@ -845,7 +902,7 @@ impl From<Saved> for Settings {
         let mut settings = Self::packed(&saved);
         settings.volume = match (saved.volume, saved.volume_percent) {
             (Some(volume), _) => volume.min(100),
-            (None, Some(percent)) => Self::volume_from(percent, settings.pack),
+            (None, Some(percent)) => Self::volume_from(percent, &settings.pack),
             (None, None) => Self::default().volume,
         };
         settings
@@ -862,9 +919,16 @@ impl Settings {
                     .map_or(Legacy::Flexspeak, |older| was(sources, older))
             })
         }
+        let folder = saved.folder.as_deref();
         let mut settings = Self {
             volume: Self::default().volume,
-            pack: saved.pack,
+            pack: match saved.pack {
+                SavedPack::Flexspeak | SavedPack::Unknown => Pack::Flexspeak,
+                SavedPack::Soft => Pack::Soft,
+                SavedPack::TeamSpeak => folder
+                    .filter(|folder| !folder.is_empty() && !folder.contains(['/', '\\']))
+                    .map_or(Pack::TeamSpeak, |folder| Pack::Listed(folder.to_owned())),
+            },
             off_groups: saved.off_groups.clone(),
             off: saved.off.clone(),
         };
@@ -872,20 +936,15 @@ impl Settings {
             return settings;
         }
         let was = Sound::ALL.map(|sound| (sound, was(&saved.sources, sound)));
-        let used = |pack: Pack| {
-            let legacy = match pack {
-                Pack::Flexspeak => Legacy::Flexspeak,
-                Pack::Soft => Legacy::Soft,
-                Pack::TeamSpeak => Legacy::TeamSpeak,
-            };
-            was.iter().filter(|(_, choice)| *choice == legacy).count()
-        };
-        // The last of equals wins, so going backwards a tie goes to the earlier pack.
-        settings.pack = Pack::ALL
-            .into_iter()
-            .rev()
-            .max_by_key(|pack| used(*pack))
-            .unwrap_or_default();
+        // The last of equals wins, so a tie goes to the first pack there was.
+        settings.pack = [
+            (Legacy::TeamSpeak, Pack::TeamSpeak),
+            (Legacy::Soft, Pack::Soft),
+            (Legacy::Flexspeak, Pack::Flexspeak),
+        ]
+        .into_iter()
+        .max_by_key(|(legacy, _)| was.iter().filter(|(_, choice)| choice == legacy).count())
+        .map_or_else(Pack::default, |(_, pack)| pack);
         settings.off.extend(
             was.iter()
                 .filter(|(_, choice)| *choice == Legacy::Off)
@@ -905,35 +964,66 @@ impl Settings {
 /// locations of TeamSpeak 6 have been confirmed, and TeamSpeak 3's in Program Files.
 fn install_folders() -> Vec<PathBuf> {
     const SOUNDS: &str = "html/client_ui/sound/default";
-    const SOUNDS_3: &str = "sound/default";
-    let env = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let mut folders = Vec::new();
     if cfg!(target_os = "macos") {
         const APP: &str = "TeamSpeak.app/Contents/Resources";
         folders.push(Path::new("/Applications").join(APP).join(SOUNDS));
         folders.extend(env("HOME").map(|home| home.join("Applications").join(APP).join(SOUNDS)));
-        const APP_3: &str = "TeamSpeak 3 Client.app/Contents/SharedSupport";
-        folders.push(Path::new("/Applications").join(APP_3).join(SOUNDS_3));
     } else if cfg!(windows) {
         folders.extend(env("LOCALAPPDATA").map(|dir| dir.join("Programs/TeamSpeak").join(SOUNDS)));
         folders.extend(env("ProgramFiles").map(|dir| dir.join("TeamSpeak").join(SOUNDS)));
-        for dir in ["ProgramFiles", "LOCALAPPDATA"] {
-            folders.extend(env(dir).map(|dir| dir.join("TeamSpeak 3 Client").join(SOUNDS_3)));
-        }
     } else {
         folders.push(Path::new("/opt/teamspeak").join(SOUNDS));
         folders.extend(env("HOME").map(|home| home.join(".local/share/TeamSpeak").join(SOUNDS)));
-        folders.push(Path::new("/opt/teamspeak3").join(SOUNDS_3));
     }
+    folders.extend(installs_of_3().map(|install| install.join("sound/default")));
     folders
 }
 
-/// TeamSpeak's sounds from this computer's install, decoded at the app's sample rate.
+/// Where TeamSpeak 3 may be installed.
+fn installs_of_3() -> impl Iterator<Item = PathBuf> {
+    let installs = if cfg!(target_os = "macos") {
+        vec!["/Applications/TeamSpeak 3 Client.app/Contents/SharedSupport".into()]
+    } else if cfg!(windows) {
+        ["ProgramFiles", "LOCALAPPDATA"]
+            .into_iter()
+            .filter_map(env)
+            .map(|dir| dir.join("TeamSpeak 3 Client"))
+            .collect()
+    } else {
+        vec!["/opt/teamspeak3".into()]
+    };
+    installs.into_iter()
+}
+
+/// Where TeamSpeak 3 keeps its sound packs, each in a folder: the installs' own, then the
+/// profile's, where the ones people download go.
+fn pack_folders() -> Vec<PathBuf> {
+    let profile = if cfg!(target_os = "macos") {
+        env("HOME").map(|home| home.join("Library/Application Support/TeamSpeak 3"))
+    } else if cfg!(windows) {
+        env("APPDATA").map(|dir| dir.join("TS3Client"))
+    } else {
+        env("HOME").map(|home| home.join(".ts3client"))
+    };
+    installs_of_3()
+        .chain(profile)
+        .map(|folder| folder.join("sound"))
+        .collect()
+}
+
+fn env(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from)
+}
+
+/// The sounds TeamSpeak has on this computer, decoded at the app's sample rate.
 #[derive(Debug, Default)]
 pub struct Bank {
-    /// Where the installs keep them, the one to look in first leading. Empty when TeamSpeak
-    /// isn't installed.
+    /// Where the installs keep TeamSpeak's own, the one to look in first leading. Empty when
+    /// TeamSpeak isn't installed.
     folders: Vec<PathBuf>,
+    /// TeamSpeak 3's other packs.
+    listed: Vec<ListedPack>,
     /// The sounds played so far. Each is read when it first plays: all of them take 10 MB, and
     /// the other packs use none.
     read: Mutex<HashMap<Source, Arc<[f32]>>>,
@@ -943,9 +1033,13 @@ pub struct Bank {
 type Source = (String, bool);
 
 impl Bank {
-    /// Empty when TeamSpeak isn't installed.
+    /// Looks through the folders for them, which is for a thread that may wait. Empty when
+    /// TeamSpeak isn't installed.
     pub fn installed() -> Self {
-        Self::from_folders(install_folders())
+        Self {
+            listed: packs::find(&pack_folders()),
+            ..Self::from_folders(install_folders())
+        }
     }
 
     /// The sounds in those of `folders` that have one that can be read.
@@ -954,11 +1048,24 @@ impl Bank {
             Sound::ALL
                 .iter()
                 .filter_map(|sound| sound.file_name())
-                .any(|name| read_wav(folder, name).is_some())
+                .any(|name| read_wav(&folder.join(name)).is_some())
         });
         Self {
             folders,
-            read: Mutex::default(),
+            ..Self::default()
+        }
+    }
+
+    /// One that offers TeamSpeak's own pack and these, by folder and name, with nothing in them:
+    /// for a picture of what can be chosen.
+    pub fn offering(packs: &[(&str, &str)]) -> Self {
+        Self {
+            folders: vec![PathBuf::new()],
+            listed: packs
+                .iter()
+                .map(|(folder, title)| ListedPack::named(folder, title))
+                .collect(),
+            ..Self::default()
         }
     }
 
@@ -967,42 +1074,78 @@ impl Bank {
         Self::from_folders(vec![folder])
     }
 
-    /// The sound, if its file can be read; a missing or unreadable one only loses that sound.
-    /// Every sound comes out equally loud, and the viewer sounds are made from the stream
-    /// sounds.
+    /// What a pack of files plays for something that happened. `None` for Flexspeak's own packs,
+    /// and where the file is missing or can't be read, which only loses that sound.
+    fn recording(&self, pack: &Pack, heard: Heard) -> Option<Arc<[f32]>> {
+        match self.shown(pack) {
+            Pack::Flexspeak | Pack::Soft => None,
+            Pack::TeamSpeak => self.get(heard),
+            Pack::Listed(folder) => {
+                let pack = self.listed.iter().find(|pack| pack.folder == folder)?;
+                pack.recordings(heard).into_iter().find_map(|file| {
+                    let source = (file.to_string_lossy().into_owned(), false);
+                    self.kept(source, || read_wav(&file).map(leveled))
+                })
+            }
+        }
+    }
+
+    /// TeamSpeak's own sound, if its file can be read. Every sound comes out equally loud, and
+    /// the viewer sounds are made from the stream sounds.
     pub fn get(&self, heard: impl Into<Heard>) -> Option<Arc<[f32]>> {
         let heard = heard.into();
         (heard.sources().into_iter()).find_map(|source| self.read(heard.sound, source))
     }
 
     fn read(&self, sound: Sound, source: Source) -> Option<Arc<[f32]>> {
-        let mut read = self.read.lock().unwrap();
-        if let Some(samples) = read.get(&source) {
+        self.kept(source.clone(), || {
+            let mut files = self.folders.iter().map(|folder| folder.join(&source.0));
+            let raw = files.find_map(|file| read_wav(&file))?;
+            Some(match sound.stream_source() {
+                Some((_, higher)) => settled(leveled(resampled(&raw, higher))),
+                None => leveled(raw),
+            })
+        })
+    }
+
+    /// A sound that has played before, or what `read` finds.
+    fn kept(&self, source: Source, read: impl FnOnce() -> Option<Vec<f32>>) -> Option<Arc<[f32]>> {
+        let mut kept = self.read.lock().unwrap();
+        if let Some(samples) = kept.get(&source) {
             return Some(samples.clone());
         }
-        let raw = (self.folders.iter()).find_map(|folder| read_wav(folder, &source.0))?;
-        let samples: Arc<[f32]> = match sound.stream_source() {
-            Some((_, higher)) => settled(leveled(resampled(&raw, higher))),
-            None => leveled(raw),
-        }
-        .into();
-        read.insert(source, samples.clone());
+        let samples: Arc<[f32]> = read()?.into();
+        kept.insert(source, samples.clone());
         Some(samples)
     }
 
-    /// The pack to show as chosen: a saved TeamSpeak choice reads as Flexspeak while
-    /// TeamSpeak isn't installed, since that is what plays. With an install, an event it has
-    /// no file for plays Flexspeak's sound.
-    pub fn shown(&self, pack: Pack) -> Pack {
-        if pack == Pack::TeamSpeak && self.is_empty() {
-            Pack::Flexspeak
-        } else {
-            pack
+    /// The packs there are to choose from, by name.
+    pub fn packs(&self) -> Vec<(Pack, &str)> {
+        let mut packs = vec![(Pack::Flexspeak, "Flexspeak"), (Pack::Soft, "Soft")];
+        if !self.folders.is_empty() {
+            packs.push((Pack::TeamSpeak, "TeamSpeak"));
+        }
+        let listed = self.listed.iter();
+        packs.extend(listed.map(|pack| (Pack::Listed(pack.folder.clone()), pack.title.as_str())));
+        packs
+    }
+
+    /// The pack that plays for a choice. One whose folder is gone stays chosen for when it is
+    /// back, and TeamSpeak's own plays until then; without TeamSpeak, that is Flexspeak's.
+    pub fn shown(&self, pack: &Pack) -> Pack {
+        match pack {
+            Pack::Listed(folder) if self.listed.iter().any(|pack| pack.folder == *folder) => {
+                pack.clone()
+            }
+            Pack::TeamSpeak | Pack::Listed(_) if self.folders.is_empty() => Pack::Flexspeak,
+            Pack::TeamSpeak | Pack::Listed(_) => Pack::TeamSpeak,
+            Pack::Flexspeak | Pack::Soft => pack.clone(),
         }
     }
 
+    /// No sounds of TeamSpeak's are on this computer.
     pub fn is_empty(&self) -> bool {
-        self.folders.is_empty()
+        self.folders.is_empty() && self.listed.is_empty()
     }
 
     #[cfg(test)]
@@ -1011,12 +1154,23 @@ impl Bank {
         Self {
             folders: vec![PathBuf::new()],
             read: Mutex::new(HashMap::from([(source, samples.into())])),
+            ..Self::default()
         }
     }
 }
 
-fn read_wav(folder: &Path, name: &str) -> Option<Vec<f32>> {
-    decode(&std::fs::read(folder.join(name)).ok()?)
+fn read_wav(file: &Path) -> Option<Vec<f32>> {
+    /// More than [`MAX_SECONDS`] of any recording.
+    const MOST: u64 = 4 << 20;
+    decode(&read_start(file, MOST)?)
+}
+
+/// A file, or its first `most` bytes: the packs people download may hold anything.
+fn read_start(file: &Path, most: u64) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(file).ok()?;
+    file.take(most).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// How loud a sound is to the ear, in dB: the level of its loudest fifth of a second, weighted
@@ -1224,7 +1378,7 @@ fn decode(bytes: &[u8]) -> Option<Vec<f32>> {
 mod tests {
     use super::*;
 
-    fn wav(channels: u16, rate: u32, samples: &[i16]) -> Vec<u8> {
+    pub(super) fn wav(channels: u16, rate: u32, samples: &[i16]) -> Vec<u8> {
         let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
         let mut out = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
         out.extend(16_u32.to_le_bytes());
@@ -1281,13 +1435,13 @@ mod tests {
         assert_eq!(bank.get(Sound::Poke).map(|samples| samples.len()), Some(1));
         assert!(bank.get(Sound::MicOn).is_none(), "unreadable");
         assert!(bank.get(Sound::MicOff).is_none(), "missing");
-        assert_eq!(bank.shown(Pack::TeamSpeak), Pack::TeamSpeak);
+        assert_eq!(bank.shown(&Pack::TeamSpeak), Pack::TeamSpeak);
         std::fs::remove_dir_all(&folder).unwrap();
         assert!(bank.get(Sound::Poke).is_some(), "kept once it has played");
         let none = Bank::from_folder("/no/such/folder".into());
         assert!(none.is_empty());
-        assert_eq!(none.shown(Pack::TeamSpeak), Pack::Flexspeak);
-        assert_eq!(none.shown(Pack::Soft), Pack::Soft);
+        assert_eq!(none.shown(&Pack::TeamSpeak), Pack::Flexspeak);
+        assert_eq!(none.shown(&Pack::Soft), Pack::Soft);
     }
 
     #[test]
@@ -1314,8 +1468,8 @@ mod tests {
         let alone = Bank::from_folder(six);
         assert!(alone.get(Sound::FriendJoinedChannel).is_none());
         assert_eq!(
-            samples(Pack::TeamSpeak, Sound::FriendJoinedChannel, &alone),
-            samples(Pack::Flexspeak, Sound::FriendJoinedChannel, &alone)
+            samples(&Pack::TeamSpeak, Sound::FriendJoinedChannel, &alone),
+            samples(&Pack::Flexspeak, Sound::FriendJoinedChannel, &alone)
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1604,7 +1758,7 @@ mod tests {
             let mut levels: Vec<f32> = Sound::ALL
                 .into_iter()
                 .map(|sound| {
-                    let made = samples(pack, sound, &bank);
+                    let made = samples(&pack, sound, &bank);
                     assert!(peak(&made) > 0.05, "{pack:?} {sound:?} is too quiet");
                     assert!(peak(&made) <= 0.9, "{pack:?} {sound:?} is too loud");
                     // As loud as the rest, but for the sounds meant to be quieter.
@@ -1625,17 +1779,17 @@ mod tests {
         }
         // Without TeamSpeak its pack is Flexspeak's, and with it a missing file is too.
         assert_eq!(
-            samples(Pack::TeamSpeak, Sound::Poke, &bank),
-            samples(Pack::Flexspeak, Sound::Poke, &bank)
+            samples(&Pack::TeamSpeak, Sound::Poke, &bank),
+            samples(&Pack::Flexspeak, Sound::Poke, &bank)
         );
         let installed = Bank::with(Sound::Poke, vec![0.25]);
-        assert_eq!(samples(Pack::TeamSpeak, Sound::Poke, &installed), [0.25]);
+        assert_eq!(samples(&Pack::TeamSpeak, Sound::Poke, &installed), [0.25]);
         // Viewers are 6 dB under the rest in every pack.
         let viewer = Bank::with(Sound::ViewerJoined, vec![0.25]);
-        let under = samples(Pack::TeamSpeak, Sound::ViewerJoined, &viewer)[0];
+        let under = samples(&Pack::TeamSpeak, Sound::ViewerJoined, &viewer)[0];
         assert!((20.0 * (under / 0.25).log10() + 6.0).abs() < 1e-3);
         for pack in [Pack::Flexspeak, Pack::Soft] {
-            let quieter = loudness(&samples(pack, Sound::ViewerJoined, &bank)).unwrap();
+            let quieter = loudness(&samples(&pack, Sound::ViewerJoined, &bank)).unwrap();
             let made = match pack {
                 Pack::Soft => soft_samples(Sound::ViewerJoined.soft()),
                 _ => cue_samples(Sound::ViewerJoined.cue()),
@@ -1644,8 +1798,8 @@ mod tests {
             assert!((full - quieter - 6.0).abs() < 0.01, "{pack:?}");
         }
         assert_eq!(
-            samples(Pack::TeamSpeak, Sound::MicOn, &installed),
-            samples(Pack::Flexspeak, Sound::MicOn, &bank)
+            samples(&Pack::TeamSpeak, Sound::MicOn, &installed),
+            samples(&Pack::Flexspeak, Sound::MicOn, &bank)
         );
     }
 
@@ -1768,6 +1922,52 @@ mod tests {
         let read: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(read, settings);
         assert!(serde_json::from_str::<Settings>(r#"{"packs":1}"#).is_err());
+    }
+
+    /// What the versions read that know TeamSpeak's own pack alone.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Before {
+        volume: u8,
+        pack: Legacy,
+        #[serde(rename = "folder")]
+        _folder: Option<String>,
+    }
+
+    #[test]
+    fn another_pack_of_teamspeaks_is_kept_and_older_versions_play_teamspeaks_own() {
+        let settings = Settings {
+            pack: Pack::Listed("default_male".into()),
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), settings);
+        let before: Before = serde_json::from_str(&json).unwrap();
+        assert_eq!((before.volume, before.pack), (50, Legacy::TeamSpeak));
+
+        // From when the folder was typed in, it is a path, and with another pack it says nothing.
+        for old in [
+            r#"{"pack":"team_speak","folder":"C:/TeamSpeak/sound/default_male"}"#,
+            r#"{"pack":"team_speak","folder":"D:\\sound\\default"}"#,
+            r#"{"pack":"team_speak","folder":""}"#,
+        ] {
+            let read: Settings = serde_json::from_str(old).unwrap();
+            assert_eq!(read.pack, Pack::TeamSpeak, "{old}");
+        }
+        let soft: Settings = serde_json::from_str(r#"{"pack":"soft","folder":"x"}"#).unwrap();
+        assert_eq!(soft.pack, Pack::Soft);
+    }
+
+    #[test]
+    fn what_a_later_version_added_costs_nothing_else() {
+        let read: Settings = serde_json::from_str(
+            r#"{"volume":30,"pack":"orchestra","off_groups":["people","robots"],
+                "off":["poke","robot_joined",7]}"#,
+        )
+        .unwrap();
+        assert_eq!((read.volume, &read.pack), (30, &Pack::Flexspeak));
+        assert!(!read.group_on(Group::People) && !read.sound_on(Sound::Poke));
+        assert!(read.group_on(Group::Messages) && read.sound_on(Sound::MicOff));
     }
 
     #[test]

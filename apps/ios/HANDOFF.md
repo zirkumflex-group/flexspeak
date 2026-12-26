@@ -204,7 +204,8 @@ never works one out differently.
   server), the card you open announced in your channel when the identity is linked, a low
   caffeine notification set by the system's clock, and the caffeine Live Activity.
 - Not there: settings sync (the desktop's `settings.rs` is its whole settings file, and the
-  phone has few of them), the Flavours tab and a flavour's page, the year heatmap, lighting a
+  phone has few of them), a button for unlinking an identity and the switch that keeps new
+  cards from your channel, the Flavours tab and a flavour's page, the year heatmap, lighting a
   row when someone else opens a card, and cans kept on the phone without an account.
 
 The server is the one the build was made for (`FLEXSPEAK_BACKEND_URL` in `.cargo/config.toml`).
@@ -269,7 +270,8 @@ All in `apps/desktop/src`, gated so desktop behaviour stays the same:
 
 - `audio.rs`: 60 ms playback queue on iOS (20 ms on desktop); "Audio route changed" isn't
   treated as a fatal error on iOS; the playback callback's size is kept for Statistics.
-- `hub.rs`: audio hub thread gets user-interactive priority on iOS.
+- `hub.rs`: audio hub thread gets user-interactive priority on iOS, and a microphone that stops
+  has the playback opened again with it: a phone's are one device.
 - `usage.rs`: no `ProcessMonitor` on iOS.
 - `streaming/*`: watching and publishing enabled on iOS; `broadcast.rs` hands pictures
   from the extension to the running share; `publish_media.rs` converts them from NV12 and turns

@@ -170,8 +170,6 @@ impl Server {
         self.call(Method::POST, "/v1/identities", Some(link)).await
     }
 
-    /// For unlinking from the page later; the Identity step only links.
-    #[allow(dead_code)]
     pub async fn unlink(&self, uid: &str) -> Result<Me, Problem> {
         let body = UnlinkIdentity {
             uid: uid.to_owned(),
@@ -383,7 +381,10 @@ fn build_client(read_timeout: Option<Duration>) -> Result<reqwest::Client, Probl
         None => builder,
     }
     .build()
-    .map_err(|error| offline(format!("Cannot start an HTTPS client: {error}")))
+    .map_err(|error| {
+        tracing::warn!(%error, "no HTTPS client");
+        offline("A secure connection can't be set up.".into())
+    })
 }
 
 /// An answer's body as `T`, or a problem saying it couldn't be read.

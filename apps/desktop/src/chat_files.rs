@@ -194,6 +194,13 @@ impl Queue {
         LISTED.saturating_sub(self.files.len())
     }
 
+    /// How many files are still being sent, those waiting their turn included. One that failed
+    /// isn't, nor one that lacks only its line.
+    pub fn under_way(&self) -> usize {
+        let over = |file: &&Outgoing| matches!(file.state, State::Failed(_) | State::Held(_));
+        self.files.iter().filter(|file| !over(file)).count()
+    }
+
     /// Adds a file for `to` (in `channel`, for the channel), or says why it can't go, in words
     /// fit to show. A folder is listed as the zip it becomes.
     pub fn add(
@@ -1076,6 +1083,10 @@ enum Reader {
     Bytes(Arc<[u8]>),
 }
 
+fn cannot_read(error: &std::io::Error) -> String {
+    format!("The file can't be read: {}.", crate::file_words::why(error))
+}
+
 impl Reader {
     fn open(source: &Source) -> Result<Self, String> {
         let file = match source {
@@ -1085,8 +1096,7 @@ impl Reader {
             Source::Zip(zip) => Ok(zip.clone()),
             Source::Folder(_) => Err(std::io::ErrorKind::IsADirectory.into()),
         };
-        file.map(Reader::File)
-            .map_err(|error| format!("The file can't be read: {error}"))
+        file.map(Reader::File).map_err(|error| cannot_read(&error))
     }
 
     fn read(&self, offset: u64, length: u64) -> Result<Vec<u8>, String> {
@@ -1099,7 +1109,7 @@ impl Reader {
                     .and_then(|_| file.read_exact(&mut chunk))
                     .map_err(|error| match error.kind() {
                         std::io::ErrorKind::UnexpectedEof => changed(),
-                        _ => format!("The file can't be read: {error}"),
+                        _ => cannot_read(&error),
                     })?;
                 Ok(chunk)
             }
@@ -1475,6 +1485,23 @@ mod tests {
             matches!(queue.next(), Some(Effect::Ask { .. })),
             "room asked again"
         );
+    }
+
+    #[test]
+    fn a_file_is_under_way_until_it_is_there_or_fails() {
+        let mut queue = Queue::default();
+        let [a, b] = ["a.zip", "b.zip"].map(|name| add(&mut queue, name, 10));
+        queue.next();
+        queue.asked(a, Ok(room()));
+        assert_eq!(queue.under_way(), 2, "one goes, the other waits for it");
+        queue.sent(a, Ok(()));
+        queue.held(a, "You left the channel it was for.".into());
+        assert_eq!(queue.under_way(), 1, "the first is there");
+        queue.next();
+        queue.asked(b, Err(problem(problem::SLOW_DOWN, "Too many today.")));
+        assert_eq!(queue.under_way(), 0);
+        queue.retry(b);
+        assert_eq!(queue.under_way(), 1);
     }
 
     #[test]

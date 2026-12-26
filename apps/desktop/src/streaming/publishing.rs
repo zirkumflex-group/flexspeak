@@ -5,12 +5,12 @@ use crate::{
     client,
     command_flow::{Flow, Operation, Ticket},
 };
-use anyhow::{Result, anyhow, ensure};
-use publish_media::PeerKey;
+use anyhow::{Context, Result, anyhow, ensure};
+use publish_media::{PeerKey, Plain};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fmt,
     rc::Rc,
     sync::Arc,
@@ -202,7 +202,7 @@ mod tests {
         notify(&mut publisher, "notifyjoinstreamrequest", "id=ours clid=2");
         assert!(commands.try_recv().is_err());
         assert!(share(&publisher).viewers.is_empty());
-        publisher.decide(1, 2, true).unwrap();
+        publisher.decide(1, 2, true);
         let publish_media::Input::Add(key) = commands.try_recv().unwrap() else {
             panic!("Expected admitted viewer")
         };
@@ -335,8 +335,16 @@ mod tests {
             Ok(publish_media::Input::Configure(sent)) if sent == live
         ));
         let options = &share(&publisher).options;
-        assert_eq!(options.audio, Some(speakers));
+        assert_eq!(options.audio, Some(speakers.clone()));
         assert_eq!(options.quality, Preset::Performance.quality());
+        // Switched off, it still knows where its sound came from.
+        let silent = publish_media::Live {
+            audio: None,
+            quality: Preset::Performance.quality(),
+        };
+        publisher.configure(1, silent).unwrap();
+        assert_eq!(share(&publisher).status.output, Some(speakers));
+        assert!(!share(&publisher).status.asks_sound());
         assert!(
             publisher
                 .configure(
@@ -373,37 +381,60 @@ mod tests {
         assert!(commands.try_recv().is_ok());
         // What the window was told last about the button, and whether the notice went away.
         let mut told = || {
-            let (mut on, mut recovered) = (None, false);
+            let (mut said, mut recovered) = ("nothing", false);
             while let Ok(event) = heard.try_recv() {
                 match event {
                     client::Event::Streaming(Event::Publishing(status)) => {
                         assert!(status.asks_sound());
-                        on = Some(status.system_audio);
+                        said = match (
+                            status.sound_starting,
+                            status.system_audio,
+                            status.sound_lost,
+                        ) {
+                            (true, false, false) => "starting",
+                            (false, true, false) => "on",
+                            (false, false, true) => "lost",
+                            other => panic!("{other:?}"),
+                        };
                     }
                     client::Event::Recovered(Source::StreamAudio) => recovered = true,
                     _ => {}
                 }
             }
-            (on, recovered)
+            (said, recovered)
         };
-        assert_eq!(told(), (Some(true), false));
+        let answer = |publisher: &mut Publisher, on| {
+            publisher
+                .media_event(1, publish_media::Output::Sound(on))
+                .unwrap();
+        };
+        assert_eq!(told(), ("starting", false), "only the worker knows");
+        answer(&mut publisher, true);
+        assert_eq!(told(), ("on", true));
         // The headset is gone and nothing takes its place.
-        publisher
-            .media_event(1, publish_media::Output::Sound(false))
-            .unwrap();
-        assert_eq!(told(), (Some(false), false));
+        answer(&mut publisher, false);
+        assert_eq!(told(), ("lost", false));
         assert!(publisher.active(), "the picture carries on");
+        // A slider doesn't claim that the sound is back, and its answer is no news.
+        let lighter = publish_media::Live {
+            quality: Preset::Performance.quality(),
+            ..live.clone()
+        };
+        publisher.configure(1, lighter.clone()).unwrap();
+        assert!(commands.try_recv().is_ok());
+        assert_eq!(told(), ("lost", false));
+        answer(&mut publisher, false);
+        assert_eq!(told(), ("nothing", false));
         // The button asks for what is asked for already, and the worker is told to try.
-        publisher.configure(1, live.clone()).unwrap();
+        publisher.configure(1, lighter.clone()).unwrap();
         assert!(matches!(
             commands.try_recv(),
-            Ok(publish_media::Input::Configure(sent)) if sent == live
+            Ok(publish_media::Input::Configure(sent)) if sent == lighter
         ));
-        publisher
-            .media_event(1, publish_media::Output::Sound(true))
-            .unwrap();
-        assert_eq!(told(), (Some(true), true));
-        publisher.configure(1, live).unwrap();
+        assert_eq!(told(), ("starting", false));
+        answer(&mut publisher, true);
+        assert_eq!(told(), ("on", true));
+        publisher.configure(1, lighter).unwrap();
         assert!(commands.try_recv().is_err(), "it sounds, so nothing to do");
     }
 
@@ -456,7 +487,7 @@ mod tests {
     fn stale_peer_events_cannot_reopen_or_remove_a_new_attempt() {
         let (mut publisher, mut commands, _output) = fixture();
         notify(&mut publisher, "notifyjoinstreamrequest", "id=ours clid=2");
-        publisher.decide(1, 2, true).unwrap();
+        publisher.decide(1, 2, true);
         let publish_media::Input::Add(first) = commands.try_recv().unwrap() else {
             panic!()
         };
@@ -464,7 +495,7 @@ mod tests {
         shares[0].remove_viewer(link, 2);
         commands.try_recv().unwrap();
         notify(&mut publisher, "notifyjoinstreamrequest", "id=ours clid=2");
-        publisher.decide(1, 2, true).unwrap();
+        publisher.decide(1, 2, true);
         let publish_media::Input::Add(second) = commands.try_recv().unwrap() else {
             panic!()
         };
@@ -517,7 +548,7 @@ mod tests {
         commands: &mut mpsc::Receiver<publish_media::Input>,
     ) -> PeerKey {
         notify(publisher, "notifyjoinstreamrequest", "id=ours clid=2");
-        publisher.decide(1, 2, true).unwrap();
+        publisher.decide(1, 2, true);
         let publish_media::Input::Add(key) = commands.try_recv().unwrap() else {
             panic!("Expected admitted viewer")
         };
@@ -579,8 +610,9 @@ mod tests {
     #[test]
     fn a_full_command_queue_costs_a_viewer_their_turn_and_not_the_share() {
         let (mut publisher, mut commands, _output) = fixture();
+        let mut told = hear(&mut publisher);
         notify(&mut publisher, "notifyjoinstreamrequest", "id=ours clid=2");
-        publisher.decide(1, 2, true).unwrap();
+        publisher.decide(1, 2, true);
         let publish_media::Input::Add(key) = commands.try_recv().unwrap() else {
             panic!("Expected admitted viewer")
         };
@@ -600,6 +632,217 @@ mod tests {
             commands.try_recv(),
             Ok(publish_media::Input::Remove(removed)) if removed == key
         ));
+        assert_eq!(told(), [NOT_JOINED]);
+    }
+
+    const NOT_JOINED: (Source, &str) = (
+        Source::StreamViewer,
+        "The connection to Viewer couldn't be made. They can try again.",
+    );
+    /// What the publisher tells whoever shares from here on: the notices, one after another.
+    fn hear(publisher: &mut Publisher) -> impl FnMut() -> Vec<(Source, &'static str)> + use<> {
+        let (events, mut heard) = mpsc::channel(256);
+        publisher.link.events = events;
+        move || {
+            std::iter::from_fn(|| heard.try_recv().ok())
+                .filter_map(|event| match event {
+                    client::Event::Warning { source, detail } => Some((source, &*detail.leak())),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// Whatever goes wrong with one viewer, the share goes on, and nobody reads that it stopped.
+    #[test]
+    fn trouble_with_one_viewer_says_so_and_never_that_sharing_stopped() {
+        let refused = || {
+            Err(CommandError {
+                error: tsclientlib::TsError::ClientInvalidId,
+                missing_permission: None,
+            })
+        };
+        let offer = |publisher: &Publisher| {
+            let mut pending = publisher.link.pending.iter();
+            pending
+                .find_map(|(ticket, kind)| matches!(kind, Pending::Peer(..)).then_some(*ticket))
+                .unwrap()
+        };
+        let (mut publisher, mut commands, _output) = fixture();
+        let mut told = hear(&mut publisher);
+        // The server refuses the offer, or never answers it.
+        admitted(&mut publisher, &mut commands);
+        assert!(publisher.result(offer(&publisher), &refused()));
+        assert_eq!(told(), [NOT_JOINED]);
+        commands.try_recv().unwrap();
+        admitted(&mut publisher, &mut commands);
+        assert!(publisher.timeout(offer(&publisher)));
+        assert_eq!(told(), [NOT_JOINED]);
+        commands.try_recv().unwrap();
+        // One of their connection candidates gets lost on the way.
+        let key = admitted(&mut publisher, &mut commands);
+        publisher
+            .media_event(1, publish_media::Output::Signal(key, candidate(0)))
+            .unwrap();
+        publisher.tick(true);
+        let out = candidates_out(&publisher);
+        assert!(publisher.timeout(out[0]));
+        assert_eq!(told(), [NOT_JOINED]);
+        assert!(publisher.active() && share(&publisher).viewers.is_empty());
+
+        // Turning somebody away is no trouble, even if the server doesn't take it.
+        notify(&mut publisher, "notifyjoinstreamrequest", "id=ours clid=2");
+        publisher.decide(1, 2, false);
+        assert!(publisher.result(offer(&publisher), &refused()));
+        assert!(told().is_empty());
+
+        // A fifth viewer, let in from a window that hadn't heard of the fourth yet.
+        publisher.link.members = (2..=7).map(|id| (id, format!("Viewer {id}"))).collect();
+        for id in 3..=7 {
+            let fields = format!("id=ours clid={id}");
+            notify(&mut publisher, "notifyjoinstreamrequest", &fields);
+            publisher.decide(1, id, true);
+        }
+        assert_eq!(share(&publisher).viewers.len(), MAX_VIEWERS);
+        assert_eq!(
+            told(),
+            [(Source::StreamViewer, "Four people are watching already.")]
+        );
+        // An answer that comes too late is no trouble either: they left, or the share ended.
+        publisher.link.members.remove(&7);
+        publisher.decide(1, 7, true);
+        publisher.decide(1, 99, true);
+        publisher.decide(9, 7, true);
+        assert!(told().is_empty() && publisher.active());
+    }
+
+    /// A share that ends says whether it was ever live, and why in words that help.
+    #[test]
+    fn a_share_that_never_started_is_told_from_one_that_stopped() {
+        let ends = |live: bool, error: anyhow::Error| {
+            let (mut publisher, _commands, output) = fixture();
+            if !live {
+                publisher.shares[0].id = None;
+            }
+            let mut told = hear(&mut publisher);
+            output
+                .try_send(publish_media::Output::Failed(error))
+                .unwrap();
+            publisher.tick(true);
+            assert!(!publisher.active());
+            let told = told();
+            assert_eq!(told.len(), 1, "{told:?}");
+            told[0]
+        };
+        let closed = || anyhow!("0x887a0005").context(Plain("The window was closed."));
+        assert_eq!(
+            ends(true, closed()),
+            (Source::StreamPublish, "The window was closed.")
+        );
+        assert_eq!(
+            ends(false, closed()),
+            (Source::StreamStart, "The window was closed.")
+        );
+        // What only a developer understands stays in the log.
+        for live in [true, false] {
+            let (_, words) = ends(live, anyhow!("signaling: SetLocalDescription (os error 5)"));
+            assert!(words.starts_with("The capture"), "{words}");
+        }
+    }
+
+    #[test]
+    fn a_refused_start_says_why() {
+        let answer = |error, missing_permission| {
+            let mut publisher = publisher();
+            let mut told = hear(&mut publisher);
+            let (key, ..) = add(&mut publisher, options());
+            ready(&mut publisher, key);
+            let ticket = publisher.shares[0].setup.unwrap();
+            let refused = Err(CommandError {
+                error,
+                missing_permission,
+            });
+            assert!(publisher.result(ticket, &refused));
+            told()
+        };
+        use tsclientlib::TsError;
+        let denied = (
+            Source::StreamStart,
+            "You don't have permission to share here.",
+        );
+        assert_eq!(
+            answer(TsError::PermissionsClientInsufficient, None),
+            [denied]
+        );
+        assert_eq!(
+            answer(TsError::ParameterInvalid, None),
+            [(Source::StreamStart, "The server refused it.")]
+        );
+        assert!(
+            answer(TsError::ClientIsFlooding, None).is_empty(),
+            "that has a notice of its own"
+        );
+        // It never answers.
+        let mut publisher = publisher();
+        let mut told = hear(&mut publisher);
+        let (key, ..) = add(&mut publisher, options());
+        ready(&mut publisher, key);
+        let ticket = publisher.shares[0].setup.unwrap();
+        publisher.timeout(ticket);
+        assert_eq!(told(), [(Source::StreamStart, NO_ANSWER.0)]);
+    }
+
+    /// Going live takes away what an earlier share left: one that failed to start, or stopped.
+    #[test]
+    fn going_live_clears_both_notices() {
+        let mut publisher = publisher();
+        let (key, ..) = add(&mut publisher, options());
+        publisher.sync(ClientId(1), HashMap::new());
+        ready(&mut publisher, key);
+        let (events, mut heard) = mpsc::channel(64);
+        publisher.link.events = events;
+        notify(&mut publisher, "notifystreamstarted", "id=ours clid=1");
+        let mut over = Vec::new();
+        while let Ok(event) = heard.try_recv() {
+            if let client::Event::Recovered(source) = event {
+                over.push(source);
+            }
+        }
+        assert_eq!(over, [Source::StreamStart, Source::StreamPublish]);
+    }
+
+    /// A share left behind in another channel can go on in the new one, and so can one the
+    /// server ended. One you stopped can't, nor can one that broke.
+    #[test]
+    fn an_ended_share_says_whether_it_can_go_on() {
+        let last = |end: &dyn Fn(&mut Publisher)| {
+            let (mut publisher, _commands, _output) = fixture();
+            let (events, mut heard) = mpsc::channel(64);
+            publisher.link.events = events;
+            end(&mut publisher);
+            assert!(!publisher.active());
+            let mut ending = None;
+            while let Ok(event) = heard.try_recv() {
+                if let client::Event::Streaming(Event::Publishing(status)) = event {
+                    assert!(!status.active && !status.lost);
+                    ending = Some(status.ending);
+                }
+            }
+            ending.expect("the window hears that it ended")
+        };
+        assert_eq!(last(&Publisher::left_channel), Some(Ending::LeftChannel));
+        assert_eq!(
+            last(&|publisher| notify(publisher, "notifystreamstopped", "id=ours")),
+            Some(Ending::ByServer)
+        );
+        assert_eq!(last(&|publisher| publisher.stop(None, "Stopped")), None);
+        assert_eq!(
+            last(&|publisher| {
+                let Publisher { shares, link, .. } = publisher;
+                shares[0].fail(link, &anyhow!("broken"));
+            }),
+            None
+        );
     }
     #[test]
     fn a_server_asking_to_slow_down_keeps_the_share_and_the_candidate_goes_again() {
@@ -636,14 +879,42 @@ mod tests {
         assert!(publisher.active());
         assert!(share(&publisher).viewers.is_empty());
     }
+    /// Who was turned away hears the same again without you being asked, once more after a
+    /// while they may ask you, and after that no more.
     #[test]
-    fn denied_requests_stay_denied_and_requests_are_bounded() {
+    fn a_no_holds_for_a_while_and_a_second_one_for_good() {
         let (mut publisher, mut commands, _output) = fixture();
-        notify(&mut publisher, "notifyjoinstreamrequest", "id=ours clid=2");
-        publisher.decide(1, 2, false).unwrap();
-        notify(&mut publisher, "notifyjoinstreamrequest", "id=ours clid=2");
-        assert!(share(&publisher).requests.is_empty());
-        assert!(commands.try_recv().is_err());
+        // Asks, and says whether that reached you and how many refusals went out for it.
+        let mut asks = |publisher: &mut Publisher| {
+            notify(publisher, "notifyjoinstreamrequest", "id=ours clid=2");
+            assert!(commands.try_recv().is_err(), "nobody is let in");
+            let refusals: Vec<_> = (publisher.link.pending.iter())
+                .filter(|(_, kind)| matches!(kind, Pending::Peer(1, peer) if peer.client == 2))
+                .map(|(ticket, _)| *ticket)
+                .collect();
+            for ticket in &refusals {
+                assert!(publisher.result(*ticket, &Ok(())));
+            }
+            (share(publisher).requests.contains_key(&2), refusals.len())
+        };
+        let a_while_ago = |publisher: &mut Publisher| {
+            publisher.shares[0].denied.get_mut(&2).unwrap().last -= ASK_AGAIN;
+        };
+        assert_eq!(asks(&mut publisher), (true, 0));
+        publisher.decide(1, 2, false);
+        // One word is on its way, and another one only once that has gone out.
+        assert_eq!(asks(&mut publisher), (false, 1));
+        assert_eq!(asks(&mut publisher), (false, 1));
+        a_while_ago(&mut publisher);
+        assert_eq!(asks(&mut publisher), (true, 0));
+        publisher.decide(1, 2, false);
+        a_while_ago(&mut publisher);
+        assert_eq!(asks(&mut publisher), (false, 1));
+        assert_eq!(asks(&mut publisher), (false, 1));
+    }
+    #[test]
+    fn requests_are_bounded() {
+        let (mut publisher, _commands, _output) = fixture();
         for id in 3..80 {
             publisher.link.members.insert(id, format!("Viewer {id}"));
             notify(
@@ -898,7 +1169,6 @@ mod tests {
             ui.update(status);
         }
         assert_eq!(ui.shares.iter().map(|s| s.key).collect::<Vec<_>>(), [2]);
-        assert!(ui.ended.contains("Stopped"));
     }
     #[test]
     fn unconfirmed_start_blocks_retry_and_old_timeouts_cannot_stop_new_share() {
@@ -984,15 +1254,13 @@ mod tests {
         notify(&mut publisher, "notifyjoinstreamrequest", "id=cam clid=2");
         assert!(publisher.shares[0].requests.is_empty());
         assert!(publisher.shares[1].requests.contains_key(&2));
-        publisher.decide(camera, 2, true).unwrap();
+        publisher.decide(screen, 2, true);
+        assert!(publisher.shares[0].viewers.is_empty(), "not asked there");
+        publisher.decide(camera, 2, true);
         assert!(matches!(
             camera_commands.try_recv(),
             Ok(publish_media::Input::Add(key)) if key.client == 2
         ));
-        assert!(
-            publisher.decide(screen, 2, true).is_err(),
-            "not asked there"
-        );
         notify(&mut publisher, "notifystreamstopped", "id=cam");
         assert_eq!(publisher.shares.len(), 1);
         assert_eq!(publisher.shares[0].key, screen);
@@ -1106,7 +1374,7 @@ mod tests {
     }
 
     #[test]
-    fn the_dialog_moves_off_a_source_that_runs_and_keeps_how_a_share_ended() {
+    fn the_dialog_moves_off_a_source_that_runs_and_off_a_share_that_ended() {
         let source = |kind, name: &str| ShareSource {
             kind,
             name: name.into(),
@@ -1128,7 +1396,7 @@ mod tests {
             ..Status::default()
         });
         assert!(ui.in_use(&screen));
-        ui.pick_free();
+        ui.pick_free(true);
         assert_eq!(
             ui.selected,
             Some(ui.sources[2].clone()),
@@ -1138,12 +1406,78 @@ mod tests {
         ui.editing = Some(1);
         ui.update(Status {
             key: 1,
-            detail: "The server stopped sharing".into(),
             ..Status::default()
         });
         assert!(!ui.active());
         assert_eq!(ui.editing, None);
-        assert_eq!(ui.ended, "The server stopped sharing");
+        // Back on a screen, the sound is as you last chose it.
+        ui.select(Some(screen.clone()), true);
+        assert!(ui.audio);
+        ui.select(Some(ui.sources[2].clone()), true);
+        ui.select(Some(screen), false);
+        assert!(!ui.audio, "you had switched it off yourself");
+    }
+
+    /// The list is looked up again each time the dialog opens, while it shows the last one.
+    #[test]
+    fn a_new_list_keeps_what_was_chosen_under_its_new_name() {
+        let window = |id, name: &str| ShareSource {
+            kind: SourceKind::Window(id),
+            name: name.into(),
+        };
+        let mail = window(7, "Inbox (3)");
+        let mut ui = Ui {
+            sources: vec![mail.clone(), window(8, "Notes")],
+            selected: Some(mail.clone()),
+            ..Ui::default()
+        };
+        assert!(ui.begin_preview(&mail) && ui.begin_preview(&window(8, "Notes")));
+        let now = vec![window(9, "Factorio"), window(7, "Inbox (4)")];
+        ui.found(now.clone(), true);
+        assert_eq!(ui.sources, now);
+        assert_eq!(ui.selected, Some(window(7, "Inbox (4)")));
+        // A picture asked for under the old name still finds its window; one that closed is gone.
+        ui.finish_preview(&mail, None);
+        assert!(matches!(
+            ui.preview(&now[1]),
+            Some(PreviewState::Unavailable)
+        ));
+        assert_eq!(ui.previews.len(), 1);
+        // The chosen window closed.
+        ui.found(vec![window(9, "Factorio")], true);
+        assert_eq!(ui.selected, None);
+    }
+
+    #[test]
+    fn switching_the_sound_says_what_you_want_only_where_you_had_the_choice() {
+        let share = |key, kind, sound| Status {
+            key,
+            active: true,
+            kind: Some(kind),
+            system_audio: sound,
+            ..Status::default()
+        };
+        let camera = SourceKind::Camera("c".into());
+        let mut ui = Ui::default();
+        assert!(ui.sound_is_a_choice(None) && ui.starts_with_sound(true));
+        ui.update(share(1, SourceKind::Screen(Some(1)), true));
+        assert!(ui.sound_is_a_choice(Some(1)), "the only one");
+        assert!(!ui.sound_is_a_choice(None) && !ui.starts_with_sound(true));
+        ui.update(share(2, camera, false));
+        assert!(!ui.sound_is_a_choice(Some(2)));
+        // Neither does the one that lost its output, or hasn't got it yet, say it goes without.
+        ui.update(Status {
+            sound_lost: true,
+            ..share(1, SourceKind::Screen(Some(1)), false)
+        });
+        assert!(!ui.starts_with_sound(true));
+        ui.update(Status {
+            sound_starting: true,
+            ..share(1, SourceKind::Screen(Some(1)), false)
+        });
+        assert!(!ui.starts_with_sound(true));
+        ui.update(share(1, SourceKind::Screen(Some(1)), false));
+        assert!(ui.starts_with_sound(true) && !ui.starts_with_sound(false));
     }
 }
 impl fmt::Display for ShareSource {
@@ -1281,11 +1615,11 @@ impl Quality {
         );
         ensure!(
             (250..=20_000).contains(&self.video_kbps),
-            "Video bitrate must be 250–20,000 kbps"
+            "Video bitrate must be 250–20,000 kbit/s"
         );
         ensure!(
             (32..=320).contains(&self.audio_kbps),
-            "Audio bitrate must be 32–320 kbps"
+            "Audio bitrate must be 32–320 kbit/s"
         );
         Ok(())
     }
@@ -1398,10 +1732,12 @@ pub struct Status {
     pub source: String,
     /// What kind of source that is, and which one.
     pub kind: Option<SourceKind>,
-    /// The output its system audio is asked from, if it is.
+    /// The output its system audio comes from, or came from before you switched it off.
     pub output: Option<DeviceChoice>,
     /// Whether system audio goes out with it.
     pub system_audio: bool,
+    /// It was asked for just now, and whether it can be recorded isn't known yet.
+    pub sound_starting: bool,
     /// It should, but the output it came from is gone and no other works.
     pub sound_lost: bool,
     pub quality: Quality,
@@ -1414,13 +1750,24 @@ pub struct Status {
     pub video_frames: u64,
     pub audio_frames: u64,
     pub audio_level: f32,
+    /// What ended it, when it can go on where you are now.
+    pub ending: Option<Ending>,
 }
 
 impl Status {
     /// Whether system audio was asked for, whether or not it sounds now.
     pub fn asks_sound(&self) -> bool {
-        self.system_audio || self.sound_lost
+        self.system_audio || self.sound_starting || self.sound_lost
     }
+}
+
+/// How a share ended that neither you nor a problem of its own stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// You are in another channel now, and streams belong to the one they started in.
+    LeftChannel,
+    /// The server ended it.
+    ByServer,
 }
 
 /// The source the share dialog starts on when none was picked: the main screen, so Go Live
@@ -1595,8 +1942,13 @@ pub struct Ui {
     pub selected: Option<ShareSource>,
     pub loading: bool,
     pub audio: bool,
+    /// The output the running share the dialog shows takes its sound from. A new share goes by
+    /// what was picked last.
     pub audio_device: Option<DeviceChoice>,
     pub quality: Quality,
+    /// The quality was changed for the running share the dialog shows, so it counts for the
+    /// next one, too.
+    pub quality_chosen: bool,
     /// What that quality is for: the kind of source chosen, or that of the running share the
     /// dialog shows.
     pub subject: Subject,
@@ -1605,8 +1957,6 @@ pub struct Ui {
     pub shares: Vec<Status>,
     /// The running share the dialog shows; `None` while it starts another.
     pub editing: Option<u64>,
-    /// How the last share to end ended, for the dialog that starts the next one.
-    pub ended: String,
     /// One still per source chosen since the dialog opened.
     pub previews: Vec<SourcePreview>,
 }
@@ -1619,11 +1969,11 @@ impl Default for Ui {
             audio: true,
             audio_device: None,
             quality: Quality::default(),
+            quality_chosen: false,
             subject: Subject::default(),
             access: Access::default(),
             shares: Vec::new(),
             editing: None,
-            ended: String::new(),
             previews: Vec::new(),
         }
     }
@@ -1657,7 +2007,7 @@ impl Ui {
                 .iter()
                 .any(|share| share.kind.as_ref() == Some(&source.kind))
     }
-    /// Takes in a share's news. A share that ended leaves only how it ended.
+    /// Takes in a share's news. One that ended is gone.
     pub fn update(&mut self, status: Status) {
         let index = self.shares.iter().position(|share| share.key == status.key);
         if !status.active {
@@ -1667,9 +2017,6 @@ impl Ui {
             if self.editing == Some(status.key) {
                 self.editing = None;
             }
-            if !status.detail.is_empty() {
-                self.ended = status.detail;
-            }
             return;
         }
         match index {
@@ -1677,10 +2024,55 @@ impl Ui {
             None => self.shares.push(status),
         }
     }
+    fn chose_camera(&self) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|source| source.kind.is_camera())
+    }
+    /// Whether the next share starts with system audio. `wanted` is what you last chose; a
+    /// camera goes without all the same, and so does a share beside one that sends it already,
+    /// as a second would double it.
+    pub fn starts_with_sound(&self, wanted: bool) -> bool {
+        wanted && !self.chose_camera() && !self.shares.iter().any(Status::asks_sound)
+    }
+    /// Whether switching the sound of this share, or with `None` of the next one, says how you
+    /// want it from now on. It doesn't for a camera, or while another share sends it.
+    pub fn sound_is_a_choice(&self, share: Option<u64>) -> bool {
+        let camera = match share {
+            Some(key) => self
+                .share(key)
+                .is_some_and(|share| share.kind.as_ref().is_some_and(SourceKind::is_camera)),
+            None => self.chose_camera(),
+        };
+        let mut others = self.shares.iter().filter(|other| Some(other.key) != share);
+        !camera && !others.any(Status::asks_sound)
+    }
+    /// Chooses what the next share shows. On the way to a camera the sound goes off, and it
+    /// comes back as you last chose it (`sound`) on the way from one.
+    pub fn select(&mut self, source: Option<ShareSource>, sound: bool) {
+        let camera = self.chose_camera();
+        self.selected = source;
+        if self.chose_camera() != camera {
+            self.audio = self.starts_with_sound(sound);
+        }
+    }
+    /// Takes in what can be shared now. The chosen source stays while it is there, under the
+    /// name it has by now: a window's title changes with what it shows. With the options of a
+    /// running share open it is that share's, whatever the list says.
+    pub fn found(&mut self, sources: Vec<ShareSource>, sound: bool) {
+        let now = |kind: &SourceKind| sources.iter().find(|source| source.kind == *kind);
+        if self.editing_share().is_none() {
+            let selected = self.selected.as_ref().and_then(|source| now(&source.kind));
+            self.select(selected.cloned(), sound);
+        }
+        self.previews
+            .retain(|preview| now(&preview.source.kind).is_some());
+        self.sources = sources;
+    }
     /// Moves the dialog off a source that already runs: to a camera when one is free, since
     /// a screen and a camera is the usual pair, then to anything free of the same kind, then
-    /// to anything free at all.
-    pub fn pick_free(&mut self) {
+    /// to anything free at all. `sound` is whether you last chose system audio.
+    pub fn pick_free(&mut self, sound: bool) {
         let Some(selected) = self.selected.clone().filter(|source| self.in_use(source)) else {
             return;
         };
@@ -1697,25 +2089,21 @@ impl Ui {
         let next = free(Some(SourceGroup::Camera))
             .or_else(|| free(Some(group)))
             .or_else(|| free(None));
-        if next.as_ref().is_some_and(|source| source.kind.is_camera()) {
-            self.audio = false;
-        }
-        self.selected = next;
+        self.select(next, sound);
     }
-    /// Starts from what was last used. A chosen camera keeps sharing without system sound.
+    /// Starts from what was last used.
     pub fn apply(&mut self, defaults: ShareDefaults) {
         if self.editing_share().is_some() {
             return;
         }
         self.quality = defaults.quality_for(self.subject);
         self.access = defaults.access;
-        if !self.selected.as_ref().is_some_and(|s| s.kind.is_camera()) {
-            self.audio = defaults.audio;
-        }
+        self.audio = self.starts_with_sound(defaults.audio);
     }
 
     pub fn preview(&self, source: &ShareSource) -> Option<&PreviewState> {
-        let found = self.previews.iter().find(|p| &p.source == source);
+        let mut previews = self.previews.iter();
+        let found = previews.find(|preview| preview.source.kind == source.kind);
         found.map(|preview| &preview.state)
     }
 
@@ -1733,7 +2121,8 @@ impl Ui {
 
     /// Stores a finished picture, unless the dialog closed while it was being taken.
     pub fn finish_preview(&mut self, source: &ShareSource, still: Option<Still>) {
-        let Some(preview) = self.previews.iter_mut().find(|p| &p.source == source) else {
+        let mut previews = self.previews.iter_mut();
+        let Some(preview) = previews.find(|preview| preview.source.kind == source.kind) else {
             return;
         };
         preview.state = match still {
@@ -1757,6 +2146,37 @@ impl Ui {
             }
         }
     }
+}
+
+/// How long somebody you turned away can't ask you again. After a second no they can't at all.
+const ASK_AGAIN: Duration = Duration::from_secs(60);
+
+/// What a share says while its capture runs and the server hasn't answered yet.
+const WAITING: &str = "Waiting for the server…";
+/// How long a share may take to go live. Its capture gives up after a minute without a picture
+/// and says why, so this is for one that hangs.
+const START_LIMIT: Duration = Duration::from_secs(75);
+const NO_ANSWER: Plain =
+    Plain("The server hasn't answered. Reconnect to it before you share again.");
+const SLOW_DOWN: &str = "The server asked to slow down. Try again in a moment.";
+
+/// The server's own name for why it refused something, for the log.
+fn refusal(error: &CommandError) -> anyhow::Error {
+    match error.missing_permission {
+        Some(permission) => anyhow!("{:?}, missing {permission:?}", error.error),
+        None => anyhow!("{:?}", error.error),
+    }
+}
+
+/// What that means for whoever wanted to share.
+fn refused_share(error: &CommandError) -> Plain {
+    let denied = error.missing_permission.is_some()
+        || error.error == tsclientlib::TsError::PermissionsClientInsufficient;
+    Plain(if denied {
+        "You don't have permission to share here."
+    } else {
+        "The server refused it."
+    })
 }
 
 /// What a command sent for sharing was for, with the share it belongs to.
@@ -1807,11 +2227,22 @@ impl Link {
         self.pending.insert(ticket, kind);
         Ok(ticket)
     }
-    fn warn(&self, detail: String) {
+    /// Tells whoever shares about a problem in words that help them, and the log what was
+    /// behind it.
+    fn warn(&self, source: Source, words: impl Into<String>, cause: &anyhow::Error) {
+        tracing::warn!(target: "flexspeak::stream", ?source, error = format!("{cause:#}"), "sharing trouble");
         let _ = self.events.try_send(client::Event::Warning {
-            source: Source::StreamPublish,
-            detail,
+            source,
+            detail: words.into(),
         });
+    }
+    /// The same for someone who couldn't be let in: the share goes on for everyone else.
+    fn warn_unwatched(&self, name: &str, cause: &anyhow::Error) {
+        let words = match cause.downcast_ref::<Plain>() {
+            Some(plain) => plain.to_string(),
+            None => format!("The connection to {name} couldn't be made. They can try again."),
+        };
+        self.warn(Source::StreamViewer, words, cause);
     }
     /// Drops the queued commands `matches` picks, sent or not.
     fn cancel(&mut self, matches: impl Fn(&Pending) -> bool) {
@@ -1848,21 +2279,31 @@ struct Share {
     ready: bool,
     requests: BTreeMap<u16, String>,
     viewers: BTreeMap<u16, Viewer>,
-    denied: HashSet<u16>,
+    denied: HashMap<u16, Denied>,
     started: Instant,
     status: Status,
     /// Whether fast capture is the one running, once capture started.
     fast_capture: bool,
     /// Whether hardware AV1 is offered to viewers, once capture started.
     hardware_av1: bool,
-    /// Whether the worker records the system audio it was asked for.
-    sounding: bool,
+    /// Whether the worker records the system audio it was asked for, once it has said so.
+    sounding: Option<bool>,
+    /// The output that was last asked for: switched off and on again, the sound comes from the
+    /// same one.
+    output: Option<DeviceChoice>,
     /// A change to the running share the worker was too busy to take yet.
     unsent: Option<publish_media::Live>,
     /// Whether you asked to see this share's own picture.
     preview: bool,
     /// Where it shows, while it does: only on the server the window shows.
     shown: Option<Shown>,
+}
+
+/// Somebody you turned away from a share.
+struct Denied {
+    /// More than once, which holds until the share ends.
+    twice: bool,
+    last: Instant,
 }
 
 impl Share {
@@ -1872,21 +2313,22 @@ impl Share {
             worker: Some(worker),
             // You can't see your camera any other way; a screen you see already.
             preview: options.source.kind.is_camera(),
+            output: options.audio.clone(),
             options,
             id: None,
             setup: None,
             ready: false,
             requests: BTreeMap::new(),
             viewers: BTreeMap::new(),
-            denied: HashSet::new(),
+            denied: HashMap::new(),
             started: Instant::now(),
             status: Status {
-                detail: "Starting capture; allow access if prompted…".into(),
+                detail: "Waiting for the picture. Allow access if you're asked.".into(),
                 ..Status::default()
             },
             fast_capture: false,
             hardware_av1: false,
-            sounding: true,
+            sounding: None,
             unsent: None,
             shown: None,
         }
@@ -1924,9 +2366,11 @@ impl Share {
         status.access = self.options.access;
         status.source = self.options.source.name.clone();
         status.kind = Some(self.options.source.kind.clone());
-        status.output = self.options.audio.clone();
-        status.system_audio = self.options.audio.is_some() && self.sounding;
-        status.sound_lost = self.options.audio.is_some() && !self.sounding;
+        status.output = self.output.clone();
+        let sound = self.options.audio.as_ref().map(|_| self.sounding);
+        status.system_audio = sound == Some(Some(true));
+        status.sound_starting = sound == Some(None);
+        status.sound_lost = sound == Some(Some(false));
         status.quality = self.options.quality;
         status.preview = self.preview;
         status.shown = self
@@ -1968,18 +2412,33 @@ impl Share {
         if let Some(id) = self.id.take()
             && let Err(error) = link.send(protocol::stop(&id), Pending::Stop, Operation::StreamStop)
         {
-            link.warn(format!(
-                "Capture stopped, but the server could not be notified: {error}"
-            ));
+            // It is over here either way.
+            tracing::warn!(target: "flexspeak::stream", "the server couldn't be told that a share ended: {error:#}");
         }
         self.hide();
         self.status.detail = detail.into();
         self.status.audio_level = 0.0;
         self.emit(link);
     }
-    fn fail(&mut self, link: &mut Link, detail: &str) {
-        self.stop(link, detail);
-        link.warn(detail.into());
+    /// Ends the share because it can't go on, or can't start. Whoever shares reads the words
+    /// the error has for them, or a general sentence.
+    fn fail(&mut self, link: &mut Link, error: &anyhow::Error) {
+        let (source, general) = if self.id.is_some() {
+            (
+                Source::StreamPublish,
+                "The capture stopped working. You can share it again.",
+            )
+        } else {
+            (
+                Source::StreamStart,
+                "The capture didn't work. Try again, or share something else.",
+            )
+        };
+        let words = error
+            .downcast_ref::<Plain>()
+            .map_or(general, |plain| plain.0);
+        self.stop(link, words);
+        link.warn(source, words, error);
     }
     /// Takes the share's own picture off the stage.
     fn hide(&mut self) {
@@ -1993,15 +2452,19 @@ impl Share {
     fn configure(&mut self, live: publish_media::Live) -> Result<()> {
         live.quality.validate()?;
         ensure!(self.worker.is_some(), "Sharing has stopped");
+        let sound = self.options.audio != live.audio;
+        let quality = self.options.quality != live.quality;
         // Asked for as it is while it doesn't sound, the worker tries again.
-        let again = live.audio.is_some() && !self.sounding;
-        if self.options.audio == live.audio && self.options.quality == live.quality && !again {
+        let again = !quality && live.audio.is_some() && self.sounding == Some(false);
+        if !sound && !quality && !again {
             return Ok(());
         }
-        if self.options.quality == live.quality {
-            self.sounding = true;
+        // Only the worker knows whether it sounds, and it answers each time.
+        if sound || again {
+            self.sounding = None;
         }
         self.options.audio = live.audio.clone();
+        self.output = live.audio.clone().or_else(|| self.output.take());
         self.options.quality = live.quality;
         // A slider sends many changes; only the newest matters, and a busy worker gets it later.
         self.unsent = Some(live);
@@ -2028,24 +2491,19 @@ impl Share {
             .try_send(command)
             .map_err(|_| anyhow!("The publisher is busy or stopped"))
     }
+    /// Lets someone who asked watch, or turns them away. Nothing happens if they no longer ask,
+    /// or the share is over: whoever answered sees that already. After an error they still ask.
     fn decide(&mut self, link: &mut Link, peer: u16, allow: bool) -> Result<()> {
-        let name = self
-            .requests
-            .get(&peer)
-            .cloned()
-            .ok_or_else(|| anyhow!("This viewer is no longer waiting"))?;
-        ensure!(
-            link.members.contains_key(&peer),
-            "The viewer left your channel"
-        );
-        let id = self
-            .id
-            .clone()
-            .ok_or_else(|| anyhow!("Sharing has stopped"))?;
+        let (Some(name), Some(id)) = (self.requests.get(&peer).cloned(), self.id.clone()) else {
+            return Ok(());
+        };
+        if !link.members.contains_key(&peer) {
+            return Ok(());
+        }
         if allow {
             ensure!(
                 self.viewers.len() < MAX_VIEWERS,
-                "This share already has four viewers"
+                Plain("Four people are watching already.")
             );
             link.next_peer += 1;
             let key = PeerKey {
@@ -2063,26 +2521,39 @@ impl Share {
                 },
             );
         } else {
-            // Remember a refusal locally; repeated server requests must not reopen it.
             ensure!(
-                self.denied.len() < 128,
+                self.denied.len() < 128 || self.denied.contains_key(&peer),
                 "Too many denied requests; restart sharing to clear them"
             );
-            self.denied.insert(peer);
-            link.send(
-                protocol::admit(&id, peer, None)?,
-                Pending::Peer(
-                    self.key,
-                    PeerKey {
-                        client: peer,
-                        serial: 0,
-                    },
-                ),
-                Operation::StreamAdmit,
-            )?;
+            self.turn_away(link, &id, peer)?;
+            let last = Instant::now();
+            let denied = self.denied.entry(peer);
+            denied
+                .and_modify(|denied| (denied.twice, denied.last) = (true, last))
+                .or_insert(Denied { twice: false, last });
         }
         self.requests.remove(&peer);
         self.emit(link);
+        Ok(())
+    }
+    /// Whether you said no to somebody and aren't asked about them again for now.
+    fn stays_out(&self, peer: u16) -> bool {
+        self.denied
+            .get(&peer)
+            .is_some_and(|denied| denied.twice || denied.last.elapsed() < ASK_AGAIN)
+    }
+    /// Tells somebody that they can't watch.
+    fn turn_away(&self, link: &mut Link, id: &str, peer: u16) -> Result<()> {
+        let nobody = PeerKey {
+            client: peer,
+            serial: 0,
+        };
+        let packet = protocol::admit(id, peer, None)?;
+        link.send(
+            packet,
+            Pending::Peer(self.key, nobody),
+            Operation::StreamAdmit,
+        )?;
         Ok(())
     }
     fn remove_viewer(&mut self, link: &mut Link, peer: u16) {
@@ -2103,7 +2574,7 @@ impl Share {
                 .is_err()
                 && self.active()
             {
-                self.fail(link, "Could not stop a departing viewer; sharing stopped");
+                self.fail(link, &anyhow!("A viewer who left couldn't be let go"));
                 return;
             }
         }
@@ -2124,9 +2595,22 @@ impl Share {
         let waiting: Vec<_> = self.requests.keys().copied().take(available).collect();
         for peer in waiting {
             if let Err(error) = self.decide(link, peer, true) {
-                link.warn(format!("Could not admit viewer: {error}"));
+                link.warn_unwatched(&self.requests[&peer], &error);
                 break;
             }
+        }
+    }
+    /// One viewer couldn't be let in, or lost their turn. The share goes on for the others.
+    fn drop_viewer(&mut self, link: &mut Link, peer: PeerKey, cause: &anyhow::Error) {
+        let Some(viewer) = self.viewers.get(&peer.client).filter(|v| v.key == peer) else {
+            // Somebody was turned away and didn't hear it. They give up by themselves.
+            tracing::info!(target: "flexspeak::stream", viewer = peer.client, "a refusal didn't get through: {cause:#}");
+            return;
+        };
+        let name = viewer.name.clone();
+        self.remove_viewer(link, peer.client);
+        if self.active() {
+            link.warn_unwatched(&name, cause);
         }
     }
     /// A notification about this share's stream, by its ID.
@@ -2135,7 +2619,8 @@ impl Share {
         match name {
             "notifystreamstopped" => {
                 self.id = None;
-                self.stop(link, "The server stopped sharing");
+                self.status.ending = Some(Ending::ByServer);
+                self.stop(link, "The server ended it");
             }
             "notifystreamclientleft" => {
                 if let Some(peer) = peer {
@@ -2148,10 +2633,18 @@ impl Share {
                 {
                     if args.get("is_remove").is_some_and(|v| v == "1") {
                         self.remove_viewer(link, peer);
-                    } else if !self.denied.contains(&peer)
-                        && !self.viewers.contains_key(&peer)
-                        && self.requests.len() < 16
-                    {
+                    } else if self.stays_out(peer) {
+                        // Their app waits for a word, so they hear it again, one at a time.
+                        let told = link.pending.values().any(|kind| {
+                            matches!(kind, Pending::Peer(owner, p)
+                                if *owner == self.key && p.client == peer && p.serial == 0)
+                        });
+                        if let Some(id) = self.id.clone().filter(|_| !told)
+                            && let Err(error) = self.turn_away(link, &id, peer)
+                        {
+                            tracing::info!(target: "flexspeak::stream", viewer = peer, "a refusal couldn't be repeated: {error:#}");
+                        }
+                    } else if !self.viewers.contains_key(&peer) && self.requests.len() < 16 {
                         self.requests.insert(peer, link.members[&peer].clone());
                         self.admit_waiting(link);
                         self.emit(link);
@@ -2178,8 +2671,8 @@ impl Share {
                         _ => Ok(()),
                     });
                     if let Err(error) = result {
-                        self.remove_viewer(link, peer);
-                        link.warn(format!("Viewer negotiation failed: {error}"));
+                        let key = self.viewers[&peer].key;
+                        self.drop_viewer(link, key, &error);
                     }
                 }
             }
@@ -2203,8 +2696,11 @@ impl Share {
             self.options.quality,
             self.options.access,
         );
-        self.setup = Some(link.send(packet, Pending::Setup(self.key), Operation::StreamStart)?);
-        self.status.detail = "Capture ready; waiting for the server…".into();
+        let ticket = link.send(packet, Pending::Setup(self.key), Operation::StreamStart);
+        self.setup = Some(ticket.context(Plain(
+            "The connection to the server is busy. Try again in a moment.",
+        ))?);
+        self.status.detail = WAITING.into();
         self.emit(link);
         Ok(())
     }
@@ -2213,9 +2709,9 @@ impl Share {
         self.id = Some(id);
         self.setup = None;
         self.status.detail = self.running_note();
-        let _ = link
-            .events
-            .try_send(client::Event::Recovered(Source::StreamPublish));
+        for source in [Source::StreamStart, Source::StreamPublish] {
+            let _ = link.events.try_send(client::Event::Recovered(source));
+        }
         self.emit(link);
     }
     fn tick(&mut self, link: &mut Link) {
@@ -2228,10 +2724,10 @@ impl Share {
             return;
         }
         self.send_configuration();
-        if self.active() && self.id.is_none() && self.started.elapsed() > Duration::from_secs(60) {
+        if self.active() && self.id.is_none() && self.started.elapsed() > START_LIMIT {
             self.fail(
                 link,
-                "Screen sharing did not start. Check capture permission and try again.",
+                &anyhow!("It took too long").context(Plain("It took too long. Try again.")),
             );
             return;
         }
@@ -2239,13 +2735,13 @@ impl Share {
             let event = match self.worker.as_mut().map(|w| w.output.try_recv()) {
                 Some(Ok(event)) => event,
                 Some(Err(mpsc::error::TryRecvError::Disconnected)) => {
-                    self.fail(link, "The screen publisher stopped");
+                    self.fail(link, &anyhow!("The capture ended without saying why"));
                     break;
                 }
                 _ => break,
             };
             if let Err(error) = self.media_event(link, event) {
-                self.fail(link, &error.to_string());
+                self.fail(link, &error);
                 return;
             }
         }
@@ -2287,7 +2783,7 @@ impl Share {
                 self.fast_capture = fast_capture;
                 self.hardware_av1 = hardware_av1;
                 self.ready = true;
-                self.status.detail = "Capture ready; waiting for the server…".into();
+                self.status.detail = WAITING.into();
                 self.emit(link);
             }
             publish_media::Output::Offer(peer, sdp) => {
@@ -2306,8 +2802,7 @@ impl Share {
                     // An offer that can't go out costs that viewer their turn, never the
                     // share and the people already watching it.
                     if let Err(error) = sent {
-                        self.remove_viewer(link, peer.client);
-                        link.warn(format!("Could not let a viewer in: {error}"));
+                        self.drop_viewer(link, peer, &error);
                     }
                 }
             }
@@ -2347,30 +2842,37 @@ impl Share {
                 self.emit(link);
             }
             publish_media::Output::Sound(on) => {
-                self.sounding = on;
-                if on {
-                    let _ = link
-                        .events
-                        .try_send(client::Event::Recovered(Source::StreamAudio));
+                // It answers every change, a slider's many among them.
+                if self.sounding.replace(on) != Some(on) {
+                    if on {
+                        let _ = link
+                            .events
+                            .try_send(client::Event::Recovered(Source::StreamAudio));
+                    }
+                    self.emit(link);
                 }
-                self.emit(link);
             }
             // The share carries on, so this is no "Screen sharing stopped".
-            publish_media::Output::Warning(detail) => {
-                let _ = link.events.try_send(client::Event::Warning {
-                    source: Source::StreamAudio,
-                    detail,
-                });
+            publish_media::Output::Warning(error) => {
+                let why = error
+                    .downcast_ref::<Plain>()
+                    .map_or("It can't be recorded right now.", |plain| plain.0);
+                link.warn(
+                    Source::StreamAudio,
+                    format!("{why} Your share goes on, and the sound follows as soon as it can."),
+                    &error,
+                );
             }
-            publish_media::Output::StandardCapture(detail) => {
+            publish_media::Output::StandardCapture(error) => {
                 self.fast_capture = false;
-                let _ = link.events.try_send(client::Event::Warning {
-                    source: Source::StreamCapture,
-                    detail,
-                });
+                link.warn(
+                    Source::StreamCapture,
+                    "Fast capture stopped working. Your share goes on without it.",
+                    &error,
+                );
                 self.emit(link);
             }
-            publish_media::Output::Failed(error) => return Err(anyhow!(error)),
+            publish_media::Output::Failed(error) => return Err(error),
         }
         Ok(())
     }
@@ -2443,7 +2945,7 @@ impl Publisher {
         }) {
             match share.send_setup(&mut self.link) {
                 Ok(()) => break,
-                Err(error) => share.fail(&mut self.link, &error.to_string()),
+                Err(error) => share.fail(&mut self.link, &error),
             }
         }
     }
@@ -2549,6 +3051,7 @@ impl Publisher {
             }
         }
     }
+    /// Starts another share, or says why it can't in words for whoever shares.
     pub fn start(&mut self, mut options: Options) -> Result<()> {
         ensure!(
             self.shares.len() < MAX_SHARES,
@@ -2561,16 +3064,13 @@ impl Publisher {
                     .shares
                     .iter()
                     .any(|share| share.options.source.kind == options.source.kind),
-            "You are already sharing {}",
+            "You're already sharing {}.",
             options.source.name
         );
-        ensure!(
-            self.link.uncertain.is_empty(),
-            "The previous start is still unconfirmed. Reconnect before starting another share."
-        );
+        ensure!(self.link.uncertain.is_empty(), NO_ANSWER);
         ensure!(
             !self.link.flow.borrow().cooling_down(Instant::now()),
-            "Wait for the server cooldown before sharing"
+            SLOW_DOWN
         );
         options.quality.validate()?;
         if self.voice_output.is_some() {
@@ -2584,6 +3084,11 @@ impl Publisher {
         self.settle();
         Ok(())
     }
+    /// Tells whoever wanted to share why nothing started.
+    pub fn not_started(&self, error: &anyhow::Error) {
+        self.link
+            .warn(Source::StreamStart, error.to_string(), error);
+    }
     /// Stops one share, or with `None` every one.
     pub fn stop(&mut self, key: Option<u64>, detail: &str) {
         for share in &mut self.shares {
@@ -2592,6 +3097,14 @@ impl Publisher {
             }
         }
         self.settle();
+    }
+    /// You are in another channel now. Your shares stay behind, and the window offers them
+    /// again there.
+    pub fn left_channel(&mut self) {
+        for share in &mut self.shares {
+            share.status.ending = Some(Ending::LeftChannel);
+        }
+        self.stop(None, "You changed channels");
     }
     pub fn reset(&mut self) {
         for mut share in std::mem::take(&mut self.shares) {
@@ -2620,13 +3133,21 @@ impl Publisher {
         share.emit(&self.link);
         Ok(())
     }
-    pub fn decide(&mut self, key: u64, peer: u16, allow: bool) -> Result<()> {
-        let index = self
-            .index(key)
-            .ok_or_else(|| anyhow!("Sharing has stopped"))?;
-        let result = self.shares[index].decide(&mut self.link, peer, allow);
+    /// Your answer to someone who asked to watch.
+    pub fn decide(&mut self, key: u64, peer: u16, allow: bool) {
+        let Some(index) = self.index(key) else {
+            return;
+        };
+        let share = &mut self.shares[index];
+        if let Err(error) = share.decide(&mut self.link, peer, allow) {
+            if allow {
+                self.link.warn_unwatched(&share.requests[&peer], &error);
+            } else {
+                // They go on asking, so the button is still there to press.
+                tracing::warn!(target: "flexspeak::stream", "a viewer couldn't be turned away: {error:#}");
+            }
+        }
         self.settle();
-        result
     }
     /// Shows or hides one share's own picture, or with `None` every one's.
     pub fn set_preview(&mut self, key: Option<u64>, on: bool) {
@@ -2671,7 +3192,7 @@ impl Publisher {
                         self.link
                             .send(protocol::stop(id), Pending::Stop, Operation::StreamStop)
                     {
-                        self.link.warn(error.to_string());
+                        tracing::warn!(target: "flexspeak::stream", "a late start couldn't be taken back: {error:#}");
                     }
                 }
             }
@@ -2698,12 +3219,10 @@ impl Publisher {
         };
         let flooding = |error: &CommandError| error.error == tsclientlib::TsError::ClientIsFlooding;
         match kind {
+            // It is over here either way, and mostly on the server already.
             Pending::Stop => {
                 if let Err(error) = result {
-                    self.link.warn(format!(
-                        "Capture stopped; the server rejected stop sharing: {}",
-                        error.error
-                    ));
+                    tracing::info!(target: "flexspeak::stream", error = ?error.error, "the server refused to end a share");
                 }
             }
             Pending::Setup(key) => match self.index(key) {
@@ -2717,16 +3236,12 @@ impl Publisher {
                     if let Err(error) = result {
                         let share = &mut self.shares[index];
                         share.setup = None;
+                        // A server asking to slow down has its own notice.
                         if flooding(error) {
-                            share.stop(
-                                &mut self.link,
-                                "Sharing stopped while the server limits requests",
-                            );
+                            share.stop(&mut self.link, SLOW_DOWN);
                         } else {
-                            share.fail(
-                                &mut self.link,
-                                &format!("The server rejected sharing: {}", error.error),
-                            );
+                            let error = refusal(error).context(refused_share(error));
+                            share.fail(&mut self.link, &error);
                         }
                     }
                 }
@@ -2736,12 +3251,11 @@ impl Publisher {
                     && self.shares[index].current(peer)
                     && let Err(error) = result
                 {
-                    // The viewer loses their turn; the share and its other viewers carry
-                    // on. A server asking to slow down has its own notice.
-                    self.shares[index].remove_viewer(&mut self.link, peer.client);
-                    if !flooding(error) {
-                        self.link
-                            .warn(format!("Viewer signaling rejected: {}", error.error));
+                    // A server asking to slow down has its own notice.
+                    if flooding(error) {
+                        self.shares[index].remove_viewer(&mut self.link, peer.client);
+                    } else {
+                        self.shares[index].drop_viewer(&mut self.link, peer, &refusal(error));
                     }
                 }
             }
@@ -2759,9 +3273,7 @@ impl Publisher {
                         && !again
                         && !viewer.ready
                     {
-                        self.shares[index].remove_viewer(&mut self.link, peer.client);
-                        self.link
-                            .warn(format!("Viewer signaling rejected: {}", error.error));
+                        self.shares[index].drop_viewer(&mut self.link, peer, &refusal(error));
                     }
                 }
             }
@@ -2774,24 +3286,22 @@ impl Publisher {
             return false;
         };
         match kind {
-            Pending::Stop => self
-                .link
-                .warn("Capture stopped; the server did not confirm stop sharing".into()),
+            Pending::Stop => {
+                tracing::info!(target: "flexspeak::stream", "the server didn't confirm that a share ended");
+            }
             // Stopping finds the start sent, so it stays uncertain until its stream shows up.
             Pending::Setup(key) => {
                 if let Some(index) = self.index(key) {
-                    self.shares[index].fail(
-                        &mut self.link,
-                        "The server did not confirm sharing. Reconnect before retrying.",
-                    );
+                    let error = anyhow!("The start timed out").context(NO_ANSWER);
+                    self.shares[index].fail(&mut self.link, &error);
                 }
             }
             Pending::Peer(key, peer) => {
                 if let Some(index) = self.index(key)
                     && self.shares[index].current(peer)
                 {
-                    self.shares[index].remove_viewer(&mut self.link, peer.client);
-                    self.link.warn("Viewer signaling timed out".into());
+                    let error = anyhow!("The server didn't answer");
+                    self.shares[index].drop_viewer(&mut self.link, peer, &error);
                 }
             }
             Pending::Candidate(key, peer) => {
@@ -2803,8 +3313,8 @@ impl Publisher {
                 {
                     viewer.candidates.reply(ticket, false);
                     if !viewer.ready {
-                        self.shares[index].remove_viewer(&mut self.link, peer.client);
-                        self.link.warn("Viewer signaling timed out".into());
+                        let error = anyhow!("The server didn't answer");
+                        self.shares[index].drop_viewer(&mut self.link, peer, &error);
                     }
                 }
             }

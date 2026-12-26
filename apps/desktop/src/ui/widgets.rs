@@ -177,42 +177,14 @@ pub fn button(
     if let Some(glyph) = glyph {
         e = e.child(icon(glyph, 14.0).color(ink).a11y_hidden());
     }
-    let e = e.child(text(label).font(ty::LABEL).color(ink).a11y_hidden());
-    surface(t, e, v, true, on)
-}
-
-/// A large button that says what it does in a title and a sentence under it, led by an icon.
-/// For a choice that needs its consequence spelled out, such as skipping a step.
-pub fn big_button(
-    t: &Theme,
-    key: &str,
-    glyph: &'static Icon,
-    heading: impl Into<String>,
-    detail: impl Into<String>,
-    v: Variant,
-    on: Option<Message>,
-) -> El {
-    let (heading, detail) = (heading.into(), detail.into());
-    let ink = skin(t, v).ink;
-    let e = row()
-        .key(key.to_owned())
-        .role("button")
-        .label(format!("{heading}. {detail}"))
-        .w_full()
-        .padding(16.0)
-        .gap(14.0)
-        .center_y()
-        .radius(radius::CARD)
-        .child(icon(glyph, 20.0).color(ink).a11y_hidden())
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .a11y_hidden()
-                .child(text(heading).font(ty::BODY_STRONG).color(ink))
-                .child(text(detail).font(ty::SMALL).color(t.muted).wrap()),
-        );
+    // Given less room than its words need, as one named after a stream can be, it cuts them.
+    let e = e.child(
+        text(label)
+            .font(ty::LABEL)
+            .color(ink)
+            .truncate_fade()
+            .a11y_hidden(),
+    );
     surface(t, e, v, true, on)
 }
 
@@ -288,6 +260,154 @@ pub fn group(t: &Theme, rows: impl IntoIterator<Item = El>) -> El {
     g
 }
 
+/// A line that opens and folds what stands under it: `words` say what that is, `trailing` how
+/// much of it there is or whom it is for.
+pub fn fold_row(
+    t: &Theme,
+    key: &str,
+    words: String,
+    trailing: String,
+    open: bool,
+    toggle: impl Fn(&mut App) + 'static,
+) -> El {
+    group(
+        t,
+        [row()
+            .key(key.to_owned())
+            .role("button")
+            .label(words.clone())
+            .expanded(open)
+            .w_full()
+            .min_h(44.0)
+            .px(size::CARD_PAD)
+            .gap(10.0)
+            .center_y()
+            .focusable(true)
+            .cursor(rune::Cursor::Pointer)
+            .hover(t.wash(0.04))
+            .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
+            .on_press(toggle)
+            .child(
+                icon(&icons::CHEVRON_RIGHT, 14.0)
+                    .color(t.faint)
+                    .rotate(if open {
+                        std::f32::consts::FRAC_PI_2
+                    } else {
+                        0.0
+                    })
+                    .motion(motion::QUICK)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(words)
+                    .font(ty::BODY)
+                    .color(t.text)
+                    .truncate_fade()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .a11y_hidden(),
+            )
+            .child(faint(t, trailing).a11y_hidden())],
+    )
+}
+
+/// [`group`] for a list in a dialog: as tall as its rows while the window has room for them, and
+/// scrolling inside its frame once it hasn't, so the dialog's buttons stay in reach. It stands
+/// in a [`dialog_body`].
+pub fn scroll_group(t: &Theme, k: &Kit, key: &str, rows: impl IntoIterator<Item = El>) -> El {
+    let mut list = col().w_full();
+    for (index, line) in rows.into_iter().enumerate() {
+        if index > 0 {
+            list = list.child(el().h(1.0).w_full().px(size::CARD_PAD).child(divider(t)));
+        }
+        list = list.child(line);
+    }
+    col()
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .radius(radius::CARD)
+        .fill(t.surface)
+        .border(1.0, t.hairline)
+        .clip_rounded(radius::CARD)
+        .child(
+            k.scroll_bar(
+                col()
+                    .key(key.to_owned())
+                    .w_full()
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .scroll_edge_fade(12.0)
+                    .child(list),
+            ),
+        )
+}
+
+/// A dialog's title with somebody's or something's name in it. The toolkit breaks a title only
+/// after a space or a hyphen, so a piece of it no dialog has room for can break after a dot or an
+/// underscore as well, and one that is still too long after any of its letters.
+pub fn title_with(name: &str) -> String {
+    const BREAK: char = '\u{200b}';
+    let mut title = String::with_capacity(name.len());
+    for piece in name.split_inclusive([' ', '-']) {
+        if fits_a_title(piece) {
+            title.push_str(piece);
+            continue;
+        }
+        for part in piece.split_inclusive(['.', '_', ':', '/', '@']) {
+            let whole = fits_a_title(part);
+            let mut letters = part.chars().peekable();
+            while let Some(letter) = letters.next() {
+                title.push(letter);
+                if !whole
+                    && stands_alone(letter)
+                    && letters.peek().copied().is_some_and(stands_alone)
+                {
+                    title.push(BREAK);
+                }
+            }
+            title.push(BREAK);
+        }
+    }
+    title
+}
+
+/// Whether the narrowest dialog has room for this on one line of its title, by about how wide the
+/// letters are there, rather more than less.
+fn fits_a_title(piece: &str) -> bool {
+    let width = |letter| match letter {
+        'f' | 'i' | 'j' | 'l' | 'r' | 't' | 'I' | '1' | ' ' | '-' | '_' | '.' | ':' | '/' => 6.7,
+        'm' | 'w' => 12.7,
+        'a'..='z' => 8.9,
+        'M' | 'W' => 14.4,
+        'A'..='Z' | '0'..='9' => 10.9,
+        _ => 14.4,
+    };
+    piece.chars().map(width).sum::<f32>() <= 330.0
+}
+
+/// Whether this is drawn by itself, so that a line can end between two of them: plain, accented,
+/// Greek and Cyrillic letters are, and emoji and joined scripts may not be.
+fn stands_alone(letter: char) -> bool {
+    letter.is_ascii_graphic()
+        || matches!(letter, '\u{c0}'..='\u{2ff}' | '\u{370}'..='\u{482}' | '\u{48a}'..='\u{52f}')
+}
+
+/// What a dialog holds under its title. It gives way in a window too short for all of it, which
+/// a [`scroll_group`] in it takes up.
+pub fn dialog_body() -> El {
+    col()
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .px(16.0)
+        .pb(16.0)
+        .gap(12.0)
+}
+
 /// A group's title, above it.
 pub fn group_title(t: &Theme, label: impl Into<String>) -> El {
     text(label.into())
@@ -304,7 +424,9 @@ pub fn group_note(t: &Theme, label: impl Into<String>) -> El {
 
 /// One row of a group: the label (and an optional explanation) leads, the control trails.
 pub fn form_row(t: &Theme, label: impl Into<String>, detail: Option<&str>, control: El) -> El {
-    form_row_with(t, label, detail.map(|detail| faint(t, detail)), control)
+    // A folder's path can be one word that is longer than the row has room for.
+    let detail = detail.map(|detail| faint(t, detail));
+    form_row_with(t, label, detail, control)
 }
 
 /// [`form_row`] with an explanation in a look of its own, such as a warning's colour.
@@ -355,11 +477,19 @@ pub fn body(t: &Theme, label: impl Into<String>) -> El {
 }
 
 pub fn muted(t: &Theme, label: impl Into<String>) -> El {
-    text(label.into()).font(ty::SMALL).color(t.muted).wrap()
+    text(label.into())
+        .font(ty::SMALL)
+        .color(t.muted)
+        .wrap()
+        .wrap_anywhere()
 }
 
 pub fn faint(t: &Theme, label: impl Into<String>) -> El {
-    text(label.into()).font(ty::CAPTION).color(t.faint).wrap()
+    text(label.into())
+        .font(ty::CAPTION)
+        .color(t.faint)
+        .wrap()
+        .wrap_anywhere()
 }
 
 pub fn error_text(t: &Theme, label: impl Into<String>) -> El {
@@ -367,6 +497,7 @@ pub fn error_text(t: &Theme, label: impl Into<String>) -> El {
         .font(ty::SMALL)
         .color(t.poor)
         .wrap()
+        .wrap_anywhere()
         .live_region(rune::LiveRegion::Polite)
 }
 
@@ -489,7 +620,8 @@ impl Range {
         key_step: 5,
     };
 
-    fn fraction(self, value: i32) -> f32 {
+    /// How far along the range a value is, from 0 to 1.
+    pub fn fraction(self, value: i32) -> f32 {
         ((value - self.min) as f32 / (self.max - self.min).max(1) as f32).clamp(0.0, 1.0)
     }
 
@@ -582,9 +714,85 @@ pub fn slider_with_home(
     current: impl Fn(&App) -> i32 + Clone + 'static,
     on_change: impl Fn(i32) -> Message + Clone + 'static,
 ) -> El {
+    let reached = el()
+        .key("fill")
+        .absolute(0.0, (SLIDER - TRACK) / 2.0)
+        .w_frac(range.fraction(value))
+        .h(TRACK)
+        .radius(TRACK / 2.0)
+        .fill(t.accent)
+        .motion(motion::QUICK)
+        .a11y_hidden();
+    slider_over(
+        t, key, label, value, spoken, range, home, reached, current, on_change,
+    )
+}
+
+/// [`slider`] for the least a level must reach, with that level in its track: grey up to the
+/// handle and green past it. It follows `level` by itself, as a [`live_meter`] does: how much of
+/// the way to the handle it fills, and how much of the way from there to the end.
+#[allow(clippy::too_many_arguments)]
+pub fn threshold_slider(
+    t: &Theme,
+    key: &str,
+    label: &str,
+    value: i32,
+    spoken: String,
+    range: Range,
+    level: &[rune::Live<f32>; 2],
+    current: impl Fn(&App) -> i32 + Clone + 'static,
+    on_change: impl Fn(i32) -> Message + Clone + 'static,
+) -> El {
+    let at = range.fraction(value);
+    let sides = [("under", at, t.faint), ("over", 1.0 - at, t.good)];
+    let level = row()
+        .key("level")
+        .absolute(0.0, (SLIDER - TRACK) / 2.0)
+        .w_full()
+        .h(TRACK)
+        // The two meet at the middle of the handle, which stops half its width from either end.
+        .children(
+            sides
+                .into_iter()
+                .zip(level)
+                .map(|((key, share, color), level)| {
+                    el().w(KNOB / 2.0).grow(share).h_full().child(
+                        meter_fill(color)
+                            .key(key)
+                            .w_full()
+                            .origin(0.0, 0.5)
+                            .live_w_frac(level),
+                    )
+                }),
+        )
+        .a11y_hidden();
+    slider_over(
+        t, key, label, value, spoken, range, None, level, current, on_change,
+    )
+}
+
+/// A slider's height, and its track's and its handle's.
+const SLIDER: f32 = 22.0;
+const TRACK: f32 = 4.0;
+const KNOB: f32 = 16.0;
+
+/// The slider under all of these, with `filling` over its track and under the handle.
+#[allow(clippy::too_many_arguments)]
+fn slider_over(
+    t: &Theme,
+    key: &str,
+    label: &str,
+    value: i32,
+    spoken: String,
+    range: Range,
+    home: Option<i32>,
+    filling: El,
+    current: impl Fn(&App) -> i32 + Clone + 'static,
+    on_change: impl Fn(i32) -> Message + Clone + 'static,
+) -> El {
     let fraction = range.fraction(value);
-    let knob = 16.0;
-    let height = 22.0;
+    let knob = KNOB;
+    let height = SLIDER;
     // Within 3% of the whole range of the resting value, a drag lands on it.
     let pull = (range.max - range.min) as f32 * 0.03;
     let to_value = move |x: f32, w: f32| {
@@ -658,23 +866,14 @@ pub fn slider_with_home(
         })
         .child(
             el().key("track")
-                .absolute(0.0, (height - 4.0) / 2.0)
+                .absolute(0.0, (height - TRACK) / 2.0)
                 .w_full()
-                .h(4.0)
-                .radius(2.0)
+                .h(TRACK)
+                .radius(TRACK / 2.0)
                 .fill(t.wash(0.08))
                 .a11y_hidden(),
         )
-        .child(
-            el().key("fill")
-                .absolute(0.0, (height - 4.0) / 2.0)
-                .w_frac(fraction)
-                .h(4.0)
-                .radius(2.0)
-                .fill(t.accent)
-                .motion(motion::QUICK)
-                .a11y_hidden(),
-        )
+        .child(filling)
         .children(tick)
         .child(
             row()
@@ -797,7 +996,9 @@ pub fn choice_with_help(
     choice_of(t, key, label, options, selected)
 }
 
-fn choice_of(
+/// What every [`choice`] is made of: options with an icon, a word and a tooltip each, of which
+/// only the word has to be.
+pub fn choice_of(
     t: &Theme,
     key: &str,
     label: &str,
@@ -934,16 +1135,35 @@ pub fn picker(
     layer: &mut Vec<El>,
 ) -> El {
     let lookup = names.clone();
-    let width = width.max(160.0);
-    let before = layer.len();
-    let field = Select::new(key, &names)
+    let select = Select::new(key, &names)
         .current(current)
         .placeholder(placeholder)
         .label(placeholder)
+        .disabled(!enabled || names.is_empty())
+        .on_choose(move |s: &mut App, name: &str, tx: &mut Tx| {
+            s.ui.open = None;
+            if let Some(index) = lookup.iter().position(|option| option == name) {
+                dispatch(s, tx, on_choose(index));
+            }
+        });
+    select_field(k, s, key, select, width, layer)
+}
+
+/// A select in the look of a field. The app keeps which one is open, by its key.
+pub fn select_field(
+    k: &Kit,
+    s: &App,
+    key: &'static str,
+    select: Select,
+    width: f32,
+    layer: &mut Vec<El>,
+) -> El {
+    let width = width.max(160.0);
+    let before = layer.len();
+    let field = select
         .width(width)
         .appearance(rune_kit::SelectAppearance::Field)
         .open(s.ui.open == Some(key))
-        .disabled(!enabled || names.is_empty())
         .on_toggle(move |s: &mut App| {
             s.ui.open = if s.ui.open == Some(key) {
                 None
@@ -952,12 +1172,6 @@ pub fn picker(
             };
         })
         .on_close(|s: &mut App| s.ui.open = None)
-        .on_choose(move |s: &mut App, name: &str, tx: &mut Tx| {
-            s.ui.open = None;
-            if let Some(index) = lookup.iter().position(|option| option == name) {
-                dispatch(s, tx, on_choose(index));
-            }
-        })
         .build(k, layer);
     // rune-kit sizes the open list to its truncated labels; keep it as wide as the field, so a
     // long device name reads in full rather than as "Microphone (H…".

@@ -26,14 +26,18 @@ fn an_error_reply_with_an_unknown_id_still_settles_its_command() {
 	assert_eq!(crate::unknown_error_reply(b"notifystreamstopped id=5635"), None);
 }
 
+/// How a server greets us. We are 1.
+fn initserver(icon: &str) -> InMessage {
+	parse_msg(&format!(
+		r#"initserver virtualserver_name=TeamSpeak\s]I[\sServer virtualserver_welcomemessage=Welcome\sto\sTeamSpeak,\scheck\s[URL]www.teamspeak.com[\/URL]\sfor\slatest\sinformation virtualserver_platform=Linux virtualserver_version=3.11.0\s[Build:\s1578903157] virtualserver_maxclients=32 virtualserver_created=1571572631 virtualserver_codec_encryption_mode=2 virtualserver_hostmessage virtualserver_hostmessage_mode=0 virtualserver_default_server_group=8 virtualserver_default_channel_group=8 virtualserver_hostbanner_url virtualserver_hostbanner_gfx_url virtualserver_hostbanner_gfx_interval=0 virtualserver_priority_speaker_dimm_modificator=-18.0000 virtualserver_id=1 virtualserver_hostbutton_tooltip virtualserver_hostbutton_url virtualserver_hostbutton_gfx_url virtualserver_name_phonetic virtualserver_ip=0.0.0.0,\s:: virtualserver_ask_for_privilegekey=0 virtualserver_hostbanner_mode=0 virtualserver_channel_temp_delete_delay_default=0 virtualserver_nickname client_nickname=TeamSpeakUser client_version=3.?.?\s[Build:\s5680278000] client_platform=Windows client_input_muted=0 client_output_muted=0 client_outputonly_muted=0 client_input_hardware=1 client_output_hardware=1 client_default_channel client_default_channel_password client_server_password client_meta_data client_version_sign=DX5NIYLvfJEUjuIbCidnoeozxIDRRkpq3I9vVMBmE9L2qnekOoBzSenkzsg2lC9CMv8K5hkEzhr2TYUYSwUXCg== client_security_hash client_key_offset=354 client_away=0 client_away_message client_nickname_phonetic client_default_token client_badges client_myteamspeak_id client_integrations client_active_integrations_info client_myteamspeak_avatar client_signed_badges acn=TeamSpeakUser aclid=1 pv=7 client_talk_power=75 client_needed_serverquery_view_power=75 virtualserver_icon_id={}"#,
+		icon
+	))
+}
+
 fn test_iconid(input: &str, expected: u32) {
 	create_logger();
 
-	let msg = parse_msg(&format!(
-		r#"initserver virtualserver_name=TeamSpeak\s]I[\sServer virtualserver_welcomemessage=Welcome\sto\sTeamSpeak,\scheck\s[URL]www.teamspeak.com[\/URL]\sfor\slatest\sinformation virtualserver_platform=Linux virtualserver_version=3.11.0\s[Build:\s1578903157] virtualserver_maxclients=32 virtualserver_created=1571572631 virtualserver_codec_encryption_mode=2 virtualserver_hostmessage virtualserver_hostmessage_mode=0 virtualserver_default_server_group=8 virtualserver_default_channel_group=8 virtualserver_hostbanner_url virtualserver_hostbanner_gfx_url virtualserver_hostbanner_gfx_interval=0 virtualserver_priority_speaker_dimm_modificator=-18.0000 virtualserver_id=1 virtualserver_hostbutton_tooltip virtualserver_hostbutton_url virtualserver_hostbutton_gfx_url virtualserver_name_phonetic virtualserver_ip=0.0.0.0,\s:: virtualserver_ask_for_privilegekey=0 virtualserver_hostbanner_mode=0 virtualserver_channel_temp_delete_delay_default=0 virtualserver_nickname client_nickname=TeamSpeakUser client_version=3.?.?\s[Build:\s5680278000] client_platform=Windows client_input_muted=0 client_output_muted=0 client_outputonly_muted=0 client_input_hardware=1 client_output_hardware=1 client_default_channel client_default_channel_password client_server_password client_meta_data client_version_sign=DX5NIYLvfJEUjuIbCidnoeozxIDRRkpq3I9vVMBmE9L2qnekOoBzSenkzsg2lC9CMv8K5hkEzhr2TYUYSwUXCg== client_security_hash client_key_offset=354 client_away=0 client_away_message client_nickname_phonetic client_default_token client_badges client_myteamspeak_id client_integrations client_active_integrations_info client_myteamspeak_avatar client_signed_badges acn=TeamSpeakUser aclid=2 pv=7 client_talk_power=75 client_needed_serverquery_view_power=75 virtualserver_icon_id={}"#,
-		input
-	));
-	if let InMessage::InitServer(list) = msg {
+	if let InMessage::InitServer(list) = initserver(input) {
 		let cmd = list.iter().next().unwrap();
 		assert_eq!(cmd.icon, ts_bookkeeping::IconId(expected));
 	} else {
@@ -434,4 +438,121 @@ fn a_lost_connection_is_reported_before_anything_queued_from_it() {
 		false,
 	);
 	assert_eq!(queue.len(), 2);
+}
+
+/// Who a message sends away, with what words, and how many seconds a ban lasts.
+fn sent_away(msg: &str) -> Vec<(u16, String, Option<i64>)> {
+	let item = |item| match item {
+		crate::StreamItem::SentAway { client, message, ban_time } => {
+			(client.0, message, ban_time.map(|time| time.whole_seconds()))
+		}
+		_ => panic!("something else"),
+	};
+	crate::sent_away(&parse_msg(msg)).into_iter().map(item).collect()
+}
+
+#[test]
+fn what_a_kick_or_ban_came_with_is_passed_on() {
+	let by = |rest: &str| {
+		let by = "invokerid=2 invokername=Mara invokeruid=dWlk";
+		sent_away(&format!("notifyclientleftview cfid=1 ctid=0 {} {}", by, rest))
+	};
+	assert_eq!(
+		by("reasonid=5 reasonmsg=Take\\sa\\sbreak clid=3"),
+		[(3, "Take a break".to_string(), None)]
+	);
+	assert_eq!(
+		by("reasonid=6 reasonmsg=Spam bantime=7200 clid=3"),
+		[(3, "Spam".to_string(), Some(7200))]
+	);
+	// Without a word, and without an end.
+	assert_eq!(by("reasonid=6 reasonmsg bantime=0 clid=3"), [(3, String::new(), Some(0))]);
+	// The event has it all already.
+	assert_eq!(by("reasonid=5 reasonmsg clid=3"), []);
+	// Someone who leaves on their own says goodbye the same way.
+	assert_eq!(sent_away("notifyclientleftview cfid=1 ctid=0 reasonid=8 reasonmsg=bye clid=3"), []);
+
+	let moved = |reason: u8| {
+		let by = "invokerid=2 invokername=Mara invokeruid=dWlk";
+		sent_away(&format!(
+			"notifyclientmoved ctid=1 reasonid={} {} reasonmsg=Shh clid=3",
+			reason, by
+		))
+	};
+	assert_eq!(moved(4), [(3, "Shh".to_string(), None)], "kicked out of a channel");
+	assert_eq!(moved(1), [], "only moved");
+}
+
+/// A server with us in its only channel.
+fn book() -> crate::data::Connection {
+	let key = tsproto_types::crypto::EccKeyPrivP256::create().to_pub();
+	let mut book = match initserver("0") {
+		InMessage::InitServer(msg) => crate::data::Connection::new(key, &msg),
+		_ => panic!("Failed to parse as initserver"),
+	};
+	for msg in [
+		"channellist cid=1 cpid=0 channel_name=Lobby channel_order=0 channel_topic channel_codec=4 channel_codec_quality=6 channel_maxclients=-1 channel_maxfamilyclients=-1 channel_flag_permanent=1 channel_flag_semi_permanent=0 channel_flag_default=0 channel_flag_password=0 channel_codec_latency_factor=1 channel_codec_is_unencrypted=1 channel_delete_delay=0 channel_flag_maxclients_unlimited=1 channel_flag_maxfamilyclients_unlimited=0 channel_flag_maxfamilyclients_inherited=1 channel_needed_talk_power=0 channel_forced_silence=0 channel_name_phonetic channel_icon_id=0",
+		"notifycliententerview reasonid=2 ctid=1 cfid=0 clid=1 client_nickname=TeamSpeakUser client_unique_identifier=dWlk client_away=0 client_away_message client_database_id=9 client_type=0 client_flag_avatar client_description client_icon_id=0 client_input_muted=0 client_output_muted=0 client_outputonly_muted=0 client_input_hardware=1 client_output_hardware=1 client_meta_data client_is_recording=0 client_channel_group_id=8 client_channel_group_inherited_channel_id=1 client_servergroups=8 client_talk_power=0 client_talk_request=0 client_talk_request_msg client_is_talker=0 client_is_priority_speaker=0 client_unread_messages=0 client_nickname_phonetic client_needed_serverquery_view_power=75 client_is_channel_commander=0 client_country client_badges client_myteamspeak_id client_integrations",
+	] {
+		book.handle_command(&parse_msg(msg)).unwrap();
+	}
+	book
+}
+
+/// Takes in what a server says of us, as a connection does, and returns how much of it was new.
+fn updated(book: &mut crate::data::Connection, what: &str) -> usize {
+	let msg = parse_msg(&format!("notifyclientupdated clid=1 {}", what));
+	let mut events = book.handle_command(&msg).unwrap().0;
+	crate::follow_away_messages(book, &msg, &mut events);
+	events.len()
+}
+
+#[test]
+fn a_new_away_message_reaches_the_book() {
+	let mut book = book();
+	let mut away = |what: &str| {
+		let new = updated(&mut book, what);
+		(new, book.clients[&book.own_client].away_message.clone())
+	};
+	assert_eq!(away("client_away=1 client_away_message=lunch"), (1, Some("lunch".to_string())));
+	assert_eq!(
+		away("client_away=1 client_away_message=back\\sat\\s8"),
+		(1, Some("back at 8".to_string()))
+	);
+	// Said once more, and an update about something else.
+	assert_eq!(
+		away("client_away=1 client_away_message=back\\sat\\s8"),
+		(0, Some("back at 8".to_string()))
+	);
+	assert_eq!(away("client_input_muted=1"), (1, Some("back at 8".to_string())));
+	assert_eq!(away("client_away=1 client_away_message"), (1, Some(String::new())));
+	assert_eq!(away("client_away=0 client_away_message"), (1, None));
+}
+
+#[test]
+fn the_channel_we_start_in_is_subscribed_with_all_the_others() {
+	let mut book = book();
+	let start = crate::ChannelId(1);
+	assert!(!book.channels[&start].subscribed, "the server doesn't say so");
+	crate::subscribe_own_channel(&mut book);
+	assert!(book.channels[&start].subscribed);
+	// What the server says later still counts.
+	book.handle_command(&parse_msg("notifychannelunsubscribed cid=1")).unwrap();
+	assert!(!book.channels[&start].subscribed);
+}
+
+#[test]
+fn being_away_does_not_mute_you() {
+	let options = crate::Connection::build("127.0.0.1").away("lunch");
+	let can_talk = |book: &_| crate::Connection::intern_can_send_audio(book, &options);
+	let mut book = book();
+	assert!(can_talk(&book));
+	updated(&mut book, "client_away=1 client_away_message=lunch");
+	assert!(can_talk(&book));
+	updated(&mut book, "client_input_muted=1");
+	assert!(!can_talk(&book));
+	// Before the server has told us of ourselves, what we connect with counts.
+	let own = book.own_client;
+	book.clients.remove(&own);
+	assert!(can_talk(&book));
 }

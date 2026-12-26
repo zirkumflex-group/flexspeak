@@ -50,7 +50,7 @@ Flexspeak saves usage statistics to your account for a monthly and yearly recap,
 - the channels and servers you were together in for a minute or more, by name, and for how long
 - a random number for the computer, so that several add up
 
-What is said, written, shared or shown is never part of it, and private messages aren't counted. Days go to your Flexspeak account once they are over; without an account they stay on your computer. Only you can get them back out. **Settings → Account → Delete Data** deletes them from your computer and your account, and so does deleting the account.
+What is said, written, shared or shown is never part of it, and private messages aren't counted. Days go to your Flexspeak account once they are over; without an account they stay on your computer. Only you can get them back out. **Settings → Account → Delete usage data** deletes them from your computer and your account, and so does deleting the account.
 
 **Problem reports**, after a run with a crash or a problem: the day and length of the run, the version, operating system, processor and memory size, what failed and where in the code, the last places in the code before a crash, error codes, memory use, and how many streams were watched and shared. A random number tells computers apart until you turn reports off. They hold no names, addresses, chat or servers, aren't tied to your account, and are deleted after 90 days. Your own log shows each one in full.
 

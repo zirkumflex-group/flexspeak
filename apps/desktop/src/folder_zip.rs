@@ -26,6 +26,8 @@ use std::{
 use chrono::{DateTime, Datelike, Local, Timelike};
 use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 
+use crate::file_words::why;
+
 /// How much of a file is read and compressed in one go.
 const BLOCK: usize = 1024 * 1024;
 /// How far back deflate can point. A block gets this much of the file before it to point into,
@@ -231,19 +233,19 @@ impl Failure {
     fn unreadable(path: &Path, error: &io::Error) -> Self {
         let name = path.file_name().unwrap_or(path.as_os_str());
         Self::Broke(
-            format!("{} can't be read: {error}", name.to_string_lossy()),
+            format!("{} can't be read: {}.", name.to_string_lossy(), why(error)),
             error.kind(),
         )
     }
 
     fn unwritable(error: &io::Error) -> Self {
-        let why = match error.kind() {
+        let words = match error.kind() {
             io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
                 "There isn't enough room on this computer to zip it.".into()
             }
-            _ => format!("The zip can't be written: {error}"),
+            _ => format!("The zip can't be written: {}.", why(error)),
         };
-        Self::Broke(why, error.kind())
+        Self::Broke(words, error.kind())
     }
 }
 

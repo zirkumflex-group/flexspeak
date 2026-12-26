@@ -3,18 +3,17 @@
 use std::time::Instant;
 
 use rune::{Cx, El, PointerPress, Transition, Tx, col, el, icon, row, text};
-use rune_kit::{Kit, Menu, MenuItem, Placement, context_menu};
+use rune_kit::{Kit, Menu, MenuItem, Placement};
 
-use super::sections::{Gap, Head, Line, Look, Shown};
+use super::sections::{self, Gap, Head, Line, Look, Shown};
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{
-    Variant, blocked_microphone, button, card, divider, faint, heading, icon_button,
-    icon_button_with, lead, lit_dot, live_meter, muted, pulse, scroll_page, struck,
-    vertical_divider,
+    Variant, blocked_microphone, button, card, divider, heading, icon_button, icon_button_with,
+    lead, live_meter, muted, pulse, scroll_page, struck, vertical_divider,
 };
 use super::{
-    ServersMenu, chat, connection, dispatch, icons, log, members, monster, rail, send, statistics,
-    streams,
+    ServersMenu, channel_info, chat, connection, dispatch, icons, log, members, menus, monster,
+    rail, send, statistics, streams,
 };
 use crate::whisper_app::Msg;
 use crate::{App, Message, Tab, client, usage};
@@ -110,17 +109,15 @@ fn header(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
         .mx((size::LEAD - size::ICON_BUTTON) / 2.0)
     };
     bar = bar.child(lead(mark).mr(gap - size::GAP));
-    // Connected, the server's name is the title, and where the servers are.
-    let session = s.server();
-    let on_server = server_window(s) && (session.connected || session.reconnecting);
+    // With a server's window up, its name is the title, and where the servers are.
     bar = match s.tab {
-        Tab::Home if on_server => bar
-            .child(server_name(s, t, k, session.title().to_owned()))
+        Tab::Home if server_window(s) && s.active.is_some() => bar
+            .child(server_name(s, t, k, s.server().title().to_owned()))
             .children(narrowed(s, t)),
         _ => {
             let title = match s.tab {
                 Tab::Home => "Flexspeak",
-                Tab::Statistics => "Usage & Statistics",
+                Tab::Statistics => "Statistics",
                 Tab::Monster => monster::header_title(s),
             };
             bar.child(text(title).font(ty::HEADING).color(t.text).truncate())
@@ -198,13 +195,13 @@ fn rail_shown(s: &App) -> bool {
 }
 
 fn home(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
-    rail::menu(s, k, layer);
-    servers_overlay(s, k, layer);
+    rail::menu(s, t, k, layer);
+    servers_overlay(s, t, k, layer);
     // A server coming back from a dropped connection keeps its window: only a first connect
     // shows the connecting pane.
     if server_window(s) {
-        let reconnecting = !s.server().connected && s.server().reconnecting;
-        if !s.server().connected && !reconnecting {
+        let lost = s.server().coming_back();
+        if !s.server().connected && !lost {
             return row().w_full().h_full().child(rail::view(s, t, k)).child(
                 pane(t)
                     .fill(t.stage)
@@ -227,24 +224,25 @@ fn home(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> E
             )
             .child(
                 if s.tab == Tab::Monster {
+                    // Your collection needs no connection.
                     pane(t).child(monster::view(s, cx, t, k))
                 } else {
                     pane(t)
                         .fill(t.stage)
-                        .child(streams::view(s, cx, t, k, layer))
+                        .child(needs_connection(s, streams::view(s, cx, t, k, layer)))
                 }
                 .key("main-pane")
                 .grow(1.0)
                 .min_w(0.0)
                 // Over the stage's corner, so opening it never moves what is on the stage.
-                .children(chat::corner(s, cx, t, k, layer)),
+                .children(
+                    chat::corner(s, cx, t, k, layer).map(|corner| needs_connection(s, corner)),
+                ),
             );
-        let window = if reconnecting {
-            reconnecting_window(s, t, window)
-        } else if let Some(silence) = unstable(s) {
-            unstable_window(t, silence, window)
+        let strip = if lost {
+            Some(reconnecting_strip(s, t))
         } else {
-            window
+            unstable(s).map(|silence| unstable_strip(s, t, silence))
         };
         // One server has nothing to switch between, so there is no rail: its name in the
         // title bar lists the others. The rail stands outside what one server's trouble dims
@@ -253,7 +251,17 @@ fn home(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> E
             .w_full()
             .h_full()
             .children(rail::stands(s).then(|| rail::view(s, t, k)))
-            .child(window.grow(1.0).min_w(0.0));
+            .child(
+                col().grow(1.0).min_w(0.0).h_full().children(strip).child(
+                    // The same place in the window with a strip and without, so the channels
+                    // stay where you had scrolled them.
+                    el().key("server-window")
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .w_full()
+                        .child(window),
+                ),
+            );
     }
     saved_servers(s, t, k)
 }
@@ -269,133 +277,104 @@ pub(super) fn unstable(s: &App) -> Option<(u64, usage::Health)> {
     Some((quality.server_silent_seconds?, quality.silence_health()?))
 }
 
-/// The server's window as it is, under a band saying the server has stopped answering, coloured
-/// by how long. It stays usable: the connection may come back by itself before it times out.
-fn unstable_window(t: &Theme, (seconds, health): (u64, usage::Health), window: El) -> El {
-    let color = t.health(health);
-    let band = row()
-        .key("unstable-band")
-        .w_full()
-        .h(40.0)
-        .pl(size::EDGE)
-        .gap(size::LEAD_GAP)
-        .center_y()
-        .fill(t.chrome.mix(color, 0.16))
-        .child(
-            el().absolute(0.0, 0.0)
-                .w(3.0)
-                .h_full()
-                .fill(color)
-                .a11y_hidden(),
-        )
-        .child(lead(pulse(color)))
-        .child(text("Connection unstable").font(ty::BODY_STRONG).color(t.text))
-        .child(
-            muted(
-                t,
-                format!(
-                    "No answer from the server for {seconds} s · reconnects by itself if it doesn't come back"
-                ),
-            )
-            .grow(1.0)
-            .min_w(0.0),
-        )
-        .child(
-            el().pr(size::EDGE).child(button(
-                t,
-                "reconnect-now",
-                "Reconnect Now",
-                None,
-                Variant::Secondary,
-                Some(Message::Reconnect),
-            )),
-        );
-    col()
-        .w_full()
-        .h_full()
-        .child(band)
-        .child(
-            el().w_full()
-                .h(1.0)
-                .fill(t.chrome.mix(color, 0.4))
-                .a11y_hidden(),
-        )
-        .child(
-            el().key("unstable-window")
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .child(window),
-        )
+/// A part of the server's window that is about the connection. While that is on its way back the
+/// part stays where it is, dimmed and out of reach: what it shows is how things last were. Your
+/// microphone, your sound and the way out are left bright beside it.
+fn needs_connection(s: &App, part: El) -> El {
+    if s.server().coming_back() {
+        part.opacity(0.45).inert()
+    } else {
+        part
+    }
 }
 
-/// The server's last known channels and chat, dimmed and out of reach, under one line saying
-/// the connection is coming back, why it isn't yet, and when it is next tried. The dot pulses
-/// only while an attempt is under way, so a server that stays away for hours doesn't keep the
-/// window drawing.
-fn reconnecting_window(s: &App, t: &Theme, window: El) -> El {
-    let session = s.server();
-    let wait = session.retry_in(Instant::now());
-    let strip = row()
-        .key("reconnecting-strip")
+/// How tall the strip over a server's window is.
+const STRIP: f32 = 40.0;
+
+/// How much of the window under the title bar that strip takes now. What lies over the window
+/// starts below it, so its buttons stay in reach.
+pub(super) fn strip_height(s: &App) -> f32 {
+    let shown = s.tab != Tab::Statistics
+        && server_window(s)
+        && (s.server().coming_back() || unstable(s).is_some());
+    if shown { STRIP } else { 0.0 }
+}
+
+/// The strip over a server's window while something is wrong with its connection: a dot in the
+/// colour of how bad it is, what it is, and more about it.
+fn strip(t: &Theme, key: &'static str, dot: El, title: &'static str, detail: String) -> El {
+    row()
+        .key(key)
         .w_full()
-        .h(40.0)
+        .h(STRIP)
         .px(size::EDGE)
         .gap(size::LEAD_GAP)
         .center_y()
         .fill(t.chrome)
-        .child(lead(if wait.is_some() {
-            lit_dot(t.fair)
-        } else {
-            pulse(t.fair)
-        }))
-        .child(text("Connection lost").font(ty::BODY_STRONG).color(t.text))
-        .child(
-            muted(
-                t,
-                reconnect_detail(
-                    session.outage.map(|outage| outage.cause),
-                    wait,
-                    "reconnecting…",
-                ),
-            )
-            .grow(1.0)
-            .min_w(0.0),
-        )
-        .child(button(
-            t,
-            "reconnect-now",
-            "Try Now",
-            None,
-            Variant::Secondary,
-            (!session.stopping).then_some(Message::Reconnect),
-        ))
-        .child(button(
-            t,
-            "cancel-reconnecting",
-            if session.stopping {
-                "Stopping…"
-            } else {
-                "Disconnect"
-            },
-            None,
-            Variant::Ghost,
-            (!session.stopping).then_some(Message::Stop),
-        ));
-    col().w_full().h_full().child(strip).child(
-        el().key("reconnecting-window")
-            .grow(1.0)
-            .min_h(0.0)
-            .w_full()
-            .child(window.opacity(0.45).a11y_hidden())
-            // Takes the presses meant for what is behind it, which can't act until it's back.
-            .child(
-                el().absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .on_press(|_: &mut App| {}),
-            ),
+        .child(lead(dot))
+        .child(text(title).font(ty::BODY_STRONG).color(t.text))
+        .child(muted(t, detail).grow(1.0).min_w(0.0))
+}
+
+/// Says that the server has stopped answering. Its window stays usable under it: the connection
+/// may come back by itself before it times out.
+fn unstable_strip(s: &App, t: &Theme, (seconds, health): (u64, usage::Health)) -> El {
+    strip(
+        t,
+        "unstable-band",
+        pulse(t.health(health)),
+        "Connection unstable",
+        format!(
+            "No answer from the server for {seconds} s · reconnects by itself if it doesn't come back"
+        ),
     )
+    .child(button(
+        t,
+        "reconnect-now",
+        "Reconnect Now",
+        None,
+        Variant::Secondary,
+        Some(Message::Reconnect(s.server().id)),
+    ))
+}
+
+/// Says that the connection is coming back, why it isn't yet, and when it is next tried. The dot
+/// pulses only while an attempt is under way, so a server that stays away for hours doesn't keep
+/// the window drawing.
+fn reconnecting_strip(s: &App, t: &Theme) -> El {
+    let session = s.server();
+    let wait = session.retry_in(Instant::now());
+    strip(
+        t,
+        "reconnecting-strip",
+        rail::down_dot(t, session),
+        "Connection lost",
+        reconnect_detail(
+            session.outage.map(|outage| outage.cause),
+            wait,
+            "reconnecting…",
+        ),
+    )
+    .child(button(
+        t,
+        "reconnect-now",
+        "Try Now",
+        None,
+        Variant::Secondary,
+        (!session.stopping).then_some(Message::Reconnect(session.id)),
+    ))
+    .child(button(
+        t,
+        "cancel-reconnecting",
+        if session.stopping {
+            "Disconnecting…"
+        } else {
+            "Disconnect"
+        },
+        None,
+        Variant::Ghost,
+        (!session.stopping).then_some(Message::Stop),
+    ))
 }
 
 /// What the reconnecting strip says after "Connection lost": why it isn't back yet, then when it
@@ -424,7 +403,6 @@ pub(super) fn reconnect_detail(
     }
 }
 
-/// The saved servers, each with its own Connect. Only a microphone test holds them back.
 /// The gap between the window's edge and its cards, and between the cards.
 pub const INSET: f32 = 8.0;
 
@@ -433,9 +411,11 @@ fn pane(t: &Theme) -> El {
     col().h_full().fill(t.canvas)
 }
 
+/// The saved servers, each with its own Connect. Only a microphone test holds them back. The card
+/// is as tall as they are; where the window hasn't the room for all of them, the list scrolls.
 fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
     let busy = s.loopback && !s.idle();
-    let mut content = col().w_full().gap(14.0);
+    let mut content = col().w_full().shrink().min_h(0.0).gap(14.0);
     if let Some(saved) = s.saved.as_ref().filter(|_| !s.servers.is_empty()) {
         content = content.child(
             // Steps in by the rows' own padding, so the heading stands over their tiles.
@@ -477,7 +457,8 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
                 col()
                     .key("servers-scroll")
                     .w_full()
-                    .max_h(300.0)
+                    .shrink()
+                    .min_h(0.0)
                     .scroll(rune::ScrollSpec {
                         stick_bottom: false,
                     })
@@ -485,37 +466,27 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
                     .child(list),
             ),
         );
-        // Only while something is under way: idle, the buttons say all there is.
-        let mut status = row().w_full().px(8.0).gap(8.0).center_y();
-        if !s.server().stopping {
-            status = status.child(if s.loopback {
-                pulse(t.live)
-            } else {
-                attempt_dot(s.server(), t)
-            });
-        }
-        status = status
-            .child(muted(t, connect_status(s.server())).grow(1.0).min_w(0.0))
-            .children(try_now(s.server(), t));
-        if busy && s.loopback {
-            status = status.child(button(
-                t,
-                "stop-test",
-                if s.server().stopping {
-                    "Stopping…"
-                } else {
-                    "Stop Test"
-                },
-                Some(&icons::STOP),
-                Variant::Secondary,
-                (!s.server().stopping).then_some(Message::Stop),
-            ));
-        }
-        content = content.children((!s.idle()).then(|| {
-            status
+        // The microphone test belongs to none of them.
+        content = content.children(busy.then(|| {
+            let stopping = s.server().stopping;
+            row()
                 .key("status")
+                .w_full()
+                .px(8.0)
                 .pt(4.0)
+                .gap(8.0)
+                .center_y()
                 .transition(Transition::opacity())
+                .children((!stopping).then(|| pulse(t.live)))
+                .child(muted(t, s.server().status.clone()).grow(1.0).min_w(0.0))
+                .child(button(
+                    t,
+                    "stop-test",
+                    if stopping { "Stopping…" } else { "Stop Test" },
+                    Some(&icons::STOP),
+                    Variant::Secondary,
+                    (!stopping).then_some(Message::Stop),
+                ))
         }));
     } else {
         content = content
@@ -536,6 +507,8 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
     let hero = card(t)
         .key("saved-server")
         .max_w(560.0)
+        .shrink()
+        .min_h(0.0)
         .padding(12.0)
         .py(16.0)
         .child(content);
@@ -553,7 +526,8 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
         .child(hero)
 }
 
-/// One saved server: its name and address, and Connect — or Cancel while it connects.
+/// One saved server: its name and address, and Connect. While it connects, how that is going
+/// stands in the address's place, with the ways to try at once and to cancel.
 fn server_row(
     s: &App,
     t: &Theme,
@@ -573,7 +547,9 @@ fn server_row(
     // The card's heading says who you connect as; a server where you are someone else says so.
     let nickname = server.own_nickname().map(|name| format!("as {name}"));
     let known: Vec<_> = server.subtitle().into_iter().chain(nickname).collect();
-    if !known.is_empty() {
+    if let Some(session) = session.filter(|session| !session.stopping) {
+        names = names.child(attempt_line(session, t).key(format!("server-status-{index}")));
+    } else if !known.is_empty() {
         names = names.child(
             text(known.join(" · "))
                 .font(ty::SMALL)
@@ -584,7 +560,7 @@ fn server_row(
     let (label, action) = if let Some(session) = session {
         (
             if session.stopping {
-                "Stopping…"
+                "Cancelling…"
             } else {
                 "Cancel"
             },
@@ -597,7 +573,7 @@ fn server_row(
         )
     };
     // The first server is the window's default button, so Return connects to it.
-    let default = index == 0 && !busy;
+    let default = index == 0 && !busy && !mine;
     let mut connect = button(
         t,
         &format!("connect-{index}"),
@@ -613,14 +589,10 @@ fn server_row(
             Variant::Secondary
         },
         action,
-    )
-    .help(if mine {
-        format!("Cancel connecting to {}", server.title())
-    } else if busy {
-        "Stop the microphone test first".to_owned()
-    } else {
-        format!("Connect to {}", server.title())
-    });
+    );
+    if busy && !mine {
+        connect = connect.help("Stop the microphone test first");
+    }
     if default {
         connect = connect.default_button();
     }
@@ -643,7 +615,28 @@ fn server_row(
         .motion(motion::QUICK)
         .child(saved_tile(s, server.title(), &server.address))
         .child(names)
+        .children(session.and_then(|session| try_now(session, t, &format!("try-now-{index}"))))
         .child(connect)
+}
+
+/// How a server's connection is coming along, on one line of its row. What comes first gives way
+/// where it doesn't all fit, so the seconds to the next try always show.
+fn attempt_line(session: &crate::ServerSession, t: &Theme) -> El {
+    let status = connect_status(session);
+    // The reason, then what happens next.
+    let (why, next) = match status.split_once(" · ") {
+        Some((why, next)) => (why.to_owned(), Some(format!("· {next}"))),
+        None => (status.clone(), None),
+    };
+    let words = |words: String| text(words).font(ty::SMALL).color(t.muted);
+    let why = words(why).key("server-status-why").truncate_fade();
+    row()
+        .w_full()
+        .gap(3.0)
+        .center_y()
+        .child(attempt_dot(session, t).mr(3.0))
+        .child(why.shrink().min_w(0.0).help_when_truncated(status))
+        .children(next.map(|next| words(next).shrink_by(0.0)))
 }
 
 /// The tile that leads a saved server's row, here and in Settings.
@@ -685,8 +678,9 @@ pub(super) const SERVERS_RAIL: &str = "servers-rail";
 
 /// What the servers' menu lists: under the name, the ones you are on while there are several,
 /// to switch between (`joined`; the rail's + stands beside their tiles); the saved ones, which
-/// a press connects to; and the way to add one.
-fn servers_menu(s: &App, key: &str, joined: bool) -> Menu {
+/// a press connects to; the way to add one; and under the name what there is to do about the
+/// server on screen.
+fn servers_menu(s: &App, t: &Theme, key: &str, joined: bool) -> Menu {
     let mut menu = Menu::new(key)
         .label("Servers")
         .min_width(220.0)
@@ -699,15 +693,21 @@ fn servers_menu(s: &App, key: &str, joined: bool) -> Menu {
     };
     let several = joined && s.rail_sessions().count() > 1;
     for session in s.rail_sessions().filter(|_| several) {
-        let name = session.title().to_owned();
         let active = s.active == Some(session.id);
-        let unread = session.chat.unread_private();
-        let mut item = MenuItem::new(name.clone())
+        let mut item = MenuItem::new(session.title().to_owned())
             .key(format!("servers-on-{}", session.id.0))
-            .lead(rail::small_tile(s, &name, &session.address, size::LEAD))
+            .lead(rail::menu_tile(s, t, session))
             .checked(active);
-        if unread > 0 && !active {
-            item = item.badge(unread.min(99).to_string());
+        // As on the rail: what waits for you there, but for the one you are looking at, and
+        // whether it is up.
+        let waiting = rail::waiting(session);
+        if waiting.count() > 0 && !active {
+            item = item.badge(waiting.count().min(99).to_string());
+        }
+        let waiting = (!active).then(|| waiting.words()).flatten();
+        let more: Vec<_> = rail::down(session).into_iter().chain(waiting).collect();
+        if !more.is_empty() {
+            item = item.help(more.join("\n")).a11y_description(more.join(". "));
         }
         if let Some(own) = session.also_called() {
             item = item.description(own);
@@ -748,15 +748,15 @@ fn servers_menu(s: &App, key: &str, joined: bool) -> Menu {
     menu = menu.item(pick(
         MenuItem::new("Add Server…")
             .key("servers-add")
-            .icon(&icons::PLUS),
+            .lead(menus::glyph(t, &icons::PLUS)),
         Message::AddServer,
     ));
     // The server on screen: what of it the tree shows. The rail's + is about the others.
     if joined && s.live() {
-        let all = s.subscribe_all.load(std::sync::atomic::Ordering::Relaxed);
+        let all = s.server().sees_everyone();
         menu = menu.separator().item(pick(
             MenuItem::new("Show Every Channel's People")
-                .icon(&icons::USER)
+                .lead(menus::glyph(t, &icons::USER))
                 .key("servers-everyone")
                 .checked(all),
             Message::ToggleSubscribeAll,
@@ -768,18 +768,25 @@ fn servers_menu(s: &App, key: &str, joined: bool) -> Menu {
             let shown = heads.all(|head| head.open);
             menu = menu.item(pick(
                 MenuItem::new("Show Empty Channels")
-                    .icon(&icons::VOLUME)
+                    .lead(menus::glyph(t, &icons::VOLUME))
                     .key("servers-empty")
                     .checked(shown),
                 Message::ShowEmptyChannels(!shown),
             ));
         }
     }
+    if let Some(session) = s.active.and_then(|id| s.session(id)).filter(|_| joined) {
+        menu = menu.separator();
+        for (item, message) in rail::leaving(s, t, session, "servers") {
+            menu = menu.item(pick(item, message));
+        }
+    }
     menu
 }
 
 /// The open servers' menu: hanging under the server's name, or beside the rail's +.
-fn servers_overlay(s: &App, k: &Kit, layer: &mut Vec<El>) {
+fn servers_overlay(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+    let k = &menus::kit(t, k);
     match s.ui.servers_menu {
         Some(ServersMenu::Name) => {
             // Until the name has been laid out, where it stands.
@@ -789,14 +796,14 @@ fn servers_overlay(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 0.0,
                 size::CONTROL,
             ]);
-            servers_menu(s, SERVERS, true)
+            servers_menu(s, t, SERVERS, true)
                 .open(true)
                 .at(x, y + tall + 4.0)
                 .min_width(248.0)
                 .max_width(320.0)
                 .build_overlay(k, layer);
         }
-        Some(ServersMenu::Rail) => servers_menu(s, SERVERS_RAIL, false)
+        Some(ServersMenu::Rail) => servers_menu(s, t, SERVERS_RAIL, false)
             .open(true)
             .placement(Placement::RightStart)
             .gutter(10.0)
@@ -808,8 +815,9 @@ fn servers_overlay(s: &App, k: &Kit, layer: &mut Vec<El>) {
 /// While the tree shows only your own channel's people, a lit eye beside the server's name says
 /// so and undoes it. Seeing everyone is the usual state, and shows nothing.
 fn narrowed(s: &App, t: &Theme) -> Option<El> {
-    let all = s.subscribe_all.load(std::sync::atomic::Ordering::Relaxed);
-    (!all).then(|| {
+    let session = s.server();
+    let tree = session.connected || session.reconnecting;
+    (tree && !session.sees_everyone()).then(|| {
         icon_button(
             t,
             "subscribe-all",
@@ -821,9 +829,9 @@ fn narrowed(s: &App, t: &Theme) -> Option<El> {
     })
 }
 
-/// How many people are on this server. Nothing while you see only your own channel's.
+/// How many people are on this server. Nothing while you see only your own channel's, or none.
 fn online(s: &App) -> Option<String> {
-    if !s.subscribe_all.load(std::sync::atomic::Ordering::Relaxed) {
+    if !s.server().sees_everyone() || !s.server().connected {
         return None;
     }
     let count: usize = s
@@ -917,28 +925,28 @@ pub(super) fn connect_status(session: &crate::ServerSession) -> String {
     }
 }
 
-/// It pulses only while an attempt is under way, as the reconnecting strip's does.
+/// The dot before what a server that isn't connected yet is doing: in the colour of trouble once
+/// an attempt has failed.
 fn attempt_dot(session: &crate::ServerSession, t: &Theme) -> El {
-    if session.retry_in(Instant::now()).is_some() {
-        lit_dot(t.fair)
-    } else if session.outage.is_some() {
-        pulse(t.fair)
+    if session.outage.is_some() {
+        rail::down_dot(t, session)
     } else {
         pulse(t.accent)
     }
 }
 
 /// Makes the next attempt of a server that keeps trying now.
-fn try_now(session: &crate::ServerSession, t: &Theme) -> Option<El> {
-    (session.outage.is_some() && !session.stopping).then(|| {
+fn try_now(session: &crate::ServerSession, t: &Theme, key: &str) -> Option<El> {
+    session.keeps_trying().then(|| {
         button(
             t,
-            "reconnect-now",
+            key,
             "Try Now",
             None,
             Variant::Secondary,
-            Some(Message::Reconnect),
+            Some(Message::Reconnect(session.id)),
         )
+        .help(format!("Try to connect to {} now", session.title()))
     })
 }
 
@@ -965,12 +973,12 @@ fn connecting_pane(s: &App, t: &Theme) -> El {
             row()
                 .gap(8.0)
                 .center_y()
-                .children(try_now(session, t))
+                .children(try_now(session, t, "reconnect-now"))
                 .child(button(
                     t,
                     "cancel-connecting",
                     if session.stopping {
-                        "Stopping…"
+                        "Cancelling…"
                     } else {
                         "Cancel"
                     },
@@ -987,6 +995,7 @@ fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -
     members::menu(s, t, k, layer);
     channel_menu(s, t, k, layer);
     streams::share_menu(s, t, k, layer);
+    log::people_menu(s, t, k, layer);
     members::ghost(s, t, layer);
     let log = log::view(s, cx, t, k);
     pane(t)
@@ -994,13 +1003,16 @@ fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -
         .w(size::SIDEBAR)
         // The channel list takes the free height, so the voice controls sit at the bottom. Its
         // scroll bar runs along the sidebar's edge, past whatever a row ends in.
-        .child(col().grow(1.0).min_h(0.0).w_full().child(scroll_page(
-            k,
-            "channel-scroll",
-            channel_tree(s, t).px(ROW_EDGE).pt(2.0).pb(8.0),
-        )))
+        .child(needs_connection(
+            s,
+            col().grow(1.0).min_h(0.0).w_full().child(scroll_page(
+                k,
+                "channel-scroll",
+                channel_tree(s, t).px(ROW_EDGE).pt(2.0).pb(8.0),
+            )),
+        ))
         .children(selection_bar(s, t))
-        .child(log)
+        .child(needs_connection(s, log))
         .child(voice_controls(s, t, k))
 }
 
@@ -1024,7 +1036,8 @@ fn chevron(t: &Theme, collapsed: bool) -> El {
 
 /// While several members are picked: how many, and how to drop the selection.
 fn selection_bar(s: &App, t: &Theme) -> Option<El> {
-    if s.server().selected_members.len() < 2 {
+    let picked = s.server().selected_members.len();
+    if picked < 2 {
         return None;
     }
     Some(
@@ -1033,21 +1046,21 @@ fn selection_bar(s: &App, t: &Theme) -> Option<El> {
             .mx(size::EDGE)
             .mb(8.0)
             .gap(8.0)
-            .px(10.0)
-            .py(6.0)
+            .pl(10.0)
+            .pr(2.0)
+            .py(2.0)
             .center_y()
             .radius(radius::ROW)
             .fill(t.accent.alpha(0.10))
             .transition(Transition::opacity())
+            .help("Drag them onto a channel, or right-click for options")
             .child(
-                faint(
-                    t,
-                    format!(
-                        "{} selected · drag onto a channel or right-click",
-                        s.server().selected_members.len()
-                    ),
-                )
-                .grow(1.0),
+                text(format!("{picked} selected"))
+                    .font(ty::BODY)
+                    .color(t.text)
+                    .truncate_fade()
+                    .grow(1.0)
+                    .min_w(0.0),
             )
             .child(icon_button(
                 t,
@@ -1112,10 +1125,10 @@ fn voice_controls(s: &App, t: &Theme, k: &Kit) -> El {
         .children(divider_over(s, t))
         .children(whisper_bar(s, t));
     if s.server().streaming.sharing.active() {
-        panel = panel.child(streams::live_bar(s, t, k));
+        panel = panel.child(needs_connection(s, streams::live_bar(s, t, k)));
     }
     panel
-        .children(share_row(s, t))
+        .children(share_row(s, t).map(|share| needs_connection(s, share)))
         .child(controls)
         .child(live_meter(t, "mic-level", s.microphone_meter(), t.good))
 }
@@ -1144,6 +1157,7 @@ fn whisper_bar(s: &App, t: &Theme) -> Option<El> {
                 .font(ty::CAPTION)
                 .color(if status.reaches { t.muted } else { t.fair })
                 .wrap()
+                .wrap_anywhere()
                 .a11y_hidden(),
         );
     let mut bar = row()
@@ -1184,19 +1198,35 @@ fn divider_over(s: &App, t: &Theme) -> Option<El> {
 
 /// Your microphone on its button, for the server on screen. Off is drawn as the tree and the rail
 /// draw it: the glyph plain, only its strike red. The button itself stays plain, so red beside it
-/// can mean one thing, a live share. Where the channel doesn't let you talk, it has a lock.
+/// can mean one thing, a live share. Where the channel doesn't let you talk, it has a lock, and
+/// with no device to talk through the cross that others see beside your name.
 pub(super) fn microphone_glyph(s: &App, t: &Theme) -> El {
     match s.microphone_icon() {
+        crate::Icon::MicOff if s.lacking_here() => struck(
+            t,
+            &icons::MIC_DEACTIVATED_GLYPH,
+            &icons::MIC_DEACTIVATED_CROSS,
+            16.0,
+        ),
         crate::Icon::MicOff if s.blocked_here() => blocked_microphone(t, 16.0),
         crate::Icon::MicOff => struck(t, &icons::MIC_OFF_GLYPH, &icons::STRIKE, 16.0),
         open => icon(open.glyph(), 16.0).color(t.text).a11y_hidden(),
     }
 }
 
-/// Your sound on its button, drawn the same way.
+/// Your sound on its button, drawn the same way: with nothing to play it through, it has the
+/// cross.
 pub(super) fn sound_glyph(s: &App, t: &Theme) -> El {
+    let nowhere =
+        (s.voice_server()).is_some_and(|server| server.connected && !server.devices.ends.output);
     match s.playback_icon() {
         crate::Icon::HeadphoneOff => struck(t, &icons::HEADPHONE_OFF_GLYPH, &icons::STRIKE, 16.0),
+        _ if nowhere => struck(
+            t,
+            &icons::HEADPHONES_DEACTIVATED_GLYPH,
+            &icons::MIC_DEACTIVATED_CROSS,
+            16.0,
+        ),
         on => icon(on.glyph(), 16.0).color(t.text).a11y_hidden(),
     }
 }
@@ -1225,6 +1255,8 @@ pub(super) fn microphone_help(s: &App) -> String {
         (
             if s.blocked_here() {
                 "Your channel doesn't let you talk".to_owned()
+            } else if session.coming_back() {
+                "Nobody hears you until the connection is back".to_owned()
             } else {
                 format!("Microphone: {}", s.microphone_status())
             },
@@ -1232,6 +1264,8 @@ pub(super) fn microphone_help(s: &App) -> String {
             "",
         )
     };
+    // Without a device nobody hears you anywhere, whatever else is on or off.
+    let state = session.voiceless().map_or(state, str::to_owned);
     // Deafening keeps the microphone off, but the button still changes your own mute, which is
     // what you get back once you undeafen.
     let action = if session.muted {
@@ -1247,24 +1281,20 @@ pub(super) fn microphone_help(s: &App) -> String {
         crate::transmission::Mode::PushToTalk => {
             let key = crate::keyboard::label(&s.keybinds.push_to_talk);
             help.push_str(if key.is_empty() {
-                "
-Push-to-talk · no key set"
+                "\nPush-to-talk · no key set"
             } else {
-                "
-Push-to-talk · hold "
+                "\nPush-to-talk · hold "
             });
             help.push_str(&key);
         }
-        crate::transmission::Mode::VoiceActivation => help.push_str(
-            "
-Voice activation",
-        ),
+        crate::transmission::Mode::VoiceActivation => help.push_str("\nVoice activation"),
         crate::transmission::Mode::Continuous => {}
     }
     help
 }
 
-/// The sound button's tooltip: what a click does, with its global key.
+/// The sound button's tooltip: what a click does, with its global key, and over it that there is
+/// nothing to hear people through.
 pub(super) fn deafen_help(s: &App) -> String {
     let session = s.server();
     let mut action = if session.deafened {
@@ -1275,7 +1305,11 @@ pub(super) fn deafen_help(s: &App) -> String {
     if s.switchable().len() > 1 {
         action.push_str(&format!(" on {}", session.title()));
     }
-    with_key(action, &s.keybinds.toggle_deafen)
+    let action = with_key(action, &s.keybinds.toggle_deafen);
+    match session.voiceless() {
+        Some(missing) if !session.devices.ends.output => format!("{missing}\n{action}"),
+        _ => action,
+    }
 }
 
 /// A control's help with the global key bound to it, as "Settings · Ctrl+," reads.
@@ -1294,7 +1328,7 @@ fn with_key(mut help: String, key: &str) -> String {
 /// of its own. Once you share, the live bar takes this one's place. Plain until then; the live
 /// colour belongs to streams that are running.
 fn share_row(s: &App, t: &Theme) -> Option<El> {
-    if !streams::can_share(s) || s.server().streaming.sharing.active() {
+    if !streams::offers_share(s) || s.server().streaming.sharing.active() {
         return None;
     }
     let sources = streams::quick_sources(s);
@@ -1455,7 +1489,7 @@ const QUIET_ROW: f32 = 24.0;
 fn channel_tree(s: &App, t: &Theme) -> El {
     let mut tree = col().key("channels").w_full().gap(2.0);
     let channels = &s.server().state.channels;
-    let everyone = s.subscribe_all.load(std::sync::atomic::Ordering::Relaxed);
+    let everyone = s.server().sees_everyone();
     // Who a whisper going on reaches, and who is whispering to you.
     let reach = s.whisper_reach().unwrap_or_default();
     let whispering = s.whispering_here();
@@ -1487,9 +1521,19 @@ fn channel_tree(s: &App, t: &Theme) -> El {
             }
         };
         let channel = &channels[index];
+        // A spacer has nothing to unfold it with, so it never hides what is under it.
+        let spacer = channel.spacer();
+        let collapsed = spacer.is_none() && s.server().collapsed_channels.contains(&channel.id);
+        // Folded, it stands for the channels in it as well, and for the people in those.
+        let inner: &[client::Channel] = if collapsed {
+            sections::within(channels, index)
+        } else {
+            &[]
+        };
+        let held = || std::iter::once(channel).chain(inner);
         let among = |ids: &dyn Fn(u16) -> bool| -> Vec<u16> {
-            let ids = channel.members.iter().map(|m| m.id).filter(|id| ids(*id));
-            ids.collect()
+            let people = held().flat_map(|channel| &channel.members);
+            people.map(|m| m.id).filter(|id| ids(*id)).collect()
         };
         let whisper = Whisper {
             channel: reach.0.contains(&channel.id),
@@ -1502,17 +1546,13 @@ fn channel_tree(s: &App, t: &Theme) -> El {
             || channels
                 .get(index + 1)
                 .is_some_and(|next| next.depth > channel.depth);
-        // A spacer has nothing to unfold it with, so it never hides what is under it.
-        let spacer = channel.spacer();
         let foldable = foldable && spacer.is_none();
-        let collapsed = spacer.is_none() && s.server().collapsed_channels.contains(&channel.id);
         let people = !collapsed && !channel.members.is_empty();
-        let current = s
-            .server()
-            .state
-            .current
-            .as_ref()
-            .is_some_and(|value| value.id == channel.id);
+        let yours = s.server().state.current.as_ref().map(|value| value.id);
+        let current = yours == Some(channel.id);
+        // How many are in it, and whether you are: in the row's own channel, or folded into it.
+        let count: usize = held().map(|channel| channel.members.len()).sum();
+        let inside = held().any(|channel| yours == Some(channel.id));
         let member_versions: Vec<_> = channel
             .members
             .iter()
@@ -1545,6 +1585,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                         s.server().role_icons.of(member).to_vec(),
                         s.server().role_icons.drawn(member).count(),
                     ),
+                    beside(s, member),
                 )
             })
             .collect();
@@ -1556,8 +1597,8 @@ fn channel_tree(s: &App, t: &Theme) -> El {
             format!("channel-{}", channel.id),
             (
                 channel,
-                (collapsed, foldable, look, level, gap, shown),
-                current,
+                (collapsed, foldable, look, level, gap, shown, count),
+                (current, inside),
                 member_versions,
                 t,
                 can_join,
@@ -1565,7 +1606,11 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                 s.server().connected,
                 s.loopback,
                 s.server().deafened,
-                (s.loopback || s.server().hears_you(), s.blocked_here()),
+                (
+                    s.loopback || s.server().microphone_on(),
+                    s.blocked_here(),
+                    s.lacking_here(),
+                ),
                 (
                     s.ui.drag.as_ref().and_then(|drag| drag.target),
                     whisper.clone(),
@@ -1625,32 +1670,16 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                     _ => {}
                 }
                 let quiet = look == Look::Quiet;
-                let hint = if current {
-                    "Current channel"
-                } else {
-                    match channel.join_access {
-                        client::JoinAccess::Denied => {
-                            "You do not have permission to join this channel"
-                        }
-                        client::JoinAccess::UnsupportedCodec => {
-                            "This channel uses an unsupported audio codec"
-                        }
-                        // A hall everyone arrives in, say: nobody goes there by hand.
-                        _ if spacer.is_some() => "You can't join this one yourself",
-                        _ if channel.has_password => "Click to join · a password will be requested",
-                        _ => "Click to join · right-click for options",
-                    }
-                };
-                // The full name leads, since a long one is cut on the row.
-                let hint = format!("{}\n{hint}", channel.title());
+                let below = (inside && !current).then_some("You're in one of its channels");
+                let hint = channel_info::help(channel, current, below);
                 let joinable = (!s.server().stopping && current) || can_join;
                 // Where people are reads first: an empty channel steps back, one you can't
                 // join further still.
-                let ink = if current {
+                let ink = if inside {
                     t.accent
-                } else if !joinable && (spacer.is_none() || channel.members.is_empty()) {
+                } else if !joinable && (spacer.is_none() || count == 0) {
                     t.faint
-                } else if channel.members.is_empty() {
+                } else if count == 0 {
                     t.muted
                 } else {
                     t.text
@@ -1659,9 +1688,9 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                 // in it, then an empty one, so the server above stays the only heading.
                 let weight = if quiet {
                     ty::BODY
-                } else if current {
+                } else if inside {
                     ty::TREE_STRONG
-                } else if channel.members.is_empty() {
+                } else if count == 0 {
                     ty::TREE
                 } else {
                     ty::TREE_MEDIUM
@@ -1691,7 +1720,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                             },
                             TREE_GLYPH,
                         )
-                        .color(if current { t.accent } else { t.faint })
+                        .color(if inside { t.accent } else { t.faint })
                         .a11y_hidden()
                     })
                     .child(
@@ -1707,14 +1736,18 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                     name = name.child(unseen(t));
                 }
                 // Folded, it still says how many people it holds.
-                if collapsed && !channel.members.is_empty() {
-                    let count = channel.members.len();
+                if collapsed && count > 0 {
                     let people = if count == 1 { "person" } else { "people" };
+                    let place = if count == channel.members.len() {
+                        "in this channel"
+                    } else {
+                        "in here and its channels"
+                    };
                     name = name.child(
                         text(count.to_string())
                             .font(ty::NUMERIC)
-                            .color(if current { t.accent } else { t.muted })
-                            .help(format!("{count} {people} in this channel"))
+                            .color(if inside { t.accent } else { t.muted })
+                            .help(format!("{count} {people} {place}"))
                             .label(format!("{count} {people}")),
                     );
                 }
@@ -1763,8 +1796,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
                 if menus && spacer.is_none() {
                     name = name.on_secondary_press(
                         move |s: &mut App, point: PointerPress, _: &mut Tx| {
-                            s.ui.member_menu = None;
-                            s.ui.channel_menu = Some((id, point));
+                            channel_info::open_menu(s, id, point);
                         },
                     );
                 }
@@ -1809,7 +1841,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
 }
 
 /// How far a row's contents step in.
-fn indent(level: usize) -> f32 {
+pub(super) fn indent(level: usize) -> f32 {
     level.min(8) as f32 * CHANNEL_INDENT
 }
 
@@ -1838,12 +1870,11 @@ fn channel_run(
     let first = &channels[numbers[0].0];
     let menus = session.connected && !s.loopback && !session.stopping;
     let step = indent(level);
-    // They are alike in this, or they wouldn't share a row (`sections`).
-    let ink = if session.can_request_join_channel(s.loopback, first) {
-        t.muted
-    } else {
-        t.faint
-    };
+    // They are alike in whether they are open to you, or they wouldn't share a row (`sections`),
+    // but one of them can be full.
+    let joinable = |channel| session.can_request_join_channel(s.loopback, channel);
+    let ink = |joinable| if joinable { t.muted } else { t.faint };
+    let any = (numbers.iter()).any(|(place, _)| joinable(&channels[*place]));
     let mut title = row()
         .w_full()
         .h(QUIET_ROW)
@@ -1861,7 +1892,7 @@ fn channel_run(
         .child(
             text(name.to_owned())
                 .font(ty::BODY)
-                .color(ink)
+                .color(ink(any))
                 .truncate_fade()
                 .grow(1.0)
                 .min_w(0.0),
@@ -1875,20 +1906,14 @@ fn channel_run(
     let cells = numbers.iter().map(|(place, number)| {
         let channel = &channels[*place];
         let id = channel.id;
-        let joinable = session.can_request_join_channel(s.loopback, channel);
-        let hint = match channel.join_access {
-            client::JoinAccess::Denied => "You do not have permission to join this channel",
-            client::JoinAccess::UnsupportedCodec => "This channel uses an unsupported audio codec",
-            _ if channel.has_password => "Click to join · a password will be requested",
-            _ => "Click to join · right-click for options",
-        };
+        let joinable = joinable(channel);
         let hears = whispered_to.contains(&id);
-        let heard = if hears { "\nHears your whisper" } else { "" };
+        let heard = hears.then_some("Hears your whisper");
         let mut cell = el()
             .key("name")
             .role("button")
             .label(channel.name.clone())
-            .help(format!("{}{heard}\n{hint}", channel.name))
+            .help(channel_info::help(channel, false, heard))
             .size(cell_width, QUIET_ROW)
             .center()
             .radius(radius::ROW)
@@ -1896,7 +1921,7 @@ fn channel_run(
             .child(
                 text(number.clone())
                     .font(ty::RUN_NUMBER)
-                    .color(ink)
+                    .color(ink(joinable))
                     .a11y_hidden(),
             );
         let dropping =
@@ -1927,8 +1952,7 @@ fn channel_run(
         }
         if menus {
             cell = cell.on_secondary_press(move |s: &mut App, point: PointerPress, _: &mut Tx| {
-                s.ui.member_menu = None;
-                s.ui.channel_menu = Some((id, point));
+                channel_info::open_menu(s, id, point);
             });
         }
         // Keyed as the channel's row is, for what looks for it: a drop, a test.
@@ -2009,7 +2033,19 @@ fn heading_row(
             _ => format!("Show {channels} more, which you can't join"),
         });
     }
-    let mut line = row()
+    let label = text(name.to_owned())
+        .font(if level > 0 {
+            ty::SMALL
+        } else {
+            ty::SMALL_STRONG
+        })
+        .color(ink)
+        .truncate_fade()
+        .grow(1.0)
+        .min_w(0.0)
+        .a11y_hidden();
+    let (line, label) = told(row(), label, name, &help);
+    let mut line = line
         .key("name")
         .w_full()
         .h(QUIET_ROW)
@@ -2021,20 +2057,7 @@ fn heading_row(
         .radius(radius::ROW)
         .motion(motion::QUICK)
         .label(name.to_owned())
-        .help(help.join("\n"))
-        .child(
-            text(name.to_owned())
-                .font(if level > 0 {
-                    ty::SMALL
-                } else {
-                    ty::SMALL_STRONG
-                })
-                .color(ink)
-                .truncate_fade()
-                .grow(1.0)
-                .min_w(0.0)
-                .a11y_hidden(),
-        )
+        .child(label)
         .children((!shown.note.is_empty()).then(|| {
             text(shown.note.clone())
                 .font(ty::CAPTION)
@@ -2066,6 +2089,16 @@ fn heading_row(
         .child(chevron(t, !head.open).group_opacity(if head.open { 0.0 } else { 1.0 }, 1.0))
 }
 
+/// `line` and the `label` that names it, with what is told on hovering. The name alone would only
+/// repeat the row, so it is told where the row has cut it short.
+fn told(line: El, label: El, name: &str, help: &[String]) -> (El, El) {
+    if help.iter().any(|told| told != name) {
+        (line.help(help.join("\n")), label)
+    } else {
+        (line, label.help_when_truncated(name))
+    }
+}
+
 /// Whether anyone is in a label itself, which a server can put people in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hall {
@@ -2075,7 +2108,7 @@ enum Hall {
 }
 
 /// A label without what was drawn around it to make it stand out: `━━ Games ━━` is `Games`.
-fn plain(label: &str) -> &str {
+pub(super) fn plain(label: &str) -> &str {
     let drawn = |c: char| {
         c.is_whitespace()
             || "-–—=_*~|•·»«>".contains(c)
@@ -2123,7 +2156,16 @@ fn spacer_row(
         help.push("Hears your whisper".into());
     }
     help.retain(|line| !line.is_empty());
-    let mut line = row()
+    let label = match spacer.align {
+        client::SpacerAlign::Repeat => label.truncate_fade_width(0.0).grow(1.0),
+        _ => label.truncate_fade(),
+    };
+    let (line, label) = match spacer.align {
+        // It crosses the row, cut or not.
+        client::SpacerAlign::Repeat if help.len() < 2 => (row(), label),
+        _ => told(row(), label, name, &help),
+    };
+    let mut line = line
         .key("name")
         .w_full()
         .h(size::TREE_ROW)
@@ -2133,22 +2175,21 @@ fn spacer_row(
         .center_y()
         .radius(radius::ROW)
         .motion(motion::QUICK)
-        .label(name.to_owned())
-        .help(help.join("\n"));
+        .label(name.to_owned());
     if whispered_to {
         line = line.fill(t.private.alpha(0.14));
     } else if current {
         line = line.fill(t.accent.alpha(0.11));
     }
     match spacer.align {
-        client::SpacerAlign::Left => line.child(label.truncate_fade()),
-        client::SpacerAlign::Center => line.justify_center().child(label.truncate_fade()),
-        client::SpacerAlign::Right => line.justify_end().child(label.truncate_fade()),
-        client::SpacerAlign::Repeat => line.child(label.truncate_fade_width(0.0).grow(1.0)),
+        client::SpacerAlign::Left | client::SpacerAlign::Repeat => line.child(label),
+        client::SpacerAlign::Center => line.justify_center().child(label),
+        client::SpacerAlign::Right => line.justify_end().child(label),
     }
 }
 
-/// Right-clicking a channel: join it, fold it, or make it the one you join on connecting.
+/// Right-clicking a channel: join it, fold it, read about it, or make it the one you join on
+/// connecting.
 fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let Some((id, point)) = s.ui.channel_menu else {
         return;
@@ -2158,6 +2199,10 @@ fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         return;
     };
     let channel = &channels[index];
+    if s.ui.channel_about {
+        channel_info::about(s, t, &menus::kit(t, k), layer, channel, point);
+        return;
+    }
     let current = s
         .server()
         .state
@@ -2170,28 +2215,39 @@ fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             .is_some_and(|next| next.depth > channel.depth);
     let collapsed = s.server().collapsed_channels.contains(&id);
     let default = s.default_channel() == Some(id);
+    let k = &menus::kit(t, k);
+    let title = channel.title().to_owned();
     let mut join = MenuItem::new("Join")
-        .icon(&icons::CONNECT)
-        .disabled(current || !s.can_request_join(id))
+        .key("channel-join")
+        .lead(menus::glyph(t, &icons::CONNECT))
+        .disabled(current || !s.server().can_request_join_channel(s.loopback, channel))
         .on_select_tx(move |s: &mut App, tx: &mut Tx| {
             s.ui.channel_menu = None;
             dispatch(s, tx, Message::Join(id));
         });
     if current {
         join = join.description("You're in this channel");
+    } else if channel.join_access == client::JoinAccess::Full {
+        join = join.description(channel_info::hint(channel, false));
     }
-    let mut menu = context_menu("channel-menu", el(), Some(point))
-        .min_width(180.0)
+    let mut menu = menus::at_pointer(s, "channel-menu", point, layer)
+        .label(title.clone())
+        .min_width(200.0)
         .on_close(|s: &mut App| s.ui.channel_menu = None)
-        .group_label(channel.name.clone())
+        .custom(menus::heading(t, "channel-menu-title", title))
+        .separator()
         .item(join)
         .item(
             MenuItem::new(if collapsed { "Expand" } else { "Collapse" })
-                .icon(if collapsed {
-                    &icons::CHEVRON_DOWN
-                } else {
-                    &icons::CHEVRON_RIGHT
-                })
+                .key("channel-fold")
+                .lead(menus::glyph(
+                    t,
+                    if collapsed {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                ))
                 .disabled(!foldable)
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                     s.ui.channel_menu = None;
@@ -2203,7 +2259,7 @@ fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         menu = menu.item(
             MenuItem::new("Whisper to Channel")
                 .key("channel-whisper")
-                .lead(icon(&icons::EAR, 14.0).color(t.muted))
+                .lead(menus::glyph(t, &icons::EAR))
                 .help("Only the people in it hear you, until you stop")
                 .disabled(!s.live())
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
@@ -2216,24 +2272,58 @@ fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     if current {
         menu = menu.item(
             MenuItem::new("Look for Streams Again")
-                .icon(&icons::REFRESH)
+                .key("channel-streams")
+                .lead(menus::glyph(t, &icons::REFRESH))
                 .on_select_tx(|s: &mut App, tx: &mut Tx| {
                     s.ui.channel_menu = None;
                     dispatch(s, tx, Message::RefreshStreams);
                 }),
         );
     }
-    let menu = menu.separator().item(
-        MenuItem::new("Join on Connect")
-            .icon(&icons::HISTORY)
-            .checked(default)
-            .disabled(!s.server_saved())
-            .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                s.ui.channel_menu = None;
-                dispatch(s, tx, Message::DefaultChannel((!default).then_some(id)));
-            }),
-    );
+    let menu = menu
+        .separator()
+        .item(
+            MenuItem::new("About Channel")
+                .key("channel-about")
+                .lead(menus::glyph(t, &icons::INFO))
+                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                    dispatch(s, tx, Message::AboutChannel(id));
+                }),
+        )
+        .item(
+            MenuItem::new("Join on Connect")
+                .key("channel-default")
+                .lead(menus::glyph(t, &icons::HISTORY))
+                .checked(default)
+                .disabled(!s.server_saved())
+                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                    s.ui.channel_menu = None;
+                    dispatch(s, tx, Message::DefaultChannel((!default).then_some(id)));
+                }),
+        );
     let _ = menu.build(k, layer);
+}
+
+/// What stands beside or under a person's name and changes while nothing about them does: their
+/// caffeine as the row shows it, whether they watch you, and the card they just opened, with how
+/// strongly it glows in percent.
+fn beside(s: &App, member: &client::Member) -> impl std::hash::Hash {
+    let level = s.caffeine_beside(member, chrono::Utc::now().timestamp());
+    let card = s.server().unboxed.get(&member.id).and_then(|lit| {
+        let glow = lit.glow(Instant::now() - lit.at)?;
+        let card = &lit.card;
+        Some((
+            card.rarity,
+            card.flavour.clone(),
+            card.number,
+            (glow * 100.0) as u8,
+        ))
+    });
+    (
+        level.map(crate::monster::caffeine_text),
+        streams::watches_you(s, member.id),
+        card,
+    )
 }
 
 /// The height of the caffeine level's line under a name.
@@ -2249,10 +2339,22 @@ fn member_row(
     whisper: &Whisper,
 ) -> El {
     let blocked = member.is_self && s.blocked_here();
-    let quiet = member.is_self && !s.loopback && !s.server().hears_you();
-    let sound_muted = member.sound_muted || (member.is_self && s.server().deafened);
-    let talking = s.server().talking.contains(&member.id);
-    let mic = if blocked {
+    let quiet = member.is_self && !s.loopback && !s.server().microphone_on();
+    let server = s.server();
+    let missing = (server.voiceless()).filter(|_| member.is_self && s.lacking_here());
+    let sound = if member.is_self && server.deafened {
+        Sound::Muted
+    } else if member.is_self && !server.devices.ends.output {
+        Sound::Deactivated
+    } else if member.sound_muted {
+        Sound::Muted
+    } else {
+        Sound::On
+    };
+    let talking = server.talking.contains(&member.id);
+    let mic = if missing.is_some() {
+        Mic::Deactivated
+    } else if blocked {
         Mic::Blocked
     } else if member.mic_muted || quiet {
         Mic::Muted
@@ -2261,6 +2363,10 @@ fn member_row(
     } else {
         Mic::On
     };
+    let mut voice = voice_icon(t, talking, mic, sound);
+    if let Some(missing) = missing {
+        voice = voice.help(missing).label(missing);
+    }
     let glyph = step + FOLD;
     let mut entry = row()
         .w_full()
@@ -2269,14 +2375,17 @@ fn member_row(
         .pr(ROW_END)
         .gap(TREE_GLYPH_GAP)
         .center_y()
-        .child(voice_icon(t, talking, mic, sound_muted));
+        .child(voice);
     // Your own row is one of them, with nothing to tell it apart but its tooltip: you know your
     // name, and a note after it cost a long one its end.
+    let away = members::away(member);
+    // Who is away steps back behind the people who are there.
+    let ink = if away.is_some() { t.muted } else { t.text };
     entry = entry.child(
         text(member.name.clone())
             // Someone talking reads in a heavier weight as well as by the ring.
             .font(if talking { ty::TREE_MEDIUM } else { ty::TREE })
-            .color(t.name_ink(s.contacts.standing(&member.uid), t.text))
+            .color(t.name_ink(s.contacts.standing(&member.uid), ink))
             .truncate_fade()
             .grow(1.0)
             // Gives way to the marks after it when the name is long.
@@ -2336,6 +2445,14 @@ fn member_row(
     }
     // Who they are on this server comes right after the name; what they are doing after that.
     entry = entry.children(role_marks(s, member));
+    if let Some(help) = away {
+        entry = entry.child(
+            el().key(format!("away-{}", member.id))
+                .help(help.clone())
+                .label(help)
+                .child(icon(&icons::MOON, 13.0).color(t.faint)),
+        );
+    }
     // Who watches you is marked where their names already are, so no list has to unfold for it.
     if let Some(help) = streams::watches_you(s, member.id) {
         entry = entry.child(
@@ -2455,23 +2572,37 @@ enum Mic {
     On,
     /// Muted, by them or because their sound is off.
     Muted,
-    /// Switched off in their client, so there is nothing to unmute until they turn it back on.
+    /// Switched off in their client, or not there at all, so there is nothing to unmute until
+    /// that changes.
     Deactivated,
     /// Yours, on in a channel that doesn't let you talk.
     Blocked,
 }
 
+/// Someone's sound as the tree shows it, before their microphone: without it nothing they say
+/// is heard either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sound {
+    On,
+    Muted,
+    /// Yours, on with nothing to play it through.
+    Deactivated,
+}
+
 /// What you'll hear from someone, in one place, where TeamSpeak puts it: headphones struck
-/// through when their sound is off, a microphone struck through when muted, a microphone with a
-/// cross beside it when it's deactivated, otherwise a dim dot that grows and glows green while
-/// they talk.
-fn voice_icon(t: &Theme, talking: bool, mic: Mic, sound_muted: bool) -> El {
+/// through when their sound is off, a microphone struck through when muted, either with a cross
+/// when it's deactivated, otherwise a dim dot that grows and glows green while they talk.
+fn voice_icon(t: &Theme, talking: bool, mic: Mic, sound: Sound) -> El {
     // As wide as a channel's glyph, so it stands under one.
     let slot = el().key("voice").size(TREE_GLYPH, 20.0).center();
-    let muted = if sound_muted {
-        Some((&icons::HEADPHONE_OFF_GLYPH, &icons::STRIKE, "Sound muted"))
-    } else {
-        match mic {
+    let muted = match sound {
+        Sound::Muted => Some((&icons::HEADPHONE_OFF_GLYPH, &icons::STRIKE, "Sound muted")),
+        Sound::Deactivated => Some((
+            &icons::HEADPHONES_DEACTIVATED_GLYPH,
+            &icons::MIC_DEACTIVATED_CROSS,
+            "Sound deactivated",
+        )),
+        Sound::On => match mic {
             Mic::Muted => Some((&icons::MIC_OFF_GLYPH, &icons::STRIKE, "Microphone muted")),
             Mic::Deactivated => Some((
                 &icons::MIC_DEACTIVATED_GLYPH,
@@ -2486,7 +2617,7 @@ fn voice_icon(t: &Theme, talking: bool, mic: Mic, sound_muted: bool) -> El {
                     .label(help)
                     .child(blocked_microphone(t, 14.0).key("blocked"));
             }
-        }
+        },
     };
     if let Some((glyph, mark, help)) = muted {
         return slot

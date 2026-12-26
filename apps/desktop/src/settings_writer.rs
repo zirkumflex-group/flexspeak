@@ -15,7 +15,10 @@ use std::{
 use anyhow::Result;
 use tokio::sync::mpsc;
 
-use crate::settings::{self, Settings};
+use crate::{
+    file_words,
+    settings::{self, Settings, Stamp},
+};
 
 /// How long the app waits at its end for the last settings. Far longer than any healthy disk
 /// takes, and short enough that a hanging one doesn't keep the app alive.
@@ -42,10 +45,14 @@ struct State {
     unwritten: Option<Job>,
     /// The last write failed and the window was told.
     trouble: bool,
+    /// How the file was when it was last read or written here.
+    known: Option<Stamp>,
     report: Option<mpsc::UnboundedSender<Report>>,
 }
 
-type Write = dyn Fn(&Path, &Settings) -> Result<()> + Send + Sync;
+/// Writes the settings over a file last known like this, and says how it is then, as
+/// `settings::save_over` does.
+type Write = dyn Fn(&Path, &Settings, Option<Stamp>) -> Result<Option<Stamp>> + Send + Sync;
 
 pub struct Writer {
     state: Mutex<State>,
@@ -56,7 +63,7 @@ pub struct Writer {
 /// The one writer behind the client's settings file.
 pub fn shared() -> Arc<Writer> {
     SHARED
-        .get_or_init(|| Arc::new(Writer::new(settings::save)))
+        .get_or_init(|| Arc::new(Writer::new(settings::save_over)))
         .clone()
 }
 static SHARED: OnceLock<Arc<Writer>> = OnceLock::new();
@@ -69,7 +76,9 @@ pub fn finish() {
 }
 
 impl Writer {
-    pub fn new(write: impl Fn(&Path, &Settings) -> Result<()> + Send + Sync + 'static) -> Self {
+    pub fn new(
+        write: impl Fn(&Path, &Settings, Option<Stamp>) -> Result<Option<Stamp>> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -111,6 +120,18 @@ impl Writer {
         Ok(())
     }
 
+    /// The file was read as it was then: what it says is known here.
+    pub fn read(&self, then: Option<Stamp>) {
+        self.lock().known = then;
+    }
+
+    /// Whether somebody else has written to the file since it was last read or written here.
+    pub fn edited(&self, path: &Path) -> bool {
+        let state = self.lock();
+        let known = state.known.filter(|_| !state.busy);
+        known.is_some_and(|known| settings::stamp(path).is_some_and(|now| now != known))
+    }
+
     /// Writes these settings before returning, for setup, which goes on only once they are
     /// kept. Whatever was still waiting is older and is dropped.
     pub fn save_now(&self, path: &Path, settings: &Settings) -> Result<()> {
@@ -124,11 +145,17 @@ impl Writer {
         }
         state.busy = true;
         state.unwritten = None;
+        let known = state.known;
         drop(state);
-        let result = (self.write)(path, settings);
-        self.lock().busy = false;
+        let result = (self.write)(path, settings, known);
+        let mut state = self.lock();
+        state.busy = false;
+        if let Ok(written) = &result {
+            state.known = *written;
+        }
+        drop(state);
         self.changed.notify_all();
-        result
+        result.map(drop)
     }
 
     /// Waits until nothing is being written, or `limit` has passed. What could not be written is
@@ -139,9 +166,11 @@ impl Writer {
 
     /// Waits until everything handed over is written, and tries what failed once more.
     pub fn finish(&self, limit: Duration) {
-        let unwritten = self.settled(limit).unwritten.take();
+        let mut state = self.settled(limit);
+        let (unwritten, known) = (state.unwritten.take(), state.known);
+        drop(state);
         if let Some(job) = unwritten
-            && let Err(error) = (self.write)(&job.path, &job.settings)
+            && let Err(error) = (self.write)(&job.path, &job.settings, known)
         {
             tracing::warn!(error = %format!("{error:#}"), "the last settings were not saved");
         }
@@ -175,16 +204,18 @@ impl Writer {
                 self.changed.notify_all();
                 return;
             };
+            let known = state.known;
             drop(state);
-            let result = (self.write)(&job.path, &job.settings);
+            let result = (self.write)(&job.path, &job.settings, known);
             let mut state = self.lock();
             let report = match result {
-                Ok(()) => {
+                Ok(written) => {
                     state.unwritten = None;
+                    state.known = written;
                     std::mem::take(&mut state.trouble).then_some(Ok(()))
                 }
                 Err(error) => {
-                    let words = format!("{}: {error:#}", job.failed);
+                    let words = format!("{}: {}", job.failed, file_words::why_any(&error));
                     state.unwritten = Some(job);
                     state.trouble = true;
                     Some(Err(words))
@@ -228,12 +259,12 @@ pub mod tests {
         let (answer, answers) = std_mpsc::channel();
         let written = Arc::new(Mutex::new(Vec::new()));
         let (answers, log) = (Mutex::new(answers), written.clone());
-        let writer = Writer::new(move |_, settings| {
+        let writer = Writer::new(move |_, settings, _| {
             let _ = begin.send(settings.nickname.clone());
             let works = answers.lock().unwrap().recv_timeout(LONG).unwrap_or(false);
             anyhow::ensure!(works, "The disk is full");
             log.lock().unwrap().push(settings.nickname.clone());
-            Ok(())
+            Ok(None)
         });
         let disk = Disk {
             begun,
@@ -319,6 +350,37 @@ pub mod tests {
     }
 
     #[test]
+    fn only_what_somebody_else_wrote_counts_as_an_edit() {
+        let folder = std::env::temp_dir().join(format!("flexspeak-edited-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.json");
+        let writer = Arc::new(Writer::new(settings::save_over));
+        assert!(!writer.edited(&path), "there is none yet");
+        writer.save(&path, &named("one"), "Not saved").unwrap();
+        writer.finish(LONG);
+        assert!(!writer.edited(&path));
+        std::fs::write(&path, "{}").unwrap();
+        assert!(writer.edited(&path));
+        writer.read(settings::stamp(&path));
+        assert!(!writer.edited(&path));
+        writer.save_now(&path, &named("two")).unwrap();
+        assert!(!writer.edited(&path));
+
+        // One that comes at the last moment isn't lost.
+        std::fs::write(&path, "mine").unwrap();
+        writer.save(&path, &named("three"), "Not saved").unwrap();
+        writer.finish(LONG);
+        std::fs::write(&path, "mine too").unwrap();
+        writer.save_now(&path, &named("four")).unwrap();
+        assert_eq!(settings::load(&path).unwrap().unwrap().nickname, "four");
+        let kept = |name| std::fs::read_to_string(folder.join(name)).unwrap();
+        assert_eq!(kept("settings.damaged.json"), "mine");
+        assert_eq!(kept("settings.damaged-2.json"), "mine too");
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(!writer.edited(&path), "nothing was written to it");
+    }
+
+    #[test]
     fn a_disk_that_hangs_holds_up_the_end_only_so_long() {
         let (writer, disk) = slow_disk();
         writer
@@ -331,7 +393,7 @@ pub mod tests {
 
     #[test]
     fn settings_that_do_not_add_up_are_refused_at_once() {
-        let writer = Arc::new(Writer::new(|_, _| panic!("never written")));
+        let writer = Arc::new(Writer::new(|_, _, _| panic!("never written")));
         let path = Path::new("settings.json");
         assert!(writer.save(path, &named(" "), "Not saved").is_err());
     }

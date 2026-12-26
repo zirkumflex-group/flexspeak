@@ -14,7 +14,8 @@ use rune_kit::Kit;
 
 use super::theme::{Theme, motion, radius, rgb, size, ty};
 use super::widgets::{
-    Variant, button, error_text, faint, field, flush_start, muted, scroll_page, title, well,
+    Variant, button, error_text, faint, field, flush_end, flush_start, muted, scroll_page, title,
+    well,
 };
 use super::{dispatch, icons};
 use crate::monster::{self, Action, Board, FLAVOURS, Gate, PasskeyStep, Rarity, Section};
@@ -32,7 +33,7 @@ mod figures;
 pub mod flavours;
 mod people;
 mod stage;
-mod words;
+pub(super) mod words;
 pub mod year;
 
 /// The page is no wider than this, however wide the window.
@@ -246,26 +247,37 @@ fn overview(
         .gap(28.0)
         .child(add::panel(s, t, k, beside))
         .child(caffeine::panel(s, cx, t, k, beside));
-    if s.monster.unread() {
-        return vec![
-            figures::unknown(t, k, room),
-            stage::top(s, t, room, None, el(), adding, reduced),
-        ];
+    let unread = s.monster.unread();
+    // Of no cans there is nothing to say. The first one has them there before it is counted, so
+    // the card it opened stays where it is as they go up.
+    let figures = if unread {
+        Some(figures::unknown(t, k, room))
+    } else {
+        (!s.monster.cans.is_empty())
+            .then(|| figures::figures(s, t, k, &board, &by_day, true, today, room))
+    };
+    let (featured, empty) = if unread {
+        (None, el())
+    } else {
+        let first = stage::note("Your first card lands here");
+        (s.monster.featured(), first)
+    };
+    let top = stage::top(s, t, room, featured, empty, adding, reduced);
+    // Paired up the figures would fill a small window, with nothing of what the page is for.
+    let mut sections = if room >= figures::ACROSS {
+        vec![figures, Some(top)]
+    } else {
+        vec![Some(top), figures]
+    };
+    if !unread {
+        sections.push(Some(year::with_flavours(
+            s, t, &board, &by_day, true, today, room,
+        )));
+        sections.push(Some(collection::collection(
+            s, t, &cans, None, room, reduced,
+        )));
     }
-    vec![
-        figures::figures(s, t, k, &board, &by_day, true, today, room),
-        stage::top(
-            s,
-            t,
-            room,
-            s.monster.featured(),
-            stage::note("Your first card lands here"),
-            adding,
-            reduced,
-        ),
-        year::with_flavours(s, t, &board, &by_day, true, today, room),
-        collection::collection(s, t, &cans, None, room, reduced),
-    ]
+    sections.into_iter().flatten().collect()
 }
 
 /// A small fact: what it is, over what it says.
@@ -338,6 +350,10 @@ fn needs_account(s: &App, t: &Theme) -> El {
         .border(1.0, t.hairline)
         .child(gate_mark(t, &icons::USER))
         .child(title(t, "Sign In to Your Collection"))
+        .child(muted(
+            t,
+            "Log the Monster cans you drink: each opens a card, and you see the caffeine in you.",
+        ))
         .children(
             (s.monster.gate_problem.clone())
                 .map(|problem| error_text(t, problem).key("monster-gate-problem")),
@@ -447,7 +463,8 @@ fn wrong_code(tries_left: Option<u32>) -> String {
 
 /// Signing in, on Settings' Account page: an email code, then a passkey, then a username for a
 /// new account, then the TeamSpeak identity if the person wants it linked.
-/// `in_setup` when it is setup's last step, which says what an account is for itself.
+/// `in_setup` when it is setup's last step, which says what an account is for itself and has a
+/// row of steps already.
 pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) -> El {
     let tracker = &s.monster;
     let busy = tracker.busy;
@@ -460,7 +477,6 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 .then(|| act(Action::SendCode(email)))
                 .flatten();
             vec![
-                gate_mark(t, &icons::MAIL),
                 title(t, "Sign In or Create an Account"),
                 muted(t, "We'll email you a six-digit code."),
                 field(
@@ -501,7 +517,6 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
             let whole = code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit());
             let next = whole.then(|| act(Action::CheckCode(code))).flatten();
             let mut form = vec![
-                gate_mark(t, &icons::MAIL),
                 title(t, "Check Your Email"),
                 muted(
                     t,
@@ -559,11 +574,7 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                     "Use Touch ID, Windows Hello or your password manager.",
                 ),
             };
-            let mut form = vec![
-                gate_mark(t, &icons::KEY_ROUND),
-                title(t, heading),
-                muted(t, about),
-            ];
+            let mut form = vec![title(t, heading), muted(t, about)];
             if *waiting {
                 form.push(
                     muted(t, "Finish on the page that opened in your browser.")
@@ -635,7 +646,6 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 .then(|| act(Action::SaveName(typed)))
                 .flatten();
             vec![
-                gate_mark(t, &icons::USER),
                 title(
                     t,
                     if *asked {
@@ -646,7 +656,7 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 ),
                 muted(
                     t,
-                    "This is what others see on the leaderboard. Your email address stays private.",
+                    "Others see this on the leaderboard, never your email address.",
                 ),
                 field(
                     k,
@@ -692,47 +702,67 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 if n > 0 {
                     list = list.child(el().w_full().h(1.0).fill(t.hairline).a11y_hidden());
                 }
+                // Only the one being linked says so; the others wait for it.
+                let working = busy && tracker.linking == identity.uid;
                 let state = if identity.linked {
+                    let unlink = button(
+                        t,
+                        &format!("monster-unlink-identity-{n}"),
+                        if working { "Unlinking…" } else { "Unlink" },
+                        None,
+                        Variant::Ghost,
+                        act(Action::Unlink(n)).filter(|_| !busy),
+                    );
                     row()
                         .key(format!("monster-linked-{n}"))
                         .gap(6.0)
                         .center_y()
                         .child(icon(&icons::CHECK, 14.0).color(t.good).a11y_hidden())
                         .child(text("Linked").font(ty::SMALL_STRONG).color(t.good))
+                        .child(flush_end(unlink))
                 } else {
                     button(
                         t,
                         &format!("monster-link-identity-{n}"),
-                        if busy { "Linking…" } else { "Link" },
+                        if working { "Linking…" } else { "Link" },
                         None,
                         Variant::Secondary,
                         act(Action::Link(n)).filter(|_| !busy),
                     )
                 };
+                let name = if identity.here {
+                    text(identity.name.clone())
+                        .font(ty::BODY_STRONG)
+                        .color(t.text)
+                        .help_when_truncated(identity.name.clone())
+                } else {
+                    text("Not on this computer").font(ty::BODY).color(t.muted)
+                };
                 let who = row()
+                    .w_full()
+                    .min_w(0.0)
                     .gap(6.0)
                     .center_y()
-                    .child(
-                        text(identity.name.clone())
-                            .font(ty::BODY_STRONG)
-                            .color(t.text),
-                    )
+                    .child(name.truncate().shrink().min_w(0.0))
                     .child(text(identity.source).font(ty::SMALL).color(t.muted));
-                list =
-                    list.child(
-                        row()
-                            .w_full()
-                            .padding(12.0)
-                            .gap(10.0)
-                            .center_y()
-                            .child(icon(&icons::USER, 16.0).color(t.muted).a11y_hidden())
-                            .child(
-                                col().grow(1.0).gap(2.0).child(who).child(
-                                    text(identity.uid.clone()).font(ty::NUMERIC).color(t.faint),
-                                ),
-                            )
-                            .child(state),
-                    );
+                list = list.child(
+                    row()
+                        .w_full()
+                        .padding(12.0)
+                        .gap(10.0)
+                        .center_y()
+                        .child(icon(&icons::USER, 16.0).color(t.muted).a11y_hidden())
+                        .child(
+                            col().grow(1.0).min_w(0.0).gap(2.0).child(who).child(
+                                text(identity.uid.clone())
+                                    .font(ty::NUMERIC)
+                                    .color(t.faint)
+                                    .truncate()
+                                    .w_full(),
+                            ),
+                        )
+                        .child(state),
+                );
             }
             let open = act(Action::Enter);
             let unlinked = found.iter().filter(|identity| !identity.linked).count();
@@ -786,10 +816,11 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 buttons
             };
             vec![
-                gate_mark(t, &icons::LINK),
                 title(
                     t,
-                    if found.len() > 1 {
+                    if tracker.identities_asked {
+                        "Linked Identities"
+                    } else if found.len() > 1 {
                         "Link Your TeamSpeak Identities"
                     } else {
                         "Link Your TeamSpeak Identity"
@@ -797,8 +828,11 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 ),
                 muted(
                     t,
-                    "Optional. People you share a server with can then find your collection. The \
-                     private key stays on this computer.",
+                    if tracker.identities_asked {
+                        "Your channel sees your caffeine and new cards under these."
+                    } else {
+                        "Optional. Your channel then sees your caffeine and new cards."
+                    },
                 ),
                 list,
                 gate_buttons(buttons),
@@ -813,13 +847,24 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
             error_text(t, problem.clone()).key("monster-gate-problem"),
         );
     }
-    let card = col().key("monster-sign-in").w_full().max_w(460.0);
-    card.gap(20.0)
-        // Opened from the page it stands alone; there is no sign-in to be a step of.
-        .children(
-            (!tracker.identities_asked && *gate != Gate::Name { asked: true })
-                .then(|| gate_steps(t, gate.step())),
+    // Setup has a row of steps of its own, and a small window no room for a second one.
+    let mark = (!in_setup).then(|| {
+        gate_mark(
+            t,
+            match gate {
+                Gate::Email | Gate::Code { .. } => &icons::MAIL,
+                Gate::Passkey { .. } => &icons::KEY_ROUND,
+                Gate::Name { .. } => &icons::USER,
+                Gate::Identity(_) => &icons::LINK,
+            },
         )
+    });
+    // Opened from the page it stands alone; there is no sign-in to be a step of.
+    let alone = tracker.identities_asked || *gate == Gate::Name { asked: true };
+    let card = col().key("monster-sign-in").w_full().gap(20.0);
+    // In Settings it is as wide as the boxes under it.
+    let card = if in_setup { card.max_w(460.0) } else { card };
+    card.children((!in_setup && !alone).then(|| gate_steps(t, gate.step())))
         .child(
             col()
                 .w_full()
@@ -828,6 +873,7 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 .radius(radius::CARD)
                 .fill(t.surface)
                 .border(1.0, t.hairline)
+                .children(mark)
                 .children(form),
         )
         .children((!in_setup && *gate == Gate::Email).then(|| {
@@ -915,49 +961,70 @@ pub(super) fn sync_status(s: &App) -> Option<String> {
     })
 }
 
-/// Settings sync is on whenever you're signed in. The first time this computer and the account
-/// have different settings, nothing changes until you pick which to keep, above the account.
-pub(super) fn sync_choice(s: &App, t: &Theme) -> Option<El> {
-    use crate::settings_sync::{Choice, Status};
+/// The question while the account's settings and this computer's differ at their first meeting.
+pub(super) const SYNC_QUESTION: &str = "Your account has other settings";
+
+/// What answering it does, with how many servers are at stake; `None` while nothing is asked.
+pub(super) fn sync_question(s: &App) -> Option<String> {
+    use crate::settings_sync::Status;
     let signed_in = s.monster.online() && s.monster.session.is_some();
     if s.settings_sync.status(signed_in) != Status::Choose {
         return None;
     }
+    let mut about = "One set replaces the other, servers included.".to_owned();
+    let copy = s.settings_sync.choice.as_ref();
+    let theirs = copy.and_then(|copy| copy.data["servers"].as_array());
+    if let (Some(theirs), Some(saved)) = (theirs, &s.saved) {
+        about.push_str(&format!(
+            " Your account has {} {}, this computer {}.",
+            theirs.len(),
+            if theirs.len() == 1 {
+                "server"
+            } else {
+                "servers"
+            },
+            saved.servers.len()
+        ));
+    }
+    Some(about)
+}
+
+/// Its two answers.
+pub(super) fn sync_answers(t: &Theme) -> [El; 2] {
+    use crate::settings_sync::Choice;
+    let answer = |key, label, variant, choice| {
+        let message = Message::SettingsSyncChoice(choice);
+        button(t, key, label, None, variant, Some(message))
+    };
+    [
+        answer(
+            "settings-sync-account",
+            "Use My Account's",
+            Variant::Primary,
+            Choice::Account,
+        ),
+        answer(
+            "settings-sync-computer",
+            "Keep This Computer's",
+            Variant::Secondary,
+            Choice::ThisComputer,
+        ),
+    ]
+}
+
+/// Settings sync is on whenever you're signed in. The first time this computer and the account
+/// have different settings, nothing changes until you pick which to keep: above the account in
+/// Settings, under it in setup, and anywhere else on a notice.
+pub(super) fn sync_choice(s: &App, t: &Theme) -> Option<El> {
+    let about = sync_question(s)?;
     Some(
         well(t)
             .key("settings-sync-choice")
             .padding(size::GAP * 2.0)
             .gap(size::GAP)
-            .child(
-                text("Your account has other settings")
-                    .font(ty::HEADING)
-                    .color(t.text),
-            )
-            .child(muted(
-                t,
-                "Its servers, nickname and preferences differ from this computer's.",
-            ))
-            .child(
-                row()
-                    .gap(size::GAP)
-                    .flex_wrap()
-                    .child(button(
-                        t,
-                        "settings-sync-account",
-                        "Use My Account's Settings",
-                        None,
-                        Variant::Primary,
-                        Some(Message::SettingsSyncChoice(Choice::Account)),
-                    ))
-                    .child(button(
-                        t,
-                        "settings-sync-computer",
-                        "Keep This Computer's",
-                        None,
-                        Variant::Secondary,
-                        Some(Message::SettingsSyncChoice(Choice::ThisComputer)),
-                    )),
-            ),
+            .child(text(SYNC_QUESTION).font(ty::HEADING).color(t.text))
+            .child(muted(t, about))
+            .child(row().gap(size::GAP).flex_wrap().children(sync_answers(t))),
     )
 }
 

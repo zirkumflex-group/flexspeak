@@ -9,7 +9,7 @@
 use rune::{Anim, Color, Drag, El, Transition, Tx, col, el, row, text};
 
 use super::super::can3d::SHOWCASE;
-use super::super::opening::{self, CardAt};
+use super::super::opening;
 use super::super::theme::{Theme, motion, radius, ty};
 use super::super::widgets::{Variant, icon_button};
 use super::super::{icons, send};
@@ -47,7 +47,7 @@ pub fn top(
 ) -> El {
     let reveal = can.and_then(|can| being_opened(s, can, reduced));
     let level = room - WIDTH - GAP >= LEVEL;
-    let cabinet = stage(s, t, room, can, reveal, empty, level, reduced);
+    let cabinet = stage(s, t, room, can, reveal, empty, reduced);
     let mut beside = beside.key("monster-beside").grow(1.0).min_w(0.0);
     if reveal.is_some() {
         beside = beside.inert();
@@ -84,10 +84,9 @@ pub fn top(
         .children(below)
 }
 
-/// The large card in its cabinet, or `empty` in its place: in the middle of it if it is `level`
-/// with what is beside it, and otherwise at the top. While `can` is being opened all of the
-/// cabinet takes the press that skips it.
-#[allow(clippy::too_many_arguments)]
+/// The large card in its cabinet, or `empty` in its place: at the top, so that it stays where it
+/// is as the cabinet grows with what is beside it. While `can` is being opened all of the cabinet
+/// takes the press that skips it.
 fn stage(
     s: &App,
     t: &Theme,
@@ -95,18 +94,13 @@ fn stage(
     can: Option<&Can>,
     reveal: Option<&Reveal>,
     empty: El,
-    level: bool,
     reduced: bool,
 ) -> El {
     let frame = cabinet()
         .key("monster-stage")
         .clip_rounded(radius::CARD)
-        .motion(motion::SETTLE);
-    let frame = if level {
-        frame.center_y()
-    } else {
-        frame.items_start()
-    };
+        .motion(motion::SETTLE)
+        .items_start();
     // What is in the cabinet keeps its height, however tall the row is.
     let mut band = el().key("stage-band").w_full().h(HEIGHT);
     let Some(can) = can else {
@@ -121,14 +115,9 @@ fn stage(
     let Some(beat) = beat else {
         return frame.child(band).child(replay(t, can));
     };
-    let middle = if level {
-        CardAt::OverMiddle((HEIGHT - FLOOR) / 2.0)
-    } else {
-        CardAt::FromTop(FLOOR / 2.0)
-    };
     frame
         .child(
-            opening::light(middle, radius::CARD, room)
+            opening::light(FLOOR / 2.0, radius::CARD, room)
                 .key("stage-light")
                 .absolute(0.0, 0.0)
                 .w_full()
@@ -291,7 +280,7 @@ fn replay(t: &Theme, can: &Can) -> El {
             &Theme::new(crate::settings::ThemeName::Flexspeak, true),
             "monster-replay",
             &icons::ROTATE_CW,
-            "Watch It Open Again",
+            "Watch it open again",
             Variant::Ghost,
             Some(Message::MonsterReplay(can.identity())),
         )

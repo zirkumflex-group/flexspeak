@@ -15,6 +15,7 @@ use std::{
     time::Duration as StdDuration,
 };
 
+use crate::file_words;
 use anyhow::{Context, Result, bail};
 use chrono::{Duration, NaiveDate};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -482,6 +483,9 @@ pub fn path(settings: &Path) -> PathBuf {
 /// 1 was the scanning version, which kept barcodes and printed codes.
 const SCHEMA_VERSION: i64 = 2;
 
+/// What went wrong with the collection's file, whichever part of it was being read.
+const UNREADABLE: &str = "Can't read monster.sqlite";
+
 fn open_database(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).context("Can't create the folder for monster.sqlite")?;
@@ -489,11 +493,11 @@ fn open_database(path: &Path) -> Result<Connection> {
     let connection = Connection::open(path).context("Can't open monster.sqlite")?;
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .context("monster.sqlite isn't a can collection")?;
+        .context(UNREADABLE)?;
     if version > SCHEMA_VERSION {
         bail!("monster.sqlite was made by a newer Flexspeak");
     }
-    let transaction = connection.unchecked_transaction()?;
+    let transaction = connection.unchecked_transaction().context(UNREADABLE)?;
     transaction
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS drinks (
@@ -508,14 +512,12 @@ fn open_database(path: &Path) -> Result<Connection> {
                  value BLOB NOT NULL
              );",
         )
-        .context("monster.sqlite isn't a can collection")?;
+        .context(UNREADABLE)?;
     if version == 1 {
-        migrate_scanned(&transaction)?;
+        migrate_scanned(&transaction).context(UNREADABLE)?;
     }
-    transaction.execute_batch("PRAGMA user_version = 2;")?;
-    transaction
-        .commit()
-        .context("monster.sqlite isn't a can collection")?;
+    (transaction.execute_batch("PRAGMA user_version = 2;")).context(UNREADABLE)?;
+    transaction.commit().context(UNREADABLE)?;
     Ok(connection)
 }
 
@@ -669,7 +671,10 @@ fn roll_key(connection: &Connection) -> Result<[u8; 32]> {
 
 fn new_key() -> Result<[u8; 32]> {
     let mut key = [0; 32];
-    getrandom::fill(&mut key).map_err(|error| anyhow::anyhow!("No randomness: {error}"))?;
+    getrandom::fill(&mut key).map_err(|error| {
+        tracing::warn!(%error, "no random numbers");
+        anyhow::anyhow!("Can't draw a card")
+    })?;
     Ok(key)
 }
 
@@ -785,11 +790,18 @@ pub fn standing(cans: &[Can]) -> Standing {
 /// The people on the leaderboard, best first. The server sends them in this order already;
 /// sorting again keeps a list fetched for another ranking right until the new one arrives. Ties
 /// keep the order they come in, so a tie never shuffles. You are left out unless `listed`, so
-/// Hide Me takes effect before the server answers.
+/// Hide Me takes effect before the server answers. Others are there once they have a card: the
+/// server lists every account, also one that only keeps settings.
 pub fn ranked(people: &[Person], ranking: Ranking, listed: bool) -> Vec<&Person> {
     let mut rows: Vec<&Person> = people
         .iter()
-        .filter(|person| listed || !person.you)
+        .filter(|person| {
+            if person.you {
+                listed
+            } else {
+                person.standing.cards > 0
+            }
+        })
         .collect();
     rows.sort_by_key(|person| std::cmp::Reverse(person.standing.score(ranking)));
     rows
@@ -965,6 +977,8 @@ pub struct FoundIdentity {
     pub name: String,
     pub uid: String,
     pub linked: bool,
+    /// Whether this computer has it. Another one of the account's may have linked it.
+    pub here: bool,
 }
 
 impl Gate {
@@ -1010,18 +1024,28 @@ pub struct Tracker {
     pub found: Vec<FoundIdentity>,
     /// The account is being deleted, so its button waits for the answer.
     pub deleting: bool,
+    /// A deletion got no answer, so the account may be gone: a session that has ended says so.
+    delete_unanswered: bool,
+    /// The account was deleted. `main` takes this, and clears away what this computer kept of
+    /// it.
+    pub deleted: bool,
     /// Why the account couldn't be deleted, in the server's words.
     pub account_problem: Option<String>,
     /// Link All goes on to the next one when one is linked.
     linking_all: bool,
-    /// The uid of the one on its way, and those the server refused since Link All was pressed.
-    linking: String,
+    /// The uid of the one being linked or unlinked while `busy`, and those the server refused
+    /// since Link All was pressed.
+    pub linking: String,
     refused: Vec<String>,
     /// The Identity step was opened from the page, not by signing in.
     pub identities_asked: bool,
     /// The cans `monster.sqlite` holds, offered to the server once after signing in.
     pub local: Vec<Can>,
     local_read: bool,
+    /// They are on their way to the account.
+    importing: bool,
+    /// An account has all of them. `main` takes this, and puts the file away.
+    pub local_done: bool,
     /// The collection is on its way from the server.
     pub loading: bool,
     /// The server has said what the collection is. Until it has, one without cans isn't known
@@ -1029,6 +1053,11 @@ pub struct Tracker {
     cans_known: bool,
     /// A new can is on its way to the server; taps wait for it.
     pub adding: bool,
+    /// The cans sent that the server hasn't answered for, one of a flavour at most, the one sent
+    /// last at the end.
+    unanswered: Vec<online::Unanswered>,
+    /// The selected can was just added. The app takes this, and opens its card.
+    pub fresh: bool,
     /// The first can added since the collection was last asked for, by its number: an answer
     /// already on its way then doesn't have it.
     added_since: Option<i64>,
@@ -1103,8 +1132,8 @@ impl Tracker {
             return;
         };
         let opened = open_database(&path(settings)).and_then(|connection| {
-            let key = roll_key(&connection)?;
-            let cans = read_collection(&connection)?;
+            let key = roll_key(&connection).context(UNREADABLE)?;
+            let cans = read_collection(&connection).context(UNREADABLE)?;
             Ok((connection, key, cans))
         });
         match opened {
@@ -1114,7 +1143,7 @@ impl Tracker {
                 self.db = Some(connection);
                 self.load_error = None;
             }
-            Err(error) => self.load_error = Some(format!("{error:#}")),
+            Err(error) => self.load_error = Some(file_words::sentence(&error)),
         }
     }
 
@@ -1131,7 +1160,7 @@ impl Tracker {
             None => match new_key() {
                 Ok(key) => *self.key.insert(key),
                 Err(error) => {
-                    self.notice = Some(Notice::Failed(format!("{error:#}")));
+                    self.notice = Some(Notice::Failed(file_words::sentence(&error)));
                     return;
                 }
             },
@@ -1149,7 +1178,7 @@ impl Tracker {
             Ok(Some(id)) => can.id = id,
             Ok(None) => {}
             Err(error) => {
-                self.notice = Some(Notice::Failed(format!("{error:#}")));
+                self.notice = Some(Notice::Failed(file_words::sentence(&error)));
                 return;
             }
         }
@@ -1271,18 +1300,30 @@ impl Tracker {
         Some(beat)
     }
 
-    /// The account is deleted, and the collection from before there were accounts was part of it:
-    /// the next one to sign in here doesn't get it. The file stays under another name.
-    pub fn put_local_away(&mut self, settings: &Path) {
+    /// The collection from before there were accounts was `moved` to one, or was part of one that
+    /// is `deleted`: the next one to sign in here doesn't get it. The file stays under another
+    /// name, with that word in it.
+    pub fn put_local_away(&mut self, settings: &Path, why: &str) {
         self.local.clear();
         let file = path(settings);
         if !file.exists() {
             return;
         }
         let now = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let away = file.with_file_name(format!("monster-deleted-{now}.sqlite"));
-        if let Err(error) = fs::rename(&file, away) {
-            tracing::warn!(target: "flexspeak::monster", "monster.sqlite couldn't be renamed: {error}");
+        let away = file.with_file_name(format!("monster-{why}-{now}.sqlite"));
+        // Renaming replaces a file that has the name already.
+        let renamed = if away.exists() {
+            Err(std::io::ErrorKind::AlreadyExists.into())
+        } else {
+            fs::rename(&file, &away)
+        };
+        match renamed {
+            Ok(()) => {
+                tracing::info!(target: "flexspeak::monster", why, "monster.sqlite was put away");
+            }
+            Err(error) => {
+                tracing::warn!(target: "flexspeak::monster", "monster.sqlite couldn't be renamed: {error}");
+            }
         }
     }
 

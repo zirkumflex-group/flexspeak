@@ -28,6 +28,14 @@ Local changes:
   one starts. `ConnectOptions::keep_trying` does the same for a first connect.
 - `StreamItem::CameFromChannel` names a client that comes into view from another channel, which
   the book events alone can't tell from one that connects.
+- `StreamItem::SentAway` has the message a kick or ban came with and how long a ban lasts,
+  which the book events leave out.
+- Being away no longer counts as muted (`can_send_audio`): TeamSpeak lets you talk while you
+  are. A new message from someone who is away already reaches the book
+  (`follow_away_messages`); upstream keeps the old one.
+- Subscribing to every channel includes the one we are in, which the server doesn't mention
+  (`subscribe_own_channel`). Upstream, the channel we started in reads as not subscribed once
+  we have left it.
 - `Connection::remember_channel_password` keeps the password of the channel we are in for a
   reconnect, and moving elsewhere forgets it.
 - `Connection::get_server_address` and `get_server_silence`, and `ConnectOptions::on_socket`,
@@ -40,7 +48,8 @@ Local changes:
 - `src/audio/decoder.rs` calls the Opus decoder directly, so it can set the complexity that
   turns on neural concealment. The `audiopus-unstable` feature is gone with audiopus's decoder.
 - `Connection::send_audio` no longer warns about a whisper sent without the talk power for the
-  channel: it doesn't need any, and the warning came with every packet.
+  channel: it doesn't need any, and the warning came with every packet. "Sending audio while
+  muted" is a debug line: the packet that ends what was being said follows every mute.
 - Keep the stable upstream formatting options and allow five pre-existing Clippy
   lint categories only in this vendored crate; application lints remain strict.
 

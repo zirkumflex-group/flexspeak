@@ -1,6 +1,6 @@
 """Builds the switched-off voice glyphs in apps/desktop/src/ui/icons.rs from geometry: each glyph is sampled
 as polylines, and every point closer to its mark than CLEAR is dropped, so the gap is even all
-round. Run it from anywhere; it rewrites the five icon bodies in place:
+round. Run it from anywhere; it rewrites the six icon bodies in place:
 
     python scripts/voice-glyphs.py
 """
@@ -110,6 +110,12 @@ MIC_X = 10.5
 CX, CY, H = 18.75, 17.25, 2.75
 CROSS = [((CX - H, CY - H), (CX + H, CY + H)), ((CX + H, CY - H), (CX - H, CY + H))]
 
+def headphones_deactivated():
+    """The cross takes the place of the right cup, of which too little would be left beside it."""
+    left, band, _ = headphones()
+    return cut([[(x - 0.75, y) for x, y in part] for part in (left, band)], CROSS, CLEAR - 0.3)
+
+
 def headphones_off():
     """Only the band is cut around the strike: the strike ends across the right cup, and a
     cup cut there falls apart into hooks, so both cups stay whole and it simply crosses."""
@@ -122,6 +128,7 @@ result = {
     "HEADPHONE_OFF_GLYPH": svg_paths(headphones_off()),
     "STRIKE": mark_svg(STRIKE),
     "MIC_DEACTIVATED_GLYPH": svg_paths(cut(mic(MIC_X), CROSS, CLEAR - 0.3)),
+    "HEADPHONES_DEACTIVATED_GLYPH": svg_paths(headphones_deactivated()),
     "MIC_DEACTIVATED_CROSS": mark_svg(CROSS),
 }
 icons = pathlib.Path(__file__).resolve().parent.parent / "apps" / "desktop" / "src" / "ui" / "icons.rs"

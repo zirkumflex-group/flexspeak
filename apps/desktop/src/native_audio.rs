@@ -28,6 +28,9 @@ struct EchoStatsC {
 
 /// Owns one native processor, used only by the voice worker.
 pub struct Apm(NonNull<c_void>);
+// Safety: WebRTC itself makes a processor on one thread and runs it on others. It only wants one
+// call at a time, which having one owner and `&mut self` see to.
+unsafe impl Send for Apm {}
 impl Apm {
     /// The high pass, with echo cancellation and WebRTC's own suppressor (at a level) as asked.
     pub fn front(
@@ -107,6 +110,8 @@ impl Drop for Apm {
 }
 
 pub struct Vad(NonNull<c_void>);
+// Safety: a plain block of numbers that no thread has a claim on.
+unsafe impl Send for Vad {}
 impl Vad {
     pub fn new() -> Result<Self> {
         Ok(Self(

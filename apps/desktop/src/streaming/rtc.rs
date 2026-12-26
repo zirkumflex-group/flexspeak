@@ -17,6 +17,10 @@ pub enum Output {
     Failed(String),
 }
 
+/// How a watch fails that is told as it is. Whatever else goes wrong is for the log.
+pub const INTERRUPTED: &str = "The video connection was interrupted. Watch again to reconnect.";
+pub const NO_PICTURE: &str = "No picture arrived within half a minute. Try again.";
+
 pub struct Receiver {
     pub input: mpsc::Sender<Input>,
     pub output: mpsc::Receiver<Output>,
@@ -131,7 +135,6 @@ mod native {
         time::{Duration, Instant},
     };
 
-    const INTERRUPTED: &str = "The video connection was interrupted. Watch again to reconnect.";
     /// How long the connection may stay `Disconnected` before the watch ends.
     const RECONNECT_GRACE: Duration = Duration::from_secs(10);
     /// How long nobody sees a picture before its frames stop being decoded: long enough that a
@@ -170,7 +173,7 @@ mod native {
         protocol::offer(sdp)?;
         ensure!(
             sdp.lines().any(|line| line.starts_with("m=video ")),
-            "The publisher did not offer video"
+            "The streamer did not offer video"
         );
         let offer = SessionDescription::parse(sdp, SdpType::Offer)
             .map_err(|_| anyhow!("The video offer could not be parsed"))?;
@@ -396,7 +399,7 @@ mod native {
                             factory.set_video_decoding(false);
                             still.rest();
                         }
-                        ensure!(first_frame || started.elapsed() < Duration::from_secs(30), "No decoded video arrived within 30 seconds");
+                        ensure!(first_frame || started.elapsed() < Duration::from_secs(30), NO_PICTURE);
                         ensure!(disconnected.is_none_or(|at| at.elapsed() < RECONNECT_GRACE), INTERRUPTED);
                         if stats_request.is_none() {
                             stats_request = Some(Box::pin(tokio::time::timeout(Duration::from_secs(2), pc.get_stats())));

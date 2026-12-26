@@ -9,13 +9,13 @@ use super::UserVolumeTarget;
 use super::icons;
 use super::theme::{Theme, size, ty};
 use super::widgets::{
-    Range, Variant, button, choice_of_words, error_text, faint, field, flush_start, muted,
-    slider_with_home, with_figure,
+    Range, Variant, button, choice_of_words, error_text, faint, field, muted, slider_with_home,
+    title_with, with_figure,
 };
 use crate::client::Moderation;
 use crate::hub::SessionId;
 use crate::monster::{FLAVOURS, Flavour};
-use crate::{App, Message, ModerationDraft, Poke, ServerPasswordPrompt};
+use crate::{App, CutOff, Message, ModerationDraft, Poke, PokeDraft, ServerPasswordPrompt};
 
 /// Offers to copy a release that runs from Downloads or a disk image to where apps live.
 fn install(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, offer: &crate::install::Offer) {
@@ -41,14 +41,17 @@ fn install(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, offer: &crate::inst
                 .w_full()
                 .gap(size::GAP)
                 .center_y()
-                .child(flush_start(button(
-                    t,
-                    "never-install",
-                    "Don’t Ask Again",
-                    None,
-                    Variant::Ghost,
-                    (!s.installing).then_some(Message::DeclineInstall(true)),
-                )))
+                .child(
+                    Checkbox::new(s.install_remember)
+                        .label("Don't ask again")
+                        .disabled(s.installing)
+                        .on_toggle_tx(|s: &mut App, tx| {
+                            let remember = !s.install_remember;
+                            super::dispatch(s, tx, Message::InstallRemember(remember));
+                        })
+                        .build(k)
+                        .key("never-install"),
+                )
                 .child(el().grow(1.0))
                 .child(button(
                     t,
@@ -56,7 +59,7 @@ fn install(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, offer: &crate::inst
                     "Not Now",
                     None,
                     Variant::Secondary,
-                    (!s.installing).then_some(Message::DeclineInstall(false)),
+                    (!s.installing).then_some(Message::DeclineInstall(s.install_remember)),
                 ))
                 .child(
                     button(
@@ -87,8 +90,8 @@ fn install(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, offer: &crate::inst
         .build(k, layer);
 }
 
-/// Remember Password, for the server password prompt and the Add/Edit Server dialog. Shown only
-/// where `crate::secret` can seal passwords; `None` disables it.
+/// Remember Password, for the server password prompt, the Add/Edit Server dialog and setup. Shown
+/// only where `crate::secret` can seal passwords; `None` disables it.
 pub(super) fn remember_password(
     k: &Kit,
     on: bool,
@@ -96,7 +99,7 @@ pub(super) fn remember_password(
     key: &str,
 ) -> El {
     let mut remember = Checkbox::new(on)
-        .label("Remember Password")
+        .label("Remember password")
         .disabled(toggle.is_none());
     if let Some(toggle) = toggle {
         remember = remember.on_toggle_tx(move |s: &mut App, tx| {
@@ -106,7 +109,7 @@ pub(super) fn remember_password(
     remember
         .build(k)
         .key(key)
-        .help("Saved in the settings file, sealed so only your Windows account can read it.")
+        .help("Saved in the settings file, sealed so only your Windows account can read it")
 }
 
 /// Asks for a server's password after the server refused the one it was given.
@@ -162,41 +165,118 @@ fn server_password(
                 .default_button(),
             ),
     );
-    Dialog::new("server-password", format!("Connect to {}", prompt.title))
-        .open(true)
-        .fit()
-        .width(400.0)
-        .on_close(|s: &mut App| {
-            let task = s.update(Message::CancelPromptPassword);
-            drop(task);
-            s.sync_fields();
-        })
-        .child(body)
-        .build(k, layer);
+    Dialog::new(
+        "server-password",
+        title_with(&format!("Connect to {}", prompt.title)),
+    )
+    .open(true)
+    .fit()
+    .width(400.0)
+    .on_close(|s: &mut App| {
+        let task = s.update(Message::CancelPromptPassword);
+        drop(task);
+        s.sync_fields();
+    })
+    .child(body)
+    .build(k, layer);
 }
 
-/// The close button while connected: hide to the tray and stay, or leave every server and quit.
+/// Your streams, in the questions asked before leaving.
+fn your_streams(count: usize) -> &'static str {
+    if count > 1 {
+        "your streams"
+    } else {
+        "your stream"
+    }
+}
+
+/// What those questions say of files that wouldn't get through, a sentence for each direction.
+pub(super) fn files_on_their_way(cut: CutOff) -> impl Iterator<Item = String> {
+    [(cut.sending, "sent"), (cut.saving, "downloaded")]
+        .into_iter()
+        .filter_map(|(count, being)| match count {
+            0 => None,
+            1 => Some(format!("1 file is still being {being}.")),
+            count => Some(format!("{count} files are still being {being}.")),
+        })
+}
+
+/// What leaving does, a sentence to a line.
+fn sentences(t: &Theme, said: impl Iterator<Item = String>) -> El {
+    let line = |said| {
+        let words = text(said).font(ty::BODY).color(t.text).w_full();
+        words.wrap().wrap_anywhere()
+    };
+    col().w_full().gap(4.0).children(said.map(line))
+}
+
+/// What quitting takes you away from, for the question that is asked each time.
+fn leaving_everything(s: &App, cut: CutOff) -> (&'static str, String) {
+    let staying = s.sessions.iter().filter(|session| !session.stopping);
+    let (on, tried): (Vec<_>, Vec<_>) =
+        staying.partition(|session| session.connected || session.reconnecting);
+    if cut.streams > 0 {
+        let streams = your_streams(cut.streams);
+        (
+            "You're live",
+            format!("Quitting disconnects you and ends {streams}."),
+        )
+    } else if on.is_empty() {
+        // One that never got through is nothing you'd be disconnected from.
+        let which = match tried.as_slice() {
+            [server] => server.title().to_owned(),
+            servers => format!("{} servers", servers.len()),
+        };
+        (
+            "Still connecting",
+            format!("Quitting stops connecting to {which}."),
+        )
+    } else {
+        let which = match on.as_slice() {
+            [server] => server.title().to_owned(),
+            servers => format!("all {} servers", servers.len()),
+        };
+        (
+            "Still connected",
+            format!("Quitting disconnects you from {which}."),
+        )
+    }
+}
+
+/// Asked before quitting while files are on their way, or each time if the close button is set
+/// to: hide to the tray and stay, or leave every server and quit.
 fn close_prompt(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     use crate::settings::CloseButton;
-    let servers = s.sessions.len();
-    let detail = if servers == 1 {
-        "Quitting disconnects you from the server.".to_owned()
+    let cut = s.cut_off(None);
+    let each_time = s.close_button() == CloseButton::Ask && s.any_server();
+    let (title, leaving) = if each_time {
+        let (title, leaving) = leaving_everything(s, cut);
+        (title, Some(leaving))
     } else {
-        format!("Quitting disconnects you from all {servers} servers.")
+        let title = match (cut.sending > 0, cut.saving > 0) {
+            (true, false) => "Stop sending and quit?",
+            (false, true) => "Stop downloading and quit?",
+            (true, true) => "Stop the transfers and quit?",
+            // They got through while it asks.
+            (false, false) => "Quit Flexspeak?",
+        };
+        (title, None)
     };
+    let detail = || leaving.into_iter().chain(files_on_their_way(cut));
+    let remember = each_time.then(|| {
+        Checkbox::new(s.close_remember)
+            .label("Don't ask again")
+            .on_toggle_tx(|s: &mut App, tx| {
+                let remember = !s.close_remember;
+                super::dispatch(s, tx, Message::CloseRemember(remember));
+            })
+            .build(k)
+    });
     let mut actions = row()
         .w_full()
         .gap(size::GAP)
         .center_y()
-        .child(
-            Checkbox::new(s.close_remember)
-                .label("Don’t Ask Again")
-                .on_toggle_tx(|s: &mut App, tx| {
-                    let remember = !s.close_remember;
-                    super::dispatch(s, tx, Message::CloseRemember(remember));
-                })
-                .build(k),
-        )
+        .children(remember)
         .child(el().grow(1.0))
         .child(button(
             t,
@@ -240,9 +320,9 @@ fn close_prompt(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .px(16.0)
         .pb(16.0)
         .gap(14.0)
-        .child(text(detail).font(ty::BODY).color(t.text).w_full().wrap())
+        .children((each_time || cut.files()).then(|| sentences(t, detail())))
         .child(actions);
-    Dialog::new("close-prompt", "Still connected")
+    Dialog::new("close-prompt", title)
         .open(true)
         .fit()
         .width(440.0)
@@ -251,20 +331,23 @@ fn close_prompt(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-/// Disconnect while you share live: leaving ends the stream for everyone watching it.
+/// Disconnect while you share live or files are still being sent: leaving ends the one for
+/// everyone watching, and stops the others.
 fn disconnect_prompt(s: &App, id: SessionId, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+    let cut = s.cut_off(Some(id));
+    let streams = (cut.streams > 0).then(|| {
+        let watched = if cut.streams > 1 { "them" } else { "it" };
+        let streams = your_streams(cut.streams);
+        format!("Disconnecting ends {streams} for everyone watching {watched}.")
+    });
+    // Both may be over by now, while it still asks.
+    let detail = streams.into_iter().chain(files_on_their_way(cut));
     let body = col()
         .w_full()
         .px(16.0)
         .pb(16.0)
         .gap(14.0)
-        .child(
-            text("Disconnecting ends your stream for everyone watching it.")
-                .font(ty::BODY)
-                .color(t.text)
-                .w_full()
-                .wrap(),
-        )
+        .children(cut.any().then(|| sentences(t, detail)))
         .child(
             row()
                 .w_full()
@@ -290,12 +373,20 @@ fn disconnect_prompt(s: &App, id: SessionId, t: &Theme, k: &Kit, layer: &mut Vec
                     .default_button(),
                 ),
         );
-    let several = s.rail_sessions().count() > 1;
-    let title = match s.session(id).filter(|_| several) {
-        Some(session) => format!("Stop sharing and leave {}?", session.title()),
-        None => "Stop sharing and disconnect?".to_owned(),
+    let name = (s.session(id)).map_or("the server", crate::ServerSession::title);
+    let ending = if cut.streams > 0 {
+        Some("sharing")
+    } else {
+        cut.files().then_some("sending")
     };
-    Dialog::new("disconnect-prompt", title)
+    let title = match ending {
+        Some(ending) if s.rail_sessions().count() > 1 => {
+            format!("Stop {ending} and leave {name}?")
+        }
+        Some(ending) => format!("Stop {ending} and disconnect?"),
+        None => format!("Disconnect from {name}?"),
+    };
+    Dialog::new("disconnect-prompt", title_with(&title))
         .open(true)
         .fit()
         .width(420.0)
@@ -458,13 +549,13 @@ fn user_volume(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, target: &UserVo
     let even_out = s.even_out_voices.then(|| {
         let on = audio.even_out;
         Checkbox::new(on)
-            .label("Even Out With Everyone Else")
+            .label("Even out with everyone else")
             .on_toggle_tx(move |s: &mut App, tx| {
                 super::dispatch(s, tx, Message::UserEvenOut(!on));
             })
             .build(k)
             .key("user-even-out")
-            .help("Turn off for a music bot, so it stays as quiet as it was set.")
+            .help("Turn off for a music bot, so it stays as quiet as it was set")
     });
     let body = col()
         .w_full()
@@ -516,24 +607,23 @@ fn user_volume(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, target: &UserVo
                     .default_button(),
                 ),
         );
-    Dialog::new("user-volume-dialog", format!("Volume for {}", target.name))
-        .open(true)
-        .fit()
-        .width(380.0)
-        .on_close(|s: &mut App| {
-            let _ = s.update(Message::CloseUserVolume);
-            s.sync_fields();
-        })
-        .child(body)
-        .build(k, layer);
+    Dialog::new(
+        "user-volume-dialog",
+        title_with(&format!("Volume for {}", target.name)),
+    )
+    .open(true)
+    .fit()
+    .width(380.0)
+    .on_close(|s: &mut App| {
+        let _ = s.update(Message::CloseUserVolume);
+        s.sync_fields();
+    })
+    .child(body)
+    .build(k, layer);
 }
 
-fn poke(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, name: &str) {
-    let length = s
-        .server()
-        .poke
-        .as_ref()
-        .map_or(0, |draft| draft.message.chars().count());
+fn poke(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, draft: &PokeDraft) {
+    let length = draft.message.chars().count();
     let body = col()
         .w_full()
         .px(16.0)
@@ -573,7 +663,7 @@ fn poke(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, name: &str) {
                     .default_button(),
                 ),
         );
-    Dialog::new("poke", format!("Poke {name}"))
+    Dialog::new("poke", title_with(&format!("Poke {}", draft.names())))
         .open(true)
         .fit()
         .width(420.0)
@@ -583,6 +673,63 @@ fn poke(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, name: &str) {
         })
         .child(body)
         .build(k, layer);
+}
+
+/// Asks for the message to go away with on the server on screen.
+fn away(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, message: &str) {
+    let length = message.chars().count();
+    let body = col()
+        .w_full()
+        .px(16.0)
+        .pb(16.0)
+        .gap(12.0)
+        .child(field(
+            k,
+            &s.ui.away_message,
+            |s| &mut s.ui.away_message,
+            "Message (optional)",
+            Some(Message::AwayText),
+            Some(Message::SubmitAway),
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(size::GAP)
+                .center_y()
+                .child(faint(t, format!("{length} / {}", crate::AWAY_LENGTH)).grow(1.0))
+                .child(button(
+                    t,
+                    "cancel-away",
+                    "Cancel",
+                    None,
+                    Variant::Secondary,
+                    Some(Message::CancelAway),
+                ))
+                .child(
+                    button(
+                        t,
+                        "set-away",
+                        "Set Away",
+                        Some(&icons::MOON),
+                        Variant::Primary,
+                        Some(Message::SubmitAway),
+                    )
+                    .default_button(),
+                ),
+        );
+    Dialog::new(
+        "away",
+        title_with(&format!("Away on {}", s.server().title())),
+    )
+    .open(true)
+    .fit()
+    .width(420.0)
+    .on_close(|s: &mut App| {
+        let _ = s.update(Message::CancelAway);
+        s.sync_fields();
+    })
+    .child(body)
+    .build(k, layer);
 }
 
 /// How long a ban lasts unless you pick something else.
@@ -598,7 +745,10 @@ const BAN_LENGTHS: [(&str, Option<u64>); 5] = [
 
 /// Confirms a kick or ban and takes its reason. Return never sends it: this needs a real click.
 fn moderation(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, draft: &ModerationDraft) {
-    let who = s.people(&draft.ids);
+    let who = match draft.people.as_slice() {
+        [one] => one.name.clone(),
+        many => format!("{} people", many.len()),
+    };
     let (title, description, confirm) = match draft.action {
         Moderation::KickChannel => (
             format!("Kick {who} from the channel"),
@@ -610,20 +760,20 @@ fn moderation(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, draft: &Moderati
             "They're disconnected, and can reconnect right away.",
             "Kick",
         ),
-        Moderation::Ban(_) => (
+        Moderation::Ban(length) => (
             format!("Ban {who}"),
-            "They're disconnected, and can't return until the ban ends.",
+            if length.is_some() {
+                "They're disconnected, and can't return until the ban ends."
+            } else {
+                "They're disconnected, and can't come back."
+            },
             "Ban",
         ),
     };
     let mut body = col().w_full().px(16.0).pb(16.0).gap(12.0);
     // A dialog for several people names them, so nobody is kicked by surprise.
-    if draft.ids.len() > 1 {
-        let names: Vec<String> = draft
-            .ids
-            .iter()
-            .filter_map(|id| s.find_member(*id).map(|member| member.name.clone()))
-            .collect();
+    if draft.people.len() > 1 {
+        let names: Vec<_> = draft.people.iter().map(|one| one.name.as_str()).collect();
         body = body.child(muted(t, names.join(", ")).w_full());
     }
     body = body.child(field(
@@ -675,7 +825,7 @@ fn moderation(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, draft: &Moderati
                 Some(Message::SubmitModeration),
             )),
     );
-    Dialog::new("moderation", title)
+    Dialog::new("moderation", title_with(&title))
         .description(description)
         .open(true)
         .fit()
@@ -723,11 +873,10 @@ fn poked(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, poke: &Poke) {
                     .selectable(true)
             }),
     );
-    if s.server().pokes.len() > 1 {
-        body = body.child(faint(
-            t,
-            format!("{} more pokes waiting", s.server().pokes.len() - 1),
-        ));
+    match s.server().pokes.len().saturating_sub(1) {
+        0 => {}
+        1 => body = body.child(faint(t, "1 more poke waiting")),
+        more => body = body.child(faint(t, format!("{more} more pokes waiting"))),
     }
     // Reply opens the private chat with them, as a double-click on their row does: also with
     // someone the tree leaves out, such as a server query client.
@@ -761,7 +910,7 @@ fn poked(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, poke: &Poke) {
                 .default_button(),
             ),
     );
-    Dialog::new("poked", format!("{} poked you", poke.from))
+    Dialog::new("poked", title_with(&format!("{} poked you", poke.from)))
         .open(true)
         .fit()
         .width(420.0)
@@ -901,12 +1050,14 @@ pub fn build(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         && let Some(offer) = &s.install_offer
     {
         install(s, t, k, layer, offer);
-    } else if let Some(prompt) = &s.server_password_prompt {
+    } else if let Some(prompt) = s.server_password_prompts.front() {
         server_password(s, t, k, layer, prompt);
     } else if let Some(draft) = &s.server().moderation {
         moderation(s, t, k, layer, draft);
     } else if let Some(draft) = &s.server().poke {
-        poke(s, t, k, layer, &draft.name);
+        poke(s, t, k, layer, draft);
+    } else if let Some(message) = &s.server().away_draft {
+        away(s, t, k, layer, message);
     } else if let Some(poke) = s.server().pokes.first() {
         poked(s, t, k, layer, poke);
     } else if let Some(channel) = s.server().password_channel.and_then(|id| {
@@ -952,16 +1103,19 @@ pub fn build(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                     .default_button(),
                 ),
         );
-        Dialog::new("channel-password", format!("Join {}", channel.name))
-            .open(true)
-            .fit()
-            .width(400.0)
-            .on_close(|s: &mut App| {
-                let task = s.update(Message::CancelChannelPassword);
-                drop(task);
-                s.sync_fields();
-            })
-            .child(body)
-            .build(k, layer);
+        Dialog::new(
+            "channel-password",
+            title_with(&format!("Join {}", channel.title())),
+        )
+        .open(true)
+        .fit()
+        .width(400.0)
+        .on_close(|s: &mut App| {
+            let task = s.update(Message::CancelChannelPassword);
+            drop(task);
+            s.sync_fields();
+        })
+        .child(body)
+        .build(k, layer);
     }
 }

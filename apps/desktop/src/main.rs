@@ -5,6 +5,7 @@ mod audio;
 mod audio_processing;
 mod autostart;
 mod backend_api;
+mod batches;
 mod changelog;
 mod chat;
 mod chat_files;
@@ -16,7 +17,9 @@ mod command_flow;
 mod connection_charts;
 mod contacts;
 mod contacts_app;
+mod devices_app;
 mod diagnostics;
+mod file_words;
 mod folder_zip;
 mod hub;
 mod icon_downloads;
@@ -34,8 +37,10 @@ mod network;
 mod notify;
 mod omarchy;
 mod onboarding;
+mod onboarding_app;
 mod pacing;
 mod permissions;
+mod presence;
 mod profiler;
 #[cfg(windows)]
 mod push_to_talk;
@@ -58,6 +63,7 @@ mod sounds;
 mod stamp;
 mod streaming;
 mod system_appearance;
+mod teamspeak_app;
 mod themes;
 mod transmission;
 mod tray;
@@ -74,7 +80,7 @@ mod window_icon;
 mod window_place;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -99,13 +105,19 @@ const WHAT_IS_SENT: &str =
 /// How long a closed window's servers get to acknowledge the goodbye before the app quits
 /// regardless: each session waits up to 2 s for its server, after stopping its streams.
 const QUIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
+/// How often the window's place is saved while it changes, so a run that doesn't end as it
+/// should loses little of it.
+const WINDOW_PLACE_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long a connection waits for the channel it should go to to show up in the list.
 const RESUME_CHANNEL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// At most one system notification this often; the rest of a burst only flashes the taskbar.
 const TOAST_GAP: std::time::Duration = std::time::Duration::from_secs(10);
-/// Why system audio stayed off on a running share.
+/// Why a share goes without system audio.
 const NO_SYSTEM_AUDIO_DEVICE: &str =
-    "No output device was found to take it from. Your share carries on without sound.";
+    "There's no sound output to take it from. Your share goes on without sound.";
+/// How close together a share's end and a change of channel are one and the same: the server
+/// tells of both, in either order.
+const SHARE_ENDED_WITH: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long after an update's restart or a lost connection your shares may still go live again.
 /// Later you may be doing something else, and don't expect your screen to be seen.
 const RESHARE_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60);
@@ -226,14 +238,25 @@ fn last_step() {
     diagnostics::session_end();
 }
 
+/// Starts a connection, or the microphone test: [`client::start`].
+type StartClient =
+    fn(
+        client::Config,
+        bool,
+    ) -> anyhow::Result<(mpsc::Sender<client::Command>, mpsc::Receiver<client::Event>)>;
+
 struct App {
     onboarding: Option<onboarding::Step>,
     onboarding_error: Option<String>,
+    /// What setup holds beside the fields of its steps, while it is open.
+    setup: onboarding_app::Setup,
     permissions: permissions::Permissions,
     saved: Option<settings::Settings>,
     shortcuts: Option<shortcuts::Shortcuts>,
     /// The shortcuts another app holds, named on their rows in Settings.
     taken_shortcuts: Vec<shortcuts::Binding>,
+    /// A card says that nobody hears you, as push-to-talk has no key.
+    unheard: bool,
     keybinds: shortcuts::Keybinds,
     keybind_draft: shortcuts::Keybinds,
     /// Settings > Whisper as saved; changes apply and save straight away.
@@ -242,20 +265,27 @@ struct App {
     whisper_shared: Arc<whisper::Shared>,
     whisper_editor: Option<whisper_app::Editor>,
     whisper_import: Option<whisper_app::Import>,
+    /// TeamSpeak's lists are being read, for the import.
+    whisper_reading: bool,
     whispering: Option<whisper_app::Whispering>,
     last_whisper: Option<whisper_app::Whisperer>,
     /// The shortcut being recorded, if Change was pressed.
     key_capture: Option<KeyCapture>,
-    /// TeamSpeak 6's settings file, if setup found one to offer.
-    ts6_path: Option<PathBuf>,
-    /// What was read from it, once the user chose to.
-    ts6: Option<ts6_import::Imported>,
+    /// The keys the system was last asked to listen for; tests ask for none.
+    #[cfg(test)]
+    shortcuts_given: shortcuts::Keybinds,
+    /// Setup's import from the TeamSpeak on this computer, and the one in Settings.
+    teamspeak: teamspeak_app::State,
     shortcut_error: Option<String>,
     settings_path: Option<PathBuf>,
     /// Writes the settings on a thread of its own. Without one, as in tests, saving waits.
     settings_writer: Option<Arc<settings_writer::Writer>>,
     /// The last settings didn't reach the disk, and an alert says so until some do.
     settings_unwritten: bool,
+    /// What is wrong with the settings file, while it couldn't be read: nothing is saved then.
+    settings_damaged: Option<String>,
+    /// The same of a file somebody edited while the app runs, which goes on with what it has.
+    settings_edit_problem: Option<String>,
     alerts: Alerts,
     settings_message: Option<String>,
     hub: Arc<hub::AudioHub>,
@@ -264,8 +294,7 @@ struct App {
     transmission: transmission::Settings,
     ptt: Arc<AtomicBool>,
     channel_health_visible: Arc<AtomicBool>,
-    subscribe_all: Arc<AtomicBool>,
-    /// Settings > Server > Hide system clients, as the connections read it. Saved straight
+    /// Settings > Appearance > Hide system clients, as the connections read it. Saved straight
     /// away when changed.
     hide_system_clients: Arc<AtomicBool>,
     /// How tall the sidebar's log stands and whether it is folded; saved when a resize ends or
@@ -277,7 +306,7 @@ struct App {
     /// Saved straight to settings when changed.
     appearance: settings::Appearance,
     user_audio: BTreeMap<String, settings::UserAudio>,
-    /// Settings > Audio > Even out voices. Saved straight away when changed.
+    /// Settings > Sound > Even out voices. Saved straight away when changed.
     even_out_voices: bool,
     /// Settings > Streaming > Even out streams. Saved straight away when changed; the voice
     /// tick reads it from the stream surfaces.
@@ -306,6 +335,8 @@ struct App {
     sound_cues: bool,
     sounds: sounds::Settings,
     share_defaults: streaming::publishing::ShareDefaults,
+    /// The output picked last to take a share's sound from, where it isn't the system's default.
+    share_output: Option<audio::DeviceChoice>,
     /// Settings > Streaming, applied when a share starts.
     stream_options: settings::Streaming,
     /// The streams' layout and details toggle, saved straight away and shared by every server.
@@ -316,8 +347,8 @@ struct App {
     chat_store: Option<chat_store::Store>,
     /// It couldn't be opened or written; it is left alone until the app restarts.
     chat_store_failed: bool,
-    /// TeamSpeak's sounds, from its install on this computer if there is one.
-    sound_bank: sounds::Bank,
+    /// TeamSpeak's sounds, once they have been looked for (`Message::FindSounds`).
+    sound_bank: Arc<sounds::Bank>,
     /// The sound volume moved and hasn't been saved yet.
     sounds_unsaved: bool,
     /// The playback volume, threshold or release delay moved and hasn't been saved yet.
@@ -330,11 +361,16 @@ struct App {
     #[cfg(test)]
     shown_toasts: Vec<String>,
     #[cfg(test)]
+    toast_bodies: Vec<String>,
+    #[cfg(test)]
     toast_links: Vec<String>,
     /// When the last system notification went out, so a burst shows one.
     last_toast: Option<Instant>,
     /// What a click on one of them leads to.
     notice_links: notify::Links,
+    /// Servers, by address, that a notification says you aren't on, until they are back or you
+    /// have looked.
+    losses_told: BTreeSet<String>,
     /// Messages for you since the window was last in front.
     missed: Vec<Missed>,
     /// A notification says who wrote to you while the window is out of sight.
@@ -364,12 +400,17 @@ struct App {
     devices: audio::Devices,
     /// Reads the device list again; tests swap in a fixed one.
     list_devices: fn() -> anyhow::Result<audio::Devices>,
+    /// What is wrong with the devices, as the servers last told.
+    device_trouble: Option<hub::Trouble>,
+    /// Starts a connection or the microphone test; a stand-in in tests.
+    start_client: StartClient,
     /// Whether a window can be captured now; a stand-in in tests.
     window_state: fn(u64) -> streaming::WindowState,
     /// The monitor at a screen's place in the list; a stand-in in tests.
     monitor: fn(u64) -> Option<String>,
     /// Whether the system lets the screen be recorded; a stand-in in tests.
     screen_allowed: fn() -> bool,
+    /// The devices chosen in Settings; `None` for the system's default.
     input: Option<audio::DeviceChoice>,
     output: Option<audio::DeviceChoice>,
     /// Saved servers. Adding, editing or removing one saves the list straight away.
@@ -379,18 +420,13 @@ struct App {
     server_icons: server_icons::Icons,
     /// How often a picture was asked for, to tell one choice from the next.
     icon_picks: u64,
-    /// The one chosen on setup's Server step: for which saved server, or `None` for one that is
-    /// new, and which identity.
-    setup_identity: Option<(Option<String>, String)>,
-    /// The one TeamSpeak uses where no other is chosen, after an import in setup: for the
-    /// servers setup adds.
-    setup_usual: Option<String>,
     /// Server passwords by address, kept until the app quits and never saved.
     server_passwords: HashMap<String, String>,
     /// The Add or Edit Server dialog, while it is open.
     server_editor: Option<ServerEditor>,
-    /// Asks for a server's password after the server refused the one it was given.
-    server_password_prompt: Option<ServerPasswordPrompt>,
+    /// Servers that refused the password they were given, in that order: the dialog asks for the
+    /// first one's, and goes on to the next once that is answered.
+    server_password_prompts: VecDeque<ServerPasswordPrompt>,
     loopback: bool,
     closing: bool,
     level: f32,
@@ -398,10 +434,13 @@ struct App {
     install_offer: Option<install::Offer>,
     /// The install dialog shows at launch until answered.
     install_prompt: bool,
-    /// Don't Ask Again was chosen, kept for the first save while setup hasn't saved yet.
+    /// Its "Don't ask again" is ticked.
+    install_remember: bool,
+    /// It was turned down with that tick, kept for the first save while setup hasn't saved yet.
     never_install: bool,
     installing: bool,
-    /// The close button asked whether to hide or quit; `close_remember` is its Don't Ask Again.
+    /// The close button asked whether to hide or quit; `close_remember` is its "Don't ask
+    /// again".
     close_prompt: bool,
     close_remember: bool,
     /// Disconnect asked first, because you were sharing live.
@@ -413,6 +452,8 @@ struct App {
     window_hidden: bool,
     /// The window's last known place, kept from before it hid, for saving at quit.
     window_place: Option<settings::WindowPlace>,
+    /// When its place was last looked at to be saved.
+    window_place_checked: Instant,
     /// Start with Windows, as the Run entry says.
     autostart: autostart::Autostart,
     /// Setup was opened from Settings over a saved profile, so it can be cancelled.
@@ -425,6 +466,8 @@ struct App {
     monster: monster::Tracker,
     /// The switches under the Monster page's caffeine chart.
     caffeine: settings::Caffeine,
+    /// The one among them that tells your channel about a card you opened.
+    announce_cards: bool,
     /// Your weight in kg, if given under the chart: your own half-life goes by it.
     caffeine_weight: Option<u32>,
     /// When the people around you drank their recent cans, for the level beside their names.
@@ -551,6 +594,8 @@ struct ServerSession {
     rewatch_until: Option<Instant>,
     /// How long after that first list they may still come back.
     rewatch_wait: std::time::Duration,
+    /// Who left your channel while you watched them, until you are told or they are back.
+    departures: Vec<Departure>,
     /// Streams of people you auto-watch whose watch failed, by stream, to be tried again.
     watch_retries: HashMap<String, WatchRetry>,
     /// The channel you asked to join, to tell that apart from being moved.
@@ -562,8 +607,11 @@ struct ServerSession {
     id: hub::SessionId,
     /// The name it's saved under, if it has one.
     name: String,
-    /// The nickname you connected with.
+    /// The name you go by there, as last asked for: the one you connected with, or chose since.
+    /// The tree has the one you got.
     nickname: String,
+    /// Your message while you are away there, which can be empty; `None` while you are there.
+    away: Option<String>,
     address: String,
     password: String,
     session: Option<mpsc::Sender<client::Command>>,
@@ -575,6 +623,11 @@ struct ServerSession {
     controls_pending: bool,
     status: String,
     detail: String,
+    /// The devices every server shares, as this one's connection last told of them.
+    devices: hub::Devices,
+    /// Your microphone came on here with a device missing: once that is there people hear you,
+    /// which is still to be said.
+    mic_notice_due: bool,
     sent: u64,
     received: u64,
     state: client::Snapshot,
@@ -583,6 +636,9 @@ struct ServerSession {
     /// (`ui::sections`).
     open_sections: HashSet<u64>,
     closed_sections: HashSet<u64>,
+    /// See every channel's people here, or only your own channel's, as the connection reads it.
+    /// Kept for the server with what its tree folds away.
+    subscribe_all: Arc<AtomicBool>,
     /// Who people are by their roles, on a server Flexspeak knows.
     role_icons: role_icons::RoleIcons,
     /// What the server called itself last time, until it says so again.
@@ -591,10 +647,14 @@ struct ServerSession {
     selected_members: BTreeSet<u16>,
     /// The poke being written.
     poke: Option<PokeDraft>,
+    /// The message to go away with, being written.
+    away_draft: Option<String>,
     /// The kick or ban awaiting confirmation.
     moderation: Option<ModerationDraft>,
     /// The group ticks in the open member menu, shown until the server confirms them.
     group_edit: Option<GroupEditDraft>,
+    /// The server was asked for its groups and doesn't show them all.
+    groups_hidden: bool,
     /// Pokes received and not yet read, oldest first.
     pokes: Vec<Poke>,
     /// Pokes that arrived while another server was active, for the marker on the rail.
@@ -635,6 +695,9 @@ struct ServerSession {
     client_usage: BTreeMap<u16, Result<usage::ServerUsage, &'static str>>,
     /// What the server said about each person whose Stats page was opened, and when it said it.
     member_stats: BTreeMap<u16, (Instant, client::MemberStats)>,
+    /// The description of the channel About Channel was last opened for, as it is read; `None`
+    /// until the server has answered.
+    description: Option<(u64, client::Description)>,
     /// Each sampled peer's health as their globe shows it.
     client_health: BTreeMap<u16, usage::SteadyHealth>,
     /// Your own health as the footer shows it.
@@ -663,6 +726,40 @@ struct ServerSession {
     resume_until: Option<Instant>,
     /// What you shared here before an update's restart, until it is live again or given up on.
     reshare: Option<Reshare>,
+    /// How you last came to be in another channel here, and when.
+    changed_channel: Option<(ShareEnd, Instant)>,
+    /// Shares that ended without you stopping them, for the card that offers them again.
+    ended_shares: Option<EndedShares>,
+}
+
+/// What ended a share that you didn't stop and that can go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShareEnd {
+    /// You went to another channel. Streams stay with the one they started in.
+    ChangedChannels,
+    Moved,
+    Kicked,
+    ByServer,
+}
+
+/// Shares that ended without you stopping them. You are told on a card, which offers to share
+/// the same again and stays until you answer it or share something.
+#[derive(Debug, Clone)]
+struct EndedShares {
+    by: ShareEnd,
+    at: Instant,
+    /// What each of them was called.
+    names: Vec<String>,
+    /// How to share them again. One that a Mac's own picker chose is missing here, as that asks
+    /// anew each time.
+    shares: Vec<resume::Share>,
+}
+
+impl EndedShares {
+    /// Whether the share dialog has to ask what to share, as not all of them can be found again.
+    fn asks(&self) -> bool {
+        self.names.len() > self.shares.len()
+    }
 }
 
 /// How the microphone and the sound were on a server before an update's restart.
@@ -686,6 +783,8 @@ impl MicBack {
 enum Interruption {
     Update,
     LostConnection,
+    /// A change of channel, or the server. You asked for them again yourself.
+    Ended,
 }
 
 impl Interruption {
@@ -694,13 +793,15 @@ impl Interruption {
         match self {
             Self::Update => "before the update",
             Self::LostConnection => "before the connection dropped",
+            Self::Ended => "before",
         }
     }
 }
 
-/// Shares to take up again after an update's restart or a lost connection, once back in the
-/// channel they ran in. Starting or stopping a share by hand, leaving the channel and switching
-/// the setting off all end it: from then on only you put something on air.
+/// Shares to take up again: after an update's restart or a lost connection, once back in the
+/// channel they ran in, or where you are when you press Share Again. Starting or stopping a share
+/// by hand, leaving the channel and switching the setting off all end it: from then on only you
+/// put something on air.
 #[derive(Debug)]
 struct Reshare {
     after: Interruption,
@@ -798,13 +899,17 @@ impl ServerSession {
             rewatch: Vec::new(),
             rewatch_until: None,
             rewatch_wait: REWATCH_WAIT,
+            departures: Vec::new(),
             shown: 0,
             watch_retries: HashMap::new(),
             resume_until: None,
             reshare: None,
+            changed_channel: None,
+            ended_shares: None,
             id,
             name,
             nickname: String::new(),
+            away: None,
             address,
             password,
             session: None,
@@ -816,18 +921,23 @@ impl ServerSession {
             controls_pending: false,
             status: "Ready to connect".into(),
             detail: String::new(),
+            devices: hub::Devices::default(),
+            mic_notice_due: false,
             sent: 0,
             received: 0,
             state: client::Snapshot::default(),
             collapsed_channels: HashSet::new(),
             open_sections: HashSet::new(),
             closed_sections: HashSet::new(),
+            subscribe_all: Arc::new(AtomicBool::new(true)),
             role_icons: role_icons::RoleIcons::default(),
             known_as: String::new(),
             selected_members: BTreeSet::new(),
             poke: None,
+            away_draft: None,
             moderation: None,
             group_edit: None,
+            groups_hidden: false,
             pokes: Vec::new(),
             unseen_pokes: 0,
             unseen_mentions: 0,
@@ -845,6 +955,7 @@ impl ServerSession {
             unboxed: BTreeMap::new(),
             client_usage: BTreeMap::new(),
             member_stats: BTreeMap::new(),
+            description: None,
             client_health: BTreeMap::new(),
             connection_health: usage::SteadyHealth::default(),
             limited: false,
@@ -882,15 +993,35 @@ impl ServerSession {
         settings::also_called(&self.name, &self.state.server)
     }
 
+    /// Whether you see every channel's people here, not only your own channel's.
+    fn sees_everyone(&self) -> bool {
+        self.subscribe_all.load(Ordering::Relaxed)
+    }
+
     /// What the channel tree shows. Not `everyone` while you see only your own channel's people.
     fn tree(&self, everyone: bool) -> ui::sections::Tree {
-        let channels = &self.state.channels;
-        let current = self.state.current.as_ref().map(|channel| channel.id);
         let set = ui::sections::Set {
             folded: &self.collapsed_channels,
             open: &self.open_sections,
             closed: &self.closed_sections,
         };
+        self.lay_out(set, everyone)
+    }
+
+    /// The channel tree with nothing folded, closed or left out, for a list of all channels.
+    fn whole_tree(&self) -> ui::sections::Tree {
+        let none = HashSet::new();
+        let set = ui::sections::Set {
+            folded: &none,
+            open: &none,
+            closed: &none,
+        };
+        self.lay_out(set, false)
+    }
+
+    fn lay_out(&self, set: ui::sections::Set, everyone: bool) -> ui::sections::Tree {
+        let channels = &self.state.channels;
+        let current = self.state.current.as_ref().map(|channel| channel.id);
         if lyl::is(&self.state) {
             let standing = self.role_icons.standing;
             return ui::lyl::tree(channels, current, set, everyone, standing);
@@ -918,6 +1049,7 @@ impl ServerSession {
             .map(|watch| Again::Stream(watch.stream.id.clone()))
             .collect();
         self.expect(again, REWATCH_WAIT);
+        self.departures.clear();
         self.streaming.leave(|watch| !watch.comeback.by_hand);
         self.streaming.clear_picture();
     }
@@ -946,7 +1078,94 @@ impl ServerSession {
             );
         }
         self.expect(watched, REWATCH_WAIT_LOST);
+        self.departures.clear();
         self.streaming.leave(|_| true);
+    }
+
+    /// Notes whoever you watch that your channel no longer has in its `next` state. Their app may
+    /// only be starting again, as everybody's does for an update: their streams open again if
+    /// they are back soon, as they do after a lost connection of your own.
+    fn note_departures(&mut self, next: &client::Snapshot, now: Instant) {
+        let next = next.current_members();
+        let gone: Vec<_> = self
+            .state
+            .current_members()
+            .iter()
+            .filter(|member| {
+                let mut watches = self.streaming.watches();
+                watches.any(|watch| watch.stream.publisher == member.id)
+            })
+            .filter(|member| {
+                let mut there = next.iter();
+                !there.any(|other| other.id == member.id && other.uid == member.uid)
+            })
+            .filter(|member| !member.uid.is_empty())
+            .map(|member| Departure {
+                uid: member.uid.clone(),
+                name: member.name.clone(),
+                tell: now + BACK_SOON,
+            })
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        tracing::info!(
+            target: "flexspeak::stream",
+            session = self.id.0,
+            people = gone.len(),
+            "watched and left the channel; to be watched again if they are back soon"
+        );
+        let again = gone.iter().map(|gone| Again::Person(gone.uid.clone()));
+        self.expect(again.collect(), REWATCH_WAIT_LOST);
+        // You are here, so the wait starts now rather than with the next list of streams.
+        self.rewatch_until = Some(now + self.rewatch_wait);
+        self.departures
+            .retain(|old| gone.iter().all(|new| new.uid != old.uid));
+        self.departures.extend(gone);
+    }
+
+    /// The names of those who left while you watched them and aren't back by now.
+    fn gone_for_good(&mut self, now: Instant) -> Vec<String> {
+        let members = self.state.current_members();
+        let back = |uid: &str| members.iter().any(|member| member.uid == uid);
+        let due = self.departures.extract_if(.., |gone| now >= gone.tell);
+        let gone = due.filter(|gone| !back(&gone.uid));
+        gone.map(|gone| gone.name).collect()
+    }
+
+    /// The people whose streams you watch here or still wait for, by identity, for after an
+    /// update's restart. Not who let you in by hand: they would be asked again.
+    fn watched_people(&self, now: Instant) -> Vec<String> {
+        let person = |publisher: u16| {
+            let mut members = self.state.channels.iter().flat_map(|c| &c.members);
+            let member = members.find(|member| member.id == publisher);
+            member.map(|member| member.uid.clone())
+        };
+        let watches = self.streaming.watches();
+        let mut people: Vec<String> = watches
+            .filter(|watch| !watch.comeback.by_hand)
+            .filter_map(|watch| person(watch.stream.publisher))
+            .collect();
+        if !self.rewatch_over(now) {
+            people.extend(self.rewatch.iter().filter_map(|again| match again {
+                Again::Person(uid) => Some(uid.clone()),
+                Again::Stream(id) => {
+                    let mut catalog = self.streaming.catalog.iter();
+                    let stream = catalog.find(|stream| stream.id == *id);
+                    stream.and_then(|stream| person(stream.publisher))
+                }
+            }));
+        }
+        people.retain(|uid| !uid.is_empty());
+        people.sort();
+        people.dedup();
+        people
+    }
+
+    /// Once the update is in: watches them again as soon as they are live here.
+    fn watch_people_again(&mut self, people: &[String]) {
+        let people = people.iter().cloned().map(Again::Person);
+        self.expect(people.collect(), REWATCH_WAIT_LOST);
     }
 
     /// Adds to what is watched again, each thing once, and how long it is waited for at least.
@@ -1031,6 +1250,33 @@ impl ServerSession {
             .filter(|wait| !wait.is_zero())
     }
 
+    /// Lets go of the people who aren't in the tree any more: picked, or what an open dialog is
+    /// about. A dialog left with nobody closes.
+    fn drop_absent(&mut self) {
+        let state = &self.state;
+        let members = state.channels.iter().flat_map(|channel| &channel.members);
+        let there: BTreeSet<u16> = members.map(|member| member.id).collect();
+        self.selected_members.retain(|id| there.contains(id));
+        let here = |people: &mut Vec<Person>| {
+            people.retain(|person| person.is_in(state));
+            !people.is_empty()
+        };
+        self.poke.take_if(|draft| !here(&mut draft.people));
+        self.moderation.take_if(|draft| !here(&mut draft.people));
+        self.group_edit.take_if(|draft| !here(&mut draft.people));
+    }
+
+    /// Closes whatever is about people and channels of a connection that is gone. The next one
+    /// gives its client numbers out afresh.
+    fn drop_people(&mut self) {
+        self.selected_members.clear();
+        self.poke = None;
+        self.moderation = None;
+        self.group_edit = None;
+        self.expected_channel = None;
+        self.password_error = None;
+    }
+
     /// Goes to `channel` once connected.
     fn join_on_connect(&mut self, channel: u64) {
         self.resume = Some(resume::Server {
@@ -1044,6 +1290,9 @@ impl ServerSession {
         self.client_history = ConnectionHistory::new();
     }
 
+    /// Whether the server can be asked to let you into this channel, one that was full the last
+    /// time included. The tree greys that one (`can_request_join_channel`), but dropping yourself
+    /// on it or picking it in a list still gets the server's answer.
     fn can_request_join(&self, loopback: bool, id: u64) -> bool {
         self.connected
             && !loopback
@@ -1054,8 +1303,39 @@ impl ServerSession {
                 .as_ref()
                 .is_none_or(|current| current.id != id)
             && self.state.channels.iter().any(|channel| {
-                channel.id == id && channel.join_access.can_request() && channel.spacer().is_none()
+                channel.id == id && channel.join_access.open_to_you() && channel.spacer().is_none()
             })
+    }
+
+    /// Why this channel can't be joined, where there is something to say about that: that you are
+    /// in it, or not connected, speaks for itself.
+    fn join_refusal(&self, id: u64) -> Option<&'static str> {
+        let current = self.state.current.as_ref().map(|current| current.id);
+        if !self.connected || self.stopping || current == Some(id) {
+            return None;
+        }
+        match self.state.channels.iter().find(|channel| channel.id == id) {
+            Some(channel) => channel.join_access.refusal(),
+            None => Some(client::NO_CHANNEL),
+        }
+    }
+
+    /// Keeps how you came to be in another channel, for the card about what you shared before.
+    /// The server may have ended that a moment earlier, for the same reason.
+    fn noted_channel_change(&mut self, kind: client::ActivityKind, now: Instant) {
+        let how = match kind {
+            client::ActivityKind::Switched => ShareEnd::ChangedChannels,
+            client::ActivityKind::Moved => ShareEnd::Moved,
+            client::ActivityKind::KickedFromChannel => ShareEnd::Kicked,
+            _ => return,
+        };
+        self.changed_channel = Some((how, now));
+        if let Some(ended) = &mut self.ended_shares
+            && ended.by == ShareEnd::ByServer
+            && now.saturating_duration_since(ended.at) < SHARE_ENDED_WITH
+        {
+            ended.by = how;
+        }
     }
 
     /// Connected to a TeamSpeak 6 server and in `channel`, where a share can go live.
@@ -1066,8 +1346,8 @@ impl ServerSession {
             && self.state.current.as_ref().map(|current| current.id) == Some(channel)
     }
 
-    /// `can_request_join` for a channel of this server already in hand, as the tree has for
-    /// every row: the same answer without looking the channel up again.
+    /// Whether joining a channel of this server is offered where the channel shows. Not once it
+    /// turned you away as full.
     fn can_request_join_channel(&self, loopback: bool, channel: &client::Channel) -> bool {
         self.connected
             && !loopback
@@ -1083,7 +1363,20 @@ impl ServerSession {
 
     /// Whether what you say goes to this server, as soon as you say it or hold the key.
     fn hears_you(&self) -> bool {
-        self.connected && !self.stopping && !self.muted && !self.deafened && !self.state.silenced
+        self.connected
+            && !self.stopping
+            && !self.muted
+            && !self.deafened
+            && !self.state.silenced
+            && self.voiceless().is_none()
+    }
+
+    /// Why no server can hear you, when that is for want of a device: a microphone, or anything
+    /// to play through, without which nothing you say goes out either.
+    fn voiceless(&self) -> Option<&str> {
+        let missing = self.devices.ends != hub::Ends::default();
+        let trouble = self.devices.trouble.as_ref().filter(|_| missing)?;
+        Some(&trouble.what)
     }
 
     /// Whether the microphone and sound can be switched: while connected, and while a dropped
@@ -1092,9 +1385,56 @@ impl ServerSession {
         (self.connected || self.reconnecting) && !self.stopping
     }
 
+    /// Whether the connection dropped and is on its way back.
+    fn coming_back(&self) -> bool {
+        self.reconnecting && !self.connected
+    }
+
+    /// Whether it keeps trying to get a connection, one that dropped or one made at sign-in:
+    /// then you can have it tried now.
+    fn keeps_trying(&self) -> bool {
+        self.outage.is_some() && !self.connected && !self.stopping
+    }
+
+    /// How far a connection that isn't up has got, in a word or two.
+    fn progress(&self) -> &'static str {
+        // Connected and in no channel: the server has taken you off, and hangs up next.
+        let removed = self.connected && !self.state.channels.is_empty();
+        if self.stopping || removed {
+            "Disconnecting"
+        } else if !self.reconnecting {
+            "Connecting"
+        } else if self.retry_in(Instant::now()).is_some() {
+            "Connection lost"
+        } else {
+            "Reconnecting"
+        }
+    }
+
     /// Your microphone is on here, but the channel you are in doesn't let you talk.
     fn blocks_you(&self) -> bool {
-        self.connected && !self.muted && !self.deafened && self.state.silenced
+        (self.connected || self.reconnecting)
+            && !self.muted
+            && !self.deafened
+            && self.state.silenced
+    }
+
+    /// Whether your microphone is on here, as its button shows it: you are heard, or will be as
+    /// soon as the connection is back.
+    fn microphone_on(&self) -> bool {
+        let returning = self.coming_back() && !self.stopping;
+        self.hears_you() || (returning && !self.muted && !self.deafened && !self.state.silenced)
+    }
+
+    /// Whether this is the server with that ID, as TeamSpeak 3 or 6 has it. No server has none.
+    fn has_uid(&self, uid: &str) -> bool {
+        let state = &self.state;
+        !uid.is_empty() && [state.server_uid.as_str(), &state.server_uid6].contains(&uid)
+    }
+
+    /// Your microphone is on here, but a device is missing that your voice needs.
+    fn lacks_devices(&self) -> bool {
+        self.connected && !self.muted && !self.deafened && self.voiceless().is_some()
     }
 
     fn own_id(&self) -> Option<u16> {
@@ -1123,6 +1463,15 @@ impl ServerSession {
     }
 }
 
+/// Why nobody would ever hear you in push-to-talk mode with these keys.
+fn push_to_talk_trouble(keys: &shortcuts::Keybinds) -> Option<&'static str> {
+    if !shortcuts::supported() {
+        return Some("Push-to-talk needs a global shortcut, which native Wayland doesn't allow.");
+    }
+    let unset = keys.push_to_talk.trim().is_empty();
+    unset.then_some("Push-to-talk has no key.")
+}
+
 /// Names as a sentence lists them: “A”, “A and B”, “A, B and C”.
 fn listed(names: &[&str]) -> String {
     match names {
@@ -1132,29 +1481,74 @@ fn listed(names: &[&str]) -> String {
     }
 }
 
-/// A poke being written to one client.
+/// Somebody an open dialog is about. A server that restarts gives its client numbers out
+/// afresh, so by the time you press the button the number alone could be somebody else's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Person {
+    id: u16,
+    /// Empty if the server hadn't said when the dialog opened.
+    uid: String,
+    name: String,
+}
+
+impl Person {
+    fn of(member: &client::Member) -> Self {
+        Self {
+            id: member.id,
+            uid: member.uid.clone(),
+            name: member.name.clone(),
+        }
+    }
+
+    /// Whether they are still there, under that number.
+    fn is_in(&self, state: &client::Snapshot) -> bool {
+        let mut members = state.channels.iter().flat_map(|channel| &channel.members);
+        members
+            .any(|member| member.id == self.id && (self.uid.is_empty() || member.uid == self.uid))
+    }
+}
+
+/// A poke being written to one or several people.
 #[derive(Debug, Clone, Default)]
 struct PokeDraft {
-    id: u16,
-    name: String,
+    people: Vec<Person>,
     message: String,
 }
+
+impl PokeDraft {
+    /// Whom it goes to, as the dialog's title says it.
+    fn names(&self) -> String {
+        let names: Vec<_> = (self.people.iter())
+            .map(|person| person.name.as_str())
+            .collect();
+        batches::named(&names)
+    }
+}
+
+/// How long a message to be away with can be: what TeamSpeak's servers take.
+const AWAY_LENGTH: usize = 80;
 
 /// A kick or ban, waiting for its reason and confirmation.
 #[derive(Debug, Clone)]
 struct ModerationDraft {
-    ids: Vec<u16>,
+    people: Vec<Person>,
     action: client::Moderation,
     reason: String,
 }
 
-/// Group ticks in the open member menu; each one applies to everyone in `ids` at once.
+/// Group ticks in the open member menu; each one applies to everyone in `people` at once.
 #[derive(Debug, Clone, Default)]
 struct GroupEditDraft {
-    ids: Vec<u16>,
+    people: Vec<Person>,
     /// The server groups touched so far: added when true, removed when false.
     wanted: BTreeMap<u64, bool>,
     channel_group: Option<u64>,
+}
+
+impl GroupEditDraft {
+    fn ids(&self) -> Vec<u16> {
+        self.people.iter().map(|person| person.id).collect()
+    }
 }
 
 /// Whether the people being edited hold a server group.
@@ -1191,6 +1585,28 @@ enum Tab {
     Monster,
 }
 
+/// What leaving a server ends, or quitting.
+#[derive(Debug, Clone, Copy, Default)]
+struct CutOff {
+    /// Your streams there.
+    streams: usize,
+    /// Files still being sent to its chat.
+    sending: usize,
+    /// Files being downloaded, which only quitting stops.
+    saving: usize,
+}
+
+impl CutOff {
+    fn any(self) -> bool {
+        self.streams > 0 || self.files()
+    }
+
+    /// Whether files wouldn't get through.
+    fn files(self) -> bool {
+        self.sending + self.saving > 0
+    }
+}
+
 /// The Add or Edit Server dialog's drafts. `index` is the server being edited; `None` adds one.
 #[derive(Debug, Clone, Default)]
 struct ServerEditor {
@@ -1204,6 +1620,8 @@ struct ServerEditor {
     identity: String,
     /// What you are called there; empty for your usual nickname.
     nickname: String,
+    /// What the last invitation pasted as the address filled in.
+    link: onboarding::Link,
     /// The picture it has, as saved; empty for the usual one.
     icon: String,
     /// One chosen in this dialog, to be saved with it.
@@ -1218,14 +1636,46 @@ struct ServerEditor {
     error: Option<String>,
     /// Remove was pressed once; the second press removes the server.
     remove_armed: bool,
-    /// Settings opened only to hold this dialog, from Home or the rail, and closes with it.
-    alone: bool,
     /// Saving also connects: the dialog is Add and Connect.
     connect: bool,
 }
 
+impl ServerEditor {
+    /// Takes apart an invitation in the address field, and fills in what is still empty, or
+    /// still as the invitation before it left it.
+    fn take_link(&mut self) {
+        let Some(link) = onboarding::link(&self.address) else {
+            return;
+        };
+        let last = std::mem::replace(&mut self.link, link);
+        self.address.clone_from(&self.link.address);
+        if self.password.is_empty() || self.password == last.password {
+            self.password.clone_from(&self.link.password);
+        }
+        if self.nickname.trim().is_empty() || self.nickname == last.nickname {
+            self.nickname.clone_from(&self.link.nickname);
+        }
+    }
+
+    /// Once the address leads to another computer, what the invitation filled in goes: nobody
+    /// else is to be sent its password.
+    fn leave_link(&mut self) {
+        let from = &self.link.address;
+        if from.is_empty() || onboarding::same_host(&self.address, from) {
+            return;
+        }
+        let left = std::mem::take(&mut self.link);
+        if self.password == left.password {
+            self.password.clear();
+        }
+        if self.nickname == left.nickname {
+            self.nickname.clear();
+        }
+    }
+}
+
 /// The prompt for a server's password, after the server refused the one it was given.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct ServerPasswordPrompt {
     /// The saved server's index.
     index: usize,
@@ -1234,58 +1684,75 @@ struct ServerPasswordPrompt {
     password: String,
     remember: bool,
     error: Option<String>,
+    /// Where the connection it refused had been or was to go, and what was shared there: the one
+    /// made with the right password takes both up.
+    back: resume::Server,
+    reshare: Option<Reshare>,
+    /// Whether its window was on screen, or was to be once connected.
+    on_screen: bool,
+}
+
+/// What a step of signing in asks to be typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignInField {
+    Email,
+    Code,
+    Username,
 }
 
 /// A category of the Settings window, in sidebar order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsPage {
-    Server,
+    Servers,
+    Friends,
     Appearance,
     Chat,
     Streaming,
-    Audio,
-    Sounds,
+    Microphone,
+    Sound,
     Shortcuts,
     Whisper,
-    Permissions,
     Account,
     General,
     Updates,
-    Errors,
+    Permissions,
+    Diagnostics,
 }
 
 impl SettingsPage {
-    const ALL: [Self; 13] = [
-        Self::Server,
+    const ALL: [Self; 14] = [
+        Self::Servers,
+        Self::Friends,
         Self::Appearance,
         Self::Chat,
         Self::Streaming,
-        Self::Audio,
-        Self::Sounds,
+        Self::Microphone,
+        Self::Sound,
         Self::Shortcuts,
         Self::Whisper,
-        Self::Permissions,
         Self::Account,
         Self::General,
         Self::Updates,
-        Self::Errors,
+        Self::Permissions,
+        Self::Diagnostics,
     ];
 
     fn title(self) -> &'static str {
         match self {
-            Self::Server => "Server",
+            Self::Servers => "Servers",
+            Self::Friends => "Friends",
             Self::Appearance => "Appearance",
             Self::Chat => "Chat",
             Self::Streaming => "Streaming",
-            Self::Audio => "Audio",
-            Self::Sounds => "Sounds",
+            Self::Microphone => "Microphone",
+            Self::Sound => "Sound",
             Self::Shortcuts => "Shortcuts",
             Self::Whisper => "Whisper",
-            Self::Permissions => "Permissions",
             Self::Account => "Account",
             Self::General => "General",
             Self::Updates => "Updates",
-            Self::Errors => "Diagnostics",
+            Self::Permissions => "Permissions",
+            Self::Diagnostics => "Diagnostics",
         }
     }
 }
@@ -1318,6 +1785,7 @@ fn trace_message(message: &Message) {
             | Message::ServerPassword(_)
             | Message::PromptPassword(_)
             | Message::PokeText(_)
+            | Message::AwayText(_)
             | Message::ModerationReason(_)
             | Message::LogQuery(_)
             | Message::MonsterSearch(_)
@@ -1361,6 +1829,9 @@ fn trace_message(message: &Message) {
             // Every two seconds while the share menu is open; a list that fails is worth a line.
             | Message::RefreshQuickSources
             | Message::QuickSources(Ok(_))
+            // As often while the devices are listed.
+            | Message::ReadDevices
+            | Message::DevicesRead(_)
     );
     if quiet {
         return;
@@ -1397,6 +1868,12 @@ fn trace_event(id: hub::SessionId, event: &client::Event) {
             target: "flexspeak::connection", session, wait_s = wait.as_secs_f32(), ?cause,
             "reconnecting"
         ),
+        // What it says of them is logged by the alerts.
+        Event::Devices(devices) => tracing::info!(
+            target: "flexspeak::connection", session, microphone = devices.ends.microphone,
+            output = devices.ends.output,
+            trouble = ?devices.trouble.as_ref().map(|trouble| trouble.problem), "devices"
+        ),
         // Sent whenever something works, whether or not it had failed; what was shown as a
         // problem and is over is logged by the alerts.
         Event::Recovered(source) => {
@@ -1412,7 +1889,10 @@ fn trace_event(id: hub::SessionId, event: &client::Event) {
             target: "flexspeak::connection", session, channel, "channel password required"
         ),
         Event::Refused(refusal) => {
-            tracing::warn!(target: "flexspeak::connection", session, ?refusal, "refused")
+            // Which one alone: who sent you away, and why, is for the interface.
+            let shown = format!("{refusal:?}");
+            let refusal = shown.split('(').next().unwrap_or_default();
+            tracing::warn!(target: "flexspeak::connection", session, refusal, "refused")
         }
         Event::PermissionDenied => {
             tracing::info!(target: "flexspeak::connection", session, "permission denied")
@@ -1424,10 +1904,25 @@ fn trace_event(id: hub::SessionId, event: &client::Event) {
         Event::Done(source) => {
             tracing::debug!(target: "flexspeak::connection", session, ?source, "done")
         }
+        Event::PokeSent { .. } => {
+            tracing::debug!(target: "flexspeak::connection", session, "poke sent")
+        }
+        Event::GroupsHidden => {
+            tracing::info!(target: "flexspeak::connection", session, "the server doesn't show its groups")
+        }
         Event::MemberStats { id, stats } => tracing::debug!(
             target: "flexspeak::connection", session, client = id,
             online = stats.online.is_some(), history = stats.connections.is_some(), "member stats"
         ),
+        Event::ChannelDescription {
+            channel,
+            description,
+        } => tracing::debug!(
+            target: "flexspeak::connection", session, channel, ?description, "channel description"
+        ),
+        Event::NameRefused { taken, .. } => {
+            tracing::info!(target: "flexspeak::connection", session, taken, "name refused")
+        }
         Event::Stopped(reason) => match reason {
             Some((source, detail)) => tracing::warn!(
                 target: "flexspeak::connection", session, ?source, detail = detail.as_str(), "stopped"
@@ -1583,6 +2078,7 @@ struct PublishingSummary {
     preview: bool,
     requests: Vec<u16>,
     viewers: Vec<(u16, bool)>,
+    ending: Option<streaming::publishing::Ending>,
 }
 
 impl PublishingSummary {
@@ -1603,6 +2099,7 @@ impl PublishingSummary {
                 .iter()
                 .map(|(id, _, on)| (*id, *on))
                 .collect(),
+            ending: status.ending,
         }
     }
 }
@@ -1641,6 +2138,7 @@ fn trace_publishing(session: u64, status: &streaming::publishing::Status) {
         preview = summary.preview,
         requests = ?summary.requests,
         viewers = ?summary.viewers,
+        ending = ?summary.ending,
         video_frames = status.video_frames,
         audio_frames = status.audio_frames,
         "publishing"
@@ -1726,24 +2224,26 @@ fn log_activity(log: &mut server_log::Log, activity: &client::Activity) {
         | ChannelGroupChanged => Tone::Moved,
         _ => Tone::Left,
     };
+    // Who did it, and what they gave as the reason.
+    let by = activity.by.words();
     let action = match (activity.kind, activity.is_self) {
         (Switched, true) => format!("joined {}", activity.channel),
         // They went themselves, or someone put them there.
         (Switched, false) => format!("joined {}", activity.channel),
-        (Moved, true) => format!("were moved to {}", activity.channel),
-        (Moved, false) => format!("was moved to {}", activity.channel),
+        (Moved, true) => format!("were moved to {}{by}", activity.channel),
+        (Moved, false) => format!("was moved to {}{by}", activity.channel),
         (SwitchedAway, _) => format!("left {}", activity.channel),
-        (MovedAway, true) => format!("were moved out of {}", activity.channel),
-        (MovedAway, false) => format!("was moved out of {}", activity.channel),
+        (MovedAway, true) => format!("were moved out of {}{by}", activity.channel),
+        (MovedAway, false) => format!("was moved out of {}{by}", activity.channel),
         (Connected, _) => "connected".to_owned(),
         (Disconnected, _) => "disconnected".to_owned(),
         (LostConnection, _) => "lost connection".to_owned(),
-        (KickedFromChannel, true) => "were kicked from the channel".to_owned(),
-        (KickedFromChannel, false) => "was kicked from the channel".to_owned(),
-        (KickedFromServer, true) => "were kicked".to_owned(),
-        (KickedFromServer, false) => "was kicked".to_owned(),
-        (Banned, true) => "were banned".to_owned(),
-        (Banned, false) => "was banned".to_owned(),
+        (KickedFromChannel, true) => format!("were kicked from the channel{by}"),
+        (KickedFromChannel, false) => format!("was kicked from the channel{by}"),
+        (KickedFromServer, true) => format!("were kicked{by}"),
+        (KickedFromServer, false) => format!("was kicked{by}"),
+        (Banned, true) => format!("were banned{by}"),
+        (Banned, false) => format!("was banned{by}"),
         (RecordingStarted, _) => "started recording".to_owned(),
         (RecordingStopped, _) => "stopped recording".to_owned(),
         (TalkPowerGranted, _) => "got talk power".to_owned(),
@@ -1770,6 +2270,14 @@ enum Again {
     Person(String),
 }
 
+/// Somebody you watched who is no longer in your channel.
+struct Departure {
+    uid: String,
+    name: String,
+    /// When you are told of it, unless they are back by then.
+    tell: Instant,
+}
+
 /// How long the list of streams takes to fill up once you have arrived somewhere.
 const ALREADY_LIVE: std::time::Duration = std::time::Duration::from_secs(3);
 /// How long somebody you watched is waited for once you are back.
@@ -1777,6 +2285,14 @@ const REWATCH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The same after a lost connection. What cut you off may have cut them off as well, and their
 /// app takes half a minute to notice and then has to share again.
 const REWATCH_WAIT_LOST: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long somebody you watched may be gone before you are told. An app that restarts for an
+/// update is back within two seconds.
+const BACK_SOON: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the window is in front: what the system says, or else what the window last heard.
+fn in_front(focused: bool) -> bool {
+    window_place::in_front().unwrap_or(focused)
+}
 
 /// Who else in your channel went live or stopped, from its list of streams: logged, and
 /// returned as the sounds for it.
@@ -1793,11 +2309,17 @@ fn stream_changes(
     {
         return Vec::new();
     }
+    // Whoever leaves your channel takes their stream along, and is in another one by now.
     let member = |publisher: u16| {
-        let members = session.state.current_members();
-        members
-            .iter()
-            .find(|member| member.id == publisher)
+        let mut channels = session.state.channels.iter();
+        let mut here = session.state.current_members().iter();
+        here.find(|member| member.id == publisher)
+            .or_else(|| {
+                channels.find_map(|channel| {
+                    let mut members = channel.members.iter();
+                    members.find(|member| member.id == publisher)
+                })
+            })
             .cloned()
     };
     let before = &session.streaming.catalog;
@@ -1811,20 +2333,21 @@ fn stream_changes(
                 .filter(|old| !catalog.iter().any(|stream| stream.id == old.id))
                 .map(|old| (old.publisher, "stopped sharing")),
         )
-        .filter_map(|(publisher, action)| {
-            let person = member(publisher);
-            (!person.as_ref().is_some_and(|person| person.is_self)).then(|| {
-                (
-                    person.map_or_else(|| "Someone".to_owned(), |person| person.name),
-                    action,
-                )
-            })
-        })
+        .map(|(publisher, action)| (member(publisher), action))
+        .filter(|(person, _)| !person.as_ref().is_some_and(|person| person.is_self))
         .collect();
     changes
         .into_iter()
-        .map(|(name, action)| {
-            session.log.add(server_log::Tone::Stream, name, action);
+        .map(|(person, action)| {
+            let name = match person {
+                Some(person) => Some(person.name),
+                None if action == STARTED => Some("Someone".to_owned()),
+                // They left the server, which has a line of its own.
+                None => None,
+            };
+            if let Some(name) = name {
+                session.log.add(server_log::Tone::Stream, name, action);
+            }
             if action == STARTED {
                 sounds::Sound::PersonStreamStarted
             } else {
@@ -1961,6 +2484,7 @@ fn linkable(nickname: &str, kept: &[identities::Kept]) -> Vec<monster::FoundIden
             name: nickname.trim().to_owned(),
             uid: identity.key().to_pub().get_uid(),
             linked: false,
+            here: true,
         });
     let names = identities::names(kept);
     own.into_iter()
@@ -1972,6 +2496,7 @@ fn linkable(nickname: &str, kept: &[identities::Kept]) -> Vec<monster::FoundIden
                     name,
                     uid: kept.uid.clone(),
                     linked: false,
+                    here: true,
                 }),
         )
         .collect()
@@ -1994,7 +2519,8 @@ fn apply_stream_view(streaming: &mut streaming::View, view: settings::StreamView
     streaming.show_stats = view.details;
 }
 
-/// A share going live or ending, then one sound for each viewer who arrived or left.
+/// A share going live or ending, then one sound for each viewer who arrived or left. One that
+/// ends with the connection has no sound of its own.
 fn viewer_sounds(
     shares: &[streaming::publishing::Status],
     event: &streaming::Event,
@@ -2010,7 +2536,7 @@ fn viewer_sounds(
     if !before.live || !after.live {
         return match (before.live, after.live) {
             (false, true) => vec![sounds::Sound::StreamStarted],
-            (true, false) => vec![sounds::Sound::StreamStopped],
+            (true, false) if !after.lost => vec![sounds::Sound::StreamStopped],
             _ => Vec::new(),
         };
     }
@@ -2072,6 +2598,30 @@ struct Missed {
 pub struct KeyCapture {
     binding: shortcuts::Binding,
     error: Option<String>,
+    held: shortcuts::Held,
+}
+
+impl KeyCapture {
+    fn new(binding: shortcuts::Binding) -> Self {
+        Self {
+            binding,
+            error: None,
+            held: shortcuts::Held::default(),
+        }
+    }
+
+    /// Says why what was pressed can't be the shortcut. Another press is waited for.
+    fn refuse(&mut self, error: impl Into<String>) {
+        self.error = Some(error.into());
+        self.held.used();
+    }
+
+    /// Follows what is held meanwhile, as [`shortcuts::Held::follow`] does. Only Windows tells
+    /// the app about Shift, Ctrl or Alt by itself in other windows.
+    fn follow(&mut self, input: &rune::PhysicalInput, alt_gr: bool) -> Option<shortcuts::Recorded> {
+        let lone = cfg!(windows) && self.binding == shortcuts::Binding::PushToTalk;
+        self.held.follow(input, alt_gr, lone)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2084,10 +2634,10 @@ enum Message {
     /// Closes one row of the notice strip.
     DismissAlert(u64),
     Shortcut(shortcuts::Action),
-    /// Fills in setup from the TeamSpeak 6 install it found.
-    ImportTs6,
-    /// Leaves a server found in TeamSpeak 6 out of the saved list.
-    DropTs6Server(String),
+    /// Brings settings over from the TeamSpeak on this computer.
+    TeamSpeak(teamspeak_app::Msg),
+    /// Whether the password on setup's Server step is remembered.
+    SetupRemember(bool),
     /// Starts listening for the next key press as this shortcut.
     RecordShortcut(shortcuts::Binding),
     /// `Keybinds::extra_modifiers`.
@@ -2095,7 +2645,8 @@ enum Message {
     Whisper(whisper_app::Msg),
     CancelRecording,
     Recorded(shortcuts::Recorded),
-    ReloadSettings,
+    /// Puts a damaged settings file aside and runs first-run setup.
+    StartOver,
     /// How the last settings fared on disk; heard only when that is news.
     SettingsWritten(settings_writer::Report),
     CopySettingsPath,
@@ -2113,9 +2664,13 @@ enum Message {
     ChannelPassword(String),
     SubmitChannelPassword,
     CancelChannelPassword,
-    Input(audio::DeviceChoice),
-    Output(audio::DeviceChoice),
-    Refresh,
+    /// Talks through this microphone, or the system's default.
+    Input(Option<audio::DeviceChoice>),
+    /// Plays through this output, or the system's default.
+    Output(Option<audio::DeviceChoice>),
+    /// Looks which devices there are, and what came of it.
+    ReadDevices,
+    DevicesRead(Result<audio::Devices, String>),
     /// Connects to the saved server at this index, alongside any others.
     Connect(usize),
     /// Shows this server: its channels, streams and voice panel, and sends your microphone there.
@@ -2166,8 +2721,9 @@ enum Message {
     RemoveServer,
     TestAudio,
     Stop,
-    /// Connect again now, from the unstable connection banner.
-    Reconnect,
+    /// Has this server connect again now: Reconnect Now while it has stopped answering, Try Now
+    /// while it waits for its next attempt.
+    Reconnect(hub::SessionId),
     /// The mute and deafen buttons in the window, their keys and the tray's items: the server on
     /// screen, and no other.
     Mute,
@@ -2178,6 +2734,7 @@ enum Message {
     ToggleSection(u64),
     /// Opens or closes every section of the server on screen.
     ShowEmptyChannels(bool),
+    /// See every channel's people on the server on screen, or only your own channel's.
     ToggleSubscribeAll,
     Appearance(settings::Appearance),
     OpenSettingsFolder,
@@ -2192,16 +2749,21 @@ enum Message {
     CloseUserVolume,
     /// Silences or restores a person for you alone.
     ToggleUserMute(u16),
+    /// The same for everybody picked, to this one state.
+    MutePeople(Vec<u16>, bool),
     /// Starts or stops joining a person's streams as soon as they go live in your channel.
     ToggleAutoWatch(u16),
     /// Friends and blocked people (`contacts_app`).
     Contacts(contacts_app::Msg),
     SoundCues(bool),
     HideSystemClients(bool),
-    /// Settings > Streaming > Hide streams you haven't joined, or the stage's eye button.
+    /// Settings > Streaming > Hide streams you don't watch, or the same in the stage's menus.
     HideUnjoinedStreams(bool),
     SoundVolume(u8),
     SoundPack(sounds::Pack),
+    /// Looks which sound packs of TeamSpeak's there are, and what came of it.
+    FindSounds,
+    SoundsFound(Arc<sounds::Bank>),
     SoundGroup(sounds::Group, bool),
     SoundOn(sounds::Sound, bool),
     LogSearch(bool),
@@ -2251,8 +2813,10 @@ enum Message {
     MicNoticeClose,
     /// Settings: start with Windows, and whether in the tray.
     SetAutostart(autostart::Autostart),
-    /// The tray's Disconnect: leaves the server on screen without asking.
+    /// The tray's Disconnect, for the server on screen, and its Quit. Both ask first while you
+    /// share or files are being sent, and bring the window forward for it.
     TrayDisconnect,
+    TrayQuit,
     /// Mutes or unmutes you on one server, on screen or not.
     MuteOn(hub::SessionId),
     DeafenOn(hub::SessionId),
@@ -2307,6 +2871,8 @@ enum Message {
     CaffeineOptionsOpen(bool),
     /// A switch or the level under the caffeine chart.
     CaffeineOptions(settings::Caffeine),
+    /// The switch there for telling your channel about the cards you open.
+    AnnounceCards(bool),
     /// Your weight in kg for the estimate, from the row under the chart; `None` puts it away.
     CaffeineWeight(Option<u32>),
     /// Your level has fallen under the notice's.
@@ -2413,7 +2979,7 @@ enum Message {
     /// The link opened for a download, or didn't.
     ChatDownloadOpened(String, Result<chat_preview::Grant, chat_preview::Failure>),
     /// The save dialog answered: where to save the file, or nothing.
-    ChatDownloadTo(String, Option<PathBuf>),
+    ChatDownloadTo(String, Result<Option<PathBuf>, String>),
     /// How far a download got: bytes in so far, of the whole.
     ChatDownloadProgress(String, u64, u64),
     /// A download ended.
@@ -2491,9 +3057,13 @@ enum Message {
     QuickSources(Result<Vec<streaming::publishing::ShareSource>, String>),
     /// What can be shared now, for the shares to take up again on this server.
     ShareAgain(hub::SessionId, Result<Shareable, String>),
+    /// Your answer to the card about shares that ended on this server: share them again, or
+    /// leave it.
+    EndedShares(hub::SessionId, bool),
     /// Stops one share, or with `None` every one.
     StopSharing(Option<u64>),
-    DecideViewer(u64, u16, bool),
+    /// Lets somebody watch a share on this server, or turns them away.
+    DecideViewer(hub::SessionId, u64, u16, bool),
     /// Turns one running share's system audio on or off.
     ShareSystemAudio(u64, bool),
     /// Shows or hides your own picture of one share, or of every one.
@@ -2502,7 +3072,7 @@ enum Message {
     StopTrace,
     TraceSaved(Result<PathBuf, String>),
     CopyTracePath,
-    /// Settings > Error Log: debug detail in the log file.
+    /// Settings > Diagnostics: debug detail in the log file.
     DebugLogging(bool),
     /// Settings > Appearance > Interface Size, in percent.
     InterfaceSize(u16),
@@ -2519,11 +3089,22 @@ enum Message {
     /// Moves clients into a channel; your own client joins it instead.
     MoveMembers(Vec<u16>, u64),
     OpenPoke(u16),
+    /// Opens the poke dialog for everybody picked.
+    PokePeople(Vec<u16>),
     /// Switches the member menu to someone's Stats page and asks the server for them.
     MemberStats(u16),
     PokeText(String),
     SubmitPoke,
     CancelPoke,
+    /// Asks for the message to be away with on the server on screen.
+    OpenAway,
+    AwayText(String),
+    SubmitAway,
+    CancelAway,
+    /// You are back.
+    ComeBack,
+    /// Switches the channel menu to About Channel and asks the server for its description.
+    AboutChannel(u64),
     DismissPoke,
     /// Closes the poke on top and opens the private chat with whoever sent it.
     ReplyPoke,
@@ -2537,9 +3118,10 @@ enum Message {
     ToggleServerGroup(u64),
     PickChannelGroup(u64),
     Install,
-    Installed(Result<(), String>),
+    Installed(Result<(), updater::Stopped>),
     /// Closes the install dialog; `true` also stops it asking at launch.
     DeclineInstall(bool),
+    InstallRemember(bool),
     RedoSetup,
     CancelSetup,
     /// Text chat: writing, sending, and what the chat shows.
@@ -2569,17 +3151,18 @@ fn meter_step(reading: f32) -> f32 {
 
 impl App {
     fn new(handle: Option<rune::AppHandle<App>>) -> Self {
-        let (devices, error) = match audio::devices() {
-            Ok(devices) => (devices, None),
-            Err(error) => (
-                audio::Devices::default(),
-                Some(format!("Audio device detection failed: {error:#}")),
-            ),
-        };
-        let mut app = Self::with_devices(devices, error);
+        // A connection says in plain words what it can't do without them.
+        let devices = audio::devices().unwrap_or_else(|error| {
+            tracing::warn!("Audio devices not listed: {error:#}");
+            audio::Devices::default()
+        });
+        let mut app = Self::with_devices(devices, None);
         app.handle = handle;
         app.window_hidden = ui::STARTED_HIDDEN.load(Ordering::Relaxed);
         app.window_focused = !app.window_hidden;
+        if !ui::tooling() && install::is_installed() {
+            autostart::follow();
+        }
         app.autostart = autostart::current();
         app.system_dark = system_appearance::is_dark().unwrap_or(true);
         app.monster.set_server(monster::built_in_server());
@@ -2588,7 +3171,7 @@ impl App {
         app.settings_writer = Some(writer);
         match settings::path() {
             Ok(path) => app.load_settings(path),
-            Err(error) => app.alerts.raise(Source::SettingsLoad, format!("{error:#}")),
+            Err(error) => (app.alerts).raise(Source::SettingsLoad, file_words::sentence(&error)),
         }
         app.omarchy = omarchy::poll(&app.theme_library);
         let (mut shortcuts, events) =
@@ -2658,8 +3241,8 @@ impl App {
         app.permissions.refresh();
         app.shortcuts = Some(shortcuts);
         if app.shortcut_error.is_none() {
-            let keys = app.keybinds.clone();
-            app.report_taken_shortcuts(&keys);
+            let (keys, whisper) = (app.keybinds.clone(), app.whisper.clone());
+            app.report_taken_shortcuts(&keys, &whisper);
         }
         ui::forward_shortcuts(app.handle.clone(), events);
         app.sync_fields();
@@ -2683,25 +3266,31 @@ impl App {
         Self {
             onboarding: None,
             onboarding_error: None,
+            setup: onboarding_app::Setup::default(),
             permissions: permissions::Permissions::default(),
             saved: None,
             shortcuts: None,
             taken_shortcuts: Vec::new(),
+            unheard: false,
             keybinds: shortcuts::Keybinds::default(),
             keybind_draft: shortcuts::Keybinds::default(),
             whisper: whisper::Settings::default(),
             whisper_shared: Arc::default(),
             whisper_editor: None,
             whisper_import: None,
+            whisper_reading: false,
             whispering: None,
             last_whisper: None,
             key_capture: None,
-            ts6_path: None,
-            ts6: None,
+            #[cfg(test)]
+            shortcuts_given: shortcuts::Keybinds::default(),
+            teamspeak: teamspeak_app::State::default(),
             shortcut_error: None,
             settings_path: None,
             settings_writer: None,
             settings_unwritten: false,
+            settings_damaged: None,
+            settings_edit_problem: None,
             alerts,
             settings_message: None,
             hub: Arc::new(hub::AudioHub::default()),
@@ -2710,7 +3299,6 @@ impl App {
             transmission: transmission::Settings::default(),
             ptt: Arc::new(AtomicBool::new(false)),
             channel_health_visible: Arc::new(AtomicBool::new(true)),
-            subscribe_all: Arc::new(AtomicBool::new(true)),
             hide_system_clients: Arc::new(AtomicBool::new(true)),
             log_pane: settings::LogPane::default(),
             chat_height: None,
@@ -2731,16 +3319,13 @@ impl App {
             sound_cues: true,
             sounds: sounds::Settings::default(),
             share_defaults: Default::default(),
+            share_output: None,
             stream_options: settings::Streaming::default(),
             stream_view: settings::StreamView::default(),
             chat_options: settings::Chat::default(),
             chat_store: None,
             chat_store_failed: false,
-            sound_bank: if cfg!(test) {
-                sounds::Bank::default()
-            } else {
-                sounds::Bank::installed()
-            },
+            sound_bank: Arc::default(),
             sounds_unsaved: false,
             audio_unsaved: false,
             nickname_error: None,
@@ -2749,9 +3334,12 @@ impl App {
             #[cfg(test)]
             shown_toasts: Vec::new(),
             #[cfg(test)]
+            toast_bodies: Vec::new(),
+            #[cfg(test)]
             toast_links: Vec::new(),
             last_toast: None,
             notice_links: notify::Links::default(),
+            losses_told: BTreeSet::new(),
             missed: Vec::new(),
             message_notices: true,
             mic_start: settings::MicStart::default(),
@@ -2767,16 +3355,22 @@ impl App {
             next_usage_tick: Instant::now() + usage::REFRESH_INTERVAL,
             handle: None,
             ui: ui::UiState::default(),
-            input: devices.input.clone(),
-            output: devices.output.clone(),
+            input: None,
+            output: None,
             devices,
+            device_trouble: None,
             window_state: streaming::window_state,
             monitor: streaming::monitor,
             screen_allowed,
             list_devices: if cfg!(test) {
-                || Ok(audio::Devices::default())
+                || Err(anyhow::anyhow!("Tests read no devices"))
             } else {
                 audio::devices
+            },
+            start_client: if cfg!(test) {
+                |_, _| Err(anyhow::anyhow!("Tests connect to nothing"))
+            } else {
+                client::start
             },
             address: "ts.zirkumflex.io".into(),
             nickname: "Flexspeak".into(),
@@ -2785,16 +3379,15 @@ impl App {
             identities: identities::Identities::default(),
             server_icons: server_icons::Icons::default(),
             icon_picks: 0,
-            setup_identity: None,
-            setup_usual: None,
             server_passwords: HashMap::new(),
-            server_password_prompt: None,
+            server_password_prompts: VecDeque::new(),
             server_editor: None,
             loopback: false,
             closing: false,
             level: 0.0,
             install_offer: None,
             install_prompt: false,
+            install_remember: false,
             never_install: false,
             installing: false,
             close_prompt: false,
@@ -2806,6 +3399,7 @@ impl App {
             window_focused: true,
             window_hidden: false,
             window_place: None,
+            window_place_checked: Instant::now(),
             autostart: autostart::Autostart::default(),
             redoing_setup: false,
             process_monitor,
@@ -2815,6 +3409,7 @@ impl App {
             tab: Tab::Home,
             monster: monster::Tracker::default(),
             caffeine: settings::Caffeine::default(),
+            announce_cards: true,
             caffeine_weight: None,
             levels: monster::Levels::default(),
             caffeine_low_at: None,
@@ -2843,7 +3438,7 @@ impl App {
             unbox_sound: None,
             unbox_ticking: false,
             settings_page: None,
-            settings_recent: SettingsPage::Server,
+            settings_recent: SettingsPage::Servers,
             settings_query: String::new(),
             heap_usage: memory::snapshot(),
             memory_log: memory_log::Watch::new(Instant::now()),
@@ -2884,10 +3479,10 @@ impl App {
         if self.closing || self.appearance.hide_tray_icon || !tray::SUPPORTED {
             return None;
         }
-        let servers: Vec<_> = self
+        let (servers, coming): (Vec<_>, Vec<_>) = self
             .rail_sessions()
-            .filter(|session| session.connected && !session.stopping)
-            .collect();
+            .filter(|session| !session.stopping && !self.loopback)
+            .partition(|session| session.connected);
         let deafened = servers.iter().all(|session| session.deafened);
         // Of the servers whose microphone is on: a server that hears you is never hidden
         // behind another one that doesn't.
@@ -2896,8 +3491,23 @@ impl App {
             .filter(|session| !session.muted && !session.deafened)
             .copied()
             .collect();
+        // Of those on their way, the ones you were on.
+        let lost: Vec<_> = coming
+            .iter()
+            .filter(|session| session.reconnecting)
+            .copied()
+            .collect();
         let state = if servers.is_empty() {
-            tray::State::Offline
+            let waits = |session: &&ServerSession| session.retry_in(Instant::now()).is_some();
+            if coming.is_empty() {
+                tray::State::Offline
+            } else if lost.is_empty() {
+                tray::State::Connecting
+            } else if lost.iter().all(waits) {
+                tray::State::Lost
+            } else {
+                tray::State::Reconnecting
+            }
         } else if open.iter().any(|session| session.hearing_you()) {
             tray::State::Talking
         } else if !open.is_empty() {
@@ -2907,7 +3517,9 @@ impl App {
         } else {
             tray::State::Muted
         };
-        let about = if open.is_empty() { &servers } else { &open };
+        let about = [&open, &servers, &lost, &coming];
+        let about = about.into_iter().find(|servers| !servers.is_empty());
+        let about = about.unwrap_or(&coming);
         let names: Vec<_> = about.iter().map(|session| session.title()).collect();
         let shown = self.server();
         Some(tray::Status {
@@ -2915,6 +3527,7 @@ impl App {
             server: listed(&names),
             // Which one the menu is about, where that isn't plain.
             shown: (self.rail_sessions().count() > 1).then(|| shown.title().to_owned()),
+            leavable: self.active.is_some() && !shown.stopping && !self.loopback,
             switchable: self.voice_server().is_some(),
             muted: shown.muted,
             deafened: shown.deafened,
@@ -2963,14 +3576,80 @@ impl App {
         tray::SUPPORTED && !self.appearance.hide_tray_icon
     }
 
+    /// Whether you are on a server or on your way to one: neither one you are leaving nor the
+    /// microphone test counts.
+    fn any_server(&self) -> bool {
+        !self.loopback && self.sessions.iter().any(|session| !session.stopping)
+    }
+
+    /// What leaving this server would cut off, or quitting, without one.
+    fn cut_off(&self, server: Option<hub::SessionId>) -> CutOff {
+        let mut cut = CutOff::default();
+        if server.is_none() {
+            cut.saving = self.previews.saving();
+        }
+        for session in self
+            .sessions
+            .iter()
+            .filter(|session| !session.stopping && server.is_none_or(|server| server == session.id))
+        {
+            cut.streams += session.streaming.sharing.shares.len();
+            cut.sending += session.files.under_way();
+        }
+        cut
+    }
+
+    /// Quits, but asks first while files are on their way. You can come back to a server and to a
+    /// stream, so those are no reason to ask.
+    fn quit_or_ask(&mut self) -> Task {
+        if self.cut_off(None).files() {
+            self.ask_to_close();
+            return Task::none();
+        }
+        self.update(Message::Quit)
+    }
+
+    /// Asks whether to hide or quit.
+    fn ask_to_close(&mut self) {
+        self.close_prompt = true;
+        self.close_remember = false;
+        self.come_forward();
+    }
+
+    /// Takes the question back once there is nothing left to stay for.
+    fn settle_close_prompt(&mut self) {
+        self.close_prompt &= self.any_server() || self.cut_off(None).files();
+    }
+
+    /// Whether you have the window in front of you, so that you see what it shows. A minimized
+    /// one can keep the focus.
+    fn in_front(&self) -> bool {
+        in_front(self.window_focused) && !self.ui.unseen
+    }
+
+    /// Puts the window in front, out of the tray if need be, so a question in it is seen.
+    fn come_forward(&self) {
+        if !self.in_front()
+            && let Some(handle) = &self.handle
+        {
+            handle.open();
+        }
+    }
+
     /// Hides the window and stays connected. Without a tray icon to come back from, the window
     /// is minimized instead.
     fn hide_window(&mut self) {
+        // Hiding it is an answer to whether to quit.
+        self.close_prompt = false;
         self.window_focused = false;
+        self.end_recording();
         // Hidden, the window can't be measured; its place is kept for saving at quit.
         if let Some(place) = window_place::current() {
             self.window_place = Some(place);
         }
+        // Windows may shut down with the app in the tray, and nothing asks it to quit then.
+        self.save_window_place();
+        self.flush_unsaved();
         let Some(handle) = &self.handle else {
             self.window_hidden = self.tray_available();
             return;
@@ -3086,11 +3765,10 @@ impl App {
             // The session stops these streams itself; this clears them from the screen now. They
             // are back, laid out as they are, once you are.
             old.leave_streams();
-            old.streaming.share_open = false;
+            old.streaming.close_share();
             // What the dialog is waiting for comes to the server on screen, so this one would
             // wait for ever. It looks again when it is opened there.
             old.streaming.sharing.loading = false;
-            old.streaming.sharing.previews.clear();
             old.streaming.others_hidden
         };
         let view = self.stream_view;
@@ -3101,14 +3779,7 @@ impl App {
         self.hub.set_active(id);
         self.level = 0.0;
         self.ui.open = None;
-        self.ui.member_menu = None;
-        self.ui.member_stats = false;
-        self.ui.channel_menu = None;
-        self.ui.move_menu = false;
-        self.ui.whisper_menu = false;
-        self.ui.manage_menu = false;
-        self.ui.groups_menu = None;
-        self.ui.drag = None;
+        self.ui.close_people();
         self.ui.tile_drag = None;
         self.ui.servers_menu = None;
         self.ui.share_menu = None;
@@ -3159,11 +3830,10 @@ impl App {
         self.send_to(id, client::Command::StopSharing(key));
     }
 
-    /// Disconnects from a server. While you share there it asks first: leaving cuts the stream
-    /// off for its viewers.
+    /// Disconnects from a server. While you share there it asks first, as leaving cuts the stream
+    /// off for its viewers, and while files are still being sent there.
     fn leave_server(&mut self, id: hub::SessionId) {
-        let sharing = |session: &ServerSession| session.streaming.sharing.active();
-        if self.session(id).is_some_and(sharing) {
+        if self.cut_off(Some(id)).any() {
             self.disconnect_prompt = Some(id);
         } else {
             self.stop_session(id);
@@ -3188,6 +3858,9 @@ impl App {
             session.stopping = true;
             session.status = "Disconnecting…".into();
         }
+        // Asked before the tray's Disconnect left the last one.
+        self.settle_close_prompt();
+        self.disconnect_prompt.take_if(|asked| *asked == id);
         if self.active == Some(id)
             && let Some(next) = self.next_active(id)
         {
@@ -3207,11 +3880,16 @@ impl App {
         if !source.server_scoped() {
             return self.alerts.raise(source, detail);
         }
-        // Say which server, unless there is only the one you're looking at.
-        let server = (self.sessions.len() > 1 || self.active != Some(id))
-            .then(|| self.session(id).map(|session| session.title().to_owned()))
-            .flatten();
+        let server = self.server_to_name(id).map(str::to_owned);
         self.alerts.raise_in(id.0, server, source, detail);
+    }
+
+    /// What to call the server a notice is about, unless there is only the one you're looking
+    /// at.
+    fn server_to_name(&self, id: hub::SessionId) -> Option<&str> {
+        (self.sessions.len() > 1 || self.active != Some(id))
+            .then(|| self.session(id).map(|session| session.title()))
+            .flatten()
     }
 
     /// Lines up another try at a watch that broke off by itself, or a failed one of someone you
@@ -3328,6 +4006,22 @@ impl App {
         due
     }
 
+    /// Says who left while you watched them, once it is clear that they aren't just restarting
+    /// their app.
+    fn tell_of_departures(&mut self, now: Instant) {
+        let sessions = self.sessions.iter_mut();
+        let gone: Vec<_> = sessions
+            .flat_map(|session| {
+                let gone = session.gone_for_good(now).into_iter();
+                gone.map(|name| (session.id, name))
+            })
+            .collect();
+        for (id, name) in gone {
+            let detail = format!("{name} left your channel.");
+            self.raise_for(id, Source::StreamEnded, detail);
+        }
+    }
+
     fn begin_alert(&mut self, source: Source) {
         match self.active.filter(|_| source.server_scoped()) {
             Some(id) => self.alerts.begin_in(id.0, source),
@@ -3355,6 +4049,61 @@ impl App {
         } else {
             self.alerts.recover(Source::Worker);
             true
+        }
+    }
+
+    /// Has the server on screen show you as away with this message, or as there again. It lasts
+    /// until you say otherwise or disconnect: through a dropped connection and an update.
+    fn set_away(&mut self, message: Option<String>) {
+        self.begin_alert(Source::Away);
+        if self.command(client::Command::Away(message.clone())) {
+            self.server_mut().away = message;
+        }
+    }
+
+    /// Asks a server you are on to call you `name`, unless that was the last it was asked.
+    fn rename_on(&mut self, id: hub::SessionId, name: &str) {
+        let asked = |session: &ServerSession| session.stopping || session.nickname == name;
+        if self.loopback || self.session(id).is_none_or(asked) {
+            return;
+        }
+        self.alerts.begin_in(id.0, Source::Nickname);
+        if self.send_to(id, client::Command::Rename(name.to_owned()))
+            && let Some(session) = self.session_mut(id)
+        {
+            session.nickname = name.to_owned();
+        }
+    }
+
+    /// Has every server you are on call you what is saved for it: your nickname, or the one of
+    /// its own.
+    fn rename_on_servers(&mut self) {
+        let named = |session: &ServerSession| (session.id, self.name_for(session).to_owned());
+        let names: Vec<_> = self.sessions.iter().map(named).collect();
+        for (id, name) in names {
+            self.rename_on(id, &name);
+        }
+    }
+
+    /// What is saved as your name on the server this connection is to.
+    fn name_for(&self, session: &ServerSession) -> &str {
+        match self.saved_at(&session.address) {
+            Some(server) => self.nickname_on(server),
+            None => self.usual_nickname(),
+        }
+    }
+
+    /// Opens About Channel in the channel menu. What was read of it before shows until the
+    /// server has answered.
+    fn ask_about_channel(&mut self, id: u64) {
+        self.ui.channel_about = true;
+        let asked = self.live() && self.command(client::Command::ChannelDescription(id));
+        let session = self.server_mut();
+        session.description.take_if(|(channel, known)| {
+            *channel != id || !matches!(known, client::Description::Text(_))
+        });
+        if !asked && session.description.is_none() {
+            session.description = Some((id, client::Description::Failed));
         }
     }
 
@@ -3400,6 +4149,13 @@ impl App {
     /// Whether the channel you are in on the server on screen is what keeps you quiet there.
     fn blocked_here(&self) -> bool {
         self.voice_server().is_some_and(ServerSession::blocks_you)
+    }
+
+    /// Whether a missing device is what keeps you quiet there, as everywhere. That goes before
+    /// what a channel says about it.
+    fn lacking_here(&self) -> bool {
+        self.voice_server()
+            .is_some_and(ServerSession::lacks_devices)
     }
 
     /// Whether another server hears you while the one on screen doesn't.
@@ -3496,17 +4252,16 @@ impl App {
         });
     }
 
-    /// Plays an event's sound, if sounds are on and that one isn't turned off. It waits for a
-    /// sound already playing, unless it answers something you just did.
     /// Asks for attention to something the window doesn't show: while it is in the background,
     /// when its taskbar button flashes until it comes to the front, or because it is about a
     /// server that isn't on screen. `toast` shows as a system notification, one per `TOAST_GAP`
     /// at most.
     fn background_attention(&mut self, id: Option<hub::SessionId>, toast: Option<Toast>) {
-        if self.window_focused && (id.is_none() || id == self.active) {
+        let in_front = self.in_front();
+        if in_front && (id.is_none() || id == self.active) {
             return;
         }
-        if !self.window_focused {
+        if !in_front {
             window_place::flash(true);
         }
         let Some(toast) = toast else {
@@ -3529,12 +4284,56 @@ impl App {
         let link = self.notice_links.link(about);
         #[cfg(test)]
         {
-            let _ = body;
             self.shown_toasts.push(title);
+            self.toast_bodies.push(body);
             self.toast_links.push(link);
         }
         #[cfg(not(test))]
         notify::show(&title, &body, link);
+    }
+
+    /// Takes away the notifications of what is over by now: seen, answered or withdrawn. They
+    /// would wait in Windows' notification centre for a click otherwise.
+    fn settle_notices(&mut self) {
+        let out = self.notice_links.out();
+        let over: Vec<_> = out
+            .filter(|about| !self.still_due(about))
+            .cloned()
+            .collect();
+        for about in over {
+            let Some(link) = self.notice_links.take_back(&about) else {
+                continue;
+            };
+            #[cfg(test)]
+            self.toast_links.retain(|shown| *shown != link);
+            #[cfg(not(test))]
+            notify::withdraw(link);
+        }
+    }
+
+    /// Whether what a notification said still waits for you.
+    fn still_due(&self, about: &notify::About) -> bool {
+        use notify::About;
+        match about {
+            // Until you are back at the window, even from a server that is gone by then.
+            About::Messages(id, scope) => self
+                .missed
+                .iter()
+                .any(|missed| missed.told && missed.session == *id && missed.scope == *scope),
+            About::Poke(id, key) => self.session(*id).map_or(!self.in_front(), |session| {
+                session.pokes.iter().any(|poke| poke.key == *key)
+            }),
+            About::Watch(id) => self.session(*id).is_some_and(|session| {
+                let mut shares = session.streaming.sharing.shares.iter();
+                shares.any(|share| !share.requests.is_empty())
+            }),
+            About::Microphone(id) => {
+                let on = self.ui.mic_open.as_ref();
+                self.session(*id).is_some() && on.is_some_and(|on| on.servers.contains(id))
+            }
+            About::Server(address) => self.losses_told.contains(address),
+            About::Caffeine => self.caffeine_low,
+        }
     }
 
     /// Goes to what the clicked notification with this link was about. The window is on its way
@@ -3572,6 +4371,8 @@ impl App {
                 self.leave_collection();
                 self.chat_come_back();
             }
+            // Its card, or the question for its password, lies over whatever is open.
+            About::Server(_) => {}
             About::Caffeine => return self.update(Message::CaffeineLowClose(true)),
         }
         Task::none()
@@ -3620,6 +4421,8 @@ impl App {
         });
     }
 
+    /// Plays an event's sound, if sounds are on and that one isn't turned off. It waits for a
+    /// sound already playing, unless it answers something you just did.
     fn play_sound(&mut self, heard: impl Into<sounds::Heard>) {
         let heard = heard.into();
         let sound = heard.listed();
@@ -3654,15 +4457,12 @@ impl App {
             return;
         }
         let gain = self.sounds.gain();
-        let Some(output) = self.output.clone().or_else(|| self.devices.output.clone()) else {
-            return;
-        };
         if gain == 0.0 || cfg!(test) || ui::headless() {
             return;
         }
-        let mut samples = sounds::samples(self.sounds.pack, sound, &self.sound_bank);
+        let mut samples = sounds::samples(&self.sounds.pack, sound, &self.sound_bank);
         samples.iter_mut().for_each(|sample| *sample *= gain);
-        audio::play_alone(output, samples, self.playback_volume.clone());
+        audio::play_alone(self.output.clone(), samples, self.playback_volume.clone());
     }
 
     /// Hands the sound, from the chosen pack, to the output at the chosen volume.
@@ -3671,7 +4471,7 @@ impl App {
         if gain == 0.0 {
             return;
         }
-        let mut samples = sounds::samples(self.sounds.pack, heard, &self.sound_bank);
+        let mut samples = sounds::samples(&self.sounds.pack, heard, &self.sound_bank);
         samples.iter_mut().for_each(|sample| *sample *= gain);
         self.hub.play(audio::Chime {
             id: heard.id(),
@@ -3791,19 +4591,12 @@ impl App {
         {
             return Task::none();
         }
+        self.begin_alert(Source::StreamStart);
         self.begin_alert(Source::StreamPublish);
-        let audio = if self.server().streaming.sharing.audio {
-            let Some(device) = self.system_audio_device() else {
-                self.raise_active(
-                    Source::StreamPublish,
-                    "Choose an output device for system audio",
-                );
-                return Task::none();
-            };
-            Some(device)
-        } else {
-            None
-        };
+        // Without an output it goes live all the same, and a notice says that it is silent.
+        let audio = (self.server().streaming.sharing.audio)
+            .then(|| self.sound_to_share())
+            .flatten();
         let subject = self.share_subject(Some(&source.kind));
         let quality = if dialog {
             self.server().streaming.sharing.quality
@@ -3817,17 +4610,25 @@ impl App {
                 self.end_reshare(id);
                 self.alerts.begin_in(id.0, Source::StreamResume);
             }
-            self.server_mut().streaming.share_open = false;
-            self.server_mut().streaming.sharing.previews.clear();
+            let server = self.server_mut();
+            server.ended_shares = None;
+            server.changed_channel = None;
             if dialog {
                 self.remember_share();
             }
+            self.close_share();
             if subject == streaming::publishing::Subject::Game {
                 self.shared_game(kind);
             }
-            self.ui.open = None;
         }
         Task::none()
+    }
+
+    /// Takes the share dialog away.
+    fn close_share(&mut self) {
+        self.server_mut().streaming.close_share();
+        self.ui.open = None;
+        self.ui.share_group = None;
     }
 
     fn share_options(
@@ -3844,7 +4645,7 @@ impl App {
         streaming::publishing::Options {
             source,
             audio,
-            voice_output: self.output.clone(),
+            voice_output: self.output_now(),
             quality,
             access,
             // Windows only: elsewhere it isn't asked for, so the dialog doesn't report it.
@@ -3893,8 +4694,75 @@ impl App {
             },
             access: share.access,
             quality: share.quality,
-            sound: share.output.clone(),
+            sound: share.output.clone().filter(|_| share.asks_sound()),
         })
+    }
+
+    /// One of your shares ended on its own accord: you left its channel, or the server ended it.
+    /// Kept as it ran, for the card that offers to share it again.
+    fn share_ended(&mut self, id: hub::SessionId, key: u64, ending: streaming::publishing::Ending) {
+        use streaming::publishing::Ending;
+        let Some(share) = self
+            .session(id)
+            .and_then(|session| session.streaming.sharing.share(key))
+            // One you stopped a moment ago says so before it has ended.
+            .filter(|share| !share.stop.as_ref().is_some_and(|stop| stop.stopped()))
+        else {
+            return;
+        };
+        let name = ui::share_in_words(share);
+        let again = self.share_to_resume(share);
+        let now = Instant::now();
+        let recent = |at: Instant| now.saturating_duration_since(at) < SHARE_ENDED_WITH;
+        let Some(session) = self.session_mut(id) else {
+            return;
+        };
+        let changed = session.changed_channel.filter(|(_, at)| recent(*at));
+        let by = match (ending, changed) {
+            (_, Some((how, _))) => how,
+            (Ending::LeftChannel, None) => ShareEnd::ChangedChannels,
+            (Ending::ByServer, None) => ShareEnd::ByServer,
+        };
+        // Several that end at once are told of together.
+        let mut ended = (session.ended_shares.take())
+            .filter(|ended| ended.by == by && recent(ended.at))
+            .unwrap_or_else(|| EndedShares {
+                by,
+                at: now,
+                names: Vec::new(),
+                shares: Vec::new(),
+            });
+        ended.names.push(name);
+        ended.shares.extend(again);
+        session.ended_shares = Some(ended);
+    }
+
+    /// Shares again what the card about ended shares offers, in the channel you are in now.
+    fn share_ended_again(&mut self, id: hub::SessionId) -> Task {
+        let Some(session) = self.session_mut(id) else {
+            return Task::none();
+        };
+        let channel = session.state.current.as_ref().map(|channel| channel.id);
+        let (Some(ended), Some(channel)) = (session.ended_shares.take(), channel) else {
+            return Task::none();
+        };
+        let asks = ended.asks();
+        let mut tasks = Vec::new();
+        if !ended.shares.is_empty() {
+            let mut reshare = Reshare::none(Interruption::Ended, channel, SystemTime::now());
+            reshare.reached = true;
+            reshare.shares = ended.shares;
+            session.reshare = Some(reshare);
+            session.changed_channel = None;
+            self.alerts.begin_in(id.0, Source::StreamResume);
+            tasks.extend(self.look_for_shares(id, Instant::now()));
+        }
+        if asks {
+            tasks.push(self.update(Message::SwitchServer(id)));
+            self.chat_come_back();
+            tasks.push(self.update(Message::OpenShare(None)));
+        }
+        Task::batch(tasks)
     }
 
     /// One of your shares ended with the connection. It goes live again once the connection is
@@ -4040,7 +4908,12 @@ impl App {
         let now = match found {
             Ok(now) => now,
             Err(error) => {
-                self.raise_for(id, Source::StreamResume, error);
+                tracing::warn!(target: "flexspeak::stream", session = id.0, source = ?Source::StreamResume, error, "what can be shared couldn't be listed");
+                self.raise_for(
+                    id,
+                    Source::StreamResume,
+                    "What is open on your computer couldn't be listed. Share it again yourself.",
+                );
                 return;
             }
         };
@@ -4094,8 +4967,11 @@ impl App {
                 reshare.gone.push(detail);
             }
         }
-        let said: Vec<_> = reshare.gone.iter().cloned().chain(waiting).collect();
-        let said = said.join(" ");
+        // A line for each, led by the one that you can still do something about.
+        let said: Vec<_> = (waiting.into_iter())
+            .chain(reshare.gone.iter().cloned())
+            .collect();
+        let said = said.join("\n");
         if said != reshare.said {
             self.alerts.begin_in(id.0, Source::StreamResume);
             if !said.is_empty() {
@@ -4123,21 +4999,14 @@ impl App {
         let mut audio = None;
         if let Some(asked) = share.sound {
             audio = audio::find_choice(&now.outputs, &asked.id, None).cloned();
-            match &audio {
-                // Where its settings, opened while it runs, take the sound from.
-                Some(output) if self.devices.output.as_ref() != Some(output) => {
-                    if let Some(session) = self.session_mut(id) {
-                        session.streaming.sharing.audio_device = Some(output.clone());
-                    }
-                }
-                Some(_) => {}
-                // Never another one's: what that plays wasn't on air.
-                None => self.raise_for(
+            // Never another one's: what that plays wasn't on air.
+            if audio.is_none() {
+                self.raise_for(
                     id,
                     Source::StreamAudio,
-                    "The output your share took its sound from isn't there any more. The share \
-                     carries on without sound.",
-                ),
+                    "The output your share took its sound from isn't there any more. Your share \
+                     goes on without sound.",
+                );
             }
         }
         if share.game {
@@ -4179,15 +5048,7 @@ impl App {
         // Sliders land here many times a second, so this reads no devices; turning audio on
         // already looked for one.
         let sharing = &self.server().streaming.sharing;
-        let audio = sharing
-            .audio
-            .then(|| {
-                sharing
-                    .audio_device
-                    .clone()
-                    .or_else(|| self.devices.output.clone())
-            })
-            .flatten();
+        let audio = sharing.audio.then(|| self.share_sound_output()).flatten();
         let live = streaming::LiveShare {
             audio,
             quality: sharing.quality,
@@ -4195,33 +5056,55 @@ impl App {
         self.command(client::Command::ConfigureSharing(key, live));
     }
 
-    /// The output a share takes system audio from: the one picked in the share dialog, else
-    /// the system's default. A list read before any output was ready (a headset still
-    /// connecting at sign-in) has no default and is never read again by itself, so it is read
-    /// again here before giving up.
-    fn system_audio_device(&mut self) -> Option<audio::DeviceChoice> {
-        if let Some(device) = &self.server().streaming.sharing.audio_device {
-            return Some(device.clone());
-        }
-        if self.devices.output.is_none() {
+    /// The output a share takes system audio from: the running share's own while the dialog
+    /// shows one, else the one picked last, else the system's default. One that isn't plugged in
+    /// stays picked: the share takes what plays instead until it is back.
+    fn share_sound_output(&self) -> Option<audio::DeviceChoice> {
+        let own = &self.server().streaming.sharing.audio_device;
+        own.clone().or_else(|| {
+            let picked = self.share_output.as_ref();
+            audio::restore_choice(
+                &self.devices.outputs,
+                picked.map(|device| device.id.as_str()),
+                picked.map(|device| device.name.as_str()),
+                self.devices.output.as_ref(),
+                "",
+            )
+        })
+    }
+
+    /// The output to take system audio from now, or a notice that says why the share is silent.
+    /// The last failure is set aside first, so the message shows again even after it was closed.
+    /// With none picked it is the system's default, which may be another one since the devices
+    /// were last read, or the first there is (a headset still connecting at sign-in).
+    fn sound_to_share(&mut self) -> Option<audio::DeviceChoice> {
+        self.begin_alert(Source::StreamAudio);
+        let own = &self.server().streaming.sharing.audio_device;
+        if own.is_none() && self.share_output.is_none() {
             match (self.list_devices)() {
                 Ok(devices) => self.devices = devices,
                 Err(error) => tracing::warn!("Could not read the audio devices again: {error:#}"),
             }
         }
-        self.devices.output.clone()
-    }
-
-    /// Turning system audio on for a running share: finds the device, or says why there is
-    /// none rather than leaving the share silent. Its last failure is set aside first, so the
-    /// message shows again even after it was closed.
-    fn system_audio_for_running_share(&mut self) -> Option<audio::DeviceChoice> {
-        self.begin_alert(Source::StreamAudio);
-        let device = self.system_audio_device();
+        let device = self.share_sound_output();
         if device.is_none() {
             self.raise_active(Source::StreamAudio, NO_SYSTEM_AUDIO_DEVICE);
         }
         device
+    }
+
+    /// Keeps the output picked for a share's sound, for later ones and for the next start. The
+    /// system's default isn't kept, so that a share goes on following it.
+    fn keep_share_output(&mut self, device: audio::DeviceChoice) {
+        let picked = Some(device).filter(|device| self.devices.output.as_ref() != Some(device));
+        if self.share_output == picked {
+            return;
+        }
+        self.share_output = picked.clone();
+        self.save_preference(
+            |saved| saved.share_output = picked,
+            "The output for your shares' sound applies for now but was not saved",
+        );
     }
 
     /// Whether a share sends system audio, kept for the next one at once: it is chosen beside
@@ -4242,31 +5125,20 @@ impl App {
         });
     }
 
+    /// Keeps what you chose in the share dialog for the next share. Of a running one that is
+    /// only a quality picked while it ran: the rest is how that share started, which with one
+    /// press is public whatever the dialog says. The sound isn't read from the dialog at all,
+    /// which switches it off by itself for a camera: it is kept as you switch it.
     fn remember_share(&mut self) {
         let sharing = &self.server().streaming.sharing;
-        let camera = match sharing.editing_share() {
-            Some(share) => share.kind.as_ref().is_some_and(|kind| kind.is_camera()),
-            None => sharing
-                .selected
-                .as_ref()
-                .is_some_and(|s| s.kind.is_camera()),
-        };
-        // Another share already sending system audio turns it off for this one, too.
-        let others = sharing
-            .shares
-            .iter()
-            .any(|share| Some(share.key) != sharing.editing && share.asks_sound());
-        let mut next = streaming::publishing::ShareDefaults {
-            access: sharing.access,
-            // A camera share turns system sound off without that being a preference.
-            audio: if camera || others {
-                self.share_defaults.audio
-            } else {
-                sharing.audio
-            },
-            ..self.share_defaults
-        };
-        next.keep(sharing.subject, sharing.quality);
+        let mut next = self.share_defaults;
+        let running = sharing.editing_share().is_some();
+        if !running {
+            next.access = sharing.access;
+        }
+        if !running || sharing.quality_chosen {
+            next.keep(sharing.subject, sharing.quality);
+        }
         if next == self.share_defaults {
             return;
         }
@@ -4284,19 +5156,14 @@ impl App {
         );
     }
 
-    /// Stores the devices, playback volume and voice settings, and hands them to the devices
-    /// that are open, so a change applies during a session too.
+    /// Stores the playback volume and voice settings, and hands them to the devices that are
+    /// open, so a change applies during a session too.
     fn save_audio(&mut self) {
         self.audio_unsaved = false;
-        let (input, output) = (self.input.clone(), self.output.clone());
         let volume = self.playback_volume.percent();
         let (processing, transmission) = (self.audio_processing, self.transmission);
         self.save_preference(
             |saved| {
-                saved.input_device_id = input.as_ref().map(|device| device.id.clone());
-                saved.input_device_name = input.map(|device| device.name);
-                saved.output_device_id = output.as_ref().map(|device| device.id.clone());
-                saved.output_device_name = output.map(|device| device.name);
                 saved.playback_volume_percent = volume;
                 saved.audio_processing = processing;
                 saved.transmission = transmission;
@@ -4355,25 +5222,15 @@ impl App {
         );
     }
 
-    /// Reopens whatever audio is running, a server's or the microphone test's, with the
+    /// Reopens whatever audio is running, the servers' or the microphone test's, with the
     /// devices and voice settings chosen now.
     fn retune_audio(&mut self) {
-        let (Some(input), Some(output)) = (self.input.clone(), self.output.clone()) else {
-            return;
-        };
-        let retune = hub::Retune {
-            input,
-            output,
+        self.hub.retune(hub::Retune {
+            input: self.input.clone(),
+            output: self.output.clone(),
             processing: self.audio_processing,
             transmission: self.transmission,
-        };
-        if self.loopback {
-            if let Some(id) = self.active {
-                self.send_to(id, client::Command::Retune(retune));
-            }
-        } else {
-            self.hub.retune(retune);
-        }
+        });
     }
 
     /// The nickname typed in Settings differs from the saved one.
@@ -4385,7 +5242,8 @@ impl App {
                 .is_some_and(|saved| saved.nickname != self.nickname.trim())
     }
 
-    /// Saves the nickname typed in Settings, or says under its field why it can't be kept.
+    /// Saves the nickname typed in Settings and goes by it on the servers you are on, or says
+    /// under its field why it can't be kept.
     fn commit_nickname(&mut self) {
         if !self.nickname_edited() {
             self.nickname_error = None;
@@ -4401,19 +5259,39 @@ impl App {
             |saved| saved.nickname = nickname,
             "Your nickname applies for now but was not saved",
         );
+        self.rename_on_servers();
     }
 
     /// Saves what sliders and the nickname field held back while they were being changed.
     fn flush_unsaved(&mut self) {
+        self.flush_sliders();
+        self.commit_nickname();
+        self.save_gains(false);
+    }
+
+    /// Saves what sliders held back.
+    fn flush_sliders(&mut self) {
+        if self.stream_volumes_changed.is_some() {
+            self.save_stream_volumes();
+        }
         if std::mem::take(&mut self.sounds_unsaved) {
             self.save_sounds();
         }
         if self.audio_unsaved {
             self.save_audio();
         }
+        if self.ui.user_volume.is_some() {
+            self.save_user_audio();
+        }
         self.save_caffeine();
-        self.commit_nickname();
-        self.save_gains(false);
+    }
+
+    /// Writes down what is otherwise saved every so often: the app may be about to end.
+    fn save_rest(&mut self) {
+        self.save_window_place();
+        self.flush_unsaved();
+        self.voice_memory.save(&self.hub);
+        self.recap.save();
     }
 
     /// Keeps what automatic gain has learned about each microphone, when that has changed.
@@ -4630,6 +5508,15 @@ impl App {
         }
     }
 
+    /// Notes it on every server you are on. From when that is chosen it counts how you leave one,
+    /// starting with how it is.
+    fn note_microphones(&mut self) {
+        let ids: Vec<_> = self.sessions.iter().map(|session| session.id).collect();
+        for id in ids {
+            self.note_microphone(id);
+        }
+    }
+
     /// Whether what you say goes out to this server by itself, and not only while a key is held.
     fn microphone_open(&self, id: hub::SessionId) -> bool {
         !self.loopback
@@ -4641,6 +5528,9 @@ impl App {
     /// in a system notification while that is out of sight, as when Flexspeak starts with
     /// Windows. Several that come up together share the notice.
     fn microphone_came_on(&mut self, id: hub::SessionId) {
+        if let Some(session) = self.session_mut(id) {
+            session.mic_notice_due = session.lacks_devices();
+        }
         if !self.mic_on_notice || !self.microphone_open(id) {
             return;
         }
@@ -4663,15 +5553,22 @@ impl App {
         }
     }
 
-    /// Once a second: puts up the notice that you're muted when you talk all the same, at most
-    /// once a minute, and has the microphone listened to for it only while the notice could
-    /// come up. True when it did.
-    fn watch_muted_talk(&mut self, now: Instant) -> bool {
+    /// Once a second: tells you that you're muted when you talk all the same, at most once a
+    /// minute. A notice does while the window is in view, and a sound while it isn't, be it
+    /// hidden, minimized or `covered` by a full-screen game. The microphone is listened to for
+    /// it only while one of them could come. True when the notice came up.
+    fn watch_muted_talk(&mut self, now: Instant, covered: bool) -> bool {
+        use sounds::Sound::TalkingWhileMuted;
+        let away = self.window_hidden || self.ui.unseen || covered;
+        let heard = self.sound_cues && self.sounds.plays(TalkingWhileMuted);
         let could_talk = self.voice_server().is_some_and(|session| {
-            session.connected && !session.deafened && !session.state.silenced
+            session.connected
+                && !session.deafened
+                && !session.state.silenced
+                && session.voiceless().is_none()
         });
         let listen = self.muted_notice
-            && !self.ui.unseen
+            && (!away || heard)
             && self.muted_everywhere()
             && could_talk
             && self.ui.muted_talk_after.is_none_or(|at| now >= at);
@@ -4679,10 +5576,14 @@ impl App {
         if !(self.hub.talked_while_muted() && listen) {
             return false;
         }
-        self.ui.muted_talk = Some(now + ui::MIC_NOTICE);
+        if away {
+            self.play_sound(TalkingWhileMuted);
+        } else {
+            self.ui.muted_talk = Some(now + ui::MIC_NOTICE);
+        }
         self.ui.muted_talk_after = Some(now + ui::MUTED_TALK_GAP);
         self.recap_note(Metric::MutedTalk, 1);
-        true
+        !away
     }
 
     /// Files from before the collection server was built in may name the one typed in Settings
@@ -4702,9 +5603,194 @@ impl App {
         true
     }
 
+    /// The settings file couldn't be read at launch, which leaves nothing to save changes into.
+    fn settings_unread(&mut self, why: String) {
+        let told = format!("{why} {}", settings::NOT_KEPT);
+        self.alerts.raise_once(Source::SettingsLoad, &told);
+        self.settings_damaged = Some(why);
+    }
+
+    /// The settings file can be edited by hand while the app runs. What somebody else wrote to it
+    /// is taken over as if it had been changed here, and the next save keeps it. One that couldn't
+    /// be read at launch is taken over the same way once it is repaired.
+    fn take_edits(&mut self) {
+        // What setup collects goes into the file as a whole, on the way into its last step.
+        if self
+            .onboarding
+            .is_none_or(|step| step == onboarding::Step::Account)
+        {
+            self.read_edits();
+        }
+    }
+
+    /// `take_edits`, during setup as well.
+    pub(crate) fn read_edits(&mut self) {
+        let writer = self.settings_writer.clone();
+        let (Some(writer), Some(path)) = (writer, self.settings_path.clone()) else {
+            return;
+        };
+        let damaged = self.settings_damaged.is_some();
+        if (self.saved.is_none() && !damaged) || ui::tooling() {
+            return;
+        }
+        if !writer.edited(&path) {
+            if self.settings_edit_problem.take().is_some() {
+                self.alerts.recover(Source::SettingsLoad);
+            }
+            return;
+        }
+        // Looked at first: what is written while this is read is another edit.
+        let then = settings::stamp(&path);
+        match settings::load(&path) {
+            Ok(Some(edited)) => {
+                // A save the disk refused is older than this.
+                writer.settle(settings_writer::FINISH_LIMIT);
+                writer.read(then);
+                self.settings_edit_problem = None;
+                self.settings_damaged = None;
+                self.alerts.recover(Source::SettingsLoad);
+                self.take_file(edited);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let why = settings::unreadable(&error);
+                if damaged {
+                    if self.settings_damaged.as_ref() != Some(&why) {
+                        self.settings_unread(why);
+                    }
+                } else if self.settings_edit_problem.as_ref() == Some(&why) {
+                    let told = format!("{why} {}", settings::GOES_ON);
+                    self.alerts.raise_once(Source::SettingsLoad, &told);
+                } else {
+                    // Perhaps half written: it is looked at again in a second.
+                    self.settings_edit_problem = Some(why);
+                }
+            }
+        }
+    }
+
+    /// Goes by the settings file somebody else wrote to, on the servers you are on as well. What
+    /// the app keeps there for itself stays as it is here, and so does what was changed here a
+    /// moment ago and isn't in the file yet.
+    fn take_file(&mut self, mut edited: settings::Settings) {
+        let was = self.saved.clone();
+        if let Some(saved) = &was {
+            edited.backend_session.clone_from(&saved.backend_session);
+            edited.settings_sync_version = saved.settings_sync_version;
+            edited.window = saved.window;
+            if *saved == edited {
+                return;
+            }
+            if let Some(both) =
+                settings_sync::with_changes(&self.with_unsaved(saved), saved, &edited)
+            {
+                edited = both;
+            }
+        }
+        tracing::info!("settings taken from the edited file");
+        let reports = self.problem_reports;
+        self.end_recording();
+        let next = edited.clone();
+        self.go_by(next, |before| {
+            let both =
+                (was.as_ref()).and_then(|was| settings_sync::with_changes(before, was, &edited));
+            if let Some(both) = both {
+                *before = both;
+            }
+        });
+        // It couldn't be read at launch, and says who is signed in as well.
+        if was.is_none() && self.monster.session.is_none() {
+            self.settings_sync = settings_sync::SettingsSync::new(edited.settings_sync_version);
+            self.monster.session = self.read_backend_session();
+            self.monster.session_read = true;
+            if self.monster.session.is_some() {
+                // A page opened meanwhile has begun to sign in. The account is asked for as it
+                // is at launch.
+                self.monster.gate = None;
+                self.monster.gate_problem = None;
+                self.monster_warmed = false;
+            }
+        }
+        self.alerts.begin(Source::Shortcuts);
+        self.give_back_shortcuts();
+        if self.problem_reports != reports {
+            self.reports_chosen(self.problem_reports == Some(true));
+        }
+        self.settings_message = Some("Settings reloaded".into());
+    }
+
+    /// These settings with what was changed here and waits to be saved, as a slider does until
+    /// Settings or its card closes.
+    fn with_unsaved(&self, saved: &settings::Settings) -> settings::Settings {
+        let mut here = saved.clone();
+        if self.stream_volumes_changed.is_some() {
+            here.stream_volumes.clone_from(&self.stream_volumes);
+        }
+        if self.sounds_unsaved {
+            here.sounds.clone_from(&self.sounds);
+        }
+        if self.audio_unsaved {
+            here.playback_volume_percent = self.playback_volume.percent();
+            here.audio_processing = self.audio_processing;
+            here.transmission = self.transmission;
+        }
+        if self.ui.user_volume.is_some() {
+            here.user_audio.clone_from(&self.user_audio);
+        }
+        if self.caffeine_unsaved {
+            here.caffeine = self.caffeine;
+            here.caffeine_weight_kg = self.caffeine_weight;
+        }
+        here
+    }
+
+    /// Has everything running go by settings that came from the file or the account. `rebase`
+    /// makes the same change to what setup goes back to when it is given up.
+    fn go_by(&mut self, next: settings::Settings, rebase: impl FnOnce(&mut settings::Settings)) {
+        let open = |app: &Self| -> Vec<hub::SessionId> {
+            let ids = app.sessions.iter().map(|session| session.id);
+            ids.filter(|id| app.microphone_open(*id)).collect()
+        };
+        let was_open = open(self);
+        let names = |app: &Self| -> Vec<(hub::SessionId, String)> {
+            let sessions = app.sessions.iter();
+            let named = sessions.map(|session| (session.id, app.name_for(session).to_owned()));
+            named.collect()
+        };
+        let called = names(self);
+        let typed = self.nickname_edited().then(|| self.nickname.clone());
+        let nickname = self.saved.as_ref().map(|saved| saved.nickname.clone());
+        let mic_start = self.mic_start;
+        self.apply_settings(next);
+        // A nickname still being typed isn't taken from under the cursor.
+        let same = self.saved.as_ref().map(|saved| &saved.nickname) == nickname.as_ref();
+        match typed.filter(|_| same || self.ui.nickname.focused) {
+            Some(typed) => self.nickname = typed,
+            None => self.nickname_error = None,
+        }
+        self.rebase_setup(rebase);
+        self.retune_audio();
+        // Only where that changed: a server that refused a name isn't asked for it again.
+        for (id, name) in names(self) {
+            if !called.contains(&(id, name.clone())) {
+                self.rename_on(id, &name);
+            }
+        }
+        // Push-to-talk was changed for another way of talking somewhere else.
+        for id in open(self) {
+            if !was_open.contains(&id) {
+                self.microphone_came_on(id);
+            }
+        }
+        if self.mic_start != mic_start {
+            self.note_microphones();
+        }
+    }
+
     fn load_settings(&mut self, path: PathBuf) {
         let mut forget_session = false;
         let mut loaded = false;
+        let then = settings::stamp(&path);
         match settings::load(&path) {
             Ok(Some(mut saved)) => {
                 tracing::info!(
@@ -4741,11 +5827,18 @@ impl App {
                 self.apply_settings(saved);
                 self.onboarding = None;
                 loaded = true;
+                if let Some(writer) = &self.settings_writer {
+                    writer.read(then);
+                }
             }
             Ok(None) => self.begin_setup(),
             Err(error) => {
-                self.open_settings(SettingsPage::General);
-                self.alerts.raise(Source::SettingsLoad,format!("{error:#}. The file was not changed. Repair it and Reload, or Save to replace it with the values shown."));
+                self.open_settings(SettingsPage::Diagnostics);
+                self.settings_unread(settings::unreadable(&error));
+                // Repaired, it is read again by itself.
+                if let Some(writer) = &self.settings_writer {
+                    writer.read(then);
+                }
             }
         }
         self.voice_memory.open(&path, &self.hub);
@@ -4763,109 +5856,6 @@ impl App {
         }
     }
 
-    /// Looks for a TeamSpeak 6 install to offer. Nothing is read until the user asks.
-    fn find_ts6(&mut self) {
-        self.ts6_path = ts6_import::path().filter(|path| path.exists());
-        self.ts6 = None;
-    }
-
-    /// Fills in setup from TeamSpeak 6; every value stays editable on its step.
-    fn apply_ts6(&mut self, imported: &ts6_import::Imported) {
-        if self.nickname.trim().is_empty()
-            && let Some(nickname) = &imported.nickname
-        {
-            self.nickname = nickname.clone();
-        }
-        if self.address.trim().is_empty()
-            && let Some(first) = imported.servers.first()
-        {
-            self.address = first.clone();
-        }
-        let find = |devices: &[audio::DeviceChoice], name: &Option<String>| {
-            let name = name.as_deref()?;
-            devices.iter().find(|device| device.name == name).cloned()
-        };
-        if let Some(input) = find(&self.devices.inputs, &imported.input) {
-            self.input = Some(input);
-        }
-        if let Some(output) = find(&self.devices.outputs, &imported.output) {
-            self.output = Some(output);
-        }
-        if imported.push_to_talk {
-            self.transmission.mode = transmission::Mode::PushToTalk;
-            self.transmission.ptt_release_ms = imported.ptt_release_ms;
-        }
-    }
-
-    fn begin_setup(&mut self) {
-        self.find_ts6();
-        // There is no file yet, so nobody has chosen these. A TeamSpeak 6 import and setup's
-        // own steps come after.
-        self.audio_processing = audio_processing::Settings::first_run();
-        self.transmission = transmission::Settings::first_run();
-        self.even_out_voices = true;
-        self.sync_listening();
-        self.onboarding = Some(onboarding::Step::Username);
-        self.ui.nickname.focused = true;
-        self.onboarding_error = None;
-        self.saved = None;
-        self.nickname.clear();
-        self.address.clear();
-        self.password.clear();
-        self.servers.clear();
-        self.server_editor = None;
-        (self.setup_identity, self.setup_usual) = (None, None);
-        // Setup says how its own import went, not one from before.
-        (self.identities.note, self.contacts_note) = (None, None);
-        self.tab = Tab::Home;
-        self.close_settings();
-        self.sync_page_visibility();
-    }
-
-    /// Shows a setup step with its first field taking the keyboard. Permissions is passed over,
-    /// in the direction of travel, when nothing there needs doing (as on Windows, usually).
-    fn show_setup_step(&mut self, mut step: onboarding::Step, forward: bool) {
-        if step == onboarding::Step::Permissions && !self.permissions_needed() {
-            let beyond = if forward {
-                step.next()
-            } else {
-                step.previous()
-            };
-            if let Some(beyond) = beyond {
-                step = beyond;
-            }
-        }
-        self.onboarding = Some(step);
-        self.refresh_visible_permissions();
-        self.ui.nickname.focused = step == onboarding::Step::Username;
-        self.ui.address.focused = step == onboarding::Step::Server;
-    }
-
-    /// Saves what setup collected; false if it couldn't, with the problem already shown.
-    fn save_setup(&mut self) -> bool {
-        // Saving goes back to the first server of the list, which needn't be the one it is about.
-        let (about, password) = (self.address.clone(), self.password.clone());
-        if !self.save_settings() {
-            return false;
-        }
-        if !password.is_empty()
-            && let Some(server) = self.saved_at(&about)
-        {
-            let address = server.address.trim().to_owned();
-            self.server_passwords.insert(address, password);
-        }
-        true
-    }
-
-    /// Leaves setup for the home screen.
-    fn close_setup(&mut self) {
-        self.onboarding = None;
-        self.redoing_setup = false;
-        (self.setup_identity, self.setup_usual) = (None, None);
-        self.tab = Tab::Home;
-        self.sync_page_visibility();
-    }
-
     /// Picks up the backend session kept from before, or starts signing in: for the Monster
     /// page and for setup's account step.
     fn connect_backend(&mut self) -> Task {
@@ -4878,6 +5868,16 @@ impl App {
         self.monster_effects(effects)
     }
 
+    /// The account is gone: what this computer kept of it goes too.
+    fn account_deleted(&mut self) {
+        if let Some(settings) = collection_home(self.settings_path.as_deref()) {
+            self.monster.put_local_away(settings, "deleted");
+        }
+        if !self.recap.account_deleted() {
+            self.usage_data_not_deleted();
+        }
+    }
+
     /// Whether any permission still needs the user, read fresh. Tests use what they set.
     fn permissions_needed(&mut self) -> bool {
         #[cfg(not(test))]
@@ -4885,27 +5885,61 @@ impl App {
         self.permissions.needs_action()
     }
 
-    /// Stops listening for a shortcut and gives the saved ones back to the system.
+    /// Stops listening for a shortcut and gives the ones in use back to the system.
     fn end_recording(&mut self) {
         if self.key_capture.take().is_none() {
             return;
         }
         self.ui.key_capture.focused = false;
-        let keys = self.keybinds.clone();
+        self.give_back_shortcuts();
+    }
+
+    /// The shortcuts in use. In setup those are the ones chosen in it, which are saved only as it
+    /// ends: its microphone test listens for them already.
+    fn keys_in_use(&self) -> shortcuts::Keybinds {
+        if self.onboarding.is_some() {
+            self.keybind_draft.trimmed()
+        } else {
+            self.keybinds.clone()
+        }
+    }
+
+    /// Has the system listen for the shortcuts in use. False if it won't, with the problem
+    /// already shown.
+    fn give_back_shortcuts(&mut self) -> bool {
+        let keys = self.keys_in_use();
         let whisper = self.whisper.clone();
-        if let Err(error) = self.configure_shortcuts(&keys, &whisper) {
+        let result = self.configure_shortcuts(&keys, &whisper);
+        if let Err(error) = &result {
             self.alerts.raise(Source::Shortcuts, format!("{error:#}"));
         }
+        result.is_ok()
     }
 
     fn open_settings(&mut self, page: SettingsPage) {
         self.end_recording();
+        if self.settings_page.is_none() {
+            // What was done the last time isn't news any more.
+            self.settings_message = None;
+        }
         self.settings_page = Some(page);
         self.settings_recent = page;
         self.settings_query.clear();
         self.ui.settings_pick = 0;
         self.ui.settings_target = None;
         self.ui.open = None;
+        self.disarm_settings();
+        // It may have been switched in Task Manager since.
+        if page == SettingsPage::General && !cfg!(test) && !ui::tooling() {
+            self.autostart = autostart::current();
+        }
+    }
+
+    /// Takes back a first press on something that asks for a second, and what came of the last.
+    fn disarm_settings(&mut self) {
+        self.identities.removing = None;
+        self.ui.chat_clear_armed = false;
+        self.ui.chat_clear_failed = false;
     }
 
     fn close_settings(&mut self) {
@@ -4921,8 +5955,12 @@ impl App {
         self.settings_query.clear();
         self.ui.settings_target = None;
         self.server_editor = None;
+        self.whisper_editor = None;
+        self.whisper_import = None;
+        self.contacts_import = None;
+        (self.teamspeak.import, self.teamspeak.note) = (None, None);
         self.ui.open = None;
-        self.ui.chat_clear_armed = false;
+        self.disarm_settings();
         self.chat_seen();
     }
 
@@ -4946,14 +5984,17 @@ impl App {
         if let Some(editor) = &mut self.server_editor {
             editor.index = editor.index.and_then(place);
         }
-        self.server_password_prompt = self.server_password_prompt.take().and_then(|prompt| {
-            let index = place(prompt.index)?;
-            Some(ServerPasswordPrompt { index, ..prompt })
-        });
+        self.server_password_prompts = std::mem::take(&mut self.server_password_prompts)
+            .into_iter()
+            .filter_map(|prompt| {
+                let index = place(prompt.index)?;
+                Some(ServerPasswordPrompt { index, ..prompt })
+            })
+            .collect();
     }
 
-    /// Whether the server at `index` is in use: then only its name and icon can be changed, and
-    /// it can't be removed.
+    /// Whether the server at `index` is in use: then only its name, its icon and your nickname
+    /// there can be changed, and it can't be removed.
     fn server_in_use(&self, index: usize) -> bool {
         self.servers
             .get(index)
@@ -4963,12 +6004,14 @@ impl App {
     /// Adds or updates the dialog's server and saves the list. Returns the server to connect to
     /// when the dialog was Add and Connect.
     fn submit_server(&mut self) -> Option<usize> {
+        // An invitation that was typed is taken apart only now, as it is whole.
+        self.server_editor.as_mut()?.take_link();
         let editor = self.server_editor.clone().filter(|open| !open.reading)?;
         let normalized = onboarding::normalize_address(&editor.address);
         let address = normalized.clone().unwrap_or_default();
         let same = |server: &settings::Server| onboarding::address_key(&server.address) == address;
         let old = editor.index.and_then(|index| self.servers.get(index));
-        // While you are on it, only how it looks here can change.
+        // While you are on it, only how it looks here and your nickname there can change.
         let used = old.filter(|server| self.session_at(&server.address).is_some());
         let error = if let Err(error) = normalized {
             Some(error)
@@ -4981,7 +6024,7 @@ impl App {
             .any(|(i, server)| Some(i) != editor.index && same(server))
         {
             Some("This server is already in the list.")
-        } else if used.is_none() && !editor.nickname.trim().is_empty() {
+        } else if !editor.nickname.trim().is_empty() {
             onboarding::nickname_problem(&editor.nickname)
         } else {
             None
@@ -4998,18 +6041,22 @@ impl App {
                 Ok(icon) => icon,
                 Err(error) => {
                     if let Some(open) = &mut self.server_editor {
-                        open.error = Some(format!("The picture wasn't saved: {error:#}."));
+                        let why = file_words::why_any(&error);
+                        open.error = Some(format!("The picture wasn't saved: {why}."));
                     }
                     return None;
                 }
             },
         };
         let name = editor.name.trim().to_owned();
+        let nickname = editor.nickname.trim().to_owned();
         let in_use = used.is_some();
+        let called = used.map(|server| self.nickname_on(server).to_owned());
         let server = if let Some(used) = used {
             settings::Server {
                 name,
                 icon,
+                nickname,
                 ..used.clone()
             }
         } else {
@@ -5026,9 +6073,14 @@ impl App {
                 address: address.clone(),
                 auto_connect: old.is_some_and(|server| server.auto_connect),
                 password,
-                default_channel: there.and_then(|server| server.default_channel.clone()),
+                default_channel: there
+                    .and_then(|server| server.default_channel.clone())
+                    .or_else(|| {
+                        let invited = editor.link.address == address;
+                        editor.link.channel.clone().filter(|_| invited)
+                    }),
                 identity: editor.identity,
-                nickname: editor.nickname.trim().to_owned(),
+                nickname,
                 own_name: there.map_or_else(String::new, |server| server.own_name.clone()),
                 icon,
             }
@@ -5055,8 +6107,27 @@ impl App {
             self.server_passwords.insert(address, editor.password);
         }
         self.set_servers(servers);
-        self.close_server_editor();
+        if let Some(called) = called {
+            self.nickname_changed_on(index, &called);
+        }
+        self.server_editor = None;
         editor.connect.then_some(index)
+    }
+
+    /// Goes by the nickname the server at `index` has for you now, if you were `called`
+    /// something else there before.
+    fn nickname_changed_on(&mut self, index: usize, called: &str) {
+        let Some(server) = self.servers.get(index) else {
+            return;
+        };
+        let name = self.nickname_on(server);
+        if name == called {
+            return;
+        }
+        let name = name.to_owned();
+        if let Some(id) = self.session_at(&server.address).map(|session| session.id) {
+            self.rename_on(id, &name);
+        }
     }
 
     /// Gives the servers you are on the names they are saved under now, whether changed here or
@@ -5116,7 +6187,7 @@ impl App {
         }
     }
 
-    /// The identity a server being added starts with: the one every saved server uses, or
+    /// The identity a server being added starts with: the one most saved servers use, or
     /// Flexspeak's own.
     fn usual_identity(&self) -> String {
         settings::usual_identity(&self.servers)
@@ -5124,7 +6195,17 @@ impl App {
 
     /// What you are called on this server: its own nickname for you, or the usual one.
     fn nickname_on<'a>(&'a self, server: &'a settings::Server) -> &'a str {
-        server.own_nickname().unwrap_or(self.nickname.trim())
+        server.own_nickname().unwrap_or(self.usual_nickname())
+    }
+
+    /// Your nickname, without a change to it that is still being typed or can't be kept.
+    fn usual_nickname(&self) -> &str {
+        let unfinished =
+            self.nickname_edited() && (self.ui.nickname.focused || self.nickname_error.is_some());
+        match &self.saved {
+            Some(saved) if unfinished => saved.nickname.trim(),
+            _ => self.nickname.trim(),
+        }
     }
 
     /// The saved server with this address, however it is spelled.
@@ -5132,33 +6213,6 @@ impl App {
         let address = onboarding::address_key(address);
         let mut servers = self.servers.iter();
         servers.find(|server| onboarding::address_key(&server.address) == address)
-    }
-
-    /// Which saved server setup's Server step is about, if it is saved.
-    fn setup_about(&self) -> Option<String> {
-        let saved = self.saved_at(&self.address)?;
-        Some(onboarding::address_key(&saved.address))
-    }
-
-    /// The identity setup's Server step shows: the one chosen there, else the one the server is
-    /// saved with, as when setup runs again.
-    fn identity_in_setup(&self) -> String {
-        let about = self.setup_about();
-        let chosen = self.setup_identity.as_ref();
-        if let Some((_, identity)) = chosen.filter(|(server, _)| *server == about) {
-            return identity.clone();
-        }
-        let saved = about.and_then(|address| self.saved_at(&address));
-        saved.map_or_else(
-            || self.identity_of_added(),
-            |server| server.identity.clone(),
-        )
-    }
-
-    /// The identity a server setup adds starts with.
-    fn identity_of_added(&self) -> String {
-        let usual = self.setup_usual.clone();
-        usual.unwrap_or_else(|| self.usual_identity())
     }
 
     /// The names of the saved servers that connect with this identity.
@@ -5189,7 +6243,7 @@ impl App {
             };
             let result = found.and_then(|found| identities::keep(&folder, found));
             Message::IdentitiesImported(
-                result.map_err(|error| format!("{error:#}")),
+                result.map_err(|error| file_words::sentence(&error)),
                 identities::list(&folder),
             )
         }))
@@ -5209,7 +6263,7 @@ impl App {
                 format!("{n} identities")
             }
         };
-        self.identities.note = Some(match &result {
+        let note = Some(match &result {
             Ok(imported) => {
                 tracing::info!(
                     added = imported.added.len(),
@@ -5217,25 +6271,33 @@ impl App {
                     "TeamSpeak identities imported"
                 );
                 match (imported.added.len(), imported.known.len()) {
-                    (0, 0) => Err("TeamSpeak has no identity on this computer.".into()),
+                    (0, 0) => Err(identities::NONE_THERE.into()),
                     (0, known) => Ok(format!("Nothing new. {} already here.", count(known))),
                     (added, _) => Ok(format!("{} added.", count(added))),
                 }
             }
-            Err(error) => {
-                tracing::warn!("TeamSpeak identities can't be imported: {error}");
-                Err(format!("{error}."))
-            }
+            Err(error) => Err(error.clone()),
         });
+        // On setup's first step they come with everything else, whose card says how it went.
+        if self.onboarding == Some(onboarding::Step::Username) {
+            self.teamspeak.identities = note;
+        } else {
+            self.identities.note = note;
+        }
+        let imported = result.unwrap_or_default();
+        self.identities.items.extend(imported.items);
+        if self.onboarding.is_some() {
+            self.setup.brought.extend(imported.added);
+        }
         // Asked for while choosing one: the one TeamSpeak would use is chosen, to be changed.
         // In setup only for servers that are new: one saved before knows you as you are there.
-        if let Some(usual) = result.ok().and_then(|imported| imported.usual) {
+        if let Some(usual) = imported.usual {
             if let Some(editor) = &mut self.server_editor {
                 if editor.identity.is_empty() {
                     editor.identity = usual;
                 }
             } else if self.onboarding.is_some() {
-                self.setup_usual = Some(usual);
+                self.setup.usual = Some(usual);
             }
         }
         self.relink();
@@ -5251,16 +6313,24 @@ impl App {
             return;
         }
         self.identities.removing = None;
-        let Some(folder) = self.identities.folder.clone() else {
-            return;
-        };
-        self.identities.note = identities::remove(&folder, &id)
+        self.identities.note = self
+            .drop_identity(&id)
             .err()
-            .map(|error| Err(format!("{error:#}.")));
+            .map(|error| Err(file_words::sentence(&error)));
+    }
+
+    /// Removes an identity from this computer, with what points to it.
+    fn drop_identity(&mut self, id: &str) -> anyhow::Result<()> {
+        let Some(folder) = self.identities.folder.clone() else {
+            return Ok(());
+        };
+        let removed = identities::remove(&folder, id);
         self.identities.kept = identities::list(&folder);
-        self.setup_identity.take_if(|(_, chosen)| *chosen == id);
-        self.setup_usual.take_if(|usual| *usual == id);
+        self.identities.items.retain(|_, kept| kept != id);
+        self.setup.identity.take_if(|(_, chosen)| chosen == id);
+        self.setup.usual.take_if(|usual| usual == id);
         self.relink();
+        removed
     }
 
     /// Offers the account the identities as they are now, if it was offered them before.
@@ -5271,11 +6341,21 @@ impl App {
         }
     }
 
-    /// Closes the Add or Edit Server dialog, and Settings with it if it opened only for it.
-    fn close_server_editor(&mut self) {
-        if self.server_editor.take().is_some_and(|editor| editor.alone) {
-            self.close_settings();
+    /// Opens the Add or Edit Server dialog, over Settings or over whatever else is open. A new
+    /// server's address can be typed at once.
+    fn open_server_editor(&mut self, editor: ServerEditor) {
+        self.identities.note = None;
+        self.ui.open = None;
+        // One saved with Return would ask for the cursor again, as it had it to the last.
+        for field in [
+            &mut self.ui.server_name,
+            &mut self.ui.server_nickname,
+            &mut self.ui.server_password,
+        ] {
+            field.focused = false;
         }
+        self.ui.server_address.focused = editor.index.is_none();
+        self.server_editor = Some(editor);
     }
 
     /// Removes the dialog's server, unless it is the last one or in use.
@@ -5296,7 +6376,7 @@ impl App {
         let removed = servers.remove(index);
         self.server_passwords.remove(removed.address.trim());
         self.set_servers(servers);
-        self.close_server_editor();
+        self.server_editor = None;
     }
 
     /// Connects to the servers set to connect at launch; the first one is shown.
@@ -5366,7 +6446,10 @@ impl App {
     fn refresh_visible_permissions(&mut self) {
         let showing = match self.onboarding {
             Some(step) => step == onboarding::Step::Permissions,
-            None => self.settings_page == Some(SettingsPage::Permissions),
+            None => matches!(
+                self.settings_page,
+                Some(SettingsPage::Permissions | SettingsPage::Microphone)
+            ),
         };
         if showing {
             self.permissions.refresh();
@@ -5413,9 +6496,9 @@ impl App {
     }
 
     /// Tells your channel about the card just opened, once, whatever its rarity. Only when the
-    /// account has the identity you're connected with linked.
+    /// account has the identity you're connected with linked, and not with that switched off.
     fn announce_card(&mut self) -> Task {
-        let Some(card) = self.announce.take() else {
+        let Some(card) = self.announce.take().filter(|_| self.announce_cards) else {
             return Task::none();
         };
         if !self.server().connected || self.loopback {
@@ -5542,14 +6625,14 @@ impl App {
             &self.devices.inputs,
             saved.input_device_id.as_deref(),
             saved.input_device_name.as_deref(),
-            self.devices.input.as_ref(),
+            None,
             "Your saved microphone",
         );
         self.output = audio::restore_choice(
             &self.devices.outputs,
             saved.output_device_id.as_deref(),
             saved.output_device_name.as_deref(),
-            self.devices.output.as_ref(),
+            None,
             "Your saved playback device",
         );
         self.saved = Some(saved.clone());
@@ -5578,7 +6661,8 @@ impl App {
         self.keybinds = saved.keybinds.clone();
         self.keybind_draft = saved.keybinds;
         self.whisper_shared.configure(&saved.whisper);
-        self.whisper = saved.whisper;
+        let before = std::mem::replace(&mut self.whisper, saved.whisper);
+        self.whisper_follows(&before);
         self.log_pane = saved.log_pane;
         self.chat_height = saved.chat_height;
         self.updater.auto_download = saved.auto_download_updates;
@@ -5615,6 +6699,7 @@ impl App {
             self.end_reshares();
         }
         self.caffeine = saved.caffeine;
+        self.announce_cards = saved.announce_cards;
         // A weight from a hand-edited file is kept inside what the page offers.
         self.caffeine_weight = saved.caffeine_weight_kg.map(|kg| {
             kg.clamp(
@@ -5628,6 +6713,7 @@ impl App {
         } else {
             Default::default()
         };
+        self.share_output = saved.share_output;
         let defaults = self.share_defaults;
         for session in &mut self.sessions {
             session.streaming.sharing.apply(defaults);
@@ -5673,6 +6759,11 @@ impl App {
                 .as_ref()
                 .map(|saved| saved.closed_sections.clone())
                 .unwrap_or_default(),
+            own_channel_only: self
+                .saved
+                .as_ref()
+                .map(|saved| saved.own_channel_only.clone())
+                .unwrap_or_default(),
             auto_download_updates: self.updater.auto_download,
             appearance: self.appearance.clone(),
             custom_themes: self.custom_themes.clone(),
@@ -5688,6 +6779,7 @@ impl App {
             lower_streams: self.home.streaming.surfaces.lower(),
             sounds: self.sounds.clone(),
             share: self.share_defaults,
+            share_output: self.share_output.clone(),
             streaming: self.stream_options,
             stream_view: self.stream_view,
             debug_logging: self.debug_logging,
@@ -5705,6 +6797,7 @@ impl App {
             mic_on_notice: self.mic_on_notice,
             share_after_update: self.share_after_update,
             caffeine: self.caffeine,
+            announce_cards: self.announce_cards,
             caffeine_weight_kg: self.caffeine_weight,
             skip_install_prompt: self.never_install
                 || self
@@ -5721,62 +6814,6 @@ impl App {
             retired_settings_sync: None,
             settings_sync_version: self.settings_sync.seen,
         }
-    }
-
-    /// The server list to save. First-run setup has no list yet, so its one server becomes the
-    /// first; setup run again from Settings puts a new address at the front of the list.
-    fn setup_servers(&self) -> Vec<settings::Server> {
-        let mut servers = self.chosen_servers();
-        if self.onboarding.is_some()
-            && let Some(imported) = &self.ts6
-        {
-            for address in &imported.servers {
-                let key = onboarding::address_key(address);
-                let same =
-                    |server: &settings::Server| onboarding::address_key(&server.address) == key;
-                if !servers.iter().any(same) {
-                    servers.push(settings::Server::new(address));
-                }
-            }
-            // Bookmarks keep the names they had in TeamSpeak.
-            for server in &mut servers {
-                if server.name.trim().is_empty()
-                    && let Some(name) = imported.names.get(server.address.trim())
-                {
-                    server.name = name.clone();
-                }
-            }
-        }
-        // The server setup is about gets the identity shown there, and so do those added with
-        // it if it is new. The others saved before keep theirs.
-        if self.onboarding.is_some() {
-            let about = onboarding::address_key(&self.address);
-            let shown = self.identity_in_setup();
-            let added = match self.setup_about() {
-                Some(_) => self.identity_of_added(),
-                None => shown.clone(),
-            };
-            for server in &mut servers {
-                if onboarding::address_key(&server.address) == about {
-                    server.identity.clone_from(&shown);
-                } else if self.saved_at(&server.address).is_none() {
-                    server.identity.clone_from(&added);
-                }
-            }
-        }
-        servers
-    }
-
-    fn chosen_servers(&self) -> Vec<settings::Server> {
-        let address = self.address.trim();
-        if self.servers.is_empty() {
-            return vec![settings::Server::new(address)];
-        }
-        let mut servers = self.servers.clone();
-        if self.onboarding.is_some() && !address.is_empty() && self.saved_at(address).is_none() {
-            servers.insert(0, settings::Server::new(address));
-        }
-        servers
     }
 
     /// Unfolds the channel you are in on the server on screen, and those it is in.
@@ -5847,6 +6884,33 @@ impl App {
         );
     }
 
+    /// Whether every channel's people show on the server at `address`, as you left it there.
+    fn everyone_shows_at(&self, address: &str) -> bool {
+        let own_only = |saved: &settings::Settings| saved.own_channel_only.contains(address);
+        !self.saved.as_ref().is_some_and(own_only)
+    }
+
+    /// Shows every channel's people on the server on screen, or only your own channel's, now and
+    /// the next time you connect.
+    fn toggle_everyone(&mut self) {
+        let server = self.server();
+        let address = server.address.trim().to_owned();
+        let own_only = server.subscribe_all.fetch_xor(true, Ordering::Relaxed);
+        if self.loopback || address.is_empty() {
+            return;
+        }
+        self.save_preference(
+            move |saved| {
+                if own_only {
+                    saved.own_channel_only.insert(address);
+                } else {
+                    saved.own_channel_only.remove(&address);
+                }
+            },
+            "Whose channels show their people applies for now but was not saved",
+        );
+    }
+
     /// Opens the log at the sidebar's foot or folds it to its line, and keeps that.
     fn set_log_open(&mut self, open: bool) {
         if !open {
@@ -5897,11 +6961,11 @@ impl App {
         else {
             return;
         };
-        self.open_folder(&folder, None, Source::SettingsLoad);
+        self.open_folder(&folder, None);
     }
 
     /// Shows `folder` in the file manager, with `file` selected where the system can do that.
-    fn open_folder(&mut self, folder: &Path, file: Option<&Path>, source: Source) {
+    fn open_folder(&mut self, folder: &Path, file: Option<&Path>) {
         let mut command = if cfg!(target_os = "macos") {
             let mut command = Command::new("open");
             match file {
@@ -5928,8 +6992,8 @@ impl App {
                 std::thread::spawn(move || child.wait());
             }
             Err(error) => self.alerts.raise(
-                source,
-                format!("Couldn't open {}: {error}", folder.display()),
+                Source::Folder,
+                format!("{}: {}.", folder.display(), file_words::why(&error)),
             ),
         }
     }
@@ -5966,6 +7030,9 @@ impl App {
         serde_json::json!({
             "input": device(&self.input),
             "output": device(&self.output),
+            "default_input": device(&self.devices.input),
+            "default_output": device(&self.devices.output),
+            "device_trouble": format!("{:?}", self.device_trouble),
             "inputs": self.devices.inputs.iter().map(|d| &d.name).collect::<Vec<_>>(),
             "outputs": self.devices.outputs.iter().map(|d| &d.name).collect::<Vec<_>>(),
             "audio_processing": format!("{:?}", self.audio_processing),
@@ -6024,7 +7091,10 @@ impl App {
             if let Err(error) = backend_api::write_session(&path, session.as_deref()) {
                 self.alerts.raise(
                     Source::SettingsSave,
-                    format!("Your collection session couldn't be kept: {error}"),
+                    format!(
+                        "You stay signed in only until you quit: {}.",
+                        file_words::why(&error)
+                    ),
                 );
             }
         }
@@ -6041,6 +7111,22 @@ impl App {
                     tracing::warn!("The old collection session couldn't be removed: {error}");
                 }
             }
+        }
+    }
+
+    /// The field of the sign-in step on screen, in Settings or on setup's last step.
+    fn sign_in_field(&self) -> Option<SignInField> {
+        let shown = match self.onboarding {
+            Some(step) => step == onboarding::Step::Account,
+            None => self.settings_page == Some(SettingsPage::Account),
+        };
+        match &self.monster.gate {
+            _ if !shown => None,
+            None if self.monster.session.is_none() => Some(SignInField::Email),
+            Some(monster::Gate::Email) => Some(SignInField::Email),
+            Some(monster::Gate::Code { .. }) => Some(SignInField::Code),
+            Some(monster::Gate::Name { .. }) => Some(SignInField::Username),
+            _ => None,
         }
     }
 
@@ -6132,7 +7218,7 @@ impl App {
                 };
                 let identity = identity.map_err(|error| backend_api::Problem {
                     error: backend_api::problem::INVALID.into(),
-                    message: format!("{error:#}"),
+                    message: file_words::sentence(&error),
                     tries_left: None,
                 });
                 Task::perform(
@@ -6140,6 +7226,13 @@ impl App {
                     move |result| answer(Answer::Linked(uid, result)),
                 )
             }
+            Effect::Unlink(uid) => Task::perform(
+                async move {
+                    let result = server.unlink(&uid).await;
+                    (uid, result)
+                },
+                move |(uid, result)| answer(Answer::Linked(uid, result)),
+            ),
             Effect::Cans => Task::perform(async move { server.cans().await }, move |result| {
                 answer(Answer::Cans(result))
             }),
@@ -6206,9 +7299,7 @@ impl App {
         // Windows is handed the address itself: `explorer` can't be trusted with the part
         // after `#`, where the passkey page's ticket rides.
         #[cfg(windows)]
-        let opened = permissions::shell_open(url)
-            .then_some(())
-            .ok_or_else(|| "Windows couldn't open it".to_owned());
+        let opened = permissions::shell_open(url);
         #[cfg(not(windows))]
         let opened = {
             let opener = if cfg!(target_os = "macos") {
@@ -6223,10 +7314,11 @@ impl App {
                     // Waited on elsewhere so it can't linger as a zombie.
                     std::thread::spawn(move || child.wait());
                 })
-                .map_err(|error| error.to_string())
+                .inspect_err(|error| tracing::warn!(%error, opener, "no browser"))
+                .is_ok()
         };
-        if let Err(error) = opened {
-            self.monster.gate_problem = Some(format!("Couldn't open your browser: {error}"));
+        if !opened {
+            self.monster.gate_problem = Some("Your browser didn't open. Try again.".into());
         }
     }
 
@@ -6240,8 +7332,14 @@ impl App {
     ) -> Task {
         let mut sync = std::mem::take(&mut self.settings_sync);
         let ctx = settings_sync::Context {
-            signed_in: self.monster.online() && self.monster.session.is_some(),
-            onboarding: self.onboarding.is_some(),
+            // Nothing is sent or asked while the account is being deleted.
+            signed_in: self.monster.online()
+                && self.monster.session.is_some()
+                && !self.monster.deleting,
+            // Setup is saved on the way into its last step, where the account comes in.
+            onboarding: self
+                .onboarding
+                .is_some_and(|step| step != onboarding::Step::Account),
             local: self.saved.as_ref(),
         };
         let effects = step(&mut sync, ctx);
@@ -6308,54 +7406,76 @@ impl App {
     /// Takes settings fetched from the account as if they had been changed here by hand:
     /// saved, and picked up by everything running.
     fn apply_synced(&mut self, synced: settings::Synced) {
-        // A slider let go of a moment ago is saved first, so taking these doesn't undo it later.
-        self.flush_unsaved();
-        let Some(mut next) = self.saved.clone() else {
+        // What was changed by hand in the file, or with a slider let go of a moment ago, comes
+        // first, so taking these doesn't undo it.
+        self.take_edits();
+        self.flush_sliders();
+        let Some(was) = self.saved.clone() else {
             return;
         };
-        synced.apply(&mut next);
-        if self.saved.as_ref() == Some(&next) {
+        let mut next = was.clone();
+        synced.clone().apply(&mut next);
+        if was == next {
             return;
         }
+        // Joined with the account's are what setup has changed here, which Cancel takes back.
+        let theirs = self.settings_sync.in_step_with(&next);
         const FAILED: &str = "Settings from your account were not saved";
         match self.write_settings(&next, FAILED) {
             Ok(()) => {
-                let open = |app: &Self| -> Vec<hub::SessionId> {
-                    let ids = app.sessions.iter().map(|session| session.id);
-                    ids.filter(|id| app.microphone_open(*id)).collect()
-                };
-                let was_open = open(self);
-                self.apply_settings(next);
-                self.retune_audio();
-                self.settings_handed_over();
-                // Push-to-talk was changed for another way of talking on another computer.
-                for id in open(self) {
-                    if !was_open.contains(&id) {
-                        self.microphone_came_on(id);
+                self.go_by(next.clone(), |before| {
+                    if theirs {
+                        synced.apply(before);
+                    } else if let Some(both) = settings_sync::with_changes(before, &was, &next) {
+                        *before = both;
                     }
-                }
+                });
+                self.settings_handed_over();
             }
-            Err(error) => self
-                .alerts
-                .raise(Source::SettingsSave, format!("{FAILED}: {error:#}")),
+            Err(error) => {
+                let why = file_words::why_any(&error);
+                self.alerts
+                    .raise(Source::SettingsSave, format!("{FAILED}: {why}"));
+            }
         }
     }
 
     /// Stores one choice that applies at once in the saved settings, leaving other unsaved edits
     /// alone. Before setup has saved anything, the choice is kept for the first save.
     fn save_preference(&mut self, change: impl FnOnce(&mut settings::Settings), failed: &str) {
-        let Some(mut saved) = self.saved.clone() else {
+        let was = self.saved.clone();
+        self.take_edits();
+        let Some(now) = self.saved.clone() else {
+            // With its file damaged the app only seems to keep this. The card about it says so.
+            if self.settings_damaged.is_some() && !self.alerts.shows(Source::SettingsLoad) {
+                self.alerts.raise(
+                    Source::SettingsSave,
+                    "The settings file can't be read, so this lasts only until you quit.",
+                );
+            }
             return;
         };
+        // The change was made to the settings from before an edit that is found only now.
+        let edited = was.filter(|was| *was != now);
+        let mut saved = edited.clone().unwrap_or_else(|| now.clone());
         change(&mut saved);
+        if let Some(was) = &edited {
+            saved = settings_sync::with_changes(&now, was, &saved).unwrap_or(saved);
+        }
         match self.write_settings(&saved, failed) {
             Ok(()) => {
-                self.saved = Some(saved);
+                if edited.is_some() {
+                    self.apply_settings(saved);
+                } else {
+                    self.saved = Some(saved);
+                }
                 self.settings_handed_over();
             }
-            Err(error) => self
-                .alerts
-                .raise(Source::SettingsSave, format!("{failed}: {error:#}")),
+            Err(error) => {
+                let why = file_words::why_any(&error);
+                self.alerts
+                    .raise(Source::SettingsSave, format!("{failed}: {why}"));
+            }
         }
     }
 
@@ -6368,11 +7488,18 @@ impl App {
                 staged = found.as_ref().is_some_and(|found| found.staged.is_some()),
                 "checked"
             ),
+            // Nobody waits for one that was stopped.
+            updater::Event::Downloaded {
+                generation,
+                result: Err(error),
+            } if !self.updater.waits_for(*generation) => {
+                tracing::info!(target: "flexspeak::update", error = error.as_str(), "download stopped");
+            }
             updater::Event::Checked(Err(error))
             | updater::Event::Downloaded {
                 result: Err(error), ..
             }
-            | updater::Event::Installed(Err(error)) => {
+            | updater::Event::Installed(Err(updater::Stopped::Failed(error))) => {
                 tracing::warn!(target: "flexspeak::update", ?event, error = error.as_str(), "failed")
             }
             other => tracing::info!(target: "flexspeak::update", event = ?other, "update"),
@@ -6432,6 +7559,106 @@ impl App {
         }
     }
 
+    /// Where you are on a server and how, for the connection that takes this one's place.
+    fn way_back(&self, session: &ServerSession) -> resume::Server {
+        let watching = session.watched_people(Instant::now());
+        // Not once through yet, as at sign-in without a network: it goes where it was going, with
+        // the microphone it was to have.
+        if !session.controls_reachable() {
+            let mic = session.mic.unwrap_or_default();
+            let going = session.resume.clone().unwrap_or_default();
+            return resume::Server {
+                address: session.address.clone(),
+                password: session.password.clone(),
+                muted: mic.muted,
+                deafened: mic.deafened,
+                untouched: session.mic.is_none(),
+                away: session.away.clone(),
+                shares: Vec::new(),
+                watching,
+                ..going
+            };
+        }
+        let channel = session.state.current.as_ref().map(|channel| channel.id);
+        let shares = if self.share_after_update {
+            self.shares_to_resume(session)
+        } else {
+            Vec::new()
+        };
+        resume::Server {
+            address: session.address.clone(),
+            password: session.password.clone(),
+            channel,
+            channel_password: session
+                .channel_secret
+                .as_ref()
+                .filter(|(id, _)| Some(*id) == channel)
+                .map(|(_, password)| password.clone())
+                .unwrap_or_default(),
+            muted: session.muted,
+            deafened: session.deafened,
+            untouched: false,
+            away: session.away.clone(),
+            shares,
+            watching,
+        }
+    }
+
+    /// Connects to the saved server at `index` and has you there as you were: in the channel,
+    /// with the microphone and the sound, away or not, sharing and watching what you did.
+    fn return_to(&mut self, index: usize, back: resume::Server, reshare: Option<Reshare>) -> Task {
+        let Some(server) = self.servers.get(index) else {
+            return Task::none();
+        };
+        let address = server.address.trim().to_owned();
+        self.arrive_in = back
+            .channel
+            .map(|channel| (channel, back.channel_password.clone()));
+        let task = self.update(Message::Connect(index));
+        self.arrive_in = None;
+        if let Some(id) = self.session_at(&address).map(|session| session.id)
+            && let Some(session) = self.session_mut(id)
+        {
+            session.reshare = reshare;
+            session.watch_people_again(&back.watching);
+            session.mic = MicBack::new(&back);
+            session.away.clone_from(&back.away);
+            let away = back.away.clone();
+            session.resume = Some(back);
+            // Told now, the server hears of it as soon as there is a connection.
+            if away.is_some() {
+                self.send_to(id, client::Command::Away(away));
+            }
+        }
+        task
+    }
+
+    /// Has the dialog ask for the password of a server that refused the one it was given: at
+    /// once, or after those before it. A second refusal by the same server takes its first one's
+    /// place, and leaves what is typed there by now.
+    fn ask_password(&mut self, prompt: ServerPasswordPrompt) {
+        let mut asked = self.server_password_prompts.iter_mut();
+        if let Some(known) = asked.find(|known| known.index == prompt.index) {
+            *known = ServerPasswordPrompt {
+                password: std::mem::take(&mut known.password),
+                remember: known.remember,
+                ..prompt
+            };
+            return;
+        }
+        self.server_password_prompts.push_back(prompt);
+        if self.server_password_prompts.len() == 1 {
+            self.focus_password_prompt();
+        }
+    }
+
+    /// Puts the cursor in the password dialog, if a server asks for one now.
+    fn focus_password_prompt(&mut self) {
+        if !self.server_password_prompts.is_empty() {
+            self.ui.prompt_password.focused = true;
+        }
+    }
+
     /// The page, servers and channels to return to after an update's restart.
     fn resume_snapshot(&self) -> resume::Resume {
         // One whose connection is coming back belongs there as well as one that is up.
@@ -6441,51 +7668,14 @@ impl App {
             .sessions
             .iter()
             .filter(|session| !self.loopback && back_after_update(session))
-            .map(|session| {
-                // Not once through yet, as at sign-in without a network: it goes where it was
-                // going, with the microphone it was to have.
-                if !session.controls_reachable() {
-                    let mic = session.mic.unwrap_or_default();
-                    let going = session.resume.clone().unwrap_or_default();
-                    return resume::Server {
-                        address: session.address.clone(),
-                        password: session.password.clone(),
-                        muted: mic.muted,
-                        deafened: mic.deafened,
-                        untouched: session.mic.is_none(),
-                        shares: Vec::new(),
-                        ..going
-                    };
-                }
-                let channel = session.state.current.as_ref().map(|channel| channel.id);
-                let shares = if self.share_after_update {
-                    self.shares_to_resume(session)
-                } else {
-                    Vec::new()
-                };
-                resume::Server {
-                    address: session.address.clone(),
-                    password: session.password.clone(),
-                    channel,
-                    channel_password: session
-                        .channel_secret
-                        .as_ref()
-                        .filter(|(id, _)| Some(*id) == channel)
-                        .map(|(_, password)| password.clone())
-                        .unwrap_or_default(),
-                    muted: session.muted,
-                    deafened: session.deafened,
-                    untouched: false,
-                    shares,
-                }
-            })
+            .map(|session| self.way_back(session))
             .collect();
         resume::Resume::new(
             match self.tab {
                 _ if self.settings_page.is_some() => resume::Page::Settings,
                 Tab::Home => resume::Page::Home,
                 Tab::Statistics => resume::Page::Statistics,
-                Tab::Monster => resume::Page::Home,
+                Tab::Monster => resume::Page::Monster,
             },
             servers,
             self.active
@@ -6501,6 +7691,7 @@ impl App {
         };
         let mut tasks = vec![self.update(Message::ShowTab(match resume.page {
             resume::Page::Statistics => Tab::Statistics,
+            resume::Page::Monster => Tab::Monster,
             resume::Page::Home | resume::Page::Settings => Tab::Home,
         }))];
         if resume.page == resume::Page::Settings {
@@ -6524,20 +7715,14 @@ impl App {
                 self.server_passwords
                     .insert(address.clone(), saved.password.clone());
             }
-            self.arrive_in = saved
-                .channel
-                .map(|channel| (channel, saved.channel_password.clone()));
+            let reshare = Reshare::new(&saved, restarted);
             self.unattended = true;
-            tasks.push(self.update(Message::Connect(index)));
+            tasks.push(self.return_to(index, saved, reshare));
             self.unattended = false;
-            self.arrive_in = None;
             if let Some(id) = self.session_at(&address).map(|session| session.id)
                 && let Some(session) = self.session_mut(id)
             {
                 session.activate_on_connect = false;
-                session.reshare = Reshare::new(&saved, restarted);
-                session.mic = MicBack::new(&saved);
-                session.resume = Some(saved);
             }
         }
         if let Some(id) = active
@@ -6591,6 +7776,37 @@ impl App {
         }
     }
 
+    /// Gives the settings file that can't be read another name, so that a new one doesn't
+    /// replace it. False if it couldn't, with the problem already shown.
+    fn put_damaged_aside(&mut self) -> bool {
+        let Some(path) = self.settings_path.clone() else {
+            return false;
+        };
+        let kept = settings::spare_name(&path);
+        match std::fs::rename(&path, &kept) {
+            Ok(()) => {
+                tracing::warn!(kept = %kept.display(), "starting over with settings");
+                self.settings_damaged = None;
+                true
+            }
+            // Somebody deleted it meanwhile.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.settings_damaged = None;
+                true
+            }
+            Err(error) => {
+                self.alerts.raise(
+                    Source::SettingsSave,
+                    format!(
+                        "The damaged file couldn't be put aside: {}.",
+                        file_words::why(&error)
+                    ),
+                );
+                false
+            }
+        }
+    }
+
     fn save_settings(&mut self) -> bool {
         self.settings_message = None;
         self.alerts.begin(Source::SettingsSave);
@@ -6606,6 +7822,10 @@ impl App {
             return false;
         }
         self.keybinds = saved.keybinds.clone();
+        // Setup was run again from the settings of an app that couldn't read its file.
+        if self.settings_damaged.is_some() && !self.put_damaged_aside() {
+            return false;
+        }
         match self.write_settings_now(&saved) {
             Ok(()) => {
                 self.apply_settings(saved);
@@ -6617,23 +7837,28 @@ impl App {
             Err(error) => {
                 self.alerts.raise(
                     Source::SettingsSave,
-                    format!("Shortcuts applied for this session, but settings could not be saved: {error:#}"),
+                    format!("Setup can't be finished: {}.", file_words::why_any(&error)),
                 );
                 false
             }
         }
     }
 
+    /// Shortcuts just chosen can't be used, as the card says each time.
+    pub(crate) fn shortcuts_refused(&mut self, why: &anyhow::Error) {
+        self.alerts.begin(Source::Shortcuts);
+        self.alerts.raise(Source::Shortcuts, format!("{why:#}"));
+    }
+
     /// Applies the shortcuts as recorded and stores only them.
     fn save_keybinds(&mut self) {
-        self.alerts.begin(Source::Shortcuts);
         let keys = self.keybind_draft.trimmed();
         let whisper = self.whisper.clone();
         if let Err(error) = keys
             .parse_with(&whisper)
             .and_then(|_| self.configure_shortcuts(&keys, &whisper))
         {
-            self.alerts.raise(Source::Shortcuts, format!("{error:#}"));
+            self.shortcuts_refused(&error);
             return;
         }
         self.keybinds = keys.clone();
@@ -6648,6 +7873,8 @@ impl App {
         keys: &shortcuts::Keybinds,
         whisper: &whisper::Settings,
     ) -> anyhow::Result<()> {
+        #[cfg(test)]
+        self.shortcuts_given.clone_from(keys);
         if !shortcuts::supported() {
             self.shortcut_error =
                 Some("Global shortcuts need X11; native Wayland is not supported.".into());
@@ -6662,14 +7889,35 @@ impl App {
                 return Err(error);
             }
             self.shortcut_error = None;
+            self.report_taken_shortcuts(keys, whisper);
+        } else {
             self.alerts.recover(Source::Shortcuts);
-            self.report_taken_shortcuts(keys);
         }
         Ok(())
     }
 
+    /// Says that nobody hears you while push-to-talk has no key and you are on a server. The mode
+    /// and its key are two steps in Settings and in setup, so it waits until those are closed.
+    fn check_push_to_talk(&mut self) {
+        let mut sessions = self.sessions.iter();
+        let unheard = self.transmission.mode == transmission::Mode::PushToTalk
+            && !self.loopback
+            && sessions.any(ServerSession::controls_reachable)
+            && push_to_talk_trouble(&self.keybinds).is_some();
+        let setting_up = self.settings_page.is_some() || self.onboarding.is_some();
+        if unheard == self.unheard || (unheard && setting_up) {
+            return;
+        }
+        self.unheard = unheard;
+        self.alerts.recover(Source::PushToTalk);
+        if let Some(trouble) = push_to_talk_trouble(&self.keybinds).filter(|_| unheard) {
+            self.alerts.raise(Source::PushToTalk, trouble);
+        }
+    }
+
     /// Has the push-to-talk key listened for while it is how you talk, and left alone otherwise.
     fn sync_push_to_talk(&mut self) {
+        self.check_push_to_talk();
         let used = self.transmission.mode == transmission::Mode::PushToTalk;
         let Some(shortcuts) = &mut self.shortcuts else {
             return;
@@ -6677,15 +7925,15 @@ impl App {
         match shortcuts.set_ptt_used(used) {
             Ok(false) => {}
             Ok(true) => {
-                let keys = self.keybinds.clone();
-                self.report_taken_shortcuts(&keys);
+                let keys = self.keys_in_use();
+                self.report_taken_shortcuts(&keys, &self.whisper.clone());
             }
             Err(error) => self.alerts.raise(Source::Shortcuts, format!("{error:#}")),
         }
     }
 
     /// Says which shortcuts another app holds, or clears that once none is.
-    fn report_taken_shortcuts(&mut self, keys: &shortcuts::Keybinds) {
+    fn report_taken_shortcuts(&mut self, keys: &shortcuts::Keybinds, whisper: &whisper::Settings) {
         let taken = self
             .shortcuts
             .as_ref()
@@ -6700,7 +7948,7 @@ impl App {
         let shortcuts: Vec<String> = taken
             .iter()
             .map(|binding| match binding {
-                shortcuts::Binding::Whisper(_) => keyboard::in_words(&self.whisper_key(*binding)),
+                shortcuts::Binding::Whisper(key) => keyboard::in_words(whisper.shortcut(*key)),
                 _ => keyboard::in_words(keys.get(*binding)),
             })
             .collect();
@@ -6717,10 +7965,10 @@ impl App {
                 .to_owned()
             })
             .collect();
-        self.alerts.begin(Source::Shortcuts);
-        self.alerts.raise(
+        // Closed by hand, the card stays closed while there is nothing new to say.
+        self.alerts.raise_once(
             Source::Shortcuts,
-            format!(
+            &format!(
                 "Another app is using {}, so the {} {} off. Flexspeak takes {} as soon as {} free.",
                 spoken_list(&shortcuts),
                 spoken_list(&actions),
@@ -6740,17 +7988,26 @@ impl App {
         {
             return Task::none();
         }
-        if self.transmission.mode == transmission::Mode::PushToTalk
+        let push_to_talk = self.transmission.mode == transmission::Mode::PushToTalk;
+        // Setup registers no shortcuts before it ends, and the test needs the key to talk.
+        if self.onboarding.is_some() && push_to_talk && !self.give_back_shortcuts() {
+            return Task::none();
+        }
+        // On a server you still hear everyone, and a card says that nobody hears you. The
+        // microphone test would only be silent.
+        if loopback
+            && push_to_talk
             && (!shortcuts::supported()
                 || !self
                     .shortcuts
                     .as_ref()
                     .is_some_and(shortcuts::Shortcuts::has_ptt))
         {
+            self.alerts.begin(Source::Shortcuts);
             self.alerts.raise(
                 Source::Shortcuts,
                 if shortcuts::supported() {
-                    "Push-to-talk needs a working global shortcut. Set one in Settings, or choose another transmission mode."
+                    "The microphone test needs a push-to-talk key that works. Set one, or choose another transmission mode."
                 } else {
                     "Push-to-talk needs a global shortcut, which native Wayland doesn't allow. Choose another transmission mode."
                 },
@@ -6760,23 +8017,16 @@ impl App {
         if self.transmission.mode == transmission::Mode::VoiceActivation
             && !audio_processing::AVAILABLE
         {
-            self.alerts.raise(Source::Audio, "Speech detection is available on Mac and Windows. Choose continuous transmission or push-to-talk.");
+            self.alerts.raise(Source::Connection, "Speech detection is available on Mac and Windows. Choose continuous transmission or push-to-talk.");
             return Task::none();
         }
-        let (Some(input), Some(output)) = (self.input.clone(), self.output.clone()) else {
-            self.alerts.raise(
-                Source::Audio,
-                "Choose an available microphone and playback device first.",
-            );
-            return Task::none();
-        };
         let address = self.address.trim().to_owned();
         let saved = self
             .servers
             .iter()
             .find(|server| server.address.trim() == address);
         let nickname = saved
-            .map_or(self.nickname.trim(), |server| self.nickname_on(server))
+            .map_or(self.usual_nickname(), |server| self.nickname_on(server))
             .to_owned();
         if !loopback && (address.is_empty() || nickname.is_empty()) {
             self.raise_active(Source::Connection, "Enter a server address and nickname.");
@@ -6809,6 +8059,7 @@ impl App {
         self.next_session += 1;
         let surfaces = self.home.streaming.surfaces.clone();
         let visible = self.home.streaming.visible.clone();
+        let subscribe_all = Arc::new(AtomicBool::new(self.everyone_shows_at(&address)));
         let config = client::Config {
             id,
             listening: self.listening.clone(),
@@ -6819,7 +8070,7 @@ impl App {
             ptt: self.ptt.clone(),
             whisper: self.whisper_shared.clone(),
             channel_health_visible: self.channel_health_visible.clone(),
-            subscribe_all: self.subscribe_all.clone(),
+            subscribe_all: subscribe_all.clone(),
             hide_system_clients: self.hide_system_clients.clone(),
             streaming_visible: visible.clone(),
             video_surfaces: surfaces.clone(),
@@ -6833,15 +8084,15 @@ impl App {
                 self.arrive_in.take()
             },
             unattended: self.unattended && !loopback,
-            input,
-            output,
+            input: self.input.clone(),
+            output: self.output.clone(),
         };
         if self.idle() {
             self.ptt.store(false, Ordering::Release);
+            self.devices_opening();
         }
-        self.alerts.begin(Source::Audio);
         self.alerts.begin(Source::Worker);
-        match client::start(config, loopback) {
+        match (self.start_client)(config, loopback) {
             Ok((sender, events)) => {
                 // The log's other lines have the number alone.
                 tracing::info!(
@@ -6855,6 +8106,7 @@ impl App {
                     ServerSession::new(id, name, address, self.password.clone(), surfaces, visible);
                 session.session = Some(sender);
                 session.known_as = known_as.unwrap_or_default();
+                session.subscribe_all = subscribe_all;
                 session.nickname = nickname;
                 session.identity = key;
                 session.controls_pending = !loopback;
@@ -6876,9 +8128,11 @@ impl App {
                 Task::Events(id, events)
             }
             Err(error) => {
-                self.alerts.raise(
-                    Source::Audio,
-                    format!("Cannot start audio worker: {error:#}"),
+                self.alerts.raise_caused(
+                    Source::Connection,
+                    "Flexspeak has no room for another connection. Close other programs, or \
+                     restart Flexspeak.",
+                    Some(&format!("{error:#}")),
                 );
                 Task::none()
             }
@@ -6892,8 +8146,22 @@ impl App {
         }
         let session = self.monster.session.clone();
         let cans = self.monster.cans.len();
+        let signing_in = self.sign_in_field();
         trace_message(&message);
         let mut task = self.update_inner(message);
+        // A sign-in step that comes up is ready to type into.
+        if let field = self.sign_in_field()
+            && field != signing_in
+            && let Some(edit) = field.map(|field| match field {
+                SignInField::Email => &mut self.ui.monster_email,
+                SignInField::Code => &mut self.ui.monster_login_code,
+                SignInField::Username => &mut self.ui.monster_name,
+            })
+        {
+            edit.focused = true;
+            // Of two fields that want the cursor, the first on the page would get it.
+            self.ui.settings_search.focused = false;
+        }
         if self.reveal_unseen() {
             task = Task::batch([task, self.finish_reveal()]);
         }
@@ -6903,8 +8171,12 @@ impl App {
         }
         // Whatever the message added to a conversation goes to the history on disk.
         self.chat_persist();
+        self.settle_notices();
         // Signing in or out of the collection server starts or stops settings sync.
         if self.monster.session != session {
+            if std::mem::take(&mut self.monster.deleted) {
+                self.account_deleted();
+            }
             // A question about the account that was signed in.
             self.ui.account_delete = false;
             // Other people's levels belong to the account that asked for them.
@@ -6929,88 +8201,17 @@ impl App {
     fn update_inner(&mut self, message: Message) -> Task {
         let _trace = profiler::scope(profiler::Category::Ui, "ui.update");
         match message {
-            Message::SetupNext => {
-                self.end_recording();
-                if !self.idle() || self.permissions.pending.is_some() {
-                    return Task::none();
-                }
-                if let Some(step) = self.onboarding {
-                    if let Err(error) = step.validate(&self.nickname, &self.address) {
-                        self.onboarding_error = Some(error.into());
-                        return Task::none();
-                    }
-                    self.onboarding_error = None;
-                    if step == onboarding::Step::Server
-                        && let Ok(address) = onboarding::normalize_address(&self.address)
-                    {
-                        self.address = address;
-                    }
-                    // A build without a backend has no account step.
-                    let next = step
-                        .next()
-                        .filter(|next| *next != onboarding::Step::Account || self.monster.online());
-                    match next {
-                        // Setup is saved on the way in, so leaving the account step, signed in
-                        // or not, only closes setup.
-                        Some(onboarding::Step::Account) => {
-                            if self.save_setup() {
-                                self.show_setup_step(onboarding::Step::Account, true);
-                                return self.connect_backend();
-                            }
-                        }
-                        Some(next) => self.show_setup_step(next, true),
-                        None if step == onboarding::Step::Account => self.close_setup(),
-                        None => {
-                            if self.save_setup() {
-                                self.close_setup();
-                            }
-                        }
-                    }
-                }
-            }
-            Message::ImportTs6 => {
-                let Some(path) = self.ts6_path.clone() else {
-                    // Only TeamSpeak 3 is here, which has these two to bring over.
-                    return Task::batch([self.import_identities(None), self.read_contacts()]);
-                };
-                match ts6_import::read(&path) {
-                    Ok(imported) => {
-                        self.apply_ts6(&imported);
-                        self.ts6 = Some(imported);
-                        self.onboarding_error = None;
-                        return Task::batch([self.import_identities(None), self.read_contacts()]);
-                    }
-                    // TeamSpeak's format isn't documented, so this can happen after its updates.
-                    Err(_) => {
-                        self.onboarding_error = Some(
-                            "Couldn't read your TeamSpeak 6 settings. You can set things up here instead."
-                                .into(),
-                        );
-                    }
-                }
-            }
-            Message::DropTs6Server(address) => {
-                if let Some(imported) = &mut self.ts6 {
-                    imported.servers.retain(|server| *server != address);
-                }
-            }
-            Message::SetupBack => {
-                self.end_recording();
-                if self.idle()
-                    && self.permissions.pending.is_none()
-                    && let Some(previous) = self.onboarding.and_then(onboarding::Step::previous)
-                {
-                    self.onboarding_error = None;
-                    self.show_setup_step(previous, false);
-                }
-            }
+            Message::SetupNext => return self.setup_next(),
+            Message::SetupBack => self.setup_back(),
+            Message::TeamSpeak(msg) => return self.update_teamspeak(msg),
+            Message::SetupRemember(on) => self.setup.remember = Some(on),
             Message::RequestPermission(kind) => {
                 if self.idle() && self.permissions.pending.is_none() {
                     self.permissions.pending = Some(kind);
                     self.permissions.messages[kind.index()] =
                         Some("Waiting for the operating system…".into());
                     return Task::perform(
-                        permissions::request(kind, self.output.clone()),
+                        permissions::request(kind, self.output_now()),
                         move |result| {
                             Message::PermissionDone(
                                 kind,
@@ -7086,16 +8287,15 @@ impl App {
             }
             Message::RecordShortcut(binding) => {
                 // The keys are handed back meanwhile, so one held now would never be let go.
-                self.stop_whisper();
+                if self.whispering.as_ref().is_some_and(|whisper| whisper.held) {
+                    self.stop_whisper();
+                }
                 if self.key_capture.is_none()
                     && let Some(shortcuts) = &mut self.shortcuts
                 {
                     shortcuts.suspend();
                 }
-                self.key_capture = Some(KeyCapture {
-                    binding,
-                    error: None,
-                });
+                self.key_capture = Some(KeyCapture::new(binding));
                 self.ui.key_capture.focused = true;
                 self.settings_message = None;
             }
@@ -7119,7 +8319,7 @@ impl App {
                         return Task::none();
                     }
                     shortcuts::Recorded::Unusable => {
-                        capture.error = Some("This key can't be a shortcut. Press another.".into());
+                        capture.refuse("This key can't be a shortcut. Press another.");
                         return Task::none();
                     }
                     // Any shortcut may be left unset.
@@ -7132,7 +8332,7 @@ impl App {
                 }
                 let next = self.keybind_draft.with(binding, shortcut);
                 if let Err(error) = next.parse_with(&self.whisper) {
-                    capture.error = Some(format!("{error:#}"));
+                    capture.refuse(format!("{error:#}"));
                     return Task::none();
                 }
                 self.keybind_draft = next;
@@ -7142,35 +8342,11 @@ impl App {
                     self.save_keybinds();
                 }
             }
-            Message::ReloadSettings => {
-                if self.idle()
-                    && let Some(path) = self.settings_path.clone()
-                {
+            Message::StartOver => {
+                if self.idle() && self.settings_damaged.is_some() && self.put_damaged_aside() {
                     self.alerts.begin(Source::SettingsLoad);
-                    if let Some(writer) = &self.settings_writer {
-                        writer.settle(settings_writer::FINISH_LIMIT);
-                    }
-                    match settings::load(&path) {
-                        Ok(Some(saved)) => {
-                            match self.configure_shortcuts(&saved.keybinds, &saved.whisper) {
-                                Ok(()) => {
-                                    self.apply_settings(saved);
-                                    if self.problem_reports != Some(true) {
-                                        self.reports_chosen(false);
-                                    }
-                                    self.alerts.recover(Source::SettingsLoad);
-                                    self.settings_message = Some("Settings reloaded".into());
-                                }
-                                Err(error) => {
-                                    self.alerts.raise(Source::Shortcuts, format!("{error:#}"))
-                                }
-                            }
-                        }
-                        Ok(None) => self.begin_setup(),
-                        Err(error) => self
-                            .alerts
-                            .raise(Source::SettingsLoad, format!("{error:#}")),
-                    }
+                    self.alerts.begin(Source::SettingsSave);
+                    self.begin_setup();
                 }
             }
             Message::CopyErrorLog => return Task::Copy(self.alerts.history_text()),
@@ -7232,11 +8408,12 @@ impl App {
                 if self.monster.reveal.is_some() {
                     return Task::none();
                 }
+                let now = chrono::Utc::now().timestamp();
                 if self.monster.online() {
-                    let effects = self.monster.add_online(flavour);
+                    let effects = self.monster.add_online(flavour, now);
                     return self.monster_effects(effects);
                 }
-                self.monster.add(flavour, chrono::Utc::now().timestamp());
+                self.monster.add(flavour, now);
                 return self.after_submit();
             }
             Message::MonsterRevealTick => {
@@ -7312,24 +8489,18 @@ impl App {
                 return self.monster_effects(effects);
             }
             Message::MonsterAnswer(answer) => {
-                let added = matches!(answer, monster::Answer::Added(Ok(_)));
-                let deleted =
-                    self.monster.deleting && matches!(answer, monster::Answer::Deleted(Ok(())));
                 let naming = matches!(self.monster.gate, Some(monster::Gate::Name { .. }));
                 let effects = self.monster.answer(answer);
                 if !naming {
                     self.offer_username();
                 }
                 let task = self.monster_effects(effects);
-                if deleted {
-                    if let Some(settings) = &self.settings_path {
-                        self.monster.put_local_away(settings);
-                    }
-                    if !self.recap.account_deleted() {
-                        self.usage_data_not_deleted();
-                    }
+                if std::mem::take(&mut self.monster.local_done)
+                    && let Some(settings) = collection_home(self.settings_path.as_deref())
+                {
+                    self.monster.put_local_away(settings, "moved");
                 }
-                if added {
+                if std::mem::take(&mut self.monster.fresh) {
                     return Task::batch([task, self.after_submit()]);
                 }
                 return task;
@@ -7347,6 +8518,11 @@ impl App {
                     return Task::none();
                 }
                 let effects = if self.monster.online() {
+                    // Cans kept here that never reached the account go to it now.
+                    if self.monster.session.is_some() {
+                        self.monster
+                            .read(collection_home(self.settings_path.as_deref()));
+                    }
                     self.monster.warm()
                 } else {
                     // Only a collection already kept: launch never makes the file.
@@ -7380,6 +8556,13 @@ impl App {
                 if !slid {
                     self.save_caffeine();
                 }
+            }
+            Message::AnnounceCards(on) => {
+                self.announce_cards = on;
+                self.save_preference(
+                    |saved| saved.announce_cards = on,
+                    "The choice applies for now but was not saved",
+                );
             }
             Message::CaffeineWeight(weight) => {
                 // As with the mark: a drag is saved once its options fold away or the app
@@ -7446,10 +8629,19 @@ impl App {
                 }
             }
             Message::SettingsSyncChoice(choice) => {
+                if choice == settings_sync::Choice::Account {
+                    // Setup would add these servers again on its way back through the steps.
+                    self.teamspeak.taken = None;
+                }
                 let now = Instant::now();
                 return self.with_settings_sync(|sync, ctx| sync.choose(choice, now, ctx));
             }
             Message::SettingsSyncAnswer(answer) => {
+                // What was changed here a moment ago, in the file as well, is joined with it.
+                if self.settings_sync.brings_news(&answer) {
+                    self.take_edits();
+                    self.flush_sliders();
+                }
                 let now = Instant::now();
                 return self.with_settings_sync(|sync, ctx| sync.answer(now, answer, ctx));
             }
@@ -7608,7 +8800,8 @@ impl App {
                     return Task::SaveChatFile { token, name };
                 }
             }
-            Message::ChatDownloadTo(token, path) => {
+            Message::ChatDownloadTo(token, Err(why)) => self.previews.no_place(&token, why),
+            Message::ChatDownloadTo(token, Ok(path)) => {
                 if let Some(path) = path.clone()
                     && let Some((grant, stop)) = self.previews.save_to(&token, Some(path.clone()))
                 {
@@ -7691,7 +8884,13 @@ impl App {
                     Some(id) => {
                         retries.remove(id);
                     }
-                    None => retries.clear(),
+                    None => {
+                        retries.clear();
+                        // Nor must somebody who has only just left, once they are back.
+                        let session = self.server_mut();
+                        session.rewatch.clear();
+                        session.departures.clear();
+                    }
                 }
                 if self.command(client::Command::StopWatching(id.clone())) {
                     match id {
@@ -7830,50 +9029,48 @@ impl App {
                         return Task::none();
                     }
                     sharing.editing = shown.as_ref().map(|share| share.key);
+                    sharing.quality_chosen = false;
                     match shown {
                         // The dialog shows what the share runs with, to change while live.
                         Some(share) => {
                             sharing.quality = share.quality;
                             sharing.access = share.access;
                             sharing.audio = share.asks_sound();
+                            sharing.audio_device = share.output;
                             let subject = self.share_subject(share.kind.as_ref());
                             self.server_mut().streaming.sharing.subject = subject;
+                            self.server_mut().streaming.share_open = true;
+                            // Its sound can come from another output, of those there are now.
+                            return self.read_devices();
                         }
                         None => {
-                            // How the last share ended is old news in a dialog starting a new one.
-                            sharing.ended.clear();
-                            sharing.pick_free();
+                            let defaults = self.share_defaults;
+                            let sharing = &mut self.server_mut().streaming.sharing;
+                            sharing.audio_device = None;
+                            sharing.pick_free(defaults.audio);
                             let chosen = sharing.selected.as_ref().map(|s| s.kind.clone());
                             let subject = self.share_subject(chosen.as_ref());
-                            let defaults = self.share_defaults;
                             let sharing = &mut self.server_mut().streaming.sharing;
                             sharing.subject = subject;
                             sharing.apply(defaults);
-                            // One share sending system audio is enough; a second would double it.
-                            if sharing.shares.iter().any(|share| share.asks_sound()) {
-                                sharing.audio = false;
-                            }
+                            self.server_mut().streaming.share_open = true;
+                            // Windows, screens and cameras come and go, so each opening looks
+                            // again. What was found before shows meanwhile.
+                            let refresh = self.update(Message::RefreshShareSources);
+                            return Task::batch([refresh, self.take_share_preview()]);
                         }
                     }
-                    self.server_mut().streaming.share_open = true;
-                    if self.server().streaming.sharing.sources.is_empty() {
-                        return self.update(Message::RefreshShareSources);
-                    }
-                    return self.take_share_preview();
                 }
             }
             Message::CloseShare => {
-                self.server_mut().streaming.share_open = false;
-                self.server_mut().streaming.sharing.previews.clear();
                 self.remember_share();
-                self.server_mut().streaming.sharing.editing = None;
-                self.ui.open = None;
-                self.ui.share_group = None;
+                self.close_share();
             }
             // While sharing, the quality changes at once, for viewers already watching too.
             Message::ShareQuality(quality) => {
                 if quality.validate().is_ok() {
                     self.server_mut().streaming.sharing.quality = quality;
+                    self.server_mut().streaming.sharing.quality_chosen = true;
                     self.configure_share();
                 }
             }
@@ -7950,7 +9147,8 @@ impl App {
                 match next {
                     Some(source) => return self.update(Message::ShareSource(source)),
                     None => {
-                        self.server_mut().streaming.sharing.selected = None;
+                        let sound = self.share_defaults.audio;
+                        self.server_mut().streaming.sharing.select(None, sound);
                         self.follow_share_source();
                     }
                 }
@@ -7966,8 +9164,8 @@ impl App {
                 {
                     self.server_mut().streaming.sharing.loading = true;
                     self.server_mut().streaming.sharing.previews.clear();
-                    self.begin_alert(Source::StreamPublish);
-                    return Task::perform(
+                    self.begin_alert(Source::StreamStart);
+                    let sources = Task::perform(
                         async {
                             tokio::task::spawn_blocking(streaming::share_sources)
                                 .await
@@ -7976,6 +9174,8 @@ impl App {
                         },
                         Message::ShareSources,
                     );
+                    // The dialog lists the outputs its sound can come from, too.
+                    return Task::batch([sources, self.read_devices()]);
                 }
             }
             // The computer's own list, so whichever server is on screen by now can have it; that
@@ -7984,44 +9184,42 @@ impl App {
                 let asked = std::mem::take(&mut self.server_mut().streaming.sharing.loading);
                 match result {
                     Ok(sources) => {
-                        if self
-                            .server()
-                            .streaming
-                            .sharing
-                            .selected
-                            .as_ref()
-                            .is_some_and(|selected| !sources.contains(selected))
-                        {
-                            self.server_mut().streaming.sharing.selected = None;
-                        }
                         // Opened to choose a window, the dialog waits for you to pick one.
-                        if self.server().streaming.sharing.selected.is_none()
-                            && self.ui.share_group
-                                != Some(streaming::publishing::SourceGroup::Window)
-                        {
-                            self.server_mut().streaming.sharing.selected =
-                                streaming::publishing::default_source(
-                                    &sources,
-                                    &self.ui.quick_sources,
-                                );
+                        let waits =
+                            self.ui.share_group == Some(streaming::publishing::SourceGroup::Window);
+                        let likely =
+                            streaming::publishing::default_source(&sources, &self.ui.quick_sources);
+                        let sound = self.share_defaults.audio;
+                        let sharing = &mut self.server_mut().streaming.sharing;
+                        sharing.found(sources, sound);
+                        // The options of a running share have nothing to choose.
+                        if sharing.editing_share().is_some() {
+                            return Task::none();
                         }
-                        self.server_mut().streaming.sharing.sources = sources;
-                        self.server_mut().streaming.sharing.pick_free();
+                        if sharing.selected.is_none() && !waits {
+                            sharing.select(likely, sound);
+                        }
+                        sharing.pick_free(sound);
                         self.follow_share_source();
                         return self.take_share_preview();
                     }
-                    Err(error) if asked => self.raise_active(Source::StreamPublish, error),
-                    Err(_) => {}
+                    Err(error) => {
+                        tracing::warn!(target: "flexspeak::stream", source = ?Source::StreamStart, error, "what can be shared couldn't be listed");
+                        if asked {
+                            self.raise_active(
+                                Source::StreamStart,
+                                "Your screens and windows couldn't be listed. Try again.",
+                            );
+                        }
+                    }
                 }
             }
             Message::ShareSource(source) => {
                 let sharing = &self.server().streaming.sharing;
                 if sharing.editing_share().is_none() && !sharing.in_use(&source) {
-                    // A camera share starts without system sound; voice chat remains separate.
-                    if source.kind.is_camera() {
-                        self.server_mut().streaming.sharing.audio = false;
-                    }
-                    self.server_mut().streaming.sharing.selected = Some(source);
+                    let sound = self.share_defaults.audio;
+                    let sharing = &mut self.server_mut().streaming.sharing;
+                    sharing.select(Some(source), sound);
                     self.follow_share_source();
                     return self.take_share_preview();
                 }
@@ -8031,11 +9229,24 @@ impl App {
                 sharing.finish_preview(&source, still);
             }
             Message::ShareAudio(audio) => {
-                // On a running share without a device the switch stays off, as the button does.
-                let running = self.server().streaming.sharing.editing_share().is_some();
-                let audio = audio && (!running || self.system_audio_for_running_share().is_some());
+                let running = self.server().streaming.sharing.editing_share();
+                let running = running.map(|share| share.key);
+                if audio && running.is_some() {
+                    let device = self.sound_to_share();
+                    let found = device.is_some();
+                    let sharing = &mut self.server_mut().streaming.sharing;
+                    sharing.audio_device = device;
+                    // Without a device the switch stays off, as the button does.
+                    if !found {
+                        sharing.audio = false;
+                        return Task::none();
+                    }
+                }
                 self.server_mut().streaming.sharing.audio = audio;
                 self.configure_share();
+                if (self.server().streaming.sharing).sound_is_a_choice(running) {
+                    self.remember_share_sound(audio);
+                }
             }
             Message::StreamingHardwareAv1(on) => {
                 self.stream_options.hardware_av1 = on;
@@ -8052,13 +9263,16 @@ impl App {
                 );
             }
             Message::ShareAudioOutput(device) => {
-                self.server_mut().streaming.sharing.audio_device = Some(device);
+                let sharing = &mut self.server_mut().streaming.sharing;
+                if sharing.editing_share().is_some() {
+                    sharing.audio_device = Some(device.clone());
+                }
+                self.keep_share_output(device);
                 self.configure_share();
             }
             Message::StartSharing => {
                 let sharing = &self.server().streaming.sharing;
-                // While the list is looked up again, what is chosen may be about to go.
-                if let Some(source) = sharing.selected.clone().filter(|_| !sharing.loading) {
+                if let Some(source) = sharing.selected.clone() {
                     let access = sharing.access;
                     return self.start_share(source, access, true);
                 }
@@ -8105,40 +9319,45 @@ impl App {
                 self.ui.quick_sources = result.unwrap_or_default();
             }
             Message::ShareAgain(id, found) => self.shares_found(id, found),
+            Message::EndedShares(id, true) => return self.share_ended_again(id),
+            Message::EndedShares(id, false) => {
+                if let Some(session) = self.session_mut(id) {
+                    session.ended_shares = None;
+                }
+            }
             Message::StopSharing(key) => {
                 if let Some(id) = self.active {
                     self.stop_sharing(id, key);
                 }
             }
             Message::StopSharingOn(id) => self.stop_sharing(id, None),
-            Message::DecideViewer(key, id, allow) => {
-                self.command(client::Command::DecideViewer(key, id, allow));
+            Message::DecideViewer(id, key, viewer, allow) => {
+                self.send_to(id, client::Command::DecideViewer(key, viewer, allow));
             }
             Message::ShareSystemAudio(key, on) => {
-                let Some((quality, camera)) =
-                    self.server().streaming.sharing.share(key).map(|share| {
-                        let camera = share.kind.as_ref().is_some_and(|kind| kind.is_camera());
-                        (share.quality, camera)
-                    })
-                else {
+                let sharing = &self.server().streaming.sharing;
+                let Some(share) = sharing.share(key).cloned() else {
                     return Task::none();
                 };
                 let audio = if on {
-                    // Without a device, turning on would change nothing and say nothing.
-                    let Some(device) = self.system_audio_for_running_share() else {
+                    // The output it came from before. Without any, turning it on would change
+                    // nothing, and a notice says so.
+                    self.begin_alert(Source::StreamAudio);
+                    let Some(device) = share.output.or_else(|| self.sound_to_share()) else {
                         return Task::none();
                     };
                     Some(device)
                 } else {
                     None
                 };
+                let quality = share.quality;
                 let live = streaming::LiveShare { audio, quality };
                 // The open dialog showing this share follows.
                 let sharing = &mut self.server_mut().streaming.sharing;
                 if sharing.editing == Some(key) {
                     sharing.audio = on;
                 }
-                if !camera {
+                if sharing.sound_is_a_choice(Some(key)) {
                     self.remember_share_sound(on);
                 }
                 self.command(client::Command::ConfigureSharing(key, live));
@@ -8153,7 +9372,9 @@ impl App {
                     self.trace_summary = None;
                     match profiler::Recording::start() {
                         Ok(recording) => self.recording = Some(recording),
-                        Err(error) => self.alerts.raise(Source::Trace, error.to_string()),
+                        Err(error) => {
+                            (self.alerts).raise(Source::Trace, file_words::sentence(&error));
+                        }
                     }
                 }
             }
@@ -8198,7 +9419,7 @@ impl App {
             Message::OpenLogFolder => {
                 if let Some(folder) = self.log_folder.clone() {
                     let _ = std::fs::create_dir_all(&folder);
-                    self.open_folder(&folder, None, Source::Diagnostics);
+                    self.open_folder(&folder, None);
                 }
             }
             Message::SaveDiagnostics => {
@@ -8214,7 +9435,8 @@ impl App {
                             tokio::task::spawn_blocking(move || {
                                 // The bundle takes the file along as it is now.
                                 settings_writer::finish();
-                                diagnostics::save_bundle(report).map_err(|e| format!("{e:#}"))
+                                diagnostics::save_bundle(report)
+                                    .map_err(|error| file_words::why_any(&error))
                             })
                             .await
                             .map_err(|e| e.to_string())
@@ -8230,12 +9452,12 @@ impl App {
                     Ok(path) => {
                         self.alerts.recover(Source::Diagnostics);
                         let folder = path.parent().unwrap_or(&path).to_path_buf();
-                        self.open_folder(&folder, Some(&path), Source::Diagnostics);
+                        self.open_folder(&folder, Some(&path));
                         self.diagnostics_path = Some(path);
                     }
                     Err(error) => self.alerts.raise(
                         Source::Diagnostics,
-                        format!("The diagnostics couldn't be saved: {error}"),
+                        format!("The diagnostics couldn't be saved: {error}."),
                     ),
                 }
             }
@@ -8247,8 +9469,8 @@ impl App {
                         .as_mut()
                         .is_some_and(shortcuts::Shortcuts::retry)
                 {
-                    let keys = self.keybinds.clone();
-                    self.report_taken_shortcuts(&keys);
+                    let (keys, whisper) = (self.keybinds.clone(), self.whisper.clone());
+                    self.report_taken_shortcuts(&keys, &whisper);
                 }
                 self.refresh_visible_permissions();
                 if self
@@ -8260,6 +9482,11 @@ impl App {
                 self.save_gains(true);
                 self.process_usage = self.process_monitor.sample();
                 let now = Instant::now();
+                if now.duration_since(self.window_place_checked) >= WINDOW_PLACE_CHECK {
+                    self.window_place_checked = now;
+                    self.save_window_place();
+                }
+                self.take_edits();
                 self.voice_memory.tick(&self.hub, now);
                 for session in &mut self.sessions {
                     if session.connected {
@@ -8267,19 +9494,12 @@ impl App {
                         session.client_history.advance(now);
                     }
                     // A message the server never sent back is shown after a short wait.
-                    let (own, channel) = match &session.state.current {
-                        Some(channel) => (
-                            channel
-                                .members
-                                .iter()
-                                .find(|member| member.is_self)
-                                .map_or(session.nickname.as_str(), |member| member.name.as_str()),
-                            channel.title(),
-                        ),
-                        None => (session.nickname.as_str(), ""),
-                    };
-                    let (own, channel) = (own.to_owned(), channel.to_owned());
-                    session.chat.overdue(now, &own, &channel);
+                    let me =
+                        session.state.current.as_ref().and_then(|channel| {
+                            channel.members.iter().find(|member| member.is_self)
+                        });
+                    let own = me.map_or(&session.nickname, |member| &member.name);
+                    session.chat.overdue(now, own);
                 }
                 for (id, stream) in self.due_watch_retries(now) {
                     tracing::info!(
@@ -8290,6 +9510,7 @@ impl App {
                     );
                     self.send_to(id, client::Command::WatchStream(stream));
                 }
+                self.tell_of_departures(now);
                 self.cpu_history
                     .push(now, self.process_usage.cpu_percent.map(f64::from));
                 self.ram_history.push(
@@ -8335,63 +9556,29 @@ impl App {
             }
             Message::Address(value) => {
                 if self.idle() {
-                    if self.address != value {
-                        self.password.clear();
-                    }
-                    self.address = value;
+                    self.enter_setup_address(value);
                     self.settings_message = None;
                     self.onboarding_error = None;
                 }
             }
             Message::Nickname(value) => {
-                if self.idle() {
-                    self.nickname = value;
-                    self.nickname_error = None;
-                    self.onboarding_error = None;
-                }
+                self.nickname = value;
+                self.nickname_error = None;
+                self.onboarding_error = None;
             }
             Message::CommitNickname => self.commit_nickname(),
             Message::Password(value) => self.password = value,
             Message::ChannelPassword(value) => self.server_mut().channel_password = value,
-            Message::Input(value) => {
-                self.input = Some(value);
-                self.save_audio();
+            Message::Input(chosen) => {
+                self.input = chosen;
+                self.devices_chosen();
             }
-            Message::Output(value) => {
-                self.output = Some(value);
-                self.save_audio();
+            Message::Output(chosen) => {
+                self.output = chosen;
+                self.devices_chosen();
             }
-            Message::Refresh => {
-                self.alerts.begin(Source::Audio);
-                match audio::devices() {
-                    Ok(devices) => {
-                        // A chosen device that's unplugged stays chosen: the hub stands in for
-                        // it and goes back to it once it returns. One Windows gave a new id is
-                        // found by its name.
-                        for (chosen, list, default) in [
-                            (&mut self.input, &devices.inputs, &devices.input),
-                            (&mut self.output, &devices.outputs, &devices.output),
-                        ] {
-                            match chosen {
-                                Some(device) => {
-                                    if let Some(found) =
-                                        audio::find_choice(list, &device.id, Some(&device.name))
-                                    {
-                                        *device = found.clone();
-                                    }
-                                }
-                                None => *chosen = default.clone(),
-                            }
-                        }
-                        self.devices = devices;
-                        self.remember_devices();
-                        self.alerts.recover(Source::Audio);
-                    }
-                    Err(error) => self
-                        .alerts
-                        .raise(Source::Audio, format!("Device detection failed: {error:#}")),
-                }
-            }
+            Message::ReadDevices => return self.read_devices(),
+            Message::DevicesRead(read) => self.devices_read(read),
             Message::Connect(index) => {
                 if self.onboarding.is_some() || self.loopback {
                     return Task::none();
@@ -8424,7 +9611,6 @@ impl App {
                     self.nickname = saved.nickname.clone();
                 }
                 self.alerts.begin(Source::Connection);
-                self.alerts.begin(Source::Audio);
                 self.alerts.recover_at(&self.address.clone());
                 self.arrive_in = arrive_in.clone();
                 let task = self.start(false);
@@ -8443,29 +9629,18 @@ impl App {
             Message::AddServer => {
                 self.ui.servers_menu = None;
                 if self.onboarding.is_none() {
-                    let alone = self.settings_page.is_none();
-                    if alone {
-                        self.open_settings(SettingsPage::Server);
-                    }
-                    self.identities.note = None;
-                    self.server_editor = Some(ServerEditor {
-                        alone,
-                        connect: alone,
+                    self.open_server_editor(ServerEditor {
+                        // From the list in Settings it only joins that list.
+                        connect: self.settings_page.is_none(),
                         identity: self.usual_identity(),
                         ..ServerEditor::default()
                     });
                 }
             }
             Message::EditServer(index) => {
-                // From the rail, Settings opens only to hold the dialog.
-                let alone = self.settings_page.is_none() && index < self.servers.len();
-                if alone {
-                    self.open_settings(SettingsPage::Server);
-                }
-                self.identities.note = None;
+                self.ui.servers_menu = None;
                 if let Some(server) = self.servers.get(index) {
-                    self.server_editor = Some(ServerEditor {
-                        alone,
+                    self.open_server_editor(ServerEditor {
                         index: Some(index),
                         name: server.name.clone(),
                         address: server.address.clone(),
@@ -8495,8 +9670,13 @@ impl App {
             }
             Message::ServerAddress(value) => {
                 if let Some(editor) = &mut self.server_editor {
+                    let pasted = onboarding::pasted(&editor.address, &value);
                     editor.address = value;
                     editor.error = None;
+                    if pasted {
+                        editor.take_link();
+                    }
+                    editor.leave_link();
                 }
             }
             Message::ServerPassword(value) => {
@@ -8508,7 +9688,7 @@ impl App {
                 if let Some(editor) = &mut self.server_editor {
                     editor.identity = id;
                 } else if self.onboarding.is_some() {
-                    self.setup_identity = Some((self.setup_about(), id));
+                    self.choose_identity_in_setup(id);
                 }
             }
             Message::PickServerIcon => {
@@ -8602,20 +9782,21 @@ impl App {
                 }
             }
             Message::PromptPassword(value) => {
-                if let Some(prompt) = &mut self.server_password_prompt {
+                if let Some(prompt) = self.server_password_prompts.front_mut() {
                     prompt.password = value;
                     prompt.error = None;
                 }
             }
             Message::PromptRemember(on) => {
-                if let Some(prompt) = &mut self.server_password_prompt {
+                if let Some(prompt) = self.server_password_prompts.front_mut() {
                     prompt.remember = on;
                 }
             }
             Message::SubmitPromptPassword => {
-                let Some(prompt) = self.server_password_prompt.take() else {
+                let Some(prompt) = self.server_password_prompts.pop_front() else {
                     return Task::none();
                 };
+                self.focus_password_prompt();
                 let Some(address) = self
                     .servers
                     .get(prompt.index)
@@ -8635,35 +9816,33 @@ impl App {
                         prompt.remember.then_some(prompt.password.as_str()),
                     );
                 }
-                return self.update(Message::Connect(prompt.index));
+                if self.session_at(&address).is_some() {
+                    return Task::none();
+                }
+                let task = self.return_to(prompt.index, prompt.back, prompt.reshare);
+                // A server that dropped out of sight comes back there.
+                if !prompt.on_screen
+                    && let Some(id) = self.session_at(&address).map(|session| session.id)
+                    && let Some(session) = self.session_mut(id)
+                {
+                    session.activate_on_connect = false;
+                }
+                return task;
             }
-            Message::CancelPromptPassword => self.server_password_prompt = None,
+            Message::CancelPromptPassword => {
+                self.server_password_prompts.pop_front();
+                self.focus_password_prompt();
+            }
             Message::SubmitServer => {
                 if let Some(index) = self.submit_server() {
                     return self.update(Message::Connect(index));
                 }
             }
-            Message::CancelServer => self.close_server_editor(),
+            Message::CancelServer => self.server_editor = None,
             Message::RemoveServer => self.remove_server(),
-            Message::TestAudio => {
-                self.alerts.begin(Source::Audio);
-                return self.start(true);
-            }
-            Message::Reconnect => {
-                if self.server().connected || self.server().reconnecting {
-                    self.command(client::Command::Reconnect);
-                } else {
-                    // Without internet at sign-in, every server waits: one press tries them all.
-                    let waiting: Vec<_> = self
-                        .sessions
-                        .iter()
-                        .filter(|session| session.outage.is_some() && !session.reconnecting)
-                        .map(|session| session.id)
-                        .collect();
-                    for id in waiting {
-                        self.send_to(id, client::Command::Reconnect);
-                    }
-                }
+            Message::TestAudio => return self.start(true),
+            Message::Reconnect(id) => {
+                self.send_to(id, client::Command::Reconnect);
             }
             Message::Stop => {
                 if let Some(id) = self.active {
@@ -8677,9 +9856,17 @@ impl App {
             }
             Message::TrayDisconnect => {
                 if let Some(id) = self.active {
-                    self.stop_session(id);
+                    // Picked from a menu, it isn't pressed by mistake: a stream alone is no
+                    // reason to ask.
+                    if self.cut_off(Some(id)).files() {
+                        self.disconnect_prompt = Some(id);
+                        self.come_forward();
+                    } else {
+                        self.stop_session(id);
+                    }
                 }
             }
+            Message::TrayQuit => return self.quit_or_ask(),
             Message::StopServer(id) => self.leave_server(id),
             Message::SwitchServer(id) => {
                 if self.session(id).is_some_and(|session| !session.stopping) {
@@ -8744,6 +9931,11 @@ impl App {
                     }
                     self.server_mut().expected_channel = Some(id);
                     self.command(client::Command::Join(id, String::new()));
+                } else if !self.loopback
+                    && let Some(why) = self.server().join_refusal(id)
+                {
+                    self.begin_alert(Source::Join);
+                    self.raise_active(Source::Join, client::sentence(why));
                 }
             }
             Message::SubmitChannelPassword => {
@@ -8763,6 +9955,7 @@ impl App {
                 }
             }
             Message::CancelChannelPassword => {
+                self.server_mut().expected_channel = None;
                 self.server_mut().password_channel = None;
                 self.server_mut().password_error = None;
                 self.server_mut().channel_password.clear();
@@ -8774,6 +9967,8 @@ impl App {
                 return self.update_software(event);
             }
             Message::Resume => return self.resume(),
+            // They may have left between the press and its release.
+            Message::SelectMember(id, _) if self.find_member(id).is_none() => {}
             Message::SelectMember(id, toggle) => {
                 if toggle {
                     if !self.server_mut().selected_members.remove(&id) {
@@ -8819,14 +10014,12 @@ impl App {
                     self.command(client::Command::MemberStats(id));
                 }
             }
-            Message::OpenPoke(id) => {
-                if let Some(member) = self.find_member(id).filter(|member| !member.is_self)
-                    && self.server().connected
-                    && !self.loopback
-                {
+            Message::OpenPoke(id) => return self.update(Message::PokePeople(vec![id])),
+            Message::PokePeople(ids) => {
+                let people = self.others(&ids);
+                if self.live() && !people.is_empty() {
                     self.server_mut().poke = Some(PokeDraft {
-                        id,
-                        name: member.name.clone(),
+                        people,
                         message: String::new(),
                     });
                     return Task::Focus(ui::Field::PokeMessage);
@@ -8834,26 +10027,37 @@ impl App {
             }
             Message::PokeText(value) => {
                 if let Some(draft) = &mut self.server_mut().poke {
-                    draft.message = value.chars().take(100).collect();
+                    draft.message = chat::untabbed(&value).chars().take(100).collect();
                 }
             }
+            // It shows in the conversation, and counts, once the server has taken it.
             Message::SubmitPoke => {
-                if let Some(draft) = self.server_mut().poke.take() {
-                    self.begin_alert(Source::Poke);
-                    let key = self
-                        .find_member(draft.id)
-                        .map(|member| client::chat_key(&member.uid, member.id));
-                    if self.command(client::Command::Poke(draft.id, draft.message.clone())) {
-                        self.recap_note(Metric::PokesSent, 1);
-                        if let Some(key) = key {
-                            self.server_mut()
-                                .chat
-                                .poke(key, &draft.name, true, &draft.message);
-                        }
-                    }
+                if let Some(draft) = self.server_mut().poke.take()
+                    && let Some(ids) = self.reachable(&draft.people, Source::Poke)
+                {
+                    self.command(client::Command::Poke(ids, draft.message));
                 }
             }
             Message::CancelPoke => self.server_mut().poke = None,
+            Message::OpenAway => {
+                if self.live() {
+                    self.server_mut().away_draft = Some(String::new());
+                    return Task::Focus(ui::Field::AwayMessage);
+                }
+            }
+            Message::AwayText(value) => {
+                if let Some(draft) = &mut self.server_mut().away_draft {
+                    *draft = value.chars().take(AWAY_LENGTH).collect();
+                }
+            }
+            Message::SubmitAway => {
+                if let Some(draft) = self.server_mut().away_draft.take() {
+                    self.set_away(Some(draft.trim().to_owned()));
+                }
+            }
+            Message::CancelAway => self.server_mut().away_draft = None,
+            Message::ComeBack => self.set_away(None),
+            Message::AboutChannel(id) => self.ask_about_channel(id),
             Message::DismissPoke => {
                 if !self.server().pokes.is_empty() {
                     self.server_mut().pokes.remove(0);
@@ -8867,13 +10071,10 @@ impl App {
                 self.chat_write_to(poke.key, &poke.from);
             }
             Message::OpenModeration(ids, action) => {
-                let ids: Vec<u16> = ids
-                    .into_iter()
-                    .filter(|id| self.find_member(*id).is_some_and(|member| !member.is_self))
-                    .collect();
-                if self.live() && !ids.is_empty() {
+                let people = self.others(&ids);
+                if self.live() && !people.is_empty() {
                     self.server_mut().moderation = Some(ModerationDraft {
-                        ids,
+                        people,
                         action,
                         reason: String::new(),
                     });
@@ -8895,12 +10096,9 @@ impl App {
             Message::SubmitModeration => {
                 if let Some(draft) = self.server_mut().moderation.take() {
                     self.server_mut().selected_members.clear();
-                    self.begin_alert(Source::Moderate);
-                    self.command(client::Command::Moderate(
-                        draft.ids,
-                        draft.action,
-                        draft.reason,
-                    ));
+                    if let Some(ids) = self.reachable(&draft.people, Source::Moderate) {
+                        self.command(client::Command::Moderate(ids, draft.action, draft.reason));
+                    }
                 }
             }
             Message::CancelModeration => self.server_mut().moderation = None,
@@ -8909,10 +10107,13 @@ impl App {
                     .server()
                     .group_edit
                     .as_ref()
-                    .is_some_and(|draft| draft.ids == ids);
-                if self.live() && !ids.is_empty() && !unchanged {
+                    .is_some_and(|draft| draft.ids() == ids);
+                let people: Vec<_> = (ids.iter())
+                    .filter_map(|id| self.find_member(*id).map(Person::of))
+                    .collect();
+                if self.live() && !people.is_empty() && !unchanged {
                     self.server_mut().group_edit = Some(GroupEditDraft {
-                        ids,
+                        people,
                         ..Default::default()
                     });
                     let state = &self.server().state;
@@ -8923,7 +10124,7 @@ impl App {
             }
             Message::ToggleServerGroup(group) => {
                 if let Some(draft) = &self.server().group_edit {
-                    let ids = draft.ids.clone();
+                    let ids = draft.ids();
                     let held = self.server_group_mark(&ids, group);
                     let waiting = draft
                         .wanted
@@ -8939,21 +10140,17 @@ impl App {
                         } else {
                             (Vec::new(), vec![group])
                         };
-                        self.send_group_edit(
-                            ids,
-                            client::GroupEdit {
-                                add: added,
-                                remove: removed,
-                                channel_group: None,
-                            },
-                        );
+                        self.send_group_edit(client::GroupEdit {
+                            add: added,
+                            remove: removed,
+                            channel_group: None,
+                        });
                     }
                 }
             }
             Message::PickChannelGroup(group) => {
                 if let Some(draft) = &self.server().group_edit {
-                    let ids = draft.ids.clone();
-                    let shared = self.shared_channel_group(&ids);
+                    let shared = self.shared_channel_group(&draft.ids());
                     let waiting = draft
                         .channel_group
                         .is_some_and(|picked| Some(picked) != shared);
@@ -8961,13 +10158,10 @@ impl App {
                         if let Some(draft) = &mut self.server_mut().group_edit {
                             draft.channel_group = Some(group);
                         }
-                        self.send_group_edit(
-                            ids,
-                            client::GroupEdit {
-                                channel_group: Some(group),
-                                ..Default::default()
-                            },
-                        );
+                        self.send_group_edit(client::GroupEdit {
+                            channel_group: Some(group),
+                            ..Default::default()
+                        });
                     }
                 }
             }
@@ -8975,6 +10169,8 @@ impl App {
                 if let Some(offer) = self.install_offer.clone()
                     && !self.installing
                 {
+                    // Tried again from its card, the dialog says that it is under way.
+                    self.install_prompt = true;
                     self.installing = true;
                     self.alerts.begin(Source::Install);
                     return Task::perform(
@@ -8995,11 +10191,32 @@ impl App {
                     diagnostics::ending_because("restarting as the installed copy");
                     return self.update(Message::Quit);
                 }
-                Err(error) => {
+                Err(stopped) => {
                     self.installing = false;
-                    self.alerts.raise(Source::Install, error);
+                    // The card with the reason would lie under the dialog.
+                    self.install_prompt = false;
+                    let (source, detail) = match stopped {
+                        updater::Stopped::Failed(why) => (Source::Install, why),
+                        updater::Stopped::Gone => (
+                            Source::Install,
+                            "The file you opened Flexspeak from isn't there any more. Download it \
+                             again."
+                                .into(),
+                        ),
+                        updater::Stopped::NotReopened => {
+                            self.install_offer = None;
+                            (
+                                Source::Installed,
+                                "It can't open by itself. Quit this copy, then open Flexspeak like \
+                                 your other apps."
+                                    .into(),
+                            )
+                        }
+                    };
+                    self.alerts.raise(source, detail);
                 }
             },
+            Message::InstallRemember(remember) => self.install_remember = remember,
             Message::DeclineInstall(forever) => {
                 self.install_prompt = false;
                 if forever {
@@ -9010,41 +10227,8 @@ impl App {
                     );
                 }
             }
-            Message::RedoSetup => {
-                if self.idle() && self.onboarding.is_none() {
-                    self.close_settings();
-                    self.tab = Tab::Home;
-                    self.redoing_setup = true;
-                    (self.setup_identity, self.setup_usual) = (None, None);
-                    self.find_ts6();
-                    self.onboarding = Some(onboarding::Step::Username);
-                    self.ui.nickname.focused = true;
-                    self.onboarding_error = None;
-                    if let Some(first) = self.servers.first() {
-                        self.address = first.address.clone();
-                        self.password = self
-                            .server_passwords
-                            .get(first.address.trim())
-                            .cloned()
-                            .unwrap_or_default();
-                    }
-                    self.sync_page_visibility();
-                }
-            }
-            Message::CancelSetup => {
-                if self.redoing_setup
-                    && self.idle()
-                    && self.permissions.pending.is_none()
-                    && let Some(saved) = self.saved.clone()
-                {
-                    self.apply_settings(saved);
-                    self.password.clear();
-                    self.onboarding = None;
-                    self.onboarding_error = None;
-                    self.redoing_setup = false;
-                    self.sync_page_visibility();
-                }
-            }
+            Message::RedoSetup => self.redo_setup(),
+            Message::CancelSetup => self.cancel_setup(),
             Message::Appearance(appearance) => self.set_appearance(appearance),
             Message::Chat(action) => return self.chat_action(action),
             Message::OpenSettingsFolder => self.open_settings_folder(),
@@ -9107,6 +10291,14 @@ impl App {
                     self.save_user_audio();
                 }
             }
+            Message::MutePeople(ids, muted) => {
+                for person in self.others(&ids) {
+                    if !person.uid.is_empty() {
+                        self.change_user_audio(person.uid, |audio| audio.muted = muted);
+                    }
+                }
+                self.save_user_audio();
+            }
             Message::ToggleAutoWatch(id) => {
                 if let Some(uid) = self
                     .find_member(id)
@@ -9147,6 +10339,12 @@ impl App {
                 self.sounds.pack = pack;
                 self.save_sounds();
             }
+            Message::FindSounds => {
+                return Task::Perform(Box::new(|| {
+                    Message::SoundsFound(Arc::new(sounds::Bank::installed()))
+                }));
+            }
+            Message::SoundsFound(bank) => self.sound_bank = bank,
             Message::SoundGroup(group, on) => {
                 self.sounds.set_group(group, on);
                 self.save_sounds();
@@ -9216,12 +10414,10 @@ impl App {
                 self.stream_view.hide_unjoined = on;
                 self.save_preference(
                     |saved| saved.stream_view.hide_unjoined = on,
-                    "Hiding streams you haven't joined applies for now but was not saved",
+                    "Hiding streams you don't watch applies for now but was not saved",
                 );
             }
-            Message::ToggleSubscribeAll => {
-                self.subscribe_all.fetch_xor(true, Ordering::Relaxed);
-            }
+            Message::ToggleSubscribeAll => self.toggle_everyone(),
             Message::ToggleChannel(id) => {
                 if !self.server_mut().collapsed_channels.remove(&id) {
                     self.server_mut().collapsed_channels.insert(id);
@@ -9262,19 +10458,11 @@ impl App {
                     self.select_client((self.server().expanded_client != Some(id)).then_some(id));
                 }
             }
-            Message::Close => {
-                if self.idle() {
-                    return self.update(Message::Quit);
-                }
-                match self.close_button() {
-                    settings::CloseButton::Ask => {
-                        self.close_prompt = true;
-                        self.close_remember = false;
-                    }
-                    settings::CloseButton::HideToTray => self.hide_window(),
-                    settings::CloseButton::Quit => return self.update(Message::Quit),
-                }
-            }
+            Message::Close => match self.close_button() {
+                settings::CloseButton::HideToTray if self.any_server() => self.hide_window(),
+                settings::CloseButton::Ask if self.any_server() => self.ask_to_close(),
+                _ => return self.quit_or_ask(),
+            },
             Message::CloseRemember(remember) => self.close_remember = remember,
             Message::CloseChoice(choice) => {
                 self.close_prompt = false;
@@ -9310,11 +10498,7 @@ impl App {
                     |saved| saved.mic_start = start,
                     "The microphone choice applies for now but was not saved",
                 );
-                // From here on it counts how you leave it, starting with how it is.
-                let ids: Vec<_> = self.sessions.iter().map(|session| session.id).collect();
-                for id in ids {
-                    self.note_microphone(id);
-                }
+                self.note_microphones();
             }
             Message::MutedNotice(on) => {
                 self.muted_notice = on;
@@ -9347,39 +10531,31 @@ impl App {
                 self.ui.muted_talk = None;
             }
             Message::SetAutostart(wanted) => match autostart::set(wanted) {
-                Ok(()) => self.autostart = wanted,
-                Err(error) => self.alerts.raise(
-                    Source::SettingsSave,
-                    format!("Start with Windows was not changed: {error}"),
-                ),
+                Ok(()) => {
+                    self.alerts.begin(Source::Autostart);
+                    self.autostart = wanted;
+                }
+                Err(error) => self.alerts.raise(Source::Autostart, error),
             },
             Message::WindowFocus(focused) => {
                 self.window_focused = focused;
                 if focused {
+                    // You may come from editing it.
+                    self.take_edits();
                     self.window_hidden = false;
-                    for missed in std::mem::take(&mut self.missed) {
-                        if missed.told {
-                            let about = notify::About::Messages(missed.session, missed.scope);
-                            let link = self.notice_links.link(about);
-                            #[cfg(test)]
-                            self.toast_links.retain(|shown| *shown != link);
-                            #[cfg(not(test))]
-                            notify::withdraw(link);
-                        }
-                    }
+                    self.missed.clear();
+                    self.losses_told.clear();
                     self.chat_seen();
+                } else {
+                    // The next key pressed is for the other window, where the shortcuts have to
+                    // work.
+                    self.end_recording();
                 }
             }
             Message::OpenNotice(link) => return self.open_notice(&link),
             Message::Quit => {
                 self.close_prompt = false;
-                self.save_window_place();
-                if self.stream_volumes_changed.is_some() {
-                    self.save_stream_volumes();
-                }
-                self.flush_unsaved();
-                self.voice_memory.save(&self.hub);
-                self.recap.save();
+                self.save_rest();
                 if self.idle() {
                     return Task::Exit;
                 }
@@ -9437,9 +10613,23 @@ impl App {
         trace_event(id, &event);
         // Read before the event below takes the share away.
         if let client::Event::Streaming(streaming::Event::Publishing(status)) = &event
-            && status.lost
+            && !status.active
         {
-            self.share_lost(id, status.key);
+            if status.lost {
+                self.share_lost(id, status.key);
+            }
+            if let Some(ending) = status.ending {
+                self.share_ended(id, status.key, ending);
+            }
+            // Its dialog goes with it: without a share it would offer to start another one.
+            let shown = |session: &&ServerSession| {
+                let streaming = &session.streaming;
+                streaming.share_open && streaming.sharing.editing == Some(status.key)
+            };
+            if self.active == Some(id) && self.session(id).filter(shown).is_some() {
+                self.remember_share();
+                self.close_share();
+            }
         }
         let Some(index) = self.sessions.iter().position(|session| session.id == id) else {
             return Task::none();
@@ -9455,7 +10645,8 @@ impl App {
         let mut unboxed = None;
         // Shown only while the window is in the background.
         let mut toast = None;
-        let mut poke_toast = None;
+        // Shown however lately another one was.
+        let mut urgent_toast = None;
         // A first connection brings the server's saved conversations back once its first tree
         // has said who the server is: they are filed under its identity.
         let told = matches!(event, client::Event::State(_));
@@ -9475,6 +10666,7 @@ impl App {
                     if activity.kind == client::ActivityKind::Moved {
                         session.expected_channel = None;
                     }
+                    session.noted_channel_change(activity.kind, Instant::now());
                     match activity.kind {
                         // Arriving on a server can take you through its lobby.
                         client::ActivityKind::Switched
@@ -9508,6 +10700,7 @@ impl App {
                 }
                 let before = self.ui.fullscreen.take_if(|_| active);
                 session.lose_streams(before);
+                session.ended_shares = None;
                 session.catalog_seen = false;
                 // Back, the channel is read again for what was said meanwhile, which goes after
                 // what you saw before the drop.
@@ -9525,6 +10718,11 @@ impl App {
                 session.connection_history = ConnectionHistory::new();
                 session.password_channel = None;
                 session.channel_password.clear();
+                session.drop_people();
+                session.groups_hidden = false;
+                if active {
+                    self.ui.close_people();
+                }
                 session.status = status;
                 session.connected = false;
                 session.network_usage.stop();
@@ -9542,6 +10740,7 @@ impl App {
             client::Event::Connected(detail) => {
                 session.outage = None;
                 let back = std::mem::take(&mut session.reconnecting);
+                let notice_due = session.mic_notice_due;
                 session.role_icons.reconnected();
                 if !loopback {
                     let (sound, words) = if back {
@@ -9593,6 +10792,7 @@ impl App {
                 self.alerts.recover_in(id.0, Source::Connection);
                 let address = session.address.trim().to_owned();
                 self.alerts.recover_at(&address);
+                self.losses_told.remove(&address);
                 if let Some((muted, deafened)) = restored
                     && !loopback
                 {
@@ -9609,13 +10809,13 @@ impl App {
                 let mode = self.transmission.mode;
                 if let Some(session) = self.session_mut(id) {
                     session.status = if loopback {
-                        "Local microphone test — only you can hear this"
+                        "Local microphone test · only you hear this"
                     } else if session.muted || session.deafened {
-                        "Connected — microphone starts muted"
+                        "Connected · microphone starts muted"
                     } else if mode == transmission::Mode::PushToTalk {
-                        "Connected — hold push-to-talk to talk"
+                        "Connected · hold push-to-talk to talk"
                     } else {
-                        "Connected — microphone starts on"
+                        "Connected · microphone starts on"
                     }
                     .into();
                 }
@@ -9624,7 +10824,8 @@ impl App {
                     self.activate(Some(id));
                 }
                 self.show_one_that_is_up();
-                if !back {
+                // One that came back says nothing new, unless your microphone was missing then.
+                if !back || notice_due {
                     self.microphone_came_on(id);
                 }
             }
@@ -9651,6 +10852,7 @@ impl App {
                     self.alerts.begin_in(id.0, Source::StreamResume);
                 }
                 if channel_changed {
+                    session.departures.clear();
                     session.catalog_seen = false;
                     session.catalog_quiet = Some(Instant::now() + ALREADY_LIVE);
                     session.client_usage.clear();
@@ -9659,6 +10861,7 @@ impl App {
                         session.share.entered(channel.id, Instant::now());
                     }
                 } else {
+                    session.note_departures(&state, Instant::now());
                     let sampled = |id: &u16| {
                         state
                             .current_members()
@@ -9673,47 +10876,29 @@ impl App {
                 }) {
                     session.clear_client_details();
                 }
-                let present = |id: &u16| {
-                    state
-                        .channels
-                        .iter()
-                        .any(|channel| channel.members.iter().any(|member| member.id == *id))
-                };
-                session.selected_members.retain(present);
-                if session
-                    .poke
-                    .as_ref()
-                    .is_some_and(|draft| !present(&draft.id))
-                {
-                    session.poke = None;
-                }
-                if session.moderation.as_mut().is_some_and(|draft| {
-                    draft.ids.retain(present);
-                    draft.ids.is_empty()
-                }) {
-                    session.moderation = None;
-                }
-                if session.group_edit.as_mut().is_some_and(|draft| {
-                    draft.ids.retain(present);
-                    draft.ids.is_empty()
-                }) {
-                    session.group_edit = None;
-                }
                 session.state = state;
+                session.drop_absent();
+                if active {
+                    self.ui.close_absent(&session.state);
+                }
                 if let Some(channel) = &session.state.current {
                     session.chat.enter(channel.id, channel.title());
                 }
                 // Someone the tree shows as a person is written to there, and not at all once
                 // they leave it, whoever has their client number by then.
-                for member in session
+                let people = session
                     .state
                     .channels
                     .iter()
                     .flat_map(|channel| &channel.members)
                     .filter(|member| !member.is_self && !member.system)
-                {
-                    session.chat.saw(&client::chat_key(&member.uid, member.id));
-                }
+                    .map(|member| {
+                        (
+                            client::chat_key(&member.uid, member.id),
+                            member.name.as_str(),
+                        )
+                    });
+                session.chat.present(people);
                 // Lines that name you stand out, under the name you have now.
                 if let Some(me) = session
                     .state
@@ -9829,7 +11014,7 @@ impl App {
                 let message = chat::plain(&message);
                 sounds_due.push(sounds::Sound::Poke.into());
                 // A poke always notifies, in front or not, and never waits for an earlier one.
-                poke_toast = Some(Toast {
+                urgent_toast = Some(Toast {
                     title: format!("{from} poked you{on}"),
                     body: if message.is_empty() {
                         "Open Flexspeak to reply.".to_owned()
@@ -9846,11 +11031,20 @@ impl App {
                     session.unseen_pokes = session.unseen_pokes.saturating_add(1);
                 }
             }
-            client::Event::Done(source) => self.alerts.recover_in(id.0, source),
+            client::Event::PokeSent { key, name, message } => {
+                session.chat.poke(key, &name, true, &message);
+                (self.recap).note(Metric::PokesSent, 1, recap::Wall::now());
+            }
+            client::Event::GroupsHidden => session.groups_hidden = true,
+            // Asking for it set the last failure aside. A problem that shows by now is about
+            // something else you asked for in the meantime.
+            client::Event::Done(_) => {}
             client::Event::Streaming(event) => {
                 let share_sounds = viewer_sounds(&session.streaming.sharing.shares, &event);
+                // In front, the window shows it itself, whichever server is on screen.
                 if let Some(name) =
                     asked_to_watch(&session.streaming.sharing.shares, &event).first()
+                    && !in_front(self.window_focused)
                 {
                     toast = Some(Toast {
                         title: format!("{name} asked to watch your stream{on}"),
@@ -9893,6 +11087,10 @@ impl App {
                                 rewatch_streams.push(stream);
                             }
                         }
+                        // The client refuses one more than that, and says so: nobody asked for
+                        // these just now.
+                        let watched = session.streaming.watched();
+                        rewatch_streams.truncate(streaming::MAX_WATCHES.saturating_sub(watched));
                     } else {
                         let auto = auto.into_iter().map(Again::Stream).collect();
                         session.expect(auto, REWATCH_WAIT);
@@ -9927,6 +11125,8 @@ impl App {
                     let before = self.ui.fullscreen.take_if(|_| active);
                     session.lose_streams(before);
                     session.streaming.clear_picture();
+                    // Nobody stopped sharing: the list that empties next is not compared.
+                    session.catalog_seen = false;
                 }
                 // Your own Stop forgets the stream first, so only an end you didn't ask for
                 // finds it still on screen.
@@ -9942,8 +11142,13 @@ impl App {
                         session.streaming.hold(&stream.id);
                     }
                 }
+                let shared = session.streaming.sharing.active();
                 if !broke_off {
                     session.streaming.update(event.clone());
+                }
+                // What a card says of your PC's sound is about a share that goes on.
+                if shared && !session.streaming.sharing.active() {
+                    self.alerts.begin_in(id.0, Source::StreamAudio);
                 }
                 match &event {
                     streaming::Event::State {
@@ -10009,12 +11214,21 @@ impl App {
                 session.chat.welcome(&server, &lines);
             }
             client::Event::Warning { source, detail } => {
-                // A refused change must not keep showing as ticked.
-                if matches!(source, Source::Groups | Source::Flood)
-                    && let Some(draft) = &mut session.group_edit
-                {
-                    draft.wanted.clear();
-                    draft.channel_group = None;
+                match source {
+                    // A refused change must not keep showing as ticked.
+                    Source::Groups => {
+                        if let Some(draft) = &mut session.group_edit {
+                            draft.wanted.clear();
+                            draft.channel_group = None;
+                        }
+                    }
+                    // Not let in, you may still be brought there by somebody else.
+                    Source::Join => session.expected_channel = None,
+                    _ => {}
+                }
+                // Refused, the server shows you as there.
+                if source == Source::Away {
+                    session.away = None;
                 }
                 self.raise_for(id, source, detail)
             }
@@ -10029,6 +11243,14 @@ impl App {
                         Message::RoleIcons(id, here.into_iter().collect(), Vec::new())
                     }));
                 }
+            }
+            client::Event::Devices(devices) => {
+                session.devices = devices.clone();
+                // While the connection is coming back nobody hears you yet: it is said then.
+                if session.connected && session.mic_notice_due && !session.lacks_devices() {
+                    self.microphone_came_on(id);
+                }
+                return self.follow_trouble(devices.trouble);
             }
             client::Event::Limited => session.limited = true,
             client::Event::Recovered(source) => {
@@ -10046,11 +11268,18 @@ impl App {
             }
             client::Event::Refused(refusal) => session.refusal = Some(refusal),
             client::Event::ChannelPasswordRequired(channel) => {
+                session.expected_channel = None;
                 if session.can_request_join(loopback, channel) {
                     session.password_channel = Some(channel);
                     session.channel_password.clear();
-                    session.password_error =
-                        Some("The channel password was missing or incorrect.".into());
+                    let tried = (session.channel_secret.as_ref())
+                        .is_some_and(|(id, password)| *id == channel && !password.is_empty());
+                    let error = if tried {
+                        "That password is wrong."
+                    } else {
+                        "This channel needs a password."
+                    };
+                    session.password_error = Some(error.into());
                     if active {
                         return Task::Focus(ui::Field::ChannelPassword);
                     }
@@ -10078,6 +11307,48 @@ impl App {
                 if session.connected {
                     session.member_stats.insert(client, (Instant::now(), stats));
                 }
+            }
+            client::Event::ChannelDescription {
+                channel,
+                description,
+            } => {
+                use client::Description::{Failed, Text};
+                let read = |known: &(u64, client::Description)| {
+                    known.0 == channel && matches!(known.1, Text(_))
+                };
+                match description {
+                    Text(text) => {
+                        let text = client::Typed(ui::channel_info::readable(&text));
+                        session.description = Some((channel, Text(text)));
+                    }
+                    // What is there to read stays when asking for it again came to nothing.
+                    Failed if session.description.as_ref().is_some_and(read) => {}
+                    other => session.description = Some((channel, other)),
+                }
+            }
+            client::Event::NameRefused {
+                wanted,
+                still,
+                taken,
+            } => {
+                let (shown, logged) = if taken {
+                    (
+                        format!("Someone there is already called {wanted}. You're still {still}."),
+                        "somebody there has that name",
+                    )
+                } else {
+                    (
+                        format!("The server didn't take the name {wanted}. You're still {still}."),
+                        "the server didn't take the name",
+                    )
+                };
+                // Choosing it again asks for it again.
+                if session.nickname == wanted {
+                    session.nickname = still;
+                }
+                let server = Some(session.title().to_owned());
+                self.alerts
+                    .raise_typed_in(id.0, server, Source::Nickname, &shown, logged);
             }
             client::Event::ClientUsage { id: client, result } => {
                 if session.connected
@@ -10124,10 +11395,18 @@ impl App {
                 self.alerts.close_server(id.0);
                 self.pace.hung_up(id.0);
                 let audio_failed = matches!(error, Some((Source::Audio, _)));
+                let test_cut_short = loopback && !session.stopping;
                 let saved = self
                     .servers
                     .iter()
                     .position(|server| server.address.trim() == address);
+                let source = if was_connected {
+                    Source::Dropped
+                } else {
+                    Source::Connection
+                };
+                // What the window says of it now, for when nobody is looking at the window.
+                let mut said = None;
                 match error {
                     // A refused password asks for the right one instead of reporting a failure.
                     Some((Source::Connection, _))
@@ -10135,39 +11414,53 @@ impl App {
                             && refusal == Some(client::Refusal::Password)
                             && saved.is_some() =>
                     {
-                        let index = saved.unwrap_or_default();
-                        self.server_password_prompt = Some(ServerPasswordPrompt {
-                            index,
-                            title: name,
+                        let saved = saved.unwrap_or_default();
+                        let session = &mut self.sessions[index];
+                        let on_screen = active || session.activate_on_connect;
+                        let reshare = session.reshare.take();
+                        self.ask_password(ServerPasswordPrompt {
+                            index: saved,
+                            title: name.clone(),
                             password: String::new(),
-                            remember: !self.servers[index].password.is_empty(),
-                            error: tried.then(|| "That password wasn't accepted.".into()),
+                            remember: !self.servers[saved].password.is_empty(),
+                            error: tried.then(|| "That password is wrong.".into()),
+                            back: self.way_back(&self.sessions[index]),
+                            reshare,
+                            on_screen,
                         });
-                        self.ui.prompt_password.focused = true;
+                        said = Some("It asks for a password.".to_owned());
                     }
                     Some((Source::Connection, detail)) if !loopback => {
-                        let source = if was_connected {
-                            Source::Dropped
-                        } else {
-                            Source::Connection
-                        };
-                        match refusal {
-                            Some(refusal) => self.alerts.raise_refused_at(
-                                &address,
-                                Some(name),
-                                source,
-                                match refusal {
+                        let server = Some(name.clone());
+                        said = Some(match refusal {
+                            Some(refusal) => {
+                                let shown = match refusal {
                                     client::Refusal::IdentityInUse if brought => {
-                                        client::IDENTITY_ELSEWHERE
+                                        client::IDENTITY_ELSEWHERE.to_owned()
                                     }
                                     _ => refusal.sentence(),
-                                },
-                                &detail,
-                                !refusal.deliberate(),
-                            ),
-                            None => self.alerts.raise_at(&address, Some(name), source, detail),
-                        }
+                                };
+                                self.alerts.raise_refused_at(
+                                    &address,
+                                    server,
+                                    source,
+                                    &shown,
+                                    &detail,
+                                    !refusal.deliberate(),
+                                );
+                                shown
+                            }
+                            None => {
+                                self.alerts.raise_at(&address, server, source, &detail);
+                                detail
+                            }
+                        });
                     }
+                    Some((Source::Audio, detail)) => self.alerts.raise_caused(
+                        Source::Audio,
+                        "Flexspeak's audio couldn't be started. Try again, or restart Flexspeak.",
+                        Some(&detail),
+                    ),
                     Some((source, detail)) => self.alerts.raise(source, detail),
                     None => {}
                 }
@@ -10178,11 +11471,20 @@ impl App {
                     // You didn't choose that one either, so it goes on if it isn't up.
                     self.settling = settling && !self.server().connected;
                 }
-                let by_itself = !self.sessions[index].stopping && !active;
-                self.ui.rail_kept |= by_itself && self.sessions.len() == 2;
-                self.sessions.remove(index);
+                let left = self.sessions[index].stopping;
+                if let Some(body) = said.filter(|_| !left && !self.in_front()) {
+                    urgent_toast = Some(Toast {
+                        title: source.about(&name),
+                        body,
+                        about: notify::About::Server(address.clone()),
+                    });
+                    self.losses_told.insert(address);
+                }
+                self.ui.rail_kept |= !left && !active && self.sessions.len() == 2;
                 self.whisper_server_gone(id);
+                self.sessions.remove(index);
                 self.disconnect_prompt.take_if(|asked| *asked == id);
+                self.settle_close_prompt();
                 // Nothing is left to read there. Its notifications still go when you're back.
                 for missed in &mut self.missed {
                     if missed.session == id {
@@ -10190,11 +11492,7 @@ impl App {
                     }
                 }
                 if self.sessions.is_empty() {
-                    // The devices close with the last server, and with them what was wrong.
-                    self.alerts.recover(Source::AudioFallback);
-                    if !audio_failed {
-                        self.alerts.recover(Source::Audio);
-                    }
+                    self.devices_closed(audio_failed || test_cut_short);
                     self.ptt.store(false, Ordering::Release);
                     self.level = 0.0;
                     self.audio_buffer_bytes = 0;
@@ -10218,14 +11516,15 @@ impl App {
         if toast.is_some() {
             self.background_attention(Some(id), toast);
         }
-        if let Some(toast) = poke_toast {
-            if !self.window_focused {
+        if let Some(toast) = urgent_toast {
+            if !self.in_front() {
                 window_place::flash(true);
             }
             self.show_toast(toast);
         }
         if told {
             self.note_own_name(id);
+            self.place_lists(id);
         }
         let role_icons = told.then(|| self.role_icons_due(id)).flatten();
         if restore
@@ -10357,16 +11656,37 @@ impl App {
     }
 
     // ---- chat history ----
-    /// Runs `work` on the history file, opening it on first use. A failure is reported once
-    /// and the file is then left alone until the app restarts. `forced` works on it even
-    /// while keeping history is switched off, as clearing it must. A tooling run (`--snap`,
-    /// `--scene`, …) never opens it: its lines are made up, and would join the real history.
+    /// Runs `work` on the history file while history is kept. A failure is reported once and the
+    /// file is then left alone until the app restarts, or the history is cleared.
     fn with_history<T>(
         &mut self,
-        forced: bool,
         work: impl FnOnce(&mut chat_store::Store) -> anyhow::Result<T>,
     ) -> Option<T> {
-        if self.chat_store_failed || ui::tooling() || !(forced || self.chat_options.history) {
+        if self.chat_store_failed || !self.chat_options.history {
+            return None;
+        }
+        match self.on_history(work)? {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.chat_store_failed = true;
+                tracing::warn!(target: "flexspeak::chat", "The chat history failed: {error:#}");
+                self.alerts.raise(
+                    Source::ChatHistory,
+                    "Its file can't be read or written, so new messages last only until you quit.",
+                );
+                None
+            }
+        }
+    }
+
+    /// Runs `work` on the history file, opening it on first use and again after a failure. None
+    /// where there is no file: without a settings file for it to lie beside, and in a tooling run
+    /// (`--snap`, `--scene`, …), whose lines are made up and would join the real history.
+    fn on_history<T>(
+        &mut self,
+        work: impl FnOnce(&mut chat_store::Store) -> anyhow::Result<T>,
+    ) -> Option<anyhow::Result<T>> {
+        if ui::tooling() {
             return None;
         }
         let result = match &mut self.chat_store {
@@ -10384,18 +11704,32 @@ impl App {
                 })
             }
         };
-        match result {
-            Ok(value) => Some(value),
-            Err(error) => {
-                self.chat_store = None;
-                self.chat_store_failed = true;
-                self.alerts.raise(
-                    Source::ChatHistory,
-                    format!("{error:#}. Messages are kept until you quit."),
-                );
-                None
-            }
+        if result.is_err() {
+            self.chat_store = None;
         }
+        Some(result)
+    }
+
+    /// Forgets every server's saved conversations, in the file first: lines cleared from the
+    /// screen alone would be back after a restart. False when the file couldn't be cleared, and
+    /// then everything stays. It is tried even where the file failed before, for whatever held
+    /// it may have let go.
+    fn clear_history(&mut self) -> bool {
+        if let Some(Err(error)) = self.on_history(chat_store::Store::clear) {
+            tracing::warn!(
+                target: "flexspeak::chat",
+                "The chat history couldn't be cleared: {error:#}"
+            );
+            return false;
+        }
+        self.chat_store_failed = false;
+        self.alerts.recover(Source::ChatHistory);
+        for session in &mut self.sessions {
+            session.chat.clear();
+            session.staged.keep(session.chat.staged());
+        }
+        self.ui.chat_toast = None;
+        true
     }
 
     /// What a server's history is filed under: the server's own identity, so one reached by
@@ -10430,7 +11764,7 @@ impl App {
                 continue;
             }
             let server = Self::history_key(&self.sessions[index]);
-            self.with_history(false, |store| {
+            self.with_history(|store| {
                 if !lines.is_empty() {
                     store.append(&server, &lines)?;
                 }
@@ -10454,7 +11788,7 @@ impl App {
         else {
             return;
         };
-        let history = self.with_history(false, |store| {
+        let history = self.with_history(|store| {
             store.refile(&address, &server)?;
             store.load(&server)
         });
@@ -10469,7 +11803,7 @@ impl App {
     fn chat_tab(&mut self, scope: &chat::Scope, closed: bool) {
         let server = Self::history_key(self.server());
         let scope = scope.clone();
-        self.with_history(false, |store| match closed {
+        self.with_history(|store| match closed {
             true => store.close(&server, &scope),
             false => store.reopen(&server, &scope),
         });
@@ -10545,7 +11879,7 @@ impl App {
         // Its WebQuery may write the server's uid either way; both come from the same key.
         match self.chat_server.uid() {
             None => return Some(""),
-            Some(uid) if uid != session.state.server_uid6 && uid != session.state.server_uid => {
+            Some(uid) if !session.has_uid(uid) => {
                 return Some("not the server the backend keeps it for");
             }
             Some(_) => {}
@@ -10652,7 +11986,10 @@ impl App {
                     };
                     self.chat_stage(id, chat_files::Source::Folder(path), name, 0)
                 }
-                Err(error) => Err(format!("{name} can't be read: {error}")),
+                Err(error) => Err(format!(
+                    "{name} can't be read: {}.",
+                    file_words::why(&error)
+                )),
             };
             match staged {
                 Ok(task) => tasks.push(task),
@@ -10693,10 +12030,13 @@ impl App {
         name: String,
         size: u64,
     ) -> Result<Task, String> {
+        let Some(session) = self.session(id) else {
+            return Ok(Task::none());
+        };
+        self.files_can_go(session)?;
         let Some(session) = self.session_mut(id) else {
             return Ok(Task::none());
         };
-        Self::files_can_go(session)?;
         if session.chat.attached.len() >= chat_files::LISTED {
             return Err(format!(
                 "A message can carry {} files. Send these first, then add {name}.",
@@ -10756,11 +12096,13 @@ impl App {
 
     /// Whether files can go from a server's message box just now, to where it points; why
     /// not, in words fit to show.
-    fn files_can_go(session: &ServerSession) -> Result<(), String> {
+    fn files_can_go(&self, session: &ServerSession) -> Result<(), String> {
         if !session.files_ready {
-            return Err(
-                "Files go only to your collection account's TeamSpeak server, signed in.".into(),
-            );
+            return Err(if self.monster.session.is_none() {
+                "Sign in to your account in Settings to send files.".into()
+            } else {
+                "Files can't be sent just now; try again in a moment.".into()
+            });
         }
         match &session.chat.target {
             chat::Scope::Past(_) => {
@@ -10779,7 +12121,7 @@ impl App {
         let Some(session) = self.session(id) else {
             return Ok(Vec::new());
         };
-        Self::files_can_go(session)?;
+        self.files_can_go(session)?;
         let attached = &session.chat.attached;
         let room = session.files.room();
         if attached.len() > room {
@@ -10787,8 +12129,9 @@ impl App {
                 "Files are still on their way. Send these once some are through.".into()
             } else {
                 format!(
-                    "Only {room} more files can be on their way just now. Remove some, or send \
-                     these once others are through."
+                    "Only {room} more {} can go now: take some out, or wait until others are \
+                     through.",
+                    if room == 1 { "file" } else { "files" }
                 )
             });
         }
@@ -11306,7 +12649,7 @@ impl App {
     fn chat_showing(&self) -> bool {
         self.live()
             // In the background, a message waits as unread for you to come back.
-            && self.window_focused
+            && self.in_front()
             && !self.window_hidden
             // The collection takes the stage and leaves the chat where it is.
             && self.tab != Tab::Statistics
@@ -11321,8 +12664,20 @@ impl App {
         !self.chat_options.hidden && self.server().chat.finding()
     }
 
+    /// Another conversation, or another server's, is shown from its newest line, whatever was
+    /// read back in the last one.
+    fn chat_turned(&mut self) {
+        let view = ui::chat_view(self);
+        if view != self.ui.chat_view {
+            self.ui.chat_view = view;
+            self.ui.chat_back = false;
+            self.server_mut().chat.earlier = 0;
+        }
+    }
+
     /// Clears the unread counts of what the chat has on screen, and its pop-up.
     fn chat_seen(&mut self) {
+        self.chat_turned();
         // Read back, the lines below wait under the "new messages" control. Behind a search's
         // finds they wait too.
         if self.chat_showing() && !self.ui.chat_back && !self.chat_finding() {
@@ -11340,17 +12695,21 @@ impl App {
         let now = Instant::now();
         let (layout, options) = (self.chat_options.layout, self.chat_options);
         let active = self.active == Some(id);
+        if active {
+            self.chat_turned();
+        }
         let showing = active && self.chat_showing();
         let back = self.ui.chat_back || self.chat_finding();
         // A private message is for you alone, and so is a line that names you: in the
         // background they sound and flash the taskbar. Other channel and server messages only
         // wait as unread.
         let for_you = entry.scope.is_private() || entry.mention;
-        if for_you && !active && self.window_focused {
+        let in_front = self.in_front();
+        if for_you && !active && in_front {
             // On another server it would wait unheard until you look there.
             self.play_sound(sounds::Sound::PrivateMessage);
         }
-        if for_you && !self.window_focused {
+        if for_you && !in_front {
             self.play_sound(sounds::Sound::PrivateMessage);
             self.background_attention(Some(id), None);
             self.message_missed(id, &entry);
@@ -11397,36 +12756,50 @@ impl App {
         Self::private_client(self.server(), key)
     }
 
-    /// Who wrote a line, by the key their private conversation is filed under, while they can
-    /// be written to: a private line's peer, else the writer the line keeps. Never by name,
-    /// which someone else can take once its owner leaves. None for your own lines, the
-    /// server's, and lines kept before writers were.
-    pub(crate) fn chat_sender(&self, entry: &chat::Entry) -> Option<String> {
-        if entry.own || entry.kind == chat::Kind::Notice {
+    /// Where the connection sends what is written to a conversation. None while it can't be
+    /// written to: the person or the channel has been left, or you aren't connected.
+    pub(crate) fn chat_target(&self, scope: &chat::Scope) -> Option<client::ChatTarget> {
+        if !self.live() {
             return None;
         }
-        let key = match &entry.scope {
-            chat::Scope::Private(key) => key.as_str(),
-            _ => entry.who.as_str(),
-        };
-        (!key.is_empty() && self.private_target(key).is_some()).then(|| key.to_owned())
+        match scope {
+            chat::Scope::Channel => Some(client::ChatTarget::Channel),
+            chat::Scope::Server => Some(client::ChatTarget::Server),
+            chat::Scope::Private(key) => (self.private_target(key)).map(client::ChatTarget::Client),
+            chat::Scope::Past(_) => None,
+        }
     }
 
-    /// Opens the private conversation filed under `key` and puts the cursor in its box, while
-    /// they can be written to. `name` names its tab unless the tree has a newer one.
+    /// Opens the private conversation filed under `key` and puts the cursor in its box. While
+    /// they can't be written to it shows what was said, where there is such a conversation.
+    /// `name` names its tab unless there is a newer one.
     fn chat_write_to(&mut self, key: String, name: &str) {
-        if !self.live() || self.private_target(&key).is_none() {
+        let known = self.server().chat.peer(&key);
+        if !self.live() || (known.is_none() && self.private_target(&key).is_none()) {
             return;
         }
         let name = self
             .chat_member(&key)
-            .map_or_else(|| name.to_owned(), |member| member.name.clone());
-        let park = self.chat_options.layout == chat::Layout::Tabs;
-        self.server_mut()
-            .chat
-            .open(chat::Scope::Private(key), &name, park);
+            .map(|member| member.name.clone())
+            .or_else(|| known.map(|peer| peer.name.clone()))
+            .unwrap_or_else(|| name.to_owned());
+        self.chat_turn_to(chat::Scope::Private(key), &name);
         self.chat_focus();
         self.chat_seen();
+    }
+
+    /// Shows a conversation and points the message box at it. `name` is whom it is with. One Feed
+    /// shows one that can't be written to alone, as the box would only be locked by it.
+    fn chat_turn_to(&mut self, scope: chat::Scope, name: &str) {
+        let tabs = self.chat_options.layout == chat::Layout::Tabs;
+        let over = matches!(scope, chat::Scope::Private(_) | chat::Scope::Past(_))
+            && self.chat_target(&scope).is_none();
+        let chat = &mut self.server_mut().chat;
+        if over && !tabs {
+            chat.read(scope, name);
+        } else {
+            chat.open(scope, name, tabs);
+        }
     }
 
     /// Back to the stage from the collection, for what only shows there.
@@ -11436,12 +12809,13 @@ impl App {
         }
     }
 
-    /// Brings the stage back into view for a message answered from its notice: out of Settings,
-    /// and off a page that has no stage.
+    /// Brings the stage back into view for a message answered from its notice: out of Settings
+    /// and the dialog for a server, and off a page that has no stage.
     fn chat_come_back(&mut self) {
         if self.settings_page.is_some() {
             self.close_settings();
         }
+        self.server_editor = None;
         if self.tab == Tab::Statistics {
             let _ = self.update(Message::ShowTab(Tab::Home));
         }
@@ -11453,42 +12827,42 @@ impl App {
         self.ui.chat_input.focused = true;
     }
 
-    /// Shows a conversation and points the message box at it.
+    /// Shows a conversation, as `chat_turn_to` does, and remembers that it is open.
     fn chat_open(&mut self, scope: chat::Scope) {
         let name = match &scope {
-            chat::Scope::Private(key) => self
-                .server()
-                .chat
-                .peer(key)
-                .map(|peer| peer.name.clone())
-                .or_else(|| self.chat_member(key).map(|member| member.name.clone()))
-                .unwrap_or_default(),
+            chat::Scope::Private(key) => {
+                let chat = &self.server().chat;
+                chat.peer(key)
+                    .map(|peer| peer.name.clone())
+                    .or_else(|| self.chat_member(key).map(|member| member.name.clone()))
+                    .or_else(|| chat.called(key).map(str::to_owned))
+                    .unwrap_or_default()
+            }
             _ => String::new(),
         };
         if matches!(scope, chat::Scope::Private(_) | chat::Scope::Past(_)) {
             self.chat_tab(&scope, false);
         }
-        let park = self.chat_options.layout == chat::Layout::Tabs;
-        self.server_mut().chat.open(scope, &name, park);
+        self.chat_turn_to(scope, &name);
     }
 
     /// Tabs show one conversation at a time, so an opened chat goes to one with something
-    /// unread, a private one first, unless the open one has some itself.
+    /// unread: a private one first, since those are what its button counts, then the one that
+    /// was open. A private one that was open and has some itself stays.
     fn chat_show_waiting(&mut self) {
         let chat = &self.server().chat;
-        if self.chat_options.layout == chat::Layout::Tabs
-            && !chat.everything
-            && chat.unread(&chat.target) == 0
-        {
-            let waiting = chat
-                .peers
-                .iter()
-                .map(|peer| chat::Scope::Private(peer.key.clone()))
-                .chain([chat::Scope::Channel, chat::Scope::Server])
-                .find(|scope| chat.unread(scope) > 0);
-            if let Some(scope) = waiting {
-                self.chat_open(scope);
-            }
+        if self.chat_options.layout != chat::Layout::Tabs || chat.everything {
+            return;
+        }
+        let private = |scope: &chat::Scope| matches!(scope, chat::Scope::Private(_));
+        let open = [chat.target.clone()];
+        let waiting = (open.iter().filter(|open| private(open)).cloned())
+            .chain((chat.peers.iter()).map(|peer| chat::Scope::Private(peer.key.clone())))
+            .chain(open.iter().cloned())
+            .chain([chat::Scope::Channel, chat::Scope::Server])
+            .find(|scope| chat.unread(scope) > 0);
+        if let Some(scope) = waiting.filter(|scope| *scope != chat.target) {
+            self.chat_open(scope);
         }
     }
 
@@ -11526,6 +12900,7 @@ impl App {
             chat::Layout::Tabs if chat.everything => {}
             chat::Layout::Tabs => self.chat_open(scope),
         }
+        self.chat_turned();
         // As far back as the line, with some lines before it.
         let chat = &mut self.server_mut().chat;
         let shown = chat.shown(layout);
@@ -11535,6 +12910,38 @@ impl App {
             self.ui.chat_reveal = Some(id);
         }
         self.ui.chat_back = false;
+    }
+
+    /// Sends a line the server turned away once more, to where it was going.
+    fn chat_retry(&mut self, id: u64) {
+        let chat = &self.server().chat;
+        let Some((text, target)) = chat
+            .entries()
+            .find(|line| line.id == id && line.kind == chat::Kind::Unsent)
+            .and_then(|line| {
+                let target = self.chat_target(&chat.conversation(line))?;
+                Some((chat::outgoing(&line.text)?, target))
+            })
+        else {
+            return;
+        };
+        self.begin_alert(Source::Chat);
+        let number = self.server_mut().chat.number();
+        if self.command(client::Command::Chat(target, text.clone(), Some(number))) {
+            let chat = &mut self.server_mut().chat;
+            chat.sent_again(number, id, &text, Instant::now());
+        }
+    }
+
+    /// One Feed narrowed to other conversations widens again as something is sent, so what you
+    /// say is seen.
+    fn chat_show_sent(&mut self) {
+        let layout = self.chat_options.layout;
+        let chat = &mut self.server_mut().chat;
+        if layout == chat::Layout::Feed && !chat.shows(layout, &chat.target) {
+            chat.filter = chat::Filter::All;
+            self.chat_seen();
+        }
     }
 
     fn chat_action(&mut self, action: chat::Action) -> Task {
@@ -11552,7 +12959,6 @@ impl App {
                 | Action::People
                 | Action::Toggle
                 | Action::Open(_)
-                | Action::Reply(_)
         ) {
             self.server_mut().chat.end_search();
         }
@@ -11589,9 +12995,6 @@ impl App {
                 chat.draft = text[..end].to_owned();
             }
             Action::Send => {
-                let Some(id) = self.active.filter(|_| self.live()) else {
-                    return Task::none();
-                };
                 let chat = &self.server().chat;
                 let text = chat::outgoing(&chat.draft);
                 let files = !chat.attached.is_empty();
@@ -11599,16 +13002,9 @@ impl App {
                     return Task::none();
                 }
                 let scope = chat.target.clone();
-                let target = match &chat.target {
-                    chat::Scope::Channel => client::ChatTarget::Channel,
-                    chat::Scope::Server => client::ChatTarget::Server,
-                    // The box is locked while they're away, so this is a race with them leaving.
-                    chat::Scope::Private(key) => match self.private_target(key) {
-                        Some(id) => client::ChatTarget::Client(id),
-                        None => return Task::none(),
-                    },
-                    // History of a channel you left: there is nobody to write to.
-                    chat::Scope::Past(_) => return Task::none(),
+                // The box is locked where it can't write, so this is a race with someone leaving.
+                let (Some(id), Some(target)) = (self.active, self.chat_target(&scope)) else {
+                    return Task::none();
                 };
                 self.begin_alert(Source::Chat);
                 // The files are looked at first: a message whose files can't go stays in the
@@ -11634,6 +13030,7 @@ impl App {
                     chat.draft.clear();
                     chat.draft_cut = false;
                 }
+                self.chat_show_sent();
                 if files {
                     return self.chat_send_attached(id, ready);
                 }
@@ -11656,11 +13053,11 @@ impl App {
                 self.chat_seen();
             }
             Action::Narrow(scope) => {
-                let writes = !matches!(scope, chat::Scope::Past(_));
-                self.server_mut().chat.narrow(scope);
+                self.server_mut().chat.narrow(scope.clone());
                 self.chat_seen();
-                // Picked to talk there: the next key goes into the message.
-                if writes {
+                // Picked to talk there: the next key goes into the message, unless one to
+                // someone else is still in the box.
+                if self.chat_target(&scope).is_some() && self.server().chat.target == scope {
                     self.ui.chat_input.focused = self.chat_showing();
                 }
             }
@@ -11687,23 +13084,38 @@ impl App {
                 }
             }
             Action::MessageFrom(entry) => {
-                let sender = self
+                let other = self
                     .server()
                     .chat
                     .entries()
                     .find(|line| line.id == entry)
-                    .and_then(|line| Some((self.chat_sender(line)?, line.from.clone())));
-                if let Some((key, name)) = sender {
+                    .and_then(|line| {
+                        Some((line.other()?.to_owned(), line.other_name().to_owned()))
+                    });
+                if let Some((key, name)) = other {
                     self.chat_write_to(key, &name);
                 }
             }
+            Action::Retry(id) => self.chat_retry(id),
+            Action::Discard(id) => {
+                let chat = &mut self.server_mut().chat;
+                if chat
+                    .entries()
+                    .any(|line| line.id == id && line.kind == chat::Kind::Unsent)
+                {
+                    chat.take_out(id);
+                }
+            }
+            // What is shown instead is read from its newest line.
             Action::ClosePeer(key) => {
                 self.chat_tab(&chat::Scope::Private(key.clone()), true);
                 self.server_mut().chat.close_peer(&key);
+                self.chat_seen();
             }
             Action::ClosePast(id) => {
                 self.chat_tab(&chat::Scope::Past(id), true);
                 self.server_mut().chat.close_past(id);
+                self.chat_seen();
             }
             Action::ClearHistory => {
                 // The first press asks; the second, while Settings is still open, clears.
@@ -11711,13 +13123,10 @@ impl App {
                     return Task::none();
                 }
                 self.ui.chat_clear_armed = false;
-                self.with_history(true, |store| store.clear());
-                for session in &mut self.sessions {
-                    session.chat.clear();
-                    session.staged.keep(session.chat.staged());
+                self.ui.chat_clear_failed = !self.clear_history();
+                if !self.ui.chat_clear_failed {
+                    self.settings_message = Some("Chat history cleared".into());
                 }
-                self.ui.chat_toast = None;
-                self.settings_message = Some("Chat history cleared".into());
             }
             Action::People => {
                 let chat = &self.server().chat;
@@ -11740,12 +13149,6 @@ impl App {
                 return self.update(Message::ChatOpen(self.chat_options.hidden));
             }
             Action::Open(scope) => {
-                self.chat_come_back();
-                self.chat_open(scope);
-                self.chat_focus();
-                self.chat_seen();
-            }
-            Action::Reply(scope) => {
                 self.chat_come_back();
                 self.chat_open(scope);
                 self.chat_focus();
@@ -11796,16 +13199,15 @@ impl App {
                 self.server().connection_usage.health_tooltip(),
             )
         } else {
-            let label = if self.server().stopping {
-                "Stopping"
-            } else if self.loopback && self.server().connected {
+            let session = self.server();
+            let label = if self.loopback && session.connected && !session.stopping {
                 "Local test"
-            } else if !self.idle() {
-                "Connecting"
-            } else {
+            } else if self.idle() && !session.stopping {
                 "Offline"
+            } else {
+                session.progress()
             };
-            (usage::Health::Unknown, label, self.server().status.clone())
+            (usage::Health::Unknown, label, session.status.clone())
         }
     }
     fn microphone_status(&self) -> &'static str {
@@ -11817,6 +13219,8 @@ impl App {
                 (transmission::Mode::VoiceActivation, false) => "Local test: waiting for speech",
                 _ => "Local test only",
             }
+        } else if self.server().voiceless().is_some() {
+            "Nobody hears you"
         } else if self.server().deafened {
             "Muted (deafened)"
         } else if self.server().muted {
@@ -11842,10 +13246,10 @@ impl App {
         }
     }
 
-    /// Whether the server on screen hears you, as the button under its channels says. The rail
-    /// has the others.
+    /// Whether your microphone is on for the server on screen, as the button under its channels
+    /// says. The rail has the others.
     fn microphone_icon(&self) -> Icon {
-        if self.loopback && self.microphone_open_anywhere() || self.server().hears_you() {
+        if self.loopback && self.microphone_open_anywhere() || self.server().microphone_on() {
             Icon::Mic
         } else {
             Icon::MicOff
@@ -11864,7 +13268,11 @@ impl App {
     /// The bar under the voice buttons, moved to the level now while the server on screen hears
     /// you. It draws itself, so a new reading needs no new view.
     fn microphone_meter(&self) -> &rune::Live<f32> {
-        let heard = self.microphone_icon() == Icon::Mic;
+        let heard = if self.loopback {
+            self.microphone_open_anywhere()
+        } else {
+            self.server().hears_you()
+        };
         self.ui
             .microphone_meter
             .set(meter_step(self.microphone_meter_level(heard)));
@@ -11921,15 +13329,6 @@ impl App {
                     .is_some_and(|member| member.is_self || member.can_move != Some(false))
             })
     }
-    /// One person's name, or how many people these are.
-    fn people(&self, ids: &[u16]) -> String {
-        match ids {
-            [one] => self
-                .find_member(*one)
-                .map_or_else(|| "1 person".to_owned(), |member| member.name.clone()),
-            many => format!("{} people", many.len()),
-        }
-    }
     /// Whether all, none or some of these clients are in a server group.
     fn server_group_mark(&self, ids: &[u16], group: u64) -> GroupMark {
         let holds = |id: &u16| {
@@ -11952,9 +13351,39 @@ impl App {
         let first = groups.next()??;
         groups.all(|group| group == Some(first)).then_some(first)
     }
-    fn send_group_edit(&mut self, ids: Vec<u16>, edit: client::GroupEdit) {
-        self.begin_alert(Source::Groups);
-        self.command(client::Command::SetGroups(ids, edit));
+    fn send_group_edit(&mut self, edit: client::GroupEdit) {
+        let Some(draft) = &self.server().group_edit else {
+            return;
+        };
+        let people = draft.people.clone();
+        if let Some(ids) = self.reachable(&people, Source::Groups) {
+            self.command(client::Command::SetGroups(ids, edit));
+        }
+    }
+    /// These people but for yourself, as a dialog about them keeps them.
+    fn others(&self, ids: &[u16]) -> Vec<Person> {
+        let members = ids.iter().filter_map(|id| self.find_member(*id));
+        members
+            .filter(|member| !member.is_self)
+            .map(Person::of)
+            .collect()
+    }
+    /// The client numbers of those of these people who are still there, to do something about
+    /// them that `source` tells the problems of. Nothing without a connection, which the window
+    /// says already, and nothing but word of it once all of them have left.
+    fn reachable(&mut self, people: &[Person], source: Source) -> Option<Vec<u16>> {
+        if !self.live() {
+            return None;
+        }
+        self.begin_alert(source);
+        let state = &self.server().state;
+        let there = people.iter().filter(|person| person.is_in(state));
+        let ids: Vec<u16> = there.map(|person| person.id).collect();
+        if ids.is_empty() {
+            self.raise_active(source, client::sentence(client::GONE));
+            return None;
+        }
+        Some(ids)
     }
     /// Whether the member is sharing a stream, in any channel. The server flags streamers
     /// everywhere you can see; the catalog adds your own channel's streams as they are found.
@@ -12025,7 +13454,8 @@ impl App {
         self.trace_saving = true;
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || report.save().map_err(|e| format!("{e:#}")))
+                let save = move || report.save().map_err(|error| file_words::sentence(&error));
+                tokio::task::spawn_blocking(save)
                     .await
                     .map_err(|e| e.to_string())
                     .and_then(|result| result)
@@ -12068,12 +13498,27 @@ mod tests {
     }
 
     /// A pretend connection with its commands to read.
-    fn connection(app: &mut App) -> (hub::SessionId, mpsc::Receiver<client::Command>) {
+    pub(super) fn connection(app: &mut App) -> (hub::SessionId, mpsc::Receiver<client::Command>) {
         let (sender, commands) = mpsc::channel(32);
         (live(app, sender), commands)
     }
 
-    fn setup_fixture(name: &str) -> (App, PathBuf) {
+    /// TeamSpeak's bookmarks of these servers, and nothing else of it.
+    fn bookmarked(servers: &[&str]) -> ts6_import::Imported {
+        let bookmark = |server: &&str| ts6_import::Bookmark {
+            address: (*server).into(),
+            ..ts6_import::Bookmark::default()
+        };
+        ts6_import::Imported {
+            bookmarks: servers
+                .iter()
+                .map(|server| (ts6_import::Program::Six, bookmark(server)))
+                .collect(),
+            ..ts6_import::Imported::default()
+        }
+    }
+
+    pub(super) fn setup_fixture(name: &str) -> (App, PathBuf) {
         let root = std::env::temp_dir().join(format!(
             "flexspeak-setup-{name}-{}-{}",
             std::process::id(),
@@ -12108,7 +13553,7 @@ mod tests {
     }
 
     /// A saved profile with one server, written to a fresh file.
-    fn saved_fixture(name: &str) -> (App, PathBuf) {
+    pub(super) fn saved_fixture(name: &str) -> (App, PathBuf) {
         let (mut app, root) = setup_fixture(name);
         let path = root.join("settings.json");
         settings::save(
@@ -12128,7 +13573,7 @@ mod tests {
     fn add_server(app: &mut App, name: &str, address: &str, password: &str) {
         // From Settings, so the dialog is Add Server rather than Add and Connect.
         if app.settings_page.is_none() {
-            app.open_settings(SettingsPage::Server);
+            app.open_settings(SettingsPage::Servers);
         }
         let _ = app.update(Message::AddServer);
         let _ = app.update(Message::ServerName(name.into()));
@@ -12226,7 +13671,7 @@ mod tests {
     #[test]
     fn importing_while_adding_a_server_chooses_what_teamspeak_would_and_more_servers_follow() {
         let (mut app, root, files) = with_exports("identity-adding", &[("Work", 1)]);
-        app.open_settings(SettingsPage::Server);
+        app.open_settings(SettingsPage::Servers);
         let _ = app.update(Message::EditServer(0));
         import(&mut app, &files);
         let work = app.identities.kept[0].id.clone();
@@ -12243,8 +13688,14 @@ mod tests {
         let _ = app.update(Message::AddServer);
         assert!(
             app.server_editor.as_ref().unwrap().identity.is_empty(),
-            "they differ, so it starts with Flexspeak's own"
+            "neither is the usual one, so it starts with Flexspeak's own"
         );
+        // Once more than half use one, that is the usual one.
+        let _ = app.update(Message::ServerIdentity(work.clone()));
+        let _ = app.update(Message::ServerAddress("three.example".into()));
+        let _ = app.update(Message::SubmitServer);
+        let _ = app.update(Message::AddServer);
+        assert_eq!(app.server_editor.as_ref().unwrap().identity, work);
         // A file that isn't one is named, and what is here stays.
         let _ = app.update(Message::CancelServer);
         let wrong = root.join("notes.txt");
@@ -12287,20 +13738,17 @@ mod tests {
         // Back on the step after saving, it is still what is shown.
         assert!(app.identity_in_setup().is_empty());
 
-        // Chosen for the second server, it changes no other one, also when setup saves again.
+        // About the second server after all, it changes no other one, also when it saves again.
         let _ = app.update(Message::Address("TWO.example".into()));
-        let _ = app.update(Message::ServerIdentity(work.clone()));
+        let _ = app.update(Message::ServerIdentity(String::new()));
         let _ = app.update(Message::Password("secret".into()));
         // What TeamSpeak brings along starts with the one TeamSpeak uses.
-        app.setup_usual = Some(fun.clone());
-        app.ts6 = Some(ts6_import::Imported {
-            servers: vec!["three.example".into(), "Two.Example".into()],
-            ..Default::default()
-        });
+        app.setup.usual = Some(fun.clone());
+        app.teamspeak.taken = Some(bookmarked(&["three.example", "two.example"]));
         for _ in 0..2 {
             assert!(app.save_setup());
             let identities: Vec<_> = app.servers.iter().map(|s| s.identity.as_str()).collect();
-            assert_eq!(identities, ["", &work, &fun]);
+            assert_eq!(identities, [&work, "", &fun]);
         }
         assert_eq!(app.server_passwords["two.example"], "secret");
         std::fs::remove_dir_all(root).unwrap();
@@ -12359,11 +13807,8 @@ mod tests {
         let (mut app, root) = setup_fixture("identity");
         app.nickname = "Alex".into();
         app.address = "one.example".into();
-        app.setup_identity = Some((None, "ab".repeat(20)));
-        app.ts6 = Some(ts6_import::Imported {
-            servers: vec!["two.example".into()],
-            ..Default::default()
-        });
+        app.setup.identity = Some((None, "ab".repeat(20)));
+        app.teamspeak.taken = Some(bookmarked(&["two.example"]));
         assert!(app.save_setup());
         assert_eq!(app.servers.len(), 2);
         assert!(
@@ -12372,10 +13817,10 @@ mod tests {
                 .all(|server| server.identity == "ab".repeat(20))
         );
         // Run again later, it leaves those servers alone.
-        app.onboarding = Some(onboarding::Step::Server);
-        app.ts6 = None;
-        app.setup_identity = Some((None, "cd".repeat(20)));
-        app.address = "three.example".into();
+        app.close_setup();
+        let _ = app.update(Message::RedoSetup);
+        let _ = app.update(Message::Address("three.example".into()));
+        let _ = app.update(Message::ServerIdentity("cd".repeat(20)));
         assert!(app.save_setup());
         let chosen: Vec<_> = app
             .servers
@@ -12391,6 +13836,68 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_file_says_so_and_starting_over_keeps_it() {
+        let (_, root) = saved_fixture("damaged");
+        let path = root.join("settings.json");
+        std::fs::write(&path, "{\n\"nickname\": }").unwrap();
+        let mut app = App::with_devices(audio::Devices::default(), None);
+        app.load_settings(path.clone());
+        assert!(app.onboarding.is_none() && app.saved.is_none());
+        assert_eq!(app.settings_page, Some(SettingsPage::Diagnostics));
+        let shown = app.alerts.current().unwrap();
+        assert_eq!(shown.source, Source::SettingsLoad);
+        assert!(shown.detail.contains("line 2"), "{}", shown.detail);
+        // A change says that it won't last, once the first card is closed.
+        app.save_preference(|saved| saved.muted_notice = false, "Kept for now");
+        assert_eq!(app.alerts.visible().len(), 1);
+        let first = shown_id(&app);
+        app.alerts.dismiss(first);
+        app.save_preference(|saved| saved.muted_notice = false, "Kept for now");
+        assert_eq!(app.alerts.current().unwrap().source, Source::SettingsSave);
+        assert!(path.exists(), "nothing touches the file by itself");
+        let _ = app.update(Message::StartOver);
+        assert_eq!(app.onboarding, Some(onboarding::Step::Username));
+        assert!(app.settings_damaged.is_none() && app.alerts.current().is_none());
+        assert!(!path.exists());
+        let kept = std::fs::read_to_string(root.join("settings.damaged.json")).unwrap();
+        assert_eq!(kept, "{\n\"nickname\": }");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn shown_id(app: &App) -> u64 {
+        app.alerts.current().unwrap().id
+    }
+
+    #[test]
+    fn themes_added_to_the_file_by_hand_show_at_once_and_survive_the_next_save() {
+        let (mut app, root) = saved_fixture("edited");
+        let path = root.join("settings.json");
+        let writer = Arc::new(settings_writer::Writer::new(settings::save_over));
+        app.settings_writer = Some(writer.clone());
+        app.save_preference(|saved| saved.muted_notice = false, "Kept for now");
+        writer.finish(std::time::Duration::from_secs(30));
+        let edit = |themes: &str| {
+            let mut file: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            file["custom_themes"] = serde_json::from_str(themes).unwrap();
+            std::fs::write(&path, file.to_string()).unwrap();
+        };
+        let mine = r##"[{"id": "mine", "label": "Mine", "appearance": "dark", "colors": {
+            "canvas": "#000", "surface": "#111", "text": "#fff", "accent": "#f0f"}}]"##;
+        edit(mine);
+        app.take_edits();
+        assert!(app.theme_library.find("mine").is_some());
+        // Taken over by the next save as well, should that come first.
+        edit(&mine.replace("mine", "other"));
+        app.save_preference(|saved| saved.muted_notice = true, "Kept for now");
+        writer.finish(std::time::Duration::from_secs(30));
+        let stored = settings::load(&path).unwrap().unwrap();
+        assert_eq!(stored.custom_themes[0]["id"], "other");
+        assert!(stored.muted_notice && app.theme_library.find("other").is_some());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -12418,11 +13925,6 @@ mod tests {
         disk.answer.send(true).unwrap();
         let _ = app.update(Message::SettingsWritten(reports.blocking_recv().unwrap()));
         assert!(app.alerts.visible().is_empty());
-        // Loading the file again waits for what is on its way there.
-        rename(&mut app, "Sam");
-        disk.answer.send(true).unwrap();
-        let _ = app.update(Message::ReloadSettings);
-        assert_eq!(*disk.written.lock().unwrap(), ["Kim", "Sam"]);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -12482,7 +13984,7 @@ mod tests {
     fn a_remembered_password_is_sealed_in_the_file_and_opens_at_the_next_launch() {
         let (mut app, root) = saved_fixture("remember");
         let path = root.join("settings.json");
-        app.open_settings(SettingsPage::Server);
+        app.open_settings(SettingsPage::Servers);
         let _ = app.update(Message::AddServer);
         let _ = app.update(Message::ServerAddress("Two.Example:9987".into()));
         let _ = app.update(Message::ServerPassword("two-password".into()));
@@ -12547,22 +14049,26 @@ mod tests {
             client::Event::Stopped(Some((Source::Connection, "invalid server password".into()))),
         ));
         let prompt = app
-            .server_password_prompt
-            .as_ref()
+            .server_password_prompts
+            .front()
             .expect("the prompt opens");
         assert_eq!(prompt.index, 0);
         assert!(prompt.error.is_none(), "no password was tried yet");
         assert!(app.ui.prompt_password.focused);
         assert!(app.alerts.current().is_none(), "no failure is reported");
         let _ = app.update(Message::CancelPromptPassword);
-        assert!(app.server_password_prompt.is_none());
+        assert!(app.server_password_prompts.is_empty());
 
         // A kick says so, and doesn't offer to go straight back.
         let (id, _commands) = connection(&mut app);
         app.session_mut(id).unwrap().connected = true;
         let _ = app.update(Message::Backend(
             id,
-            client::Event::Refused(client::Refusal::Kicked),
+            client::Event::Refused(client::Refusal::Kicked(client::By {
+                name: "Mara".into(),
+                reason: client::Typed("Take a break".into()),
+                ban: None,
+            })),
         ));
         let _ = app.update(Message::Backend(
             id,
@@ -12570,7 +14076,7 @@ mod tests {
         ));
         let alert = app.alerts.current().unwrap();
         assert_eq!(alert.source, Source::Dropped);
-        assert_eq!(alert.detail, client::Refusal::Kicked.sentence());
+        assert_eq!(alert.detail, "You were kicked by Mara: Take a break.");
         assert_eq!(alert.address, None, "no Reconnect");
         assert!(
             app.alerts.history_text().contains("connection closed"),
@@ -12769,21 +14275,286 @@ mod tests {
             ("Alex", "Alex")
         );
 
-        // While you are on it, it stays as you came in; how the server looks can still change.
+        // While you are on it, the server hears of a new one at once, and only of that.
         app.address = "two.example".into();
-        let (_id, _commands) = connection(&mut app);
+        let (id, mut commands) = connection(&mut app);
+        app.session_mut(id).unwrap().nickname = "Alexander".into();
         let _ = app.update(Message::EditServer(1));
-        let _ = app.update(Message::ServerNickname("Other".into()));
         let _ = app.update(Message::ServerName("Renamed".into()));
         let _ = app.update(Message::SubmitServer);
         assert_eq!(app.servers[1].name, "Renamed");
-        assert_eq!(app.servers[1].nickname, "Alexander");
-        app.sessions.clear();
-        app.active = None;
+        set(&mut app, "Al");
+        assert!(app.server_editor.take().unwrap().error.is_some());
+        assert!(commands.try_recv().is_err());
+        set(&mut app, "Other");
+        assert_eq!(called(&app), ["Alex", "Other"]);
+        assert_eq!(renamed(&mut commands).as_deref(), Some("Other"));
         // Emptied, it is the usual one again.
         set(&mut app, "  ");
         assert_eq!(called(&app), ["Alex", "Alex"]);
+        assert_eq!(renamed(&mut commands).as_deref(), Some("Alex"));
+        assert!(commands.try_recv().is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The name a server was just asked to call you by.
+    fn renamed(commands: &mut mpsc::Receiver<client::Command>) -> Option<String> {
+        match commands.try_recv() {
+            Ok(client::Command::Rename(name)) => Some(name),
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => None,
+        }
+    }
+
+    #[test]
+    fn a_new_nickname_is_asked_for_wherever_you_have_no_other() {
+        let (mut app, root) = saved_fixture("nickname-live");
+        add_server(&mut app, "Two", "two.example", "");
+        add_server(&mut app, "Three", "three.example", "");
+        app.servers[1].nickname = "Alexander".into();
+        app.close_settings();
+        let on = |app: &mut App, address: &str, called: &str| {
+            app.address = address.into();
+            let (id, commands) = connection(app);
+            app.session_mut(id).unwrap().nickname = called.into();
+            (id, commands)
+        };
+        let (_, mut one) = on(&mut app, "one.example", "Alex");
+        let (_, mut two) = on(&mut app, "two.example", "Alexander");
+        // Joined by a link, so it isn't in the list.
+        let (_, mut link) = on(&mut app, "link.example", "Alex");
+        let (leaving, mut gone) = on(&mut app, "three.example", "Alex");
+        app.session_mut(leaving).unwrap().stopping = true;
+
+        app.open_settings(SettingsPage::Servers);
+        app.ui.nickname.focused = true;
+        let _ = app.update(Message::Nickname("Lexi".into()));
+        assert_eq!(renamed(&mut one), None, "it is still being typed");
+        assert_eq!(app.nickname_on(&app.servers[2]), "Alex");
+        let _ = app.update(Message::CommitNickname);
+        assert_eq!(app.nickname_on(&app.servers[2]), "Lexi");
+        assert_eq!(on_disk(&app).nickname, "Lexi");
+        assert_eq!(renamed(&mut one).as_deref(), Some("Lexi"));
+        assert_eq!(renamed(&mut link).as_deref(), Some("Lexi"));
+        assert_eq!(renamed(&mut two), None, "it has one of its own");
+        assert_eq!(renamed(&mut gone), None);
+        // Once, whatever else is saved.
+        let _ = app.update(Message::CommitNickname);
+        app.close_settings();
+        // One that can't be is asked for nowhere, and nobody comes in with it.
+        let _ = app.update(Message::Nickname("Al".into()));
+        let _ = app.update(Message::CommitNickname);
+        assert!(app.nickname_error.is_some());
+        assert_eq!(app.nickname_on(&app.servers[2]), "Lexi");
+        assert_eq!((renamed(&mut one), renamed(&mut link)), (None, None));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_name_a_server_refuses_leaves_you_with_the_old_one_there() {
+        let (mut app, (first, mut to_first), (second, _to_second)) = two_servers();
+        for id in [first, second] {
+            app.session_mut(id).unwrap().nickname = "Ada".into();
+        }
+        app.rename_on(first, "Grace");
+        assert_eq!(renamed(&mut to_first).as_deref(), Some("Grace"));
+        let refused = |taken| client::Event::NameRefused {
+            wanted: "Grace".into(),
+            still: "Ada".into(),
+            taken,
+        };
+        let _ = app.update(Message::Backend(first, refused(true)));
+        let shown = |app: &App| {
+            let alert = app.alerts.current().unwrap();
+            assert_eq!(alert.source, Source::Nickname);
+            assert_eq!(app.alerts.visible().len(), 1);
+            (alert.server.clone().unwrap(), alert.detail.clone())
+        };
+        let (server, detail) = shown(&app);
+        assert_eq!(server, "First");
+        assert_eq!(
+            detail,
+            "Someone there is already called Grace. You're still Ada."
+        );
+        assert_eq!(app.session(first).unwrap().nickname, "Ada");
+        // Trying again asks again, and the card goes with it.
+        app.rename_on(first, "Grace");
+        assert_eq!(renamed(&mut to_first).as_deref(), Some("Grace"));
+        assert!(app.alerts.current().is_none());
+        let _ = app.update(Message::Backend(first, refused(false)));
+        assert_eq!(
+            shown(&app).1,
+            "The server didn't take the name Grace. You're still Ada."
+        );
+        // Settings from elsewhere don't ask for it again, unless they have another name.
+        app.nickname = "Grace".into();
+        let mut next = app.edited_settings();
+        app.saved = Some(next.clone());
+        next.sound_cues = false;
+        app.go_by(next.clone(), |_| {});
+        assert_eq!(renamed(&mut to_first), None);
+        assert_eq!(shown(&app).0, "First");
+        next.nickname = "Kit".into();
+        app.go_by(next, |_| {});
+        assert_eq!(renamed(&mut to_first).as_deref(), Some("Kit"));
+        // An answer that comes after you chose another one doesn't undo that.
+        app.rename_on(first, "Hopper");
+        let _ = app.update(Message::Backend(first, refused(true)));
+        assert_eq!(app.session(first).unwrap().nickname, "Hopper");
+    }
+
+    #[test]
+    fn being_away_is_for_one_server_and_lasts_until_you_are_back() {
+        let (mut app, (first, mut to_first), (second, mut to_second)) = two_servers();
+        let away = |app: &App, id| app.session(id).unwrap().away.clone();
+        assert!(matches!(
+            app.update(Message::OpenAway),
+            Task::Focus(ui::Field::AwayMessage)
+        ));
+        let _ = app.update(Message::AwayText("x".repeat(100)));
+        assert_eq!(
+            app.server().away_draft.as_deref(),
+            Some("x".repeat(AWAY_LENGTH).as_str())
+        );
+        let _ = app.update(Message::CancelAway);
+        assert_eq!(app.server().away_draft, None);
+        assert!(to_first.try_recv().is_err());
+
+        let _ = app.update(Message::OpenAway);
+        let _ = app.update(Message::AwayText(" back at 8 ".into()));
+        let _ = app.update(Message::SubmitAway);
+        assert_eq!(app.server().away_draft, None);
+        assert_eq!(away(&app, first).as_deref(), Some("back at 8"));
+        assert!(matches!(
+            to_first.try_recv(),
+            Ok(client::Command::Away(Some(message))) if message == "back at 8"
+        ));
+        assert_eq!(away(&app, second), None);
+        assert!(to_second.try_recv().is_err());
+
+        let _ = app.update(Message::ComeBack);
+        assert_eq!(away(&app, first), None);
+        assert!(matches!(
+            to_first.try_recv(),
+            Ok(client::Command::Away(None))
+        ));
+        // Without a message, too.
+        let _ = app.update(Message::OpenAway);
+        let _ = app.update(Message::SubmitAway);
+        assert_eq!(away(&app, first).as_deref(), Some(""));
+
+        // The server won't have it: you are there, and told so.
+        let _ = app.update(Message::Backend(
+            first,
+            client::Event::Warning {
+                source: Source::Away,
+                detail: "You don't have permission to do that.".into(),
+            },
+        ));
+        assert_eq!(away(&app, first), None);
+        assert_eq!(app.alerts.current().unwrap().source, Source::Away);
+
+        // A dropped connection changes nothing about it; there is nobody to tell while it is
+        // down.
+        let _ = app.update(Message::OpenAway);
+        let _ = app.update(Message::SubmitAway);
+        let _ = app.update(Message::Backend(
+            first,
+            client::Event::Status(client::CONNECTION_LOST.into()),
+        ));
+        assert_eq!(away(&app, first).as_deref(), Some(""));
+        app.server_mut().connected = false;
+        let _ = app.update(Message::OpenAway);
+        assert_eq!(app.server().away_draft, None);
+    }
+
+    #[test]
+    fn an_update_brings_you_back_away_where_you_were() {
+        let (mut app, (first, _a), (second, _b)) = two_servers();
+        for (id, address) in [(first, "a.example"), (second, "b.example")] {
+            app.session_mut(id).unwrap().address = address.into();
+        }
+        app.session_mut(first).unwrap().away = Some("back at 8".into());
+        let saved = |app: &App| {
+            let servers = app.resume_snapshot().servers;
+            servers
+                .into_iter()
+                .map(|server| server.away)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(saved(&app), [Some("back at 8".to_owned()), None]);
+        // While the connection is down, too.
+        let session = app.session_mut(first).unwrap();
+        (session.connected, session.reconnecting) = (false, true);
+        assert_eq!(saved(&app), [Some("back at 8".to_owned()), None]);
+
+        // The new app tells the connection it makes there.
+        let mut back = App::with_devices(audio::Devices::default(), None);
+        back.saved = Some(settings::Settings::default());
+        back.servers = vec![settings::Server::new("a.example")];
+        back.address = "a.example".into();
+        let (id, mut commands) = connection(&mut back);
+        back.resume = Some(app.resume_snapshot());
+        let _ = back.update(Message::Resume);
+        assert_eq!(back.session(id).unwrap().away.as_deref(), Some("back at 8"));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::Away(Some(message))) if message == "back at 8"
+        ));
+    }
+
+    #[test]
+    fn a_channels_description_is_asked_for_each_time_you_open_its_page() {
+        use client::{Description, Typed};
+        let (mut app, mut commands) = session_fixture();
+        let id = app.active.unwrap();
+        let answer = |app: &mut App, channel, description| {
+            let event = client::Event::ChannelDescription {
+                channel,
+                description,
+            };
+            let _ = app.update(Message::Backend(id, event));
+        };
+        let shown = |app: &App| app.server().description.clone();
+        let text = |words: &str| Description::Text(Typed(words.into()));
+
+        let _ = app.update(Message::AboutChannel(2));
+        assert!(app.ui.channel_about);
+        assert_eq!(shown(&app), None, "it's loading");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::ChannelDescription(2))
+        ));
+        answer(
+            &mut app,
+            2,
+            text("[b]Rules[/b]\n[img]https://a.example/b.png[/img]"),
+        );
+        assert_eq!(shown(&app), Some((2, text("Rules"))));
+
+        // Opened again, it stands there while the server is asked, and stays if that fails.
+        let _ = app.update(Message::AboutChannel(2));
+        assert_eq!(shown(&app), Some((2, text("Rules"))));
+        answer(&mut app, 2, Description::Failed);
+        assert_eq!(shown(&app), Some((2, text("Rules"))));
+        // Not once you may no longer read it.
+        answer(&mut app, 2, Description::Denied);
+        assert_eq!(shown(&app), Some((2, Description::Denied)));
+        // Another try or another channel starts afresh.
+        let _ = app.update(Message::AboutChannel(2));
+        assert_eq!(shown(&app), None);
+        answer(&mut app, 2, Description::Failed);
+        assert_eq!(shown(&app), Some((2, Description::Failed)));
+        let _ = app.update(Message::AboutChannel(1));
+        assert_eq!(shown(&app), None);
+
+        // Without a connection nobody can be asked.
+        app.server_mut().connected = false;
+        let _ = app.update(Message::AboutChannel(1));
+        assert_eq!(shown(&app), Some((1, Description::Failed)));
+        // Another server's menu doesn't open on the page.
+        app.activate(None);
+        assert!(!app.ui.channel_about);
     }
 
     /// Setup saves TeamSpeak's bookmarks as they are written there.
@@ -13111,6 +14882,208 @@ mod tests {
         let view = &app.server().streaming;
         assert_eq!(view.stage().unwrap().stream.id, "a", "large as before");
         assert!(view.is_hidden("b") && !view.others_hidden);
+    }
+
+    /// Mara, whose stream `a` you watch, drops out of the channel. As the client tells it: the
+    /// tree first, then the end of her stream, then the list without her streams.
+    fn mara_drops_out(app: &mut App, id: hub::SessionId, streams: &[streaming::StreamInfo]) {
+        let mut state = app.session(id).unwrap().state.clone();
+        let lobby = state.current.as_mut().unwrap();
+        lobby.members.retain(|member| member.uid != "uid-2");
+        state.channels[0] = lobby.clone();
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        her_stream_ends(app, id, "Mara left your channel.");
+        let left = streams.iter().filter(|stream| stream.publisher != 2);
+        let left = streaming::Event::Catalog(left.cloned().collect());
+        streaming(app, id, left);
+    }
+
+    /// Stream `a`, if you watch it, ends for the reason given.
+    fn her_stream_ends(app: &mut App, id: hub::SessionId, detail: &str) {
+        let watching = app.session(id).unwrap().streaming.watching("a");
+        let Some(watch) = watching.map(|watch| (watch.generation, watch.slot, &watch.stream))
+        else {
+            return;
+        };
+        let ended = streaming::Event::State {
+            generation: watch.0,
+            slot: watch.1,
+            stream: watch.2.clone(),
+            phase: streaming::Phase::Stopped,
+            detail: detail.into(),
+        };
+        streaming(app, id, ended);
+    }
+
+    /// Mara is back, as after her app restarted: under another number, with another stream.
+    fn mara_is_back(app: &mut App, id: hub::SessionId, streams: &[streaming::StreamInfo]) {
+        let mut state = app.session(id).unwrap().state.clone();
+        let lobby = state.current.as_mut().unwrap();
+        lobby.members.push(client::Member {
+            id: 9,
+            uid: "uid-2".into(),
+            name: "Mara".into(),
+            ..client::Member::default()
+        });
+        state.channels[0] = lobby.clone();
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        let others = streams.iter().filter(|stream| stream.publisher != 2);
+        let live = others.cloned().chain([shared("new", 9)]);
+        let live = streaming::Event::Catalog(live.collect());
+        streaming(app, id, live);
+    }
+
+    /// What you were told of streams that ended.
+    fn told_of_ends(app: &App) -> Vec<(String, u32)> {
+        let told = app.alerts.history();
+        told.filter(|logged| logged.source == Source::StreamEnded)
+            .map(|logged| (logged.detail.clone(), logged.reports))
+            .collect()
+    }
+
+    #[test]
+    fn a_streamer_whose_app_restarts_is_watched_again_without_a_word() {
+        let (mut app, (first, mut to_first), _second, streams) = watching_two();
+        let _ = asked_for(&mut to_first);
+        assert!(app.auto_watch.is_empty(), "opened by hand");
+        mara_drops_out(&mut app, first, &streams);
+        assert_eq!(app.server().streaming.watched(), 1, "hers is gone");
+        app.tell_of_departures(Instant::now());
+        mara_is_back(&mut app, first, &streams);
+        assert_eq!(asked_for(&mut to_first), ["new"]);
+        app.tell_of_departures(Instant::now() + BACK_SOON);
+        assert!(told_of_ends(&app).is_empty());
+        // Once: what she shares after that waits for you.
+        let list = vec![shared("b", 3), shared("new", 9), shared("newer", 9)];
+        streaming(&mut app, first, streaming::Event::Catalog(list));
+        assert!(asked_for(&mut to_first).is_empty());
+    }
+
+    #[test]
+    fn a_streamer_who_stays_away_is_told_by_name_after_a_moment() {
+        let (mut app, (first, mut to_first), _second, streams) = watching_two();
+        let _ = asked_for(&mut to_first);
+        mara_drops_out(&mut app, first, &streams);
+        let now = Instant::now();
+        app.tell_of_departures(now + BACK_SOON / 2);
+        assert!(told_of_ends(&app).is_empty(), "she may only be restarting");
+        for later in [BACK_SOON, BACK_SOON * 2] {
+            app.tell_of_departures(now + later);
+            let told = ("Mara left your channel.".to_owned(), 1);
+            assert_eq!(told_of_ends(&app), [told], "once");
+        }
+        // After a minute her stream waits for you like any other.
+        let left = app.server().rewatch_until.unwrap() - now;
+        assert!(left <= REWATCH_WAIT_LOST && left > REWATCH_WAIT_LOST / 2);
+        app.server_mut().rewatch_until = Some(Instant::now());
+        mara_is_back(&mut app, first, &streams);
+        assert!(asked_for(&mut to_first).is_empty());
+    }
+
+    /// Stopped by you or by her, her stream isn't opened for you once she is back.
+    #[test]
+    fn a_stream_that_was_stopped_stays_so_when_its_streamer_comes_back() {
+        type Way = fn(&mut App, hub::SessionId, &[streaming::StreamInfo]);
+        fn stop(id: Option<&str>) -> Message {
+            Message::StopWatching(id.map(str::to_owned))
+        }
+        let ways: [Way; 4] = [
+            |app, id, streams| {
+                let _ = app.update(stop(Some("a")));
+                mara_drops_out(app, id, streams);
+            },
+            |app, id, streams| {
+                let _ = app.update(stop(None));
+                mara_drops_out(app, id, streams);
+            },
+            // She has just left as you press Stop Watching All.
+            |app, id, streams| {
+                mara_drops_out(app, id, streams);
+                let _ = app.update(stop(None));
+            },
+            |app, id, streams| {
+                her_stream_ends(app, id, "Mara stopped sharing.");
+                mara_drops_out(app, id, streams);
+            },
+        ];
+        for (way, stops) in ways.iter().enumerate() {
+            let (mut app, (first, mut to_first), _second, streams) = watching_two();
+            stops(&mut app, first, &streams);
+            let _ = asked_for(&mut to_first);
+            mara_is_back(&mut app, first, &streams);
+            assert!(asked_for(&mut to_first).is_empty(), "way {way}");
+            app.tell_of_departures(Instant::now() + BACK_SOON);
+            assert!(told_of_ends(&app).is_empty(), "way {way}");
+        }
+    }
+
+    #[test]
+    fn leaving_the_channel_yourself_says_nothing_of_who_is_left_behind() {
+        let (mut app, (first, _a), _second, streams) = watching_two();
+        mara_drops_out(&mut app, first, &streams);
+        let mut state = app.server().state.clone();
+        state.current = Some(state.channels[1].clone());
+        let _ = app.update(Message::Backend(first, client::Event::State(state)));
+        app.tell_of_departures(Instant::now() + BACK_SOON);
+        assert!(told_of_ends(&app).is_empty());
+    }
+
+    /// Somebody back with more streams than you can watch opens as many as there is room for:
+    /// one more would be refused, and said so, though nobody asked for it.
+    #[test]
+    fn no_more_streams_open_by_themselves_than_can_be_watched() {
+        let (mut app, (first, mut to_first), _second, _streams) = watching_two();
+        let _ = asked_for(&mut to_first);
+        app.server_mut()
+            .expect(vec![Again::Person("uid-2".into())], REWATCH_WAIT);
+        let many = (0..streaming::MAX_WATCHES).map(|n| shared(&format!("more-{n}"), 2));
+        let many = [shared("a", 2), shared("b", 3)].into_iter().chain(many);
+        streaming(&mut app, first, streaming::Event::Catalog(many.collect()));
+        let asked = asked_for(&mut to_first).len();
+        assert_eq!(asked, streaming::MAX_WATCHES - 2);
+    }
+
+    /// Whom you watched is saved for an update's restart and watched again after it, but not who
+    /// let you in by hand: they would be asked again.
+    #[test]
+    fn an_update_brings_back_the_streams_you_watched() {
+        let (mut app, (first, _a), (second, _b), streams) = watching_two();
+        for (id, address) in [(first, "a.example"), (second, "b.example")] {
+            app.session_mut(id).unwrap().address = address.into();
+        }
+        let watched = |app: &App| {
+            let servers = app.resume_snapshot().servers.into_iter();
+            servers.map(|server| server.watching).collect::<Vec<_>>()
+        };
+        assert_eq!(watched(&app), [vec!["uid-2", "uid-3"], vec![]]);
+        app.server_mut().streaming.watching[1].comeback.by_hand = true;
+        assert_eq!(watched(&app), [vec!["uid-2"], vec![]]);
+        // Neither is lost while their own app restarts, or while you are on another server.
+        let mut gone = watching_two();
+        for id in [gone.1.0, gone.2.0] {
+            gone.0.session_mut(id).unwrap().address = format!("{}.example", id.0);
+        }
+        mara_drops_out(&mut gone.0, gone.1.0, &streams);
+        assert_eq!(watched(&gone.0)[0], ["uid-2", "uid-3"]);
+        let _ = app.update(Message::SwitchServer(second));
+        assert_eq!(watched(&app), [vec!["uid-2"], vec![]]);
+
+        let saved = app.resume_snapshot().servers.remove(0);
+        let (mut back, (first, mut to_first), _second) = two_servers();
+        let state = app.session(first).unwrap().state.clone();
+        let session = back.server_mut();
+        session.connected = false;
+        session.watch_people_again(&saved.watching);
+        session.resume = Some(saved);
+        let connected = client::Event::Connected(String::new());
+        for event in [connected, client::Event::State(state)] {
+            let _ = back.update(Message::Backend(first, event));
+        }
+        // The list fills up over a moment.
+        for list in [Vec::new(), streams] {
+            streaming(&mut back, first, streaming::Event::Catalog(list));
+        }
+        assert_eq!(asked_for(&mut to_first), ["a", "c"], "Mara's, not Theo's");
     }
 
     #[test]
@@ -13868,7 +15841,7 @@ mod tests {
     }
 
     /// One share running on the shown server, key 1, as its publisher reports it.
-    fn share_running(app: &mut App) {
+    pub(super) fn share_running(app: &mut App) {
         app.server_mut()
             .streaming
             .update(streaming::Event::Publishing(
@@ -13951,7 +15924,7 @@ mod tests {
         assert!(!path.exists(), "nothing is saved before setup ends");
         assert!(
             app.edited_settings().skip_install_prompt,
-            "Don't Ask Again reaches the first save"
+            "\"Don't ask again\" reaches the first save"
         );
         std::fs::remove_dir_all(root).ok();
     }
@@ -13993,7 +15966,7 @@ mod tests {
         ));
         let _ = app.update(Message::SetupNext);
         assert_eq!(app.onboarding, Some(onboarding::Step::Devices));
-        let _ = app.update(Message::Input(app.devices.inputs[1].clone()));
+        let _ = app.update(Message::Input(Some(app.devices.inputs[1].clone())));
         // The device step shows the same choices, and what is picked there is what is saved.
         let _ = app.update(Message::AudioProcessing(
             first.with_suppression(audio_processing::Suppression::Off),
@@ -14030,7 +16003,7 @@ mod tests {
             "the setup password is remembered for the session"
         );
         assert_eq!(saved.input_device_id.as_deref(), Some("mic-b"));
-        assert_eq!(saved.output_device_id.as_deref(), Some("speaker"));
+        assert_eq!(saved.output_device_id, None, "nobody chose one");
         assert_eq!(
             saved.audio_processing.suppression(),
             audio_processing::Suppression::Off
@@ -14051,6 +16024,7 @@ mod tests {
         restarted.load_settings(path);
         assert!(restarted.onboarding.is_none());
         assert_eq!(restarted.input.as_ref().unwrap().id, "mic-b");
+        assert_eq!(restarted.output, None, "the system's default");
         assert!(restarted.password.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -14111,6 +16085,69 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// An account with other settings asks which to keep on the step you signed in on, and a
+    /// step back and on again brings nothing of this computer's back.
+    #[test]
+    fn the_account_step_asks_which_settings_to_keep() {
+        use settings_sync::{Answer, Choice, Effect};
+        let (mut app, root) = setup_fixture("account-sync");
+        app.monster
+            .set_server(Some("https://collection.example".into()));
+        app.monster.session = Some("s1".into());
+        app.monster.session_read = true;
+        app.nickname = "Alex".into();
+        app.address = "voice.example".into();
+        app.teamspeak.taken = Some(bookmarked(&["three.example"]));
+        app.onboarding = Some(onboarding::Step::Hotkeys);
+        app.keybind_draft = shortcuts::Keybinds {
+            toggle_mute: "F8".into(),
+            toggle_deafen: "F9".into(),
+            ..shortcuts::Keybinds::default()
+        };
+        let _ = app.update(Message::UsageTick);
+        assert_eq!(app.settings_sync_sent, [], "setup isn't saved yet");
+        let _ = app.update(Message::SetupNext);
+        assert_eq!(app.onboarding, Some(onboarding::Step::Account));
+        let _ = app.update(Message::UsageTick);
+        assert_eq!(app.settings_sync_sent, [Effect::Fetch]);
+
+        let theirs = settings::Settings {
+            nickname: "Sam".into(),
+            servers: ["one.example", "two.example"]
+                .map(settings::Server::new)
+                .into(),
+            ..settings::Settings::default()
+        };
+        let copy = backend_api::SyncedSettings {
+            version: 6,
+            updated_at: 5,
+            data: serde_json::to_value(settings::Synced::from_settings(&theirs)).unwrap(),
+        };
+        let generation = app.settings_sync.generation();
+        let answer = Answer::Fetched(generation, Ok(Some(copy)));
+        let _ = app.update(Message::SettingsSyncAnswer(answer));
+        assert!(app.settings_sync.choice.is_some());
+        assert_eq!(app.nickname, "Alex", "nothing changes before the choice");
+
+        let _ = app.update(Message::SettingsSyncChoice(Choice::Account));
+        assert_eq!(app.onboarding, Some(onboarding::Step::Account));
+        let _ = app.update(Message::SetupBack);
+        let _ = app.update(Message::SetupNext);
+        let _ = app.update(Message::SetupNext);
+        assert!(app.onboarding.is_none());
+        let saved = settings::load(&root.join("settings.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.nickname, "Sam");
+        let addresses = saved.servers.iter().map(|server| server.address.as_str());
+        assert_eq!(
+            addresses.collect::<Vec<_>>(),
+            ["one.example", "two.example"]
+        );
+        assert_eq!(saved.settings_sync_version, 6);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn interrupted_setup_restarts_and_bad_hotkeys_or_failed_writes_do_not_finish_it() {
         let (mut app, root) = setup_fixture("incomplete");
@@ -14150,7 +16187,7 @@ mod tests {
         app.onboarding = None;
         app.load_settings(path.clone());
         assert!(app.onboarding.is_none());
-        assert_eq!(app.settings_page, Some(SettingsPage::General));
+        assert_eq!(app.settings_page, Some(SettingsPage::Diagnostics));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
         app.apply_settings(settings::Settings {
             input_device_id: Some("unplugged-microphone".into()),
@@ -14165,7 +16202,7 @@ mod tests {
                 name: "Desk Microphone".into(),
             })
         );
-        assert!(app.output.is_some());
+        assert_eq!(app.output, None, "never chosen, it is the system's default");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -14413,6 +16450,19 @@ mod tests {
     }
 
     #[test]
+    fn an_update_comes_back_to_the_page_you_were_on() {
+        for tab in [Tab::Home, Tab::Statistics, Tab::Monster] {
+            let mut app = App::with_devices(audio::Devices::default(), None);
+            app.tab = tab;
+            let back = app.resume_snapshot();
+            app.tab = Tab::Home;
+            app.resume = Some(back);
+            let _ = app.update(Message::Resume);
+            assert!(app.tab == tab && app.resume.is_none());
+        }
+    }
+
+    #[test]
     fn after_an_update_each_server_rejoins_its_channel_with_the_same_microphone() {
         let mut app = App::with_devices(audio::Devices::default(), None);
         app.saved = Some(settings::Settings::default());
@@ -14503,6 +16553,7 @@ mod tests {
             source: name.into(),
             kind: Some(kind),
             access: streaming::publishing::Access::Public,
+            stop: Some(streaming::ended_share()),
             ..streaming::publishing::Status::default()
         }
     }
@@ -14916,7 +16967,10 @@ mod tests {
                     source: source.name.clone(),
                     kind: Some(source.kind.clone()),
                     quality: Back::quality(),
-                    output: (key == 2).then(|| output("headset")),
+                    // The screen's sound was switched off, which it stays.
+                    output: Some(output(if key == 2 { "headset" } else { "speakers" })),
+                    system_audio: key == 2,
+                    stop: (!lost).then(streaming::ended_share),
                     ..Default::default()
                 },
             ))
@@ -14949,7 +17003,8 @@ mod tests {
         let sources: Vec<_> = started.iter().map(|share| share.source.clone()).collect();
         assert_eq!(sources, [screen, game]);
         assert_eq!(started[0].quality, Back::quality());
-        assert_eq!(started[1].audio, Some(output("headset")));
+        let sound: Vec<_> = started.iter().map(|share| share.audio.clone()).collect();
+        assert_eq!(sound, [None, Some(output("headset"))]);
         assert!(!back.waits() && back.told().is_none());
 
         // The network goes once more right after, and again while the sources are being listed.
@@ -15213,76 +17268,6 @@ mod tests {
     }
 
     #[test]
-    fn teamspeak_6_settings_fill_in_setup_and_stay_changeable() {
-        let mic = |id: &str, name: &str| audio::DeviceChoice {
-            id: id.into(),
-            name: name.into(),
-        };
-        let devices = audio::Devices {
-            inputs: vec![mic("a", "Laptop Mic"), mic("b", "Desk Mic")],
-            outputs: vec![mic("c", "Speakers")],
-            input: Some(mic("a", "Laptop Mic")),
-            output: Some(mic("c", "Speakers")),
-        };
-        let mut app = App::with_devices(devices, None);
-        app.begin_setup();
-        app.input = Some(mic("a", "Laptop Mic"));
-        let imported = ts6_import::Imported {
-            nickname: Some("Alex".into()),
-            servers: vec!["one.example".into(), "two.example".into()],
-            names: [("two.example".to_owned(), "Two".to_owned())].into(),
-            input: Some("Desk Mic".into()),
-            output: Some("Unplugged Headset".into()),
-            push_to_talk: true,
-            ptt_release_ms: 200,
-        };
-        app.apply_ts6(&imported);
-        app.ts6 = Some(imported);
-        assert_eq!(app.address, "one.example");
-        assert_eq!(app.input.as_ref().unwrap().name, "Desk Mic");
-        assert_eq!(
-            app.output.as_ref().unwrap().name,
-            "Speakers",
-            "not on this computer"
-        );
-        assert_eq!(
-            app.transmission.mode,
-            transmission::Mode::PushToTalk,
-            "over what someone new starts with"
-        );
-        assert_eq!(app.transmission.ptt_release_ms, 200);
-
-        // Your own choice comes first, and the rest of TeamSpeak's servers are kept.
-        let _ = app.update(Message::Address("mine.example".into()));
-        let saved = |app: &App| {
-            app.edited_settings()
-                .servers
-                .iter()
-                .map(|server| server.address.clone())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(saved(&app), ["mine.example", "one.example", "two.example"]);
-        assert_eq!(
-            app.setup_servers()[2].name,
-            "Two",
-            "the bookmark's name comes along"
-        );
-        let _ = app.update(Message::DropTs6Server("one.example".into()));
-        assert_eq!(saved(&app), ["mine.example", "two.example"]);
-    }
-
-    #[test]
-    fn an_unreadable_teamspeak_6_file_leaves_setup_usable() {
-        let mut app = App::with_devices(audio::Devices::default(), None);
-        app.begin_setup();
-        app.ts6_path = Some(std::env::temp_dir().join("flexspeak-no-such-folder/settings.db"));
-        let _ = app.update(Message::ImportTs6);
-        assert!(app.ts6.is_none());
-        assert!(app.onboarding_error.is_some());
-        assert_eq!(app.onboarding, Some(onboarding::Step::Username));
-    }
-
-    #[test]
     fn each_person_has_their_own_volume_and_mute_for_you_alone() {
         let (mut app, _commands) = session_fixture();
         let other = app
@@ -15475,11 +17460,11 @@ mod tests {
         assert_eq!(tried(&mut app, 600), 0, "then it waits for you");
         assert_eq!(reported(&app), 2);
 
-        // A publisher who declines, or doesn't answer, is not asked again, even with tries
-        // to spare.
+        // A streamer who declines, or doesn't answer, is not asked again, even with tries to
+        // spare.
         app.server_mut().watch_retries.clear();
         for (generation, detail) in [
-            (6, "The publisher declined the viewing request"),
+            (6, "Mara didn't let you in."),
             (7, "Mara didn't answer your request."),
         ] {
             let event = streaming::Event::State {
@@ -15934,6 +17919,7 @@ mod tests {
             kind: client::ActivityKind::KickedFromChannel,
             name: "Jan".into(),
             uid: String::new(),
+            by: client::By::default(),
             channel: other.name.clone(),
             is_self: true,
             entered_yours: false,
@@ -15989,12 +17975,74 @@ mod tests {
             list(&mut app, vec![stream(1), stream(2)]),
             [PersonStreamStopped]
         );
+        // A stream ends as whoever shares it leaves for another channel, or the server.
+        for (gone, line) in [(false, Some("Mara stopped sharing")), (true, None)] {
+            let _ = list(&mut app, vec![stream(1), stream(2)]);
+            let state = &mut app.server_mut().state;
+            let lobby = state.current.as_mut().unwrap();
+            let mara = lobby.members.iter().position(|person| person.id == 2);
+            let mara = lobby.members.remove(mara.unwrap());
+            state.channels[0] = lobby.clone();
+            if !gone {
+                state.channels[1].members.push(mara.clone());
+            }
+            let lines = app.server().log.len();
+            assert_eq!(list(&mut app, vec![stream(1)]), [PersonStreamStopped]);
+            let log = &app.server().log;
+            let said = (lines..log.len()).map(|index| log.get(index).unwrap().words());
+            assert_eq!(said.collect::<Vec<_>>(), Vec::from_iter(line));
+            // Back in the lobby.
+            let state = &mut app.server_mut().state;
+            state.current.as_mut().unwrap().members.push(mara);
+            state.channels[0] = state.current.clone().unwrap();
+            state.channels[1].members.clear();
+        }
         // On a server you have just come to the list fills up over a moment, and nothing in it
         // is new.
         let _ = app.update(Message::SoundOn(PersonStreamStarted, true));
         app.server_mut().catalog_quiet = Some(Instant::now() + ALREADY_LIVE);
         let lines = app.server().log.len();
         assert!(list(&mut app, vec![stream(2), stream(3)]).is_empty());
+        assert_eq!(app.server().log.len(), lines);
+    }
+
+    #[test]
+    fn streams_that_end_with_the_connection_are_neither_heard_nor_logged() {
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        app.server_mut().catalog_quiet = None;
+        let tell = |app: &mut App, event| {
+            let _ = app.update(Message::Backend(id, client::Event::Streaming(event)));
+        };
+        let own = |live| {
+            streaming::Event::Publishing(streaming::publishing::Status {
+                key: 1,
+                active: live,
+                live,
+                lost: !live,
+                ..Default::default()
+            })
+        };
+        let theirs = streaming::StreamInfo {
+            id: "stream-2".into(),
+            publisher: 2,
+            name: "Screen".into(),
+            viewers: 0,
+            has_audio: true,
+            server_relayed: false,
+        };
+        tell(&mut app, streaming::Event::Catalog(Vec::new()));
+        tell(&mut app, streaming::Event::Catalog(vec![theirs]));
+        tell(&mut app, own(true));
+        assert_eq!(app.played_sounds.len(), 2);
+        app.played_sounds.clear();
+        let lines = app.server().log.len();
+        assert!(lines >= 2);
+        tell(&mut app, streaming::Event::Lost);
+        tell(&mut app, own(false));
+        tell(&mut app, streaming::Event::Catalog(Vec::new()));
+        assert!(app.server().streaming.catalog.is_empty());
+        assert!(app.played_sounds.is_empty());
         assert_eq!(app.server().log.len(), lines);
     }
 
@@ -16217,9 +18265,18 @@ mod tests {
         app.server_mut().reconnecting = true;
         let status = app.tray_status().unwrap();
         assert!(!status.muted && !status.deafened && status.switchable);
-        // On its way for the first time it can't.
+        // With no other server up, the icon says that it is on its way.
+        app.session_mut(two).unwrap().stopping = true;
+        let status = app.tray_status().unwrap();
+        assert_eq!(status.state, tray::State::Reconnecting);
+        assert_eq!(status.server, "Zirkumflex");
+        assert!(status.switchable && status.leavable);
+        // On its way for the first time it can be left, not switched.
         app.server_mut().reconnecting = false;
-        assert!(!app.tray_status().unwrap().switchable);
+        let status = app.tray_status().unwrap();
+        assert_eq!(status.state, tray::State::Connecting);
+        assert!(!status.switchable && status.leavable);
+        app.session_mut(two).unwrap().stopping = false;
         app.server_mut().reconnecting = true;
         set(&mut app, one, true, false);
         set(&mut app, two, true, false);
@@ -16401,6 +18458,84 @@ mod tests {
     }
 
     #[test]
+    fn a_notification_goes_once_what_it_said_is_dealt_with() {
+        use streaming::publishing::Status;
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        let _ = app.update(Message::WindowFocus(false));
+        let poke = |app: &mut App, from: &str, key: &str| {
+            let _ = app.update(Message::Backend(
+                id,
+                client::Event::Poked {
+                    from: from.into(),
+                    key: key.into(),
+                    sender: 2,
+                    message: String::new(),
+                },
+            ));
+        };
+        poke(&mut app, "Mara", "uid-2");
+        poke(&mut app, "Theo", "uid-3");
+        let [mara, theo] = <[String; 2]>::try_from(app.toast_links.clone()).unwrap();
+        // Back at the window, its card is still to be closed.
+        let _ = app.update(Message::WindowFocus(true));
+        assert_eq!(app.toast_links, [mara, theo.clone()]);
+        let _ = app.update(Message::DismissPoke);
+        assert_eq!(app.toast_links, [theo]);
+        let _ = app.update(Message::ReplyPoke);
+        assert!(app.toast_links.is_empty());
+
+        // The server went away meanwhile, and the card with it: it waits until you are back.
+        let _ = app.update(Message::WindowFocus(false));
+        poke(&mut app, "Mara", "uid-2");
+        let (_other, _more) = connection(&mut app);
+        let _ = app.update(Message::Backend(id, client::Event::Stopped(None)));
+        assert_eq!(app.toast_links.len(), 1);
+        let _ = app.update(Message::WindowFocus(true));
+        assert!(app.toast_links.is_empty());
+
+        // A request to watch, answered or withdrawn.
+        let id = app.active.unwrap();
+        let asking = |app: &mut App, who: &[u16]| {
+            let status = Status {
+                key: 1,
+                active: true,
+                live: true,
+                requests: who.iter().map(|who| (*who, format!("R{who}"))).collect(),
+                ..Default::default()
+            };
+            let event = client::Event::Streaming(streaming::Event::Publishing(status));
+            let _ = app.update(Message::Backend(id, event));
+        };
+        let _ = app.update(Message::WindowFocus(false));
+        app.last_toast = None;
+        asking(&mut app, &[4, 5]);
+        assert_eq!(app.toast_links.len(), 1);
+        asking(&mut app, &[5]);
+        assert_eq!(app.toast_links.len(), 1, "the other still waits");
+        asking(&mut app, &[]);
+        assert!(app.toast_links.is_empty());
+
+        // Your microphone, muted from the tray, and a can you have had.
+        app.hide_window();
+        app.server_mut().connected = true;
+        let _ = app.update(Message::Mute);
+        assert!(!app.server().muted);
+        app.microphone_came_on(id);
+        app.caffeine_low = true;
+        app.show_toast(Toast {
+            title: String::new(),
+            body: String::new(),
+            about: notify::About::Caffeine,
+        });
+        assert_eq!(app.toast_links.len(), 2);
+        let _ = app.update(Message::Mute);
+        assert_eq!(app.toast_links.len(), 1);
+        let _ = app.update(Message::CaffeineLowClose(false));
+        assert!(app.toast_links.is_empty());
+    }
+
+    #[test]
     fn a_click_on_a_notification_opens_what_it_was_about() {
         let (mut app, _commands) = session_fixture();
         let first = app.active.unwrap();
@@ -16414,7 +18549,7 @@ mod tests {
         let (second, _more) = connection(&mut app);
         app.server_mut().connected = true;
         let _ = app.update(Message::ShowTab(Tab::Statistics));
-        app.open_settings(SettingsPage::Audio);
+        app.open_settings(SettingsPage::Microphone);
         for made_up in ["flexspeak-notice://open/0/1", "nonsense"] {
             let _ = app.update(Message::OpenNotice(made_up.into()));
             assert_eq!(app.active, Some(second));
@@ -16465,7 +18600,7 @@ mod tests {
         app.caffeine_low = true;
         click(&mut app, notify::About::Caffeine);
         assert!(app.tab == Tab::Monster && !app.caffeine_low);
-        app.open_settings(SettingsPage::Audio);
+        app.open_settings(SettingsPage::Microphone);
         click(&mut app, notify::About::Watch(id));
         assert!(app.tab == Tab::Home && app.settings_page.is_none());
     }
@@ -16479,6 +18614,7 @@ mod tests {
             kind,
             name: "Mara".into(),
             uid: "uid-mara".into(),
+            by: client::By::default(),
             channel: "Lobby".into(),
             is_self: false,
             entered_yours,
@@ -16506,6 +18642,145 @@ mod tests {
     }
 
     #[test]
+    fn the_log_says_who_moved_kicked_or_banned_someone_and_why() {
+        use client::ActivityKind::*;
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        let mut line = |kind, is_self, reason: &str, ban| {
+            let done = client::Activity {
+                kind,
+                name: "Jan".into(),
+                uid: String::new(),
+                by: client::By {
+                    name: "Mara".into(),
+                    reason: client::Typed(reason.into()),
+                    ban,
+                },
+                channel: "Lobby".into(),
+                is_self,
+                entered_yours: false,
+                left_yours: true,
+            };
+            let _ = app.update(Message::Backend(id, client::Event::Activity(vec![done])));
+            let log = &app.server().log;
+            log.get(log.len() - 1).unwrap().words()
+        };
+        assert_eq!(
+            line(Moved, false, "", None),
+            "Jan was moved to Lobby by Mara"
+        );
+        assert_eq!(
+            line(MovedAway, true, "", None),
+            "You were moved out of Lobby by Mara"
+        );
+        assert_eq!(
+            line(KickedFromChannel, true, "Wrong one", None),
+            "You were kicked from the channel by Mara: Wrong one"
+        );
+        assert_eq!(
+            line(KickedFromServer, false, "", None),
+            "Jan was kicked by Mara"
+        );
+        let hours = std::time::Duration::from_secs(2 * 60 * 60);
+        assert_eq!(
+            line(Banned, false, "Spam", Some(hours)),
+            "Jan was banned by Mara for 2 hours: Spam"
+        );
+    }
+
+    /// The interface shows what people typed; the log file, which can go to somebody else with a
+    /// problem report, gets none of it.
+    #[test]
+    fn nothing_that_was_typed_reaches_the_log_file() {
+        use client::{Description, Event, Typed};
+        #[derive(Clone, Default)]
+        struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let secret = || "Marzipan".to_owned();
+        let by = || client::By {
+            name: secret(),
+            reason: Typed(secret()),
+            ban: None,
+        };
+        let hear = |events: Vec<Event>| {
+            let (mut app, _commands) = session_fixture();
+            let id = app.active.unwrap();
+            for event in events {
+                let _ = app.update(Message::Backend(id, event));
+            }
+            app
+        };
+        let mut state = session_fixture().0.server().state.clone();
+        state.channels[0].topic = Typed(secret());
+        state.channels[0].members[1].away = Some(Typed(secret()));
+        let events = vec![
+            Event::State(state),
+            Event::ChannelDescription {
+                channel: 1,
+                description: Description::Text(Typed(secret())),
+            },
+            Event::NameRefused {
+                wanted: secret(),
+                still: secret(),
+                taken: true,
+            },
+            // People's names are in there, with debug logging on.
+            Event::Activity(vec![client::Activity {
+                kind: client::ActivityKind::KickedFromServer,
+                name: "Jan".into(),
+                uid: String::new(),
+                by: client::By {
+                    name: "Mara".into(),
+                    ..by()
+                },
+                channel: "Lobby".into(),
+                is_self: true,
+                entered_yours: false,
+                left_yours: true,
+            }]),
+            Event::Refused(client::Refusal::Kicked(by())),
+            Event::Stopped(Some((Source::Connection, "connection closed".into()))),
+        ];
+        let logged = |events: Vec<Event>| {
+            let lines = Lines::default();
+            let writer = lines.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let app = tracing::subscriber::with_default(subscriber, || hear(events));
+            let written = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+            (app, written)
+        };
+        // A line that another test is the first to log, while this one listens, stays off until
+        // the next one listens. So this one does so twice.
+        logged(events.clone());
+        let (app, written) = logged(events);
+        for line in [
+            "channel description",
+            "name refused",
+            "activity",
+            "refused",
+            "stopped",
+        ] {
+            assert!(written.contains(line), "{line} in {written}");
+        }
+        assert!(written.contains("Kicked"), "{written}");
+        assert!(!written.contains("Marzipan"), "{written}");
+        // The card and the Error Log have them.
+        assert!(app.alerts.history_text().contains("Marzipan"));
+    }
+
+    #[test]
     fn friends_and_blocked_people_come_and_go_with_their_own_sounds() {
         use client::{Activity, ActivityKind};
         use contacts::Standing;
@@ -16525,6 +18800,7 @@ mod tests {
             kind,
             name: "Someone".into(),
             uid: uid.into(),
+            by: client::By::default(),
             channel: "Lobby".into(),
             is_self: false,
             entered_yours: true,
@@ -16714,7 +18990,8 @@ mod tests {
             app.update(Message::OpenModeration(vec![1, 2, 3], action)),
             Task::Focus(ui::Field::ModerationReason)
         ));
-        assert_eq!(app.server().moderation.as_ref().unwrap().ids, vec![2, 3]);
+        let people = &app.server().moderation.as_ref().unwrap().people;
+        assert!(matches!(&people[..], [two, three] if two.id == 2 && three.id == 3));
         assert!(commands.try_recv().is_err(), "Opening sends nothing");
         let _ = app.update(Message::ModerationReason("x".repeat(100)));
         assert_eq!(app.server().moderation.as_ref().unwrap().reason.len(), 80);
@@ -16838,6 +19115,222 @@ mod tests {
         assert!(app.server().group_edit.is_none());
     }
 
+    /// Everything that can be open about people and channels, on the server on screen: a kick of
+    /// Mara (2) and Theo (3), a poke for Mara, her groups, her menu and that of Games (2).
+    fn open_about_people(app: &mut App) {
+        let point = rune::PointerPress { x: 0.0, y: 0.0 };
+        let _ = app.update(Message::SelectMember(3, false));
+        let kick = client::Moderation::KickServer;
+        for message in [
+            Message::OpenGroups(vec![2]),
+            Message::OpenModeration(vec![2, 3], kick),
+            Message::OpenPoke(2),
+        ] {
+            let _ = app.update(message);
+        }
+        app.ui.member_menu = Some((2, point));
+        app.ui.member_stats = true;
+        app.ui.channel_menu = Some((2, point));
+        app.ui.drag = Some(ui::MemberDrag {
+            ids: vec![2],
+            at: (0.0, 0.0),
+            target: None,
+        });
+        let session = app.server();
+        assert!(session.poke.is_some() && session.moderation.is_some());
+        assert!(session.group_edit.is_some() && !session.selected_members.is_empty());
+    }
+
+    fn nothing_about_people(session: &ServerSession) -> bool {
+        session.poke.is_none()
+            && session.moderation.is_none()
+            && session.group_edit.is_none()
+            && session.selected_members.is_empty()
+    }
+
+    #[test]
+    fn a_menu_closes_with_the_person_or_channel_it_is_about() {
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        open_about_people(&mut app);
+        let mut state = app.server().state.clone();
+        let _ = app.update(Message::Backend(id, client::Event::State(state.clone())));
+        assert!(app.ui.member_menu.is_some() && app.ui.drag.is_some());
+        // Mara leaves, and Theo stays with the kick he shared with her.
+        state.channels[0].members.retain(|member| member.id != 2);
+        let _ = app.update(Message::Backend(id, client::Event::State(state.clone())));
+        assert!(app.ui.member_menu.is_none() && !app.ui.member_stats && app.ui.drag.is_none());
+        let session = app.server();
+        assert!(session.poke.is_none() && session.group_edit.is_none());
+        let people = &session.moderation.as_ref().expect("Theo's").people;
+        assert!(matches!(&people[..], [theo] if theo.name == "Theo"));
+        assert_eq!(session.selected_members, BTreeSet::from([3]));
+        assert!(app.ui.channel_menu.is_some(), "Games is still there");
+        state.channels.truncate(1);
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        assert!(app.ui.channel_menu.is_none());
+    }
+
+    #[test]
+    fn a_lost_connection_closes_what_was_open_about_people() {
+        let (mut app, _commands) = session_fixture();
+        let first = app.active.unwrap();
+        open_about_people(&mut app);
+        app.server_mut().groups_hidden = true;
+        let lost = |id| Message::Backend(id, client::Event::Status("Reconnecting…".into()));
+        // Another server on screen, with a menu of its own open.
+        let (sender, _others) = mpsc::channel(16);
+        let second = live(&mut app, sender);
+        app.server_mut().connected = true;
+        app.server_mut().state = app.session(first).unwrap().state.clone();
+        open_about_people(&mut app);
+        let _ = app.update(lost(first));
+        let session = app.session(first).unwrap();
+        assert!(nothing_about_people(session), "also in the background");
+        assert!(!session.groups_hidden, "the next connection may show them");
+        assert!(!nothing_about_people(app.server()) && app.ui.member_menu.is_some());
+        let _ = app.update(lost(second));
+        assert!(nothing_about_people(app.server()));
+        assert!(app.ui.member_menu.is_none() && app.ui.channel_menu.is_none());
+        assert!(app.ui.drag.is_none());
+    }
+
+    /// A server that restarts gives its client numbers out from the start again.
+    #[test]
+    fn a_dialog_never_reaches_whoever_got_the_number_since() {
+        let (mut app, mut commands) = session_fixture();
+        let id = app.active.unwrap();
+        let kick = client::Moderation::KickServer;
+        let _ = app.update(Message::OpenPoke(2));
+        let _ = app.update(Message::OpenModeration(vec![2, 3], kick));
+        app.server_mut().state.channels[0].members[1].uid = "uid-9".into();
+        let _ = app.update(Message::SubmitPoke);
+        assert!(commands.try_recv().is_err(), "2 isn't Mara any more");
+        assert_eq!(
+            app.alerts.current().map(|alert| alert.detail.as_str()),
+            Some("They're no longer on the server.")
+        );
+        let _ = app.update(Message::SubmitModeration);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::Moderate(ids, _, _)) if ids == [3]
+        ));
+        // The next tree says so by itself.
+        let _ = app.update(Message::OpenModeration(vec![2], kick));
+        let mut state = app.server().state.clone();
+        state.channels[0].members[1].uid = "uid-10".into();
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        assert!(app.server().moderation.is_none());
+    }
+
+    /// What you ask for one after the other is under way at once, so that one of them worked
+    /// says nothing about another.
+    #[test]
+    fn a_refusal_stays_on_its_card_when_something_else_works() {
+        let (mut app, mut commands) = session_fixture();
+        let id = app.active.unwrap();
+        let _ = app.update(Message::MoveMembers(vec![2, 3], 2));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::Move(ids, 2)) if ids == [2, 3]
+        ));
+        let refused = "Theo couldn't be moved: you don't have permission.";
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Warning {
+                source: Source::Move,
+                detail: refused.into(),
+            },
+        ));
+        let _ = app.update(Message::Backend(id, client::Event::Done(Source::Move)));
+        let card = app.alerts.current().expect("the refusal");
+        assert_eq!((card.source, card.detail.as_str()), (Source::Move, refused));
+        // Trying again sets it aside.
+        let _ = app.update(Message::MoveMembers(vec![2], 2));
+        assert!(app.alerts.current().is_none());
+    }
+
+    #[test]
+    fn several_people_are_poked_and_muted_together() {
+        let (mut app, mut commands) = session_fixture();
+        let _ = app.update(Message::PokePeople(vec![1, 2, 3]));
+        let draft = app.server().poke.as_ref().unwrap();
+        assert_eq!(draft.names(), "Mara and Theo", "and not yourself");
+        let _ = app.update(Message::SubmitPoke);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::Poke(ids, _)) if ids == [2, 3]
+        ));
+        let muted = |app: &App| ["uid-1", "uid-2", "uid-3"].map(|uid| app.user_audio(uid).muted);
+        let _ = app.update(Message::ToggleUserMute(3));
+        let _ = app.update(Message::MutePeople(vec![1, 2, 3], true));
+        assert_eq!(muted(&app), [false, true, true], "Theo stays muted");
+        let _ = app.update(Message::MutePeople(vec![1, 2, 3], false));
+        assert_eq!(muted(&app), [false; 3]);
+    }
+
+    #[test]
+    fn a_channel_you_may_not_join_says_so() {
+        let (mut app, mut commands) = session_fixture();
+        let said = |app: &App| {
+            let card = app.alerts.current();
+            card.map(|card| (card.source, card.detail.clone()))
+        };
+        let _ = app.update(Message::Join(1));
+        assert_eq!(said(&app), None, "you are in it");
+        app.server_mut().state.channels[1].join_access = client::JoinAccess::Denied;
+        // As when you drop yourself on it.
+        let _ = app.update(Message::MoveMembers(vec![1], 2));
+        let denied = "You don't have permission to join this channel.";
+        assert_eq!(said(&app), Some((Source::Join, denied.into())));
+        let _ = app.update(Message::Join(7));
+        let gone = "The channel no longer exists.";
+        assert_eq!(said(&app), Some((Source::Join, gone.into())));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_join_that_came_to_nothing_is_forgotten() {
+        use sounds::Sound::{JoinedChannel, MovedChannel};
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        let [home, other] = [0, 1].map(|at| app.server().state.channels[at].clone());
+        let arrive = |app: &mut App, channel: &client::Channel| {
+            let mut state = app.server().state.clone();
+            state.current = Some(channel.clone());
+            let _ = app.update(Message::Backend(id, client::Event::State(state)));
+            std::mem::take(&mut app.played_sounds)
+        };
+        let _ = app.update(Message::Join(other.id));
+        assert_eq!(arrive(&mut app, &other), [JoinedChannel]);
+        let _ = arrive(&mut app, &home);
+        let refused = client::Event::Warning {
+            source: Source::Join,
+            detail: "The channel is full.".into(),
+        };
+        for end in [
+            Message::Backend(id, refused),
+            Message::Backend(id, client::Event::ChannelPasswordRequired(other.id)),
+            Message::CancelChannelPassword,
+        ] {
+            let _ = app.update(Message::Join(other.id));
+            let _ = app.update(end);
+            app.played_sounds.clear();
+            let sounds = arrive(&mut app, &other);
+            assert_eq!(sounds, [MovedChannel], "somebody else's doing");
+            let _ = arrive(&mut app, &home);
+        }
+    }
+
+    #[test]
+    fn a_server_may_keep_its_groups_to_itself() {
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        assert!(!app.server().groups_hidden);
+        let _ = app.update(Message::Backend(id, client::Event::GroupsHidden));
+        assert!(app.server().groups_hidden);
+    }
+
     #[test]
     fn one_click_goes_live_publicly_and_leaves_the_dialogs_choices() {
         use streaming::publishing::{Access, ShareSource, SourceKind};
@@ -16904,10 +19397,13 @@ mod tests {
             }
             other => panic!("Unexpected command: {other:?}"),
         }
-        // The dialog's own button still waits for the list.
-        app.server_mut().streaming.sharing.selected = Some(camera);
+        // So can the dialog's own button.
+        app.server_mut().streaming.sharing.selected = Some(camera.clone());
         let _ = app.update(Message::StartSharing);
-        assert!(commands.try_recv().is_err());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::StartSharing(options)) if options.source == camera
+        ));
     }
 
     #[test]
@@ -16919,6 +19415,7 @@ mod tests {
                 kind,
                 name: "Mara".into(),
                 uid: String::new(),
+                by: client::By::default(),
                 channel: "Lobby".into(),
                 is_self,
                 entered_yours,
@@ -16986,6 +19483,7 @@ mod tests {
             kind: client::ActivityKind::KickedFromServer,
             name: "Jan".into(),
             uid: String::new(),
+            by: client::By::default(),
             channel: "Lobby".into(),
             is_self: true,
             entered_yours: false,
@@ -17043,7 +19541,7 @@ mod tests {
         );
 
         while commands.try_recv().is_ok() {}
-        let _ = app.update(Message::Reconnect);
+        let _ = app.update(Message::Reconnect(id));
         assert!(matches!(
             commands.try_recv(),
             Ok(client::Command::Reconnect)
@@ -17099,13 +19597,13 @@ mod tests {
             assert!(left.as_secs() == wait - 1 || left.as_secs() == wait);
             assert!(!session.reconnecting, "it had never connected");
         }
-        // One press tries every server that waits.
-        let _ = app.update(Message::Reconnect);
-        for (_, commands) in &mut waiting {
-            assert!(matches!(
-                commands.try_recv(),
-                Ok(client::Command::Reconnect)
-            ));
+        // Each has its own Try Now, whichever is on screen.
+        for at in [1, 0] {
+            let _ = app.update(Message::Reconnect(waiting[at].0));
+            let tried = |waiting: &mut Vec<Connection>, at: usize| {
+                matches!(waiting[at].1.try_recv(), Ok(client::Command::Reconnect))
+            };
+            assert!(tried(&mut waiting, at) && !tried(&mut waiting, 1 - at));
         }
         // Connected at last, it is a first connection like any other.
         app.played_sounds.clear();
@@ -17136,7 +19634,7 @@ mod tests {
     fn teamspeak_sounds_are_available_without_loading_settings_or_an_install() {
         let (mut app, _commands) = session_fixture();
         let _ = app.update(Message::SoundPack(sounds::Pack::TeamSpeak));
-        app.sound_bank = sounds::Bank::with(sounds::Sound::Poke, vec![0.5]);
+        app.sound_bank = Arc::new(sounds::Bank::with(sounds::Sound::Poke, vec![0.5]));
         app.played_sounds.clear();
         app.play_sound(sounds::Sound::Poke);
         assert_eq!(app.played_sounds, [sounds::Sound::Poke]);
@@ -17339,6 +19837,66 @@ mod tests {
     }
 
     #[test]
+    fn a_microphone_that_is_found_only_later_is_said_to_be_on_then() {
+        let found = client::Event::Devices(hub::Devices::default());
+        let gone = client::Event::Devices(hub::Devices {
+            ends: hub::Ends {
+                microphone: false,
+                output: true,
+            },
+            trouble: Some(hub::Trouble {
+                problem: hub::Problem::NoMicrophone,
+                what: "There is no microphone".into(),
+                so: "Plug one in.".into(),
+                cause: None,
+            }),
+        });
+        for muted in [false, true] {
+            let (mut app, _commands) = session_fixture();
+            let id = app.active.unwrap();
+            app.server_mut().muted = false;
+            let _ = app.update(Message::Backend(id, gone.clone()));
+            let _ = app.update(Message::Backend(
+                id,
+                client::Event::Connected(String::new()),
+            ));
+            app.server_mut().muted = false;
+            app.microphone_came_on(id);
+            assert!(app.ui.mic_open.is_none(), "nobody hears you yet");
+            if muted {
+                let _ = app.update(Message::Mute);
+            }
+            let _ = app.update(Message::Backend(id, found.clone()));
+            let there = app.ui.mic_open.take().map(|on| on.servers);
+            assert_eq!(there, (!muted).then(|| vec![id]));
+            // Pulled out and plugged in again, it is no news.
+            let _ = app.update(Message::Backend(id, gone.clone()));
+            let _ = app.update(Message::Backend(id, found.clone()));
+            assert!(app.ui.mic_open.is_none());
+        }
+
+        // Plugged in while the connection is coming back, it is said once that is there.
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        let connected = client::Event::Connected(String::new());
+        app.server_mut().muted = false;
+        let _ = app.update(Message::Backend(id, gone));
+        app.microphone_came_on(id);
+        for (found, said) in [
+            (found, true),
+            (client::Event::Devices(Default::default()), false),
+        ] {
+            app.server_mut().connected = false;
+            app.server_mut().reconnecting = true;
+            let _ = app.update(Message::Backend(id, found));
+            assert!(app.ui.mic_open.is_none(), "nobody hears you yet");
+            let _ = app.update(Message::Backend(id, connected.clone()));
+            let there = app.ui.mic_open.take().map(|on| on.servers);
+            assert_eq!(there, said.then(|| vec![id]), "and only once");
+        }
+    }
+
+    #[test]
     fn a_synced_way_of_talking_that_opens_the_microphone_is_said() {
         let (mut app, root) = saved_fixture("mic-synced");
         let (id, _commands) = connection(&mut app);
@@ -17380,7 +19938,7 @@ mod tests {
         // The hub hears you all along; the first tick asks it to.
         let talk = |app: &mut App, at: Instant| {
             app.hub.talk_while_muted();
-            app.watch_muted_talk(at)
+            app.watch_muted_talk(at, false)
         };
         assert!(talk(&mut app, start));
         assert!(app.hub.talk_while_muted(), "it is listened for");
@@ -17396,14 +19954,25 @@ mod tests {
         app.ui.muted_talk_after = Some(start + 300 * second);
         assert!(!talk(&mut app, start + 299 * second));
         assert!(talk(&mut app, start + 300 * second));
-        // Not deafened, not while nobody could see it, and not once switched off.
+        // Not deafened, not without a microphone, and not once switched off.
         let later = start + 900 * second;
         let _ = app.update(Message::Deafen);
         assert!(!talk(&mut app, later));
         let _ = app.update(Message::Deafen);
-        app.ui.unseen = true;
+        app.server_mut().devices = hub::Devices {
+            ends: hub::Ends {
+                microphone: false,
+                output: true,
+            },
+            trouble: Some(hub::Trouble {
+                problem: hub::Problem::NoMicrophone,
+                what: "No microphone is connected".into(),
+                so: String::new(),
+                cause: None,
+            }),
+        };
         assert!(!talk(&mut app, later));
-        app.ui.unseen = false;
+        app.server_mut().devices = hub::Devices::default();
         let _ = app.update(Message::MutedNotice(false));
         assert!(app.ui.muted_talk.is_none());
         assert!(!talk(&mut app, later));
@@ -17421,6 +19990,52 @@ mod tests {
         assert!(!talk(&mut app, later));
         app.session_mut(other).unwrap().muted = true;
         assert!(talk(&mut app, later));
+    }
+
+    #[test]
+    fn out_of_sight_talking_while_muted_is_heard_instead_as_often_as_the_notice() {
+        use sounds::Sound::{MicOff, TalkingWhileMuted};
+        let (mut app, _commands) = session_fixture();
+        let start = Instant::now();
+        let gap = ui::MUTED_TALK_GAP;
+        let talk = |app: &mut App, at: Instant, covered: bool| {
+            app.played_sounds.clear();
+            app.hub.talk_while_muted();
+            let noticed = app.watch_muted_talk(at, covered);
+            (noticed, std::mem::take(&mut app.played_sounds))
+        };
+        let nothing = (false, vec![]);
+        let notice = (true, vec![]);
+        let sound = (false, vec![TalkingWhileMuted]);
+        // Minimized.
+        app.ui.unseen = true;
+        assert_eq!(talk(&mut app, start, false), sound);
+        assert!(app.ui.muted_talk.is_none(), "nobody would see it");
+        app.ui.unseen = false;
+        let soon = talk(&mut app, start + gap / 2, false);
+        assert_eq!(soon, nothing, "one minute for both");
+        assert_eq!(talk(&mut app, start + gap, false), notice);
+        // In the tray.
+        app.window_hidden = true;
+        assert_eq!(talk(&mut app, start + 3 * gap / 2, false), nothing);
+        assert_eq!(talk(&mut app, start + 2 * gap, false), sound);
+        // Left open behind a full-screen game.
+        app.window_hidden = false;
+        assert_eq!(talk(&mut app, start + 3 * gap, true), sound);
+
+        // Switched off alone, the notice still comes, and the microphone isn't listened to while
+        // there is nothing it could lead to.
+        let _ = app.update(Message::SoundOn(TalkingWhileMuted, false));
+        assert_eq!(talk(&mut app, start + 4 * gap, true), nothing);
+        assert!(!app.hub.talk_while_muted());
+        assert!(app.sounds.sound_on(MicOff));
+        assert_eq!(talk(&mut app, start + 4 * gap, false), notice);
+
+        // The switch for the notice rules the sound too.
+        let _ = app.update(Message::SoundOn(TalkingWhileMuted, true));
+        let _ = app.update(Message::MutedNotice(false));
+        app.window_hidden = true;
+        assert_eq!(talk(&mut app, start + 9 * gap, false), nothing);
     }
 
     #[test]
@@ -17550,6 +20165,35 @@ mod tests {
         assert!(commands.try_recv().is_err());
     }
 
+    /// Where nothing shows that a channel is full, as when you drop yourself on it, the server is
+    /// asked again.
+    #[test]
+    fn a_full_channel_is_asked_for_again_where_it_is_not_greyed() {
+        let (mut app, mut commands) = session_fixture();
+        let id = app.active.unwrap();
+        app.server_mut().state.channels[1].join_access = client::JoinAccess::Full;
+        let session = app.server();
+        assert!(!session.can_request_join_channel(false, &session.state.channels[1]));
+        let _ = app.update(Message::MoveMembers(vec![1], 2));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::Join(2, _))
+        ));
+
+        app.server_mut().state.channels[1].has_password = true;
+        let _ = app.update(Message::MoveMembers(vec![1], 2));
+        // The prompt stays while the tree changes around it.
+        let state = app.server().state.clone();
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        assert_eq!(app.server().password_channel, Some(2));
+        let _ = app.update(Message::ChannelPassword("secret".into()));
+        let _ = app.update(Message::SubmitChannelPassword);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::Join(2, password)) if password == "secret"
+        ));
+    }
+
     #[test]
     fn stats_ask_the_server_and_show_what_comes_back() {
         let (mut app, mut commands) = session_fixture();
@@ -17599,12 +20243,14 @@ mod tests {
         ));
         let _ = app.update(Message::PokeText("x".repeat(150)));
         assert_eq!(app.server().poke.as_ref().unwrap().message.len(), 100);
+        let _ = app.update(Message::PokeText("Mara\tRaid".into()));
+        assert_eq!(app.server().poke.as_ref().unwrap().message, "Mara    Raid");
         let _ = app.update(Message::PokeText("Raid now".into()));
         let _ = app.update(Message::SubmitPoke);
         assert!(app.server().poke.is_none());
         assert!(matches!(
             commands.try_recv(),
-            Ok(client::Command::Poke(2, message)) if message == "Raid now"
+            Ok(client::Command::Poke(ids, message)) if ids == [2] && message == "Raid now"
         ));
         for from in ["Mara", "Theo"] {
             let _ = app.update(Message::Backend(
@@ -18083,23 +20729,52 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(saved.skip_install_prompt);
-        let _ = app.update(Message::Installed(Err("Disk full".into())));
-        assert!(!app.installing);
+        // What went wrong is on a card, which the dialog would cover.
+        app.install_prompt = true;
+        app.installing = true;
+        let failed = updater::Stopped::Failed("Disk full".into());
+        let _ = app.update(Message::Installed(Err(failed)));
+        assert!(!app.installing && !app.install_prompt);
         assert_eq!(app.alerts.current().unwrap().source, Source::Install);
+        // In place but not opened, there is nothing to install any more, only to quit.
+        app.alerts.begin(Source::Install);
+        app.installing = true;
+        let _ = app.update(Message::Installed(Err(updater::Stopped::NotReopened)));
+        assert!(!app.installing && app.install_offer.is_none());
+        assert_eq!(app.alerts.current().unwrap().source, Source::Installed);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn the_eye_toggles_between_every_channel_and_your_own() {
-        let mut app = App::with_devices(audio::Devices::default(), None);
-        assert!(
-            app.subscribe_all.load(Ordering::Relaxed),
-            "TeamSpeak's default"
+    fn the_eye_changes_and_remembers_only_the_server_on_screen() {
+        let (mut app, root) = saved_app("own-channel-only");
+        app.address = "two.example".into();
+        let (second, _commands) = connection(&mut app);
+        app.address = "one.example".into();
+        let (first, _commands) = connection(&mut app);
+        let everyone =
+            |app: &App| [first, second].map(|id| app.session(id).unwrap().sees_everyone());
+        assert_eq!(everyone(&app), [true, true], "TeamSpeak's default");
+
+        let _ = app.update(Message::ToggleSubscribeAll);
+        assert_eq!(everyone(&app), [false, true]);
+        // What the next connection there starts with.
+        assert_eq!(
+            on_disk(&app).own_channel_only,
+            ["one.example".into()].into()
         );
+        assert!(!app.everyone_shows_at("one.example"));
+        assert!(app.everyone_shows_at("two.example"));
+        // Saving everything else leaves it as it is.
+        assert_eq!(
+            app.edited_settings().own_channel_only,
+            on_disk(&app).own_channel_only
+        );
+
         let _ = app.update(Message::ToggleSubscribeAll);
-        assert!(!app.subscribe_all.load(Ordering::Relaxed));
-        let _ = app.update(Message::ToggleSubscribeAll);
-        assert!(app.subscribe_all.load(Ordering::Relaxed));
+        assert_eq!(everyone(&app), [true, true]);
+        assert!(app.everyone_shows_at("one.example"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -18115,7 +20790,7 @@ mod tests {
         assert!(app.server().streaming.visible.load(Ordering::Relaxed));
         assert!(app.channel_health_visible.load(Ordering::Relaxed));
         // Settings floats over the page, so it leaves what that page shows running.
-        let _ = app.update(Message::OpenSettings(SettingsPage::Audio));
+        let _ = app.update(Message::OpenSettings(SettingsPage::Microphone));
         assert!(app.channel_health_visible.load(Ordering::Relaxed));
         let _ = app.update(Message::CloseSettings);
         assert_eq!(app.settings_page, None);
@@ -18140,15 +20815,18 @@ mod tests {
         assert_eq!(alert.heading(), "Disconnected from ts.example.org");
         assert_eq!(alert.address.as_deref(), Some("ts.example.org"));
         // A device problem the last server reported closes with it.
-        app.alerts.raise(Source::AudioFallback, "Speakers stand in");
         let (other, _more) = connection(&mut app);
-        let _ = app.update(Message::Backend(other, client::Event::Stopped(None)));
-        assert!(
-            app.alerts
-                .visible()
+        let _ = app.update(Message::Backend(other, output_away()));
+        let of_devices = |app: &App| {
+            let shown = app.alerts.visible();
+            let of_devices = shown
                 .iter()
-                .all(|alert| alert.source != Source::AudioFallback)
-        );
+                .filter(|alert| alert.source == Source::AudioFallback);
+            of_devices.count()
+        };
+        assert_eq!(of_devices(&app), 1);
+        let _ = app.update(Message::Backend(other, client::Event::Stopped(None)));
+        assert_eq!(of_devices(&app), 0);
         // Coming back clears why it ended.
         let (again, _commands) = connection(&mut app);
         let _ = app.update(Message::Backend(
@@ -18162,20 +20840,27 @@ mod tests {
     fn a_device_problem_never_ends_the_connection() {
         let mut app = App::with_devices(audio::Devices::default(), None);
         let (id, _commands) = connection(&mut app);
-        let _ = app.update(Message::Backend(
-            id,
-            client::Event::Warning {
-                source: Source::AudioFallback,
-                detail: "Headphones are gone".into(),
-            },
-        ));
+        let _ = app.update(Message::Backend(id, output_away()));
         assert_eq!(app.alerts.current().unwrap().source, Source::AudioFallback);
         assert!(app.session(id).is_some());
         let _ = app.update(Message::Backend(
             id,
-            client::Event::Recovered(Source::AudioFallback),
+            client::Event::Devices(Default::default()),
         ));
         assert!(app.alerts.current().is_none());
+    }
+
+    /// The chosen headphones went and the speakers stand in for them.
+    fn output_away() -> client::Event {
+        client::Event::Devices(hub::Devices {
+            ends: hub::Ends::default(),
+            trouble: Some(hub::Trouble {
+                problem: hub::Problem::OutputAway,
+                what: "“Headphones” isn't connected".into(),
+                so: "You hear everyone through “Speakers” until it's back.".into(),
+                cause: None,
+            }),
+        })
     }
 
     #[test]
@@ -18264,7 +20949,7 @@ mod tests {
         (app, root)
     }
 
-    fn on_disk(app: &App) -> settings::Settings {
+    pub(super) fn on_disk(app: &App) -> settings::Settings {
         settings::load(app.settings_path.as_deref().unwrap())
             .unwrap()
             .unwrap()
@@ -18295,7 +20980,7 @@ mod tests {
     #[test]
     fn the_nickname_saves_on_enter_and_an_empty_one_is_explained_under_its_field() {
         let (mut app, root) = saved_app("nickname");
-        app.open_settings(SettingsPage::Server);
+        app.open_settings(SettingsPage::Servers);
         let _ = app.update(Message::Nickname("  ".into()));
         let _ = app.update(Message::CommitNickname);
         assert_eq!(app.nickname_error.as_deref(), Some("Enter a nickname."));
@@ -18308,7 +20993,7 @@ mod tests {
             ("Ada", None)
         );
 
-        app.open_settings(SettingsPage::Server);
+        app.open_settings(SettingsPage::Servers);
         let _ = app.update(Message::Nickname("Grace".into()));
         let _ = app.update(Message::CommitNickname);
         assert_eq!(on_disk(&app).nickname, "Grace");
@@ -18357,7 +21042,7 @@ mod tests {
         app.loopback = true;
         assert_eq!(app.connection_status().1, "Local test");
         app.server_mut().stopping = true;
-        assert_eq!(app.connection_status().1, "Stopping");
+        assert_eq!(app.connection_status().1, "Disconnecting");
     }
 
     fn peer_sample(loss: f32, now: Instant) -> usage::ServerUsage {
@@ -18850,9 +21535,15 @@ mod tests {
         };
         let _ = app.update(Message::Transmission(settings));
         assert_eq!(app.edited_settings().transmission, settings);
-        let _ = app.start(false);
-        assert!(app.server().session.is_none());
-        assert_eq!(app.alerts.current().unwrap().source, Source::Shortcuts);
+        // You would only hear silence. On a server you hear everyone, so that isn't refused:
+        // all it lacks here is an address.
+        for (loopback, lacking) in [(true, Source::Shortcuts), (false, Source::Connection)] {
+            let _ = app.start(loopback);
+            assert!(app.sessions.is_empty());
+            let card = app.alerts.current().unwrap();
+            assert_eq!(card.source, lacking);
+            app.alerts.dismiss(card.id);
+        }
         app.ptt.store(false, Ordering::Release);
         let _ = app.update(Message::Shortcut(shortcuts::Action::PushToTalk(true)));
         assert!(
@@ -19021,7 +21712,7 @@ mod tests {
                 let _ = app.update(Message::MonsterShow(monster::Section::Flavour(5)));
             }),
             ("Settings", |app| {
-                let _ = app.update(Message::OpenSettings(SettingsPage::Audio));
+                let _ = app.update(Message::OpenSettings(SettingsPage::Microphone));
             }),
             ("the window put away", |app| {
                 app.ui.unseen = true;
@@ -19116,6 +21807,38 @@ mod tests {
     }
 
     #[test]
+    fn a_can_whose_answer_got_lost_opens_its_card_once_the_collection_has_it() {
+        let (mut app, mut commands) = collecting_online();
+        app.tab = Tab::Monster;
+        let _ = app.update(Message::MonsterAdd(0));
+        let lost = backend_api::Problem {
+            error: backend_api::OFFLINE.into(),
+            message: "Can't reach the Flexspeak server.".into(),
+            tries_left: None,
+        };
+        app.monster.sent.clear();
+        let _ = app.update(Message::MonsterAnswer(monster::Answer::Added(Err(lost))));
+        assert_eq!(app.monster.sent, [monster::Effect::Cans]);
+        assert!(app.monster.reveal.is_none());
+        assert_eq!(told(&mut commands), [""; 0]);
+        // It had arrived all the same.
+        let can = monster::api::Can {
+            id: 9,
+            flavour: monster::FLAVOURS[0].id.into(),
+            at: chrono::Utc::now().timestamp(),
+            rarity: monster::Rarity::Rare,
+            seed: 5,
+            legacy: false,
+        };
+        let cans = monster::api::Cans { cans: vec![can] };
+        let _ = app.update(Message::MonsterAnswer(monster::Answer::Cans(Ok(cans))));
+        let opening = app.monster.reveal.as_ref().map(|r| r.identity.clone());
+        assert_eq!(opening.as_deref(), Some("can-9"));
+        see_it_open(&mut app);
+        assert_eq!(told(&mut commands).len(), 1);
+    }
+
+    #[test]
     fn without_animations_a_card_is_open_at_once() {
         let (mut app, mut commands) = collecting(true);
         app.tab = Tab::Monster;
@@ -19159,6 +21882,29 @@ mod tests {
         let _ = app.update(Message::MonsterAdd(0));
         see_it_open(&mut app);
         assert_eq!(told(&mut commands), [""; 0], "Not linked: nothing told");
+    }
+
+    #[test]
+    fn your_channel_hears_of_no_card_with_that_switched_off() {
+        let (mut app, mut commands) = collecting(true);
+        let (_, root) = setup_fixture("announce-cards");
+        let path = root.join("settings.json");
+        app.settings_path = Some(path.clone());
+        app.saved = Some(settings::Settings::default());
+        app.tab = Tab::Monster;
+        let _ = app.update(Message::AnnounceCards(false));
+        assert!(!settings::load(&path).unwrap().unwrap().announce_cards);
+        let _ = app.update(Message::MonsterAdd(0));
+        see_it_open(&mut app);
+        assert_eq!(told(&mut commands), [""; 0]);
+        // Back on, it is about the next one, not the one before.
+        let _ = app.update(Message::AnnounceCards(true));
+        assert!(settings::load(&path).unwrap().unwrap().announce_cards);
+        let _ = app.update(Message::MonsterAdd(0));
+        see_it_open(&mut app);
+        assert_eq!(told(&mut commands).len(), 1);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -19265,14 +22011,15 @@ mod tests {
         assert!(app.server().chat.draft.is_empty());
         let _ = app.update(Message::Chat(chat::Action::Target(mara)));
         assert_eq!(app.server().chat.draft, "still there?");
-        // One Feed has one box, and its text goes wherever it is pointed.
+        // One Feed has one box, and what is being written goes wherever it is pointed.
         let _ = app.update(Message::Chat(chat::Action::Layout(chat::Layout::Feed)));
+        let _ = app.update(Message::Chat(chat::Action::Draft("anyone there?".into())));
         let _ = app.update(Message::Chat(chat::Action::Target(chat::Scope::Server)));
         let _ = app.update(Message::Chat(chat::Action::Send));
         assert!(matches!(
             commands.try_recv(),
             Ok(client::Command::Chat(client::ChatTarget::Server, text, Some(_)))
-                if text == "still there?"
+                if text == "anyone there?"
         ));
     }
 
@@ -19380,6 +22127,37 @@ mod tests {
     }
 
     #[test]
+    fn a_folded_chat_opens_where_a_private_message_waits() {
+        let (mut app, _commands) = session_fixture();
+        let id = app.active.unwrap();
+        let mara = chat::Scope::Private("uid-2".into());
+        let theo = chat::Scope::Private("uid-3".into());
+        let open = |app: &mut App| {
+            let _ = app.update(Message::ChatOpen(true));
+            let target = app.server().chat.target.clone();
+            let _ = app.update(Message::ChatOpen(false));
+            target
+        };
+        let _ = app.update(Message::ChatOpen(false));
+        let said = |scope: &chat::Scope, from: &str| {
+            Message::Backend(id, chat_event(scope.clone(), from, "hi", false))
+        };
+        // A busy channel doesn't hide the message the button counts.
+        let _ = app.update(said(&chat::Scope::Channel, "Theo"));
+        let _ = app.update(said(&mara, "Mara"));
+        assert_eq!(open(&mut app), mara);
+        // Of two, the one that was open.
+        let _ = app.update(said(&theo, "Theo"));
+        let _ = app.update(said(&mara, "Mara"));
+        assert_eq!(open(&mut app), mara);
+        assert_eq!(open(&mut app), theo);
+        // With none, what the channel has; with nothing at all it stays where it was.
+        let _ = app.update(said(&chat::Scope::Channel, "Theo"));
+        assert_eq!(open(&mut app), chat::Scope::Channel);
+        assert_eq!(open(&mut app), chat::Scope::Channel);
+    }
+
+    #[test]
     fn a_line_opens_a_chat_with_whoever_wrote_it_not_whoever_has_the_name() {
         let (mut app, _commands) = session_fixture();
         let id = app.active.unwrap();
@@ -19397,7 +22175,6 @@ mod tests {
         };
         let _ = app.update(Message::Backend(id, said_by("uid-2", "Mara", "gg")));
         let mara = app.server().chat.entries().last().unwrap().clone();
-        assert_eq!(app.chat_sender(&mara).as_deref(), Some("uid-2"));
         let _ = app.update(Message::Chat(chat::Action::MessageFrom(mara.id)));
         assert_eq!(
             app.server().chat.target,
@@ -19407,9 +22184,236 @@ mod tests {
         let _ = app.update(Message::Chat(chat::Action::Target(chat::Scope::Channel)));
         let _ = app.update(Message::Backend(id, said_by("uid-9", "Theo", "brb")));
         let theo = app.server().chat.entries().last().unwrap().clone();
-        assert_eq!(app.chat_sender(&theo), None);
         let _ = app.update(Message::Chat(chat::Action::MessageFrom(theo.id)));
         assert_eq!(app.server().chat.target, chat::Scope::Channel);
+        // What the two of you wrote each other can still be read, under his name, though the
+        // Theo who has his client number now can't be written to there.
+        let private = chat::Scope::Private("uid-9".into());
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Poked {
+                from: "Theo".into(),
+                key: "uid-9".into(),
+                sender: 3,
+                message: "you there?".into(),
+            },
+        ));
+        let _ = app.update(Message::Chat(chat::Action::MessageFrom(theo.id)));
+        assert_eq!(app.server().chat.target, private);
+        assert_eq!(app.server().chat.peer("uid-9").unwrap().name, "Theo");
+        assert!(app.chat_target(&private).is_none());
+    }
+
+    #[test]
+    fn one_feed_shows_what_you_wrote_with_someone_who_has_left_and_keeps_your_message() {
+        let (mut app, _commands) = session_fixture();
+        app.chat_options.layout = chat::Layout::Feed;
+        let id = app.active.unwrap();
+        let gone = chat::Scope::Private("uid-9".into());
+        let _ = app.update(Message::Backend(
+            id,
+            chat_event(gone.clone(), "Mara", "brb", false),
+        ));
+        let line = app.server().chat.entries().last().unwrap().id;
+        let _ = app.update(Message::Chat(chat::Action::Draft("gg everyone".into())));
+        for press in [
+            chat::Action::MessageFrom(line),
+            chat::Action::Target(gone.clone()),
+        ] {
+            let _ = app.update(Message::Chat(press));
+            let chat = &app.server().chat;
+            assert_eq!(chat.filter, chat::Filter::Only(gone.clone()));
+            // The box still writes to the channel, with what was in it.
+            assert_eq!(chat.target, chat::Scope::Channel);
+            assert_eq!(chat.draft, "gg everyone");
+            let _ = app.update(Message::Chat(chat::Action::Filter(chat::Filter::All)));
+        }
+        // Closed, it opens from one of its lines under the name that stands there.
+        let _ = app.update(Message::Chat(chat::Action::ClosePeer("uid-9".into())));
+        assert!(app.server().chat.peer("uid-9").is_none());
+        let _ = app.update(Message::Chat(chat::Action::Target(gone)));
+        assert_eq!(app.server().chat.peer("uid-9").unwrap().name, "Mara");
+    }
+
+    #[test]
+    fn a_poke_from_someone_who_has_left_still_opens_what_you_wrote_each_other() {
+        let (mut app, mut commands) = session_fixture();
+        let id = app.active.unwrap();
+        // The tree has shown Mara, so once she leaves it she has left the server.
+        let mut state = app.server().state.clone();
+        let _ = app.update(Message::Backend(id, client::Event::State(state.clone())));
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::Poked {
+                from: "Mara".into(),
+                key: "uid-2".into(),
+                sender: 2,
+                message: String::new(),
+            },
+        ));
+        for channel in state.channels.iter_mut().chain(state.current.as_mut()) {
+            channel.members.retain(|member| member.id != 2);
+        }
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        let _ = app.update(Message::ReplyPoke);
+        let mara = chat::Scope::Private("uid-2".into());
+        assert_eq!(app.server().chat.target, mara);
+        let _ = app.update(Message::Chat(chat::Action::Draft("hm?".into())));
+        let _ = app.update(Message::Chat(chat::Action::Send));
+        assert!(commands.try_recv().is_err(), "The box is locked");
+        assert_eq!(app.server().chat.draft, "hm?");
+    }
+
+    #[test]
+    fn a_message_refused_while_the_next_is_written_waits_to_be_sent_again() {
+        let (mut app, mut commands) = session_fixture();
+        let id = app.active.unwrap();
+        let mut sent = |app: &mut App, action: chat::Action| {
+            let _ = app.update(Message::Chat(action));
+            match commands.try_recv() {
+                Ok(client::Command::Chat(client::ChatTarget::Channel, text, Some(number))) => {
+                    (text, number)
+                }
+                _ => panic!("it should have gone to the channel"),
+            }
+        };
+        let refuse = |app: &mut App, number| {
+            let refused = client::Event::ChatRefused(Some(number), "flood".into());
+            let _ = app.update(Message::Backend(id, refused));
+        };
+        let unsent = |app: &App| -> Vec<(u64, String)> {
+            let lines = app.server().chat.entries();
+            lines
+                .filter(|line| line.kind == chat::Kind::Unsent)
+                .map(|line| (line.id, line.text.clone()))
+                .collect()
+        };
+        let address = "logs: https://example.org/logs";
+        let _ = app.update(Message::Chat(chat::Action::Draft(address.into())));
+        let (_, number) = sent(&mut app, chat::Action::Send);
+        let _ = app.update(Message::Chat(chat::Action::Draft("next".into())));
+        refuse(&mut app, number);
+        assert_eq!(app.server().chat.draft, "next");
+        let lines = unsent(&app);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].1, address, "As it was typed");
+
+        // Sent again it is on its way like any other, and turned away again it waits again.
+        let (text, number) = sent(&mut app, chat::Action::Retry(lines[0].0));
+        assert_eq!(text, "logs: [URL]https://example.org/logs[/URL]");
+        assert!(unsent(&app).is_empty());
+        refuse(&mut app, number);
+        let line = unsent(&app)[0].0;
+        let (_, _) = sent(&mut app, chat::Action::Retry(line));
+        let _ = app.update(Message::Backend(
+            id,
+            chat_event(chat::Scope::Channel, "Me", address, true),
+        ));
+        let lines: Vec<_> = app.server().chat.entries().collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].kind, chat::Kind::Message);
+        assert_eq!(app.server().chat.draft, "next");
+
+        // Taken out instead, it is gone. Any other line stays where it is.
+        let _ = app.update(Message::Chat(chat::Action::Draft("one".into())));
+        let (_, number) = sent(&mut app, chat::Action::Send);
+        let _ = app.update(Message::Chat(chat::Action::Draft("two".into())));
+        refuse(&mut app, number);
+        for line in app
+            .server()
+            .chat
+            .entries()
+            .map(|line| line.id)
+            .collect::<Vec<_>>()
+        {
+            let _ = app.update(Message::Chat(chat::Action::Discard(line)));
+        }
+        let lines: Vec<_> = app.server().chat.entries().collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].kind, chat::Kind::Message);
+    }
+
+    #[test]
+    fn what_goes_out_of_a_narrowed_feed_is_seen() {
+        let (mut app, mut commands) = session_fixture();
+        let id = app.active.unwrap();
+        let _ = app.update(Message::Chat(chat::Action::Layout(chat::Layout::Feed)));
+        let (mara, theo) = (
+            chat::Scope::Private("uid-2".into()),
+            chat::Scope::Private("uid-3".into()),
+        );
+        for (scope, from) in [(&theo, "Theo"), (&mara, "Mara")] {
+            let event = chat_event(scope.clone(), from, "psst", false);
+            let _ = app.update(Message::Backend(id, event));
+        }
+        // Among the private messages the box answers the last one, not the channel.
+        let _ = app.update(Message::Chat(chat::Action::Filter(chat::Filter::Private)));
+        let _ = app.update(Message::Chat(chat::Action::Draft("yes?".into())));
+        let _ = app.update(Message::Chat(chat::Action::Send));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::Chat(client::ChatTarget::Client(2), _, _))
+        ));
+        assert_eq!(app.server().chat.filter, chat::Filter::Private);
+        // A message to her sent from among the server's lines would vanish: the feed widens.
+        let _ = app.update(Message::Chat(chat::Action::Filter(chat::Filter::Server)));
+        let _ = app.update(Message::Chat(chat::Action::Draft("still here".into())));
+        assert_eq!(app.server().chat.filter, chat::Filter::Server);
+        let _ = app.update(Message::Chat(chat::Action::Send));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::Chat(client::ChatTarget::Client(2), _, _))
+        ));
+        assert_eq!(app.server().chat.filter, chat::Filter::All);
+        // Looking at another conversation with a message begun: it stays hers, and the keyboard
+        // isn't taken to it.
+        let _ = app.update(Message::Chat(chat::Action::Draft("about tonight".into())));
+        app.ui.chat_input.focused = false;
+        let _ = app.update(Message::Chat(chat::Action::Narrow(theo.clone())));
+        assert_eq!(app.server().chat.target, mara);
+        assert!(!app.ui.chat_input.focused);
+        let _ = app.update(Message::Chat(chat::Action::Draft(String::new())));
+        let _ = app.update(Message::Chat(chat::Action::Narrow(theo.clone())));
+        assert_eq!(app.server().chat.target, theo);
+        assert!(app.ui.chat_input.focused);
+    }
+
+    #[test]
+    fn another_conversation_opens_at_its_newest_line_and_is_read() {
+        let (mut app, _commands) = session_fixture();
+        let first = app.active.unwrap();
+        let mara = chat::Scope::Private("uid-2".into());
+        let _ = app.update(Message::Backend(
+            first,
+            chat_event(chat::Scope::Channel, "Theo", "back", false),
+        ));
+        // Reading back in the channel, what arrives waits, there and in the other tabs.
+        app.ui.chat_back = true;
+        app.server_mut().chat.earlier = 300;
+        for (scope, from) in [(chat::Scope::Channel, "Theo"), (mara.clone(), "Mara")] {
+            let event = chat_event(scope, from, "hi", false);
+            let _ = app.update(Message::Backend(first, event));
+        }
+        assert_eq!(app.server().chat.unread(&chat::Scope::Channel), 1);
+        assert!(app.ui.chat_back, "More lines leave you where you read");
+        let _ = app.update(Message::Chat(chat::Action::Target(mara.clone())));
+        assert_eq!(app.server().chat.unread(&mara), 0);
+        assert!(!app.ui.chat_back);
+        assert_eq!(app.server().chat.earlier, 0);
+
+        // The same when the chat of another server takes its place.
+        app.ui.chat_back = true;
+        let (sender, _other) = mpsc::channel(4);
+        let second = live(&mut app, sender);
+        app.server_mut().connected = true;
+        assert!(!app.ui.chat_back);
+        app.ui.chat_back = true;
+        let event = chat_event(mara.clone(), "Mara", "still there?", false);
+        let _ = app.update(Message::Backend(first, event));
+        app.activate(Some(first));
+        assert!(!app.ui.chat_back);
+        assert_eq!(app.server().chat.unread(&mara), 0);
+        assert_ne!(first, second);
     }
 
     #[test]
@@ -19438,10 +22442,7 @@ mod tests {
                 (chat::Kind::Notice, "Zirkumflex", "Maintenance on Sunday"),
             ]
         );
-        assert!(
-            app.chat_sender(lines[0]).is_none(),
-            "The server can't be written to"
-        );
+        assert!(lines[0].other().is_none(), "The server can't be written to");
     }
 
     #[test]
@@ -19586,9 +22587,14 @@ mod tests {
         assert!(!app.chat_showing());
     }
 
+    /// Set to ask each time.
     #[test]
-    fn closing_while_connected_asks_and_can_hide_and_stay() {
+    fn closing_while_connected_can_ask_and_can_hide_and_stay() {
         let (mut app, mut commands) = session_fixture();
+        app.saved = Some(settings::Settings {
+            close_button: settings::CloseButton::Ask,
+            ..Default::default()
+        });
         let _ = app.update(Message::Close);
         assert!(app.close_prompt);
         assert!(commands.try_recv().is_err(), "Nothing ends while it asks");
@@ -19608,6 +22614,92 @@ mod tests {
         assert!(matches!(commands.try_recv(), Ok(client::Command::Stop)));
         let mut idle = App::with_devices(audio::Devices::default(), None);
         assert!(matches!(idle.update(Message::Close), Task::Exit));
+    }
+
+    #[test]
+    fn closing_just_closes_also_while_you_talk_and_share() {
+        for message in [Message::Close, Message::TrayQuit] {
+            for sharing in [false, true] {
+                let (mut app, mut commands) = session_fixture();
+                if sharing {
+                    share_running(&mut app);
+                }
+                let _ = app.update(message.clone());
+                assert!(app.closing && !app.close_prompt);
+                assert!(matches!(commands.try_recv(), Ok(client::Command::Stop)));
+            }
+        }
+        // So does the tray's Disconnect, unlike the button right beside mute and deafen.
+        let (mut app, mut commands) = session_fixture();
+        share_running(&mut app);
+        let _ = app.update(Message::Stop);
+        assert!(app.disconnect_prompt.is_some() && !app.server().stopping);
+        let _ = app.update(Message::TrayDisconnect);
+        assert!(app.disconnect_prompt.is_none() && app.server().stopping);
+        assert!(matches!(commands.try_recv(), Ok(client::Command::Stop)));
+    }
+
+    /// A download goes on without any server, but not without Flexspeak.
+    #[test]
+    fn quitting_asks_while_a_file_is_being_downloaded() {
+        let download = |state| chat_preview::Download {
+            name: "clip.mp4".into(),
+            path: None,
+            got: 1,
+            total: 4,
+            state,
+        };
+        let running = || download(chat_preview::Saving::Running(Default::default()));
+        for message in [Message::Close, Message::TrayQuit] {
+            let mut app = App::with_devices(audio::Devices::default(), None);
+            app.previews.show_download("a", running());
+            let _ = app.update(message);
+            assert!(app.close_prompt && !app.closing);
+            let _ = app.update(Message::CloseChoice(None));
+            app.previews.stop("a");
+            assert!(matches!(app.update(Message::Close), Task::Exit));
+        }
+        // Leaving a server doesn't stop it, and doesn't take the question about it back.
+        let (mut app, _commands) = session_fixture();
+        app.previews.show_download("a", running());
+        let _ = app.update(Message::Close);
+        assert!(app.close_prompt);
+        let _ = app.update(Message::TrayDisconnect);
+        assert!(app.disconnect_prompt.is_none() && app.server().stopping);
+        assert!(app.close_prompt && !app.closing);
+        let _ = app.update(Message::CloseChoice(Some(settings::CloseButton::Quit)));
+        assert!(app.closing);
+        // Hiding the window answers the question as well, so it isn't there when you come back.
+        let (mut app, _commands) = session_fixture();
+        app.saved = Some(settings::Settings {
+            close_button: settings::CloseButton::HideToTray,
+            ..Default::default()
+        });
+        app.previews.show_download("a", running());
+        let _ = app.update(Message::TrayQuit);
+        assert!(app.close_prompt);
+        let _ = app.update(Message::Close);
+        assert!(!app.close_prompt && !app.closing && !app.window_focused);
+        // One that is over is nothing to wait for.
+        let (mut app, _commands) = session_fixture();
+        app.previews
+            .show_download("a", download(chat_preview::Saving::Done));
+        let _ = app.update(Message::Close);
+        assert!(app.closing && !app.close_prompt);
+    }
+
+    #[test]
+    fn the_question_goes_with_the_last_server() {
+        let (mut app, _commands) = session_fixture();
+        app.saved = Some(settings::Settings {
+            close_button: settings::CloseButton::Ask,
+            ..Default::default()
+        });
+        let id = app.active.unwrap();
+        let _ = app.update(Message::Close);
+        assert!(app.close_prompt);
+        let _ = app.update(Message::Backend(id, client::Event::Stopped(None)));
+        assert!(app.sessions.is_empty() && !app.close_prompt && !app.closing);
     }
 
     #[test]
@@ -19664,8 +22756,8 @@ mod tests {
             chat_event(mara.clone(), "Mara", "psst", false),
         ));
         assert_eq!(app.ui.chat_toast.as_ref().unwrap().entry.scope, mara);
-        // Reply opens the chat on that conversation, ready to type.
-        let _ = app.update(Message::Chat(chat::Action::Reply(mara.clone())));
+        // Its card opens the chat on that conversation, ready to type.
+        let _ = app.update(Message::Chat(chat::Action::Open(mara.clone())));
         assert!(app.ui.chat_toast.is_none() && app.ui.chat_input.focused);
         assert!(!app.chat_options.hidden);
         assert_eq!(app.server().chat.target, mara);
@@ -19848,6 +22940,53 @@ mod tests {
     }
 
     #[test]
+    fn a_history_that_cant_be_cleared_stays_and_says_so() {
+        let (mut app, root) = saved_fixture("chat-clear");
+        // Something else holds its place.
+        let file = root.join(chat_store::FILE);
+        std::fs::create_dir(&file).unwrap();
+        let (sender, _commands) = mpsc::channel(16);
+        let id = live(&mut app, sender);
+        app.server_mut().connected = true;
+        let _ = app.update(Message::Backend(
+            id,
+            chat_event(chat::Scope::Channel, "Theo", "see you", false),
+        ));
+        let _ = app.update(Message::Chat(chat::Action::Draft("me too".into())));
+        let clear = |app: &mut App| {
+            for _ in 0..2 {
+                let _ = app.update(Message::Chat(chat::Action::ClearHistory));
+            }
+        };
+        clear(&mut app);
+        assert!(app.ui.chat_clear_failed && app.settings_message.is_none());
+        assert_eq!(app.server().chat.entries().count(), 1);
+        assert_eq!(
+            app.alerts.current().map(|alert| alert.source),
+            Some(Source::ChatHistory)
+        );
+        // It is tried again once asked again, and what is being written stays.
+        std::fs::remove_dir(&file).unwrap();
+        clear(&mut app);
+        assert!(!app.ui.chat_clear_failed);
+        assert_eq!(
+            app.settings_message.as_deref(),
+            Some("Chat history cleared")
+        );
+        assert_eq!(app.server().chat.entries().count(), 0);
+        assert_eq!(app.server().chat.draft, "me too");
+        // From here on messages are kept again.
+        assert!(app.alerts.current().is_none());
+        let _ = app.update(Message::Backend(
+            id,
+            chat_event(chat::Scope::Channel, "Theo", "bye", false),
+        ));
+        assert!(file.is_file());
+        assert!(!app.server().chat.has_unsaved());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn pokes_are_kept_in_the_conversation_both_ways() {
         let (mut app, mut commands) = session_fixture();
         let id = app.active.unwrap();
@@ -19856,7 +22995,20 @@ mod tests {
         let _ = app.update(Message::SubmitPoke);
         assert!(matches!(
             commands.try_recv(),
-            Ok(client::Command::Poke(2, _))
+            Ok(client::Command::Poke(ids, _)) if ids == [2]
+        ));
+        let _ = app.update(Message::Chat(chat::Action::Message(2)));
+        assert!(
+            app.server().chat.shown(chat::Layout::Tabs).is_empty(),
+            "The server may still refuse it"
+        );
+        let _ = app.update(Message::Backend(
+            id,
+            client::Event::PokeSent {
+                key: "uid-2".into(),
+                name: "Mara".into(),
+                message: "Raid now".into(),
+            },
         ));
         let _ = app.update(Message::Backend(
             id,
@@ -19867,7 +23019,6 @@ mod tests {
                 message: "coming".into(),
             },
         ));
-        let _ = app.update(Message::Chat(chat::Action::Message(2)));
         let lines = app.server().chat.shown(chat::Layout::Tabs);
         assert_eq!(lines.len(), 2);
         assert!(lines.iter().all(|line| line.kind == chat::Kind::Poke));
@@ -19903,6 +23054,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+#[cfg(test)]
+mod arrival_tests;
+
+#[cfg(test)]
+mod server_tests;
+
+#[cfg(test)]
+mod settings_file_tests;
+
+#[cfg(test)]
+mod sharing_tests;
+
+#[cfg(test)]
+mod shortcut_tests;
 
 #[cfg(test)]
 mod shared_history_tests {
@@ -20543,14 +23709,14 @@ mod chat_files_tests {
         app.server_mut().chat.open(chat::Scope::Server, "", true);
         assert!(app.server().chat.attached.is_empty(), "put aside");
         let failure = folder_zip::Failure::Broke(
-            "secret can't be read: Access is denied.".into(),
+            "secret can't be read: this computer doesn't allow it.".into(),
             std::io::ErrorKind::PermissionDenied,
         );
         let _ = app.update(Message::ChatFolderCounted(id, locked, Err(failure)));
         assert_eq!(app.server().chat.staged().count(), 0);
         assert_eq!(
             app.alerts.current().map(|alert| alert.detail.as_str()),
-            Some("secret can't be read: Access is denied.")
+            Some("secret can't be read: this computer doesn't allow it.")
         );
         let _ = std::fs::remove_dir_all(folder);
     }
@@ -20618,12 +23784,13 @@ mod chat_files_tests {
         let _ = app.update(Message::ChatUnstageAll);
         let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
         app.server_mut().files_ready = false;
+        app.monster.session = None;
         let _ = app.update(Message::Chat(chat::Action::Send));
         assert!(posted(&mut commands).is_empty());
         assert_eq!(app.server().chat.attached.len(), 1);
         assert_eq!(
             app.alerts.current().map(|alert| alert.detail.as_str()),
-            Some("Files go only to your collection account's TeamSpeak server, signed in.")
+            Some("Sign in to your account in Settings to send files.")
         );
     }
 
@@ -20652,6 +23819,16 @@ mod chat_files_tests {
                 .unwrap()
                 .detail
                 .contains("still on their way")
+        );
+        // Once one is through there is room for one more, not for two.
+        let first = app.server().files.files()[0].id;
+        let _ = app.update(Message::ChatFileCancel(first));
+        let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
+        let _ = app.update(Message::Chat(chat::Action::Send));
+        assert_eq!(app.server().chat.attached.len(), 2);
+        assert_eq!(
+            app.alerts.current().unwrap().detail,
+            "Only 1 more file can go now: take some out, or wait until others are through."
         );
     }
 
@@ -20686,7 +23863,7 @@ mod chat_files_tests {
         assert!(app.server().files.files().is_empty());
         assert_eq!(
             app.alerts.current().map(|alert| alert.detail.as_str()),
-            Some("Files go only to your collection account's TeamSpeak server, signed in.")
+            Some("Files can't be sent just now; try again in a moment.")
         );
     }
 

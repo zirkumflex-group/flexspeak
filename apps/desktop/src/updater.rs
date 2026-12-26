@@ -22,11 +22,12 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
+use crate::file_words::why;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -150,8 +151,7 @@ impl Package {
 
     /// This process's package, or why it can't update itself.
     pub fn detect() -> Result<Package, String> {
-        let exe = std::env::current_exe()
-            .map_err(|error| format!("Cannot locate the running executable: {error}"))?;
+        let exe = std::env::current_exe().map_err(|error| unfound(&error))?;
         Self::for_platform(std::env::consts::OS, std::env::consts::ARCH, &exe)
     }
 
@@ -168,6 +168,20 @@ impl Package {
             )),
         }
     }
+}
+
+/// The program can't tell where its own file is.
+fn unfound(error: &std::io::Error) -> String {
+    format!("Flexspeak can't find its own file: {}.", why(error))
+}
+
+/// Nothing can be put into `folder`, and why.
+pub(crate) fn unwritable(folder: &Path, error: &std::io::Error) -> String {
+    format!(
+        "Flexspeak can't write to {}: {}.",
+        folder.display(),
+        why(error)
+    )
 }
 
 /// The `.app` that holds `exe`, if it runs from one macOS hasn't translocated.
@@ -316,14 +330,16 @@ struct GitHubAsset {
 /// Reads a `releases/latest` response: `Ok(None)` when it's not newer than `running`, or has no
 /// package for this platform at all.
 pub fn select(json: &str, running: Build, asset_name: &str) -> Result<Option<Release>, String> {
-    let release: GitHubRelease = serde_json::from_str(json)
-        .map_err(|error| format!("GitHub sent an unexpected release description: {error}"))?;
+    let release: GitHubRelease = serde_json::from_str(json).map_err(|error| {
+        tracing::warn!(target: "flexspeak::update", %error, "GitHub's answer can't be read");
+        "GitHub's answer can't be read. Try again later.".to_owned()
+    })?;
     if release.draft || release.prerelease {
         return Ok(None);
     }
     let Some(build) = Build::parse_tag(&release.tag_name) else {
         return Err(format!(
-            "The latest release tag '{}' isn't a Flexspeak build tag.",
+            "The latest release, {}, isn't a build of Flexspeak.",
             release.tag_name
         ));
     };
@@ -340,10 +356,13 @@ pub fn select(json: &str, running: Build, asset_name: &str) -> Result<Option<Rel
         });
         match (matches.next(), matches.next()) {
             (Some(asset), None) if asset.browser_download_url.starts_with("https://") => Ok(asset),
-            _ => Err(format!(
-                "Release {} has no single uploaded {name}.",
-                release.tag_name
-            )),
+            _ => {
+                tracing::warn!(target: "flexspeak::update", tag = release.tag_name, name, "not there once");
+                Err(format!(
+                    "Release {} isn't complete. Try again later.",
+                    release.tag_name
+                ))
+            }
         }
     };
     // Not built for this platform: nothing to install, and nothing wrong either.
@@ -359,7 +378,7 @@ pub fn select(json: &str, running: Build, asset_name: &str) -> Result<Option<Rel
                 .strip_prefix("sha256:")
                 .filter(|hex| is_sha256(hex))
                 .map(str::to_ascii_lowercase)
-                .ok_or_else(|| format!("GitHub reports an unusable digest for {asset_name}."))?,
+                .ok_or_else(|| format!("GitHub's checksum for {asset_name} can't be read."))?,
         ),
     };
     let mut notes = Notes::default();
@@ -393,7 +412,7 @@ pub fn checksum_for(sums: &str, name: &str) -> Result<String, String> {
     });
     match (found.next(), found.next()) {
         (Some(hex), None) => Ok(hex),
-        _ => Err(format!("{CHECKSUMS} has no single checksum for {name}.")),
+        _ => Err(format!("The release has no checksum for {name}.")),
     }
 }
 
@@ -454,6 +473,23 @@ pub enum Retry {
     Install,
 }
 
+/// What kept Restart, or Install, from bringing up the new copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stopped {
+    /// The file to install isn't there any more.
+    Gone,
+    /// It is in place, but nothing opens it.
+    NotReopened,
+    /// Nothing was installed, and why.
+    Failed(String),
+}
+
+impl From<String> for Stopped {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Phase {
     /// No newer build is known.
@@ -464,6 +500,8 @@ pub enum Phase {
     /// Downloaded and verified; Restart installs it.
     Ready,
     Installing,
+    /// In place, but nothing could open it: it runs once Flexspeak is started again.
+    Installed,
     Failed {
         retry: Retry,
         detail: String,
@@ -494,8 +532,12 @@ pub enum Event {
         generation: u64,
         result: Result<PathBuf, String>,
     },
+    /// Stop the download under way.
+    Cancel,
     Restart,
-    Installed(Result<(), String>),
+    Installed(Result<(), Stopped>),
+    /// Makes way for a build that is in place, which is opened by hand.
+    Quit,
     Dismiss,
     AutoDownload(bool),
 }
@@ -542,6 +584,8 @@ pub struct Updater {
     pub check_error: Option<String>,
     /// The notice was closed; it returns for a newer release, a failure, or the next launch.
     pub dismissed: bool,
+    /// The release whose download was stopped: it doesn't start by itself again in this run.
+    declined: Option<String>,
     pub next_check: Option<Instant>,
     pub next_listen: Option<Instant>,
     /// The release the mirror named last, and how many checks since didn't find it.
@@ -564,6 +608,7 @@ impl Updater {
             up_to_date: false,
             check_error: None,
             dismissed: false,
+            declined: None,
             next_check: None,
             next_listen: None,
             announced: None,
@@ -587,6 +632,12 @@ impl Updater {
         self.release.is_some() && !self.dismissed && self.phase != Phase::Idle
     }
 
+    /// Whether what this download reports is still of interest: it wasn't stopped, nor given up
+    /// for a newer release.
+    pub fn waits_for(&self, generation: u64) -> bool {
+        generation == self.generation && matches!(self.phase, Phase::Downloading(_))
+    }
+
     pub fn handle(&mut self, event: Event, now: Instant) -> Effect {
         match event {
             Event::Check => {
@@ -595,7 +646,7 @@ impl Updater {
                     return Effect::None;
                 };
                 self.next_check = Some(now + CHECK_INTERVAL);
-                if self.checking || self.phase == Phase::Installing {
+                if self.checking || matches!(self.phase, Phase::Installing | Phase::Installed) {
                     return Effect::None;
                 }
                 self.checking = true;
@@ -656,17 +707,30 @@ impl Updater {
                 } => self.start_download(),
                 _ => Effect::None,
             },
+            Event::Cancel => {
+                if matches!(self.phase, Phase::Downloading(_)) {
+                    if let Some(cancel) = self.cancel.take() {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    // Whatever it still reports is about a download nobody waits for.
+                    self.generation += 1;
+                    self.declined = self.release.as_ref().map(|release| release.tag.clone());
+                    self.phase = Phase::Available;
+                    self.dismissed = true;
+                }
+                Effect::None
+            }
             Event::Progress {
                 generation,
                 progress,
             } => {
-                if generation == self.generation && matches!(self.phase, Phase::Downloading(_)) {
+                if self.waits_for(generation) {
                     self.phase = Phase::Downloading(progress);
                 }
                 Effect::None
             }
             Event::Downloaded { generation, result } => {
-                if generation != self.generation || !matches!(self.phase, Phase::Downloading(_)) {
+                if !self.waits_for(generation) {
                     return Effect::None;
                 }
                 self.cancel = None;
@@ -705,19 +769,28 @@ impl Updater {
                 if self.phase != Phase::Installing {
                     return Effect::None;
                 }
+                if result.is_err() {
+                    // The user asked for this; show what went wrong even after a dismissal.
+                    self.dismissed = false;
+                }
                 match result {
-                    Ok(()) => Effect::Exit,
-                    Err(detail) => {
-                        // The user asked for this; show what went wrong even after a dismissal.
-                        self.dismissed = false;
+                    Ok(()) => return Effect::Exit,
+                    // Fetched once more, it is ready again.
+                    Err(Stopped::Gone) => return self.start_download(),
+                    Err(Stopped::NotReopened) => self.phase = Phase::Installed,
+                    Err(Stopped::Failed(detail)) => {
                         self.phase = Phase::Failed {
                             retry: Retry::Install,
                             detail,
-                        };
-                        Effect::None
+                        }
                     }
                 }
+                Effect::None
             }
+            Event::Quit => match self.phase {
+                Phase::Installed => Effect::Exit,
+                _ => Effect::None,
+            },
             Event::Dismiss => {
                 self.dismissed = true;
                 Effect::None
@@ -748,6 +821,10 @@ impl Updater {
     }
 
     fn found(&mut self, found: Found) -> Effect {
+        // The one in place looks for newer ones itself, once it runs.
+        if self.phase == Phase::Installed {
+            return Effect::None;
+        }
         let same = self
             .release
             .as_ref()
@@ -774,12 +851,16 @@ impl Updater {
                 cancel.store(true, Ordering::Relaxed);
             }
         }
+        let declined = self.declined.as_ref() == Some(&found.release.tag);
         self.release = Some(found.release);
         if let Some(staged) = found.staged {
             self.staged = Some(staged);
             self.phase = Phase::Ready;
             Effect::None
-        } else if self.auto_download && !matches!(self.phase, Phase::Failed { .. } if same) {
+        } else if self.auto_download
+            && !declined
+            && !matches!(self.phase, Phase::Failed { .. } if same)
+        {
             self.start_download()
         } else if !same || self.phase == Phase::Idle {
             self.phase = Phase::Available;
@@ -799,6 +880,7 @@ impl Updater {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
         self.generation += 1;
+        self.declined = None;
         self.staged = None;
         self.phase = Phase::Downloading(Progress {
             received: 0,
@@ -831,9 +913,10 @@ fn client_with(connect: Duration, read: Duration) -> Result<reqwest::Client, Str
 }
 
 fn finished(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, String> {
-    builder
-        .build()
-        .map_err(|error| format!("Cannot start an HTTPS client: {error}"))
+    builder.build().map_err(|error| {
+        tracing::warn!(target: "flexspeak::update", %error, "no HTTPS client");
+        "A secure connection can't be set up.".to_owned()
+    })
 }
 
 fn client_builder(connect: Duration, read: Duration) -> reqwest::ClientBuilder {
@@ -848,6 +931,7 @@ fn client_builder(connect: Duration, read: Duration) -> reqwest::ClientBuilder {
         .read_timeout(read)
 }
 
+/// What went wrong with a request, in a sentence; the library's own words go to the log.
 fn describe(error: reqwest::Error) -> String {
     let mut text = error.to_string();
     let mut source = std::error::Error::source(&error);
@@ -856,7 +940,27 @@ fn describe(error: reqwest::Error) -> String {
         text.push_str(&cause.to_string());
         source = cause.source();
     }
-    text
+    tracing::info!(target: "flexspeak::update", error = text, "a request failed");
+    if let Some(status) = error.status() {
+        format!(
+            "The update server answered with an error ({}).",
+            status.as_u16()
+        )
+    } else if error.is_timeout() {
+        "The update server didn't answer. Try again later.".into()
+    } else if error.is_connect() {
+        "The update server can't be reached. Check your internet connection.".into()
+    } else {
+        LOST.into()
+    }
+}
+
+const LOST: &str = "The connection to the update server was lost.";
+
+/// The connection ended before everything had arrived.
+fn cut_short(received: u64, total: u64) -> String {
+    tracing::info!(target: "flexspeak::update", received, total, "the download ended early");
+    LOST.into()
 }
 
 /// Asks GitHub for the latest release and whether this copy already downloaded it.
@@ -1114,7 +1218,7 @@ fn updates_dir() -> Result<PathBuf, String> {
     }
     directories::ProjectDirs::from("io", "Venator", "TeamSpeakNative")
         .map(|dirs| dirs.cache_dir().join("updates"))
-        .ok_or_else(|| "Cannot locate a cache directory for updates.".into())
+        .ok_or_else(|| "There is no folder to keep updates in.".into())
 }
 
 /// Removes downloads of other releases; they'd never be installed.
@@ -1204,7 +1308,7 @@ fn verified_marker(expected: &str, payload: &Path, package: Package) -> Result<S
     match package {
         Package::WindowsExe | Package::LinuxTarball => {
             let unpacked = sha256_file(payload)
-                .map_err(|error| format!("Cannot read the unpacked update: {error}"))?;
+                .map_err(|error| format!("The unpacked update can't be read: {}.", why(&error)))?;
             Ok(format!("{expected}\n{unpacked}"))
         }
         Package::MacApp | Package::LinuxPacman => Ok(expected.to_owned()),
@@ -1284,10 +1388,15 @@ impl From<String> for Failure {
     }
 }
 
-const REPLACED: &str = "The download was replaced by a newer release.";
+/// What a download ends with once it was stopped, or a newer release took its place.
+const STOPPED: &str = "The download was stopped.";
+
+/// Downloads started in this run: each writes a file of its own, so one that was stopped and
+/// only notices later can't take away what the next one is writing.
+static DOWNLOADS: AtomicU64 = AtomicU64::new(0);
 
 fn write_error(error: std::io::Error) -> String {
-    format!("Cannot write the download: {error}")
+    format!("The download can't be saved: {}.", why(&error))
 }
 
 /// Fetches `total` bytes of `url` into `file` as parts over `ranges.connections` connections,
@@ -1369,7 +1478,7 @@ async fn fetch_part(
     let mut offset = start;
     while let Some(chunk) = response.chunk().await.map_err(describe)? {
         if cancel.load(Ordering::Relaxed) {
-            return Err(Failure::Error(REPLACED.into()));
+            return Err(Failure::Error(STOPPED.into()));
         }
         if offset + chunk.len() as u64 > end {
             return Err(Failure::Error(
@@ -1381,11 +1490,7 @@ async fn fetch_part(
         on_bytes(chunk.len() as u64);
     }
     if offset != end {
-        return Err(Failure::Error(format!(
-            "A part of the download ended after {} of {} bytes.",
-            offset - start,
-            end - start
-        )));
+        return Err(Failure::Error(cut_short(offset - start, end - start)));
     }
     Ok(())
 }
@@ -1409,17 +1514,14 @@ async fn fetch_whole(
     let mut received = 0u64;
     while let Some(chunk) = response.chunk().await.map_err(describe)? {
         if cancel.load(Ordering::Relaxed) {
-            return Err(REPLACED.into());
+            return Err(STOPPED.into());
         }
         write_at(file, &chunk, received).map_err(write_error)?;
         received += chunk.len() as u64;
         on_progress(received, total);
     }
     if total.is_some_and(|total| total != received) {
-        return Err(format!(
-            "The download ended after {received} of {} bytes.",
-            total.unwrap_or_default()
-        ));
+        return Err(cut_short(received, total.unwrap_or_default()));
     }
     Ok(())
 }
@@ -1453,8 +1555,7 @@ async fn fetch_verified(
     cancel: &AtomicBool,
     on_progress: &dyn Fn(Progress),
 ) -> Result<(), String> {
-    let file = fs::File::create(partial)
-        .map_err(|error| format!("Cannot write {}: {error}", partial.display()))?;
+    let file = fs::File::create(partial).map_err(write_error)?;
     let meter = std::cell::RefCell::new(SpeedMeter::new(Instant::now()));
     let total = Some(release.asset.size).filter(|size| *size > 0);
     let report = |received: u64, total: Option<u64>| {
@@ -1493,13 +1594,12 @@ async fn fetch_verified(
     }
     file.sync_all().map_err(write_error)?;
     drop(file);
-    let actual =
-        sha256_file(partial).map_err(|error| format!("Cannot read the download: {error}"))?;
+    let actual = sha256_file(partial)
+        .map_err(|error| format!("The download can't be read: {}.", why(&error)))?;
     if actual != expected {
-        return Err(format!(
-            "{} failed verification (SHA-256 {actual}, expected {expected}) and was discarded.",
-            release.asset.name
-        ));
+        let name = release.asset.name.as_str();
+        tracing::warn!(target: "flexspeak::update", name, actual, expected, "wrong checksum");
+        return Err("The download arrived damaged and was thrown away. Try again.".into());
     }
     Ok(())
 }
@@ -1513,7 +1613,7 @@ async fn download_into(
     on_progress: impl Fn(Progress),
 ) -> Result<PathBuf, String> {
     let _ = fs::remove_file(dir.join(VERIFIED));
-    fs::create_dir_all(dir).map_err(|error| format!("Cannot create {}: {error}", dir.display()))?;
+    fs::create_dir_all(dir).map_err(write_error)?;
     let sums = client()?
         .get(&release.checksums_url)
         .timeout(Duration::from_secs(30))
@@ -1532,12 +1632,13 @@ async fn download_into(
         .is_some_and(|digest| *digest != expected)
     {
         return Err(format!(
-            "{CHECKSUMS} and GitHub disagree about {}; the release was not downloaded.",
+            "GitHub has two checksums for {}, so it wasn't downloaded.",
             release.asset.name
         ));
     }
 
-    let partial = dir.join(format!("{}.part", release.asset.name));
+    let nth = DOWNLOADS.fetch_add(1, Ordering::Relaxed);
+    let partial = dir.join(format!("{}.{nth}.part", release.asset.name));
     // The mirror first, GitHub if it fails for any reason: unreachable, not synced yet, or
     // bytes that don't match GitHub's checksums.
     let mirror = release
@@ -1561,38 +1662,44 @@ async fn download_into(
         .await;
         match &result {
             Ok(()) => break,
-            Err(error) if error == REPLACED => break,
+            Err(_) if cancel.load(Ordering::Relaxed) => break,
             Err(error) if url != github.0 => {
                 tracing::warn!(target: "flexspeak::update", "Update mirror failed, downloading from GitHub instead: {error}");
             }
             Err(_) => {}
         }
     }
+    if cancel.load(Ordering::Relaxed) {
+        result = Err(STOPPED.into());
+    }
     if let Err(error) = result {
         let _ = fs::remove_file(&partial);
         return Err(error);
     }
     let archive = dir.join(&release.asset.name);
-    fs::rename(&partial, &archive).map_err(|error| format!("Cannot keep the download: {error}"))?;
+    fs::rename(&partial, &archive).map_err(write_error)?;
     let payload = prepare(dir, &archive, package)?;
     fs::write(
         dir.join(VERIFIED),
         verified_marker(&expected, &payload, package)?,
     )
-    .map_err(|error| format!("Cannot record the verified download: {error}"))?;
+    .map_err(write_error)?;
     Ok(payload)
 }
 
-pub(crate) fn run(command: &mut Command, what: &str) -> Result<(), String> {
-    let output = command
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("{what}: {error}"))?;
-    if output.status.success() {
-        return Ok(());
+/// Runs one of the system's tools; `failed` is the sentence for when it doesn't work. What the
+/// tool said about it goes to the log.
+pub(crate) fn run(command: &mut Command, failed: &str) -> Result<(), String> {
+    match command.stdin(Stdio::null()).output() {
+        Ok(output) if output.status.success() => return Ok(()),
+        Ok(output) => {
+            let said = String::from_utf8_lossy(&output.stderr);
+            let status = output.status;
+            tracing::warn!(target: "flexspeak::update", %status, said = said.trim(), "{failed}");
+        }
+        Err(error) => tracing::warn!(target: "flexspeak::update", %error, "{failed}"),
     }
-    let detail = String::from_utf8_lossy(&output.stderr);
-    Err(format!("{what} ({}): {}", output.status, detail.trim()))
+    Err(failed.to_owned())
 }
 
 /// Unpacks the verified archive into what [`install`] puts in place.
@@ -1615,7 +1722,7 @@ fn prepare(dir: &Path, archive: &Path, package: Package) -> Result<PathBuf, Stri
                     ])
                     .arg(&mount)
                     .arg(archive),
-                "Cannot open the disk image",
+                "The disk image can't be opened.",
             )?;
             let copied = (|| {
                 let _ = fs::remove_dir_all(&payload);
@@ -1623,7 +1730,7 @@ fn prepare(dir: &Path, archive: &Path, package: Package) -> Result<PathBuf, Stri
                     Command::new("/usr/bin/ditto")
                         .arg(mount.join("Flexspeak.app"))
                         .arg(&payload),
-                    "Cannot copy Flexspeak.app from the disk image",
+                    "Flexspeak.app can't be copied from the disk image.",
                 )?;
                 verify_app(&payload)
             })();
@@ -1645,8 +1752,7 @@ fn prepare(dir: &Path, archive: &Path, package: Package) -> Result<PathBuf, Stri
         Package::LinuxTarball => {
             let extracted = dir.join("extracted");
             let _ = fs::remove_dir_all(&extracted);
-            fs::create_dir_all(&extracted)
-                .map_err(|error| format!("Cannot unpack the update: {error}"))?;
+            fs::create_dir_all(&extracted).map_err(unpack_error)?;
             run(
                 Command::new("tar")
                     .arg("-xzf")
@@ -1654,25 +1760,31 @@ fn prepare(dir: &Path, archive: &Path, package: Package) -> Result<PathBuf, Stri
                     .arg("-C")
                     .arg(&extracted)
                     .arg("flexspeak"),
-                "Cannot unpack the update",
+                NOT_UNPACKED,
             )?;
             if !payload.is_file() {
-                return Err("The Linux archive has no flexspeak executable.".into());
+                return Err(EMPTY_ARCHIVE.into());
             }
         }
     }
     Ok(payload)
 }
 
+const NOT_UNPACKED: &str = "The update can't be unpacked.";
+const EMPTY_ARCHIVE: &str = "There is no Flexspeak in the download.";
+
+fn unpack_error(error: std::io::Error) -> String {
+    format!("The update can't be unpacked: {}.", why(&error))
+}
+
 /// Writes the executable from the Windows ZIP to `payload`.
 fn unzip_exe(archive: &Path, payload: &Path) -> Result<(), String> {
-    let failed = |error: &dyn std::fmt::Display| format!("Cannot unpack the update: {error}");
-    let file = fs::File::open(archive).map_err(|error| failed(&error))?;
-    let mut zip =
-        zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|error| failed(&error))?;
-    let mut entry = zip
-        .by_name(WINDOWS_ZIP_EXE)
-        .map_err(|_| format!("The Windows archive has no {WINDOWS_ZIP_EXE}."))?;
+    let file = fs::File::open(archive).map_err(unpack_error)?;
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|error| {
+        tracing::warn!(target: "flexspeak::update", %error, "not a ZIP file");
+        NOT_UNPACKED
+    })?;
+    let mut entry = zip.by_name(WINDOWS_ZIP_EXE).map_err(|_| EMPTY_ARCHIVE)?;
     let unpacking = sibling(payload, ".unpacking");
     let written = (|| {
         let mut out = fs::File::create(&unpacking)?;
@@ -1682,7 +1794,7 @@ fn unzip_exe(archive: &Path, payload: &Path) -> Result<(), String> {
     })();
     if let Err(error) = written {
         let _ = fs::remove_file(&unpacking);
-        return Err(failed(&error));
+        return Err(unpack_error(error));
     }
     Ok(())
 }
@@ -1693,13 +1805,13 @@ pub(crate) fn verify_app(app: &Path) -> Result<(), String> {
         Command::new("/usr/bin/codesign")
             .args(["--verify", "--strict"])
             .arg(app),
-        "The downloaded app's signature is invalid",
+        "The downloaded app's signature isn't valid.",
     )?;
     let output = Command::new("/usr/libexec/PlistBuddy")
         .args(["-c", "Print :CFBundleIdentifier"])
         .arg(app.join("Contents/Info.plist"))
         .output()
-        .map_err(|error| format!("Cannot read the downloaded app: {error}"))?;
+        .map_err(|error| format!("The downloaded app can't be read: {}.", why(&error)))?;
     let identifier = String::from_utf8_lossy(&output.stdout);
     if identifier.trim() != BUNDLE_ID {
         return Err(format!(
@@ -1714,9 +1826,9 @@ pub(crate) fn verify_app(app: &Path) -> Result<(), String> {
 
 /// Puts the staged build in place of this one and starts a helper that opens it once this
 /// process has exited. On failure the current installation is left as it was.
-pub fn install(staged: &Path, package: Package) -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .map_err(|error| format!("Cannot locate the running executable: {error}"))?;
+pub fn install(staged: &Path, package: Package) -> Result<(), Stopped> {
+    still_there(staged, "The downloaded update")?;
+    let exe = std::env::current_exe().map_err(|error| unfound(&error))?;
     let pid = std::process::id();
     match package {
         Package::WindowsExe => {
@@ -1742,15 +1854,20 @@ pub fn install(staged: &Path, package: Package) -> Result<(), String> {
                 .arg(staged)
                 .stdin(Stdio::null())
                 .status()
-                .map_err(|error| format!("Cannot run pkexec to install the package: {error}"))?;
+                .map_err(|error| {
+                    format!(
+                        "pkexec can't be started to install the package: {}.",
+                        why(&error)
+                    )
+                })?;
             match status.code() {
                 Some(0) => {}
                 Some(126 | 127) => {
-                    return Err(
-                        "Installing needs administrator approval, which was not given.".into(),
-                    );
+                    return Err(Stopped::Failed(
+                        "Installing needs an administrator's approval, which wasn't given.".into(),
+                    ));
                 }
-                _ => return Err(format!("pacman could not install the update ({status}).")),
+                _ => return Err(format!("pacman couldn't install the package ({status}).").into()),
             }
             relaunch_unix(
                 "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec \"$2\"",
@@ -1767,6 +1884,19 @@ pub fn install(staged: &Path, package: Package) -> Result<(), String> {
     }
 }
 
+/// Whether what is to be installed can still be read, which is no matter of the folder it goes
+/// to: a virus scanner may have taken it, or somebody tidied up. `what` names it.
+pub(crate) fn still_there(file: &Path, what: &str) -> Result<(), Stopped> {
+    match fs::File::open(file) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(target: "flexspeak::update", what, "not there any more");
+            Err(Stopped::Gone)
+        }
+        Err(error) => Err(format!("{what} can't be read: {}.", why(&error)).into()),
+    }
+}
+
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
@@ -1779,13 +1909,7 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 fn swap_file(staged: &Path, exe: &Path) -> Result<(), String> {
     let incoming = sibling(exe, ".new");
     let old = sibling(exe, ".old");
-    let failed = |error: std::io::Error| {
-        format!(
-            "Cannot replace {}: {error}. Check that you can write to {}.",
-            exe.display(),
-            exe.parent().unwrap_or(exe).display()
-        )
-    };
+    let failed = |error: std::io::Error| unwritable(exe.parent().unwrap_or(exe), &error);
     fs::copy(staged, &incoming).map_err(failed)?;
     #[cfg(unix)]
     {
@@ -1818,37 +1942,35 @@ fn swap_app(staged: &Path, bundle: &Path, pid: u32) -> Result<PathBuf, String> {
     let incoming = parent.join(".Flexspeak-update.app");
     let old = parent.join(format!(".Flexspeak-replaced-{pid}.app"));
     let _ = fs::remove_dir_all(&incoming);
-    let denied = |error: String| {
-        format!(
-            "Cannot update {}: {error}. Check that you can write to {}.",
-            bundle.display(),
-            parent.display()
-        )
-    };
     run(
         Command::new("/usr/bin/ditto").arg(staged).arg(&incoming),
-        "copy failed",
-    )
-    .map_err(denied)?;
+        &format!("Flexspeak can't write to {}.", parent.display()),
+    )?;
     if let Err(error) = verify_app(&incoming) {
         let _ = fs::remove_dir_all(&incoming);
         return Err(error);
     }
     if let Err(error) = fs::rename(bundle, &old) {
         let _ = fs::remove_dir_all(&incoming);
-        return Err(denied(error.to_string()));
+        return Err(unwritable(parent, &error));
     }
     if let Err(error) = fs::rename(&incoming, bundle) {
         let _ = fs::rename(&old, bundle);
         let _ = fs::remove_dir_all(&incoming);
-        return Err(denied(error.to_string()));
+        return Err(unwritable(parent, &error));
     }
     Ok(old)
 }
 
+/// The new version is in place and nothing opens it.
+fn not_reopened(error: std::io::Error) -> Stopped {
+    tracing::warn!(target: "flexspeak::update", %error, "no helper to reopen Flexspeak");
+    Stopped::NotReopened
+}
+
 /// Runs `script` under `sh` with `args` as `$1…`, detached from this process's group so it
 /// outlives the window.
-pub(crate) fn relaunch_unix(script: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
+pub(crate) fn relaunch_unix(script: &str, args: &[&std::ffi::OsStr]) -> Result<(), Stopped> {
     let mut command = Command::new("/bin/sh");
     command
         .arg("-c")
@@ -1863,12 +1985,10 @@ pub(crate) fn relaunch_unix(script: &str, args: &[&std::ffi::OsStr]) -> Result<(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    command.spawn().map(drop).map_err(|error| {
-        format!("Installed, but Flexspeak could not be reopened: {error}. Open it again yourself.")
-    })
+    command.spawn().map(drop).map_err(not_reopened)
 }
 
-pub(crate) fn relaunch_windows(pid: u32, exe: &Path) -> Result<(), String> {
+pub(crate) fn relaunch_windows(pid: u32, exe: &Path) -> Result<(), Stopped> {
     let mut command = Command::new("powershell.exe");
     command
         .args([
@@ -1892,9 +2012,7 @@ pub(crate) fn relaunch_windows(pid: u32, exe: &Path) -> Result<(), String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    command.spawn().map(drop).map_err(|error| {
-        format!("Installed, but Flexspeak could not be reopened: {error}. Open it again yourself.")
-    })
+    command.spawn().map(drop).map_err(not_reopened)
 }
 
 /// Removes what a previous update left beside the executable.
@@ -1909,7 +2027,7 @@ pub fn block_on<T>(future: impl Future<Output = Result<T, String>>) -> Result<T,
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| format!("Could not start a background task: {error}"))?
+        .map_err(|error| format!("Flexspeak can't work in the background: {}.", why(&error)))?
         .block_on(future)
 }
 
@@ -2328,6 +2446,43 @@ mod tests {
         ));
         assert_eq!(later.phase, Phase::Ready);
 
+        // Stopped, it waits in Settings and isn't fetched by itself again, however often a check
+        // finds it. A newer one is, and so is this one when asked for.
+        let mut stopped = updater(true);
+        let Effect::Download {
+            generation, cancel, ..
+        } = stopped.handle(found(7), now)
+        else {
+            panic!("automatic download")
+        };
+        assert!(stopped.waits_for(generation));
+        assert!(matches!(stopped.handle(Event::Cancel, now), Effect::None));
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!stopped.waits_for(generation), "its end is no failure");
+        assert_eq!(stopped.phase, Phase::Available);
+        assert!(!stopped.notice_visible());
+        let late = Event::Downloaded {
+            generation,
+            result: Err(STOPPED.into()),
+        };
+        stopped.handle(late, now);
+        assert_eq!(
+            stopped.phase,
+            Phase::Available,
+            "it says nothing of its end"
+        );
+        assert!(matches!(stopped.handle(found(7), now), Effect::None));
+        assert!(!stopped.notice_visible());
+        assert!(matches!(
+            stopped.handle(Event::Download, now),
+            Effect::Download { .. }
+        ));
+        stopped.handle(Event::Cancel, now);
+        assert!(matches!(
+            stopped.handle(found(8), now),
+            Effect::Download { .. }
+        ));
+
         // Turning the setting on downloads what's already known.
         let mut off = updater(false);
         off.handle(found(7), now);
@@ -2389,7 +2544,8 @@ mod tests {
         u.handle(Event::Dismiss, now);
         assert!(!u.notice_visible());
         u.handle(Event::Restart, now);
-        u.handle(Event::Installed(Err("read-only".into())), now);
+        let failed = Stopped::Failed("read-only".into());
+        u.handle(Event::Installed(Err(failed)), now);
         assert_eq!(
             u.phase,
             Phase::Failed {
@@ -2405,6 +2561,59 @@ mod tests {
             u.handle(Event::Restart, now),
             Effect::Install { .. }
         ));
+    }
+
+    #[test]
+    fn a_download_that_is_gone_is_fetched_again() {
+        let now = Instant::now();
+        let mut u = updater(true);
+        let Effect::Download { generation, .. } = u.handle(found(7), now) else {
+            panic!("download")
+        };
+        let fetched = |generation| Event::Downloaded {
+            generation,
+            result: Ok("/tmp/a".into()),
+        };
+        u.handle(fetched(generation), now);
+        u.handle(Event::Restart, now);
+        let Effect::Download { generation, .. } =
+            u.handle(Event::Installed(Err(Stopped::Gone)), now)
+        else {
+            panic!("download again")
+        };
+        assert!(matches!(u.phase, Phase::Downloading(_)) && u.notice_visible());
+        u.handle(fetched(generation), now);
+        assert_eq!(u.phase, Phase::Ready);
+
+        let folder = scratch("still-there");
+        let file = folder.join("Flexspeak.exe");
+        assert_eq!(still_there(&file, "It"), Err(Stopped::Gone));
+        fs::write(&file, "new").unwrap();
+        assert_eq!(still_there(&file, "It"), Ok(()));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Installing it once more could only fail: the new build is where the running one was.
+    #[test]
+    fn a_build_in_place_that_nothing_opens_waits_for_a_quit() {
+        let now = Instant::now();
+        let mut u = updater(true);
+        assert!(matches!(u.handle(Event::Quit, now), Effect::None));
+        let Effect::Download { generation, .. } = u.handle(found(7), now) else {
+            panic!("download")
+        };
+        let result = Ok("/tmp/a".into());
+        u.handle(Event::Downloaded { generation, result }, now);
+        u.handle(Event::Dismiss, now);
+        u.handle(Event::Restart, now);
+        u.handle(Event::Installed(Err(Stopped::NotReopened)), now);
+        assert!(u.phase == Phase::Installed && u.notice_visible());
+        assert!(matches!(u.handle(Event::Restart, now), Effect::None));
+        assert!(matches!(u.handle(Event::Check, now), Effect::None));
+        // One that was being looked for meanwhile doesn't get in its way.
+        assert!(matches!(u.handle(found(8), now), Effect::None));
+        assert_eq!(u.phase, Phase::Installed);
+        assert!(matches!(u.handle(Event::Quit, now), Effect::Exit));
     }
 
     #[test]
@@ -2891,11 +3100,12 @@ mod tests {
             |_| {},
         ))
         .unwrap_err();
-        assert!(error.contains("failed verification"), "{error}");
-        assert!(!dir.join(WINDOWS_ZIP).exists());
-        assert!(!dir.join(WINDOWS_EXE).exists());
-        assert!(!dir.join(format!("{WINDOWS_ZIP}.part")).exists());
-        assert!(!dir.join(VERIFIED).exists());
+        assert!(error.contains("arrived damaged"), "{error}");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "nothing of it stays"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

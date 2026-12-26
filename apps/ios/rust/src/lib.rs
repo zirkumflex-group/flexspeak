@@ -12,6 +12,8 @@ mod audio;
 mod audio_processing;
 #[path = "../../../desktop/src/backend_api.rs"]
 mod backend_api;
+#[path = "../../../desktop/src/batches.rs"]
+mod batches;
 #[path = "../../../desktop/src/chat.rs"]
 mod chat;
 #[path = "../../../desktop/src/client.rs"]
@@ -34,6 +36,8 @@ mod diagnostics {
         None
     }
 }
+#[path = "../../../desktop/src/file_words.rs"]
+mod file_words;
 #[path = "../../../desktop/src/hub.rs"]
 mod hub;
 #[path = "../../../desktop/src/icon_downloads.rs"]
@@ -44,6 +48,8 @@ mod memory;
 mod monster;
 #[path = "../../../desktop/src/network.rs"]
 mod network;
+#[path = "../../../desktop/src/presence.rs"]
+mod presence;
 #[path = "../../../desktop/src/profiler.rs"]
 mod profiler;
 #[path = "../../../desktop/src/server_layout.rs"]

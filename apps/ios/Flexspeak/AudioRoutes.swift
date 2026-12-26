@@ -204,7 +204,7 @@ struct SettingsView: View {
         NavigationStack {
             List {
                 Section("Appearance") {
-                    Picker("Color scheme", selection: $look.appearance) {
+                    Picker("Colour scheme", selection: $look.appearance) {
                         ForEach(Appearance.allCases) { Text($0.title).tag($0) }
                     }
                     .pickerStyle(.segmented)

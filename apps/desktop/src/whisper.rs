@@ -56,6 +56,14 @@ impl Settings {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
+
+    /// The shortcut that whispers to a list, or back; empty without one.
+    pub fn shortcut(&self, key: Key) -> &str {
+        match key {
+            Key::Reply => &self.reply_key,
+            Key::List(index) => self.lists.get(index).map_or("", |list| &list.key),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,6 +75,10 @@ pub struct List {
     /// The saved server's address it is for; empty for any server where its targets are.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub server: String,
+    /// The ID of a server whose address nobody here knows yet, which an imported list can be
+    /// for: `server` is its name until you are on it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server_uid: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
     /// One press starts the whisper and the next ends it, instead of holding the key.
@@ -81,6 +93,7 @@ impl List {
             id,
             name,
             server: String::new(),
+            server_uid: String::new(),
             key: String::new(),
             toggle: false,
             to: Whom::Listed(Vec::new()),
@@ -89,7 +102,8 @@ impl List {
 
     /// Whether this list can be used on the server at `address`.
     pub fn for_server(&self, address: &str) -> bool {
-        self.server.is_empty() || self.server.trim().eq_ignore_ascii_case(address.trim())
+        let known = self.server_uid.is_empty();
+        self.server.is_empty() || known && self.server.trim().eq_ignore_ascii_case(address.trim())
     }
 
     /// What the list whispers to, in a few words: "Mara, Theo and 1 channel".
@@ -183,7 +197,15 @@ pub struct Group {
 }
 
 impl Group {
+    /// It is for one of a server's groups, and nobody has said which.
+    pub fn unchosen(&self) -> bool {
+        self.kind.has_id() && self.id == 0
+    }
+
     pub fn title(&self) -> String {
+        if self.unchosen() {
+            return format!("No {} chosen", self.kind.title().to_lowercase());
+        }
         let who = match self.kind {
             GroupKind::ServerGroup => format!("Server group {}", self.id),
             GroupKind::ChannelGroup => format!("Channel group {}", self.id),

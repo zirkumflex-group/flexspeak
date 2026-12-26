@@ -424,6 +424,24 @@ impl Previews {
             .map(|(token, download)| (token.as_str(), download))
     }
 
+    /// How many files are being downloaded right now, which stops when the app quits.
+    pub fn saving(&self) -> usize {
+        let running =
+            |(_, download): &&(String, Download)| matches!(download.state, Saving::Running(_));
+        self.downloads.iter().filter(running).count()
+    }
+
+    /// The app ends, and with it what is still being downloaded: the part of a file that is here
+    /// by now goes too.
+    pub fn give_up(&self) {
+        for (_, download) in &self.downloads {
+            if let (Saving::Running(stop), Some(path)) = (&download.state, &download.path) {
+                stop.store(true, Ordering::Relaxed);
+                let _ = std::fs::remove_file(partial_path(path));
+            }
+        }
+    }
+
     pub fn download_of(&self, token: &str) -> Option<&Download> {
         self.downloads
             .iter()
@@ -730,6 +748,16 @@ impl Previews {
         Some((grant, stop))
     }
 
+    /// Nobody could be asked where to save it.
+    pub fn no_place(&mut self, token: &str, why: String) {
+        if let Some(download) = self.download_mut(token)
+            && matches!(download.state, Saving::Choosing(_))
+        {
+            download.state = Saving::Failed(why);
+            self.version += 1;
+        }
+    }
+
     pub fn progress(&mut self, token: &str, got: u64, total: u64) {
         if let Some(download) = self.download_mut(token)
             && matches!(download.state, Saving::Running(_))
@@ -934,14 +962,14 @@ fn status(response: &reqwest::Response) -> Result<(), Failure> {
 
 fn broken(doing: &str, error: &reqwest::Error) -> Failure {
     let why = if error.is_timeout() {
-        "took too long"
+        "Zirkumflex Files took too long."
     } else if error.is_connect() {
-        "can't be reached"
+        "Zirkumflex Files can't be reached."
     } else {
-        "broke off"
+        "The download broke off."
     };
     tracing::debug!(target: "flexspeak::chat", doing, why, "chat file request failed");
-    Failure::Broken(format!("Zirkumflex Files {why}."))
+    Failure::Broken(why.into())
 }
 
 /// The file's download, `range` of it when given, at most `limit` bytes; with whether the
@@ -1314,7 +1342,8 @@ pub async fn save(
     };
     let cannot_write = |error: std::io::Error| {
         tracing::info!(target: "flexspeak::chat", kind = ?error.kind(), "a chat file couldn't be written");
-        Failure::Broken(format!("The file can't be saved there: {error}"))
+        let why = crate::file_words::why(&error);
+        Failure::Broken(format!("The file can't be saved there: {why}."))
     };
     let partial = partial_path(path);
     let mut file = std::fs::File::create(&partial).map_err(cannot_write)?;
@@ -1696,6 +1725,31 @@ mod tests {
         let _ = previews.opened(&shared.token, Ok(grant("a.bin")));
         assert!(previews.save_to(&shared.token, None).is_none());
         assert!(previews.download_of(&shared.token).is_none());
+    }
+
+    /// Also while the download still has the file open.
+    #[test]
+    fn a_download_given_up_as_the_app_ends_leaves_no_part_of_a_file() {
+        let folder =
+            std::env::temp_dir().join(format!("flexspeak-given-up-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("a.bin");
+        let mut previews = Previews::default();
+        let shared = file(0, "a.bin");
+        assert!(previews.download(&shared));
+        let _ = previews.opened(&shared.token, Ok(grant("a.bin")));
+        let (_, stop) = previews.save_to(&shared.token, Some(path.clone())).unwrap();
+        let open = std::fs::File::create(partial_path(&path)).unwrap();
+        previews.give_up();
+        assert!(stop.load(Ordering::Relaxed));
+        drop(open);
+        assert!(!partial_path(&path).exists());
+        // One that is whole stays.
+        std::fs::write(&path, b"whole").unwrap();
+        let _ = previews.saved(&shared.token, Ok(()), Instant::now());
+        previews.give_up();
+        assert!(path.exists());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

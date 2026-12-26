@@ -174,3 +174,11 @@ pub fn lyl_light(s: &mut App) {
     lyl(s);
     s.appearance.scheme = settings::ColorScheme::Light;
 }
+
+/// Moving someone there: the list has the tree's headings and names.
+pub fn lyl_move(s: &mut App) {
+    lyl(s);
+    let id = s.server().state.current_members()[1].id;
+    s.ui.member_menu = Some((id, rune::PointerPress { x: 150.0, y: 250.0 }));
+    s.ui.move_menu = true;
+}

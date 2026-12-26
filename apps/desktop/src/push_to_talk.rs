@@ -8,7 +8,8 @@
 //! The other shortcuts stay hotkeys, but a game can turn those off while it is in front, as Arma 3
 //! seems to: with `RIDEV_NOHOTKEYS`, or by taking the keyboard for itself in DirectInput. Raw input
 //! still has the keys then, so [`Keys`] hears them here. A press that sets off a hotkey isn't sent
-//! as raw input, so one press never counts as two.
+//! as raw input, so one press never counts as two. Windows has no hotkeys for mouse buttons, so a
+//! shortcut on one is only ever heard here.
 //!
 //! A small thread of its own owns the window raw input arrives at, so neither a busy window nor
 //! a mouse sending thousands of moves a second gets in the way. What it hears goes no further
@@ -32,7 +33,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use global_hotkey::{
     GlobalHotKeyEvent, HotKeyState,
-    hotkey::{Code, HotKey, Modifiers},
+    hotkey::{Code, Modifiers},
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenElevation};
@@ -51,7 +52,7 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::shortcuts::MouseButton;
+use crate::shortcuts::{MouseButton, Trigger};
 
 /// How often a held key is looked at, in case its release never arrives.
 const LOOK: u32 = 50;
@@ -73,45 +74,31 @@ const FRONT_SETTLES: Duration = Duration::from_millis(300);
 /// The key or button to hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Main {
+    /// By its virtual key code. Shift, Ctrl and Alt have those that tell left from right.
     Key(u16),
     Button(MouseButton),
 }
 
-/// What to listen for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Want {
-    main: Main,
-    /// Must be held as the key goes down. More than these may be.
-    mods: Modifiers,
-    /// Mute and deafen, whose own combination of the same key isn't talking.
-    others: Vec<(u16, Modifiers)>,
-}
-
-impl Want {
-    pub fn key(key: HotKey, others: &[HotKey]) -> Option<Self> {
-        let others = others.iter().filter_map(|other| {
-            virtual_key(other.key, other.mods).map(|vk| (vk, plain_mods(other.mods)))
-        });
-        Some(Self {
-            main: Main::Key(virtual_key(key.key, key.mods)?),
-            mods: plain_mods(key.mods),
-            others: others.collect(),
+impl Main {
+    /// What raw input calls it, and the modifiers it needs. `None` for a key Windows has no
+    /// code for.
+    fn of(trigger: Trigger) -> Option<(Self, Modifiers)> {
+        Some(match trigger {
+            Trigger::Key(key) => (
+                Self::Key(virtual_key(key.key, key.mods)?),
+                plain_mods(key.mods),
+            ),
+            Trigger::Mouse(button, mods) => (Self::Button(button), plain_mods(mods)),
+            Trigger::Modifier(key) => (Self::Key(modifier_key(key)?), Modifiers::empty()),
         })
     }
 
-    pub fn button(button: MouseButton, mods: Modifiers) -> Self {
-        Self {
-            main: Main::Button(button),
-            mods: plain_mods(mods),
-            others: Vec::new(),
-        }
-    }
-
     /// Whether Windows sees it held now. It answers no while another desktop has the input.
-    fn held(&self) -> bool {
-        match self.main {
-            Main::Key(vk) => key_held(vk),
-            Main::Button(button) => down(match button {
+    fn held(self) -> bool {
+        match self {
+            // Whatever Shift makes of the key.
+            Self::Key(vk) => down(vk) || navigation_twin(vk).is_some_and(down),
+            Self::Button(button) => down(match button {
                 MouseButton::Middle => VK_MBUTTON,
                 MouseButton::Back => VK_XBUTTON1,
                 MouseButton::Forward => VK_XBUTTON2,
@@ -120,26 +107,45 @@ impl Want {
     }
 }
 
+/// What to listen for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Want {
+    main: Main,
+    /// Must be held as the key goes down. More than these may be.
+    mods: Modifiers,
+    /// The other shortcuts, whose own combination of the same key isn't talking.
+    others: Vec<(Main, Modifiers)>,
+}
+
+impl Want {
+    pub fn new(trigger: Trigger, others: &[Trigger]) -> Option<Self> {
+        let (main, mods) = Main::of(trigger)?;
+        Some(Self {
+            main,
+            mods,
+            others: others.iter().filter_map(|other| Main::of(*other)).collect(),
+        })
+    }
+}
+
 fn down(vk: u16) -> bool {
     // SAFETY: takes a key code and only reads the keyboard's state.
     unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
 }
 
-/// Whether Windows sees this key held, whatever Shift makes of it.
-fn key_held(vk: u16) -> bool {
-    down(vk) || navigation_twin(vk).is_some_and(down)
-}
-
+/// What is held on the keyboard. AltGr counts as the Ctrl and Alt it is to hotkeys, and is there
+/// by its own name as well.
 fn held_mods() -> Modifiers {
     let mut mods = Modifiers::empty();
     mods.set(Modifiers::CONTROL, down(VK_CONTROL));
     mods.set(Modifiers::SHIFT, down(VK_SHIFT));
     mods.set(Modifiers::ALT, down(VK_MENU));
     mods.set(Modifiers::META, down(VK_LWIN) || down(VK_RWIN));
+    mods.set(Modifiers::ALT_GRAPH, down(VK_RMENU));
     mods
 }
 
-/// The modifiers a shortcut can have; `held_mods` says the same about the keyboard.
+/// The modifiers a shortcut can have.
 fn plain_mods(mods: Modifiers) -> Modifiers {
     mods & (Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT | Modifiers::META)
 }
@@ -233,11 +239,12 @@ impl Watch {
             return None;
         }
         let held = mods();
-        let vk = match want.main {
-            Main::Key(vk) => Some(vk),
-            Main::Button(_) => None,
-        };
-        if !held.contains(want.mods) || vk.is_some_and(|vk| want.others.contains(&(vk, held))) {
+        // AltGr presses a left Ctrl along with it, which isn't you talking.
+        if want.main == Main::Key(VK_LCONTROL) && held.contains(Modifiers::ALT_GRAPH) {
+            return None;
+        }
+        let held = plain_mods(held);
+        if !held.contains(want.mods) || want.others.contains(&(want.main, held)) {
             return None;
         }
         self.down = Some(Down { key, device });
@@ -257,19 +264,20 @@ impl Watch {
     }
 }
 
-/// Hears the shortcuts that are hotkeys when the program in front has turned hotkeys off.
+/// Hears the shortcuts that are mouse buttons, and those that are hotkeys when the program in
+/// front has turned hotkeys off.
 #[derive(Default)]
 struct Keys {
-    /// Each with the id its hotkey has.
-    wanted: Vec<(u16, Modifiers, u32)>,
+    /// Each with the id of its [`Trigger`].
+    wanted: Vec<(Main, Modifiers, u32)>,
     down: Vec<KeyDown>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct KeyDown {
-    vk: u16,
+    main: Main,
     /// The physical key and what it is on, as in [`Down`].
-    key: (u16, bool),
+    key: Option<(u16, bool)>,
     device: isize,
     /// The shortcut it set off. None if its modifiers weren't held as it went down: repeating
     /// itself after one is let go doesn't make it a press.
@@ -278,11 +286,12 @@ struct KeyDown {
 
 impl Keys {
     /// Listens for these from here on. Returns the shortcuts let go by that.
-    fn listen(&mut self, keys: &[HotKey]) -> Vec<GlobalHotKeyEvent> {
-        self.wanted = keys
+    fn listen(&mut self, triggers: &[Trigger]) -> Vec<GlobalHotKeyEvent> {
+        self.wanted = triggers
             .iter()
-            .filter_map(|key| {
-                virtual_key(key.key, key.mods).map(|vk| (vk, plain_mods(key.mods), key.id()))
+            .filter_map(|trigger| {
+                let (main, mods) = Main::of(*trigger)?;
+                Some((main, mods, trigger.id()))
             })
             .collect();
         let wanted = std::mem::take(&mut self.wanted);
@@ -298,34 +307,63 @@ impl Keys {
         &mut self,
         input: Input,
         device: isize,
-        mods: impl FnOnce() -> Modifiers,
+        mods: impl Fn() -> Modifiers,
     ) -> Vec<GlobalHotKeyEvent> {
-        let Input::Key {
-            vk,
-            scan,
-            extended,
-            up,
-        } = input
-        else {
-            return Vec::new();
-        };
-        let key = (scan, extended);
-        // Without a scan code, as programs may press keys, the name has to do.
-        let same = |down: &KeyDown| down.key == key && (scan != 0 || down.vk == vk);
-        if up {
-            return self.let_go(same);
+        match input {
+            Input::Key {
+                vk,
+                scan,
+                extended,
+                up,
+            } => {
+                let (main, key) = (Main::Key(vk), Some((scan, extended)));
+                // Without a scan code, as programs may press keys, the name has to do.
+                let same = |down: &KeyDown| down.key == key && (scan != 0 || down.main == main);
+                if up {
+                    return self.let_go(same);
+                }
+                if self.down.iter().any(same) {
+                    return Vec::new();
+                }
+                self.press(main, key, device, mods).into_iter().collect()
+            }
+            Input::Buttons(changed) => {
+                let mut events = Vec::new();
+                for button in MouseButton::ALL {
+                    let (down, up) = button_bits(button);
+                    let main = Main::Button(button);
+                    let same = |down: &KeyDown| down.main == main;
+                    if changed & down != 0 && !self.down.iter().any(same) {
+                        events.extend(self.press(main, None, device, &mods));
+                    }
+                    if changed & up != 0 {
+                        events.extend(self.let_go(same));
+                    }
+                }
+                events
+            }
         }
-        if self.down.iter().any(same) || !self.wanted.iter().any(|(wanted, ..)| *wanted == vk) {
-            return Vec::new();
+    }
+
+    /// Something went down. Returns the shortcut it sets off with what else is held.
+    fn press(
+        &mut self,
+        main: Main,
+        key: Option<(u16, bool)>,
+        device: isize,
+        mods: impl Fn() -> Modifiers,
+    ) -> Option<GlobalHotKeyEvent> {
+        if !self.wanted.iter().any(|(wanted, ..)| *wanted == main) {
+            return None;
         }
-        let held = mods();
+        let held = plain_mods(mods());
         let id = self
             .wanted
             .iter()
-            .find(|(wanted, mods, _)| *wanted == vk && *mods == held)
+            .find(|(wanted, mods, _)| *wanted == main && *mods == held)
             .map(|(_, _, id)| *id);
         self.down.push(KeyDown {
-            vk,
+            main,
             key,
             device,
             id,
@@ -334,8 +372,6 @@ impl Keys {
             id,
             state: HotKeyState::Pressed,
         })
-        .into_iter()
-        .collect()
     }
 
     /// Lets go of the keys this is true of, and returns the shortcuts among them.
@@ -398,8 +434,6 @@ struct Shared {
     keys: Mutex<Keys>,
     /// Told what becomes of the shortcuts in `keys`.
     heard: Heard,
-    /// That a shortcut was heard here is logged once.
-    logged: AtomicBool,
 }
 
 pub type Heard = Arc<dyn Fn(GlobalHotKeyEvent) + Send + Sync>;
@@ -440,9 +474,6 @@ impl Shared {
             (event(&mut keys), !keys.down.is_empty())
         };
         for event in events {
-            if event.state == HotKeyState::Pressed && !self.logged.swap(true, Ordering::Relaxed) {
-                tracing::info!("the program in front has hotkeys off; heard a shortcut without");
-            }
             (self.heard)(event);
         }
         down
@@ -464,7 +495,6 @@ impl Listener {
             talking,
             keys: Mutex::default(),
             heard,
-            logged: AtomicBool::new(false),
         });
         let (ready, window) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -499,12 +529,13 @@ impl Listener {
         result
     }
 
-    /// Listens for these hotkeys as well, for when the program in front has turned hotkeys off.
-    pub fn hear(&self, keys: &[HotKey]) -> Result<()> {
+    /// Listens for these shortcuts as well: mouse buttons, and hotkeys for when the program in
+    /// front has turned those off.
+    pub fn hear(&self, triggers: &[Trigger]) -> Result<()> {
         if self.thread.is_finished() {
             bail!("The push-to-talk thread has ended");
         }
-        self.shared.shortcuts(|shared| shared.listen(keys));
+        self.shared.shortcuts(|keys| keys.listen(triggers));
         let main = self.shared.watch().want.as_ref().map(|want| want.main);
         self.register(main)
     }
@@ -519,7 +550,7 @@ impl Listener {
         }
         let main = match self.shared.watch.try_lock() {
             Ok(mut watch) => {
-                if watch.down.is_some() && !watch.want.as_ref().is_some_and(Want::held) {
+                if watch.down.is_some() && !watch.want.as_ref().is_some_and(|w| w.main.held()) {
                     watch.release();
                     self.shared.talking.store(false, Ordering::Release);
                 }
@@ -534,11 +565,15 @@ impl Listener {
     /// Has raw keyboard or mouse input sent to the thread's window, whichever push-to-talk and
     /// the shortcuts need. The mouse only for a mouse button: it is far busier.
     fn register(&self, main: Option<Main>) -> Result<()> {
-        let keys = !self.shared.keys().wanted.is_empty();
-        self.ask_for(
-            keys || matches!(main, Some(Main::Key(_))),
-            matches!(main, Some(Main::Button(_))),
-        )
+        let (mut keyboard, mut mouse) = (false, false);
+        let shortcuts = self.shared.keys().wanted.clone();
+        for main in shortcuts.into_iter().map(|(main, ..)| main).chain(main) {
+            match main {
+                Main::Key(_) => keyboard = true,
+                Main::Button(_) => mouse = true,
+            }
+        }
+        self.ask_for(keyboard, mouse)
     }
 
     fn ask_for(&self, keyboard: bool, mouse: bool) -> Result<()> {
@@ -619,6 +654,8 @@ struct Local {
     /// raw input doesn't show us.
     hotkey: bool,
     front_since: Instant,
+    /// That a hotkey was heard as a key is logged once.
+    logged: bool,
 }
 
 thread_local! {
@@ -648,6 +685,7 @@ fn run(shared: Arc<Shared>, ready: &mpsc::Sender<Result<isize>>) {
         shared,
         hotkey: false,
         front_since: Instant::now(),
+        logged: false,
     }));
     // SAFETY: the window belongs to this thread, and the callback matches its type and lives as
     // long as the program. Any of these may fail; the look at the key while it's held covers it.
@@ -789,7 +827,7 @@ impl Local {
             WM_TIMER if wparam == LOOK_TIMER => {
                 let held = {
                     let watch = self.shared.watch();
-                    watch.down.is_some() && watch.want.as_ref().is_some_and(Want::held)
+                    watch.down.is_some() && watch.want.as_ref().is_some_and(|w| w.main.held())
                 };
                 if !held {
                     self.quiet();
@@ -798,7 +836,7 @@ impl Local {
             WM_TIMER if wparam == KEYS_TIMER => {
                 let down = self
                     .shared
-                    .shortcuts(|keys| keys.let_go(|down| !key_held(down.vk)));
+                    .shortcuts(|keys| keys.let_go(|down| !down.main.held()));
                 if !down {
                     // SAFETY: a timer of this thread's own window.
                     unsafe { KillTimer(self.window, KEYS_TIMER) };
@@ -841,16 +879,22 @@ impl Local {
             .shared
             .change(|watch| watch.input(input, device, held_mods));
         self.settle(change, LOOK);
-        let mut pressed = false;
+        let (mut pressed, mut heard) = (false, false);
         self.shared.shortcuts(|keys| {
             let before = keys.down.len();
             let events = keys.input(input, device, held_mods);
             pressed = keys.down.len() > before;
+            heard = (events.iter()).any(|event| event.state == HotKeyState::Pressed);
             events
         });
         if pressed {
             // SAFETY: a timer of this thread's own window. It ends itself once no key is down.
             unsafe { SetTimer(self.window, KEYS_TIMER, LOOK, None) };
+        }
+        // Mouse buttons are always heard here, so they say nothing about the program in front.
+        if heard && matches!(input, Input::Key { .. }) && !self.logged {
+            self.logged = true;
+            tracing::info!("the program in front has hotkeys off; heard a shortcut without");
         }
     }
 
@@ -878,7 +922,7 @@ impl Local {
 
     /// Windows shows a program no raw input meant for one with higher rights, such as a game run
     /// as administrator, but its hotkeys work there. So the key is taken the old way while such
-    /// a window is in front. A mouse button can't be.
+    /// a window is in front. A mouse button can't be, nor can Shift, Ctrl or Alt by itself.
     fn front_changed(&mut self) {
         self.front_since = Instant::now();
         // SAFETY: only asks which window is in front.
@@ -895,12 +939,16 @@ impl Local {
         if !take {
             return;
         }
-        let Some((vk, mods)) = self.shared.watch().want.as_ref().and_then(|want| {
-            let Main::Key(vk) = want.main else {
-                return None;
-            };
-            Some((vk, want.mods))
-        }) else {
+        let Some((vk, mods)) = self
+            .shared
+            .watch()
+            .want
+            .as_ref()
+            .and_then(|want| match want.main {
+                Main::Key(vk) if !(VK_LSHIFT..=VK_RMENU).contains(&vk) => Some((vk, want.mods)),
+                _ => None,
+            })
+        else {
             return;
         };
         let mut flags = MOD_NOREPEAT;
@@ -1000,16 +1048,17 @@ fn read(handle: HRAWINPUT) -> Option<(Input, isize)> {
         RIM_TYPEKEYBOARD => {
             // SAFETY: as above.
             let key = unsafe { raw.data.keyboard };
+            let flags = u32::from(key.Flags);
+            let extended = flags & RI_KEY_E0 != 0;
             // Part of a longer sequence, not a key.
-            if key.VKey >= 0xff {
+            if key.VKey >= 0xff || (key.VKey == VK_SHIFT && extended) {
                 return None;
             }
-            let flags = u32::from(key.Flags);
             Some((
                 Input::Key {
-                    vk: key.VKey,
+                    vk: with_side(key.VKey, key.MakeCode, extended),
                     scan: key.MakeCode,
-                    extended: flags & RI_KEY_E0 != 0,
+                    extended,
                     up: flags & RI_KEY_BREAK != 0,
                 },
                 device,
@@ -1017,6 +1066,34 @@ fn read(handle: HRAWINPUT) -> Option<(Input, isize)> {
         }
         _ => None,
     }
+}
+
+/// Raw input gives the left and the right Shift, Ctrl and Alt one code; these are their own.
+fn with_side(vk: u16, scan: u16, extended: bool) -> u16 {
+    const RIGHT_SHIFT: u16 = 0x36;
+    match vk {
+        // The only right one without the mark of an extended key.
+        VK_SHIFT if scan == RIGHT_SHIFT => VK_RSHIFT,
+        VK_SHIFT => VK_LSHIFT,
+        VK_CONTROL if extended => VK_RCONTROL,
+        VK_CONTROL => VK_LCONTROL,
+        VK_MENU if extended => VK_RMENU,
+        VK_MENU => VK_LMENU,
+        vk => vk,
+    }
+}
+
+/// The code of Shift, Ctrl or Alt by itself, as [`with_side`] has them.
+fn modifier_key(key: Code) -> Option<u16> {
+    Some(match key {
+        Code::ShiftLeft => VK_LSHIFT,
+        Code::ShiftRight => VK_RSHIFT,
+        Code::ControlLeft => VK_LCONTROL,
+        Code::ControlRight => VK_RCONTROL,
+        Code::AltLeft => VK_LMENU,
+        Code::AltRight => VK_RMENU,
+        _ => return None,
+    })
 }
 
 /// The virtual key code Windows has for a key of the shortcut grammar: the same ones its hotkeys
@@ -1173,14 +1250,18 @@ mod tests {
 
     const NONE: Modifiers = Modifiers::empty();
 
-    fn hotkey(shortcut: &str) -> HotKey {
-        shortcut.parse().unwrap()
+    fn trigger(shortcut: &str) -> Trigger {
+        Trigger::parse(shortcut).unwrap()
     }
 
     fn watching(shortcut: &str, others: &[&str]) -> Watch {
-        let others: Vec<HotKey> = others.iter().map(|other| hotkey(other)).collect();
+        watching_for(trigger(shortcut), others)
+    }
+
+    fn watching_for(main: Trigger, others: &[&str]) -> Watch {
+        let others: Vec<Trigger> = others.iter().map(|other| trigger(other)).collect();
         let mut watch = Watch::default();
-        watch.listen(Want::key(hotkey(shortcut), &others));
+        watch.listen(Want::new(main, &others));
         assert!(watch.want.is_some());
         watch
     }
@@ -1246,8 +1327,7 @@ mod tests {
 
     #[test]
     fn a_mouse_button_talks_and_a_release_wins_over_a_press_in_the_same_event() {
-        let mut watch = Watch::default();
-        watch.listen(Some(Want::button(MouseButton::Back, NONE)));
+        let mut watch = watching("Mouse4", &["Ctrl+Mouse4"]);
         let shift = || Modifiers::SHIFT;
         let wheel = Input::Buttons(RI_MOUSE_WHEEL);
         assert_eq!(watch.input(wheel, 1, shift), None);
@@ -1259,21 +1339,87 @@ mod tests {
         let both = Input::Buttons(RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_4_UP);
         assert_eq!(watch.input(both, 1, shift), Some(false));
         assert_eq!(watch.input(both, 1, shift), None);
+        // The same button as part of another shortcut doesn't also talk.
+        assert_eq!(watch.input(down, 1, || Modifiers::CONTROL), None);
+    }
+
+    #[test]
+    fn a_modifier_by_itself_talks_on_its_own_side_and_not_for_alt_gr() {
+        let mut watch = watching_for(Trigger::Modifier(Code::ControlLeft), &["Ctrl+M"]);
+        let ctrl = |extended, up| Input::Key {
+            vk: with_side(VK_CONTROL, 0x1d, extended),
+            scan: 0x1d,
+            extended,
+            up,
+        };
+        let held = || Modifiers::CONTROL;
+        assert_eq!(watch.input(ctrl(true, false), 1, held), None, "the right");
+        assert_eq!(watch.input(ctrl(false, false), 1, held), Some(true));
+        // The other shortcuts go on working with it held.
+        assert_eq!(watch.input(key(VK_M, M, false), 1, held), None);
+        assert_eq!(watch.input(ctrl(true, true), 1, held), None);
+        assert_eq!(watch.input(ctrl(false, true), 1, || NONE), Some(false));
+        let alt_gr = || Modifiers::CONTROL | Modifiers::ALT | Modifiers::ALT_GRAPH;
+        assert_eq!(watch.input(ctrl(false, false), 1, alt_gr), None);
+
+        assert_eq!(with_side(VK_SHIFT, 0x2a, false), VK_LSHIFT);
+        assert_eq!(with_side(VK_SHIFT, 0x36, false), VK_RSHIFT);
+        assert_eq!(with_side(VK_MENU, 0x38, false), VK_LMENU);
+        assert_eq!(with_side(VK_MENU, 0x38, true), VK_RMENU);
+        assert_eq!(with_side(VK_M, M, false), VK_M);
+        // No hotkey can be one, so another shortcut set to it by hand is never heard.
+        assert_eq!(Main::of(trigger("ControlLeft")), None);
+    }
+
+    fn event(shortcut: &str, state: HotKeyState) -> GlobalHotKeyEvent {
+        GlobalHotKeyEvent {
+            id: trigger(shortcut).id(),
+            state,
+        }
+    }
+
+    #[test]
+    fn a_shortcut_on_a_mouse_button_is_heard_like_one_on_a_key() {
+        let pressed = |shortcut| event(shortcut, HotKeyState::Pressed);
+        let released = |shortcut| event(shortcut, HotKeyState::Released);
+        let mut keys = Keys::default();
+        keys.listen(&[trigger("Mouse4"), trigger("Ctrl+Mouse4"), trigger("Mouse5")]);
+        let down = Input::Buttons(RI_MOUSE_BUTTON_4_DOWN);
+        let up = Input::Buttons(RI_MOUSE_BUTTON_4_UP);
+        assert_eq!(keys.input(down, 1, || NONE), [pressed("Mouse4")]);
+        assert_eq!(keys.input(down, 1, || NONE), [], "it is down already");
+        let left = Input::Buttons(RI_MOUSE_LEFT_BUTTON_DOWN);
+        assert_eq!(keys.input(left, 1, || NONE), []);
+        assert_eq!(keys.input(up, 1, || NONE), [released("Mouse4")]);
+        assert_eq!(keys.input(up, 1, || NONE), []);
+        // AltGr is Ctrl and Alt, which neither of them has.
+        let alt_gr = || Modifiers::CONTROL | Modifiers::ALT | Modifiers::ALT_GRAPH;
+        assert_eq!(keys.input(down, 1, alt_gr), []);
+        assert_eq!(keys.input(up, 1, || NONE), []);
+        // Ctrl let go first doesn't end it.
+        let ctrl = || Modifiers::CONTROL;
+        assert_eq!(keys.input(down, 1, ctrl), [pressed("Ctrl+Mouse4")]);
+        assert_eq!(keys.input(up, 1, || NONE), [released("Ctrl+Mouse4")]);
+        // Two buttons at once, and a click so quick that one event has all of it.
+        let two = Input::Buttons(RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_5_DOWN);
+        let both = [pressed("Mouse4"), pressed("Mouse5")];
+        assert_eq!(keys.input(two, 1, || NONE), both);
+        assert_eq!(keys.input(up, 1, || NONE), [released("Mouse4")]);
+        let click = Input::Buttons(RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_4_UP);
+        let whole = [pressed("Mouse4"), released("Mouse4")];
+        assert_eq!(keys.input(click, 1, || NONE), whole);
+        // Unplugged, the mouse can't say it was let go.
+        assert_eq!(keys.let_go(|down| down.device == 1), [released("Mouse5")]);
     }
 
     #[test]
     fn a_shortcut_is_heard_once_per_press_and_only_with_its_own_modifiers() {
-        let (mute, deafen) = (hotkey("M"), hotkey("Ctrl+M"));
-        let event = |key: HotKey, state| {
-            vec![GlobalHotKeyEvent {
-                id: key.id(),
-                state,
-            }]
-        };
+        let (mute, deafen) = ("M", "Ctrl+M");
+        let event = |shortcut, state| vec![event(shortcut, state)];
         let (pressed, released) = (HotKeyState::Pressed, HotKeyState::Released);
         let ctrl = || Modifiers::CONTROL;
         let mut keys = Keys::default();
-        keys.listen(&[mute, deafen]);
+        keys.listen(&[trigger(mute), trigger(deafen)]);
         let (down, up) = (key(VK_M, M, false), key(VK_M, M, true));
         assert_eq!(keys.input(down, 1, || NONE), event(mute, pressed));
         assert_eq!(keys.input(down, 1, || NONE), [], "it repeats");
@@ -1291,7 +1437,7 @@ mod tests {
         assert_eq!(keys.input(up, 1, || NONE), []);
         // No longer listened for while held.
         assert_eq!(keys.input(down, 1, || NONE), event(mute, pressed));
-        assert_eq!(keys.listen(&[deafen]), event(mute, released));
+        assert_eq!(keys.listen(&[trigger(deafen)]), event(mute, released));
     }
 
     #[test]
@@ -1312,7 +1458,6 @@ mod tests {
             talking: talking.clone(),
             keys: Mutex::default(),
             heard: Arc::new(|_| {}),
-            logged: AtomicBool::new(false),
         };
         shared.change(|watch| watch.input(f8, 7, || NONE));
         assert!(talking.load(Ordering::Acquire));
@@ -1339,11 +1484,10 @@ mod tests {
                     let_go.store(released, Ordering::Release);
                 }
             }),
-            logged: AtomicBool::new(false),
         });
         // A key that whispers is held too.
         shared.shortcuts(|keys| {
-            keys.listen(&[hotkey("M")]);
+            keys.listen(&[trigger("M")]);
             keys.input(key(VK_M, M, false), 1, || NONE)
         });
         assert!(!let_go.load(Ordering::Acquire));
@@ -1374,12 +1518,12 @@ mod tests {
             "Pause",
         ] {
             assert!(
-                Want::key(hotkey(shortcut), &[]).is_some(),
+                Want::new(trigger(shortcut), &[]).is_some(),
                 "{shortcut} has no key code"
             );
         }
         // The Windows key, as recording writes it.
-        let want = Want::key(hotkey("Super+Pause"), &[]).unwrap();
+        let want = Want::new(trigger("Super+Pause"), &[]).unwrap();
         assert_eq!(want.mods, Modifiers::META);
         assert_eq!(want.main, Main::Key(VK_PAUSE));
     }
@@ -1394,13 +1538,13 @@ mod tests {
         let listener = Listener::start(talking, Arc::new(|_| {})).unwrap();
         let window = listener.window;
         let heard = || (registered(window, KEYBOARD), registered(window, MOUSE));
-        if listener.listen(Want::key(hotkey("F24"), &[])).is_err() {
+        let want = |shortcut| Want::new(trigger(shortcut), &[]);
+        if listener.listen(want("F24")).is_err() {
             // A session without a keyboard of its own, as some build machines have.
             return;
         }
         assert_eq!(heard(), (true, false));
-        let button = Want::button(MouseButton::Forward, NONE);
-        listener.listen(Some(button)).unwrap();
+        listener.listen(want("Mouse5")).unwrap();
         assert_eq!(heard(), (false, true));
         // Taken away behind its back, it is asked for again.
         listener.ask_for(false, false).unwrap();
@@ -1411,11 +1555,17 @@ mod tests {
         assert_eq!(heard(), (false, false));
         assert!(listener.check());
         assert_eq!(heard(), (false, false));
-        // The other shortcuts need the keyboard whatever push-to-talk is on.
-        listener.hear(&[hotkey("F23")]).unwrap();
+        // The other shortcuts need theirs whatever push-to-talk is on.
+        listener.hear(&[trigger("F23")]).unwrap();
         assert_eq!(heard(), (true, false));
-        listener.listen(Want::key(hotkey("F24"), &[])).unwrap();
+        listener.hear(&[trigger("Mouse4")]).unwrap();
+        assert_eq!(heard(), (false, true));
+        listener.listen(want("F24")).unwrap();
+        assert_eq!(heard(), (true, true));
         listener.hear(&[]).unwrap();
+        assert_eq!(heard(), (true, false));
+        let alone = Want::new(Trigger::Modifier(Code::ShiftRight), &[]);
+        listener.listen(alone).unwrap();
         assert_eq!(heard(), (true, false));
         drop(listener);
         assert_eq!(heard(), (false, false));

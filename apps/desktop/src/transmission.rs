@@ -123,7 +123,7 @@ impl PttGate {
 }
 
 /// The average level of a frame, in dBFS; silence and anything unreadable is far below any.
-fn level(frame: &[f32; FRAME]) -> f64 {
+pub fn level(frame: &[f32; FRAME]) -> f64 {
     let power = frame.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / FRAME as f64;
     if power.is_finite() {
         10.0 * power.max(1e-20).log10()
@@ -168,7 +168,10 @@ impl VoiceGate {
         settings.validate()?;
         ensure!(
             settings.mode != Mode::VoiceActivation || crate::audio_processing::AVAILABLE,
-            "Speech detection is available on Mac and Windows. Choose continuous transmission or push-to-talk."
+            crate::audio::Advice(
+                "Speech detection is available on Mac and Windows. Choose continuous transmission \
+                 or push-to-talk."
+            )
         );
         Ok(Self {
             settings,
