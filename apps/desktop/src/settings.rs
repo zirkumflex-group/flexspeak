@@ -220,16 +220,11 @@ fn is_usual_size(value: &u16) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum CloseButton {
     /// The app disconnects and quits, as it does when nothing is connected.
-    ///
-    /// It used to ask unless told otherwise, and an account's copy of the settings from then says
-    /// "ask" whether somebody chose that or not, so that reads as what is usual now.
     #[default]
-    #[serde(alias = "ask")]
     Quit,
     /// The window hides and every server stays connected.
     HideToTray,
     /// A dialog offers to hide to the tray or quit.
-    #[serde(rename = "always_ask")]
     Ask,
 }
 
@@ -755,6 +750,15 @@ pub struct Synced {
         skip_serializing_if = "Option::is_none"
     )]
     pub close_button: Option<CloseButton>,
+    /// Says that an "ask" in `close_button` was chosen. Builds up to 181 asked unless told
+    /// otherwise and saved that for everyone, so without this it reads as what is usual now.
+    /// They leave it as it is, so what is chosen on one of them counts as well.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub close_button_chosen: Option<bool>,
     #[serde(
         default,
         deserialize_with = "lenient",
@@ -879,6 +883,7 @@ impl Synced {
             share: Some(settings.share),
             stream_view: Some(settings.stream_view),
             close_button: Some(settings.close_button),
+            close_button_chosen: Some(true),
             footer_hidden: Some(settings.footer_hidden),
             auto_download_updates: Some(settings.auto_download_updates),
             share_after_update: Some(settings.share_after_update),
@@ -1038,7 +1043,12 @@ impl Synced {
             settings.stream_view = view;
         }
         if let Some(close) = self.close_button {
-            settings.close_button = close;
+            let chosen = close != CloseButton::Ask || self.close_button_chosen == Some(true);
+            settings.close_button = if chosen {
+                close
+            } else {
+                CloseButton::default()
+            };
         }
         if let Some(hidden) = self.footer_hidden {
             settings.footer_hidden = hidden;
@@ -1918,7 +1928,7 @@ mod tests {
                 popups: false,
                 ..Chat::default()
             },
-            close_button: CloseButton::Quit,
+            close_button: CloseButton::HideToTray,
             sound_cues: false,
             hide_system_clients: false,
             even_out_voices: true,
@@ -1951,17 +1961,23 @@ mod tests {
     #[test]
     fn closing_quits_unless_told_otherwise_also_for_an_account_that_had_the_old_default() {
         assert_eq!(Settings::default().close_button, CloseButton::Quit);
-        let read = |copy: serde_json::Value| Synced::read(&copy).close_button;
-        let old = serde_json::json!({"close_button": "ask"});
-        assert_eq!(read(old), Some(CloseButton::Quit));
-        for choice in CloseButton::ALL {
-            let from = Settings {
-                close_button: choice,
-                ..Settings::default()
-            };
-            let copy = serde_json::to_value(Synced::from_settings(&from)).unwrap();
-            assert_ne!(copy["close_button"], "ask", "that name is taken");
-            assert_eq!(read(copy), Some(choice));
+        let closing = |close_button| Settings {
+            close_button,
+            ..Settings::default()
+        };
+        let taken = |copy: serde_json::Value, here| {
+            let mut onto = closing(here);
+            Synced::read(&copy).apply(&mut onto);
+            onto.close_button
+        };
+        for here in CloseButton::ALL {
+            let old = serde_json::json!({"close_button": "ask"});
+            assert_eq!(taken(old, here), CloseButton::Quit);
+            assert_eq!(taken(serde_json::json!({}), here), here);
+            for choice in CloseButton::ALL {
+                let copy = serde_json::to_value(Synced::from_settings(&closing(choice))).unwrap();
+                assert_eq!(taken(copy, here), choice);
+            }
         }
     }
 
@@ -1978,7 +1994,7 @@ mod tests {
         assert!(onto.footer_hidden);
         assert!(!onto.chat.popups);
         assert!(onto.chat.hidden, "each computer opens its own");
-        assert_eq!(onto.close_button, CloseButton::Quit);
+        assert_eq!(onto.close_button, CloseButton::HideToTray);
         assert!(!onto.sound_cues);
         assert!(!onto.hide_system_clients);
         assert!(onto.even_out_voices);

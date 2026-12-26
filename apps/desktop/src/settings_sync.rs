@@ -791,13 +791,44 @@ mod tests {
         let now = Instant::now();
         let local = renamed("Mara");
         let mut old = copy(4, &local);
-        old.data["close_button"] = "ask".into();
+        let data = old.data.as_object_mut().unwrap();
+        data.insert("close_button".into(), "ask".into());
+        data.remove("close_button_chosen");
         // Neither at the first sign-in here, nor after an update.
         for seen in [0, 4] {
             let mut sync = started(seen, now, &local);
             let effects = fetched(&mut sync, now, Some(old.clone()), &local);
             assert!(sync.choice.is_none());
             assert!(!effects.iter().any(|e| matches!(e, Effect::Save { .. })));
+        }
+    }
+
+    /// Another computer of the account may still have a build that asks unless told otherwise. It
+    /// puts what it has over the account's copy, and leaves what it doesn't know as it is.
+    #[test]
+    fn a_choice_about_closing_survives_a_computer_with_an_older_build() {
+        use crate::settings::CloseButton::{Ask, HideToTray, Quit};
+        let now = Instant::now();
+        for (here, there) in [
+            (Ask, "ask"),
+            (Quit, "ask"),
+            (Ask, "quit"),
+            (HideToTray, "quit"),
+        ] {
+            let mut local = renamed("Sam");
+            local.close_button = here;
+            let mut sync = in_step(now, &local);
+            let mut theirs = copy(4, &local);
+            theirs.data["nickname"] = "Robin".into();
+            theirs.data["close_button"] = there.into();
+            let effects = fetched(&mut sync, now, Some(theirs), &local);
+            let [Effect::Apply(synced), Effect::Remember(4)] = &effects[..] else {
+                panic!("{effects:?}")
+            };
+            synced.as_ref().clone().apply(&mut local);
+            assert_eq!(local.nickname, "Robin");
+            let wanted = if there == "ask" { Ask } else { Quit };
+            assert_eq!(local.close_button, wanted, "{here:?} here, {there} there");
         }
     }
 

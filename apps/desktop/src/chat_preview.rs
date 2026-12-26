@@ -431,6 +431,17 @@ impl Previews {
         self.downloads.iter().filter(running).count()
     }
 
+    /// The app ends, and with it what is still being downloaded: the part of a file that is here
+    /// by now goes too.
+    pub fn give_up(&self) {
+        for (_, download) in &self.downloads {
+            if let (Saving::Running(stop), Some(path)) = (&download.state, &download.path) {
+                stop.store(true, Ordering::Relaxed);
+                let _ = std::fs::remove_file(partial_path(path));
+            }
+        }
+    }
+
     pub fn download_of(&self, token: &str) -> Option<&Download> {
         self.downloads
             .iter()
@@ -1714,6 +1725,31 @@ mod tests {
         let _ = previews.opened(&shared.token, Ok(grant("a.bin")));
         assert!(previews.save_to(&shared.token, None).is_none());
         assert!(previews.download_of(&shared.token).is_none());
+    }
+
+    /// Also while the download still has the file open.
+    #[test]
+    fn a_download_given_up_as_the_app_ends_leaves_no_part_of_a_file() {
+        let folder =
+            std::env::temp_dir().join(format!("flexspeak-given-up-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("a.bin");
+        let mut previews = Previews::default();
+        let shared = file(0, "a.bin");
+        assert!(previews.download(&shared));
+        let _ = previews.opened(&shared.token, Ok(grant("a.bin")));
+        let (_, stop) = previews.save_to(&shared.token, Some(path.clone())).unwrap();
+        let open = std::fs::File::create(partial_path(&path)).unwrap();
+        previews.give_up();
+        assert!(stop.load(Ordering::Relaxed));
+        drop(open);
+        assert!(!partial_path(&path).exists());
+        // One that is whole stays.
+        std::fs::write(&path, b"whole").unwrap();
+        let _ = previews.saved(&shared.token, Ok(()), Instant::now());
+        previews.give_up();
+        assert!(path.exists());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

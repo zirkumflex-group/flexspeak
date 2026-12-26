@@ -631,21 +631,90 @@ fn a_loss_told_while_the_window_was_minimized_is_taken_back_as_it_returns() {
     assert!(rt.state.toast_links.is_empty());
 }
 
-/// An update's restart asks nothing, so its button says what doesn't come back with it.
+/// An update's restart asks nothing, so its button says what doesn't come back with it, on its
+/// card and in Settings.
 #[test]
 fn the_restart_for_an_update_says_that_files_are_still_being_sent() {
-    let help = |scene: fn(&mut App)| {
+    let help = |scene: fn(&mut App), button: &str| {
         let mut rt = runtime(scene, crate::MIN_SIZE);
         settle(&mut rt);
-        element(&rt, "restart-update").help.unwrap_or_default()
+        element(&rt, button).help.unwrap_or_default()
     };
-    let files = "\n2 files are still being sent.";
-    assert!(!help(update_ready).contains(files));
-    let with_files = help(|s| {
+    let back = "Reopens Flexspeak and rejoins your servers";
+    assert_eq!(help(update_ready, "restart-update"), back);
+    assert_eq!(help(update_settings, "settings-restart"), back);
+    let with_files = format!("{back}\n2 files are still being sent.");
+    let on_the_card = |s: &mut App| {
         chat_files(s);
         with_update(s, Phase::Ready);
-    });
-    assert!(with_files.ends_with(files), "{with_files}");
+    };
+    assert_eq!(help(on_the_card, "restart-update"), with_files);
+    let in_settings = |s: &mut App| {
+        chat_files(s);
+        update_settings(s);
+    };
+    assert_eq!(help(in_settings, "settings-restart"), with_files);
+}
+
+/// A press outside closes Settings, a dialog or a picture, and once that was all × did there.
+#[cfg(windows)]
+#[test]
+fn the_windows_own_buttons_work_over_whatever_is_open() {
+    type Scene = fn(&mut App);
+    type Open = fn(&App) -> bool;
+    let over: [(Scene, Open); 3] = [
+        (settings_connected, |s| s.settings_page.is_some()),
+        (disconnect_sharing, |s| s.disconnect_prompt.is_some()),
+        (chat_file_viewer, |s| s.previews.viewer.is_some()),
+    ];
+    for (scene, open) in over {
+        for size in SIZES {
+            let mut rt = runtime(scene, size);
+            settle(&mut rt);
+            click(&mut rt, "window-close");
+            assert!(rt.state.closing, "at {size:?}");
+            let mut rt = runtime(scene, size);
+            settle(&mut rt);
+            for button in ["window-minimize", "window-maximize"] {
+                click(&mut rt, button);
+                assert!(open(&rt.state) && !rt.state.closing, "{button} at {size:?}");
+            }
+            // The keyboard is still for what is open.
+            key(&mut rt, Key::Escape, false);
+            assert!(!open(&rt.state) && !rt.state.closing, "at {size:?}");
+        }
+    }
+    // It asks about files, and pressed again it goes on asking.
+    let mut rt = runtime(chat_files, WIDE);
+    settle(&mut rt);
+    for _ in 0..2 {
+        click(&mut rt, "window-close");
+        assert!(rt.state.close_prompt && !rt.state.closing);
+    }
+}
+
+/// Alt+F4 and the tray can ask while a picture from the chat fills the window.
+#[test]
+fn a_question_before_quitting_shows_over_a_picture_open_full_size() {
+    let mut rt = runtime(chat_file_viewer, crate::MIN_SIZE);
+    let running = crate::chat_preview::Saving::Running(Default::default());
+    let download = crate::chat_preview::Download {
+        name: "clip.mp4".into(),
+        path: None,
+        got: 1,
+        total: 4,
+        state: running,
+    };
+    rt.state.previews.show_download("a", download);
+    settle(&mut rt);
+    let _ = rt.state.update(crate::Message::TrayQuit);
+    rt.invalidate();
+    settle(&mut rt);
+    click(&mut rt, "close-cancel");
+    assert!(!rt.state.close_prompt && rt.state.previews.viewer.is_some());
+    // With the question gone, the picture has the window again.
+    key(&mut rt, Key::Escape, false);
+    assert!(rt.state.previews.viewer.is_none());
 }
 
 /// A screen reader gets the word for the connection with its figure, and no word twice.

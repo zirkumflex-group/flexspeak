@@ -1482,6 +1482,7 @@ fn on_close_request(s: &mut App, tx: &mut Tx) -> rune::CloseResponse {
 /// down hasn't asked before.
 fn on_quit(s: &mut App, _: &mut Tx) {
     s.save_rest();
+    s.previews.give_up();
 }
 
 /// Whether AltGr is held, which a key's own modifiers leave out.
@@ -1816,9 +1817,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         layer.extend(notices);
         settings::server_dialog(s, &t, k, &mut layer);
     }
-    modals::build(s, &t, k, &mut layer);
-    // Over everything: a picture from chat, full size.
+    // Over everything but a dialog, which may be about closing: a picture from chat, full size.
     layer.extend(file_card::viewer(s, &t, k, reduced));
+    modals::build(s, &t, k, &mut layer);
     let base = el()
         .key("window")
         .w_full()
@@ -2048,8 +2049,8 @@ pub fn is_tool_flag(arg: &str) -> bool {
     )
 }
 
-/// Keep native window actions reachable in setup, Settings and modal dialogs too. They follow
-/// Windows 11's caption buttons: 46 pt wide, thin 10 pt glyphs, a soft wash on hover, and the
+/// Keep native window actions reachable in setup, Settings and modal dialogs too, where a press
+/// outside only closes what is open. They follow Windows 11's caption buttons: 46 pt wide, thin 10 pt glyphs, a soft wash on hover, and the
 /// system's red under a white glyph on Close. Maximize turns into Restore while maximized.
 #[cfg(windows)]
 fn window_controls(s: &App, t: &Theme) -> El {
@@ -2074,6 +2075,7 @@ fn window_controls(s: &App, t: &Theme) -> El {
     };
     row()
         .key("window-controls")
+        .modal_exempt(true)
         .pin(None, Some(0.0), Some(0.0), None)
         .child(
             control("window-minimize", "Minimize")

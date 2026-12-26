@@ -162,6 +162,18 @@ fn notes_toggle(t: &Theme, open: bool) -> El {
         )
 }
 
+/// What Restart says it does, since it asks nothing first.
+fn what_restarting_does(s: &App) -> String {
+    let back = if s.shares_go_on() {
+        "Reopens Flexspeak, rejoins your servers and shares again what you share now"
+    } else {
+        "Reopens Flexspeak and rejoins your servers"
+    };
+    // A file on its way doesn't go on afterwards.
+    super::modals::files_on_their_way(s.cut_off(None))
+        .fold(back.to_owned(), |said, files| format!("{said}\n{files}"))
+}
+
 /// The floating notice, while there's an update to act on and it hasn't been dismissed. It keeps
 /// its size under the pointer: what's new opens with a press, on the far side of the buttons
 /// from the card's fixed edge, so the buttons stay where they are.
@@ -259,16 +271,7 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
                 Variant::Primary,
                 send(Event::Restart),
             )
-            .help({
-                let back = if s.shares_go_on() {
-                    "Reopens Flexspeak, rejoins your servers and shares again what you share now"
-                } else {
-                    "Reopens Flexspeak and rejoins your servers"
-                };
-                // A file on its way doesn't go on afterwards.
-                super::modals::files_on_their_way(s.cut_off(None))
-                    .fold(back.to_owned(), |said, files| format!("{said}\n{files}"))
-            }),
+            .help(what_restarting_does(s)),
         ),
         Phase::Installed => Some(button(
             t,
@@ -383,14 +386,17 @@ pub fn status_row(s: &App, t: &Theme) -> El {
                     send(Event::Cancel),
                 )),
         ),
-        Phase::Ready => Some(button(
-            t,
-            "settings-restart",
-            "Restart",
-            Some(&icons::ROTATE_CW),
-            Variant::Primary,
-            send(Event::Restart),
-        )),
+        Phase::Ready => Some(
+            button(
+                t,
+                "settings-restart",
+                "Restart",
+                Some(&icons::ROTATE_CW),
+                Variant::Primary,
+                send(Event::Restart),
+            )
+            .help(what_restarting_does(s)),
+        ),
         Phase::Installed => Some(button(
             t,
             "settings-quit-for-update",

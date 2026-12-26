@@ -3639,6 +3639,8 @@ impl App {
     /// Hides the window and stays connected. Without a tray icon to come back from, the window
     /// is minimized instead.
     fn hide_window(&mut self) {
+        // Hiding it is an answer to whether to quit.
+        self.close_prompt = false;
         self.window_focused = false;
         self.end_recording();
         // Hidden, the window can't be measured; its place is kept for saving at quit.
@@ -22667,6 +22669,17 @@ mod tests {
         assert!(app.close_prompt && !app.closing);
         let _ = app.update(Message::CloseChoice(Some(settings::CloseButton::Quit)));
         assert!(app.closing);
+        // Hiding the window answers the question as well, so it isn't there when you come back.
+        let (mut app, _commands) = session_fixture();
+        app.saved = Some(settings::Settings {
+            close_button: settings::CloseButton::HideToTray,
+            ..Default::default()
+        });
+        app.previews.show_download("a", running());
+        let _ = app.update(Message::TrayQuit);
+        assert!(app.close_prompt);
+        let _ = app.update(Message::Close);
+        assert!(!app.close_prompt && !app.closing && !app.window_focused);
         // One that is over is nothing to wait for.
         let (mut app, _commands) = session_fixture();
         app.previews
