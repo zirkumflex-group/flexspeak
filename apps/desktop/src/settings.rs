@@ -219,17 +219,22 @@ fn is_usual_size(value: &u16) -> bool {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseButton {
-    /// A dialog offers to hide to the tray or quit.
+    /// The app disconnects and quits, as it does when nothing is connected.
+    ///
+    /// It used to ask unless told otherwise, and an account's copy of the settings from then says
+    /// "ask" whether somebody chose that or not, so that reads as what is usual now.
     #[default]
-    Ask,
+    #[serde(alias = "ask")]
+    Quit,
     /// The window hides and every server stays connected.
     HideToTray,
-    /// The app disconnects and quits, as it does when nothing is connected.
-    Quit,
+    /// A dialog offers to hide to the tray or quit.
+    #[serde(rename = "always_ask")]
+    Ask,
 }
 
 impl CloseButton {
-    pub const ALL: [Self; 3] = [Self::Ask, Self::HideToTray, Self::Quit];
+    pub const ALL: [Self; 3] = [Self::Quit, Self::HideToTray, Self::Ask];
 
     pub fn is_default(&self) -> bool {
         *self == Self::default()
@@ -237,9 +242,9 @@ impl CloseButton {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Ask => "Ask",
-            Self::HideToTray => "Hide to Tray",
             Self::Quit => "Quit",
+            Self::HideToTray => "Hide to Tray",
+            Self::Ask => "Ask",
         }
     }
 }
@@ -1940,6 +1945,23 @@ mod tests {
                 )]),
             },
             ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn closing_quits_unless_told_otherwise_also_for_an_account_that_had_the_old_default() {
+        assert_eq!(Settings::default().close_button, CloseButton::Quit);
+        let read = |copy: serde_json::Value| Synced::read(&copy).close_button;
+        let old = serde_json::json!({"close_button": "ask"});
+        assert_eq!(read(old), Some(CloseButton::Quit));
+        for choice in CloseButton::ALL {
+            let from = Settings {
+                close_button: choice,
+                ..Settings::default()
+            };
+            let copy = serde_json::to_value(Synced::from_settings(&from)).unwrap();
+            assert_ne!(copy["close_button"], "ask", "that name is taken");
+            assert_eq!(read(copy), Some(choice));
         }
     }
 

@@ -516,7 +516,7 @@ type Question = (fn(&mut App), &'static str, &'static [&'static str]);
 #[test]
 fn the_questions_before_leaving_say_what_it_ends() {
     const FILES: &str = "2 files are still being sent.";
-    let questions: [Question; 10] = [
+    let questions: [Question; 13] = [
         (
             close_prompt,
             "Still connected",
@@ -525,7 +525,7 @@ fn the_questions_before_leaving_say_what_it_ends() {
         (
             |s| {
                 servers(s);
-                s.close_prompt = true;
+                closing(s, settings::CloseButton::Ask);
             },
             "Still connected",
             &["Quitting disconnects you from all 3 servers."],
@@ -538,7 +538,8 @@ fn the_questions_before_leaving_say_what_it_ends() {
         (
             |s| {
                 disconnect_sharing_two(s);
-                (s.disconnect_prompt, s.close_prompt) = (None, true);
+                s.disconnect_prompt = None;
+                closing(s, settings::CloseButton::Ask);
             },
             "You're live",
             &["Quitting disconnects you and ends your streams.", FILES],
@@ -546,7 +547,7 @@ fn the_questions_before_leaving_say_what_it_ends() {
         (
             |s| {
                 home_connecting(s);
-                s.close_prompt = true;
+                closing(s, settings::CloseButton::Ask);
             },
             "Still connecting",
             &["Quitting stops connecting to Friday Squad."],
@@ -557,9 +558,31 @@ fn the_questions_before_leaving_say_what_it_ends() {
             &["Quitting stops connecting to 2 servers."],
         ),
         (
-            close_prompt_files,
+            |s| {
+                chat_files(s);
+                closing(s, settings::CloseButton::Ask);
+            },
             "Still connected",
             &["Quitting disconnects you from Zirkumflex.", FILES],
+        ),
+        // Otherwise it asks about nothing but files.
+        (close_prompt_files, "Stop sending and quit?", &[FILES]),
+        (
+            close_prompt_transfers,
+            "Stop the transfers and quit?",
+            &[
+                "20 files are still being sent.",
+                "2 files are still being downloaded.",
+            ],
+        ),
+        // They got through meanwhile.
+        (
+            |s| {
+                connected(s);
+                closing(s, settings::CloseButton::HideToTray);
+            },
+            "Quit Flexspeak?",
+            &[],
         ),
         (
             disconnect_sharing,

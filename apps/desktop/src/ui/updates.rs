@@ -266,10 +266,8 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
                     "Reopens Flexspeak and rejoins your servers"
                 };
                 // A file on its way doesn't go on afterwards.
-                match super::modals::files_on_their_way(s.cut_off(None).files) {
-                    Some(files) => format!("{back}\n{files}"),
-                    None => back.to_owned(),
-                }
+                super::modals::files_on_their_way(s.cut_off(None))
+                    .fold(back.to_owned(), |said, files| format!("{said}\n{files}"))
             }),
         ),
         Phase::Installed => Some(button(

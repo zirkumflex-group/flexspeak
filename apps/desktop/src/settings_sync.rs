@@ -785,6 +785,22 @@ mod tests {
         assert_eq!(sync.choice, None);
     }
 
+    /// Builds that asked before closing saved that to the account for everyone.
+    #[test]
+    fn the_old_default_for_closing_is_no_difference_to_ask_about() {
+        let now = Instant::now();
+        let local = renamed("Mara");
+        let mut old = copy(4, &local);
+        old.data["close_button"] = "ask".into();
+        // Neither at the first sign-in here, nor after an update.
+        for seen in [0, 4] {
+            let mut sync = started(seen, now, &local);
+            let effects = fetched(&mut sync, now, Some(old.clone()), &local);
+            assert!(sync.choice.is_none());
+            assert!(!effects.iter().any(|e| matches!(e, Effect::Save { .. })));
+        }
+    }
+
     #[test]
     fn first_contact_with_a_differing_copy_waits_and_uses_the_accounts_when_chosen() {
         let now = Instant::now();

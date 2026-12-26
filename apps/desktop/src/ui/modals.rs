@@ -15,7 +15,7 @@ use super::widgets::{
 use crate::client::Moderation;
 use crate::hub::SessionId;
 use crate::monster::{FLAVOURS, Flavour};
-use crate::{App, Message, ModerationDraft, Poke, PokeDraft, ServerPasswordPrompt};
+use crate::{App, CutOff, Message, ModerationDraft, Poke, PokeDraft, ServerPasswordPrompt};
 
 /// Offers to copy a release that runs from Downloads or a disk image to where apps live.
 fn install(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, offer: &crate::install::Offer) {
@@ -190,13 +190,15 @@ fn your_streams(count: usize) -> &'static str {
     }
 }
 
-/// What those questions say of files that wouldn't get through.
-pub(super) fn files_on_their_way(count: usize) -> Option<String> {
-    match count {
-        0 => None,
-        1 => Some("1 file is still being sent.".into()),
-        count => Some(format!("{count} files are still being sent.")),
-    }
+/// What those questions say of files that wouldn't get through, a sentence for each direction.
+pub(super) fn files_on_their_way(cut: CutOff) -> impl Iterator<Item = String> {
+    [(cut.sending, "sent"), (cut.saving, "downloaded")]
+        .into_iter()
+        .filter_map(|(count, being)| match count {
+            0 => None,
+            1 => Some(format!("1 file is still being {being}.")),
+            count => Some(format!("{count} files are still being {being}.")),
+        })
 }
 
 /// What leaving does, a sentence to a line.
@@ -208,15 +210,12 @@ fn sentences(t: &Theme, said: impl Iterator<Item = String>) -> El {
     col().w_full().gap(4.0).children(said.map(line))
 }
 
-/// The close button while there is a server: hide to the tray and stay, or leave every server
-/// and quit.
-fn close_prompt(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
-    use crate::settings::CloseButton;
-    let cut = s.cut_off(None);
+/// What quitting takes you away from, for the question that is asked each time.
+fn leaving_everything(s: &App, cut: CutOff) -> (&'static str, String) {
     let staying = s.sessions.iter().filter(|session| !session.stopping);
     let (on, tried): (Vec<_>, Vec<_>) =
         staying.partition(|session| session.connected || session.reconnecting);
-    let (title, detail) = if cut.streams > 0 {
+    if cut.streams > 0 {
         let streams = your_streams(cut.streams);
         (
             "You're live",
@@ -241,10 +240,30 @@ fn close_prompt(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             "Still connected",
             format!("Quitting disconnects you from {which}."),
         )
+    }
+}
+
+/// Asked before quitting while files are on their way, or each time if the close button is set
+/// to: hide to the tray and stay, or leave every server and quit.
+fn close_prompt(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+    use crate::settings::CloseButton;
+    let cut = s.cut_off(None);
+    let each_time = s.close_button() == CloseButton::Ask && s.any_server();
+    let (title, leaving) = if each_time {
+        let (title, leaving) = leaving_everything(s, cut);
+        (title, Some(leaving))
+    } else {
+        let title = match (cut.sending > 0, cut.saving > 0) {
+            (true, false) => "Stop sending and quit?",
+            (false, true) => "Stop downloading and quit?",
+            (true, true) => "Stop the transfers and quit?",
+            // They got through while it asks.
+            (false, false) => "Quit Flexspeak?",
+        };
+        (title, None)
     };
-    let detail = [detail].into_iter().chain(files_on_their_way(cut.files));
-    // Set to quit, it asks only because of what quitting cuts off, and does so every time.
-    let remember = (s.close_button() != CloseButton::Quit).then(|| {
+    let detail = || leaving.into_iter().chain(files_on_their_way(cut));
+    let remember = each_time.then(|| {
         Checkbox::new(s.close_remember)
             .label("Don't ask again")
             .on_toggle_tx(|s: &mut App, tx| {
@@ -301,7 +320,7 @@ fn close_prompt(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .px(16.0)
         .pb(16.0)
         .gap(14.0)
-        .child(sentences(t, detail))
+        .children((each_time || cut.files()).then(|| sentences(t, detail())))
         .child(actions);
     Dialog::new("close-prompt", title)
         .open(true)
@@ -322,7 +341,7 @@ fn disconnect_prompt(s: &App, id: SessionId, t: &Theme, k: &Kit, layer: &mut Vec
         format!("Disconnecting ends {streams} for everyone watching {watched}.")
     });
     // Both may be over by now, while it still asks.
-    let detail = streams.into_iter().chain(files_on_their_way(cut.files));
+    let detail = streams.into_iter().chain(files_on_their_way(cut));
     let body = col()
         .w_full()
         .px(16.0)
@@ -358,7 +377,7 @@ fn disconnect_prompt(s: &App, id: SessionId, t: &Theme, k: &Kit, layer: &mut Vec
     let ending = if cut.streams > 0 {
         Some("sharing")
     } else {
-        (cut.files > 0).then_some("sending")
+        cut.files().then_some("sending")
     };
     let title = match ending {
         Some(ending) if s.rail_sessions().count() > 1 => {

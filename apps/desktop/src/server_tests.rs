@@ -246,7 +246,7 @@ fn a_connection_on_its_way_is_called_the_same_in_the_title_bar_and_the_tray() {
 }
 
 #[test]
-fn closing_asks_only_while_there_is_a_server_to_stay_for() {
+fn closing_asks_only_if_told_to_and_while_there_is_a_server_to_stay_for() {
     for choice in settings::CloseButton::ALL {
         let mut app = app();
         closes_with(&mut app, choice);
@@ -259,6 +259,7 @@ fn closing_asks_only_while_there_is_a_server_to_stay_for() {
     }
     // One that is still being tried is.
     let mut app = app();
+    closes_with(&mut app, settings::CloseButton::Ask);
     let (_raid, _commands) = tried(&mut app, "raid.example", "Raid Night");
     let _ = app.update(Message::Close);
     assert!(app.close_prompt && !app.closing);
@@ -267,6 +268,12 @@ fn closing_asks_only_while_there_is_a_server_to_stay_for() {
     assert!(!app.close_prompt && !app.closing);
     let _ = app.update(Message::Close);
     assert!(app.closing);
+    // Nobody told it to ask, so connecting doesn't hold it up.
+    let mut app = self::app();
+    let (_raid, mut commands) = tried(&mut app, "raid.example", "Raid Night");
+    let _ = app.update(Message::Close);
+    assert!(app.closing && !app.close_prompt);
+    assert!(matches!(commands.try_recv(), Ok(client::Command::Stop)));
 }
 
 #[test]

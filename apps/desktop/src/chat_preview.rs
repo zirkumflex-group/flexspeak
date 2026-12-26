@@ -424,6 +424,13 @@ impl Previews {
             .map(|(token, download)| (token.as_str(), download))
     }
 
+    /// How many files are being downloaded right now, which stops when the app quits.
+    pub fn saving(&self) -> usize {
+        let running =
+            |(_, download): &&(String, Download)| matches!(download.state, Saving::Running(_));
+        self.downloads.iter().filter(running).count()
+    }
+
     pub fn download_of(&self, token: &str) -> Option<&Download> {
         self.downloads
             .iter()

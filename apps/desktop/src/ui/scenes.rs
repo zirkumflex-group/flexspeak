@@ -640,6 +640,7 @@ pub const SCENES: &[Scene] = &[
     ("close-prompt-live", close_prompt_live),
     ("close-prompt-connecting", close_prompt_connecting),
     ("close-prompt-files", close_prompt_files),
+    ("close-prompt-transfers", close_prompt_transfers),
     ("disconnect-sharing", disconnect_sharing),
     ("disconnect-sharing-two", disconnect_sharing_two),
     ("disconnect-files", disconnect_files),
@@ -8716,43 +8717,51 @@ fn install(s: &mut App) {
     s.install_prompt = true;
 }
 
-/// The window's close button while connected, with the tray icon on.
-fn close_prompt(s: &mut App) {
-    connected(s);
-    s.appearance.hide_tray_icon = false;
-    s.close_prompt = true;
-}
-
-/// While you share, set to quit without a question: this one is asked all the same.
-fn close_prompt_live(s: &mut App) {
-    sharing(s);
+/// The window's close button was pressed, set to ask each time or as it is usually.
+fn closing(s: &mut App, close_button: settings::CloseButton) {
     s.saved = Some(settings::Settings {
-        close_button: settings::CloseButton::Quit,
+        close_button,
         ..Default::default()
     });
     s.appearance.hide_tray_icon = false;
     s.close_prompt = true;
 }
 
+/// Set to ask each time, while connected and with the tray icon on.
+fn close_prompt(s: &mut App) {
+    connected(s);
+    closing(s, settings::CloseButton::Ask);
+}
+
+/// The same while you share.
+fn close_prompt_live(s: &mut App) {
+    sharing(s);
+    closing(s, settings::CloseButton::Ask);
+}
+
 /// The same with the tray icon switched off: nowhere to hide, so Quit is the default.
 fn close_prompt_no_tray(s: &mut App) {
-    connected(s);
+    close_prompt(s);
     s.appearance.hide_tray_icon = true;
-    s.close_prompt = true;
 }
 
 /// Nothing is up yet, but two servers are still being tried.
 fn close_prompt_connecting(s: &mut App) {
     home_connecting_several(s);
-    s.appearance.hide_tray_icon = false;
-    s.close_prompt = true;
+    closing(s, settings::CloseButton::Ask);
 }
 
-/// Two files are on their way to the chat.
+/// Two files are on their way to the chat, which is asked about however it is set.
 fn close_prompt_files(s: &mut App) {
     chat_files(s);
-    s.appearance.hide_tray_icon = false;
-    s.close_prompt = true;
+    closing(s, settings::CloseButton::Quit);
+}
+
+/// The same with files being downloaded too, and nowhere to hide.
+fn close_prompt_transfers(s: &mut App) {
+    chat_files_everywhere(s);
+    closing(s, settings::CloseButton::Quit);
+    s.appearance.hide_tray_icon = true;
 }
 
 /// Disconnect while sharing live asks first.

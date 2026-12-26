@@ -1585,18 +1585,25 @@ enum Tab {
     Monster,
 }
 
-/// What leaving a server ends for others, so it is asked about first.
+/// What leaving a server ends, or quitting.
 #[derive(Debug, Clone, Copy, Default)]
 struct CutOff {
     /// Your streams there.
     streams: usize,
     /// Files still being sent to its chat.
-    files: usize,
+    sending: usize,
+    /// Files being downloaded, which only quitting stops.
+    saving: usize,
 }
 
 impl CutOff {
     fn any(self) -> bool {
-        self.streams + self.files > 0
+        self.streams > 0 || self.files()
+    }
+
+    /// Whether files wouldn't get through.
+    fn files(self) -> bool {
+        self.sending + self.saving > 0
     }
 }
 
@@ -3578,15 +3585,28 @@ impl App {
     /// What leaving this server would cut off, or quitting, without one.
     fn cut_off(&self, server: Option<hub::SessionId>) -> CutOff {
         let mut cut = CutOff::default();
+        if server.is_none() {
+            cut.saving = self.previews.saving();
+        }
         for session in self
             .sessions
             .iter()
             .filter(|session| !session.stopping && server.is_none_or(|server| server == session.id))
         {
             cut.streams += session.streaming.sharing.shares.len();
-            cut.files += session.files.under_way();
+            cut.sending += session.files.under_way();
         }
         cut
+    }
+
+    /// Quits, but asks first while files are on their way. You can come back to a server and to a
+    /// stream, so those are no reason to ask.
+    fn quit_or_ask(&mut self) -> Task {
+        if self.cut_off(None).files() {
+            self.ask_to_close();
+            return Task::none();
+        }
+        self.update(Message::Quit)
     }
 
     /// Asks whether to hide or quit.
@@ -3594,6 +3614,11 @@ impl App {
         self.close_prompt = true;
         self.close_remember = false;
         self.come_forward();
+    }
+
+    /// Takes the question back once there is nothing left to stay for.
+    fn settle_close_prompt(&mut self) {
+        self.close_prompt &= self.any_server() || self.cut_off(None).files();
     }
 
     /// Whether you have the window in front of you, so that you see what it shows. A minimized
@@ -3832,7 +3857,8 @@ impl App {
             session.status = "Disconnecting…".into();
         }
         // Asked before the tray's Disconnect left the last one.
-        self.close_prompt &= self.any_server();
+        self.settle_close_prompt();
+        self.disconnect_prompt.take_if(|asked| *asked == id);
         if self.active == Some(id)
             && let Some(next) = self.next_active(id)
         {
@@ -9828,19 +9854,17 @@ impl App {
             }
             Message::TrayDisconnect => {
                 if let Some(id) = self.active {
-                    self.leave_server(id);
-                }
-                if self.disconnect_prompt.is_some() {
-                    self.come_forward();
-                }
-            }
-            Message::TrayQuit => {
-                if self.cut_off(None).any() {
-                    self.ask_to_close();
-                } else {
-                    return self.update(Message::Quit);
+                    // Picked from a menu, it isn't pressed by mistake: a stream alone is no
+                    // reason to ask.
+                    if self.cut_off(Some(id)).files() {
+                        self.disconnect_prompt = Some(id);
+                        self.come_forward();
+                    } else {
+                        self.stop_session(id);
+                    }
                 }
             }
+            Message::TrayQuit => return self.quit_or_ask(),
             Message::StopServer(id) => self.leave_server(id),
             Message::SwitchServer(id) => {
                 if self.session(id).is_some_and(|session| !session.stopping) {
@@ -10432,20 +10456,11 @@ impl App {
                     self.select_client((self.server().expanded_client != Some(id)).then_some(id));
                 }
             }
-            Message::Close => {
-                if !self.any_server() {
-                    return self.update(Message::Quit);
-                }
-                match self.close_button() {
-                    settings::CloseButton::HideToTray => self.hide_window(),
-                    // Quitting ends a stream for everyone watching and stops the files being
-                    // sent, so that is asked every time.
-                    settings::CloseButton::Quit if !self.cut_off(None).any() => {
-                        return self.update(Message::Quit);
-                    }
-                    _ => self.ask_to_close(),
-                }
-            }
+            Message::Close => match self.close_button() {
+                settings::CloseButton::HideToTray if self.any_server() => self.hide_window(),
+                settings::CloseButton::Ask if self.any_server() => self.ask_to_close(),
+                _ => return self.quit_or_ask(),
+            },
             Message::CloseRemember(remember) => self.close_remember = remember,
             Message::CloseChoice(choice) => {
                 self.close_prompt = false;
@@ -11467,8 +11482,7 @@ impl App {
                 self.whisper_server_gone(id);
                 self.sessions.remove(index);
                 self.disconnect_prompt.take_if(|asked| *asked == id);
-                // With nothing left to stay on, closing needs no question.
-                self.close_prompt &= self.any_server();
+                self.settle_close_prompt();
                 // Nothing is left to read there. Its notifications still go when you're back.
                 for missed in &mut self.missed {
                     if missed.session == id {
@@ -22571,9 +22585,14 @@ mod tests {
         assert!(!app.chat_showing());
     }
 
+    /// Set to ask each time.
     #[test]
-    fn closing_while_connected_asks_and_can_hide_and_stay() {
+    fn closing_while_connected_can_ask_and_can_hide_and_stay() {
         let (mut app, mut commands) = session_fixture();
+        app.saved = Some(settings::Settings {
+            close_button: settings::CloseButton::Ask,
+            ..Default::default()
+        });
         let _ = app.update(Message::Close);
         assert!(app.close_prompt);
         assert!(commands.try_recv().is_err(), "Nothing ends while it asks");
@@ -22596,23 +22615,62 @@ mod tests {
     }
 
     #[test]
-    fn quitting_asks_while_you_are_live_however_the_close_button_is_set() {
-        let (mut app, mut commands) = session_fixture();
-        app.saved = Some(settings::Settings {
-            close_button: settings::CloseButton::Quit,
-            ..Default::default()
-        });
-        share_running(&mut app);
+    fn closing_just_closes_also_while_you_talk_and_share() {
         for message in [Message::Close, Message::TrayQuit] {
+            for sharing in [false, true] {
+                let (mut app, mut commands) = session_fixture();
+                if sharing {
+                    share_running(&mut app);
+                }
+                let _ = app.update(message.clone());
+                assert!(app.closing && !app.close_prompt);
+                assert!(matches!(commands.try_recv(), Ok(client::Command::Stop)));
+            }
+        }
+        // So does the tray's Disconnect, unlike the button right beside mute and deafen.
+        let (mut app, mut commands) = session_fixture();
+        share_running(&mut app);
+        let _ = app.update(Message::Stop);
+        assert!(app.disconnect_prompt.is_some() && !app.server().stopping);
+        let _ = app.update(Message::TrayDisconnect);
+        assert!(app.disconnect_prompt.is_none() && app.server().stopping);
+        assert!(matches!(commands.try_recv(), Ok(client::Command::Stop)));
+    }
+
+    /// A download goes on without any server, but not without Flexspeak.
+    #[test]
+    fn quitting_asks_while_a_file_is_being_downloaded() {
+        let download = |state| chat_preview::Download {
+            name: "clip.mp4".into(),
+            path: None,
+            got: 1,
+            total: 4,
+            state,
+        };
+        let running = || download(chat_preview::Saving::Running(Default::default()));
+        for message in [Message::Close, Message::TrayQuit] {
+            let mut app = App::with_devices(audio::Devices::default(), None);
+            app.previews.show_download("a", running());
             let _ = app.update(message);
             assert!(app.close_prompt && !app.closing);
             let _ = app.update(Message::CloseChoice(None));
+            app.previews.stop("a");
+            assert!(matches!(app.update(Message::Close), Task::Exit));
         }
+        // Leaving a server doesn't stop it, and doesn't take the question about it back.
+        let (mut app, _commands) = session_fixture();
+        app.previews.show_download("a", running());
+        let _ = app.update(Message::Close);
+        assert!(app.close_prompt);
         let _ = app.update(Message::TrayDisconnect);
-        assert!(app.disconnect_prompt.is_some(), "so does leaving");
-        let _ = app.update(Message::ConfirmDisconnect(false));
-        assert!(commands.try_recv().is_err(), "Nothing ends while it asks");
-        app.server_mut().streaming.sharing.shares.clear();
+        assert!(app.disconnect_prompt.is_none() && app.server().stopping);
+        assert!(app.close_prompt && !app.closing);
+        let _ = app.update(Message::CloseChoice(Some(settings::CloseButton::Quit)));
+        assert!(app.closing);
+        // One that is over is nothing to wait for.
+        let (mut app, _commands) = session_fixture();
+        app.previews
+            .show_download("a", download(chat_preview::Saving::Done));
         let _ = app.update(Message::Close);
         assert!(app.closing && !app.close_prompt);
     }
@@ -22620,6 +22678,10 @@ mod tests {
     #[test]
     fn the_question_goes_with_the_last_server() {
         let (mut app, _commands) = session_fixture();
+        app.saved = Some(settings::Settings {
+            close_button: settings::CloseButton::Ask,
+            ..Default::default()
+        });
         let id = app.active.unwrap();
         let _ = app.update(Message::Close);
         assert!(app.close_prompt);
