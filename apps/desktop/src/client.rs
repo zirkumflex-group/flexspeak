@@ -1915,6 +1915,55 @@ fn moderation_packet(id: ClientId, action: Moderation, reason: &str) -> OutComma
     }
 }
 
+/// Who of these people is on the server and not in that channel yet.
+fn to_move<'a>(
+    state: &'a tsclientlib::data::Connection,
+    ids: &[u16],
+    channel: ChannelId,
+) -> Vec<&'a tsclientlib::data::Client> {
+    ids.iter()
+        .filter_map(|id| state.clients.get(&ClientId(*id)))
+        .filter(|client| client.channel != channel)
+        .collect()
+}
+
+/// Moves several people at once: the server takes them all in one command, `clid=1|clid=2`.
+fn move_together_packet(ids: &[ClientId], channel: ChannelId) -> OutCommand {
+    use tsproto_packets::packets::{Direction, Flags, PacketType};
+    let mut command = OutCommand::new(
+        Direction::C2S,
+        Flags::empty(),
+        PacketType::Command,
+        "clientmove",
+    );
+    command.write_arg("cid", &channel.0);
+    for (index, id) in ids.iter().enumerate() {
+        if index > 0 {
+            command.start_new_part();
+        }
+        command.write_arg("clid", &id.0);
+    }
+    command
+}
+
+/// Moves these people with a command each. Whoever is there already has been moved.
+fn move_each(
+    state: &tsclientlib::data::Connection,
+    flow: &mut Flow,
+    ids: &[u16],
+    channel: ChannelId,
+) -> Batch {
+    let mut batch = Batch::new(Asked::Move);
+    for client in (ids.iter()).filter_map(|id| state.clients.get(&ClientId(*id))) {
+        let person = batch.person(&client.name);
+        if client.channel != channel {
+            let command = client.client_move(channel).to_packet();
+            batch.queued(person, flow.enqueue(command, Operation::Move));
+        }
+    }
+    batch
+}
+
 /// What it takes to bring this client in line with the edit; already-applied changes are skipped.
 fn group_packets(client: &tsclientlib::data::Client, edit: &GroupEdit) -> Vec<OutCommand> {
     let db = ClientDbId(client.database_id.0);
@@ -2509,6 +2558,8 @@ async fn run_connection(
         let mut batches = Batches::new(session);
         // The pokes among it, and what to tell of each once the server has taken it.
         let mut pokes: HashMap<Ticket, Event> = HashMap::new();
+        // The moves among it that are for several people at once: whom, and where to.
+        let mut moves: HashMap<Ticket, (Vec<u16>, ChannelId)> = HashMap::new();
         // The group lists asked for, until each is answered.
         let mut group_lists: HashSet<Ticket> = HashSet::new();
         // Text messages in flight, with the chat's number for each, so a refusal names the
@@ -2535,6 +2586,7 @@ async fn run_connection(
                 chats.clear();
                 batches.clear();
                 pokes.clear();
+                moves.clear();
                 group_lists.clear();
                 stats_tickets.clear();
                 stats_requests.clear();
@@ -2703,13 +2755,21 @@ async fn run_connection(
                                 let _ = events.try_send(Event::Warning { source: Source::Move, detail: sentence(NO_CHANNEL) });
                                 continue;
                             }
-                            let mut batch = Batch::new(Asked::Move);
-                            for client in ids.into_iter().filter_map(|id| state.clients.get(&ClientId(id))) {
-                                let person = batch.person(&client.name);
-                                if client.channel != ChannelId(channel) {
-                                    batch.queued(person, flow.borrow_mut().enqueue(client.client_move(ChannelId(channel)).to_packet(), Operation::Move));
-                                }
+                            let going = to_move(state, &ids, ChannelId(channel));
+                            if going.len() < 2 {
+                                report_outcome(events, batches.add(move_each(state, &mut flow.borrow_mut(), &ids, ChannelId(channel))));
+                                continue;
                             }
+                            let mut batch = Batch::new(Asked::Move);
+                            for client in &going {
+                                batch.person(&client.name);
+                            }
+                            let going: Vec<ClientId> = going.iter().map(|client| client.id).collect();
+                            let queued = flow.borrow_mut().enqueue(move_together_packet(&going, ChannelId(channel)), Operation::Move);
+                            if let Ok(ticket) = &queued {
+                                moves.insert(*ticket, (ids, ChannelId(channel)));
+                            }
+                            batch.queued_together(queued);
                             report_outcome(events, batches.add(batch));
                         },
                         Command::Moderate(ids, action, reason) => {
@@ -3059,8 +3119,17 @@ async fn run_connection(
                                 if let Some(sent) = pokes.remove(&ticket).filter(|_| reply.result.is_ok()) {
                                     let _ = events.try_send(sent);
                                 }
-                                let wait = flow.borrow().wait_seconds(Instant::now());
-                                report_outcome(events, batches.answered(ticket, &reply.result, wait));
+                                let together = moves.remove(&ticket);
+                                if let Some((ids, channel)) = together.filter(|_| reply.result.is_err() && !reply.flooded) {
+                                    // One of them can't be moved. Whoever isn't there is asked
+                                    // for alone, which moves the others and says who it was.
+                                    batches.forget(ticket);
+                                    let batch = move_each(connection.get_state()?, &mut flow.borrow_mut(), &ids, channel);
+                                    report_outcome(events, batches.add(batch));
+                                } else {
+                                    let wait = flow.borrow().wait_seconds(Instant::now());
+                                    report_outcome(events, batches.answered(ticket, &reply.result, wait));
+                                }
                             } else if group_lists.remove(&ticket) {
                                 if !reply.flooded && group_lists.is_empty() && groups_missing(connection.get_state()?) {
                                     let _ = events.try_send(Event::GroupsHidden);
@@ -3249,7 +3318,15 @@ async fn run_connection(
                                 let _ = events.try_send(Event::Warning { source: Source::Chat, detail: sentence(NO_ANSWER) });
                             } else if batches.holds(ticket) {
                                 pokes.remove(&ticket);
-                                report_outcome(events, batches.unanswered(ticket));
+                                if let Some((ids, channel)) = moves.remove(&ticket) {
+                                    // It may have worked all the same: only who isn't there is
+                                    // asked for again.
+                                    batches.forget(ticket);
+                                    let batch = move_each(connection.get_state()?, &mut flow.borrow_mut(), &ids, channel);
+                                    report_outcome(events, batches.add(batch));
+                                } else {
+                                    report_outcome(events, batches.unanswered(ticket));
+                                }
                             } else if group_lists.remove(&ticket) {
                                 if group_lists.is_empty() && groups_missing(connection.get_state()?) {
                                     let _ = events.try_send(Event::GroupsHidden);

@@ -180,6 +180,37 @@ fn whoever_moves_kicks_or_bans_someone_is_named() {
 }
 
 #[test]
+fn several_people_are_moved_in_one_command() {
+    let mut server = Server::new();
+    let ids = [2, 3, 99];
+    let going = |server: &Server| -> Vec<ClientId> {
+        let mut going: Vec<_> = (to_move(&server.0, &ids, ChannelId(2)).iter())
+            .map(|client| client.id)
+            .collect();
+        going.sort_by_key(|id| id.0);
+        going
+    };
+    let both = going(&server);
+    assert_eq!(both, [ClientId(2), ClientId(3)], "99 is gone");
+    let packet = move_together_packet(&both, ChannelId(2)).into_packet();
+    assert_eq!(packet.content(), b"clientmove cid=2 clid=2|clid=3");
+    // The server stopped after Mara: only Theo is asked for again.
+    server.says(
+        "notifyclientmoved ctid=2 reasonid=1 invokerid=1 invokername=Jan invokeruid=dWlk clid=2",
+    );
+    assert_eq!(going(&server), [ClientId(3)]);
+    let mut flow = Flow::default();
+    let mut batches = Batches::new(1);
+    let batch = move_each(&server.0, &mut flow, &ids, ChannelId(2));
+    assert_eq!(batches.add(batch), None);
+    server.says(
+        "notifyclientmoved ctid=2 reasonid=1 invokerid=1 invokername=Jan invokeruid=dWlk clid=3",
+    );
+    let batch = move_each(&server.0, &mut flow, &ids, ChannelId(2));
+    assert_eq!(batches.add(batch).unwrap().problem, None, "all are there");
+}
+
+#[test]
 fn a_kick_or_ban_says_by_whom_and_why() {
     let by = |name: &str, reason: &str, ban: Option<u64>| By {
         name: name.into(),

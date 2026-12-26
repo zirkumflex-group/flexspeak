@@ -467,6 +467,19 @@ fn sent_away(msg: &InMessage) -> Vec<StreamItem> {
 	}
 }
 
+/// Has the server answer this command with `code`. That goes into the first part of a command with
+/// several, as everything does that is about all of them.
+fn write_return_code(packet: &mut OutCommand, code: u16) {
+	let end = packet.0.content().len();
+	packet.write_arg("return_code", &code);
+	let content = packet.0.content_mut();
+	let written = content.len() - end;
+	// A pipe in a value is escaped as \p.
+	if let Some(first_end) = content[..end].iter().position(|byte| *byte == b'|') {
+		content[first_end..].rotate_right(written);
+	}
+}
+
 /// The server doesn't say that we are subscribed to the channel we are in, and the book only
 /// knows it of one we move to. With a subscription to every channel, the one we started in has
 /// to count as well, or it reads as closed to us once we have left it.
@@ -2195,7 +2208,7 @@ impl ConnectedConnection {
 	fn send_command_with_result(&mut self, mut packet: OutCommand) -> Result<MessageHandle> {
 		let code = self.cur_return_code;
 		self.cur_return_code += 1;
-		packet.write_arg("return_code", &code);
+		write_return_code(&mut packet, code);
 
 		self.send_command(packet).map(|_| MessageHandle(code))
 	}

@@ -4471,8 +4471,8 @@ impl App {
         });
     }
 
-    /// Plays an event's sound, if sounds are on and that one isn't turned off. It waits for a
-    /// sound already playing, unless it answers something you just did.
+    /// Plays an event's sound, if sounds are on and that one isn't turned off. It plays
+    /// over any other that is going.
     fn play_sound(&mut self, heard: impl Into<sounds::Heard>) {
         let heard = heard.into();
         let sound = heard.listed();

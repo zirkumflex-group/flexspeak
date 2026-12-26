@@ -130,6 +130,7 @@ pub struct Flow {
     pending: HashMap<MessageHandle, Pending>,
     last_send: Option<Instant>,
     last_control: Option<Instant>,
+    last_move: Option<Instant>,
     last_optional: Option<Instant>,
     cooldown: Option<Instant>,
     backoff: u64,
@@ -247,9 +248,12 @@ impl Flow {
         if within(self.last_send, pace) {
             // Your voice waits for the server to confirm an unmute, so that one goes ahead of
             // its turn.
-            return (!within(self.last_control, pace.max(CONTROL_PACE)))
-                .then(control)
-                .flatten();
+            let ahead = pace.max(CONTROL_PACE);
+            let control = (!within(self.last_control, ahead)).then(control);
+            // People you take along go right behind you, not a turn later.
+            let along = || (self.queue.iter()).position(|item| item.operation == Operation::Move);
+            let along = (!within(self.last_move, ahead)).then(along);
+            return control.flatten().or(along.flatten());
         }
         self.queue
             .iter()
@@ -271,6 +275,9 @@ impl Flow {
         self.last_send = Some(now);
         if item.operation == Operation::Controls {
             self.last_control = Some(now);
+        }
+        if item.operation == Operation::Move {
+            self.last_move = Some(now);
         }
         if item.operation.optional() {
             self.last_optional = Some(now);
@@ -558,6 +565,25 @@ mod tests {
             );
         }
         assert_eq!(flow.next_ready(now + ms(1000)), None);
+    }
+
+    #[test]
+    fn people_you_take_along_go_right_behind_you() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let mut flow = Flow::default();
+        flow.enqueue(command(), Operation::Chat).unwrap();
+        flow.enqueue(command(), Operation::Move).unwrap();
+        flow.last_send = Some(now);
+        assert_eq!(flow.next_ready(now), Some(1));
+        // Another one right after it keeps to the pace.
+        flow.last_move = Some(now);
+        assert_eq!(flow.next_ready(now + ms(100)), None);
+        assert_eq!(flow.next_ready(now + ms(250)), Some(0));
+        // Never while the server wants less of everything.
+        flow.last_move = None;
+        flow.cooldown = Some(now + ms(5000));
+        assert_eq!(flow.next_ready(now + ms(100)), None);
     }
 
     fn sent(flow: &mut Flow, handle: u16, operation: Operation, now: Instant) {

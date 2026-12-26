@@ -1,5 +1,5 @@
 //! What you ask the server to do with people: poke, move, kick or ban them, or change their
-//! groups. Each person takes a command of their own, but it is told as the one thing you asked
+//! groups. People moved together share a command, otherwise each takes one of their own, but it is told as the one thing you asked
 //! for: once every answer is in, one problem names whom it didn't work for, and why.
 
 use tsclientlib::{CommandError, TsError};
@@ -117,6 +117,18 @@ impl Batch {
         }
     }
 
+    /// The same for one command that is for everybody added so far.
+    pub fn queued_together(&mut self, queued: anyhow::Result<Ticket>) {
+        match queued {
+            Ok(ticket) => {
+                let everybody = 0..self.people.len();
+                self.waiting
+                    .extend(everybody.map(|person| (ticket, person)));
+            }
+            Err(_) => (0..self.people.len()).for_each(|person| self.fail(person, client::TOO_MANY)),
+        }
+    }
+
     fn fail(&mut self, person: usize, why: &'static str) {
         self.people[person].failed.get_or_insert(why);
     }
@@ -192,6 +204,11 @@ impl Batches {
         waiting.into_iter().any(|(known, _)| *known == ticket)
     }
 
+    /// Leaves out the batch this command was sent for: it is asked for in another way.
+    pub fn forget(&mut self, ticket: Ticket) {
+        (self.open).retain(|batch| batch.waiting.iter().all(|(known, _)| *known != ticket));
+    }
+
     /// Takes in what the server answered to a command. The last answer to a batch says how all
     /// of it went. `wait` is as [`Batch::outcome`] has it.
     pub fn answered(
@@ -223,14 +240,20 @@ impl Batches {
         &mut self,
         ticket: Ticket,
         wait: u64,
-        note: impl FnOnce(&mut Batch, usize),
+        note: impl Fn(&mut Batch, usize),
     ) -> Option<Outcome> {
-        let at = |batch: &Batch| (batch.waiting.iter()).position(|(known, _)| *known == ticket);
-        let (index, command) =
-            (self.open.iter().enumerate()).find_map(|(index, batch)| Some((index, at(batch)?)))?;
+        let about = |batch: &Batch| batch.waiting.iter().any(|(known, _)| *known == ticket);
+        let index = self.open.iter().position(about)?;
         let batch = &mut self.open[index];
-        let (_, person) = batch.waiting.remove(command);
-        note(batch, person);
+        // One command may have been for several of them.
+        let (settled, waiting) = std::mem::take(&mut batch.waiting)
+            .into_iter()
+            .partition(|(known, _)| *known == ticket);
+        batch.waiting = waiting;
+        let settled: Vec<(Ticket, usize)> = settled;
+        for (_, person) in settled {
+            note(batch, person);
+        }
         let done = batch.waiting.is_empty();
         done.then(|| self.open.remove(index).outcome(wait))
     }
@@ -324,6 +347,40 @@ mod tests {
         assert_eq!(
             problem(batches.answered(first[1], &Ok(()), 0)),
             "Theo couldn't be moved: the channel is full."
+        );
+    }
+
+    #[test]
+    fn one_command_for_several_people_answers_for_all_of_them() {
+        let mut batches = Batches::new(1);
+        let mut flow = Flow::default();
+        let mut together = |batches: &mut Batches| {
+            let command = c2s::OutServerGroupListRequestMessage::new();
+            let ticket = flow.enqueue(command, Operation::Move).unwrap();
+            let mut batch = Batch::new(Asked::Move);
+            batch.person("Theo");
+            batch.person("Mara");
+            batch.queued_together(Ok(ticket));
+            assert_eq!(batches.add(batch), None);
+            ticket
+        };
+        let ticket = together(&mut batches);
+        assert_eq!(batches.answered(ticket, &Ok(()), 0).unwrap().problem, None);
+        let ticket = together(&mut batches);
+        assert_eq!(
+            problem(batches.unanswered(ticket)),
+            "Theo and Mara couldn't be moved: the server didn't answer."
+        );
+        // Asked for one by one instead, nothing is told of it.
+        let ticket = together(&mut batches);
+        batches.forget(ticket);
+        assert!(!batches.holds(ticket) && batches.open.is_empty());
+        let mut batch = Batch::new(Asked::Move);
+        batch.person("Theo");
+        batch.queued_together(Err(anyhow::anyhow!("full")));
+        assert_eq!(
+            problem(batches.add(batch)),
+            "Theo couldn't be moved: too many requests at once. Try again in a moment."
         );
     }
 
