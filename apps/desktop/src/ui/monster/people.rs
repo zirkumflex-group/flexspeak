@@ -12,7 +12,7 @@ use super::collection;
 use super::figures::{ByDay, figures, share_bar};
 use super::words::local_date;
 use super::year;
-use crate::monster::{self, Board, CARDS, FLAVOURS, Person, Ranking, Rarity, Section, Standing};
+use crate::monster::{self, Board, Person, Ranking, Rarity, Section, Standing};
 use crate::{App, Message};
 
 /// A round badge with someone's initial.
@@ -108,11 +108,12 @@ fn rank(placed: &[(usize, &Person)], at: usize, ranking: Ranking) -> Option<Stri
 /// figure can be lower than your collection's.
 fn counted(ranking: Ranking) -> String {
     match ranking {
-        Ranking::Collection => {
-            format!("Different cards out of {CARDS}, each flavour once at each rarity.")
-        }
+        Ranking::Collection => format!(
+            "Different cards out of {}, each flavour once at each rarity.",
+            monster::cards()
+        ),
         Ranking::Legendary => "Legendary cards. One in a hundred cans has one.".to_owned(),
-        Ranking::Flavours => format!("Different flavours out of {}.", FLAVOURS.len()),
+        Ranking::Flavours => format!("Different flavours out of {}.", monster::flavours().len()),
     }
 }
 

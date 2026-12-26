@@ -58,6 +58,8 @@ mod server_layout;
 mod stamp;
 #[path = "../../../desktop/src/streaming/mod.rs"]
 mod streaming;
+#[path = "../../../desktop/src/trackers.rs"]
+mod trackers;
 #[path = "../../../desktop/src/transmission.rs"]
 mod transmission;
 #[path = "../../../desktop/src/usage.rs"]

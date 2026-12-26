@@ -1335,8 +1335,8 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         // The caffeine chart moves on a minute at a time, and only while its page shows; so
         // do the levels beside names, while a server's tree is there to show them.
         let minute = chrono::Utc::now().timestamp() / 60;
-        let caffeine_shows =
-            s.tab == Tab::Monster || (s.caffeine.beside_names && s.server().connected);
+        let caffeine_shows = s.monster_on()
+            && (s.tab == Tab::Monster || (s.caffeine.beside_names && s.server().connected));
         changed |= std::mem::replace(&mut s.ui.monster_minute, minute) != minute && caffeine_shows;
         for message in s.caffeine_tick(now) {
             dispatch(s, tx, message);

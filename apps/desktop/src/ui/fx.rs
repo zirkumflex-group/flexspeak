@@ -19,7 +19,7 @@ use rune_fx::{
 };
 
 use crate::App;
-use crate::monster::{FLAVOURS, Rarity};
+use crate::monster::{Rarity, flavours};
 
 /// The first mark of the Monster card layers; see `CardFx`.
 const CARD_MARKS: u32 = 16;
@@ -79,7 +79,7 @@ pub fn card_layers(rarity: Rarity) -> (&'static [CardFx], &'static [CardFx]) {
     }
 }
 
-/// An effect slot for one layer of a card. `art` is the flavour's place in `FLAVOURS`, and
+/// An effect slot for one layer of a card. `art` is the flavour's place in `flavours()`, and
 /// `seed` keeps cards of the same flavour from moving in step.
 pub fn card_fx(part: CardFx, art: usize, rarity: Rarity, seed: u16, reduced: bool) -> El {
     rune::effect(part.mark()).effect_data([
@@ -114,7 +114,7 @@ fn frame(rarity: Rarity, k: f32) -> Fx {
 fn card_layer(mark: u32, data: [f32; 4], shape: Shape, time: f32) -> Option<FxLayer> {
     let part = CardFx::from_mark(mark)?;
     let k = shape.rect.w / CARD_WIDTH;
-    let [base, main, high, second] = FLAVOURS.get(data[0] as usize)?.palette;
+    let [base, main, high, second] = flavours().get(data[0] as usize)?.palette;
     let rarity = *Rarity::ALL.get(data[1] as usize)?;
     let seed = data[2] as u32;
     let fx = match part {
@@ -374,7 +374,7 @@ impl Effects {
         let key = f.device_key();
         let opened = f.rt.state.tab == crate::Tab::Monster;
         let shown = cards_shown(f);
-        let wanted = shown || opened || f.rt.state.monster.used_before;
+        let wanted = shown || opened || f.rt.state.monster_on();
         if wanted && self.warmed_for != Some(key) {
             self.warmed_for = Some(key);
             self.warming = None;
@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn every_card_layer_resolves_for_every_flavour_and_rarity() {
         let shape = Shape::rounded(0.0, 0.0, 150.0, 210.0, 11.0);
-        for flavour in 0..FLAVOURS.len() {
+        for flavour in 0..flavours().len() {
             for rarity in Rarity::ALL {
                 for part in CardFx::ALL {
                     let data = [flavour as f32, rarity.index() as f32, 65535.0, 0.0];

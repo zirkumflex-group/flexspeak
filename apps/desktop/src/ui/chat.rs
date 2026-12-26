@@ -426,6 +426,8 @@ struct Lines<'a> {
     me: &'a str,
     /// A file's line draws as its card with these; samples, without them, draw it as text.
     previews: Option<&'a Previews>,
+    /// Somebody's opened card draws as one, with the Monster page on, and else as its words.
+    cards: bool,
     /// A search found them, and each offers to show it where it was said.
     found: bool,
 }
@@ -496,7 +498,7 @@ fn line(
         .children((!on).then_some(meta))
         .child(
             match (
-                crate::monster::Unboxed::parse(&entry.text),
+                crate::monster::Unboxed::parse(&entry.text).filter(|_| lines.cards),
                 lines.previews.zip(Shared::parse(&entry.text)),
             ) {
                 (Some(unboxed), _) => super::monster::unboxed_card(t, &unboxed),
@@ -2653,6 +2655,7 @@ fn panel(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, (wide, tall): (f32, f
                 here: chat.here,
                 me: &chat.me,
                 previews: Some(&s.previews),
+                cards: s.monster_on(),
                 found: finding,
             };
             // A line names the day wherever the day changes, and above the first line when the
@@ -3483,6 +3486,7 @@ fn sample(t: &Theme, k: &Kit, layout: Layout, tab_bar: TabBar) -> El {
         here: 0,
         me: "",
         previews: None,
+        cards: true,
         found: false,
     };
     let lines = entries

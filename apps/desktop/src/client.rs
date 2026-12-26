@@ -337,6 +337,8 @@ pub struct Member {
     /// Sorted server group ids.
     pub server_groups: Vec<u64>,
     pub channel_group: u64,
+    /// What they have where they are. TeamSpeak lists the people in a channel by it.
+    pub talk_power: i32,
     /// A server query login rather than a person: `serveradmin`, or a bot on the query port.
     pub system: bool,
 }
@@ -642,6 +644,13 @@ impl Snapshot {
         self.current
             .as_ref()
             .map_or(&[], |channel| &channel.members)
+    }
+
+    /// Puts the people in every channel back in the order they arrive in, after `lyl` sorted them.
+    pub fn by_name(&mut self) {
+        for channel in self.channels.iter_mut().chain(&mut self.current) {
+            by_name(&mut channel.members);
+        }
     }
 }
 
@@ -1681,6 +1690,11 @@ fn about_system_client(state: &tsclientlib::data::Connection, change: &BookEvent
     }
 }
 
+/// The order of the people in a channel: you first, then by name.
+fn by_name(members: &mut [Member]) {
+    members.sort_by_cached_key(|member| (!member.is_self, member.name.to_lowercase(), member.id));
+}
+
 /// The tree as the window shows it; with `hide_system`, server query logins are left out.
 fn snapshot(connection: &Connection, hide_system: bool, full: &FullChannels) -> Result<Snapshot> {
     Ok(tree(connection.get_state()?, hide_system, full))
@@ -1724,12 +1738,12 @@ fn tree(state: &tsclientlib::data::Connection, hide_system: bool, full: &FullCha
             can_ban: hint(ClientPermissionHint::BAN),
             server_groups,
             channel_group: client.channel_group.0,
+            talk_power: client.talk_power,
             system,
         });
     }
     for clients in members.values_mut() {
-        clients
-            .sort_by_cached_key(|client| (!client.is_self, client.name.to_lowercase(), client.id));
+        by_name(clients);
     }
     let channels = order_channels(
         state

@@ -81,6 +81,13 @@ pub struct Settings {
     /// somebody also mutes them, which is in `user_audio`.
     #[serde(skip_serializing_if = "crate::contacts::Settings::is_default")]
     pub contacts: crate::contacts::Settings,
+    /// Settings > Extras: the switches somebody touched.
+    #[serde(skip_serializing_if = "crate::extras::Chosen::is_default")]
+    pub extras: crate::extras::Chosen,
+    /// Whether the account had cans when it was last looked at: the Monster page is on for those
+    /// who use it and never chose. It stays here, as every computer finds it out by itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monster_used: Option<bool>,
     /// Whether the app plays its short event sounds at all.
     #[serde(skip_serializing_if = "is_true")]
     pub sound_cues: bool,
@@ -794,6 +801,12 @@ pub struct Synced {
         deserialize_with = "lenient",
         skip_serializing_if = "Option::is_none"
     )]
+    pub extras: Option<crate::extras::Chosen>,
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub stream_volumes: Option<BTreeMap<String, u16>>,
     #[serde(
         default,
@@ -889,6 +902,7 @@ impl Synced {
             share_after_update: Some(settings.share_after_update),
             user_audio: Some(settings.user_audio.clone()),
             contacts: Some(settings.contacts.clone()),
+            extras: Some(settings.extras),
             stream_volumes: Some(settings.stream_volumes.clone()),
             stream_muted: Some(settings.stream_muted.clone()),
             caffeine: Some(settings.caffeine),
@@ -1065,6 +1079,18 @@ impl Synced {
         if let Some(contacts) = self.contacts {
             settings.contacts = contacts;
         }
+        if let Some(extras) = self.extras {
+            settings.extras.take(extras);
+            // Whispering switched on elsewhere: a shortcut given away here meanwhile stays given.
+            if settings
+                .keybinds
+                .parse_with(&settings.whisper_in_use())
+                .is_err()
+            {
+                settings.whisper =
+                    crate::extras::without_taken_keys(&settings.whisper, &settings.keybinds);
+            }
+        }
         if let Some(volumes) = self.stream_volumes {
             settings.stream_volumes = volumes;
         }
@@ -1122,6 +1148,8 @@ impl Default for Settings {
             stream_muted: BTreeSet::new(),
             auto_watch: BTreeSet::new(),
             contacts: crate::contacts::Settings::default(),
+            extras: crate::extras::Chosen::default(),
+            monster_used: None,
             sound_cues: true,
             hide_system_clients: true,
             sounds: crate::sounds::Settings::default(),
@@ -1193,7 +1221,7 @@ impl Settings {
         if self.playback_volume_percent > 100 {
             bail!("Playback volume must be between 0 and 100.");
         }
-        self.keybinds.parse_with(&self.whisper)?;
+        self.keybinds.parse_with(&self.whisper_in_use())?;
         self.transmission.validate()?;
         Ok(())
     }

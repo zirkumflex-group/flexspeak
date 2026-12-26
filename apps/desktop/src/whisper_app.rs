@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::extras::Extra;
 use crate::ts3_import::Found;
 use crate::whisper::{self, Entry, Going, Group, GroupKind, Key, List, Scope, Target, Whom};
 use crate::{App, Task, client, file_words, hub, settings, shortcuts};
@@ -569,21 +570,30 @@ impl App {
     /// Applies new whisper settings, their keys, and saves them. False when they can't apply.
     pub(crate) fn save_whisper(&mut self, next: whisper::Settings) -> bool {
         let keys = self.keybinds.clone();
-        let applied = keys.parse_with(&next).and_then(|_| {
+        let used = self.extras.whisper_in_use(&next).into_owned();
+        let applied = keys.parse_with(&used).and_then(|_| {
             if self.key_capture.is_some() {
                 return Ok(());
             }
-            self.configure_shortcuts(&keys, &next)
+            self.configure_shortcuts(&keys, &used)
         });
         if let Err(error) = applied {
             self.shortcuts_refused(&error);
             return false;
         }
         self.whisper_shared.configure(&next);
+        // It stays on without a list too, now that there was one.
+        if self.extra_on(Extra::Whisper) {
+            self.extras.whisper = Some(true);
+        }
+        let extras = self.extras;
         let before = std::mem::replace(&mut self.whisper, next.clone());
         self.whisper_follows(&before);
         self.save_preference(
-            |saved| saved.whisper = next,
+            |saved| {
+                saved.whisper = next;
+                saved.extras = extras;
+            },
             "The whisper settings apply for now but were not saved",
         );
         true

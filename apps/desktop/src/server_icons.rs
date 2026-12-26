@@ -25,6 +25,7 @@ const LOGO: f32 = 0.86;
 const DARK: Rgba<u8> = Rgba([32, 34, 42, 255]);
 const LIGHT: Rgba<u8> = Rgba([244, 245, 248, 255]);
 
+const LYL: &str = "lyl.gg";
 /// The servers Flexspeak brings a picture for, by the domain their address is in.
 /// Zirkumflex's is its brand's tile, LYL's the mark on lyl.gg.
 const KNOWN: [(&str, &[u8]); 2] = [
@@ -32,7 +33,7 @@ const KNOWN: [(&str, &[u8]); 2] = [
         "zirkumflex.io",
         include_bytes!("../assets/servers/zirkumflex.png"),
     ),
-    ("lyl.gg", include_bytes!("../assets/servers/lyl.png")),
+    (LYL, include_bytes!("../assets/servers/lyl.png")),
 ];
 
 /// A picture made ready in Edit Server, and not saved yet.
@@ -121,6 +122,11 @@ fn plain(icon: &str) -> bool {
 }
 
 /// The domain and picture Flexspeak has for an address, whatever its port or subdomain.
+/// Whether this is the address of LiveYourLife's server, which `lyl` knows more about.
+pub fn is_lyl(address: &str) -> bool {
+    known(address).is_some_and(|(domain, _)| domain == LYL)
+}
+
 fn known(address: &str) -> Option<(&'static str, &'static [u8])> {
     let host = address.trim().split(':').next()?.trim_end_matches('.');
     let host = host.to_ascii_lowercase();

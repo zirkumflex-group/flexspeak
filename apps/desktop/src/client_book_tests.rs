@@ -277,6 +277,21 @@ fn the_tree_says_who_is_away_and_what_a_channel_says_of_itself() {
 }
 
 #[test]
+fn people_are_listed_by_name_with_the_talk_power_they_have_now() {
+    let mut server = Server::new();
+    server.says("notifyclientupdated clid=3 client_talk_power=75");
+    let listed = |server: &Server| -> Vec<(String, i32)> {
+        let members = server.channel(1, &FullChannels::default()).members;
+        let one = |member: Member| (member.name, member.talk_power);
+        members.into_iter().map(one).collect()
+    };
+    let people = |theo| [("Jan".into(), 0), ("Mara".into(), 0), ("Theo".into(), theo)];
+    assert_eq!(listed(&server), people(75));
+    server.says("notifyclientupdated clid=3 client_talk_power=-1");
+    assert_eq!(listed(&server), people(-1));
+}
+
+#[test]
 fn a_full_channel_is_closed_only_once_it_turned_you_away() {
     let mut server = Server::new();
     server.says(

@@ -19,6 +19,7 @@ mod contacts;
 mod contacts_app;
 mod devices_app;
 mod diagnostics;
+mod extras;
 mod file_words;
 mod folder_zip;
 mod hub;
@@ -65,6 +66,7 @@ mod streaming;
 mod system_appearance;
 mod teamspeak_app;
 mod themes;
+mod trackers;
 mod transmission;
 mod tray;
 mod ts3_import;
@@ -259,6 +261,9 @@ struct App {
     unheard: bool,
     keybinds: shortcuts::Keybinds,
     keybind_draft: shortcuts::Keybinds,
+    /// Settings > Extras: the switches somebody touched, and whether the account has cans.
+    extras: extras::Chosen,
+    monster_used: Option<bool>,
     /// Settings > Whisper as saved; changes apply and save straight away.
     whisper: whisper::Settings,
     /// What the servers and the audio thread read about whispering without a message.
@@ -641,6 +646,8 @@ struct ServerSession {
     subscribe_all: Arc<AtomicBool>,
     /// Who people are by their roles, on a server Flexspeak knows.
     role_icons: role_icons::RoleIcons,
+    /// What Flexspeak knows about LiveYourLife isn't shown (`extras::Extra::Lyl`).
+    lyl_off: bool,
     /// What the server called itself last time, until it says so again.
     known_as: String,
     /// Members picked with ⌘/Ctrl-click, to move several at once.
@@ -931,6 +938,7 @@ impl ServerSession {
             closed_sections: HashSet::new(),
             subscribe_all: Arc::new(AtomicBool::new(true)),
             role_icons: role_icons::RoleIcons::default(),
+            lyl_off: false,
             known_as: String::new(),
             selected_members: BTreeSet::new(),
             poke: None,
@@ -1022,7 +1030,7 @@ impl ServerSession {
     fn lay_out(&self, set: ui::sections::Set, everyone: bool) -> ui::sections::Tree {
         let channels = &self.state.channels;
         let current = self.state.current.as_ref().map(|channel| channel.id);
-        if lyl::is(&self.state) {
+        if self.as_lyl() {
             let standing = self.role_icons.standing;
             return ui::lyl::tree(channels, current, set, everyone, standing);
         }
@@ -1734,6 +1742,7 @@ enum SettingsPage {
     Appearance,
     Chat,
     Streaming,
+    Extras,
     Microphone,
     Sound,
     Shortcuts,
@@ -1746,12 +1755,13 @@ enum SettingsPage {
 }
 
 impl SettingsPage {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Servers,
         Self::Friends,
         Self::Appearance,
         Self::Chat,
         Self::Streaming,
+        Self::Extras,
         Self::Microphone,
         Self::Sound,
         Self::Shortcuts,
@@ -1770,6 +1780,7 @@ impl SettingsPage {
             Self::Appearance => "Appearance",
             Self::Chat => "Chat",
             Self::Streaming => "Streaming",
+            Self::Extras => "Extras",
             Self::Microphone => "Microphone",
             Self::Sound => "Sound",
             Self::Shortcuts => "Shortcuts",
@@ -2868,7 +2879,7 @@ enum Message {
     OpenSettings(SettingsPage),
     /// Asks before adding a can of this flavour; `None` closes the question.
     MonsterConfirm(Option<usize>),
-    /// Records a can of this flavour, by its place in `FLAVOURS`, drunk just now.
+    /// Records a can of this flavour, by its place in `flavours()`, drunk just now.
     MonsterAdd(usize),
     MonsterSearch(String),
     /// Looks through the flavours on the Flavours tab.
@@ -2894,6 +2905,10 @@ enum Message {
     MonsterHidden(bool),
     /// Once at launch: read your cans, so your caffeine is known before the page opens.
     MonsterWarm,
+    /// Settings > Extras: a switch.
+    Extra(extras::Extra, bool),
+    /// The button beside it: to its settings, or its page.
+    ExtraOpen(extras::Extra),
     /// The gear on the caffeine chart: unfold or fold its switches.
     CaffeineOptionsOpen(bool),
     /// A switch or the level under the caffeine chart.
@@ -3212,7 +3227,7 @@ impl App {
         let _ = shortcuts.set_ptt_used(app.transmission.mode == transmission::Mode::PushToTalk);
         if app.onboarding.is_none() {
             app.shortcut_error = shortcuts
-                .configure(&app.keybinds, &app.whisper)
+                .configure(&app.keybinds, &app.whisper_in_use())
                 .err()
                 .map(|error| format!("{error:#}"));
             if shortcuts::supported()
@@ -3274,7 +3289,7 @@ impl App {
         app.permissions.refresh();
         app.shortcuts = Some(shortcuts);
         if app.shortcut_error.is_none() {
-            let (keys, whisper) = (app.keybinds.clone(), app.whisper.clone());
+            let (keys, whisper) = (app.keybinds.clone(), app.whisper_in_use());
             app.report_taken_shortcuts(&keys, &whisper);
         }
         ui::forward_shortcuts(app.handle.clone(), events);
@@ -3307,6 +3322,8 @@ impl App {
             unheard: false,
             keybinds: shortcuts::Keybinds::default(),
             keybind_draft: shortcuts::Keybinds::default(),
+            extras: extras::Chosen::default(),
+            monster_used: None,
             whisper: whisper::Settings::default(),
             whisper_shared: Arc::default(),
             whisper_editor: None,
@@ -5843,6 +5860,7 @@ impl App {
                     streams_adjusted = saved.stream_volumes.len(),
                     streams_muted = saved.stream_muted.len(),
                     auto_watch = saved.auto_watch.len(),
+                    extras = ?saved.extras,
                     contacts_on = saved.contacts.on,
                     contacts = saved.contacts.people.len(),
                     sound_cues = saved.sound_cues,
@@ -5879,6 +5897,10 @@ impl App {
         // Tests give it one of their own: Windows can't delete a folder with an open database.
         if !ui::tooling() && !cfg!(test) {
             self.recap.open(&path, recap_app::build());
+        }
+        // Tests go by the list the app was built with.
+        if !ui::tooling() && !cfg!(test) {
+            monster::list::read_kept(&path);
         }
         self.settings_path = Some(path);
         if forget_session {
@@ -5942,7 +5964,7 @@ impl App {
     /// already shown.
     fn give_back_shortcuts(&mut self) -> bool {
         let keys = self.keys_in_use();
-        let whisper = self.whisper.clone();
+        let whisper = self.whisper_in_use();
         let result = self.configure_shortcuts(&keys, &whisper);
         if let Err(error) = &result {
             self.alerts.raise(Source::Shortcuts, format!("{error:#}"));
@@ -6697,6 +6719,8 @@ impl App {
         self.whisper_shared.configure(&saved.whisper);
         let before = std::mem::replace(&mut self.whisper, saved.whisper);
         self.whisper_follows(&before);
+        self.extras = saved.extras;
+        self.monster_used = saved.monster_used;
         self.log_pane = saved.log_pane;
         self.chat_height = saved.chat_height;
         self.updater.auto_download = saved.auto_download_updates;
@@ -6742,6 +6766,7 @@ impl App {
             )
         });
         self.watch_caffeine();
+        self.extras_changed();
         self.share_defaults = if saved.share.quality.validate().is_ok() {
             saved.share.upgraded()
         } else {
@@ -6806,6 +6831,8 @@ impl App {
             stream_muted: self.stream_muted.clone(),
             auto_watch: self.auto_watch.clone(),
             contacts: self.contacts.clone(),
+            extras: self.extras,
+            monster_used: self.monster_used,
             sound_cues: self.sound_cues,
             hide_system_clients: self.hide_system_clients.load(Ordering::Relaxed),
             even_out_voices: self.even_out_voices,
@@ -7270,6 +7297,19 @@ impl App {
             Effect::Cans => Task::perform(async move { server.cans().await }, move |result| {
                 answer(Answer::Cans(result))
             }),
+            Effect::Flavours => {
+                let settings = self.settings_path.clone();
+                Task::perform(
+                    async move {
+                        let flavours = server.items(monster::api::tracker::Tracker::Monster).await;
+                        if let (Some(settings), Ok(flavours)) = (&settings, &flavours) {
+                            monster::list::keep(settings, flavours);
+                        }
+                        flavours
+                    },
+                    move |result| answer(Answer::Flavours(result)),
+                )
+            }
             Effect::Add(can) => {
                 Task::perform(async move { server.add_can(&can).await }, move |result| {
                     answer(Answer::Added(result))
@@ -7455,6 +7495,7 @@ impl App {
         // Joined with the account's are what setup has changed here, which Cancel takes back.
         let theirs = self.settings_sync.in_step_with(&next);
         const FAILED: &str = "Settings from your account were not saved";
+        let whisper = self.whisper_in_use();
         match self.write_settings(&next, FAILED) {
             Ok(()) => {
                 self.go_by(next.clone(), |before| {
@@ -7464,6 +7505,11 @@ impl App {
                         *before = both;
                     }
                 });
+                // Whispering was switched on or off elsewhere, and its shortcuts with it. One
+                // being recorded gives them back as it ends.
+                if self.whisper_in_use() != whisper && self.key_capture.is_none() {
+                    self.give_back_shortcuts();
+                }
                 self.settings_handed_over();
             }
             Err(error) => {
@@ -7851,7 +7897,7 @@ impl App {
                 .raise(Source::SettingsSave, format!("{error:#}"));
             return false;
         }
-        if let Err(error) = self.configure_shortcuts(&saved.keybinds, &saved.whisper) {
+        if let Err(error) = self.configure_shortcuts(&saved.keybinds, &saved.whisper_in_use()) {
             self.alerts.raise(Source::Shortcuts, format!("{error:#}"));
             return false;
         }
@@ -7887,7 +7933,7 @@ impl App {
     /// Applies the shortcuts as recorded and stores only them.
     fn save_keybinds(&mut self) {
         let keys = self.keybind_draft.trimmed();
-        let whisper = self.whisper.clone();
+        let whisper = self.whisper_in_use();
         if let Err(error) = keys
             .parse_with(&whisper)
             .and_then(|_| self.configure_shortcuts(&keys, &whisper))
@@ -7960,7 +8006,7 @@ impl App {
             Ok(false) => {}
             Ok(true) => {
                 let keys = self.keys_in_use();
-                self.report_taken_shortcuts(&keys, &self.whisper.clone());
+                self.report_taken_shortcuts(&keys, &self.whisper_in_use());
             }
             Err(error) => self.alerts.raise(Source::Shortcuts, format!("{error:#}")),
         }
@@ -8141,6 +8187,7 @@ impl App {
                 session.session = Some(sender);
                 session.known_as = known_as.unwrap_or_default();
                 session.subscribe_all = subscribe_all;
+                session.lyl_off = !self.extra_on(extras::Extra::Lyl);
                 session.nickname = nickname;
                 session.identity = key;
                 session.controls_pending = !loopback;
@@ -8365,7 +8412,7 @@ impl App {
                     return Task::none();
                 }
                 let next = self.keybind_draft.with(binding, shortcut);
-                if let Err(error) = next.parse_with(&self.whisper) {
+                if let Err(error) = next.parse_with(&self.extras.whisper_in_use(&self.whisper)) {
                     capture.refuse(format!("{error:#}"));
                     return Task::none();
                 }
@@ -8401,6 +8448,12 @@ impl App {
                 if self.onboarding.is_some() {
                     return Task::none();
                 }
+                // An update can come back to the page after it was switched off elsewhere.
+                let tab = if tab == Tab::Monster && !self.monster_on() {
+                    Tab::Home
+                } else {
+                    tab
+                };
                 if tab != Tab::Statistics && self.server().expanded_client.is_some() {
                     self.select_client(None);
                 }
@@ -8525,6 +8578,7 @@ impl App {
             Message::MonsterAnswer(answer) => {
                 let naming = matches!(self.monster.gate, Some(monster::Gate::Name { .. }));
                 let effects = self.monster.answer(answer);
+                self.note_monster_use();
                 if !naming {
                     self.offer_username();
                 }
@@ -8547,6 +8601,8 @@ impl App {
                 let effects = self.monster.hide(hidden);
                 return self.monster_effects(effects);
             }
+            Message::Extra(extra, on) => return self.switch_extra(extra, on),
+            Message::ExtraOpen(extra) => return self.open_extra(extra),
             Message::MonsterWarm => {
                 if self.onboarding.is_some() {
                     return Task::none();
@@ -9503,7 +9559,7 @@ impl App {
                         .as_mut()
                         .is_some_and(shortcuts::Shortcuts::retry)
                 {
-                    let (keys, whisper) = (self.keybinds.clone(), self.whisper.clone());
+                    let (keys, whisper) = (self.keybinds.clone(), self.whisper_in_use());
                     self.report_taken_shortcuts(&keys, &whisper);
                 }
                 self.refresh_visible_permissions();
@@ -10652,12 +10708,13 @@ impl App {
         Task::none()
     }
 
-    /// Reads who is who on a server Flexspeak knows, and gets the pictures of the roles that
-    /// aren't here yet: from the disk, else from the server.
+    /// Reads who is who on a server Flexspeak knows, lists them by rank, and gets the pictures of
+    /// the roles that aren't here yet: from the disk, else from the server.
     fn role_icons_due(&mut self, id: hub::SessionId) -> Option<Task> {
         let folder = self.settings_path.clone();
         let session = self.session_mut(id)?;
-        let due = session.role_icons.read(&session.state);
+        let as_lyl = session.as_lyl();
+        let due = session.role_icons.read(&mut session.state, as_lyl);
         if due.is_empty() {
             return None;
         }
@@ -11602,7 +11659,7 @@ impl App {
         if let Some(entry) = arrived {
             self.chat_arrived(id, entry);
         }
-        if let Some((client, own, card)) = unboxed {
+        if let Some((client, own, card)) = unboxed.filter(|_| self.monster_on()) {
             // A card opened is a can drunk: their level beside their name is out of date.
             if !own {
                 self.levels.stale(Instant::now());
@@ -11621,7 +11678,7 @@ impl App {
     /// else's from what the collection server told. `None` when the setting is off, nothing
     /// is known, or there is next to none.
     fn caffeine_beside(&self, member: &client::Member, now: i64) -> Option<f32> {
-        if !self.caffeine.beside_names {
+        if !self.caffeine.beside_names || !self.monster_on() {
             return None;
         }
         let level = if member.is_self {
@@ -11638,13 +11695,10 @@ impl App {
         let now = chrono::Utc::now().timestamp();
         let own = self.own_caffeine(now);
         let low = self.caffeine.low() as f32;
-        self.caffeine_low_at = self
-            .caffeine
-            .low_notice
-            .then(|| own.falls_below(low, now))
-            .flatten();
+        let watched = self.caffeine.low_notice && self.monster_on();
+        self.caffeine_low_at = watched.then(|| own.falls_below(low, now)).flatten();
         // A can just opened is still under it, and on its way back over.
-        if !self.caffeine.low_notice || self.caffeine_low_at.is_some() {
+        if !watched || self.caffeine_low_at.is_some() {
             self.caffeine_low = false;
         }
     }
@@ -11659,7 +11713,11 @@ impl App {
         {
             due.push(Message::CaffeineLow);
         }
-        if self.caffeine.beside_names && self.monster.online() && self.monster.session.is_some() {
+        if self.caffeine.beside_names
+            && self.monster_on()
+            && self.monster.online()
+            && self.monster.session.is_some()
+        {
             let members: Vec<&str> = self
                 .sessions
                 .iter()
@@ -12752,7 +12810,8 @@ impl App {
 
     /// Counts a message you haven't seen, and pops it up while the chat is hidden.
     fn chat_arrived(&mut self, id: hub::SessionId, entry: chat::Entry) {
-        if entry.own {
+        // With the Monster page off, a card somebody opened is only a line in the chat.
+        if entry.own || (!self.monster_on() && monster::Unboxed::parse(&entry.text).is_some()) {
             return;
         }
         let now = Instant::now();
@@ -16525,7 +16584,7 @@ mod tests {
     #[test]
     fn an_update_comes_back_to_the_page_you_were_on() {
         for tab in [Tab::Home, Tab::Statistics, Tab::Monster] {
-            let mut app = App::with_devices(audio::Devices::default(), None);
+            let mut app = monster_fan();
             app.tab = tab;
             let back = app.resume_snapshot();
             app.tab = Tab::Home;
@@ -18670,6 +18729,7 @@ mod tests {
             let link = app.toast_links.last().unwrap().clone();
             let _ = app.update(Message::OpenNotice(link));
         };
+        app.extras.monster = Some(true);
         app.caffeine_low = true;
         click(&mut app, notify::About::Caffeine);
         assert!(app.tab == Tab::Monster && !app.caffeine_low);
@@ -21496,6 +21556,13 @@ mod tests {
         assert!(commands.try_recv().is_err());
     }
 
+    /// The app of somebody with the Monster page on, which it isn't for new people.
+    fn monster_fan() -> App {
+        let mut app = App::with_devices(audio::Devices::default(), None);
+        app.extras.monster = Some(true);
+        app
+    }
+
     fn drank(app: &mut App, minutes_ago: i64) {
         let id = app.monster.cans.len() as i64 + 1;
         app.monster.cans.push(monster::Can {
@@ -21512,13 +21579,13 @@ mod tests {
     fn the_low_caffeine_notice_comes_once_on_the_way_down_and_never_at_launch() {
         let tick = |app: &mut App| app.caffeine_tick(Instant::now());
         // Launched already under the mark: nothing to say.
-        let mut app = App::with_devices(audio::Devices::default(), None);
+        let mut app = monster_fan();
         drank(&mut app, 6 * 60);
         assert_eq!(app.caffeine_low_at, None);
         assert!(tick(&mut app).is_empty() && !app.caffeine_low);
 
         // Above it, the fall is ahead, and nothing shows before its time.
-        let mut app = App::with_devices(audio::Devices::default(), None);
+        let mut app = monster_fan();
         drank(&mut app, 60);
         let now = chrono::Utc::now().timestamp();
         assert!(app.caffeine_low_at.is_some_and(|at| at > now + 3600));
@@ -21528,7 +21595,7 @@ mod tests {
         assert!(!app.caffeine_low && app.caffeine_low_at.is_some());
 
         // Its time has come: the notice, and a system one while the window is behind others.
-        let mut app = App::with_devices(audio::Devices::default(), None);
+        let mut app = monster_fan();
         app.window_focused = false;
         drank(&mut app, 6 * 60);
         app.caffeine_low_at = Some(now - 1);
@@ -21561,7 +21628,7 @@ mod tests {
 
     #[test]
     fn caffeine_beside_a_name_is_yours_from_your_cans_and_theirs_from_the_server() {
-        let mut app = App::with_devices(audio::Devices::default(), None);
+        let mut app = monster_fan();
         let now = chrono::Utc::now().timestamp();
         let member = |uid: &str, is_self| client::Member {
             uid: uid.into(),
@@ -21971,7 +22038,7 @@ mod tests {
         // It had arrived all the same.
         let can = monster::api::Can {
             id: 9,
-            flavour: monster::FLAVOURS[0].id.into(),
+            flavour: monster::flavours()[0].id.into(),
             at: chrono::Utc::now().timestamp(),
             rarity: monster::Rarity::Rare,
             seed: 5,
@@ -22057,6 +22124,7 @@ mod tests {
     #[test]
     fn a_card_line_lights_its_writer_until_it_is_over() {
         let (mut app, _commands) = session_fixture();
+        app.extras.monster = Some(true);
         let id = app.active.unwrap();
         let card = monster::Unboxed {
             rarity: monster::Rarity::Legendary,
@@ -23214,6 +23282,8 @@ mod settings_file_tests;
 #[cfg(test)]
 mod sharing_tests;
 
+#[cfg(test)]
+mod extras_tests;
 #[cfg(test)]
 mod shortcut_tests;
 

@@ -17,7 +17,7 @@ use super::figures::share_bar;
 use super::stage;
 use super::words::cans as cans_text;
 use super::{Look, Page, chip, set};
-use crate::monster::{self, CARDS, Can, Rarity, Section, facts};
+use crate::monster::{self, Can, Rarity, Section, facts};
 use crate::{App, Message};
 
 /// What the cards are sorted by.
@@ -115,6 +115,7 @@ pub fn collection(
 ) -> El {
     let page = &s.ui.monster;
     let cards = monster::standing(cans).cards;
+    let all = monster::cards();
     let head = row()
         .w_full()
         .gap(16.0)
@@ -127,10 +128,10 @@ pub fn collection(
                 .gap(10.0)
                 .center_y()
                 .help(format!(
-                    "Each flavour comes in five rarities, which makes {CARDS} different cards"
+                    "Each flavour comes in five rarities, which makes {all} different cards"
                 ))
-                .child(share_bar(t, cards as f32 / CARDS as f32, t.accent).w(120.0))
-                .child(muted(t, format!("{cards} of {CARDS} different cards"))),
+                .child(share_bar(t, cards as f32 / all as f32, t.accent).w(120.0))
+                .child(muted(t, format!("{cards} of {all} different cards"))),
         )
         .children(luck(t, cans));
     let section = col()

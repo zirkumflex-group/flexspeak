@@ -437,7 +437,7 @@ fn account(s: &App, t: &Theme, k: &Kit) -> El {
     let about = s.monster.session.is_none().then(|| {
         super::widgets::body(
             t,
-            "It keeps your settings and caffeine tracking on every computer you use.",
+            "It keeps your settings, and what you track, on every computer you use.",
         )
     });
     let sign_in =

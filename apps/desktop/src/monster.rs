@@ -17,15 +17,13 @@ use std::{
 
 use crate::file_words;
 use anyhow::{Context, Result, bail};
-use chrono::{Duration, NaiveDate};
+use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 pub use flexspeak_api as api;
-pub use flexspeak_api::monster::{
-    CARDS, FLAVOURS, Flavour, Ranking, Rarity, Standing, draw, flavour_by_id, flavour_or_other,
-    from_hash,
-};
+pub use flexspeak_api::monster::{Flavour, OTHER, Ranking, Rarity, Standing, draw, from_hash};
+pub use list::{cards, flavour_by_id, flavour_index, flavour_or_other, flavours, offered};
 #[allow(unused_imports)] // The iPhone app has only its own identity.
 pub use online::TEAMSPEAK_SOURCE;
 pub use online::{Action, Answer, Effect, OWN_SOURCE, Visit, built_in_server};
@@ -35,8 +33,12 @@ pub use online::{Action, Answer, Effect, OWN_SOURCE, Visit, built_in_server};
 pub mod clues;
 #[path = "monster/facts.rs"]
 pub mod facts;
+#[path = "monster/list.rs"]
+pub mod list;
 #[path = "monster/online.rs"]
 mod online;
+
+use crate::trackers::{habit, level::Substance};
 
 /// How many more cards the collection shows at a time. Every card is several shader layers.
 pub const PAGE: usize = 48;
@@ -73,7 +75,7 @@ pub const CAFFEINE_LOW_STEP: u32 = 10;
 pub const CAFFEINE_TRACE_MG: f32 = 1.0;
 
 /// The flavours on most shelves, which the Add panel offers before a search or Show All. Ids
-/// from `FLAVOURS`; the catch-all is among them so there's always something to tap.
+/// from `flavours()`; the catch-all is among them so there's always something to tap.
 const COMMON: &[&str] = &[
     "original",
     "zero-sugar",
@@ -118,10 +120,10 @@ pub fn nutrition(flavour: &Flavour) -> (u32, u32) {
     }
 }
 
-/// Whether the flavour at this place in `FLAVOURS` is one of the common ones.
+/// Whether the flavour at this place in `flavours()` is one of the common ones.
 #[allow(dead_code, reason = "the iPhone app folds the others away by it")]
 pub fn common(index: usize) -> bool {
-    FLAVOURS
+    flavours()
         .get(index)
         .is_some_and(|flavour| COMMON.contains(&flavour.id))
 }
@@ -132,28 +134,6 @@ pub fn caffeine_half_life_hours(weight_kg: Option<u32>) -> f64 {
         kg.clamp(*CAFFEINE_WEIGHT_RANGE.start(), *CAFFEINE_WEIGHT_RANGE.end())
     });
     f64::from(CAFFEINE_HALF_LIFE_HOURS) * (f64::from(kg) / f64::from(CAFFEINE_WEIGHT_KG)).powf(0.25)
-}
-
-/// The caffeine one can leaves in the blood `seconds` after it was opened, in mg, clearing
-/// at `leaving` a second. It reaches the gut at a steady rate while the can is drunk, the
-/// gut passes it on at `CAFFEINE_ABSORBED_PER_HOUR`, and the body clears it by half-life all
-/// the while: the level tops out near an hour after the first sip, at about 85% of the can.
-fn caffeine_from_can(seconds: f64, leaving: f64) -> f64 {
-    if seconds <= 0.0 {
-        return 0.0;
-    }
-    let absorbing = CAFFEINE_ABSORBED_PER_HOUR / 3600.0;
-    let drinking = f64::from(DRINKING_MINUTES) * 60.0;
-    let rate = f64::from(CAFFEINE_MG_PER_CAN) / drinking;
-    // In the gut and in the blood at the last sip, or now if the can isn't empty yet.
-    let drunk_for = seconds.min(drinking);
-    let (gone, taken) = ((-leaving * drunk_for).exp(), (-absorbing * drunk_for).exp());
-    let gut = rate / absorbing * (1.0 - taken);
-    let blood = rate * ((1.0 - gone) / leaving - (taken - gone) / (leaving - absorbing));
-    // From there the gut only empties, into blood that only clears.
-    let since = seconds - drunk_for;
-    let (gone, taken) = ((-leaving * since).exp(), (-absorbing * since).exp());
-    blood * gone + gut * absorbing / (absorbing - leaving) * (gone - taken)
 }
 
 /// The caffeine in someone's body over time, estimated from when their cans were added.
@@ -208,62 +188,25 @@ impl Caffeine {
     }
 
     /// When the level next falls under `mg`, looking on from `from`; `None` if it is under it
-    /// and stays there. A can still being drunk or taken up is on its way up, so the fall is
-    /// looked for on the far side of the top the cans so far lead to.
+    /// and stays there. A can still on its way up counts from its top.
     pub fn falls_below(&self, mg: f32, from: i64) -> Option<i64> {
-        if mg <= 0.0 {
-            return None;
-        }
-        let mg = f64::from(mg);
-        let emptied = self
-            .opened
-            .iter()
-            .map(|opened| opened + i64::from(DRINKING_MINUTES) * 60)
-            .max()?;
-        // Once the last can is empty the level has one top and falls from it for good. The
-        // gut is as good as empty four hours on, so the top is within them.
-        let (mut low, mut high) = (emptied, emptied + 4 * 3600);
-        while high - low > 2 {
-            let (a, b) = (low + (high - low) / 3, high - (high - low) / 3);
-            if self.level(a) < self.level(b) {
-                low = a;
-            } else {
-                high = b;
-            }
-        }
-        let top = (low..=high).max_by(|a, b| self.level(*a).total_cmp(&self.level(*b)))?;
-        let start = from.max(top);
-        if self.level(start) < mg {
-            return None;
-        }
-        // The first second under it, between a moment over it and one under it.
-        let half_life = (self.half_life_hours() * 3600.0).ceil() as i64;
-        let (mut over, mut under) = (start, start + half_life);
-        while self.level(under) >= mg {
-            (over, under) = (under, under + half_life);
-        }
-        while under - over > 1 {
-            let middle = over + (under - over) / 2;
-            if self.level(middle) >= mg {
-                over = middle;
-            } else {
-                under = middle;
-            }
-        }
-        Some(under)
+        self.substance().falls_below(&self.opened, mg.into(), from)
     }
 
     /// Milligrams in the body at `at`, which may be ahead of now: no further cans are assumed.
     pub fn mg(&self, at: i64) -> f32 {
-        self.level(at) as f32
+        self.substance().level(&self.opened, at) as f32
     }
 
-    fn level(&self, at: i64) -> f64 {
-        let leaving = std::f64::consts::LN_2 / (self.half_life_hours() * 3600.0);
-        self.opened
-            .iter()
-            .map(|opened| caffeine_from_can((at - opened) as f64, leaving))
-            .sum()
+    /// Caffeine as it comes in a can and as this body handles it: the level tops out near an
+    /// hour after the first sip, at about 85% of the can.
+    fn substance(&self) -> Substance {
+        Substance {
+            mg: f64::from(CAFFEINE_MG_PER_CAN),
+            taken_over_minutes: DRINKING_MINUTES,
+            absorbed_per_hour: CAFFEINE_ABSORBED_PER_HOUR,
+            half_life_hours: self.half_life_hours(),
+        }
     }
 }
 
@@ -470,9 +413,9 @@ impl Can {
         }
     }
 
-    /// The flavour's place in `FLAVOURS`, which the shaders read.
+    /// The flavour's place in `flavours()`, which the shaders read.
     pub fn flavour_index(&self) -> usize {
-        flavour_by_id(&self.flavour).map_or(FLAVOURS.len() - 1, |(index, _)| index)
+        flavour_index(&self.flavour)
     }
 }
 
@@ -711,7 +654,7 @@ fn read_collection(connection: &Connection) -> Result<Vec<Can>> {
 /// with how often each was drunk. A search keeps only the flavours whose name, or one of their
 /// other names, holds it.
 pub fn favourites(cans: &[Can], query: &str) -> Vec<(usize, u32)> {
-    let mut counts = vec![(0u32, i64::MIN); FLAVOURS.len()];
+    let mut counts = vec![(0u32, i64::MIN); flavours().len()];
     for can in cans {
         let entry = &mut counts[can.flavour_index()];
         entry.0 += 1;
@@ -719,8 +662,8 @@ pub fn favourites(cans: &[Can], query: &str) -> Vec<(usize, u32)> {
     }
     let query = query.trim().to_lowercase();
     let words: Vec<&str> = query.split_whitespace().collect();
-    let mut order: Vec<usize> = (0..FLAVOURS.len())
-        .filter(|&index| FLAVOURS[index].matches(&words))
+    let mut order: Vec<usize> = (0..counts.len())
+        .filter(|&index| flavours()[index].matches(&words))
         .collect();
     // Stable, so flavours never drunk keep the order they're listed in.
     order.sort_by_key(|&index| std::cmp::Reverse(counts[index]));
@@ -737,7 +680,7 @@ pub enum Section {
     Overview,
     /// Every flavour, found or not.
     Flavours,
-    /// One flavour's page, by its place in `FLAVOURS`.
+    /// One flavour's page, by its place in `flavours()`.
     Flavour(usize),
     /// Everyone who shows on the leaderboard.
     Leaderboard,
@@ -886,7 +829,7 @@ pub struct Reveal {
     pub rarity: Rarity,
     /// It has been opened before and is only shown once more, so there is nothing to give away.
     pub again: bool,
-    /// Its flavour's place in `FLAVOURS`, and whether it was the first of its card.
+    /// Its flavour's place in `flavours()`, and whether it was the first of its card.
     pub flavour: usize,
     pub first: bool,
     pub beat: Beat,
@@ -1005,7 +948,8 @@ pub struct Tracker {
     /// Whether the session kept from the last launch was read yet.
     pub session_read: bool,
     /// Whether this computer kept a collection or a session from earlier: the page is then
-    /// likely to open, and its card shaders are built before it does.
+    /// likely to open, and its card shaders are built before it does. Until the account has said
+    /// more, it also decides whether the page is on (`crate::extras`).
     pub used_before: bool,
     /// The account signed in, as the server last described it.
     pub me: Option<api::Me>,
@@ -1093,6 +1037,11 @@ pub struct Tracker {
     db: Option<Connection>,
     /// The roll key; made in memory when there's no database, as in previews.
     key: Option<[u8; 32]>,
+    /// Monster is switched off: its cans aren't asked for. The account signed in here is used for
+    /// other things as well.
+    pub off: bool,
+    /// The server has said which flavours there are, in this run.
+    flavours_known: bool,
     /// The cans were asked for at launch, not by the page: a failure stays quiet, and the
     /// page asks again when it opens.
     warming: bool,
@@ -1152,7 +1101,7 @@ impl Tracker {
         if self.load_error.is_some() {
             return;
         }
-        let Some(flavour) = FLAVOURS.get(flavour) else {
+        let Some(flavour) = flavours().get(flavour) else {
             return;
         };
         let key = match self.key {
@@ -1418,20 +1367,22 @@ impl Board {
             .map(|(id, count)| (flavour_or_other(id), count))
             .collect();
         by_flavour.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(b.0.name)));
-        let (current_streak, longest_streak) = streaks(&days, today);
+        let runs = habit::runs(&days);
+        let days_of = |run: Option<habit::Run>| run.map_or(0, habit::Run::days);
         let total = cans.len() as u32;
         Self {
             total,
             flavours: seen.len() as u32,
-            current_streak,
-            longest_streak,
+            // As on a GitHub profile, a run that reached yesterday is still alive.
+            current_streak: days_of(habit::alive(&runs, today)),
+            longest_streak: days_of(habit::longest(&runs)),
             best_day: days.values().copied().max().unwrap_or(0),
-            past_year: facts::last_year(&days, today).values().sum(),
+            past_year: habit::last_year(&days, today).values().sum(),
             litres: total as f32 * LITRES_PER_CAN,
             caffeine_g: (total * CAFFEINE_MG_PER_CAN) as f32 / 1000.0,
             sugar_g,
             kcal,
-            longest_break: longest_break(&days, today),
+            longest_break: days_of(habit::longest_break(&runs, today)),
             days,
             by_flavour,
             by_rarity,
@@ -1439,42 +1390,10 @@ impl Board {
     }
 }
 
-/// The run still alive and the longest ever, in days. As on a GitHub profile, a run that
-/// reached yesterday is still alive: today isn't over.
-fn streaks(days: &BTreeMap<NaiveDate, u32>, today: NaiveDate) -> (u32, u32) {
-    let mut longest = 0;
-    let mut run = 0;
-    let mut last: Option<NaiveDate> = None;
-    for &day in days.keys() {
-        run = if last.is_some_and(|before| day - before == Duration::days(1)) {
-            run + 1
-        } else {
-            1
-        };
-        longest = longest.max(run);
-        last = Some(day);
-    }
-    let alive = last.is_some_and(|day| day == today || day == today - Duration::days(1));
-    (if alive { run } else { 0 }, longest)
-}
-
-/// The most days in a row without a can, from the first can on. The days since the last one
-/// count too, but not today, which isn't over.
-fn longest_break(days: &BTreeMap<NaiveDate, u32>, today: NaiveDate) -> u32 {
-    let between = |from: NaiveDate, to: NaiveDate| ((to - from).num_days() - 1).max(0) as u32;
-    let mut longest = 0;
-    let mut last: Option<NaiveDate> = None;
-    for &day in days.keys() {
-        if let Some(before) = last {
-            longest = longest.max(between(before, day));
-        }
-        last = Some(day);
-    }
-    last.map_or(0, |day| longest.max(between(day, today)))
-}
-
 #[cfg(test)]
 mod tests {
+    use chrono::Duration;
+
     use super::*;
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -1669,7 +1588,7 @@ mod tests {
         t.add(2, 100);
         t.add(2, 100);
         assert_eq!(t.cans.len(), 2);
-        assert_eq!(t.cans[0].flavour, FLAVOURS[2].id);
+        assert_eq!(t.cans[0].flavour, flavours()[2].id);
         assert_ne!(
             t.cans[0].id, t.cans[1].id,
             "two cans in one second are two cans"
@@ -1778,11 +1697,11 @@ mod tests {
         cans[3].flavour = "pacific-punch".into();
         let order: Vec<&str> = favourites(&cans, "")
             .iter()
-            .map(|(index, _)| FLAVOURS[*index].id)
+            .map(|(index, _)| flavours()[*index].id)
             .collect();
         assert_eq!(&order[..3], ["mango-loco", "pacific-punch", "ultra-white"]);
-        assert_eq!(order[3], FLAVOURS[0].id, "never drunk: as listed");
-        assert_eq!(order.len(), FLAVOURS.len());
+        assert_eq!(order[3], flavours()[0].id, "never drunk: as listed");
+        assert_eq!(order.len(), flavours().len());
         assert_eq!(favourites(&cans, "")[0].1, 2);
     }
 
@@ -1791,7 +1710,7 @@ mod tests {
         let names = |query| -> Vec<&str> {
             favourites(&[], query)
                 .iter()
-                .map(|(index, _)| FLAVOURS[*index].name)
+                .map(|(index, _)| flavours()[*index].name)
                 .collect()
         };
         assert_eq!(
@@ -1802,7 +1721,7 @@ mod tests {
         assert_eq!(names("full throttle"), ["Top Speed"], "by another name");
         assert_eq!(names("m-80"), ["Ripper"]);
         assert!(names("no such drink").is_empty());
-        assert_eq!(names("  ").len(), FLAVOURS.len());
+        assert_eq!(names("  ").len(), flavours().len());
     }
 
     #[test]
@@ -1811,9 +1730,9 @@ mod tests {
             assert!(flavour_by_id(id).is_some(), "{id}");
         }
         assert!(common(0), "Original");
-        assert!(common(FLAVOURS.len() - 1), "Another Flavour");
-        assert!(!common(FLAVOURS.len()));
-        assert!(COMMON.len() < FLAVOURS.len() / 4, "a short list");
+        assert!(common(flavours().len() - 1), "Another Flavour");
+        assert!(!common(flavours().len()));
+        assert!(COMMON.len() < flavours().len() / 4, "a short list");
     }
 
     #[test]
@@ -1837,7 +1756,7 @@ mod tests {
         // Nothing is lost on the way: what the body clears adds up to the can.
         let leaving = std::f64::consts::LN_2 / (5.0 * 3600.0);
         let cleared: f64 = (0..60 * hour)
-            .map(|second| caffeine_from_can(second as f64, leaving) * leaving)
+            .map(|second| f64::from(caffeine.mg(1000 + second)) * leaving)
             .sum();
         assert!((cleared - 160.0).abs() < 1.0, "{cleared}");
         // Well past the top the gut is empty and it is a plain half-life.
@@ -2009,13 +1928,13 @@ mod tests {
             seed: 0,
         };
         assert_eq!(can.flavour().id, "other");
-        assert_eq!(can.flavour_index(), FLAVOURS.len() - 1);
+        assert_eq!(can.flavour_index(), flavours().len() - 1);
     }
 
     #[test]
     fn every_flavour_has_a_unique_id() {
-        let ids: HashSet<_> = FLAVOURS.iter().map(|f| f.id).collect();
-        assert_eq!(ids.len(), FLAVOURS.len());
+        let ids: HashSet<_> = flavours().iter().map(|f| f.id).collect();
+        assert_eq!(ids.len(), flavours().len());
     }
 
     #[test]

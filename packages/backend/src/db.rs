@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use flexspeak_api::tracker::{Item, Tracker};
 use rusqlite::{Connection, OptionalExtension};
 
 /// The database's file name inside the data folder.
@@ -129,6 +130,16 @@ CREATE TABLE IF NOT EXISTS cans (
     UNIQUE (user_id, add_key)
 );
 
+-- What was added to a tracker's list since it was built in, or corrected on it (items.rs), as the
+-- JSON of flexspeak_api::tracker::Item.
+CREATE TABLE IF NOT EXISTS tracker_items (
+    tracker TEXT NOT NULL,
+    id TEXT NOT NULL,
+    item TEXT NOT NULL,
+    added_at INTEGER NOT NULL,
+    PRIMARY KEY (tracker, id)
+) WITHOUT ROWID;
+
 -- The account's settings as the app last saved them: JSON text the server never looks inside.
 CREATE TABLE IF NOT EXISTS settings (
     user_id INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
@@ -222,6 +233,15 @@ pub fn open(dir: &Path) -> Result<Connection, String> {
         Connection::open(&path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
     prepare(&conn).map_err(|e| format!("could not prepare {}: {e}", path.display()))?;
     Ok(conn)
+}
+
+/// Opens the database in `dir` for a command, which never makes one.
+pub fn existing(dir: &Path) -> Result<Connection, String> {
+    let source = path(dir)?;
+    if !source.is_file() {
+        return Err(format!("there is no database at {}", source.display()));
+    }
+    open(dir)
 }
 
 /// How long another program, such as a backup, may keep the server waiting.
@@ -346,24 +366,21 @@ pub fn backup(dir: &Path, dest: &Path) -> Result<(), String> {
 /// The problem reports received in the last `days`, oldest first, each as one line of JSON, for
 /// a server owner looking into them. Safe while the server is running.
 pub fn reports(dir: &Path, days: i64) -> Result<Vec<String>, String> {
-    let source = path(dir)?;
-    if !source.is_file() {
-        return Err(format!("there is no database at {}", source.display()));
-    }
     let since = crate::Clock::system().now() - days.saturating_mul(86_400);
-    crate::reports::list(&open(dir)?, since).map_err(|e| e.to_string())
+    crate::reports::list(&existing(dir)?, since).map_err(|e| e.to_string())
+}
+
+/// Everything that can be added to this tracker, for a server owner about to change the list.
+pub fn items(dir: &Path, tracker: Tracker) -> Result<Vec<Item>, String> {
+    crate::items::list(&existing(dir)?, tracker).map_err(|e| e.to_string())
 }
 
 /// Removes the account with `email` and everything in it, as `DELETE /v1/me` does, for a
 /// server owner answering a request to delete someone's data. Safe while the server is
 /// running. Answers whether there was such an account.
 pub fn delete_account(dir: &Path, email: &str) -> Result<bool, String> {
-    let source = path(dir)?;
-    if !source.is_file() {
-        return Err(format!("there is no database at {}", source.display()));
-    }
     let email = email.trim().to_lowercase();
-    let mut conn = open(dir)?;
+    let mut conn = existing(dir)?;
     let user: Option<i64> = conn
         .query_row("SELECT id FROM users WHERE email = ?1", [&email], |row| {
             row.get(0)

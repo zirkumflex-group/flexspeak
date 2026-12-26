@@ -1,6 +1,10 @@
 use std::net::SocketAddr;
 
-use flexspeak_backend::{AppState, Clock, Config, Mail, backup, delete_account, reports, router};
+use flexspeak_api::tracker::{Item, Tracker};
+use flexspeak_backend::{
+    AppState, Clock, Config, Mail, backup, delete_account, items, put_item, remove_item, reports,
+    router,
+};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -10,6 +14,7 @@ async fn main() {
         Some("healthcheck") => std::process::exit(if healthy() { 0 } else { 1 }),
         Some("backup") => std::process::exit(backup_to(args.get(1))),
         Some("reports") => std::process::exit(print_reports(args.get(1))),
+        Some("items") => std::process::exit(change_items(&args[1..])),
         Some("delete-account") => std::process::exit(delete_account_of(args.get(1))),
         _ => {}
     }
@@ -160,6 +165,73 @@ fn print_reports(days: Option<&String>) -> i32 {
         }
         Err(problem) => {
             eprintln!("the reports can't be read: {problem}");
+            1
+        }
+    }
+}
+
+const ITEMS_USAGE: &str = "\
+usage: flexspeak-backend items <tracker>
+       flexspeak-backend items <tracker> add <id> <name> <line> <dark> <main> <light> <second> \
+       [other name]...
+       flexspeak-backend items <tracker> remove <id>
+The four colours are written like 7ddc1f.";
+
+/// `flexspeak-backend items <tracker>`: prints what can be added to that tracker, one JSON object
+/// on each line, or changes it. `add` with an id that is there corrects that one.
+fn change_items(args: &[String]) -> i32 {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let Some(tracker) = args.first().and_then(|id| Tracker::from_id(id)) else {
+        eprintln!("{ITEMS_USAGE}");
+        return 2;
+    };
+    let done = match &args[1..] {
+        [] => items(&data_dir(), tracker).and_then(|items| {
+            for item in items {
+                println!(
+                    "{}",
+                    serde_json::to_string(&item).map_err(|e| e.to_string())?
+                );
+            }
+            Ok(())
+        }),
+        [
+            "add",
+            id,
+            name,
+            line,
+            dark,
+            main,
+            light,
+            second,
+            aliases @ ..,
+        ] => {
+            let colors = [dark, main, light, second]
+                .map(|color| u32::from_str_radix(color.trim_start_matches('#'), 16));
+            let [Ok(dark), Ok(main), Ok(light), Ok(second)] = colors else {
+                eprintln!("{ITEMS_USAGE}");
+                return 2;
+            };
+            let item = Item {
+                id: (*id).into(),
+                name: (*name).into(),
+                line: (*line).into(),
+                palette: [dark, main, light, second],
+                aliases: aliases.iter().map(|&alias| alias.into()).collect(),
+            };
+            put_item(&data_dir(), tracker, &item).map(|()| println!("{name} is on the list"))
+        }
+        ["remove", id] => remove_item(&data_dir(), tracker, id)
+            .map(|()| println!("what was added under {id} is off the list")),
+        _ => {
+            eprintln!("{ITEMS_USAGE}");
+            return 2;
+        }
+    };
+    match done {
+        Ok(()) => 0,
+        Err(problem) => {
+            eprintln!("the list wasn't changed: {problem}");
             1
         }
     }

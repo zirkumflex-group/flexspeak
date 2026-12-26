@@ -14,6 +14,7 @@ use super::words::{date_range, day, days as days_text, short_date};
 use super::{Page, set};
 use crate::App;
 use crate::monster::{Board, Can, facts};
+use crate::trackers::habit;
 
 /// The cans of each day, oldest first.
 pub type ByDay<'a> = BTreeMap<NaiveDate, Vec<&'a Can>>;
@@ -88,9 +89,9 @@ pub fn figures(
     today: NaiveDate,
     room: f32,
 ) -> El {
-    let runs = facts::runs(&board.days);
-    let alive = facts::alive(&runs, today);
-    let longest = facts::longest(&runs);
+    let runs = habit::runs(&board.days);
+    let alive = habit::alive(&runs, today);
+    let longest = habit::longest(&runs);
 
     let week: usize = by_day
         .range(today - Duration::days(6)..)
@@ -141,7 +142,7 @@ pub fn figures(
         ))
         .child(fortnight(t, by_day, today));
 
-    let best = longest.map_or(0, facts::Run::days);
+    let best = longest.map_or(0, habit::Run::days);
     let to_beat = best.saturating_sub(run);
     let longest_block = block()
         .key("figure-longest")

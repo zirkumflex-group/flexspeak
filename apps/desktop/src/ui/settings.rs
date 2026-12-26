@@ -8,6 +8,7 @@
 mod account_page;
 mod bookmarks;
 mod contacts;
+mod extras_page;
 mod whisper_page;
 
 use std::f32::consts::FRAC_PI_2;
@@ -24,6 +25,7 @@ use super::widgets::{
 };
 use super::{dispatch, icons, send, updates};
 use crate::audio::DeviceChoice;
+use crate::extras::Extra;
 use crate::settings::{Appearance, ColorScheme, ThemeName};
 use crate::{
     App, Message, SettingsPage, audio_processing, keyboard, permissions, shortcuts, transmission,
@@ -447,6 +449,7 @@ fn page_icon(page: SettingsPage) -> &'static Icon {
         SettingsPage::Appearance => &icons::PALETTE,
         SettingsPage::Chat => &icons::MESSAGE,
         SettingsPage::Streaming => &icons::MONITOR_UP,
+        SettingsPage::Extras => &icons::BLOCKS,
         SettingsPage::Microphone => &icons::MIC,
         SettingsPage::Sound => &icons::VOLUME_2,
         SettingsPage::Shortcuts => &icons::KEYBOARD,
@@ -465,10 +468,12 @@ const NAV: &[(Option<&str>, &[SettingsPage])] = &[
         None,
         &[
             SettingsPage::Servers,
-            SettingsPage::Friends,
             SettingsPage::Appearance,
             SettingsPage::Chat,
             SettingsPage::Streaming,
+            SettingsPage::Extras,
+            SettingsPage::Whisper,
+            SettingsPage::Friends,
         ],
     ),
     (
@@ -477,7 +482,6 @@ const NAV: &[(Option<&str>, &[SettingsPage])] = &[
             SettingsPage::Microphone,
             SettingsPage::Sound,
             SettingsPage::Shortcuts,
-            SettingsPage::Whisper,
         ],
     ),
     (
@@ -495,7 +499,7 @@ const NAV: &[(Option<&str>, &[SettingsPage])] = &[
 fn sections(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, page: SettingsPage) -> Vec<Section> {
     match page {
         SettingsPage::Servers => vec![servers_section(s, t, k), identity_section(s, t, k)],
-        SettingsPage::Friends => contacts::sections(s, t, k),
+        SettingsPage::Friends => contacts::sections(s, t),
         SettingsPage::Appearance => appearance_sections(s, t, k),
         SettingsPage::Chat => chat_sections(s, t, k),
         SettingsPage::Streaming => vec![watching_section(s, t, k), streaming_section(s, t, k)],
@@ -525,6 +529,7 @@ fn sections(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, page: SettingsPage
                 playback,
             )];
             sections.extend(sound_sections(s, t, k, layer));
+            sections.push(whisper_page::to_you(s, t, k));
             sections
         }
         SettingsPage::Shortcuts => {
@@ -532,6 +537,7 @@ fn sections(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, page: SettingsPage
             section.rows.push(extra_modifiers_row(s, t, k));
             vec![section]
         }
+        SettingsPage::Extras => extras_page::sections(s, t, k),
         SettingsPage::Whisper => whisper_page::sections(s, t, k),
         SettingsPage::Permissions => vec![permission_section(s, t)],
         SettingsPage::Updates => vec![
@@ -906,8 +912,9 @@ fn sidebar(t: &Theme, search: El, list: El, width: f32) -> El {
         .child(list)
 }
 
-/// Whether there is such a page here: a build that knows no backend has no accounts, and where
-/// the system asks about nothing but the microphone, its answer stands on that page.
+/// Whether there is such a page here: a build that knows no backend has no accounts, where the
+/// system asks about nothing but the microphone its answer stands on that page, and an extra has
+/// one only while it is on.
 fn offered(s: &App, page: SettingsPage) -> bool {
     use permissions::{Kind, Status};
     match page {
@@ -915,7 +922,7 @@ fn offered(s: &App, page: SettingsPage) -> bool {
         SettingsPage::Permissions => [Kind::Screen, Kind::SystemAudio]
             .into_iter()
             .any(|kind| s.permissions.status[kind.index()] != Status::NotRequired),
-        _ => true,
+        _ => Extra::with_page(page).is_none_or(|extra| s.extra_on(extra)),
     }
 }
 
@@ -1123,7 +1130,13 @@ fn nav_item(t: &Theme, page: SettingsPage, active: bool) -> El {
         .label(page.title())
         .checked(active)
         .w_full()
-        .px(10.0)
+        // One that is an extra's stands under Extras.
+        .pl(if Extra::with_page(page).is_some() {
+            26.0
+        } else {
+            10.0
+        })
+        .pr(10.0)
         .gap(10.0)
         .center_y()
         .radius(radius::CONTROL)
@@ -4220,7 +4233,7 @@ fn extra_modifiers_row(s: &App, t: &Theme, k: &Kit) -> Row {
         "Allow extra Shift, Ctrl or Alt"
     };
     let on = s.keybind_draft.extra_modifiers;
-    let detail = if on && s.keybind_draft.shift_renames_one(&s.whisper) {
+    let detail = if on && s.keybind_draft.shift_renames_one(&s.whisper_in_use()) {
         "With number pad digits only Ctrl and Alt work. Shift makes them other keys."
     } else {
         "Shortcuts also work while you hold one, such as Shift to run in a game."

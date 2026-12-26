@@ -21,6 +21,7 @@ Flexspeak is a native Rust desktop client for TeamSpeak voice servers. The UI us
 - A release opened from Downloads, a disk image or an unpacked ZIP offers to **install itself**, so updates replace the installed copy, and in-app updates from GitHub Releases. After one you are back in your channels, and what you were sharing is live again. See [releases](releases.md#installing-from-a-download).
 - Coming from **TeamSpeak 3 or 6**, setup brings over your name, server bookmarks, identities, audio devices and how you talk, and Settings the bookmarks later on. See [first launch](controls-and-settings.md#first-launch).
 - A persistent local TeamSpeak identity, and your own from TeamSpeak 3 or 6: import them all and choose one for each server, so it knows you and your groups. See [identities](controls-and-settings.md#teamspeak-identities).
+- **Extras**: whispering, friends and blocked people, the Monster page and what Flexspeak knows about LiveYourLife each have a switch, and one that is off shows nowhere. See [extras](controls-and-settings.md#extras).
 - **Friends and blocked people**, off until you turn it on: their names are green and red, they come and go with sounds of their own, and blocking someone mutes them. They come over from TeamSpeak 3. See [friends and blocked people](controls-and-settings.md#friends-and-blocked-people).
 - A dropped connection comes back by itself, after a server restart too, asking less often while the server stays away. See [lost connections](error-handling.md#lost-connections).
 

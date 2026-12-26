@@ -340,8 +340,10 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             if audio.volume_percent != 100 {
                 volume = volume.shortcut(format!("{}%", audio.volume_percent));
             }
+            if s.extra_on(crate::extras::Extra::Whisper) {
+                menu = menu.item(whisper_item(s, t, member));
+            }
             menu = menu
-                .item(whisper_item(s, t, member))
                 .separator()
                 .item(pick(mute(audio.muted), Message::ToggleUserMute(id)))
                 .item(pick(volume, Message::OpenUserVolume(id)))

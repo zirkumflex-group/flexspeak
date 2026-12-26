@@ -16,7 +16,7 @@ use rune::{Drag, Phase};
 use rune_fx::rgb;
 
 use crate::App;
-use crate::monster::{FLAVOURS, Rarity};
+use crate::monster::{Rarity, flavours};
 
 pub const CAN: u32 = 3;
 
@@ -33,7 +33,7 @@ pub const SHOWCASE: u32 = 2;
 /// The pointer is over its card.
 pub const HOVERED: u32 = 8;
 
-/// A can. `art` is the flavour's place in `FLAVOURS`, and `seed` keeps cans out of step.
+/// A can. `art` is the flavour's place in `flavours()`, and `seed` keeps cans out of step.
 pub fn can(art: usize, rarity: Rarity, seed: u16, look: u32) -> rune::El {
     let data = [
         art as f32,
@@ -511,7 +511,7 @@ impl Cans {
                 continue;
             }
             let data = instance.uv;
-            let Some(flavour) = FLAVOURS.get(data[0] as usize) else {
+            let Some(flavour) = flavours().get(data[0] as usize) else {
                 continue;
             };
             let [left, top, w, h] = instance.rect;

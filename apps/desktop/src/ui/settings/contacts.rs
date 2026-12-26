@@ -1,5 +1,5 @@
-//! Settings > Friends: whether friends and blocked people are marked, bringing them over from
-//! TeamSpeak 3, and who they are.
+//! Settings > Friends: bringing friends and blocked people over from TeamSpeak 3, and who they
+//! are. Whether they are marked at all is a switch on Settings > Extras.
 
 use rune::{Color, El, col, el, icon, row, text};
 use rune_kit::{Checkbox, Kit};
@@ -9,7 +9,7 @@ use super::super::widgets::{
     Variant, button, dialog_body, error_text, faint, form_row, icon_button, labelled, scroll_group,
 };
 use super::super::{dispatch, icons};
-use super::{Fold, Row, Section, item, switch};
+use super::{Fold, Row, Section, item};
 use crate::contacts::{Candidate, Contact, Standing};
 use crate::contacts_app::Msg;
 use crate::{App, Message};
@@ -17,38 +17,35 @@ use crate::{App, Message};
 /// How many friends, and how many blocked people, show until their list is opened.
 const SHOWN: usize = 8;
 
-pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
-    let title = "Mark friends and blocked people";
-    let mut rows = vec![item(
-        title,
-        "friend foe contacts colour color green red name mute block enable",
-        form_row(
-            t,
-            title,
-            Some("Green and red names. Right-click someone to mark them."),
-            switch("contacts", title, s.contacts.on, true, k, |_, on| {
-                Message::Contacts(Msg::On(on))
-            })
-            .help(
-                "Each has sounds of their own. Blocking also mutes, which you can undo by itself.",
-            ),
-        ),
-    )];
+pub(super) fn sections(s: &App, t: &Theme) -> Vec<Section> {
+    let people = s.contacts.listed();
+    let mut rows: Vec<Row> = people.is_empty().then(|| nobody(t)).into_iter().collect();
     rows.extend(import_row(s, t));
-    let settings = Section::boxed(
-        "contacts",
-        "Friends and Blocked People",
-        "contacts people",
-        rows,
-    );
-    let mut sections = vec![settings.untitled()];
-    if s.contacts.on {
-        let people = s.contacts.listed();
-        for standing in [Standing::Friend, Standing::Blocked] {
-            sections.extend(list(s, t, standing, &people));
-        }
+    let mut sections = Vec::new();
+    if !rows.is_empty() {
+        let title = "Friends and Blocked People";
+        sections.push(Section::boxed("contacts", title, "contacts people", rows).untitled());
+    }
+    for standing in [Standing::Friend, Standing::Blocked] {
+        sections.extend(list(s, t, standing, &people));
     }
     sections
+}
+
+/// What the page says before anybody is marked, and how they are.
+fn nobody(t: &Theme) -> Row {
+    let e = col()
+        .key("contacts-empty")
+        .w_full()
+        .px(size::CARD_PAD)
+        .py(12.0)
+        .gap(2.0)
+        .child(text("Nobody yet").font(ty::BODY).color(t.text))
+        .child(faint(
+            t,
+            "Right-click someone to add them or block them. Blocking also mutes, which you can undo by itself.",
+        ));
+    item("", "", e)
 }
 
 /// Everyone of `people` marked as `standing`, or nothing where that is nobody.

@@ -1,18 +1,20 @@
 //! Cans: adding, rolling, removing and importing them, and ranking collections.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::{Json, extract::State, http::StatusCode};
 use flexspeak_api::{
     AddCan, CAFFEINE_REACH, CAFFEINE_UIDS, CaffeineLevels, CaffeinePerson, CaffeineQuery, Can,
     Cans, Collection, Import, Imported, Leaderboard, LeaderboardQuery, LeaderboardRow,
-    monster::{Rarity, Standing, draw, flavour_by_id},
+    monster::{Rarity, Standing, draw},
+    tracker::Tracker,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::{
     AppState,
     error::{ApiError, ApiResult, Body, Path, Query},
+    items,
     me::Caller,
 };
 
@@ -63,23 +65,31 @@ pub async fn list(State(state): State<AppState>, caller: Caller) -> ApiResult<Js
     }))
 }
 
+/// The ids of every flavour there is.
+fn flavours(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
+    let items = items::list(conn, Tracker::Monster)?;
+    Ok(items.into_iter().map(|item| item.id).collect())
+}
+
+fn no_flavour(id: &str) -> ApiError {
+    ApiError::invalid(format!("There's no flavour {id:?}."))
+}
+
 pub async fn add(
     State(state): State<AppState>,
     caller: Caller,
     Body(req): Body<AddCan>,
 ) -> ApiResult<Json<Can>> {
-    let Some((_, flavour)) = flavour_by_id(req.flavour.trim()) else {
-        return Err(ApiError::invalid(format!(
-            "There's no flavour {:?}.",
-            req.flavour
-        )));
-    };
+    let flavour = req.flavour.trim();
     let key = req.key.trim();
     if key.is_empty() || key.len() > 100 {
         return Err(ApiError::invalid("key is 1 to 100 characters."));
     }
     let now = state.now();
     let mut db = state.db();
+    if !flavours(&db)?.contains(flavour) {
+        return Err(no_flavour(flavour));
+    }
     let tx = db.transaction()?;
     let earlier = tx
         .query_row(
@@ -107,14 +117,14 @@ pub async fn add(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let roll_key: [u8; 32] = roll_key.try_into().map_err(|_| ApiError::server())?;
-    let (rarity, seed) = draw(&roll_key, flavour.id, now, number);
+    let (rarity, seed) = draw(&roll_key, flavour, now, number);
     tx.execute(
         "INSERT INTO cans (user_id, number, flavour, at, rarity, seed, add_key, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?4)",
         params![
             caller.user,
             number,
-            flavour.id,
+            flavour,
             now,
             rarity_text(rarity),
             seed,
@@ -124,7 +134,7 @@ pub async fn add(
     tx.commit()?;
     Ok(Json(Can {
         id: number,
-        flavour: flavour.id.into(),
+        flavour: flavour.into(),
         at: now,
         rarity,
         seed,
@@ -161,12 +171,11 @@ pub async fn import(
         )));
     }
     let now = state.now();
+    let mut db = state.db();
+    let flavours = flavours(&db)?;
     for can in &req.cans {
-        if flavour_by_id(&can.flavour).is_none() {
-            return Err(ApiError::invalid(format!(
-                "There's no flavour {:?}.",
-                can.flavour
-            )));
+        if !flavours.contains(&can.flavour) {
+            return Err(no_flavour(&can.flavour));
         }
         if can.at <= 0 || can.at > now + IMPORT_FUTURE_SLACK {
             return Err(ApiError::invalid(format!(
@@ -178,7 +187,6 @@ pub async fn import(
     let mut cans: Vec<_> = req.cans.iter().collect();
     cans.sort_by_key(|c| c.at);
 
-    let mut db = state.db();
     let tx = db.transaction()?;
     let (imported, mut number): (bool, i64) = tx.query_row(
         "SELECT imported, last_can FROM users WHERE id = ?1",
