@@ -27,8 +27,8 @@ use std::{
 use tokio::sync::mpsc;
 use tsclientlib::{
     ChannelGroupId, ChannelId, ChannelPermissionHint, ClientDbId, ClientId, ClientPermissionHint,
-    Codec, Connection, DisconnectOptions, GroupType, Identity, MaxClients, ServerGroupId,
-    StreamItem,
+    Codec, Connection, DisconnectOptions, GroupNamingMode, GroupType, Identity, MaxClients,
+    ServerGroupId, StreamItem,
     events::{Event as BookEvent, PropertyId, PropertyValue},
     messages::c2s,
     prelude::*,
@@ -514,14 +514,17 @@ fn version_name(version: &str) -> String {
 }
 
 /// A server or channel group someone can be put in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Group {
     pub id: u64,
     pub name: String,
-    /// Shown, but nobody can be added to or removed from it.
-    pub fixed: bool,
+    /// The one everybody without another is in. As a server group nobody can be added to it or
+    /// removed from it.
+    pub default: bool,
     /// The number of its icon, or 0.
     pub icon: u32,
+    /// The server wants its name to stand beside the names of those in it.
+    pub named: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -1774,25 +1777,34 @@ fn tree(state: &tsclientlib::data::Connection, hide_system: bool, full: &FullCha
         channels,
         current,
         silenced: silenced(state),
-        server_groups: sorted_groups(state.server_groups.values().filter_map(|group| {
-            (group.group_type == GroupType::Regular).then_some((
-                group.sort_id,
-                group.id.0,
-                group.name.as_str(),
-                // Everyone without another group is in this one; the server won't change that.
-                group.id == state.server.default_server_group,
-                group.icon.0,
-            ))
-        })),
-        channel_groups: sorted_groups(state.channel_groups.values().filter_map(|group| {
-            (group.group_type == GroupType::Regular).then_some((
-                group.sort_id,
-                group.id.0,
-                group.name.as_str(),
-                false,
-                group.icon.0,
-            ))
-        })),
+        server_groups: sorted_groups(
+            (state.server_groups.values())
+                .filter(|group| group.group_type == GroupType::Regular)
+                .map(|group| {
+                    let listed = Group {
+                        id: group.id.0,
+                        name: group.name.clone(),
+                        default: group.id == state.server.default_server_group,
+                        icon: group.icon.0,
+                        named: group.naming_mode != GroupNamingMode::None,
+                    };
+                    (group.sort_id, listed)
+                }),
+        ),
+        channel_groups: sorted_groups(
+            (state.channel_groups.values())
+                .filter(|group| group.group_type == GroupType::Regular)
+                .map(|group| {
+                    let listed = Group {
+                        id: group.id.0,
+                        name: group.name.clone(),
+                        default: group.id == state.server.default_channel_group,
+                        icon: group.icon.0,
+                        named: group.naming_mode != GroupNamingMode::None,
+                    };
+                    (group.sort_id, listed)
+                }),
+        ),
     }
 }
 
@@ -1860,18 +1872,11 @@ fn ask_description(
     flow.enqueue(request, Operation::ChannelDescription).ok()
 }
 
-fn sorted_groups<'a>(groups: impl Iterator<Item = (i32, u64, &'a str, bool, u32)>) -> Vec<Group> {
+/// Groups in the order the server gives them, each with its place in it.
+fn sorted_groups(groups: impl Iterator<Item = (i32, Group)>) -> Vec<Group> {
     let mut groups: Vec<_> = groups.collect();
-    groups.sort_unstable();
-    groups
-        .into_iter()
-        .map(|(_, id, name, fixed, icon)| Group {
-            id,
-            name: name.to_owned(),
-            fixed,
-            icon,
-        })
-        .collect()
+    groups.sort_unstable_by_key(|(place, group)| (*place, group.id));
+    groups.into_iter().map(|(_, group)| group).collect()
 }
 
 fn moderation_packet(id: ClientId, action: Moderation, reason: &str) -> OutCommand {

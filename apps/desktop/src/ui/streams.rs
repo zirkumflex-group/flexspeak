@@ -3646,7 +3646,7 @@ fn mute_button(s: &App, t: &Theme, watch: &Watching, variant: Variant) -> El {
 }
 
 /// Roughly how wide a line of text is set, in points, for deciding what fits beside it.
-fn text_width(line: &str, points: f32) -> f32 {
+pub(super) fn text_width(line: &str, points: f32) -> f32 {
     line.chars().count() as f32 * points * 0.56
 }
 

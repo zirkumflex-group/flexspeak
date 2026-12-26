@@ -426,6 +426,7 @@ pub const SCENES: &[Scene] = &[
     ("member-stats-away", member_stats_away),
     ("member-groups", member_groups),
     ("member-groups-selection", member_groups_selection),
+    ("member-groups-refused", member_groups_refused),
     ("member-channel-group", member_channel_group),
     ("member-groups-guest", member_groups_guest),
     ("member-groups-hidden", member_groups_hidden),
@@ -473,6 +474,14 @@ pub const SCENES: &[Scene] = &[
     ("lyl-clans", lyl::lyl_clans),
     ("lyl-light", lyl::lyl_light),
     ("lyl-move", lyl::lyl_move),
+    ("lyl-names", lyl::lyl_names),
+    ("lyl-groups", lyl::lyl_groups),
+    ("lyl-groups-search", lyl::lyl_groups_search),
+    ("lyl-groups-none", lyl::lyl_groups_none),
+    ("lyl-groups-light", lyl::lyl_groups_light),
+    ("lyl-channel-group", lyl::lyl_channel_group),
+    ("lyl-stats", lyl::lyl_stats),
+    ("lyl-stats-many", lyl::lyl_stats_many),
     ("channel-tree-mic-deactivated", channel_tree_mic_deactivated),
     (
         "channel-tree-mic-deactivated-light",
@@ -5573,7 +5582,8 @@ fn connected_altis(s: &mut App) {
         id: 12,
         name: "Officers".into(),
         icon: 0,
-        fixed: false,
+        default: false,
+        named: false,
     }];
     for channel in &mut s.server_mut().state.channels {
         for member in &mut channel.members {
@@ -6091,8 +6101,8 @@ fn with_groups(s: &mut App) {
     let group = |id: u64, name: &str| client::Group {
         id,
         name: name.into(),
-        fixed: id == 12,
-        icon: 0,
+        default: id == 12,
+        ..Default::default()
     };
     s.server_mut().state.server_groups = vec![
         group(12, "Guest"),
@@ -6115,58 +6125,52 @@ fn people(s: &App, ids: &[u16]) -> Vec<crate::Person> {
     members.map(crate::Person::of).collect()
 }
 
-fn member_groups(s: &mut App) {
+/// The dialog with these people's groups.
+fn groups(s: &mut App, ids: &[u16]) {
     connected(s);
     with_groups(s);
-    let people = people(s, &[2]);
-    s.server_mut().group_edit = Some(crate::GroupEditDraft {
-        people,
-        wanted: [(7, true), (10, true)].into(),
-        channel_group: Some(6),
-    });
-    s.ui.member_menu = Some((2, rune::PointerPress { x: 150.0, y: 200.0 }));
-    s.ui.manage_menu = true;
-    s.ui.groups_menu = Some(super::GroupsMenu::Server);
+    let _ = s.update(crate::Message::OpenGroups(ids.to_vec()));
+}
+
+fn member_groups(s: &mut App) {
+    groups(s, &[2]);
+    let _ = s.update(crate::Message::ToggleServerGroup(7));
+    let _ = s.update(crate::Message::ToggleServerGroup(10));
 }
 
 /// Someone with only the server's default group, which can't be changed.
 fn member_groups_guest(s: &mut App) {
-    connected(s);
-    with_groups(s);
-    let people = people(s, &[3]);
-    s.server_mut().group_edit = Some(crate::GroupEditDraft {
-        people,
-        ..Default::default()
-    });
-    s.ui.member_menu = Some((3, rune::PointerPress { x: 150.0, y: 220.0 }));
-    s.ui.manage_menu = true;
-    s.ui.groups_menu = Some(super::GroupsMenu::Server);
+    groups(s, &[3]);
 }
 
 fn member_channel_group(s: &mut App) {
-    member_groups(s);
-    s.ui.groups_menu = Some(super::GroupsMenu::Channel);
+    groups(s, &[2]);
+    let _ = s.update(crate::Message::GroupsTab(super::GroupsTab::Channel));
+    let _ = s.update(crate::Message::PickChannelGroup(6));
 }
 
 /// On a server that keeps its groups to itself.
 fn member_groups_hidden(s: &mut App) {
-    member_menu_manage(s);
+    connected(s);
+    let _ = s.update(crate::Message::OpenGroups(vec![2]));
     s.server_mut().groups_hidden = true;
-    s.ui.groups_menu = Some(super::GroupsMenu::Server);
 }
 
 fn member_groups_selection(s: &mut App) {
-    connected(s);
-    with_groups(s);
-    s.server_mut().selected_members = [2, 4].into();
-    let people = people(s, &[2, 4]);
-    s.server_mut().group_edit = Some(crate::GroupEditDraft {
-        people,
-        ..Default::default()
-    });
-    s.ui.member_menu = Some((4, rune::PointerPress { x: 150.0, y: 240.0 }));
-    s.ui.manage_menu = true;
-    s.ui.groups_menu = Some(super::GroupsMenu::Server);
+    groups(s, &[2, 4]);
+}
+
+/// The server said no, which is told in the dialog.
+fn member_groups_refused(s: &mut App) {
+    member_groups(s);
+    let id = s.active.expect("a server");
+    let _ = s.update(crate::Message::Backend(
+        id,
+        client::Event::Warning {
+            source: crate::alerts::Source::Groups,
+            detail: "You don't have permission to change these groups".into(),
+        },
+    ));
 }
 
 fn moderation_draft(s: &mut App, action: client::Moderation, reason: &str) {
@@ -11304,6 +11308,74 @@ mod tests {
         );
     }
 
+    /// Roles the server has no picture of stand there by name, but never in place of the
+    /// person's own. Pointing at somebody tells all they are in.
+    #[test]
+    fn roles_without_a_picture_are_named() {
+        let mut rt = runtime(lyl::lyl_names, (1100.0, 1900.0));
+        settle(&mut rt);
+        let members = rt.state.server().state.current_members().to_vec();
+        let id = |name: &str| members.iter().find(|m| m.name == name).expect(name).id;
+        let said = |rt: &Runtime<App>, name: &str| -> Vec<String> {
+            let row = format!("member-{}/roles", id(name));
+            let ([x, y, w, h], _) = rt.presented(&row).expect("their roles");
+            let inside = |one: &[f32; 4]| {
+                one[0] >= x - 0.5
+                    && one[0] + one[2] <= x + w + 0.5
+                    && one[1] >= y - 0.5
+                    && one[1] + one[3] <= y + h + 0.5
+            };
+            let marks = rt.elements().into_iter().filter(|one| inside(&one.rect));
+            marks.filter_map(|one| one.help).collect()
+        };
+        assert_eq!(said(&rt, "Ole").last().map(String::as_str), Some("BKA"));
+        assert!(said(&rt, "Greta").contains(&"Teamleitung".to_owned()));
+        let greta = format!("member-{}/roles", id("Greta"));
+        let ([_, _, wide, _], _) = rt.presented(&greta).expect("their roles");
+        assert!(wide < 75.0, "a long one gives way to the name: {wide}");
+
+        let row = format!("member-{}", id("Finn"));
+        hover(&mut rt, &row);
+        rt.frame(rt.help_delay + 0.2);
+        let tip = rt
+            .help_tooltip()
+            .map(|(tip, _)| tip.to_owned())
+            .expect("a tooltip");
+        for group in ["Silber", "FSK 18", "Besonderes Verdienstabzeichen"] {
+            assert!(tip.contains(group), "{tip}");
+        }
+        assert_eq!(tip.matches("SEK").count(), 1, "said once: {tip}");
+    }
+
+    /// The Stats page has every group somebody is in, but no heading, and says a name once.
+    #[test]
+    fn stats_list_every_group() {
+        for scene in [lyl::lyl_stats, lyl::lyl_stats_many] {
+            let mut rt = runtime(scene, (760.0, 560.0));
+            settle(&mut rt);
+            let state = &rt.state.server().state;
+            let mut members = state.current_members().iter();
+            let finn = members.find(|member| member.name == "Finn").expect("Finn");
+            let mut held: Vec<String> = Vec::new();
+            for group in &state.server_groups {
+                let name = crate::lyl::plain(&group.name);
+                if finn.server_groups.contains(&group.id)
+                    && crate::lyl::title(&group.name).is_none()
+                    && !held.contains(&name)
+                {
+                    held.push(name);
+                }
+            }
+            assert!(held.len() >= 7);
+            let shown = |words: &str| {
+                let mut all = rt.elements().into_iter();
+                all.any(|one| one.text.as_deref() == Some(words))
+            };
+            assert!(shown(&held.join(", ")), "{held:?}");
+            assert!(shown("Ausbilder"), "their group in the channel");
+        }
+    }
+
     #[test]
     fn a_whisper_no_key_is_held_for_has_a_stop() {
         let mut rt = runtime(connected_whisper_toggled, (900.0, 790.0));
@@ -11337,31 +11409,97 @@ mod tests {
         }
     }
 
-    /// Ticking groups keeps the menu open, so several can be picked in a row.
+    /// Ticking groups keeps the dialog open, so several can be picked in a row, and no row moves
+    /// from under the pointer.
     #[test]
-    fn group_ticks_leave_the_menu_open() {
-        let mut rt = runtime(member_groups, (900.0, 790.0));
+    fn group_ticks_leave_the_dialog_open() {
+        let open = |s: &mut App| groups(s, &[2]);
+        let mut rt = runtime(open, (900.0, 790.0));
         settle(&mut rt);
-        rt.state
-            .server_mut()
-            .group_edit
-            .as_mut()
-            .unwrap()
-            .wanted
-            .clear();
-        let row = "member-menu-server-groups-sub-item";
-        click(&mut rt, &format!("{row}1"));
+        let row = rt.presented("group-9").expect("a row").0;
+        for group in ["group-6", "group-9"] {
+            click(&mut rt, group);
+            settle(&mut rt);
+        }
+        let draft = rt.state.server().group_edit.as_ref().expect("still open");
+        assert_eq!(draft.wanted, [(6, true), (9, true)].into());
+        assert_eq!(rt.presented("group-9").expect("a row").0, row);
+        click(&mut rt, "group-12");
         settle(&mut rt);
-        click(&mut rt, &format!("{row}4"));
+        let draft = rt.state.server().group_edit.as_ref().unwrap();
+        assert_eq!(draft.wanted.len(), 2, "everybody has the default group");
+        click(&mut rt, "groups-done");
         settle(&mut rt);
-        assert!(
-            rt.state.ui.member_menu.is_some(),
-            "still open after ticking"
-        );
-        assert_eq!(
-            rt.state.server().group_edit.as_ref().unwrap().wanted,
-            [(6, true), (9, true)].into()
-        );
+        assert!(rt.state.server().group_edit.is_none());
+    }
+
+    /// Escape closes a dialog about several people before it lets go of them.
+    #[test]
+    fn escape_closes_a_dialog_before_the_selection() {
+        type Open = fn(&App) -> bool;
+        let dialogs: [(crate::Message, Open); 2] = [
+            (crate::Message::OpenGroups(vec![2, 4]), |s| {
+                s.server().group_edit.is_some()
+            }),
+            (crate::Message::PokePeople(vec![2, 4]), |s| {
+                s.server().poke.is_some()
+            }),
+        ];
+        for (message, open) in dialogs {
+            let mut rt = runtime(connected, (900.0, 790.0));
+            rt.state.server_mut().selected_members = [2, 4].into();
+            let _ = rt.state.update(message);
+            rt.state.sync_fields();
+            rt.invalidate();
+            settle(&mut rt);
+            assert!(open(&rt.state));
+            key(&mut rt, rune::Key::Escape, false);
+            assert!(!open(&rt.state));
+            assert_eq!(rt.state.server().selected_members.len(), 2);
+            key(&mut rt, rune::Key::Escape, false);
+            assert!(rt.state.server().selected_members.is_empty());
+        }
+    }
+
+    /// With as many groups as LiveYourLife has: you type, Enter gives the one that is left, and
+    /// the headings the server files them by are no groups to give.
+    #[test]
+    fn a_group_among_two_hundred_is_found_by_typing() {
+        let mut rt = runtime(lyl::lyl, (1100.0, 720.0));
+        settle(&mut rt);
+        let id = rt.state.server().state.current_members()[1].id;
+        rt.state.ui.member_menu = Some((id, rune::PointerPress { x: 150.0, y: 250.0 }));
+        rt.state.ui.manage_menu = true;
+        rt.invalidate();
+        settle(&mut rt);
+        click(&mut rt, "member-menu-groups");
+        settle(&mut rt);
+        assert!(rt.state.ui.member_menu.is_none(), "the dialog takes over");
+        let ([_, top, _, tall], _) = rt.presented("groups-list").expect("the list");
+        assert!(rt.presented("groups-done").expect("the button").0[1] >= top + tall);
+        assert!(rt.state.ui.group_search.focused, "ready to type");
+        typed(&mut rt, "bka");
+        settle(&mut rt);
+        let rows: Vec<_> = (rt.elements().iter())
+            .filter_map(|one| {
+                one.key
+                    .as_ref()?
+                    .strip_prefix("group-")?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .collect();
+        let state = &rt.state.server().state;
+        let named = |id: &u64| state.server_groups.iter().find(|group| group.id == *id);
+        let names: Vec<_> = (rows.iter().filter_map(named))
+            .map(|group| group.name.as_str())
+            .collect();
+        assert_eq!(names, ["BKA Veteran", "BKA"]);
+        let bka = rows[1];
+        key(&mut rt, rune::Key::Enter, false);
+        settle(&mut rt);
+        let draft = rt.state.server().group_edit.as_ref().expect("still open");
+        assert_eq!(draft.wanted, [(bka, true)].into());
     }
 
     /// Kicking is two presses from the menu, and one that opened shuts the others.
@@ -11376,27 +11514,12 @@ mod tests {
         click(&mut rt, "member-menu-manage");
         settle(&mut rt);
         assert!(rt.state.ui.manage_menu && !rt.state.ui.move_menu);
-        assert!(
-            rt.state.server().group_edit.is_some(),
-            "its groups are ready to be ticked"
-        );
-        // Lost with the connection for a moment, they are again once a list opens.
-        rt.state.server_mut().group_edit = None;
-        rt.invalidate();
-        settle(&mut rt);
-        click(&mut rt, "member-menu-server-groups");
-        settle(&mut rt);
-        assert!(rt.state.server().group_edit.is_some());
-        assert_eq!(
-            rt.state.ui.groups_menu,
-            Some(super::super::GroupsMenu::Server)
-        );
         click(&mut rt, "member-menu-kick-channel");
         settle(&mut rt);
         let draft = rt.state.server().moderation.as_ref().expect("the dialog");
         assert!(matches!(&draft.people[..], [mara] if mara.id == 2));
         let ui = &rt.state.ui;
-        assert!(ui.member_menu.is_none() && !ui.manage_menu && ui.groups_menu.is_none());
+        assert!(ui.member_menu.is_none() && !ui.manage_menu);
     }
 
     /// The name stays where it is between the menu and its Stats page, and Back leads back.

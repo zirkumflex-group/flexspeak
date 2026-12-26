@@ -651,7 +651,7 @@ struct ServerSession {
     away_draft: Option<String>,
     /// The kick or ban awaiting confirmation.
     moderation: Option<ModerationDraft>,
-    /// The group ticks in the open member menu, shown until the server confirms them.
+    /// The dialog with somebody's groups, and its ticks until the server confirms them.
     group_edit: Option<GroupEditDraft>,
     /// The server was asked for its groups and doesn't show them all.
     groups_hidden: bool,
@@ -1266,6 +1266,23 @@ impl ServerSession {
         self.group_edit.take_if(|draft| !here(&mut draft.people));
     }
 
+    /// Takes back the ticks the server has confirmed. From then on a group shows as it is, also
+    /// when somebody else changes it.
+    fn settle_groups(&mut self) {
+        let Some(draft) = &mut self.group_edit else {
+            return;
+        };
+        let ids = draft.ids();
+        let members = self.state.channels.iter().flat_map(|c| &c.members);
+        let members: Vec<_> = members.filter(|m| ids.contains(&m.id)).collect();
+        draft.wanted.retain(|group, add| {
+            let as_wanted = |m: &&client::Member| m.server_groups.contains(group) == *add;
+            !members.iter().all(as_wanted)
+        });
+        let picked = |group: &mut u64| members.iter().all(|m| m.channel_group == *group);
+        draft.channel_group.take_if(picked);
+    }
+
     /// Closes whatever is about people and channels of a connection that is gone. The next one
     /// gives its client numbers out afresh.
     fn drop_people(&mut self) {
@@ -1536,13 +1553,22 @@ struct ModerationDraft {
     reason: String,
 }
 
-/// Group ticks in the open member menu; each one applies to everyone in `people` at once.
+/// The dialog with somebody's groups; each tick applies to everyone in `people` at once.
 #[derive(Debug, Clone, Default)]
 struct GroupEditDraft {
     people: Vec<Person>,
+    tab: ui::GroupsTab,
+    /// What the list is narrowed to.
+    query: String,
+    /// The server groups any of them was in as the dialog opened, which stand first in it, and
+    /// the channel groups.
+    held: BTreeSet<u64>,
+    held_here: BTreeSet<u64>,
     /// The server groups touched so far: added when true, removed when false.
     wanted: BTreeMap<u64, bool>,
     channel_group: Option<u64>,
+    /// Why the last change wasn't made. Notices are out of sight behind the dialog.
+    problem: Option<String>,
 }
 
 impl GroupEditDraft {
@@ -1787,6 +1813,7 @@ fn trace_message(message: &Message) {
             | Message::PokeText(_)
             | Message::AwayText(_)
             | Message::ModerationReason(_)
+            | Message::GroupQuery(_)
             | Message::LogQuery(_)
             | Message::MonsterSearch(_)
             | Message::MonsterAlbumSearch(_)
@@ -3114,7 +3141,13 @@ enum Message {
     ModerationBan(Option<u64>),
     SubmitModeration,
     CancelModeration,
+    /// Opens the dialog with these people's groups.
     OpenGroups(Vec<u16>),
+    CloseGroups,
+    GroupsTab(ui::GroupsTab),
+    GroupQuery(String),
+    /// Enter in the search: ticks the group that is meant, if that is clear.
+    GroupSubmit,
     ToggleServerGroup(u64),
     PickChannelGroup(u64),
     Install,
@@ -5555,8 +5588,9 @@ impl App {
 
     /// Once a second: tells you that you're muted when you talk all the same, at most once a
     /// minute. A notice does while the window is in view, and a sound while it isn't, be it
-    /// hidden, minimized or `covered` by a full-screen game. The microphone is listened to for
-    /// it only while one of them could come. True when the notice came up.
+    /// hidden, minimized or `covered` by a full-screen game. Each has a switch of its own, and the
+    /// microphone is listened to only while the one that is due could come. True when the notice
+    /// came up.
     fn watch_muted_talk(&mut self, now: Instant, covered: bool) -> bool {
         use sounds::Sound::TalkingWhileMuted;
         let away = self.window_hidden || self.ui.unseen || covered;
@@ -5567,8 +5601,8 @@ impl App {
                 && !session.state.silenced
                 && session.voiceless().is_none()
         });
-        let listen = self.muted_notice
-            && (!away || heard)
+        let wanted = if away { heard } else { self.muted_notice };
+        let listen = wanted
             && self.muted_everywhere()
             && could_talk
             && self.ui.muted_talk_after.is_none_or(|at| now >= at);
@@ -10007,7 +10041,6 @@ impl App {
                 self.ui.move_menu = false;
                 self.ui.whisper_menu = false;
                 self.ui.manage_menu = false;
-                self.ui.groups_menu = None;
                 // A client number can pass to someone else, so the page waits for fresh figures.
                 self.server_mut().member_stats.remove(&id);
                 if self.find_member(id).is_some() && self.server().connected && !self.loopback {
@@ -10103,25 +10136,51 @@ impl App {
             }
             Message::CancelModeration => self.server_mut().moderation = None,
             Message::OpenGroups(ids) => {
-                let unchanged = self
-                    .server()
-                    .group_edit
-                    .as_ref()
-                    .is_some_and(|draft| draft.ids() == ids);
-                let people: Vec<_> = (ids.iter())
-                    .filter_map(|id| self.find_member(*id).map(Person::of))
-                    .collect();
-                if self.live() && !people.is_empty() && !unchanged {
-                    self.server_mut().group_edit = Some(GroupEditDraft {
-                        people,
-                        ..Default::default()
-                    });
+                let draft = self.group_draft(&ids);
+                if self.live() && !draft.people.is_empty() {
+                    self.server_mut().group_edit = Some(draft);
                     let state = &self.server().state;
+                    let searched = ui::groups::searched(&state.server_groups);
                     if state.server_groups.is_empty() || state.channel_groups.is_empty() {
                         self.command(client::Command::RequestGroups);
                     }
+                    if searched {
+                        return Task::Focus(ui::Field::GroupSearch);
+                    }
                 }
             }
+            Message::CloseGroups => self.server_mut().group_edit = None,
+            Message::GroupsTab(tab) => {
+                if let Some(draft) = &mut self.server_mut().group_edit {
+                    draft.tab = tab;
+                    draft.query.clear();
+                }
+            }
+            Message::GroupQuery(query) => {
+                if let Some(draft) = &mut self.server_mut().group_edit {
+                    draft.query = query;
+                }
+            }
+            Message::GroupSubmit => {
+                let server = self.server();
+                let draft = server.group_edit.as_ref();
+                let only = draft.and_then(|draft| {
+                    ui::groups::only(&server.state, draft).map(|group| (draft.tab, group))
+                });
+                return match only {
+                    Some((ui::GroupsTab::Server, group)) => {
+                        self.update(Message::ToggleServerGroup(group))
+                    }
+                    Some((ui::GroupsTab::Channel, group)) => {
+                        self.update(Message::PickChannelGroup(group))
+                    }
+                    None => Task::None,
+                };
+            }
+            // The default group is everybody's who has no other.
+            Message::ToggleServerGroup(group)
+                if (self.server().state.server_groups.iter())
+                    .any(|one| one.id == group && one.default) => {}
             Message::ToggleServerGroup(group) => {
                 if let Some(draft) = &self.server().group_edit {
                     let ids = draft.ids();
@@ -10134,6 +10193,7 @@ impl App {
                         let add = held != GroupMark::On;
                         if let Some(draft) = &mut self.server_mut().group_edit {
                             draft.wanted.insert(group, add);
+                            draft.problem = None;
                         }
                         let (added, removed) = if add {
                             (vec![group], Vec::new())
@@ -10157,6 +10217,7 @@ impl App {
                     if !waiting && shared != Some(group) {
                         if let Some(draft) = &mut self.server_mut().group_edit {
                             draft.channel_group = Some(group);
+                            draft.problem = None;
                         }
                         self.send_group_edit(client::GroupEdit {
                             channel_group: Some(group),
@@ -10878,6 +10939,7 @@ impl App {
                 }
                 session.state = state;
                 session.drop_absent();
+                session.settle_groups();
                 if active {
                     self.ui.close_absent(&session.state);
                 }
@@ -11220,6 +11282,7 @@ impl App {
                         if let Some(draft) = &mut session.group_edit {
                             draft.wanted.clear();
                             draft.channel_group = None;
+                            draft.problem = Some(detail.clone());
                         }
                     }
                     // Not let in, you may still be brought there by somebody else.
@@ -13350,6 +13413,16 @@ impl App {
             .map(|id| self.find_member(*id).map(|member| member.channel_group));
         let first = groups.next()??;
         groups.all(|group| group == Some(first)).then_some(first)
+    }
+    /// The dialog with these people's groups as it opens.
+    fn group_draft(&self, ids: &[u16]) -> GroupEditDraft {
+        let members = || ids.iter().filter_map(|id| self.find_member(*id));
+        GroupEditDraft {
+            people: members().map(Person::of).collect(),
+            held: members().flat_map(|m| m.server_groups.clone()).collect(),
+            held_here: members().map(|m| m.channel_group).collect(),
+            ..Default::default()
+        }
     }
     fn send_group_edit(&mut self, edit: client::GroupEdit) {
         let Some(draft) = &self.server().group_edit else {
@@ -19050,11 +19123,11 @@ mod tests {
 
         let _ = app.update(Message::ToggleServerGroup(9));
         assert_eq!(sent_edit(&mut commands).add, vec![9]);
-        let _ = app.update(Message::OpenGroups(vec![2, 3]));
+        let _ = app.update(Message::GroupsTab(ui::GroupsTab::Channel));
         assert_eq!(
             app.server().group_edit.as_ref().unwrap().wanted.len(),
             1,
-            "Switching submenus keeps your ticks"
+            "Looking at the channel groups keeps your ticks"
         );
         let _ = app.update(Message::ToggleServerGroup(8));
         assert_eq!(sent_edit(&mut commands).remove, vec![8]);
@@ -19062,7 +19135,7 @@ mod tests {
         assert_eq!(sent_edit(&mut commands).add, vec![7], "Mixed adds to all");
         let _ = app.update(Message::PickChannelGroup(6));
         assert_eq!(sent_edit(&mut commands).channel_group, Some(6));
-        assert!(app.server().group_edit.is_some(), "The menu stays usable");
+        assert!(app.server().group_edit.is_some(), "The dialog stays open");
     }
 
     #[test]
@@ -19096,6 +19169,74 @@ mod tests {
                 detail: "Denied".into(),
             },
         ));
+        let draft = app.server().group_edit.as_ref().unwrap();
+        assert!(draft.wanted.is_empty());
+        assert_eq!(
+            draft.problem.as_deref(),
+            Some("Denied"),
+            "said where you look"
+        );
+        let _ = app.update(Message::ToggleServerGroup(9));
+        let draft = app.server().group_edit.as_ref().unwrap();
+        assert_eq!(draft.problem, None, "the next one may go through");
+    }
+
+    /// Once the server has made a change, the tick is the group's own again.
+    #[test]
+    fn a_confirmed_group_follows_what_others_change() {
+        let (mut app, mut commands) = moderation_app();
+        let _ = app.update(Message::OpenGroups(vec![2, 3]));
+        let _ = commands.try_recv();
+        let _ = app.update(Message::ToggleServerGroup(9));
+        let _ = app.update(Message::PickChannelGroup(6));
+        let id = app.active.unwrap();
+        let mut state = app.server().state.clone();
+        let mut tell = |app: &mut App, change: &mut dyn FnMut(&mut client::Member)| {
+            state.channels[0].members.iter_mut().for_each(change);
+            let _ = app.update(Message::Backend(id, client::Event::State(state.clone())));
+            let draft = app.server().group_edit.as_ref().unwrap();
+            (draft.wanted.clone(), draft.channel_group)
+        };
+        let waiting = tell(&mut app, &mut |m| {
+            if m.id == 2 {
+                m.server_groups.push(9);
+            }
+        });
+        assert_eq!(waiting, ([(9, true)].into(), Some(6)), "one of the two");
+        let settled = tell(&mut app, &mut |m| {
+            if m.id == 3 {
+                m.server_groups.push(9);
+            }
+            m.channel_group = 6;
+        });
+        assert_eq!(settled, (BTreeMap::new(), None));
+        // Somebody else takes it from both.
+        let _ = tell(&mut app, &mut |m| {
+            m.server_groups.retain(|group| *group != 9)
+        });
+        assert_eq!(app.server_group_mark(&[2, 3], 9), GroupMark::Off);
+        while commands.try_recv().is_ok() {}
+        let _ = app.update(Message::ToggleServerGroup(9));
+        assert_eq!(
+            sent_edit(&mut commands).add,
+            vec![9],
+            "it can be given again"
+        );
+    }
+
+    #[test]
+    fn the_default_group_cant_be_given_or_taken() {
+        let (mut app, mut commands) = moderation_app();
+        app.server_mut().state.server_groups = vec![client::Group {
+            id: 8,
+            name: "Guest".into(),
+            default: true,
+            ..Default::default()
+        }];
+        let _ = app.update(Message::OpenGroups(vec![2, 3]));
+        while commands.try_recv().is_ok() {}
+        let _ = app.update(Message::ToggleServerGroup(8));
+        assert!(commands.try_recv().is_err());
         assert!(app.server().group_edit.as_ref().unwrap().wanted.is_empty());
     }
 
@@ -19996,6 +20137,11 @@ mod tests {
     fn out_of_sight_talking_while_muted_is_heard_instead_as_often_as_the_notice() {
         use sounds::Sound::{MicOff, TalkingWhileMuted};
         let (mut app, _commands) = session_fixture();
+        assert!(
+            !app.sounds.plays(TalkingWhileMuted),
+            "nobody asked for it yet"
+        );
+        let _ = app.update(Message::SoundOn(TalkingWhileMuted, true));
         let start = Instant::now();
         let gap = ui::MUTED_TALK_GAP;
         let talk = |app: &mut App, at: Instant, covered: bool| {
@@ -20023,19 +20169,20 @@ mod tests {
         app.window_hidden = false;
         assert_eq!(talk(&mut app, start + 3 * gap, true), sound);
 
-        // Switched off alone, the notice still comes, and the microphone isn't listened to while
-        // there is nothing it could lead to.
+        // Off alone, as it is at first, the notice still comes, and the microphone isn't listened
+        // to while there is nothing it could lead to.
         let _ = app.update(Message::SoundOn(TalkingWhileMuted, false));
         assert_eq!(talk(&mut app, start + 4 * gap, true), nothing);
         assert!(!app.hub.talk_while_muted());
         assert!(app.sounds.sound_on(MicOff));
         assert_eq!(talk(&mut app, start + 4 * gap, false), notice);
 
-        // The switch for the notice rules the sound too.
+        // So does the sound without the notice.
         let _ = app.update(Message::SoundOn(TalkingWhileMuted, true));
         let _ = app.update(Message::MutedNotice(false));
-        app.window_hidden = true;
         assert_eq!(talk(&mut app, start + 9 * gap, false), nothing);
+        app.window_hidden = true;
+        assert_eq!(talk(&mut app, start + 9 * gap, false), sound);
     }
 
     #[test]

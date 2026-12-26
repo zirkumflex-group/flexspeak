@@ -1,6 +1,6 @@
 //! Who the people on a server Flexspeak knows are, by their roles (`lyl`), and the pictures of
-//! those. The pictures are the server's own: each is fetched once, when somebody with that role
-//! is first seen, and kept in a folder under its number, which is its checksum.
+//! those that have one. The pictures are the server's own: each is fetched once, when somebody
+//! with that role is first seen, and kept in a folder under its number, which is its checksum.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -43,7 +43,10 @@ impl RoleIcons {
         let mut due = Vec::new();
         for member in state.current_members().iter().chain(everyone()) {
             for role in self.shown(member) {
-                if !self.pictures.contains_key(&role.icon) && !self.asked.contains(&role.icon) {
+                if role.icon != 0
+                    && !self.pictures.contains_key(&role.icon)
+                    && !self.asked.contains(&role.icon)
+                {
                     due.push(role.icon);
                 }
             }
@@ -66,15 +69,22 @@ impl RoleIcons {
         self.people.get(&member.id).map_or(&[], Vec::as_slice)
     }
 
-    /// Those with a place on the person's row.
+    /// Those with a place on the person's row. Names take more of it than pictures.
     fn shown(&self, member: &Member) -> impl Iterator<Item = &Role> {
-        self.of(member).iter().take(lyl::SHOWN)
+        let mut named = 0;
+        let fits = move |role: &&Role| {
+            named += usize::from(role.icon == 0);
+            role.icon != 0 || named <= lyl::NAMED
+        };
+        self.of(member).iter().filter(fits).take(lyl::SHOWN)
     }
 
-    /// Those whose picture is here, too.
-    pub fn drawn(&self, member: &Member) -> impl Iterator<Item = (&Role, &rune::Pixels)> {
-        self.shown(member)
-            .filter_map(|role| Some((role, self.pictures.get(&role.icon)?)))
+    /// Those with a picture that is here, too, and those shown by their name, which have none.
+    pub fn drawn(&self, member: &Member) -> impl Iterator<Item = (&Role, Option<&rune::Pixels>)> {
+        self.shown(member).filter_map(|role| match role.icon {
+            0 => Some((role, None)),
+            icon => Some((role, Some(self.pictures.get(&icon)?))),
+        })
     }
 }
 
@@ -172,6 +182,28 @@ mod tests {
         other.server_uid = "other".into();
         assert!(icons.read(&other).is_empty());
         assert!(icons.of(ida).is_empty());
+    }
+
+    /// A rank and two units: the server has no picture of a unit, so none is asked for.
+    #[test]
+    fn a_role_without_a_picture_is_drawn_at_once_by_its_name() {
+        let people: &[(u64, &'static str, &'static [u64], u64)] = &[
+            (899, "Jan", &[], 0),
+            (899, "Ole", &[261, 395, 480, 242], 183),
+        ];
+        let state = state(people);
+        let mut icons = RoleIcons::default();
+        assert_eq!(icons.read(&state), [OFFICER]);
+        let ole = &state.current_members()[1];
+        let names = |icons: &RoleIcons| -> Vec<_> {
+            let drawn = icons.drawn(ole);
+            drawn.map(|(role, _)| role.name.clone()).collect()
+        };
+        assert_eq!(names(&icons), ["LS", "BKA"], "two at most");
+        icons.arrived(OFFICER, picture());
+        assert_eq!(names(&icons), ["Polizeikommissar", "LS", "BKA"]);
+        // The tooltip has all of them.
+        assert_eq!(icons.of(ole).len(), 5);
     }
 
     #[test]
