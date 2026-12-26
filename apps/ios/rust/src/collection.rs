@@ -10,7 +10,7 @@ use crate::{
     client,
     monster::{
         self, Action, Answer, Board, CAFFEINE_SLEEP_MG, CAFFEINE_TRACE_MG, Caffeine, Can, Effect,
-        FLAVOURS, FoundIdentity, Gate, Levels, Notice, PasskeyStep, Section, Tracker, api,
+        FoundIdentity, Gate, Levels, Notice, PasskeyStep, Section, Tracker, api,
     },
 };
 use chrono::{Local, NaiveDate, TimeZone};
@@ -230,7 +230,10 @@ impl Page {
             }
             "add" => {
                 let id = text("flavour");
-                match FLAVOURS.iter().position(|flavour| flavour.id == id) {
+                match monster::flavours()
+                    .iter()
+                    .position(|flavour| flavour.id == id)
+                {
                     Some(index) => tracker.add_online(index, now()),
                     None => Vec::new(),
                 }
@@ -278,7 +281,11 @@ impl Page {
     }
 
     fn answered(&mut self, answer: Answer) -> Vec<Effect> {
+        let listed = matches!(answer, Answer::Flavours(Ok(_)));
         let effects = self.tracker.answer(answer);
+        if listed {
+            self.sink.send(&flavours());
+        }
         // A new card opens, also one found again after its answer was lost. Your channel hears
         // of it, if the account has this identity linked.
         if std::mem::take(&mut self.tracker.fresh) {
@@ -371,6 +378,11 @@ impl Page {
             Effect::Unlink(uid) => drop(tokio::spawn(async move {
                 let result = server.unlink(&uid).await;
                 reply(Answer::Linked(uid, result));
+            })),
+            Effect::Flavours => drop(tokio::spawn(async move {
+                reply(Answer::Flavours(
+                    server.items(api::tracker::Tracker::Monster).await,
+                ));
             })),
             Effect::Cans => drop(tokio::spawn(async move {
                 reply(Answer::Cans(server.cans().await));
@@ -613,7 +625,8 @@ fn caffeine(cans: &[Can], now: i64, weight_kg: Option<u32>, low_mg: Option<u32>)
     })
 }
 
-/// Every flavour, sent once: the list and its colours live in the shared rules.
+/// Every flavour, sent as the page opens and again when the server's list has come: the list and
+/// its colours live in the shared rules.
 fn flavours() -> Value {
     use api::monster::Rarity;
     let rarities: Vec<Value> = [
@@ -628,7 +641,7 @@ fn flavours() -> Value {
     .collect();
     json!({
         "type": "flavours",
-        "flavours": FLAVOURS.iter().enumerate().map(|(index, flavour)| {
+        "flavours": monster::flavours().iter().enumerate().map(|(index, flavour)| {
             let (sugar, kcal) = monster::nutrition(flavour);
             json!({
                 "id": flavour.id,

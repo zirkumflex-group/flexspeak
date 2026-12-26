@@ -25,6 +25,18 @@ curl -s localhost:8787/v1/leaderboard -H "authorization: Bearer $SESSION"
 
 Checks, all from this folder: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
 
+## The flavours, and other lists
+
+What can be added to a tracker (for Monster, the flavours) is a list built into the app and the backend, in [`packages/api/src/monster.rs`](../api/src/monster.rs). The backend can add to it and correct it without a release of either: the apps ask for the whole list (`GET /v1/trackers/monster/items`) at launch and keep it for the next one.
+
+```sh
+flexspeak-backend items monster                    # the list, one JSON object on each line
+flexspeak-backend items monster add ultra-teal "Ultra Teal" Ultra 062a2c 12c4c4 b0fff6 0a5a6a "Teal Zero"
+flexspeak-backend items monster remove ultra-teal  # refused once somebody has added one
+```
+
+`add` takes an id that never changes, the name, one of the lines there are, four colours (dark base, main, highlight, second) and any other names. With an id that is on the list it corrects that item. It works while the server runs, which has the change at once; an app has it from its next launch. In the container: `docker exec <container> flexspeak-backend items monster`.
+
 ## Environment
 
 | Variable | Default | What it does |
@@ -107,6 +119,7 @@ Everything is in `flexspeak.sqlite`:
 | `challenges` | Identity-linking challenges: whose, and when they run out (5 minutes, used once). |
 | `identities` | Linked TeamSpeak identities: uid, public key, where it was found, when it was linked. Never a private key. |
 | `cans` | Every can: its number in the collection, flavour, time, rarity and seed, whether it was imported (`legacy`), when it was removed, and the app's key for retrying an add. Removed cans stay, so their numbers are never reused, but are never listed or counted. |
+| `tracker_items` | What the owner added to a tracker's list since it was built in, or corrected on it, as JSON: an id, names, a line and four colours. Nobody's data. |
 | `settings` | One row per account: the app's settings as the JSON text it sent (an object, at most 256 KB), the version (counts saves from 1) and when it was last saved. The server never looks inside or logs it; only the app knows what is in it. |
 | `chat_lines` | Saved channel chat: the TeamSpeak server's uid, the channel, when it was said (by the backend's clock), the writer's uid and name as the server listed them, the text, and the account whose app sent it first. Writers include people who never use Flexspeak. Kept 30 days, at most 500 lines per channel. |
 | `chat_claims` | Which identity's app sent which line, under the key the app gave it, so each app's copy is matched once and a resent line isn't kept twice. Kept an hour. |

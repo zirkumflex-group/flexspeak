@@ -396,8 +396,13 @@ pub const SCENES: &[Scene] = &[
     ("contacts-tree-light", contacts_tree_light),
     ("contacts-tree-hackerman", contacts_tree_hackerman),
     ("contacts-chat", contacts_chat),
+    ("settings-extras", settings_extras),
+    ("settings-extras-light", settings_extras_light),
+    ("settings-extras-new", settings_extras_new),
+    ("settings-extras-search", settings_extras_search),
+    ("connected-no-extras", connected_no_extras),
     ("settings-contacts", settings_contacts),
-    ("settings-contacts-off", settings_contacts_off),
+    ("settings-contacts-nobody", settings_contacts_nobody),
     ("settings-contacts-hackerman", settings_contacts_hackerman),
     ("settings-contacts-many", settings_contacts_many),
     ("settings-contacts-import", settings_contacts_import),
@@ -834,6 +839,13 @@ fn dark(s: &mut App) {
     };
 }
 
+/// Previews have the extras on, and their own scenes switch them off.
+const EVERY_EXTRA: crate::extras::Chosen = crate::extras::Chosen {
+    whisper: Some(true),
+    monster: Some(true),
+    lyl: None,
+};
+
 fn saved(s: &mut App) {
     dark(s);
     s.onboarding = None;
@@ -861,8 +873,10 @@ fn saved(s: &mut App) {
     s.saved = Some(settings::Settings {
         servers: servers.clone(),
         nickname: "Jan".into(),
+        extras: EVERY_EXTRA,
         ..settings::Settings::default()
     });
+    s.extras = EVERY_EXTRA;
     s.servers = servers;
     s.address = "ts.zirkumflex.io".into();
     s.nickname = "Jan".into();
@@ -3148,6 +3162,7 @@ fn member(id: u16, name: &str, is_self: bool, mic_muted: bool) -> client::Member
             _ => vec![8],
         },
         channel_group: if id == 4 { 5 } else { 7 },
+        talk_power: 0,
         system: false,
     }
 }
@@ -3515,7 +3530,7 @@ fn monster_empty(s: &mut App) {
 /// A year of cans on and off: weekends and the odd run of busy weeks, so the board has some
 /// shape. Rarities come from a fixed key, so they spread as the odds say.
 fn year_of_cans() -> Vec<crate::monster::Can> {
-    use crate::monster::{Can, FLAVOURS, draw};
+    use crate::monster::{Can, draw, flavours};
     let now = chrono::Utc::now().timestamp();
     const DAY: i64 = 86_400;
     let mut cans = Vec::new();
@@ -3530,12 +3545,12 @@ fn year_of_cans() -> Vec<crate::monster::Can> {
             _ => 2,
         };
         for n in 0..cans_today {
-            let flavour = (state as usize + n) % (FLAVOURS.len() - 1);
+            let flavour = (state as usize + n) % (flavours().len() - 1);
             let id = cans.len() as i64 + 1;
-            let (rarity, seed) = draw(&[7; 32], FLAVOURS[flavour].id, day, id);
+            let (rarity, seed) = draw(&[7; 32], flavours()[flavour].id, day, id);
             cans.push(Can {
                 id,
-                flavour: FLAVOURS[flavour].id.into(),
+                flavour: flavours()[flavour].id.into(),
                 at: now - day * DAY,
                 rarity,
                 seed,
@@ -4061,7 +4076,7 @@ fn monster_rarities(s: &mut App) {
 /// A year of someone else's cans: `busy` from 0 (now and then) to 3 (most days), and `seed`
 /// so no two people match.
 fn sample_cans(seed: u32, busy: u32) -> Vec<crate::monster::Can> {
-    use crate::monster::{Can, FLAVOURS, draw};
+    use crate::monster::{Can, draw, flavours};
     let now = chrono::Utc::now().timestamp();
     const DAY: i64 = 86_400;
     let mut cans = Vec::new();
@@ -4076,12 +4091,12 @@ fn sample_cans(seed: u32, busy: u32) -> Vec<crate::monster::Can> {
         for n in 0..cans_today {
             // Some people stick to a few flavours, others try everything.
             let range = 6 + (seed as usize % 4) * 5;
-            let flavour = (state as usize / 7 + n) % range.min(FLAVOURS.len() - 1);
+            let flavour = (state as usize / 7 + n) % range.min(flavours().len() - 1);
             let id = cans.len() as i64 + 1;
-            let (rarity, card) = draw(&[seed as u8; 32], FLAVOURS[flavour].id, day, id);
+            let (rarity, card) = draw(&[seed as u8; 32], flavours()[flavour].id, day, id);
             cans.push(Can {
                 id,
-                flavour: FLAVOURS[flavour].id.into(),
+                flavour: flavours()[flavour].id.into(),
                 at: now - day * DAY,
                 rarity,
                 seed: card,
@@ -4641,9 +4656,9 @@ fn monster_flavour_aka(s: &mut App) {
 
 /// A flavour with no cans yet; the scene's cans leave out the catch-all.
 fn monster_flavour_new(s: &mut App) {
-    use crate::monster::{FLAVOURS, Section};
+    use crate::monster::{Section, flavours};
     stocked(s);
-    s.monster.section = Section::Flavour(FLAVOURS.len() - 1);
+    s.monster.section = Section::Flavour(flavours().len() - 1);
 }
 
 /// Hide system clients turned off: the server's query login sits in the Lobby. With it on,
@@ -5872,14 +5887,48 @@ fn member_menu_blocked(s: &mut App) {
     s.ui.member_menu = Some((3, rune::PointerPress { x: 150.0, y: 220.0 }));
 }
 
-fn settings_contacts_off(s: &mut App) {
+/// Settings › Extras of somebody who uses everything and is on LiveYourLife's server.
+fn settings_extras(s: &mut App) {
+    monster_leaderboard(s);
+    s.contacts.on = true;
+    s.servers.push(settings::Server::new("ts.lyl.gg"));
+    s.open_settings(SettingsPage::Extras);
+}
+
+fn settings_extras_light(s: &mut App) {
+    settings_extras(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// The same page as somebody new finds it.
+fn settings_extras_new(s: &mut App) {
+    settings_at(s, SettingsPage::Extras);
+    s.extras = Default::default();
+}
+
+/// An extra that is off is found where its switch is.
+fn settings_extras_search(s: &mut App) {
+    settings_extras_new(s);
+    s.settings_query = "whisper".into();
+}
+
+/// A server as somebody without extras sees it: a card opened by somebody else is a line like
+/// any other, and no row lights up.
+fn connected_no_extras(s: &mut App) {
+    monster_unboxed(s);
+    s.extras = Default::default();
+    s.server_mut().unboxed.clear();
+}
+
+fn settings_contacts_nobody(s: &mut App) {
     settings_at(s, SettingsPage::Friends);
+    s.contacts.on = true;
     s.identities.teamspeak = vec!["TS3Client/settings.db".into()];
 }
 
 fn settings_contacts(s: &mut App) {
     use crate::contacts::Standing;
-    settings_contacts_off(s);
+    settings_contacts_nobody(s);
     mark(s, "uid-2", "Mara", Standing::Friend);
     mark(s, "uid-3", "Theo", Standing::Blocked);
     mark(s, "uid-4", "Ines", Standing::Blocked);
@@ -5902,7 +5951,7 @@ fn settings_contacts_many(s: &mut App) {
 
 fn settings_contacts_import(s: &mut App) {
     use crate::contacts::{Found, Import, Standing};
-    settings_contacts_off(s);
+    settings_contacts_nobody(s);
     let found = |name: &str, standing| Found {
         uids: [name.to_owned()].into(),
         name: name.into(),
@@ -9215,6 +9264,7 @@ fn update_check_failed(s: &mut App) {
 mod tests {
     mod arrival;
     mod chat_panel;
+    mod extras;
     mod fit;
     mod servers;
     mod shortcuts;
@@ -13616,7 +13666,7 @@ mod tests {
             assert_eq!(offered.len(), count, "{line}");
             listed.extend(offered);
         }
-        assert_eq!(listed.len(), crate::monster::FLAVOURS.len());
+        assert_eq!(listed.len(), crate::monster::flavours().len());
         click(&mut rt, "monster-line-yours");
         assert_eq!(offered(&rt)[0], "ultra-white");
 
@@ -13996,7 +14046,7 @@ mod tests {
         assert!(rt.state.ui.monster_search.text.is_empty(), "done with it");
         assert_eq!(
             rt.state.monster.cans.last().unwrap().flavour,
-            crate::monster::FLAVOURS[first].id
+            crate::monster::flavours()[first].id
         );
 
         let mut rt = runtime(monster_search_none, (1100.0, 1500.0));
@@ -14332,7 +14382,7 @@ mod tests {
         settle(&mut rt);
         let visit = rt.state.monster.visit.as_ref().unwrap();
         let (favourite, _) = crate::monster::favourites(visit.cans.as_ref().unwrap(), "")[0];
-        let id = crate::monster::FLAVOURS[favourite].id;
+        let id = crate::monster::flavours()[favourite].id;
         let row = format!("legend-{id}");
         hover(&mut rt, &row);
         assert_eq!(rt.state.ui.monster.lit, Some(id));
@@ -14527,7 +14577,7 @@ mod tests {
                 })
                 .count()
         };
-        let all = crate::monster::FLAVOURS.len();
+        let all = crate::monster::flavours().len();
         let found = crate::monster::standing(&rt.state.monster.cans).flavours;
         assert_eq!(places(&rt), all);
         click(&mut rt, "monster-album-1");
@@ -16784,7 +16834,7 @@ mod tests {
         assert_eq!(rt.state.ui.settings_pick, 0);
         key(&mut rt, rune::Key::Escape, false);
         // A sound inside a closed group is found too, and its group opens for it.
-        key(&mut rt, rune::Key::Text("whisper to".into()), false);
+        key(&mut rt, rune::Key::Text("whispering to you".into()), false);
         click(&mut rt, "result-0");
         settle(&mut rt);
         assert_eq!(rt.state.settings_page, Some(SettingsPage::Sound));

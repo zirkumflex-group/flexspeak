@@ -13,7 +13,7 @@ use super::forming::{card_points, give_places, lies, pull, run};
 use super::letters::{Letters, lay_out};
 use super::pours::Pouring;
 use crate::monster::clues::{COLOUR_MS, Pour, drop_lands, hoops};
-use crate::monster::{self, Beat, FLAVOURS, Rarity, Reveal};
+use crate::monster::{self, Beat, Rarity, Reveal, flavours};
 use flexspeak_fluid::{Dice, Fluid, Particle, Place, State, Vec3, swirl};
 
 /// Points a millimetre takes at the depth of the card: the can is a little smaller than life.
@@ -198,7 +198,7 @@ impl Walkout {
     /// The opening of `reveal` seen from `now` on, in a cabinet `room` points wide.
     pub fn new(reveal: &Reveal, room: f32, now: f32) -> Self {
         let rarity = reveal.rarity;
-        let flavour = &FLAVOURS[reveal.flavour.min(FLAVOURS.len() - 1)];
+        let flavour = &flavours()[reveal.flavour.min(flavours().len() - 1)];
         let n = rarity.index();
         let seconds = |ms: u32| ms as f32 / 1000.0;
         let begins = |beat: Beat| seconds(beat.begins(rarity));

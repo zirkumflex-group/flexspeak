@@ -24,13 +24,15 @@ pub struct RoleIcons {
 }
 
 impl RoleIcons {
-    /// Reads everyone's roles anew. Returns the pictures to get, those of your channel first.
-    pub fn read(&mut self, state: &Snapshot) -> Vec<u32> {
-        if !lyl::is(state) {
+    /// Reads everyone's roles anew where the server's ranks are `shown`, and puts the people in
+    /// each channel in their order. Returns the pictures to get, those of your channel first.
+    pub fn read(&mut self, state: &mut Snapshot, shown: bool) -> Vec<u32> {
+        if !shown {
             *self = Self::default();
             return Vec::new();
         }
         let roles = Roles::read(state);
+        roles.sort(state);
         let everyone = || state.channels.iter().flat_map(|channel| &channel.members);
         self.people = everyone()
             .map(|member| (member.id, roles.of(member)))
@@ -165,22 +167,22 @@ mod tests {
             (899, "Jan", &[], 0),
             (899, "Ida", &[261, 208], 0),
         ];
-        let state = state(people);
+        let mut state = state(people);
         let mut icons = RoleIcons::default();
-        assert_eq!(icons.read(&state), [ADMIN, OFFICER, TAXI]);
-        assert!(icons.read(&state).is_empty(), "they are on their way");
+        assert_eq!(icons.read(&mut state, true), [ADMIN, OFFICER, TAXI]);
+        let again = icons.read(&mut state, true);
+        assert!(again.is_empty(), "they are on their way");
         icons.arrived(ADMIN, picture());
-        let ida = &state.current_members()[1];
+        let ida = &state.current_members()[0].clone();
+        assert_eq!(ida.name, "Ida");
         assert_eq!(icons.of(ida).len(), 2);
         let drawn: Vec<_> = icons.drawn(ida).map(|(role, _)| role.icon).collect();
         assert_eq!(drawn, [ADMIN], "the other has no picture yet");
         // What didn't come is asked for again on the next connection.
         icons.reconnected();
-        assert_eq!(icons.read(&state), [OFFICER, TAXI]);
+        assert_eq!(icons.read(&mut state, true), [OFFICER, TAXI]);
         // Any other server has none of this.
-        let mut other = state.clone();
-        other.server_uid = "other".into();
-        assert!(icons.read(&other).is_empty());
+        assert!(icons.read(&mut state, false).is_empty());
         assert!(icons.of(ida).is_empty());
     }
 
@@ -191,10 +193,11 @@ mod tests {
             (899, "Jan", &[], 0),
             (899, "Ole", &[261, 395, 480, 242], 183),
         ];
-        let state = state(people);
+        let mut state = state(people);
         let mut icons = RoleIcons::default();
-        assert_eq!(icons.read(&state), [OFFICER]);
-        let ole = &state.current_members()[1];
+        assert_eq!(icons.read(&mut state, true), [OFFICER]);
+        let ole = &state.current_members()[0];
+        assert_eq!(ole.name, "Ole");
         let names = |icons: &RoleIcons| -> Vec<_> {
             let drawn = icons.drawn(ole);
             drawn.map(|(role, _)| role.name.clone()).collect()

@@ -481,6 +481,67 @@ async fn an_import_is_checked() {
 }
 
 #[tokio::test]
+async fn the_flavours_can_be_added_to_and_corrected_while_the_server_runs() {
+    use flexspeak_api::tracker::{Item, Items, Tracker};
+    use flexspeak_backend::{items, put_item, remove_item};
+
+    let server = Server::new(false);
+    let (session, _) = server.sign_in("sam@example.com").await;
+    let dir = server.data_dir();
+    let monster = Tracker::Monster;
+    let path = "/v1/trackers/monster/items";
+    let built_in = monster.built_in();
+    let listed = async || -> Vec<Item> {
+        let answer = server.get(path, &session).await;
+        serde_json::from_value::<Items>(answer.body).unwrap().items
+    };
+    assert_eq!(listed().await, built_in);
+    let unknown = server.get("/v1/trackers/tea/items", &session).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    let nobody = server.send(Method::GET, path, None, None, None).await;
+    assert_eq!(nobody.status, StatusCode::UNAUTHORIZED);
+
+    let teal = Item {
+        id: "ultra-teal".into(),
+        name: "Ultra Teal".into(),
+        line: "Ultra".into(),
+        palette: [0x062a2c, 0x12c4c4, 0xb0fff6, 0x0a5a6a],
+        aliases: vec!["Teal Zero".into()],
+    };
+    let refused = server.add_can(&session, "ultra-teal", "k1").await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    put_item(&dir, monster, &teal).unwrap();
+    let list = listed().await;
+    assert_eq!(list.len(), built_in.len() + 1);
+    assert_eq!(list.last(), Some(&teal));
+    assert_eq!(items(&dir, monster).unwrap(), list);
+
+    // One that is there is corrected where it stands, and goes back when that is taken off.
+    let mut original = built_in[0].clone();
+    original.aliases.push("The Green One".into());
+    put_item(&dir, monster, &original).unwrap();
+    assert_eq!(listed().await[0], original);
+    remove_item(&dir, monster, &original.id).unwrap();
+    assert_eq!(listed().await[0], built_in[0]);
+    assert!(remove_item(&dir, monster, &original.id).is_err());
+
+    // What nobody could show, or tell from another, isn't taken.
+    let mut twin = teal.clone();
+    twin.id = "teal-again".into();
+    assert!(put_item(&dir, monster, &twin).is_err());
+    assert!(remove_item(&dir, monster, "teal-again").is_err());
+
+    let added = server.add_can(&session, "ultra-teal", "k1").await;
+    assert_eq!(added.status, StatusCode::OK, "{:?}", added.body);
+    assert_eq!(added.body["flavour"], "ultra-teal");
+    assert!(
+        remove_item(&dir, monster, "ultra-teal").is_err(),
+        "someone has one"
+    );
+    assert_eq!(listed().await.last(), Some(&teal));
+}
+
+#[tokio::test]
 async fn the_leaderboard_ranks_collections_and_leaves_out_hidden_people() {
     let server = Server::new(false);
     let mut people = Vec::new();

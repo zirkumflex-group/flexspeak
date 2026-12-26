@@ -15,6 +15,7 @@ use super::{
     ServersMenu, channel_info, chat, connection, dispatch, icons, log, members, menus, monster,
     rail, send, statistics, streams,
 };
+use crate::extras::Extra;
 use crate::whisper_app::Msg;
 use crate::{App, Message, Tab, client, usage};
 
@@ -126,23 +127,7 @@ fn header(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
     bar = bar
         .child(el().grow(1.0))
         .child(connection::reading(s, t).mr(4.0));
-    let monster = s.tab == Tab::Monster;
-    bar = bar.child(icon_button(
-        t,
-        "Monster",
-        &icons::CAN,
-        "Monster collection",
-        if monster {
-            Variant::Active
-        } else {
-            Variant::Ghost
-        },
-        Some(Message::ShowTab(if monster {
-            Tab::Home
-        } else {
-            Tab::Monster
-        })),
-    ));
+    bar = bar.children(trackers(s, t));
     let open = s.settings_page.is_some();
     bar = bar.child(icon_button(
         t,
@@ -165,6 +150,29 @@ fn header(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
         }),
     ));
     bar
+}
+
+/// The way to what you track, for those that are switched on (Settings > Extras).
+fn trackers(s: &App, t: &Theme) -> Option<El> {
+    let open = s.tab == Tab::Monster;
+    s.monster_on().then(|| {
+        icon_button(
+            t,
+            "Monster",
+            &icons::CAN,
+            "Monster collection",
+            if open {
+                Variant::Active
+            } else {
+                Variant::Ghost
+            },
+            Some(Message::ShowTab(if open {
+                Tab::Home
+            } else {
+                Tab::Monster
+            })),
+        )
+    })
 }
 
 /// Whether a server's window (rail, channels, stage, chat) is up rather than the saved list.
@@ -2263,7 +2271,7 @@ fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 }),
         );
     // Your own channel hears you anyway.
-    if !current {
+    if !current && s.extra_on(Extra::Whisper) {
         menu = menu.item(
             MenuItem::new("Whisper to Channel")
                 .key("channel-whisper")

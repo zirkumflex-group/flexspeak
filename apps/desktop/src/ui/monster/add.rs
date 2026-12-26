@@ -11,7 +11,7 @@ use super::super::{dispatch, icons, send};
 use super::cards::{dot, flavour_can};
 use super::{Page, chip, search_box, set};
 use crate::monster::facts::{self, Pick, Why};
-use crate::monster::{self, FLAVOURS, Flavour, Notice};
+use crate::monster::{self, Flavour, Notice, flavours};
 use crate::{App, Message};
 
 /// The least width of a tile, and the gap between two.
@@ -35,7 +35,9 @@ pub fn panel(s: &App, t: &Theme, k: &Kit, w: f32) -> El {
     let columns = (((w + GAP) / (TILE + GAP)) as usize).clamp(1, PICKS);
 
     let matches = if searching {
-        monster::favourites(&tracker.cans, &tracker.query)
+        let mut found = monster::favourites(&tracker.cans, &tracker.query);
+        found.retain(|(index, _)| monster::offered(*index));
+        found
     } else {
         Vec::new()
     };
@@ -43,7 +45,7 @@ pub fn panel(s: &App, t: &Theme, k: &Kit, w: f32) -> El {
         k,
         &s.ui.monster_search,
         |s: &mut App| &mut s.ui.monster_search,
-        &format!("Search all {} flavours", FLAVOURS.len()),
+        &format!("Search all {} flavours", flavours().len()),
         Some(Message::MonsterSearch),
         // Enter takes the first match, so a search and Enter is the quickest way in.
         matches
@@ -96,8 +98,8 @@ pub fn panel(s: &App, t: &Theme, k: &Kit, w: f32) -> El {
         }
     } else if let Some(line) = line {
         let counts = monster::favourites(&tracker.cans, "");
-        let of_line = |index: &usize| FLAVOURS[*index].line == line;
-        for index in (0..FLAVOURS.len()).filter(of_line) {
+        let of_line = |index: &usize| flavours()[*index].line == line && monster::offered(*index);
+        for index in (0..flavours().len()).filter(of_line) {
             let count = counts
                 .iter()
                 .find(|(known, _)| *known == index)
@@ -249,7 +251,7 @@ fn why(pick: &Pick) -> String {
 /// before it adds one. `open` is false while a card is being opened, or the collection can't be
 /// saved; `enter` marks the one the Enter key takes.
 fn tile(s: &App, t: &Theme, index: usize, h: f32, caption: String, open: bool, enter: bool) -> El {
-    let flavour: &Flavour = &FLAVOURS[index];
+    let flavour: &Flavour = &flavours()[index];
     let key = format!("monster-flavour-{}", flavour.id);
     let pointed = s.ui.can_hover.as_deref() == Some(key.as_str());
     let aka = flavour.also_known_as();

@@ -504,13 +504,14 @@ fn fields(settings: &impl serde::Serialize) -> Map<String, Value> {
 /// The travelling settings made of parts that mean something on their own: a saved server, one
 /// person's volume, a switch. Two computers can each change another part of one. The rest are
 /// one value each, since half of one stream quality and half of another is nobody's choice.
-const IN_PARTS: [&str; 9] = [
+const IN_PARTS: [&str; 10] = [
     "servers",
     "appearance",
     "chat",
     "sounds",
     "user_audio",
     "contacts",
+    "extras",
     "stream_volumes",
     "stream_muted",
     "caffeine",

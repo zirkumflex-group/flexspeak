@@ -5,7 +5,8 @@
 use std::collections::HashSet;
 
 use super::{
-    Can, FLAVOURS, FoundIdentity, Gate, Notice, PasskeyStep, Person, Ranking, Section, Tracker, api,
+    Can, FoundIdentity, Gate, Notice, PasskeyStep, Person, Ranking, Section, Tracker, api,
+    flavours, list,
 };
 use api::{Problem, problem};
 
@@ -40,6 +41,8 @@ pub enum Effect {
     Link(String),
     Unlink(String),
     Cans,
+    /// The flavours there are, by the server's list.
+    Flavours,
     Add(api::AddCan),
     Import(api::Import),
     Leaderboard(Ranking),
@@ -65,6 +68,7 @@ pub enum Answer {
     /// How linking the identity with this uid went, or unlinking it.
     Linked(String, Result<api::Me, Problem>),
     Cans(Result<api::Cans, Problem>),
+    Flavours(Result<api::tracker::Items, Problem>),
     Added(Result<api::Can, Problem>),
     Imported(Result<api::Imported, Problem>),
     Leaderboard(Ranking, Result<api::Leaderboard, Problem>),
@@ -195,6 +199,11 @@ impl Tracker {
         self.server.is_some()
     }
 
+    /// Whether the server has said what is in the collection.
+    pub fn cans_known(&self) -> bool {
+        self.cans_known
+    }
+
     /// Whether what is in the collection is still to be heard from the server: it is on its way,
     /// or couldn't be fetched. Its figures aren't zero then, they are unknown.
     pub fn unread(&self) -> bool {
@@ -273,9 +282,20 @@ impl Tracker {
             }
             return Vec::new();
         }
+        if self.off {
+            return vec![Effect::Me];
+        }
         self.loading = self.cans.is_empty();
         self.added_since = None;
-        vec![Effect::Me, Effect::Cans]
+        self.with_flavours(vec![Effect::Me, Effect::Cans])
+    }
+
+    /// These requests and the one for the flavours, unless this run has them.
+    fn with_flavours(&self, mut effects: Vec<Effect>) -> Vec<Effect> {
+        if !self.flavours_known {
+            effects.push(Effect::Flavours);
+        }
+        effects
     }
 
     /// What launch asks of the server, with a session kept from before: the account and its
@@ -285,9 +305,12 @@ impl Tracker {
         if !self.online() || self.session.is_none() || self.gate.is_some() {
             return Vec::new();
         }
+        if self.off {
+            return vec![Effect::Me];
+        }
         self.warming = true;
         self.added_since = None;
-        vec![Effect::Me, Effect::Cans]
+        self.with_flavours(vec![Effect::Me, Effect::Cans])
     }
 
     /// Settings sync heard from the server that the session has ended: the page asks to sign
@@ -590,11 +613,15 @@ impl Tracker {
         self.refresh_identities();
         self.cans.clear();
         self.cans_known = false;
-        self.loading = true;
         let mut effects = vec![Effect::Keep(Some(session))];
         if self.found.is_empty() {
             effects.push(Effect::FindIdentity);
         }
+        if self.off {
+            return effects;
+        }
+        self.loading = true;
+        effects = self.with_flavours(effects);
         effects.push(self.import().unwrap_or(Effect::Cans));
         effects
     }
@@ -602,7 +629,7 @@ impl Tracker {
     /// Sends the cans kept on this computer to an account that has none from a computer yet,
     /// unless they are on their way.
     fn import(&mut self) -> Option<Effect> {
-        let wanted = self.me.as_ref().is_some_and(|me| !me.imported);
+        let wanted = !self.off && self.me.as_ref().is_some_and(|me| !me.imported);
         if !wanted || self.importing || self.local.is_empty() {
             return None;
         }
@@ -663,7 +690,7 @@ impl Tracker {
     /// Records a can of this flavour on the server, tapped at `now` (Unix seconds). Taps wait
     /// while a card opens or another can is on its way, so a double tap adds one.
     pub fn add_online(&mut self, flavour: usize, now: i64) -> Vec<Effect> {
-        let Some(flavour) = FLAVOURS.get(flavour) else {
+        let Some(flavour) = flavours().get(flavour) else {
             return Vec::new();
         };
         if self.session.is_none() || self.adding || self.loading || self.reveal.is_some() {
@@ -993,6 +1020,21 @@ impl Tracker {
                     }
                 }
             }
+            // Without an answer, or from a server that has no list, the flavours known here do.
+            Answer::Flavours(result) => {
+                match result {
+                    Ok(items) => {
+                        self.flavours_known = true;
+                        list::take(items);
+                    }
+                    Err(problem) => tracing::debug!(
+                        target: "flexspeak::monster",
+                        error = %problem.error,
+                        "the flavours weren't fetched"
+                    ),
+                }
+                Vec::new()
+            }
             Answer::Added(result) => {
                 if !signed {
                     return Vec::new();
@@ -1187,6 +1229,8 @@ mod tests {
     const UID: &str = "Zk3vQ0pT8mYw1LhNf6RdXc2Ae9s=";
     /// When a can is tapped, in Unix seconds.
     const NOW: i64 = 1_798_100_000;
+    /// What the page opening, or a launch, asks for.
+    const OPENING: [Effect; 3] = [Effect::Me, Effect::Cans, Effect::Flavours];
 
     fn me() -> api::Me {
         api::Me {
@@ -1263,7 +1307,7 @@ mod tests {
     #[test]
     fn a_kept_session_opens_the_page_and_loads_the_collection() {
         let mut t = online();
-        assert_eq!(t.connect(Some("s1".into())), [Effect::Me, Effect::Cans]);
+        assert_eq!(t.connect(Some("s1".into())), OPENING);
         assert_eq!(t.gate, None);
         assert!(t.loading);
         t.answer(Answer::Cans(Ok(api::Cans {
@@ -1282,7 +1326,7 @@ mod tests {
     fn the_page_loads_the_collection_while_the_identity_step_is_open() {
         let mut t = signed_in();
         t.gate = Some(Gate::Identity(Vec::new()));
-        assert_eq!(t.connect(None), [Effect::Me, Effect::Cans]);
+        assert_eq!(t.connect(None), OPENING);
         assert!(matches!(t.gate, Some(Gate::Identity(_))));
     }
 
@@ -1327,7 +1371,7 @@ mod tests {
         assert!(t.warm().is_empty());
         assert_eq!(t.gate, None, "signing in waits for the page");
         t.session = Some("s1".into());
-        assert_eq!(t.warm(), [Effect::Me, Effect::Cans]);
+        assert_eq!(t.warm(), OPENING);
         // Offline at launch is nothing to report on a page nobody has opened.
         t.answer(Answer::Cans(Err(Problem {
             error: problem::SERVER.into(),
@@ -1498,7 +1542,14 @@ mod tests {
             session: "s1".into(),
             me: me(),
         })));
-        assert_eq!(effects, [Effect::Keep(Some("s1".into())), Effect::Cans]);
+        assert_eq!(
+            effects,
+            [
+                Effect::Keep(Some("s1".into())),
+                Effect::Flavours,
+                Effect::Cans
+            ]
+        );
         assert_eq!(t.session.as_deref(), Some("s1"));
         assert_eq!(t.gate, Some(Gate::Identity(vec![own()])));
         assert_eq!(t.act(Action::Link(0)), [Effect::Link(UID.into())]);
@@ -2182,6 +2233,11 @@ mod tests {
             session: "s2".into(),
             me: me(),
         })));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Import(_)))
+        );
         assert_eq!(effects.last(), Some(&Effect::Cans));
         // Refused as taken (imported from another computer), it still loads the collection.
         let mut t = signed_in();
@@ -2245,7 +2301,7 @@ mod tests {
         t.answer(sent(&[]));
 
         // The page opens again, or the app starts.
-        assert_eq!(t.connect(None), [Effect::Me, Effect::Cans]);
+        assert_eq!(t.connect(None), OPENING);
         assert_eq!(t.answer(Answer::Me(Ok(empty()))), [import]);
         let done = Answer::Imported(Ok(api::Imported { imported: 2 }));
         assert_eq!(t.answer(done), [Effect::Cans]);

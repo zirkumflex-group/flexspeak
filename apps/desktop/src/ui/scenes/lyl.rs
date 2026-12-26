@@ -122,10 +122,16 @@ fn on_lyl(s: &mut App, people: &[Person]) {
     session.connected = true;
     session.muted = true;
     session.state = state(people);
-    for icon in session.role_icons.read(&session.state) {
+    for icon in session.role_icons.read(&mut session.state, true) {
         session.role_icons.arrived(icon, plate(icon));
     }
     let _ = s.update(crate::Message::SwitchServer(id));
+}
+
+/// Somebody's number, by their name.
+fn person(s: &App, name: &str) -> u16 {
+    let mut here = s.server().state.current_members().iter();
+    here.find(|member| member.name == name).expect(name).id
 }
 
 /// A picture of 16 by 16 for a role: a plate in a colour of its own with a mark on it.
@@ -180,7 +186,7 @@ pub fn lyl_light(s: &mut App) {
 /// Moving someone there: the list has the tree's headings and names.
 pub fn lyl_move(s: &mut App) {
     lyl(s);
-    let id = s.server().state.current_members()[1].id;
+    let id = person(s, "Mika");
     s.ui.member_menu = Some((id, rune::PointerPress { x: 150.0, y: 250.0 }));
     s.ui.move_menu = true;
 }
@@ -215,7 +221,7 @@ pub fn lyl_names(s: &mut App) {
 /// The dialog with the groups of somebody who has a few.
 pub fn lyl_groups(s: &mut App) {
     lyl_names(s);
-    let id = s.server().state.current_members()[2].id;
+    let id = person(s, "Finn");
     let _ = s.update(crate::Message::OpenGroups(vec![id]));
     s.sync_fields();
 }
@@ -248,7 +254,7 @@ pub fn lyl_channel_group(s: &mut App) {
 /// The Stats page of somebody with a dozen groups.
 pub fn lyl_stats(s: &mut App) {
     lyl_names(s);
-    let id = s.server().state.current_members()[2].id;
+    let id = person(s, "Finn");
     s.ui.member_menu = Some((id, rune::PointerPress { x: 150.0, y: 150.0 }));
     s.ui.member_stats = true;
 }

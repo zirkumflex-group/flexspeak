@@ -7,6 +7,8 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::tracker::Item;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Flavour {
     /// What the database stores; never changes once shipped.
@@ -42,6 +44,38 @@ impl Flavour {
     }
 }
 
+impl From<&Flavour> for Item {
+    fn from(flavour: &Flavour) -> Self {
+        Self {
+            id: flavour.id.into(),
+            name: flavour.name.into(),
+            line: flavour.line.into(),
+            palette: flavour.palette,
+            aliases: flavour.aliases.iter().map(|&alias| alias.into()).collect(),
+        }
+    }
+}
+
+impl From<Item> for Flavour {
+    /// The flavour an item of the backend's list is. What it holds is kept for good, as the
+    /// flavours built in are: a list is taken once a launch or so, and is a few kilobytes.
+    fn from(item: Item) -> Self {
+        let keep = |text: String| -> &'static str { text.leak() };
+        let aliases: Vec<&'static str> = item.aliases.into_iter().map(keep).collect();
+        Self {
+            id: keep(item.id),
+            name: keep(item.name),
+            line: keep(item.line),
+            palette: item.palette,
+            aliases: aliases.leak(),
+        }
+    }
+}
+
+/// The flavour of a can that is none of the others.
+pub const OTHER: &str = "other";
+
+/// The flavours built in. The backend may know more of them ([`crate::tracker`]).
 #[rustfmt::skip]
 pub const FLAVOURS: &[Flavour] = &[
     flavour("original", "Original", "Classic", [0x0b120a, 0x7ddc1f, 0xd4ff5c, 0x2b7a0b]),
@@ -194,15 +228,6 @@ impl Flavour {
     }
 }
 
-pub fn flavour_by_id(id: &str) -> Option<(usize, &'static Flavour)> {
-    FLAVOURS.iter().enumerate().find(|(_, f)| f.id == id)
-}
-
-/// The flavour a saved can names, or the catch-all if a later build dropped it.
-pub fn flavour_or_other(id: &str) -> &'static Flavour {
-    flavour_by_id(id).map_or(&FLAVOURS[FLAVOURS.len() - 1], |(_, f)| f)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Rarity {
@@ -293,15 +318,12 @@ pub fn draw(key: &[u8; 32], flavour: &str, at: i64, number: i64) -> (Rarity, u16
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Ranking {
-    /// Different cards: each flavour at each rarity, out of `CARDS`.
+    /// Different cards: each flavour at each rarity.
     #[default]
     Collection,
     Legendary,
     Flavours,
 }
-
-/// Every flavour at every rarity: a complete collection.
-pub const CARDS: usize = FLAVOURS.len() * Rarity::ALL.len();
 
 impl Ranking {
     pub const ALL: [Self; 3] = [Self::Collection, Self::Legendary, Self::Flavours];
@@ -318,10 +340,10 @@ impl Ranking {
 /// Where someone stands, for each way of ranking.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Standing {
-    /// Different cards, out of `CARDS`.
+    /// Different cards.
     pub cards: usize,
     pub legendary: usize,
-    /// Different flavours, out of `FLAVOURS.len()`.
+    /// Different flavours.
     pub flavours: usize,
 }
 
@@ -369,14 +391,17 @@ mod tests {
     }
 
     #[test]
-    fn every_flavour_has_a_unique_id() {
-        let ids: HashSet<_> = FLAVOURS.iter().map(|f| f.id).collect();
-        assert_eq!(ids.len(), FLAVOURS.len());
+    fn a_flavour_is_the_same_after_a_trip_through_the_list() {
+        for flavour in FLAVOURS {
+            assert_eq!(&Flavour::from(Item::from(flavour)), flavour);
+        }
+        assert!(FLAVOURS.iter().any(|flavour| flavour.id == OTHER));
     }
 
     #[test]
     fn a_flavour_is_found_by_any_of_its_names() {
-        let (_, top_speed) = flavour_by_id("lewis-hamilton").unwrap();
+        let by_id = |id: &str| FLAVOURS.iter().find(|flavour| flavour.id == id).unwrap();
+        let top_speed = by_id("lewis-hamilton");
         assert_eq!(
             top_speed.name, "Top Speed",
             "the id stays, the name follows the can"
@@ -387,28 +412,11 @@ mod tests {
             !top_speed.matches(&["throttle", "hamilton"]),
             "one name at a time"
         );
-        let (_, original) = flavour_by_id("original").unwrap();
-        assert_eq!(original.also_known_as(), None);
+        assert_eq!(by_id("original").also_known_as(), None);
         assert_eq!(
-            flavour_by_id("ripper")
-                .unwrap()
-                .1
-                .also_known_as()
-                .as_deref(),
+            by_id("ripper").also_known_as().as_deref(),
             Some("Also known as M-80, Juiced Ripper")
         );
-    }
-
-    #[test]
-    fn no_alias_repeats_another_flavours_name() {
-        for flavour in FLAVOURS {
-            for alias in flavour.aliases {
-                assert!(
-                    FLAVOURS.iter().all(|f| !f.name.eq_ignore_ascii_case(alias)),
-                    "{alias} names another flavour"
-                );
-            }
-        }
     }
 
     #[test]

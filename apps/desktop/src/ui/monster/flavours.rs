@@ -16,7 +16,7 @@ use super::collection::{Stack, Viewing, grid, more, tile};
 use super::figures::{ByDay, UNKNOWN, share_bar};
 use super::words::{cans as cans_text, days, local_date, percent, short_date};
 use super::{Look, fact, search_box, stage, year};
-use crate::monster::{self, Board, Can, FLAVOURS, Flavour, Rarity, Section, facts};
+use crate::monster::{self, Board, Can, Flavour, Rarity, Section, facts, flavours};
 use crate::{App, Message};
 
 /// Which flavours the album shows.
@@ -52,7 +52,7 @@ const BETWEEN: f32 = 26.0;
 /// it whether you have found it or not, so all of them are in sight at once.
 pub fn album(s: &App, t: &Theme, k: &Kit, room: f32, reduced: bool) -> Vec<El> {
     let counted = s.monster.counted();
-    let mut cans: Vec<Vec<&Can>> = vec![Vec::new(); FLAVOURS.len()];
+    let mut cans: Vec<Vec<&Can>> = vec![Vec::new(); flavours().len()];
     for can in counted.iter() {
         cans[can.flavour_index()].push(can);
     }
@@ -90,12 +90,12 @@ pub fn album(s: &App, t: &Theme, k: &Kit, room: f32, reduced: bool) -> Vec<El> {
                             }),
                         )
                         .child(
-                            text(format!("of {} flavours found", FLAVOURS.len()))
+                            text(format!("of {} flavours found", flavours().len()))
                                 .font(ty::TITLE)
                                 .color(t.muted),
                         ),
                 )
-                .child(share_bar(t, found as f32 / FLAVOURS.len() as f32, t.accent).w(280.0)),
+                .child(share_bar(t, found as f32 / flavours().len() as f32, t.accent).w(280.0)),
         )
         .child(el().grow(1.0))
         .child(
@@ -133,9 +133,9 @@ pub fn album(s: &App, t: &Theme, k: &Kit, room: f32, reduced: bool) -> Vec<El> {
     lines.sort_by_key(|(_, of_line)| std::cmp::Reverse(*of_line));
     let mut shelves = Vec::new();
     for (line, of_line) in lines {
-        let in_line = || (0..FLAVOURS.len()).filter(|index| FLAVOURS[*index].line == line);
+        let in_line = || (0..flavours().len()).filter(|index| flavours()[*index].line == line);
         let shown: Vec<usize> = in_line()
-            .filter(|index| album.shows(&cans[*index]) && FLAVOURS[*index].matches(&words))
+            .filter(|index| album.shows(&cans[*index]) && flavours()[*index].matches(&words))
             .collect();
         if shown.is_empty() {
             continue;
@@ -241,7 +241,7 @@ fn shelf(line: &str, found: String, places: Vec<El>, across: usize, w: f32, edge
 /// A flavour's place on the shelf: its can lit in its own colour, with how many you had and a
 /// dot for each rarity you've pulled, or the can in the dark until you find it.
 fn place(s: &App, t: &Theme, index: usize, cans: &[&Can], reduced: bool) -> El {
-    let flavour = &FLAVOURS[index];
+    let flavour = &flavours()[index];
     let key = format!("flavour-{}", flavour.id);
     let pointed = s.ui.can_hover.as_deref() == Some(key.as_str());
     let found = !cans.is_empty();
@@ -347,7 +347,7 @@ pub fn page(
     today: NaiveDate,
     reduced: bool,
 ) -> Vec<El> {
-    let Some(flavour) = FLAVOURS.get(index) else {
+    let Some(flavour) = flavours().get(index) else {
         return Vec::new();
     };
     let tracker = &s.monster;

@@ -1,0 +1,166 @@
+//! Settings > Extras: a switch for each part of Flexspeak not everyone wants
+//! (`crate::extras`), and the way to those that are on.
+
+use rune::{El, Icon, col, el, icon, row, text};
+use rune_kit::Kit;
+
+use super::super::theme::{Theme, radius, size, ty};
+use super::super::widgets::{Variant, button, faint, group_note};
+use super::super::{icons, rail};
+use super::{Row, Section, item, switch_to};
+use crate::extras::Extra;
+use crate::{App, Message};
+
+/// What the page and the sidebar call them.
+fn title(extra: Extra) -> &'static str {
+    match extra {
+        Extra::Whisper => "Whisper",
+        Extra::Friends => "Friends and blocked people",
+        Extra::Monster => "Monster",
+        Extra::Lyl => "LiveYourLife",
+    }
+}
+
+fn detail(extra: Extra) -> &'static str {
+    match extra {
+        Extra::Whisper => "Talk to chosen people and channels only.",
+        Extra::Friends => "Green and red names, with sounds of their own.",
+        Extra::Monster => "The cans you drink: your caffeine, and a card for each.",
+        Extra::Lyl => "Ranks beside names, highest on top, and the channels in order.",
+    }
+}
+
+/// What finds it by search, on or off.
+fn terms(extra: Extra) -> &'static str {
+    match extra {
+        Extra::Whisper => {
+            "whisper lists whisperlist push to whisper private talk reply back import teamspeak ts3"
+        }
+        Extra::Friends => {
+            "friends friend blocked block foe contacts mark mute colour color green red name import teamspeak ts3"
+        }
+        Extra::Monster => {
+            "monster cans can energy drink caffeine collection cards tracker tracking leaderboard"
+        }
+        Extra::Lyl => {
+            "liveyourlife lyl ts.lyl.gg altis life ranks roles icons channels sorted order"
+        }
+    }
+}
+
+/// What its button says while it is on: its settings, or its page.
+fn leads_to(extra: Extra) -> Option<&'static str> {
+    match extra {
+        Extra::Whisper | Extra::Friends => Some("Settings"),
+        Extra::Monster => Some("Open"),
+        Extra::Lyl => None,
+    }
+}
+
+fn mark(t: &Theme, glyph: &'static Icon) -> El {
+    el().size(28.0, 28.0)
+        .radius(radius::CONTROL)
+        .center()
+        .fill(t.wash(0.06))
+        .child(icon(glyph, 15.0).color(t.muted).a11y_hidden())
+        .a11y_hidden()
+}
+
+fn extra_row(t: &Theme, k: &Kit, extra: Extra, on: bool, mark: El) -> Row {
+    let (name, key) = (title(extra), format!("extra-{extra:?}").to_lowercase());
+    let open = leads_to(extra).filter(|_| on).map(|says| {
+        button(
+            t,
+            &format!("{key}-open"),
+            says,
+            None,
+            Variant::Secondary,
+            Some(Message::ExtraOpen(extra)),
+        )
+        .label(format!("{name}: {says}"))
+    });
+    let flip = switch_to(&key, name, on, true, k, Message::Extra(extra, !on));
+    item(
+        name,
+        terms(extra),
+        line(t, mark, name, detail(extra), open, flip),
+    )
+}
+
+/// A row: its mark, what it is, and its switch, after the button to it where there is one.
+fn line(t: &Theme, mark: El, name: &str, detail: &str, open: Option<El>, flip: El) -> El {
+    row()
+        .w_full()
+        .min_h(56.0)
+        .px(size::CARD_PAD)
+        .py(8.0)
+        .gap(12.0)
+        .center_y()
+        .child(mark)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(name.to_owned()).font(ty::BODY).color(t.text).wrap())
+                .child(faint(t, detail)),
+        )
+        .children(open)
+        .child(flip)
+}
+
+/// Whether others see any of it. It is the account's, so without one there is nobody to share
+/// with. It stays after the page is switched off: what is in the account can still be seen.
+fn sharing(s: &App, t: &Theme, k: &Kit) -> Option<Row> {
+    if s.monster.session.is_none() || (!s.monster_on() && s.extras.monster.is_none()) {
+        return None;
+    }
+    let name = "Share what you track";
+    let detail = "Others can open your board and see your caffeine beside your name.";
+    let shared = !s.monster.hidden;
+    let flip = Message::MonsterHidden(shared);
+    let flip = switch_to("extras-share", name, shared, true, k, flip);
+    Some(item(
+        name,
+        "share hide me show visible private others leaderboard board caffeine beside name privacy",
+        line(t, mark(t, &icons::EYE), name, detail, None, flip),
+    ))
+}
+
+pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
+    let extra = |extra, glyph| extra_row(t, k, extra, s.extra_on(extra), mark(t, glyph));
+    let voice = Section::boxed(
+        "extras",
+        "Extras",
+        "optional features parts turn off hide disable enable",
+        vec![
+            extra(Extra::Whisper, &icons::WHISPER),
+            extra(Extra::Friends, &icons::USERS),
+        ],
+    )
+    .untitled();
+    let mut tracked = vec![extra(Extra::Monster, &icons::CAN)];
+    tracked.extend(sharing(s, t, k));
+    let mut sections = vec![
+        voice,
+        Section::boxed("trackers", "Trackers", "track tracker tracking", tracked),
+    ];
+    if s.lyl_known() {
+        let picture = rail::face(s, "LiveYourLife", "ts.lyl.gg", 28.0, ty::CAPTION)
+            .radius(radius::CONTROL)
+            .a11y_hidden();
+        let row = extra_row(t, k, Extra::Lyl, s.extra_on(Extra::Lyl), picture);
+        sections.push(Section::boxed(
+            "extras-servers",
+            "Servers",
+            "community",
+            vec![row],
+        ));
+    }
+    let last = sections.pop().expect("there are always some");
+    sections.push(last.note(group_note(
+        t,
+        "An extra that is off shows nowhere. What you saved in it is kept.",
+    )));
+    sections
+}

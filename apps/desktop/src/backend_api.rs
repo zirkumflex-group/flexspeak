@@ -17,6 +17,7 @@ pub use flexspeak_api::{
 };
 use flexspeak_api::{
     report::SendReports,
+    tracker::Items,
     usage::{AgreeUsage, ReportUsage, Usage, UsageAgreement, UsageReported},
 };
 use reqwest::{Method, StatusCode, header};
@@ -216,6 +217,12 @@ impl Server {
     pub async fn collection(&self, user: i64) -> Result<Collection, Problem> {
         self.call(Method::GET, &format!("/v1/users/{user}/cans"), None::<&()>)
             .await
+    }
+
+    /// What can be added to this tracker. A server from before there were lists answers 404.
+    pub async fn items(&self, tracker: api::tracker::Tracker) -> Result<Items, Problem> {
+        let path = format!("/v1/trackers/{}/items", tracker.id());
+        self.call(Method::GET, &path, None::<&()>).await
     }
 
     /// When the people with these TeamSpeak uids drank their recent cans; whoever is hidden or

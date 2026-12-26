@@ -14,7 +14,8 @@ use super::cards::{dot, flavour_can, flavour_ink};
 use super::figures::{ByDay, what};
 use super::words::{cans, date_range, day, days, percent, short_date};
 use super::{Look, Page, act, fact};
-use crate::monster::{self, Board, FLAVOURS, Flavour, Rarity, Section, facts};
+use crate::monster::{self, Board, Flavour, Rarity, Section, flavours};
+use crate::trackers::habit;
 use crate::{App, Message};
 
 /// What the colour of a day says.
@@ -106,7 +107,7 @@ pub fn year(
     };
     let ink = of.map_or(t.accent, |flavour| flavour_ink(t, flavour));
     // What the grid adds up to is about the same year, however long you have been at it.
-    let days = facts::last_year(&board.days, today);
+    let days = habit::last_year(&board.days, today);
     let choice = shading_choice(t, shading, of.is_none());
     let head = row()
         .w_full()
@@ -284,7 +285,7 @@ fn grid(
     }
     let mut line = row().child(weekdays).child(columns);
     if let Some(totals) = totals {
-        let counts = facts::by_weekday(days);
+        let counts = habit::by_weekday(days);
         let most = counts.iter().copied().max().unwrap_or(0).max(1);
         // The longest bar leaves room for its count.
         let full = totals - TOTALS_GAP - 28.0;
@@ -409,33 +410,33 @@ fn legend(t: &Theme, (shading, ink): (Shading, Color), size: f32) -> El {
 /// What the grid adds up to: when you usually drink, your fullest day and your longest break.
 fn habits(t: &Theme, in_year: &BTreeMap<NaiveDate, u32>, by_day: &ByDay, today: NaiveDate) -> El {
     let hours = by_day
-        .range(facts::year_start(today)..)
+        .range(habit::year_start(today)..)
         .flat_map(|(_, cans)| cans)
         .filter_map(|can| super::words::local(can.at))
         .map(|time| chrono::Timelike::hour(&time));
     let mut facts_row = row().key("monster-habits").w_full().gap(32.0).flex_wrap();
-    if let Some(start) = facts::usual_hours(hours) {
+    if let Some(start) = habit::usual_hours(hours) {
         facts_row = facts_row.child(fact(
             t,
             "Usual time",
             format!(
                 "{start:02}:00 to {:02}:00",
-                (start + facts::USUAL_HOURS) % 24
+                (start + habit::USUAL_HOURS) % 24
             ),
         ));
     }
-    if let Some(weekday) = facts::usual_weekday(in_year) {
+    if let Some(weekday) = habit::usual_weekday(in_year) {
         facts_row = facts_row.child(fact(t, "Usual day", weekday_name(weekday).to_owned()));
     }
-    if let Some((date, count)) = facts::busiest(in_year).filter(|(_, count)| *count > 1) {
+    if let Some((date, count)) = habit::busiest(in_year).filter(|(_, count)| *count > 1) {
         facts_row = facts_row.child(fact(
             t,
             "Busiest day",
             format!("{}, {}", short_date(date, today), cans(count)),
         ));
     }
-    let runs = facts::runs(in_year);
-    if let Some(off) = facts::longest_break(&runs, today) {
+    let runs = habit::runs(in_year);
+    if let Some(off) = habit::longest_break(&runs, today) {
         facts_row = facts_row.child(fact(
             t,
             "Longest break",
@@ -489,7 +490,7 @@ fn most_drunk(t: &Theme, board: &Board, mine: bool) -> El {
         list = list.child(ranked(t, flavour, *count, most, board.total, mine));
     }
     let others = board.by_flavour.len().saturating_sub(RANKED);
-    let left = FLAVOURS.len() - board.by_flavour.len();
+    let left = flavours().len() - board.by_flavour.len();
     let more = match (others, left) {
         (0, _) if !mine => return list,
         (0, 0) => "See all flavours".to_owned(),

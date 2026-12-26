@@ -10,6 +10,7 @@ mod db;
 mod error;
 pub mod files;
 mod identity;
+mod items;
 mod login;
 mod mail;
 mod me;
@@ -45,8 +46,9 @@ use rusqlite::Connection;
 use webauthn_rs::{Webauthn, WebauthnBuilder};
 
 pub use config::{Config, Mail};
-pub use db::{backup, delete_account, reports};
+pub use db::{backup, delete_account, items, reports};
 use error::ApiError;
+pub use items::{put as put_item, remove as remove_item};
 
 /// The server's sense of time, in Unix seconds. Tests set and move it by hand.
 #[derive(Clone, Default)]
@@ -240,6 +242,7 @@ pub fn router(state: AppState) -> Router {
         .route("/leaderboard", get(shelf::leaderboard))
         .route("/users/{id}/cans", get(shelf::collection))
         .route("/caffeine", post(shelf::caffeine))
+        .route("/trackers/{tracker}/items", get(items::get))
         .route("/settings", get(settings::get).put(settings::put))
         .route("/passkeys/options", post(passkey::options))
         .route("/passkeys/finish", post(passkey::finish))

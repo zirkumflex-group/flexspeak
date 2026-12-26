@@ -18,7 +18,7 @@ use super::widgets::{
     well,
 };
 use super::{dispatch, icons};
-use crate::monster::{self, Action, Board, FLAVOURS, Gate, PasskeyStep, Rarity, Section};
+use crate::monster::{self, Action, Board, Gate, PasskeyStep, Rarity, Section, flavours};
 use crate::{App, Message, SettingsPage};
 pub(super) use caffeine::this_minute;
 use figures::ByDay;
@@ -46,7 +46,7 @@ const SECTION_GAP: f32 = 40.0;
 pub struct Page {
     /// The line of flavours the Add panel lists, instead of the likely ones.
     pub line: Option<&'static str>,
-    /// The flavour the pointer is on there, by its place in `FLAVOURS`: the caffeine chart
+    /// The flavour the pointer is on there, by its place in `flavours()`: the caffeine chart
     /// shows what a can of it now would come to.
     pub offered: Option<usize>,
     /// A can tried out on the caffeine chart, by its moment in Unix seconds.
@@ -903,7 +903,7 @@ pub fn header_title(s: &App) -> &'static str {
     match s.monster.section {
         Section::Overview => "Monster Collection",
         Section::Flavours => "Flavours",
-        Section::Flavour(index) => FLAVOURS.get(index).map_or("Flavours", |f| f.name),
+        Section::Flavour(index) => flavours().get(index).map_or("Flavours", |f| f.name),
         Section::Leaderboard | Section::Person(_) => "Leaderboard",
     }
 }

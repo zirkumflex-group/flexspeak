@@ -1,13 +1,13 @@
-//! Settings > Whisper: the lists and their keys, the reply key, what happens to whispers to
-//! you, and the dialogs that edit a list and import TeamSpeak's.
+//! Settings > Whisper: the lists and their keys, the reply key, and the dialogs that edit a list
+//! and import TeamSpeak's. What happens to whispers to you is on Settings > Sound.
 
 use rune::{Color, El, Icon, col, el, icon, row, text};
 use rune_kit::{Checkbox, Kit};
 
 use super::super::theme::{Theme, radius, size, ty};
 use super::super::widgets::{
-    Variant, button, dialog_body, error_text, faint, field, group_note, icon_button, muted, picker,
-    scroll_group,
+    Variant, button, dialog_body, error_text, faint, field, form_row, group_note, icon_button,
+    muted, picker, scroll_group,
 };
 use super::super::{dispatch, icons, take_buttons};
 use super::{Row, Section, badge, found_at, item, key_well, shortcut_row, switch_to, title_key};
@@ -232,17 +232,26 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
             ),
         )],
     );
+    let mut sections = vec![lists];
+    if shortcuts::supported() {
+        sections.push(reply);
+    }
+    sections
+}
+
+/// Settings > Sound: what happens to whispers to you, whether you whisper yourself or not.
+pub(super) fn to_you(s: &App, t: &Theme, k: &Kit) -> Section {
     let accept = s.whisper.accept;
     let duck = s.whisper.duck;
-    let receiving = Section::boxed(
-        "whisper-receiving",
-        "Receiving",
+    Section::boxed(
+        "whispers",
+        "Whispers to You",
         "whisper receive incoming hear",
         vec![
             item(
                 "Accept whispers",
                 "accept allow block incoming whispers",
-                super::super::widgets::form_row(
+                form_row(
                     t,
                     "Accept whispers",
                     Some("Off: whispers to you are dropped, with no sound."),
@@ -259,7 +268,7 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
             item(
                 "Quieter channel while someone whispers",
                 "duck lower quieter volume whisper",
-                super::super::widgets::form_row(
+                form_row(
                     t,
                     "Quieter channel while someone whispers",
                     Some("Everyone else plays at half volume until the whisper ends."),
@@ -274,13 +283,7 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
                 ),
             ),
         ],
-    );
-    let mut sections = vec![lists];
-    if shortcuts::supported() {
-        sections.push(reply);
-    }
-    sections.push(receiving);
-    sections
+    )
 }
 
 /// The page's own column takes dropped `.whisperlist` files.

@@ -14,7 +14,7 @@ use super::widgets::{
 };
 use crate::client::Moderation;
 use crate::hub::SessionId;
-use crate::monster::{FLAVOURS, Flavour};
+use crate::monster::{Flavour, flavours};
 use crate::{App, CutOff, Message, ModerationDraft, Poke, PokeDraft, ServerPasswordPrompt};
 
 /// Offers to copy a release that runs from Downloads or a disk image to where apps live.
@@ -1033,7 +1033,7 @@ pub fn build(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     if let Some(flavour) = s
         .monster
         .confirming
-        .and_then(|index| FLAVOURS.get(index).map(|f| (index, f)))
+        .and_then(|index| flavours().get(index).map(|f| (index, f)))
     {
         add_can_prompt(s, t, k, layer, flavour);
         return;

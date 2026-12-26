@@ -9,7 +9,7 @@
 //! No clue ever lies, and until one is due, openings that differ only in it are the same to the
 //! last drop. docs/design-system.md has it as a table.
 
-use super::{Beat, FLAVOURS, Rarity, Reveal};
+use super::{Beat, Rarity, Reveal, flavours};
 
 /// How the liquid moves, one way for each line of flavours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +81,7 @@ pub fn drop_lands(rarity: Rarity) -> u32 {
 /// What the clues of an opening were, said once its card shows. It gives away only what that
 /// opening had in it, so the patterns are learned one can at a time.
 pub fn told(reveal: &Reveal) -> String {
-    let line = FLAVOURS.get(reveal.flavour).map_or("Other", |f| f.line);
+    let line = flavours().get(reveal.flavour).map_or("Other", |f| f.line);
     let pour = Pour::of(line);
     let line = match line {
         "Other" => "another flavour",
@@ -108,8 +108,8 @@ mod tests {
 
     #[test]
     fn every_line_has_a_pour_of_its_own() {
-        for flavour in FLAVOURS {
-            for other in FLAVOURS {
+        for flavour in flavours() {
+            for other in flavours() {
                 let same = Pour::of(flavour.line) == Pour::of(other.line);
                 assert_eq!(
                     same,

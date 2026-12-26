@@ -14,7 +14,7 @@ use flexspeak_synth::{Mix, Pouring, Voice};
 
 use crate::audio::{DeviceChoice, RATE};
 use crate::monster::clues::{COLOUR_MS, GUSH_MS, Pour, drop_lands, hoops};
-use crate::monster::{self, Beat, FLAVOURS, Rarity, Reveal};
+use crate::monster::{self, Beat, Rarity, Reveal, flavours};
 
 /// The loudest the mix may get, well under a voice call's level.
 const PEAK: f32 = 0.28;
@@ -93,7 +93,7 @@ fn payoff(mix: &mut Mix, at: usize, rarity: Rarity, gain: f32) {
 /// as it shows. Like the picture it tells nothing before its clue.
 pub fn render(reveal: &Reveal) -> Vec<f32> {
     let rarity = reveal.rarity;
-    let flavour = &FLAVOURS[reveal.flavour.min(FLAVOURS.len() - 1)];
+    let flavour = &flavours()[reveal.flavour.min(flavours().len() - 1)];
     let begins = |beat: Beat| beat.begins(rarity) as usize;
     let (hush, burst, card) = (begins(Beat::Hush), begins(Beat::Burst), begins(Beat::Card));
     let size = [0.35, 0.5, 0.65, 0.85, 1.0][rarity.index()];

@@ -1,7 +1,8 @@
 //! The contract between the Flexspeak app and its backend (`packages/backend`): everything the
 //! two say to each other, JSON over HTTP under `/v1`. Both compile this crate, so a change here
-//! changes both sides at once. The Monster collection's shared rules are in [`monster`], those for
-//! usage data in [`usage`] and those for problem reports in [`report`].
+//! changes both sides at once. The Monster collection's shared rules are in [`monster`], what it
+//! has in common with other trackers in [`tracker`], the rules for usage data in [`usage`] and
+//! those for problem reports in [`report`].
 //!
 //! After signing in, every call carries `Authorization: Bearer <session>`, except
 //! `POST /v1/reports`, which never does. A call that fails answers with a 4xx or 5xx status and
@@ -26,6 +27,7 @@
 //! | `POST /v1/cans/import` | [`Import`] | [`Imported`]; once for each account |
 //! | `GET /v1/leaderboard?by=collection` | | [`Leaderboard`], best first |
 //! | `GET /v1/users/{id}/cans` | | [`Collection`]; 404 if that person is hidden |
+//! | `GET /v1/trackers/{tracker}/items` | | [`Items`](tracker::Items), what can be added to that tracker; 404 if there is none by that [`id`](tracker::Tracker::id) |
 //! | `POST /v1/caffeine` | [`CaffeineQuery`] | [`CaffeineLevels`]; hidden people are left out |
 //! | `GET /v1/settings` | | [`SyncedSettings`]; 404 if nothing was saved yet |
 //! | `PUT /v1/settings` | [`PutSettings`] | [`SettingsSaved`]; 409 `conflict` if another computer saved first |
@@ -143,6 +145,7 @@
 
 pub mod monster;
 pub mod report;
+pub mod tracker;
 pub mod usage;
 
 use serde::{Deserialize, Serialize};

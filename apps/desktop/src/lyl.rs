@@ -5,6 +5,7 @@
 //! (`- - - - Polizei - - - -`). That is what is read here rather than the roles' numbers, so a
 //! new rank finds its place by itself.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::client::{Group, Member, Snapshot};
@@ -67,9 +68,17 @@ pub struct Standing {
 /// The roles that say who somebody is, by their ids on the server.
 #[derive(Debug, Default)]
 pub struct Roles {
-    /// With each one's place in the server's order, and whether there is anything to show it by.
-    server: HashMap<u64, (usize, bool, Role)>,
-    channel: HashMap<u64, Role>,
+    server: HashMap<u64, Listed>,
+    channel: HashMap<u64, Listed>,
+}
+
+/// A role with its place in the server's order, and whether there is anything to show it by.
+type Listed = (usize, bool, Role);
+
+/// Puts the most telling role first: by what it says, then one with a picture before one without,
+/// then by the server's order.
+fn telling((place, _, role): &Listed) -> (Kind, bool, usize) {
+    (role.kind, role.icon == 0, *place)
 }
 
 /// The parts the server files its roles in.
@@ -176,8 +185,9 @@ impl Roles {
         let channel = state
             .channel_groups
             .iter()
+            .enumerate()
             // Everyone in a club's channels wears its badge: that says no more than the channel.
-            .filter(|group| {
+            .filter(|(_, group)| {
                 let theirs = if uploaded(group.icon) {
                     clubs(group)
                 } else {
@@ -185,26 +195,47 @@ impl Roles {
                 };
                 shows(group) && !theirs
             })
-            .map(|group| (group.id, role(Kind::Duty, group)))
+            .map(|(place, group)| (group.id, (place, true, role(Kind::Duty, group))))
             .collect();
         Self { server, channel }
+    }
+
+    /// Those of the server's roles somebody has that there is something to show by.
+    fn held(&self, member: &Member) -> impl Iterator<Item = &Listed> {
+        let held = member.server_groups.iter();
+        held.filter_map(|id| self.server.get(id))
+            .filter(|(_, shows, _)| *shows)
+    }
+
+    /// Puts the people in every channel in the order of their rank, the highest first. As in
+    /// TeamSpeak that goes by talk power, which a server gives out by rank. Of two with the same,
+    /// the one with the more telling role comes first, and after those who have one everybody
+    /// else, bots with them. Equals stay as they were.
+    pub fn sort(&self, state: &mut Snapshot) {
+        for channel in state.channels.iter_mut().chain(&mut state.current) {
+            channel.members.sort_by_cached_key(|member| {
+                let roles = self
+                    .held(member)
+                    .chain(self.channel.get(&member.channel_group));
+                let rank = roles
+                    .filter(|(_, _, role)| role.kind != Kind::Bot)
+                    .map(telling)
+                    .min();
+                (Reverse(member.talk_power), rank.is_none(), rank)
+            });
+        }
     }
 
     /// The roles that say who somebody is, the most telling first: of each kind the highest that
     /// has a picture, and every one the server shows by its name. A unit such as the SEK is no
     /// rank, so it stands beside one.
     pub fn of(&self, member: &Member) -> Vec<Role> {
-        let mut held: Vec<_> = member
-            .server_groups
-            .iter()
-            .filter_map(|id| self.server.get(id))
-            .filter(|(_, shows, _)| *shows)
-            .collect();
-        held.sort_by_key(|(place, _, role)| (role.kind, role.icon == 0, *place));
+        let mut held: Vec<_> = self.held(member).collect();
+        held.sort_by_key(|role| telling(role));
         let staff = held.iter().any(|(_, _, role)| role.kind == Kind::Staff);
         let mut roles: Vec<Role> = Vec::new();
         let duty = self.channel.get(&member.channel_group);
-        for role in held.into_iter().map(|(_, _, role)| role).chain(duty) {
+        for (_, _, role) in held.into_iter().chain(duty) {
             let told = roles
                 .iter()
                 .any(|shown| {
@@ -336,6 +367,74 @@ mod tests {
                 .collect();
             assert_eq!(names, shown, "{held:?} {duty}");
         }
+    }
+
+    /// Everybody on one patrol, as `ts.lyl.gg` would list them.
+    #[test]
+    fn people_stand_by_rank_with_the_highest_on_top() {
+        let mut state = state(&[
+            (949, "Jan", &[261], 0),
+            (949, "Anna", &[], 0),
+            (949, "Bot", &[222], 0),
+            (949, "Ben", &[257], 0),
+            // Leading the patrol is no rank above one, a unit beside one neither.
+            (949, "Cem", &[257, 242, 395], 183),
+            (949, "Dana", &[395], 0),
+            (949, "Emil", &[241], 0),
+            (949, "Fee", &[244], 0),
+            (949, "Gus", &[], 180),
+            (949, "Hal", &[263, 257], 0),
+            (949, "Ida", &[208, 255], 0),
+            (949, "Kai", &[423, 233], 0),
+            // A medal and a ban lift nobody.
+            (949, "Lou", &[328, 357], 0),
+            (868, "Mia", &[], 0),
+            (868, "Nils", &[217], 0),
+        ]);
+        let names = |members: &[Member]| -> Vec<String> {
+            members.iter().map(|member| member.name.clone()).collect()
+        };
+        let before = names(state.current_members());
+        let roles = Roles::read(&state);
+        roles.sort(&mut state);
+        let ranked = [
+            "Ida", "Kai", "Hal", "Jan", "Ben", "Cem", "Dana", "Fee", "Gus", "Emil", "Anna", "Bot",
+            "Lou",
+        ];
+        assert_eq!(names(state.current_members()), ranked);
+        let of = |state: &Snapshot, id: u64| {
+            let mut channels = state.channels.iter();
+            names(&channels.find(|channel| channel.id == id).unwrap().members)
+        };
+        assert_eq!(
+            of(&state, 949),
+            ranked,
+            "the tree has it as your channel does"
+        );
+        assert_eq!(of(&state, 868), ["Nils", "Mia"]);
+
+        // What the server gives them to speak with counts first, as in TeamSpeak.
+        for channel in state.channels.iter_mut().chain(&mut state.current) {
+            for member in &mut channel.members {
+                member.talk_power = match member.name.as_str() {
+                    "Hal" => 80,
+                    "Ben" | "Anna" => 60,
+                    "Kai" => -1,
+                    _ => 0,
+                };
+            }
+        }
+        roles.sort(&mut state);
+        let now = names(state.current_members());
+        assert_eq!(now[..4], ["Hal", "Ben", "Anna", "Ida"]);
+        assert_eq!(now.last().unwrap(), "Kai");
+
+        state.by_name();
+        assert_eq!(names(state.current_members()), {
+            let mut sorted = before;
+            sorted[1..].sort();
+            sorted
+        });
     }
 
     /// Roles the server doesn't have yet, of kinds it has already.
