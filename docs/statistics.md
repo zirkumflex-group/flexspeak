@@ -7,10 +7,10 @@ The same card has your connection's health with loss in, loss out and ping, and 
 ## Metrics
 
 - **CPU** is this process's usage, with 100% representing one logical core. It can exceed 100% when several cores are busy. Readings show up to three decimal places (for example `0.001%` or `0.02%`), with positive readings below `0.001%` shown as `<0.001%`. CPU percentiles and trace percentage labels use the same formatting. The first CPU sample is left blank until a measurement interval exists.
-- **RAM** is resident memory (RSS), shown in binary units such as MiB. On Windows this is the total working set, private and shared pages together (see [below](#windows-working-set-and-task-manager)).
+- **RAM** is resident memory (RSS), counted as Task Manager counts it (1 MB is 1024 KB). On Windows this is the total working set, private and shared pages together (see [below](#windows-working-set-and-task-manager)).
 - **Footprint** appears beside RSS on macOS, using the lightweight `proc_pid_rusage` physical-footprint counter; it can differ from both RSS and Activity Monitor. On Windows the adjacent value is **Private RAM**, the private working set from `PROCESS_MEMORY_COUNTERS_EX2.PrivateWorkingSetSize`, which matches Task Manager's usual memory column more closely. It needs Windows 10/11 22H2 with the September 2023 cumulative update or later; unavailable readings show `—`. These are overlapping measurements and must not be added together. The RAM history and percentiles describe RSS only.
-- **History** keeps at most 300 samples from the last five minutes. CPU and RAM show P50, P90 and P99 using the nearest-rank method; P90 is the sampled value at or below which at least 90% of the measurements fall. Missing samples are omitted, gaps are shown across long pauses, and history is not stored on disk.
-- **Upload/download** show bytes per second; **session sent/received** show cumulative bytes since connecting. They use TeamSpeak's UDP transport counters for voice, control and keepalive traffic, including the library's UDP/IPv4 header estimates. They are not whole-machine bandwidth and do not include DNS or separate TCP file transfers. Automatic reconnects keep accumulated totals; a new session resets them. Disconnecting zeros rates and keeps the final totals visible.
+- **History** keeps at most 300 samples from the last five minutes. CPU and RAM show what is **Typical** and their **Peaks**: the samples' 50th and 99th percentile, by the nearest-rank method. Missing samples are omitted, gaps are shown across long pauses, and history is not stored on disk.
+- **Upload/download** show bytes per second, counted as the chat counts a file's size (1 MB is 1000 KB); **session sent/received** show cumulative bytes since connecting. They use TeamSpeak's UDP transport counters for voice, control and keepalive traffic, including the library's UDP/IPv4 header estimates. They are not whole-machine bandwidth and do not include DNS or separate TCP file transfers. Automatic reconnects keep accumulated totals; a new session resets them. Disconnecting zeros rates and keeps the final totals visible.
 - **Packet loss (in)** is measured locally for server-to-client traffic. **Packet loss (out)** comes from the server's report for this client.
 - **Ping** is round-trip milliseconds plus or minus the measured deviation, for example `17 ms ± 2.1`.
 - **Idle time** uses the server's report in `HH:MM:SS`, advances between reports, and resets when this client sends voice.
@@ -22,11 +22,11 @@ Process and local connection metrics refresh once per second. Only this process'
 
 ## Traces and breakdowns
 
-In **Statistics → CPU Trace**, choose **Record 30 s Trace**. Recording stops and saves after about 30 seconds, or use **Stop and Save** earlier. Closing the app discards an unfinished recording. The result includes CPU time and call counts for UI handlers, network polling and sending, audio processing and audio callbacks, plus the longest elapsed duration of each captured operation. Uninstrumented CPU work, including framework, renderer and monitoring overhead, stays in **Everything else**.
+**CPU trace and memory**, the last line of **Statistics**, opens what the app itself spends its time and memory on. Under **CPU Trace** there, choose **Record 30 s Trace**. Recording stops and saves after about 30 seconds, or use **Stop and Save** earlier. Closing the app discards an unfinished recording. The result includes CPU time and call counts for UI handlers, network polling and sending, audio processing and audio callbacks, plus the longest elapsed duration of each captured operation. Uninstrumented CPU work, including framework, renderer and monitoring overhead, stays in **Everything else**.
 
 Trace results start with summary cards and three ranked bar panels:
 
-1. **CPU Time by Area:** total CPU by subsystem, including a gray unattributed-work bar.
+1. **CPU Time by Area:** total CPU by subsystem, including a grey bar for work nothing was put down to.
 2. **CPU Time by Operation:** summed CPU across all calls, with call counts and average CPU per call.
 3. **Longest Single Calls:** the maximum elapsed duration for each operation, ranked independently of CPU cost.
 
@@ -61,4 +61,4 @@ It reads RSS, CPU time and the `proc_pid_rusage` physical footprint once per sec
 
 ## Windows working set and Task Manager
 
-The app's RAM reading on Windows is `PROCESS_MEMORY_COUNTERS_EX.WorkingSetSize`, the total working set including shared resident pages. Task Manager's usual Memory column is the private working set, which the app shows as **Private RAM**. A gap between the two, such as 250 MiB against 150 MiB, is shared resident pages, not two amounts to add. For a matching column, use Task Manager → Details → Select columns → **Working set (memory)**. Dedicated and shared GPU memory are separate counters again. ([Microsoft working-set definition](https://learn.microsoft.com/en-us/windows/win32/memory/working-set), [GPU memory in Task Manager](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/))
+The app's RAM reading on Windows is `PROCESS_MEMORY_COUNTERS_EX.WorkingSetSize`, the total working set including shared resident pages. Task Manager's usual Memory column is the private working set, which the app shows as **Private RAM**. A gap between the two, such as 250 MB against 150 MB, is shared resident pages, not two amounts to add. For a matching column, use Task Manager → Details → Select columns → **Working set (memory)**. Dedicated and shared GPU memory are separate counters again. ([Microsoft working-set definition](https://learn.microsoft.com/en-us/windows/win32/memory/working-set), [GPU memory in Task Manager](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/))

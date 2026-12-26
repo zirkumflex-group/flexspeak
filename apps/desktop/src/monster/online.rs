@@ -2,6 +2,8 @@
 //! ([`Effect`]), and what each answer changes ([`Tracker::answer`]). Nothing here touches the
 //! network or the disk, so tests feed in made-up answers; `main` runs the effects.
 
+use std::collections::HashSet;
+
 use super::{
     Can, FLAVOURS, FoundIdentity, Gate, Notice, PasskeyStep, Person, Ranking, Section, Tracker, api,
 };
@@ -36,6 +38,7 @@ pub enum Effect {
     },
     /// Link the identity with this uid: challenge, signature, link.
     Link(String),
+    Unlink(String),
     Cans,
     Add(api::AddCan),
     Import(api::Import),
@@ -59,7 +62,7 @@ pub enum Answer {
     LoginFinished(Result<api::LoginFinished, Problem>),
     Ticket(Result<api::Ticket, Problem>),
     Polled(u64, Result<api::Polled, Problem>),
-    /// How linking the identity with this uid went.
+    /// How linking the identity with this uid went, or unlinking it.
     Linked(String, Result<api::Me, Problem>),
     Cans(Result<api::Cans, Problem>),
     Added(Result<api::Can, Problem>),
@@ -89,6 +92,7 @@ pub enum Action {
     KeepName,
     /// Link the identity at this place in the Identity step's list.
     Link(usize),
+    Unlink(usize),
     LinkAll,
     /// Open the Identity step again, for an identity that came after signing in.
     Identities,
@@ -149,8 +153,40 @@ fn can_key() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// How long a tap on the flavour of a can that got no answer means that can, in seconds. Later
+/// it is another one.
+const SAME_CAN: i64 = 60 * 60;
+/// How far this computer's clock and the server's may be apart, in seconds.
+const CLOCKS_APART: i64 = 2 * 60;
+
+/// A can sent to the server that it hasn't answered for. It may have it all the same.
+#[derive(Debug, Clone)]
+pub(super) struct Unanswered {
+    can: api::AddCan,
+    /// When it was sent, the first time and the last, in Unix seconds.
+    first: i64,
+    last: i64,
+    /// The number of the newest can before it, if the collection was known.
+    newest: Option<i64>,
+}
+
+impl Unanswered {
+    /// Whether this can from the server is the one that was sent.
+    fn is(&self, can: &Can) -> bool {
+        can.flavour == self.can.flavour
+            && can.at >= self.first - CLOCKS_APART
+            && self.newest.is_none_or(|newest| can.id > newest)
+    }
+}
+
 fn signed_out(problem: &Problem) -> bool {
     problem.error == problem::SIGNED_OUT
+}
+
+/// Whether the request may have been carried out all the same: its answer was lost, or the
+/// server broke off.
+fn no_answer(problem: &Problem) -> bool {
+    problem.error == crate::backend_api::OFFLINE || problem.error == problem::SERVER
 }
 
 impl Tracker {
@@ -193,10 +229,14 @@ impl Tracker {
         self.linking_all = false;
         self.identities_asked = false;
         self.deleting = false;
+        self.delete_unanswered = false;
         self.account_problem = None;
         self.poll += 1;
         self.loading = false;
         self.adding = false;
+        self.unanswered.clear();
+        self.fresh = false;
+        self.importing = false;
         self.people.clear();
         self.people_loading = false;
         self.people_problem = None;
@@ -259,8 +299,15 @@ impl Tracker {
         self.ended()
     }
 
-    /// The session ended on the server: sign in again.
+    /// The session ended on the server: sign in again, unless it ended with the account.
     fn ended(&mut self) -> Vec<Effect> {
+        if self.deleting {
+            // Whether the account is gone or only the session, the answer to that tells.
+            return Vec::new();
+        }
+        if self.delete_unanswered {
+            return self.account_gone();
+        }
         let had = self.session.is_some();
         self.leave();
         self.gate = Some(Gate::Email);
@@ -270,6 +317,14 @@ impl Tracker {
         } else {
             Vec::new()
         }
+    }
+
+    /// The account is deleted, and the session with it.
+    fn account_gone(&mut self) -> Vec<Effect> {
+        self.leave();
+        self.gate = Some(Gate::Email);
+        self.deleted = true;
+        vec![Effect::Keep(None)]
     }
 
     /// A button on the sign-in steps or the account line.
@@ -376,17 +431,15 @@ impl Tracker {
                 }
                 Vec::new()
             }
-            Action::Link(n) => match &self.gate {
-                Some(Gate::Identity(found)) if !self.busy && n < found.len() => {
-                    let uid = found[n].uid.clone();
-                    self.busy = true;
-                    self.gate_problem = None;
-                    self.identity_untouched = false;
-                    self.linking.clone_from(&uid);
-                    vec![Effect::Link(uid)]
-                }
-                _ => Vec::new(),
-            },
+            Action::Link(n) => self
+                .start_linking(n)
+                .map(Effect::Link)
+                .into_iter()
+                .collect(),
+            Action::Unlink(n) => {
+                let uid = self.start_linking(n);
+                uid.map(Effect::Unlink).into_iter().collect()
+            }
             Action::LinkAll => {
                 if self.busy {
                     return Vec::new();
@@ -450,6 +503,20 @@ impl Tracker {
         self.identities_asked = false;
     }
 
+    /// The uid of the identity at this place in the list, which is now being linked or unlinked.
+    /// One at a time.
+    fn start_linking(&mut self, n: usize) -> Option<String> {
+        let Some(Gate::Identity(found)) = &self.gate else {
+            return None;
+        };
+        let uid = found.get(n).filter(|_| !self.busy)?.uid.clone();
+        self.busy = true;
+        self.gate_problem = None;
+        self.identity_untouched = false;
+        self.linking.clone_from(&uid);
+        Some(uid)
+    }
+
     /// Links the next one not linked yet, while linking all. What the server said about one it
     /// refused stays to be read.
     fn link_next(&mut self) -> Vec<Effect> {
@@ -511,7 +578,6 @@ impl Tracker {
         self.gate_problem = None;
         self.session = Some(session.clone());
         self.hidden = me.hidden;
-        let import = !me.imported && !self.local.is_empty();
         self.gate = Some(if me.needs_name {
             Gate::Name { asked: false }
         } else {
@@ -529,23 +595,27 @@ impl Tracker {
         if self.found.is_empty() {
             effects.push(Effect::FindIdentity);
         }
-        effects.push(if import {
-            Effect::Import(api::Import {
-                cans: self
-                    .local
-                    .iter()
-                    .map(|can| api::ImportedCan {
-                        flavour: can.flavour.clone(),
-                        at: can.at,
-                        rarity: can.rarity,
-                        seed: can.seed,
-                    })
-                    .collect(),
-            })
-        } else {
-            Effect::Cans
-        });
+        effects.push(self.import().unwrap_or(Effect::Cans));
         effects
+    }
+
+    /// Sends the cans kept on this computer to an account that has none from a computer yet,
+    /// unless they are on their way.
+    fn import(&mut self) -> Option<Effect> {
+        let wanted = self.me.as_ref().is_some_and(|me| !me.imported);
+        if !wanted || self.importing || self.local.is_empty() {
+            return None;
+        }
+        self.importing = true;
+        let cans = self.local.iter().map(|can| api::ImportedCan {
+            flavour: can.flavour.clone(),
+            at: can.at,
+            rarity: can.rarity,
+            seed: can.seed,
+        });
+        Some(Effect::Import(api::Import {
+            cans: cans.collect(),
+        }))
     }
 
     /// The identities on this computer, looked up for the Identity step, Flexspeak's own first.
@@ -556,7 +626,8 @@ impl Tracker {
 
     /// The Identity step's list, each marked linked if the account has its uid. A step that
     /// came with a sign-in and finds everything linked already goes by itself: there is
-    /// nothing to do on it.
+    /// nothing to do on it. Opened from the account it has every linked one, also from other
+    /// computers, so each can be unlinked.
     fn refresh_identities(&mut self) {
         let Some(Gate::Identity(found)) = &mut self.gate else {
             return;
@@ -570,12 +641,28 @@ impl Tracker {
         if self.identity_untouched && all_linked {
             self.identity_untouched = false;
             self.leave_identities();
+        } else if self.identities_asked {
+            let elsewhere = linked
+                .iter()
+                .filter(|link| !self.found.iter().any(|identity| identity.uid == link.uid));
+            found.extend(elsewhere.map(|link| {
+                FoundIdentity {
+                    source: [OWN_SOURCE, TEAMSPEAK_SOURCE]
+                        .into_iter()
+                        .find(|source| *source == link.source)
+                        .unwrap_or_default(),
+                    name: String::new(),
+                    uid: link.uid.clone(),
+                    linked: true,
+                    here: false,
+                }
+            }));
         }
     }
 
-    /// Records a can of this flavour on the server. Taps wait while a card opens or another
-    /// can is on its way, so a double tap adds one.
-    pub fn add_online(&mut self, flavour: usize) -> Vec<Effect> {
+    /// Records a can of this flavour on the server, tapped at `now` (Unix seconds). Taps wait
+    /// while a card opens or another can is on its way, so a double tap adds one.
+    pub fn add_online(&mut self, flavour: usize, now: i64) -> Vec<Effect> {
         let Some(flavour) = FLAVOURS.get(flavour) else {
             return Vec::new();
         };
@@ -583,10 +670,57 @@ impl Tracker {
             return Vec::new();
         }
         self.adding = true;
-        vec![Effect::Add(api::AddCan {
-            flavour: flavour.id.to_owned(),
-            key: can_key(),
-        })]
+        vec![Effect::Add(self.can_to_send(flavour.id, now))]
+    }
+
+    /// The can a tap on this flavour sends. After one that got no answer it is the same can
+    /// again, under its old key, so a server that has it already doesn't count it twice. The
+    /// last of `unanswered` is the one on its way.
+    fn can_to_send(&mut self, flavour: &str, now: i64) -> api::AddCan {
+        let earlier = |sent: &Unanswered| sent.can.flavour == flavour;
+        let earlier = self.unanswered.iter().position(earlier);
+        let sent = match earlier.map(|n| self.unanswered.remove(n)) {
+            Some(sent) if now - sent.last < SAME_CAN => Unanswered { last: now, ..sent },
+            _ => Unanswered {
+                can: api::AddCan {
+                    flavour: flavour.to_owned(),
+                    key: can_key(),
+                },
+                first: now,
+                last: now,
+                newest: self
+                    .cans_known
+                    .then(|| self.cans.iter().map(|can| can.id).max().unwrap_or(0)),
+            },
+        };
+        let can = sent.can.clone();
+        self.unanswered.push(sent);
+        can
+    }
+
+    /// Cans that got no answer and are in the collection were added after all. The newest gets
+    /// its card opened, unless there is something else to see.
+    fn find_unanswered(&mut self) {
+        let on_its_way = self.adding.then(|| self.unanswered.pop()).flatten();
+        let mut found = None;
+        self.unanswered.retain(|sent| {
+            let can = self.cans.iter().rev().find(|can| sent.is(can));
+            found = can.map(Can::identity).or(found.take());
+            can.is_none()
+        });
+        let free = on_its_way.is_none() && self.reveal.is_none();
+        self.unanswered.extend(on_its_way);
+        if let Some(identity) = found.filter(|_| free) {
+            self.added(identity);
+        }
+    }
+
+    /// This can was just added: it is the one shown, and its card is to be opened.
+    fn added(&mut self, identity: String) {
+        let can = self.cans.iter().find(|can| can.identity() == identity);
+        self.notice = can.map(|can| Notice::Added(can.rarity));
+        self.selected = Some(identity);
+        self.fresh = true;
     }
 
     /// Shows a part of the page, fetching what it needs from the server.
@@ -733,10 +867,7 @@ impl Tracker {
                     Ok(api::Polled::Pending) => vec![Effect::Poll { ticket, generation }],
                     Ok(api::Polled::Done { session, me }) => self.signed_in(session, me),
                     // A dropped connection or a restarting server: keep asking until Cancel.
-                    Err(problem)
-                        if problem.error == crate::backend_api::OFFLINE
-                            || problem.error == problem::SERVER =>
-                    {
+                    Err(problem) if no_answer(&problem) => {
                         vec![Effect::Poll { ticket, generation }]
                     }
                     Err(problem) => {
@@ -759,6 +890,8 @@ impl Tracker {
                 if waiting {
                     self.busy = false;
                 }
+                let had = (self.me.as_ref())
+                    .is_some_and(|me| me.identities.iter().any(|linked| linked.uid == uid));
                 match result {
                     Ok(me) => {
                         let account = |me: &api::Me| me.id;
@@ -774,6 +907,8 @@ impl Tracker {
                     }
                     Err(problem) if signed_out(&problem) => self.ended(),
                     Err(_) if !waiting => Vec::new(),
+                    // Unlinked already, from another computer: the account says what it has.
+                    Err(problem) if had && problem.error == problem::NOT_FOUND => vec![Effect::Me],
                     // Of several, one that is another account's doesn't keep the rest back.
                     Err(problem) if self.linking_all && problem.error == problem::TAKEN => {
                         self.link_refused(&problem.message)
@@ -789,7 +924,10 @@ impl Tracker {
                 Ok(me) if signed => {
                     self.hidden = me.hidden;
                     self.me = Some(me);
-                    Vec::new()
+                    self.delete_unanswered = false;
+                    self.refresh_identities();
+                    // Cans that couldn't be sent when signing in are still to come.
+                    self.import().into_iter().collect()
                 }
                 Err(problem) if signed && signed_out(&problem) => self.ended(),
                 // Offline, the page carries on with what it has.
@@ -800,15 +938,16 @@ impl Tracker {
                     return Vec::new();
                 }
                 match result {
-                    Ok(()) => {
-                        self.leave();
-                        self.gate = Some(Gate::Email);
-                        vec![Effect::Keep(None)]
-                    }
+                    Ok(()) => self.account_gone(),
                     Err(problem) if signed_out(&problem) => self.ended(),
                     Err(problem) => {
+                        self.delete_unanswered |= no_answer(&problem);
                         self.account_problem = Some(problem.message);
-                        Vec::new()
+                        // Whether the account is still there.
+                        self.delete_unanswered
+                            .then_some(Effect::Me)
+                            .into_iter()
+                            .collect()
                     }
                 }
             }
@@ -840,6 +979,11 @@ impl Tracker {
                         {
                             self.selected = None;
                         }
+                        self.find_unanswered();
+                        if self.has_local() {
+                            self.local_done = true;
+                            self.clear_failure();
+                        }
                         Vec::new()
                     }
                     Err(problem) if signed_out(&problem) => self.ended(),
@@ -853,21 +997,22 @@ impl Tracker {
                 if !signed {
                     return Vec::new();
                 }
-                self.adding = false;
+                let on_its_way = std::mem::take(&mut self.adding);
+                let sent = on_its_way.then(|| self.unanswered.pop()).flatten();
                 match result {
                     Ok(can) => {
                         let can = Can::from(can);
-                        let rarity = can.rarity;
-                        self.selected = Some(can.identity());
+                        let identity = can.identity();
                         // The collection may have been asked for before this can was in it.
                         self.added_since.get_or_insert(can.id);
                         // Sent again after a lost answer, the server returns the same can.
                         if !self.cans.iter().any(|old| old.id == can.id) {
                             self.cans.push(can);
                         }
-                        self.notice = Some(Notice::Added(rarity));
-                        // The server is there again after it wasn't: the rest of the cans too.
-                        if self.cans_known {
+                        self.added(identity);
+                        // The server is there again after it wasn't: the rest of the cans too,
+                        // and whether it has the others that got no answer.
+                        if self.cans_known && self.unanswered.is_empty() {
                             Vec::new()
                         } else {
                             vec![Effect::Cans]
@@ -875,22 +1020,43 @@ impl Tracker {
                     }
                     Err(problem) if signed_out(&problem) => self.ended(),
                     Err(problem) => {
+                        let lost = no_answer(&problem);
                         self.notice = Some(Notice::Failed(problem.message));
-                        Vec::new()
+                        if !lost {
+                            return Vec::new();
+                        }
+                        // It may be in the collection all the same.
+                        self.unanswered.extend(sent);
+                        vec![Effect::Cans]
                     }
                 }
             }
             Answer::Imported(result) => {
+                self.importing = false;
+                // The account they went to has them, even if it was signed out of since.
+                self.local_done |= !self.local.is_empty()
+                    && result
+                        .as_ref()
+                        .is_ok_and(|done| done.imported >= self.local.len());
                 if !signed {
                     return Vec::new();
                 }
                 match result {
-                    // Taken: this account has its cans from a computer already.
-                    Ok(_) => self.imported(),
+                    Ok(_) => {
+                        self.imported();
+                        self.clear_failure();
+                    }
+                    // This account has its cans from a computer already.
                     Err(problem) if problem.error == problem::TAKEN => self.imported(),
                     Err(problem) if signed_out(&problem) => return self.ended(),
-                    // Offered again at the next sign-in.
-                    Err(problem) => self.notice = Some(Notice::Failed(problem.message)),
+                    // Sent again the next time the account is asked for: at launch, or as the
+                    // page opens.
+                    Err(problem) => {
+                        self.notice = Some(Notice::Failed(format!(
+                            "Your cans from this computer aren't in your account yet. {}",
+                            problem.message
+                        )));
+                    }
                 }
                 vec![Effect::Cans]
             }
@@ -992,6 +1158,24 @@ impl Tracker {
             me.imported = true;
         }
     }
+
+    /// The account has the cans of this computer: what kept them back before is over.
+    fn clear_failure(&mut self) {
+        if matches!(self.notice, Some(Notice::Failed(_))) {
+            self.notice = None;
+        }
+    }
+
+    /// Whether the account has every can kept on this computer, from an import that finished
+    /// before or whose answer got lost.
+    fn has_local(&self) -> bool {
+        if self.local.is_empty() {
+            return false;
+        }
+        let card = |can: &Can| (can.at, can.seed, can.rarity.index(), can.flavour.clone());
+        let known: HashSet<_> = self.cans.iter().map(card).collect();
+        self.local.iter().all(|can| known.contains(&card(can)))
+    }
 }
 
 #[cfg(test)]
@@ -1001,6 +1185,8 @@ mod tests {
 
     const SERVER: &str = "https://collection.example.com";
     const UID: &str = "Zk3vQ0pT8mYw1LhNf6RdXc2Ae9s=";
+    /// When a can is tapped, in Unix seconds.
+    const NOW: i64 = 1_798_100_000;
 
     fn me() -> api::Me {
         api::Me {
@@ -1054,6 +1240,7 @@ mod tests {
             name: "Sam".into(),
             uid: UID.into(),
             linked: false,
+            here: true,
         }
     }
 
@@ -1115,7 +1302,7 @@ mod tests {
         t.connect(Some("s1".into()));
         t.answer(Answer::Cans(Err(problem(crate::backend_api::OFFLINE))));
         assert!(t.unread() && !t.loading);
-        t.add_online(0);
+        t.add_online(0, NOW);
         let next = t.answer(Answer::Added(Ok(can(3, "khaotic", Rarity::Rare))));
         assert_eq!(next, [Effect::Cans]);
         assert!(!t.unread(), "one of them is known");
@@ -1123,7 +1310,7 @@ mod tests {
             cans: vec![can(1, "original", Rarity::Common)],
         })));
         assert_eq!(t.cans.iter().map(|can| can.id).collect::<Vec<_>>(), [1, 3]);
-        t.add_online(0);
+        t.add_online(0, NOW);
         let next = t.answer(Answer::Added(Ok(can(4, "khaotic", Rarity::Rare))));
         assert!(next.is_empty(), "nothing more to ask");
 
@@ -1371,6 +1558,7 @@ mod tests {
             name: "Work".into(),
             uid: uid.into(),
             linked: false,
+            here: true,
         };
         // The account with these linked, the last of them just now.
         let with = |uids: &[&str]| {
@@ -1465,6 +1653,99 @@ mod tests {
         t.act(Action::SignOut);
         assert!(t.act(Action::Identities).is_empty());
         assert_eq!(t.gate, Some(Gate::Email));
+    }
+
+    #[test]
+    fn a_linked_identity_can_be_unlinked_again() {
+        let linked = || {
+            let mut me = me();
+            me.identities.push(api::LinkedIdentity {
+                uid: UID.into(),
+                source: OWN_SOURCE.into(),
+                linked_at: 5,
+            });
+            me
+        };
+        let shown = |t: &Tracker| match &t.gate {
+            Some(Gate::Identity(found)) => found[0].linked,
+            gate => panic!("{gate:?}"),
+        };
+        let mut t = signed_in();
+        t.me = Some(linked());
+        t.act(Action::Identities);
+        t.found(vec![own()]);
+        assert!(shown(&t));
+        assert_eq!(t.act(Action::Unlink(0)), [Effect::Unlink(UID.into())]);
+        assert!(t.busy && t.linking == UID);
+        assert!(t.act(Action::Link(0)).is_empty(), "one at a time");
+        t.answer(Answer::Linked(UID.into(), Err(lost())));
+        assert_eq!(t.gate_problem.as_deref(), Some("offline happened"));
+        assert!(shown(&t) && !t.busy);
+        t.act(Action::Unlink(0));
+        assert!(t.answer(Answer::Linked(UID.into(), Ok(me()))).is_empty());
+        assert!(!shown(&t) && !t.busy);
+        assert_eq!(t.gate_problem, None);
+
+        // Another computer did it before: the account says what it has.
+        t.answer(Answer::Me(Ok(linked())));
+        assert!(shown(&t));
+        t.act(Action::Unlink(0));
+        let gone = Answer::Linked(UID.into(), Err(problem(problem::NOT_FOUND)));
+        assert_eq!(t.answer(gone), [Effect::Me]);
+        t.answer(Answer::Me(Ok(me())));
+        assert!(!shown(&t));
+        assert_eq!(t.gate_problem, None);
+        // The step stays: it was opened to look at them.
+        t.answer(Answer::Me(Ok(linked())));
+        assert!(shown(&t));
+        assert!(t.act(Action::Unlink(9)).is_empty(), "no such row");
+    }
+
+    #[test]
+    fn what_other_computers_linked_is_listed_from_the_account_and_can_be_unlinked() {
+        let mut account = me();
+        for (uid, source) in [
+            (UID, OWN_SOURCE),
+            ("phone", OWN_SOURCE),
+            ("old", TEAMSPEAK_SOURCE),
+        ] {
+            account.identities.push(api::LinkedIdentity {
+                uid: uid.into(),
+                source: source.into(),
+                linked_at: 5,
+            });
+        }
+        let rows = |t: &Tracker| match &t.gate {
+            Some(Gate::Identity(found)) => found
+                .iter()
+                .map(|identity| (identity.uid.clone(), identity.linked, identity.here))
+                .collect::<Vec<_>>(),
+            gate => panic!("{gate:?}"),
+        };
+        // Signing in there is nothing to do with them, so that step still goes by itself.
+        let mut t = online();
+        t.found(vec![own()]);
+        at_code(&mut t);
+        t.act(Action::CheckCode("123456".into()));
+        t.answer(Answer::LoginFinished(Ok(api::LoginFinished::SignedIn {
+            session: "s1".into(),
+            me: account.clone(),
+        })));
+        assert_eq!(t.gate, None);
+
+        t.act(Action::Identities);
+        t.found(vec![own()]);
+        let here = (UID.to_owned(), true, true);
+        let phone = ("phone".to_owned(), true, false);
+        assert_eq!(
+            rows(&t),
+            [here.clone(), phone.clone(), ("old".into(), true, false)]
+        );
+        assert!(t.act(Action::LinkAll).is_empty(), "nothing is left to link");
+        assert_eq!(t.act(Action::Unlink(2)), [Effect::Unlink("old".into())]);
+        account.identities.pop();
+        t.answer(Answer::Linked("old".into(), Ok(account)));
+        assert_eq!(rows(&t), [here, phone]);
     }
 
     #[test]
@@ -1676,13 +1957,13 @@ mod tests {
     fn a_can_is_added_when_the_server_answers_with_its_card() {
         let mut t = signed_in();
         let (index, _) = crate::monster::flavour_by_id("khaotic").unwrap();
-        let effects = t.add_online(index);
+        let effects = t.add_online(index, NOW);
         let [Effect::Add(add)] = &effects[..] else {
             panic!("{effects:?}")
         };
         assert_eq!(add.flavour, "khaotic");
         assert_eq!(add.key.len(), 32);
-        assert!(t.add_online(index).is_empty(), "a request is out");
+        assert!(t.add_online(index, NOW).is_empty(), "a request is out");
         assert!(t.cans.is_empty(), "nothing until the answer");
         t.answer(Answer::Added(Ok(can(4, "khaotic", Rarity::Mythic))));
         assert_eq!(t.cans.len(), 1);
@@ -1693,24 +1974,132 @@ mod tests {
         t.answer(Answer::Added(Ok(can(4, "khaotic", Rarity::Mythic))));
         assert_eq!(t.cans.len(), 1);
         // Another key per tap.
-        let Effect::Add(next) = &t.add_online(index)[0] else {
+        let Effect::Add(next) = &t.add_online(index, NOW)[0] else {
             panic!()
         };
         assert_ne!(next.key, add.key);
     }
 
+    /// The key a tap on this flavour goes out under.
+    fn tap(t: &mut Tracker, flavour: usize, now: i64) -> String {
+        match &t.add_online(flavour, now)[..] {
+            [Effect::Add(add)] => add.key.clone(),
+            effects => panic!("{effects:?}"),
+        }
+    }
+
+    /// The collection as the server sends it.
+    fn sent(cans: &[api::Can]) -> Answer {
+        Answer::Cans(Ok(api::Cans {
+            cans: cans.to_vec(),
+        }))
+    }
+
+    fn lost() -> Problem {
+        problem(crate::backend_api::OFFLINE)
+    }
+
+    #[test]
+    fn a_can_tried_again_after_a_lost_answer_is_the_same_can() {
+        let mut t = signed_in();
+        t.answer(sent(&[]));
+        let first = tap(&mut t, 0, NOW);
+        // The server may have it, so the collection is asked for, and that fails too.
+        assert_eq!(t.answer(Answer::Added(Err(lost()))), [Effect::Cans]);
+        assert_eq!(t.notice, Some(Notice::Failed("offline happened".into())));
+        assert!(!t.adding && !t.fresh);
+        assert!(t.answer(Answer::Cans(Err(lost()))).is_empty());
+
+        assert_eq!(tap(&mut t, 0, NOW + 60), first);
+        let error = Answer::Added(Err(problem(problem::SERVER)));
+        assert_eq!(t.answer(error), [Effect::Cans]);
+        // A can of another flavour in between is its own.
+        assert_ne!(tap(&mut t, 1, NOW + 70), first);
+        let other = Answer::Added(Ok(can(8, "ultra-gold", Rarity::Rare)));
+        assert_eq!(t.answer(other), [Effect::Cans], "is the first one there?");
+        assert!(std::mem::take(&mut t.fresh));
+
+        assert_eq!(tap(&mut t, 0, NOW + 80), first);
+        let saved = Answer::Added(Ok(can(7, "original", Rarity::Common)));
+        assert!(t.answer(saved).is_empty());
+        assert_eq!(t.notice, Some(Notice::Added(Rarity::Common)));
+        assert_eq!(t.selected.as_deref(), Some("can-7"));
+        assert!(t.fresh, "its card is opened");
+        // Once it is there, the next one is another can.
+        assert_ne!(tap(&mut t, 0, NOW + 90), first);
+
+        // Long after a lost answer, a tap means a new can too.
+        let mut t = signed_in();
+        let first = tap(&mut t, 0, NOW);
+        t.answer(Answer::Added(Err(lost())));
+        assert_ne!(tap(&mut t, 0, NOW + SAME_CAN), first);
+        // So it does in another account.
+        t.answer(Answer::Added(Err(lost())));
+        t.act(Action::SignOut);
+        assert!(t.unanswered.is_empty());
+    }
+
+    #[test]
+    fn a_can_whose_answer_got_lost_is_opened_once_the_collection_has_it() {
+        let at = |id, flavour: &str, at| api::Can {
+            at,
+            ..can(id, flavour, Rarity::Mythic)
+        };
+        let mut t = signed_in();
+        t.answer(sent(&[at(3, "original", NOW - 30)]));
+        let first = tap(&mut t, 0, NOW);
+        t.answer(Answer::Added(Err(lost())));
+        // It isn't there: the one from half a minute before is no answer to this tap.
+        t.answer(sent(&[at(3, "original", NOW - 30)]));
+        assert!(!t.fresh);
+        assert!(matches!(t.notice, Some(Notice::Failed(_))));
+        assert_eq!(tap(&mut t, 0, NOW + 60), first, "still the same can");
+        t.answer(Answer::Added(Err(lost())));
+        // The first try had made it.
+        t.answer(sent(&[
+            at(3, "original", NOW - 30),
+            at(4, "khaotic", NOW - 5),
+            at(5, "original", NOW + 1),
+        ]));
+        assert!(std::mem::take(&mut t.fresh), "its card is opened");
+        assert_eq!(t.selected.as_deref(), Some("can-5"));
+        assert_eq!(t.notice, Some(Notice::Added(Rarity::Mythic)));
+        assert_ne!(tap(&mut t, 0, NOW + 120), first, "a second can is one");
+
+        // With the collection unknown, one drunk long before isn't taken for it.
+        let mut t = signed_in();
+        tap(&mut t, 0, NOW);
+        t.answer(Answer::Added(Err(lost())));
+        t.answer(sent(&[at(3, "original", NOW - 3600)]));
+        assert!(!t.fresh);
+        assert_eq!(t.unanswered.len(), 1);
+
+        // While another can is on its way, or a card is being opened, it is only counted.
+        let mut t = signed_in();
+        tap(&mut t, 0, NOW);
+        t.answer(Answer::Added(Err(lost())));
+        tap(&mut t, 1, NOW + 10);
+        t.answer(sent(&[at(5, "original", NOW + 1)]));
+        assert!(!t.fresh && t.adding);
+        assert_eq!(t.unanswered.len(), 1, "the other one still has no answer");
+    }
+
     #[test]
     fn a_can_the_server_refuses_isnt_counted() {
         let mut t = signed_in();
-        t.add_online(0);
-        t.answer(Answer::Added(Err(problem(problem::SLOW_DOWN))));
+        t.add_online(0, NOW);
+        assert!(
+            t.answer(Answer::Added(Err(problem(problem::SLOW_DOWN))))
+                .is_empty()
+        );
+        assert!(t.unanswered.is_empty(), "it was an answer");
         assert!(t.cans.is_empty());
         assert!(!t.adding);
         assert_eq!(t.notice, Some(Notice::Failed("slow_down happened".into())));
         // No taps while a card opens.
         t.answer(Answer::Added(Ok(can(1, "original", Rarity::Common))));
         assert!(t.start_reveal("can-1".into(), false).is_some());
-        assert!(t.add_online(0).is_empty());
+        assert!(t.add_online(0, NOW).is_empty());
     }
 
     #[test]
@@ -1730,7 +2119,7 @@ mod tests {
         // Asked for again as the page opens, and a can added before that answer is here: the
         // server read the collection first, so its answer doesn't have the can.
         t.connect(Some("s1".into()));
-        t.add_online(0);
+        t.add_online(0, NOW);
         t.answer(Answer::Added(Ok(can(3, "khaotic", Rarity::Rare))));
         t.start_reveal("can-3".into(), false);
         t.answer(sent(&[1, 2]));
@@ -1784,6 +2173,7 @@ mod tests {
             [Effect::Cans]
         );
         assert!(t.me.as_ref().unwrap().imported);
+        assert!(t.local_done);
         // Signing in again on an account that has them sends nothing.
         t.act(Action::SignOut);
         at_code(&mut t);
@@ -1795,10 +2185,108 @@ mod tests {
         assert_eq!(effects.last(), Some(&Effect::Cans));
         // Refused as taken (imported from another computer), it still loads the collection.
         let mut t = signed_in();
+        t.local = old_cans();
         assert_eq!(
             t.answer(Answer::Imported(Err(problem(problem::TAKEN)))),
             [Effect::Cans]
         );
+        assert!(!t.local_done, "the account has others");
+    }
+
+    /// Two cans from before there were accounts.
+    fn old_cans() -> Vec<Can> {
+        let can = |id: i64, flavour: &str| Can {
+            id,
+            flavour: flavour.into(),
+            at: 50 * id,
+            rarity: Rarity::Legendary,
+            seed: 3,
+        };
+        vec![can(1, "ultra-gold"), can(2, "original")]
+    }
+
+    /// The same cans as the server has them after the import.
+    fn as_imported(cans: &[Can], first: i64) -> Vec<api::Can> {
+        let imported = cans.iter().zip(first..).map(|(can, id)| api::Can {
+            id,
+            flavour: can.flavour.clone(),
+            at: can.at,
+            rarity: can.rarity,
+            seed: can.seed,
+            legacy: true,
+        });
+        imported.collect()
+    }
+
+    #[test]
+    fn cans_that_couldnt_be_sent_go_as_soon_as_the_account_answers_again() {
+        let empty = || api::Me {
+            imported: false,
+            ..me()
+        };
+        let mut t = online();
+        t.local = old_cans();
+        at_code(&mut t);
+        t.act(Action::CheckCode("123456".into()));
+        let effects = t.answer(Answer::LoginFinished(Ok(api::LoginFinished::SignedIn {
+            session: "s1".into(),
+            me: empty(),
+        })));
+        let Some(import @ Effect::Import(_)) = effects.last().cloned() else {
+            panic!("{effects:?}")
+        };
+        assert!(t.answer(Answer::Me(Ok(empty()))).is_empty(), "on their way");
+        assert_eq!(t.answer(Answer::Imported(Err(lost()))), [Effect::Cans]);
+        let Some(Notice::Failed(said)) = &t.notice else {
+            panic!("{:?}", t.notice)
+        };
+        assert!(said.contains("aren't in your account yet"), "{said}");
+        assert!(!t.local_done);
+        t.answer(sent(&[]));
+
+        // The page opens again, or the app starts.
+        assert_eq!(t.connect(None), [Effect::Me, Effect::Cans]);
+        assert_eq!(t.answer(Answer::Me(Ok(empty()))), [import]);
+        let done = Answer::Imported(Ok(api::Imported { imported: 2 }));
+        assert_eq!(t.answer(done), [Effect::Cans]);
+        assert_eq!(t.notice, None, "nothing keeps them back any more");
+        assert!(t.local_done);
+        assert!(t.answer(Answer::Me(Ok(me()))).is_empty());
+        // Without any here there is nothing to send.
+        t.local.clear();
+        assert!(t.answer(Answer::Me(Ok(empty()))).is_empty());
+    }
+
+    #[test]
+    fn the_cans_on_this_computer_are_done_with_once_an_account_has_them_all() {
+        let old = old_cans();
+        // From an import whose answer was lost, or one before the file was put away.
+        let mut t = signed_in();
+        t.local.clone_from(&old);
+        t.notice = Some(Notice::Failed("They aren't in your account yet.".into()));
+        t.answer(sent(&as_imported(&old[..1], 4)));
+        assert!(!t.local_done, "one is only here");
+        assert!(matches!(t.notice, Some(Notice::Failed(_))));
+        let mut all = as_imported(&old, 4);
+        all.push(can(6, "khaotic", Rarity::Common));
+        t.answer(sent(&all));
+        assert!(t.local_done);
+        assert_eq!(t.notice, None, "they are now");
+        // The same day, but not the same card.
+        let mut t = signed_in();
+        t.local.clone_from(&old);
+        all[0].seed += 1;
+        t.answer(sent(&all));
+        assert!(!t.local_done);
+        // Signed out before the import was answered: the account has them all the same.
+        t.act(Action::SignOut);
+        let done = Answer::Imported(Ok(api::Imported { imported: 2 }));
+        assert!(t.answer(done).is_empty());
+        assert!(t.local_done);
+        // None here is nothing to put away.
+        let mut t = signed_in();
+        t.answer(sent(&all));
+        assert!(!t.local_done);
     }
 
     #[test]
@@ -1896,6 +2384,55 @@ mod tests {
         assert_eq!(t.me, None);
         assert!(t.cans.is_empty());
         assert_eq!(t.gate, Some(Gate::Email));
+    }
+
+    #[test]
+    fn an_account_deleted_without_an_answer_is_known_by_its_ended_session() {
+        let signed_out = || Answer::Cans(Err(problem(problem::SIGNED_OUT)));
+        let mut t = signed_in();
+        t.act(Action::DeleteAccount);
+        // Another request heard first that the session is over: the deletion's answer decides.
+        assert!(t.answer(signed_out()).is_empty());
+        assert!(t.session_ended().is_empty());
+        assert!(t.deleting && t.session.is_some());
+        assert_eq!(
+            t.answer(Answer::Deleted(Ok(()))),
+            [Effect::Keep(None)],
+            "deleted"
+        );
+        assert!(t.deleted);
+
+        // Its answer got lost. The account is asked for, and is gone.
+        let mut t = signed_in();
+        t.act(Action::DeleteAccount);
+        assert_eq!(t.answer(Answer::Deleted(Err(lost()))), [Effect::Me]);
+        assert!(t.account_problem.is_some() && !t.deleted && !t.deleting);
+        assert!(t.answer(Answer::Me(Err(lost()))).is_empty());
+        assert_eq!(t.session_ended(), [Effect::Keep(None)]);
+        assert!(t.deleted);
+        assert_eq!(t.gate, Some(Gate::Email));
+        assert_eq!(t.gate_problem, None, "no session to sign in to again");
+        // Deleted once more, that finds no account either.
+        let mut t = signed_in();
+        t.act(Action::DeleteAccount);
+        t.answer(Answer::Deleted(Err(lost())));
+        t.act(Action::DeleteAccount);
+        t.answer(Answer::Deleted(Err(problem(problem::SIGNED_OUT))));
+        assert!(t.deleted);
+
+        // It is still there after all, and a session that ends later is only that.
+        let mut t = signed_in();
+        t.act(Action::DeleteAccount);
+        t.answer(Answer::Deleted(Err(lost())));
+        t.answer(Answer::Me(Ok(me())));
+        t.answer(signed_out());
+        assert!(!t.deleted && t.gate_problem.is_some());
+        // So is one that had ended before the deletion reached the server: the account is there.
+        let mut t = signed_in();
+        t.act(Action::DeleteAccount);
+        t.answer(Answer::Deleted(Err(problem(problem::SIGNED_OUT))));
+        assert!(!t.deleted && t.gate_problem.is_some());
+        assert_eq!(t.session, None);
     }
 
     #[test]

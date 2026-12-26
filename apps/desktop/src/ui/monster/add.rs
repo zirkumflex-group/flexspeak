@@ -60,15 +60,22 @@ pub fn panel(s: &App, t: &Theme, k: &Kit, w: f32) -> El {
         .center_y()
         .child(text("Add a Can").font(ty::TITLE).color(t.text))
         .children(status(s, t));
+    let failed = failure(s, t);
     let head = if beside {
         row()
             .w_full()
             .gap(12.0)
             .center_y()
-            .child(title)
+            .child(title.children(failed.map(|error| error.grow(1.0).w(0.0))))
             .child(search.w(240.0))
     } else {
-        col().w_full().gap(8.0).child(title).child(search)
+        // Too narrow for a sentence beside the title.
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(title)
+            .children(failed.map(|error| error.w_full()))
+            .child(search)
     };
 
     let mut tiles = el().w_full().equal_columns(columns).gap(GAP);
@@ -117,10 +124,20 @@ pub fn panel(s: &App, t: &Theme, k: &Kit, w: f32) -> El {
     if let Some(error) = &tracker.load_error {
         panel = panel.child(error_text(
             t,
-            format!("{error}. Fix or remove the file to add cans."),
+            format!("{error} You can't add cans until it opens again."),
         ));
     }
     panel
+}
+
+/// Why the last can or the collection didn't come through.
+fn failure(s: &App, t: &Theme) -> Option<El> {
+    match s.monster.notice.as_ref()? {
+        Notice::Failed(error) if !s.monster.loading => {
+            Some(error_text(t, error.clone()).key("monster-notice"))
+        }
+        _ => None,
+    }
 }
 
 /// What is going on with the collection, beside the panel's title.
@@ -144,11 +161,7 @@ fn status(s: &App, t: &Theme) -> Option<El> {
                         .color(t.muted),
                 ),
         ),
-        Notice::Failed(error) => Some(
-            error_text(t, error.clone())
-                .key("monster-notice")
-                .min_w(0.0),
-        ),
+        Notice::Failed(_) => None,
     }
 }
 
@@ -263,7 +276,21 @@ fn tile(s: &App, t: &Theme, index: usize, h: f32, caption: String, open: bool, e
     if let Some(aka) = aka {
         name = name.child(aliases_info(t, flavour, aka));
     }
-    let mut tile = row()
+    // Under the name, which has the tile's whole width that way.
+    let caption = row()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(caption)
+                .font(ty::CAPTION)
+                .color(t.faint)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .children(enter.then(|| text("Enter").font(ty::CAPTION).color(t.muted)));
+    let tile = row()
         .key(key.clone())
         .role("button")
         .label(label)
@@ -293,19 +320,9 @@ fn tile(s: &App, t: &Theme, index: usize, h: f32, caption: String, open: bool, e
                 .min_w(0.0)
                 .gap(2.0)
                 .child(name)
-                .child(text(caption).font(ty::CAPTION).color(t.faint).truncate())
+                .child(caption)
                 .a11y_hidden(),
         );
-    if enter {
-        tile = tile.child(
-            text("Enter")
-                .font(ty::CAPTION)
-                .color(t.muted)
-                .self_start()
-                .mt(8.0)
-                .a11y_hidden(),
-        );
-    }
     if open {
         let over = key;
         tile.focusable(true)

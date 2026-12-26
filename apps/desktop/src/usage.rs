@@ -43,7 +43,7 @@ pub fn cpu_health(percent: Option<f32>) -> Health {
     }
 }
 
-/// How heavy the app's own memory use is: amber from 400 MiB, red from 700 MiB.
+/// How heavy the app's own memory use is: amber from 400 MB, red from 700 MB.
 pub fn memory_health(bytes: Option<u64>) -> Health {
     const MIB: u64 = 1024 * 1024;
     match bytes {
@@ -54,11 +54,9 @@ pub fn memory_health(bytes: Option<u64>) -> Health {
     }
 }
 
-pub fn format_mib(bytes: Option<u64>) -> String {
-    bytes.map_or_else(
-        || "—".into(),
-        |bytes| format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
-    )
+/// Memory as Task Manager and Activity Monitor count it: a KB is 1024 bytes.
+pub fn format_memory(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "—".into(), |bytes| in_units(bytes as f64, 1024.0))
 }
 
 /// A CPU share to one decimal, which is as fine as a reading taken each second means anything.
@@ -245,7 +243,6 @@ impl ProcessMonitor {
 #[derive(Debug, Clone, Copy)]
 pub struct Percentiles {
     pub p50: f64,
-    pub p90: f64,
     pub p99: f64,
 }
 
@@ -291,7 +288,6 @@ impl MetricHistory {
             let rank = |p: f64| sorted[(sorted.len() as f64 * p).ceil() as usize - 1];
             Some(Percentiles {
                 p50: rank(0.50),
-                p90: rank(0.90),
                 p99: rank(0.99),
             })
         };
@@ -592,7 +588,7 @@ impl ConnectionUsage {
                 Health::loss(self.packet_loss_out),
             ),
             (
-                "Latency",
+                "Ping",
                 self.ping_ms.map(|v| format!("{v:.0} ms")),
                 Health::threshold(self.ping_ms, 100.0, 200.0),
             ),
@@ -767,11 +763,17 @@ impl TrafficMeter {
     }
 }
 
-pub fn format_bytes(mut value: f64) -> String {
-    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
+/// What goes over the network, counted as the chat counts a file's size: a KB is 1000 bytes.
+pub fn format_bytes(value: f64) -> String {
+    in_units(value, 1000.0)
+}
+
+fn in_units(mut value: f64, step: f64) -> String {
+    let units = ["B", "KB", "MB", "GB", "TB"];
     let mut index = 0;
-    while value >= 1024.0 && index < units.len() - 1 {
-        value /= 1024.0;
+    // What would round up to a whole step reads as one of the next unit.
+    while value >= step - 0.05 && index < units.len() - 1 {
+        value /= step;
         index += 1;
     }
     if index == 0 {
@@ -925,10 +927,28 @@ mod tests {
     }
 
     #[test]
-    fn memory_details_use_mib_and_preserve_unavailable_values() {
-        assert_eq!(format_mib(None), "—");
-        assert_eq!(format_mib(Some(0)), "0.0 MiB");
-        assert_eq!(format_mib(Some(157_286_400)), "150.0 MiB");
+    fn traffic_reads_like_the_size_of_a_file_in_the_chat() {
+        for (bytes, reads) in [
+            (0, "0 B"),
+            (999, "999 B"),
+            (1_000, "1.0 KB"),
+            (48_250, "48.2 KB"),
+            (999_940, "999.9 KB"),
+            (999_990, "1.0 MB"),
+            (12_300_000, "12.3 MB"),
+            (4_100_000_000_u64, "4.1 GB"),
+        ] {
+            assert_eq!(format_bytes(bytes as f64), reads);
+        }
+        assert_eq!(crate::chat_files::size_text(12_300_000), "12.3 MB");
+    }
+
+    #[test]
+    fn memory_counts_as_task_manager_does_and_keeps_unavailable_values() {
+        assert_eq!(format_memory(None), "—");
+        assert_eq!(format_memory(Some(0)), "0 B");
+        assert_eq!(format_memory(Some(157_286_400)), "150.0 MB");
+        assert_eq!(format_memory(Some(1_288_490_189)), "1.2 GB");
         #[cfg(target_os = "macos")]
         {
             assert_eq!(std::mem::size_of::<libc::rusage_info_v0>(), 96);
@@ -1038,7 +1058,7 @@ mod tests {
         );
         assert_eq!(quality.health(), Health::Unknown);
         quality.ping_ms = Some(220.0);
-        assert_eq!(quality.health_tooltip(), "Latency: 220 ms");
+        assert_eq!(quality.health_tooltip(), "Ping: 220 ms");
     }
 
     #[test]
@@ -1108,10 +1128,7 @@ mod tests {
             history.push(start + Duration::from_secs(n), Some(n as f64));
         }
         let percentiles = history.percentiles.unwrap();
-        assert_eq!(
-            (percentiles.p50, percentiles.p90, percentiles.p99),
-            (50.0, 90.0, 99.0)
-        );
+        assert_eq!((percentiles.p50, percentiles.p99), (50.0, 99.0));
         for n in 101..=350 {
             history.push(start + Duration::from_secs(n), Some(n as f64));
         }

@@ -37,6 +37,8 @@ const CELL_GAP: f32 = 3.0;
 /// A day's square is between these, as large as the room and the weeks let it be.
 const CELL: std::ops::RangeInclusive<f32> = 9.0..=18.0;
 const WEEKDAYS: f32 = 34.0;
+/// A month is named where its weeks leave this much, so that no two names touch.
+const MONTH: f32 = 28.0;
 /// The least room for the bars at the end of each row of the grid, one for each weekday, and
 /// how far they are from it.
 const TOTALS: f32 = 78.0;
@@ -240,8 +242,9 @@ fn grid(
 
     let mut month_row = row().pl(WEEKDAYS).h(16.0).a11y_hidden();
     for (month, run) in months {
-        let mut slot = el().w(run as f32 * step);
-        if run >= 2 {
+        let wide = run as f32 * step;
+        let mut slot = el().w(wide);
+        if wide >= MONTH {
             slot = slot.child(
                 text(month.format("%b").to_string())
                     .font(ty::CAPTION)
@@ -260,7 +263,15 @@ fn grid(
     }
 
     // Every weekday is named where the rows are tall enough for it.
-    let names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let names = [
+        "Mondays",
+        "Tuesdays",
+        "Wednesdays",
+        "Thursdays",
+        "Fridays",
+        "Saturdays",
+        "Sundays",
+    ];
     let every = if cell >= 13.0 { 1 } else { 2 };
     let small = TextStyle::new(10.0, 400.0);
     let mut weekdays = col().w(WEEKDAYS).gap(CELL_GAP).a11y_hidden();
@@ -268,7 +279,7 @@ fn grid(
         weekdays = weekdays.child(
             el().h(cell)
                 .center_y()
-                .children((n % every == 0).then(|| text(name).font(small).color(t.faint))),
+                .children((n % every == 0).then(|| text(&name[..3]).font(small).color(t.faint))),
         );
     }
     let mut line = row().child(weekdays).child(columns);
@@ -284,7 +295,7 @@ fn grid(
                     .h(cell)
                     .gap(6.0)
                     .center_y()
-                    .help(format!("{} on a {name}", cans(count)))
+                    .help(format!("{} on {name}", cans(count)))
                     .child(
                         el().w((full * count as f32 / most as f32).max(2.0))
                             .h((cell * 0.5).max(4.0))
@@ -320,9 +331,13 @@ fn square(
 ) -> El {
     let drunk = by_day.get(&date).map_or(&[][..], Vec::as_slice);
     let corner = (size * 0.2).round();
+    // Today and yesterday need no weekday.
+    let weekday = match (today - date).num_days() {
+        0 | 1 => String::new(),
+        _ => date.format("%a, ").to_string(),
+    };
     let mut square = el().size(size, size).radius(corner).help(format!(
-        "{}, {}: {}",
-        date.format("%a"),
+        "{weekday}{}: {}",
         day(date, today),
         what(drunk)
     ));

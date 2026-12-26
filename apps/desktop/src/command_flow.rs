@@ -13,8 +13,12 @@ pub struct Ticket(u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     Controls,
-    /// Your own name again, once the connection that was lost no longer holds it.
+    /// The name you chose, or your own again once the connection that was lost no longer has it.
     Rename,
+    /// That you are away, or back.
+    Away,
+    /// Whether you have a microphone, and anything to play through.
+    Hardware,
     Subscribe,
     Join,
     Statistics,
@@ -34,8 +38,12 @@ pub enum Operation {
     Move,
     Moderate,
     Groups,
+    /// The names of the server's groups, which not every server sends unasked.
+    GroupLists,
     /// Someone's Stats page in the member menu.
     MemberStats,
+    /// A channel's description, for About Channel.
+    ChannelDescription,
     /// The picture of a role.
     Icon,
 }
@@ -44,15 +52,17 @@ impl Operation {
         match self {
             Self::Controls => "mute/deafen update",
             Self::Rename => "name change",
+            Self::Away => "away status",
+            Self::Hardware => "device status",
             Self::Subscribe => "channel subscription",
             Self::Join => "channel join",
             Self::Statistics => "connection statistics",
             Self::Discovery => "stream discovery",
             Self::StreamInfo => "stream details",
-            Self::StreamJoin => "stream viewing request",
-            Self::StreamSignal => "video negotiation",
+            Self::StreamJoin => "request to watch",
+            Self::StreamSignal => "video connection",
             Self::StreamCandidate => "video connection details",
-            Self::StreamLeave => "stop watching",
+            Self::StreamLeave => "request to stop watching",
             Self::StreamStart => "start sharing",
             Self::StreamStop => "stop sharing",
             Self::StreamAdmit => "viewer admission",
@@ -62,7 +72,9 @@ impl Operation {
             Self::Move => "client move",
             Self::Moderate => "kick or ban",
             Self::Groups => "group change",
+            Self::GroupLists => "group list request",
             Self::MemberStats => "stats request",
+            Self::ChannelDescription => "channel description",
             Self::Icon => "icon request",
         }
     }
@@ -77,12 +89,17 @@ impl Operation {
     pub fn retried(self) -> bool {
         matches!(
             self,
-            Self::Controls | Self::Rename | Self::Subscribe | Self::StreamCandidate
+            Self::Controls
+                | Self::Rename
+                | Self::Away
+                | Self::Hardware
+                | Self::Subscribe
+                | Self::StreamCandidate
         ) || self.optional()
     }
     fn priority(self) -> u8 {
         match self {
-            Self::Controls | Self::Join | Self::Subscribe | Self::StreamStop => 0,
+            Self::Controls | Self::Hardware | Self::Join | Self::Subscribe | Self::StreamStop => 0,
             _ if self.optional() => 2,
             _ => 1,
         }

@@ -306,6 +306,11 @@ struct Reader {
     watches: u32,
     shares: u32,
     problems: BTreeMap<String, (BTreeSet<String>, u32)>,
+    /// The server's own names for why it refused something, by what that was, until the problem
+    /// it became comes along: that one says it in words.
+    refused: BTreeMap<String, BTreeSet<String>>,
+    /// The system's number for what went wrong with a file, until the problem it became.
+    file: Option<(DateTime<FixedOffset>, i64)>,
     warnings: BTreeMap<(String, bool), u32>,
     /// A warning or an error of the app's own, not of a library.
     own: bool,
@@ -325,6 +330,8 @@ impl Reader {
             watches: 0,
             shares: 0,
             problems: BTreeMap::new(),
+            refused: BTreeMap::new(),
+            file: None,
             warnings: BTreeMap::new(),
             own: false,
         }
@@ -378,6 +385,14 @@ impl Reader {
                 (self.watches, self.shares) = (count("watches") as u32, count("shares") as u32);
                 self.memory = numbers(&line);
             }
+            // Told in plain words, without the system's number for it (`file_words.rs`).
+            (_, "a file couldn't be read or written") => {
+                self.file = (line.get("code").and_then(Value::as_i64)).map(|code| (at, code));
+            }
+            ("flexspeak::connection", "request refused") => {
+                let codes = self.refused.entry(word(text("source"))).or_default();
+                codes.extend(known_codes(text("error")));
+            }
             ("flexspeak::crash", "native crash") => {
                 let module = module(text("module"), self.exe());
                 self.crash = Some((
@@ -420,9 +435,22 @@ impl Reader {
         let error = text("level") == "ERROR";
         if error || text("level") == "WARN" {
             if target == "flexspeak::alerts" {
-                let (codes, times) = self.problems.entry(word(text("source"))).or_default();
+                let source = word(text("source"));
+                let refused = self.refused.remove(&source).unwrap_or_default();
+                // The file it is about failed just before.
+                let file = (self.file.take())
+                    .filter(|(failed, _)| (at - *failed).num_seconds() < 5)
+                    .map(|(_, code)| format!("os error {code}"));
+                let (codes, times) = self.problems.entry(source).or_default();
+                codes.extend(refused);
+                codes.extend(file);
                 codes.extend(known_codes(text("detail")));
                 *times += 1;
+            } else if !text("source").is_empty() && !text("error").is_empty() {
+                // What was behind a problem that is told in plain words, without its codes. The
+                // problem itself has a line of its own, and only that one counts.
+                let (codes, _) = self.problems.entry(word(text("source"))).or_default();
+                codes.extend(known_codes(text("error")));
             } else if let Some(place) = &place {
                 *self.warnings.entry((place.clone(), error)).or_default() += 1;
                 self.own |= target.starts_with("flexspeak");
@@ -446,8 +474,9 @@ impl Reader {
     }
 
     /// The report, if there is something to report.
-    fn report(self, id: String) -> Option<Run> {
+    fn report(mut self, id: String) -> Option<Run> {
         let (first, last) = (self.first?, self.last?);
+        self.problems.retain(|_, (_, times)| *times > 0);
         let text = |key: &str| {
             let text = self.start.get(key).and_then(Value::as_str);
             clean(text.unwrap_or_default())

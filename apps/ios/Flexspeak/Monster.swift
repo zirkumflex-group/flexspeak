@@ -138,6 +138,7 @@ private struct MonsterWire: Decodable {
     var board: Board?
     var caffeine: CaffeineCurve?
     var cans: [Can]?
+    var opened: Int?
     var visit: Visit?
 }
 
@@ -205,7 +206,6 @@ final class Monster {
 
     weak var voice: Voice?
     private var collection: OpaquePointer?
-    private var wasAdding = false
 
     private static func stored<T>(_ key: String, _ otherwise: T) -> T {
         UserDefaults.standard.object(forKey: key) as? T ?? otherwise
@@ -327,17 +327,17 @@ final class Monster {
             peopleProblem = event.peopleProblem
             board = event.board ?? Board()
             caffeine = event.caffeine ?? CaffeineCurve()
-            if let cans = event.cans {
-                let grew = cans.count > self.cans.count
-                self.cans = cans
-                // The answer to a tap on Add: the card opens.
-                if wasAdding, grew, event.notice?.added != nil { revealing = cans.last }
-            }
+            if let cans = event.cans { self.cans = cans }
             if let failed = event.notice?.failed {
                 addFailure = failed
                 send(["type": "dismissNotice"])
             }
-            wasAdding = adding
+            // The card of the can just added opens, also when it turned up only after its answer
+            // was lost and the page said that adding it failed.
+            if let opened = event.opened, let can = self.cans.first(where: { $0.id == opened }) {
+                revealing = can
+                addFailure = nil
+            }
             if let visit = event.visit {
                 if self.visit?.user != visit.user { visitCans = [] }
                 if let cans = visit.cans { visitCans = cans }

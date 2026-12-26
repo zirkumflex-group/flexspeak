@@ -1,4 +1,5 @@
-//! How the page puts numbers, days and moments into words.
+//! How the page puts numbers, days and moments into words. A person's Stats page takes its dates
+//! from here too.
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone};
 
@@ -46,7 +47,7 @@ pub fn from_now(at: i64, now: i64) -> String {
     }
 }
 
-/// When a can was drunk, as you'd say it today: "Today, 10:24", "Dec 12, 18:03".
+/// When something was, as you'd say it today: "Today, 10:24", "12 Dec, 18:03".
 pub fn moment(at: i64) -> String {
     let Some(time) = local(at) else {
         return String::new();
@@ -55,7 +56,7 @@ pub fn moment(at: i64) -> String {
     format!("{day}, {}", time.format("%H:%M"))
 }
 
-/// A day, as near as it is: "Today", "Yesterday", "Dec 12", "Dec 12, 2025".
+/// A day, as near as it is: "Today", "Yesterday", "12 Dec", "12 Dec 2025".
 pub fn day(date: NaiveDate, today: NaiveDate) -> String {
     match (today - date).num_days() {
         0 => "Today".to_owned(),
@@ -64,21 +65,21 @@ pub fn day(date: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
-/// "Dec 12", with the year only when it isn't this one.
+/// "12 Dec", with the year only when it isn't this one.
 pub fn short_date(date: NaiveDate, today: NaiveDate) -> String {
     if date.year() == today.year() {
-        date.format("%b %-d").to_string()
+        date.format("%-d %b").to_string()
     } else {
-        date.format("%b %-d, %Y").to_string()
+        date.format("%-d %b %Y").to_string()
     }
 }
 
-/// From one day to another: "Dec 4 – 12", "Nov 28 – Dec 3".
+/// From one day to another: "4 – 12 Dec", "28 Nov – 3 Dec".
 pub fn date_range(from: NaiveDate, to: NaiveDate, today: NaiveDate) -> String {
     if from == to {
         short_date(from, today)
     } else if (from.year(), from.month()) == (to.year(), to.month()) && to.year() == today.year() {
-        format!("{} – {}", from.format("%b %-d"), to.day())
+        format!("{} – {}", from.day(), to.format("%-d %b"))
     } else {
         format!("{} – {}", short_date(from, today), short_date(to, today))
     }
@@ -135,15 +136,15 @@ mod tests {
     fn a_range_of_days_says_each_month_and_year_once() {
         let today = date(2026, 12, 22);
         let range = |from, to| date_range(from, to, today);
-        assert_eq!(range(date(2026, 12, 4), date(2026, 12, 12)), "Dec 4 – 12");
+        assert_eq!(range(date(2026, 12, 4), date(2026, 12, 12)), "4 – 12 Dec");
         assert_eq!(
             range(date(2026, 11, 28), date(2026, 12, 3)),
-            "Nov 28 – Dec 3"
+            "28 Nov – 3 Dec"
         );
-        assert_eq!(range(date(2026, 12, 4), date(2026, 12, 4)), "Dec 4");
+        assert_eq!(range(date(2026, 12, 4), date(2026, 12, 4)), "4 Dec");
         assert_eq!(
             range(date(2025, 12, 4), date(2025, 12, 6)),
-            "Dec 4, 2025 – Dec 6, 2025"
+            "4 Dec 2025 – 6 Dec 2025"
         );
     }
 
@@ -152,8 +153,11 @@ mod tests {
         let today = date(2026, 12, 22);
         assert_eq!(day(today, today), "Today");
         assert_eq!(day(date(2026, 12, 21), today), "Yesterday");
-        assert_eq!(day(date(2026, 12, 1), today), "Dec 1");
-        assert_eq!(day(date(2025, 12, 1), today), "Dec 1, 2025");
+        assert_eq!(day(date(2026, 12, 1), today), "1 Dec");
+        assert_eq!(day(date(2025, 12, 1), today), "1 Dec 2025");
+        let now = Local::now().timestamp();
+        assert!(moment(now).starts_with("Today, "));
+        assert!(moment(now - 86400).starts_with("Yesterday, "));
     }
 
     #[test]

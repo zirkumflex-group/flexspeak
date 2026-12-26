@@ -730,6 +730,16 @@ impl Previews {
         Some((grant, stop))
     }
 
+    /// Nobody could be asked where to save it.
+    pub fn no_place(&mut self, token: &str, why: String) {
+        if let Some(download) = self.download_mut(token)
+            && matches!(download.state, Saving::Choosing(_))
+        {
+            download.state = Saving::Failed(why);
+            self.version += 1;
+        }
+    }
+
     pub fn progress(&mut self, token: &str, got: u64, total: u64) {
         if let Some(download) = self.download_mut(token)
             && matches!(download.state, Saving::Running(_))
@@ -934,14 +944,14 @@ fn status(response: &reqwest::Response) -> Result<(), Failure> {
 
 fn broken(doing: &str, error: &reqwest::Error) -> Failure {
     let why = if error.is_timeout() {
-        "took too long"
+        "Zirkumflex Files took too long."
     } else if error.is_connect() {
-        "can't be reached"
+        "Zirkumflex Files can't be reached."
     } else {
-        "broke off"
+        "The download broke off."
     };
     tracing::debug!(target: "flexspeak::chat", doing, why, "chat file request failed");
-    Failure::Broken(format!("Zirkumflex Files {why}."))
+    Failure::Broken(why.into())
 }
 
 /// The file's download, `range` of it when given, at most `limit` bytes; with whether the
@@ -1314,7 +1324,8 @@ pub async fn save(
     };
     let cannot_write = |error: std::io::Error| {
         tracing::info!(target: "flexspeak::chat", kind = ?error.kind(), "a chat file couldn't be written");
-        Failure::Broken(format!("The file can't be saved there: {error}"))
+        let why = crate::file_words::why(&error);
+        Failure::Broken(format!("The file can't be saved there: {why}."))
     };
     let partial = partial_path(path);
     let mut file = std::fs::File::create(&partial).map_err(cannot_write)?;

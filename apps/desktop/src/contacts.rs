@@ -12,12 +12,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
-use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+
+use crate::ts6_import::{self, Program};
 
 const NAME_CHARS: usize = 64;
 /// The most marks taken over at once. They travel with the account's settings, which have a
@@ -109,26 +109,19 @@ pub fn tidy(name: &str) -> String {
 
 /// TeamSpeak 3's settings among the databases found on this computer.
 pub fn teamspeak3(databases: &[PathBuf]) -> Option<&PathBuf> {
-    let six = crate::ts6_import::path();
-    databases.iter().find(|path| Some(*path) != six.as_ref())
+    databases
+        .iter()
+        .find(|path| Program::of(path) == Program::Three)
 }
 
 /// The friends and blocked people in TeamSpeak 3's settings, by name. TeamSpeak may be running.
 pub fn read(path: &Path) -> Result<Vec<Found>> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .context("Cannot open TeamSpeak's settings")?;
-    db.busy_timeout(Duration::from_secs(1))?;
-    let tables: i64 = db
-        .query_row(
-            "select count(*) from sqlite_master where type = 'table' and name = 'Contacts'",
-            [],
-            |row| row.get(0),
-        )
-        .context("Cannot read TeamSpeak's settings")?;
-    if tables == 0 {
+    read_database(path).context(ts6_import::UNREADABLE)
+}
+
+fn read_database(path: &Path) -> Result<Vec<Found>> {
+    let db = ts6_import::open_settings(path)?;
+    if !ts6_import::has_table(&db, "Contacts")? {
         return Ok(Vec::new());
     }
     let mut records = db.prepare("select value from Contacts")?;
@@ -268,7 +261,7 @@ pub mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("settings.db");
         let _ = std::fs::remove_file(&path);
-        let db = Connection::open(&path).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch("create table General (timestamp integer, key varchar, value varchar)")
             .unwrap();
         if let Some(records) = records {

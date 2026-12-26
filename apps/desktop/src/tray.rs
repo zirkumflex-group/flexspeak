@@ -1,7 +1,7 @@
 //! Flexspeak's icon in the Windows notification area or the macOS menu bar, as TeamSpeak has
 //! one: a ring while your microphone is open that lights up while you talk, a struck
 //! microphone while muted and struck headphones while deafened, or the app's badge while no
-//! server is connected. It stands for every server you are on: the ring shows as long as one of
+//! server is connected, be it that one is on its way. It stands for every server you are on: the ring shows as long as one of
 //! them can hear you. A dot on it says that messages for you came in while the window was away,
 //! on whichever server. A click brings the window forward; the menu mutes and deafens on the
 //! server on screen, disconnects it, shows or quits.
@@ -28,6 +28,12 @@ pub fn allow() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum State {
     Offline,
+    /// The first connection to a server is being made.
+    Connecting,
+    /// A lost connection waits for the next attempt to make it again.
+    Lost,
+    /// That attempt.
+    Reconnecting,
     Open,
     Talking,
     Muted,
@@ -36,8 +42,11 @@ pub enum State {
 
 impl State {
     #[cfg(test)]
-    pub const ALL: [State; 5] = [
+    pub const ALL: [State; 8] = [
         State::Offline,
+        State::Connecting,
+        State::Lost,
+        State::Reconnecting,
         State::Open,
         State::Talking,
         State::Muted,
@@ -47,6 +56,9 @@ impl State {
     fn label(self) -> &'static str {
         match self {
             State::Offline => "Not connected",
+            State::Connecting => "Connecting",
+            State::Lost => "Connection lost",
+            State::Reconnecting => "Reconnecting",
             State::Open => "Microphone on",
             State::Talking => "Talking",
             State::Muted => "Microphone muted",
@@ -59,10 +71,13 @@ impl State {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
     pub state: State,
-    /// The servers that hear you, or all you are on while none does; empty while there is none.
+    /// The servers that hear you, or all you are on while none does, or those on their way;
+    /// empty while there is none.
     pub server: String,
     /// The server on screen, which the menu's items are about, where there are others.
     pub shown: Option<String>,
+    /// Whether there is one to leave, connected or on its way.
+    pub leavable: bool,
     /// Whether its microphone and sound can be switched yet, and how they are.
     pub switchable: bool,
     pub muted: bool,
@@ -72,10 +87,6 @@ pub struct Status {
 }
 
 impl Status {
-    pub fn connected(&self) -> bool {
-        self.state != State::Offline
-    }
-
     pub fn tooltip(&self) -> String {
         let mut text = String::from("Flexspeak · ");
         match self.unread {
@@ -84,11 +95,13 @@ impl Status {
             count => text.push_str(&format!("{} new messages for you · ", count.min(999))),
         }
         text.push_str(self.state.label());
-        if self.connected() {
-            // Windows keeps 127 characters of a tooltip.
-            text.push_str(" · ");
-            text.extend(self.server.chars().take(60));
+        match self.state {
+            State::Offline => return text,
+            State::Connecting | State::Reconnecting => text.push_str(" to "),
+            _ => text.push_str(" · "),
         }
+        // Windows keeps 127 characters of a tooltip.
+        text.extend(self.server.chars().take(60));
         text
     }
 
@@ -107,11 +120,6 @@ impl Status {
             about("Deafen", "on"),
             about("Disconnect", "From"),
         ]
-    }
-
-    /// Whether the menu can mute and deafen.
-    fn switches(&self) -> bool {
-        self.connected() && self.switchable
     }
 
     /// The parts the icon shows.
@@ -177,11 +185,11 @@ fn paint(icon: &rune::Icon, color: &str, weight: &str) -> String {
 pub fn svg(state: State, dark: bool, unread: bool) -> String {
     let ink = ink(dark);
     let body = match state {
-        State::Offline if !unread => {
+        State::Offline | State::Connecting | State::Lost | State::Reconnecting if !unread => {
             return include_str!("../assets/icon/flexspeak.svg").to_owned();
         }
         // The badge is drawn 1024 units wide.
-        State::Offline => format!(
+        State::Offline | State::Connecting | State::Lost | State::Reconnecting => format!(
             r#"<g transform="scale(0.0234375)">{}</g>"#,
             include_str!("../assets/icon/flexspeak.svg")
         ),
@@ -349,9 +357,9 @@ mod native {
     pub(super) fn menu(status: &Status) -> Vec<TrayItem> {
         let [mute, deafen, disconnect] = status.labels();
         vec![
-            TrayItem::check("mute", mute, status.muted).enabled(status.switches()),
-            TrayItem::check("deafen", deafen, status.deafened).enabled(status.switches()),
-            TrayItem::action("disconnect", disconnect).enabled(status.connected()),
+            TrayItem::check("mute", mute, status.muted).enabled(status.switchable),
+            TrayItem::check("deafen", deafen, status.deafened).enabled(status.switchable),
+            TrayItem::action("disconnect", disconnect).enabled(status.leavable),
             TrayItem::Separator,
             TrayItem::action("show", "Show Flexspeak"),
             TrayItem::action("quit", "Quit Flexspeak"),
@@ -502,13 +510,13 @@ mod native {
         ) -> Result<Self, String> {
             let dark = super::native::dark();
             let labels = status.labels();
-            let switches = status.switches();
+            let switches = status.switchable;
             let mute = CheckMenuItem::with_id("mute", &labels[0], switches, status.muted, None);
             let deafen =
                 CheckMenuItem::with_id("deafen", &labels[1], switches, status.deafened, None);
             let menu = Menu::new();
             let separator = PredefinedMenuItem::separator();
-            let disconnect = MenuItem::with_id("disconnect", &labels[2], status.connected(), None);
+            let disconnect = MenuItem::with_id("disconnect", &labels[2], status.leavable, None);
             let show = MenuItem::with_id("show", "Show Flexspeak", true, None);
             let quit = MenuItem::with_id("quit", "Quit Flexspeak", true, None);
             menu.append_items(&[&mute, &deafen, &disconnect, &separator, &show, &quit])
@@ -566,9 +574,9 @@ mod native {
                 self.deafen.set_text(&labels[1]);
                 self.disconnect.set_text(&labels[2]);
             }
-            self.mute.set_enabled(status.switches());
-            self.deafen.set_enabled(status.switches());
-            self.disconnect.set_enabled(status.connected());
+            self.mute.set_enabled(status.switchable);
+            self.deafen.set_enabled(status.switchable);
+            self.disconnect.set_enabled(status.leavable);
             self.mute.set_checked(status.muted);
             self.deafen.set_checked(status.deafened);
             self.shown = status;
@@ -638,6 +646,7 @@ mod tests {
             state: State::Muted,
             server: "ts.zirkumflex.io".into(),
             shown: None,
+            leavable: true,
             switchable: true,
             muted: true,
             deafened: false,
@@ -666,16 +675,24 @@ mod tests {
                 "Disconnect From Raid Night"
             ]
         );
-        let offline = Status {
+        let mut away = Status {
             state: State::Offline,
             server: String::new(),
             shown: None,
-            switchable: true,
+            leavable: false,
+            switchable: false,
             muted: true,
             deafened: false,
             unread: 0,
         };
-        assert_eq!(offline.tooltip(), "Flexspeak · Not connected");
+        assert_eq!(away.tooltip(), "Flexspeak · Not connected");
+        away.server = "Raid Night".into();
+        away.state = State::Reconnecting;
+        assert_eq!(away.tooltip(), "Flexspeak · Reconnecting to Raid Night");
+        away.state = State::Connecting;
+        assert_eq!(away.tooltip(), "Flexspeak · Connecting to Raid Night");
+        away.state = State::Lost;
+        assert_eq!(away.tooltip(), "Flexspeak · Connection lost · Raid Night");
     }
 
     /// `FLEXSPEAK_TRAY_SHEET=out.png cargo test tray_sheet -- --ignored` draws every state on
@@ -731,6 +748,7 @@ mod tests {
             state: State::Muted,
             server: "ts.zirkumflex.io".into(),
             shown: None,
+            leavable: true,
             switchable: true,
             muted: true,
             deafened: false,
@@ -749,7 +767,7 @@ mod tests {
             &menu[2],
             TrayItem::Action { id, enabled: true, .. } if id == "disconnect"
         ));
-        // Connecting on screen while another server is up: only the way out works.
+        // Connecting for the first time: only the way out works.
         status.switchable = false;
         let enabled = |item: &TrayItem| match item {
             TrayItem::Check { enabled, .. } | TrayItem::Action { enabled, .. } => *enabled,
@@ -757,7 +775,7 @@ mod tests {
         };
         let menu = native::menu(&status);
         assert_eq!([0, 1, 2].map(|at| enabled(&menu[at])), [false, false, true]);
-        status.switchable = true;
+        status.leavable = false;
         status.state = State::Offline;
         let menu = native::menu(&status);
         for item in &menu[..3] {
@@ -784,6 +802,7 @@ mod tests {
             state: State::Open,
             server: "ts.zirkumflex.io".into(),
             shown: None,
+            leavable: true,
             switchable: true,
             muted: false,
             deafened: false,

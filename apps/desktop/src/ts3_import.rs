@@ -12,14 +12,12 @@
 //! expected is skipped too: TeamSpeak doesn't document this format.
 
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
-use rusqlite::{Connection, OpenFlags};
 
 use crate::keyboard;
-use crate::ts6_import::{Field, fields, server_address};
+use crate::ts6_import::{self, Field, fields};
 use crate::whisper::{Entry, Group, GroupKind, List, Scope, Whom};
 
 const ITEM_UUID: u64 = 2;
@@ -51,12 +49,12 @@ pub struct Found {
 /// The lists in an exported `.whisperlist` file.
 pub fn read_file(path: &Path) -> Result<Vec<Found>> {
     let size = std::fs::metadata(path)
-        .context("Cannot read the whisper list")?
+        .context("Can't read the whisper list")?
         .len();
     if size > MAX_FILE_BYTES {
         bail!("That file is too big to be a TeamSpeak whisper list.");
     }
-    let bytes = std::fs::read(path).context("Cannot read the whisper list")?;
+    let bytes = std::fs::read(path).context("Can't read the whisper list")?;
     let found = parse_file(&bytes);
     if found.is_empty() {
         bail!("That file isn't a TeamSpeak whisper list.");
@@ -87,13 +85,10 @@ fn demangle(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// The lists in TeamSpeak's settings, with their shortcuts and servers.
 pub fn read_settings(path: &Path) -> Result<Vec<Found>> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .context("Cannot open TeamSpeak's settings")?;
-    // TeamSpeak may be running and writing.
-    db.busy_timeout(Duration::from_secs(1))?;
+    let db = ts6_import::open_settings(path)?;
+    if !ts6_import::has_table(&db, ts6_import::ITEMS)? {
+        return Ok(Vec::new());
+    }
     let mut statement = db.prepare("select value from ProtobufItems where key <> 'Checksum'")?;
     let mut rows = statement.query([])?;
     let mut items = Vec::new();
@@ -265,8 +260,7 @@ fn bookmark_server(item: &[u8]) -> Option<(String, String)> {
     let top = fields(item)?;
     let bookmark = fields(bytes_at(&top, ITEM_BOOKMARK)?)?;
     let uid = text_at(&bookmark, BOOKMARK_SERVER_UID).trim().to_owned();
-    let (address, _) = server_address(item)?;
-    Some((uid, address))
+    Some((uid, ts6_import::bookmark(item)?.address))
 }
 
 struct Hotkey {
@@ -318,7 +312,8 @@ fn hotkey_profile(item: &[u8]) -> Vec<Hotkey> {
 }
 
 /// TeamSpeak's keys (`Keyboard:29`, DirectInput scan codes on Windows) in the app's shortcut
-/// grammar, or `None` for one it can't name, such as a mouse button.
+/// grammar, or `None` for one it can't name, such as a mouse button: which one its number means
+/// isn't known.
 pub fn key_name(keys: &[String], windows: bool) -> Option<String> {
     if !windows || keys.is_empty() {
         return None;
@@ -564,7 +559,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("flexspeak-ts3-db-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.db");
-        let db = Connection::open(&path).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch(
             "create table ProtobufItems (timestamp integer, key varchar, value varchar);",
         )

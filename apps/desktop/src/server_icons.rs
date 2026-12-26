@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use image::{Rgba, RgbaImage, imageops};
 
 use crate::chat_preview::{IMAGE_BYTES, Picture, decode};
+use crate::file_words::why;
 use crate::settings::Server;
 
 /// A tile's width and height in pixels: the rail's 40 points at three times the size, and a bit.
@@ -141,17 +142,21 @@ fn pixels(png: &[u8]) -> Option<rune::Pixels> {
 /// Reads a picture someone chose and makes a tile of it. For a worker thread.
 pub fn read(path: &Path) -> Result<Tile, String> {
     let unreadable = "That picture can't be opened. Choose a PNG, JPEG, WebP, GIF or BMP file.";
-    let size = std::fs::metadata(path).map_err(|error| format!("{error}."))?;
+    let closed = |error: std::io::Error| format!("That picture can't be read: {}.", why(&error));
+    let size = std::fs::metadata(path).map_err(closed)?;
     if size.len() > IMAGE_BYTES {
         return Err("That picture is larger than 16 MB.".into());
     }
-    let bytes = std::fs::read(path).map_err(|error| format!("{error}."))?;
+    let bytes = std::fs::read(path).map_err(closed)?;
     // Larger than the tile, so what is left after cutting or trimming it still has its detail.
     let (picture, _) = decode(&bytes, 4 * SIZE).ok_or(unreadable)?;
     let tile = tile(picture).ok_or(unreadable)?;
     let mut png = Vec::new();
     tile.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .map_err(|error| format!("{error}."))?;
+        .map_err(|error| {
+            tracing::warn!(%error, "a server icon can't be made");
+            unreadable
+        })?;
     Ok(Tile {
         png: png.into(),
         pixels: rune::Pixels::from_rgba(SIZE, SIZE, tile.into_raw()),

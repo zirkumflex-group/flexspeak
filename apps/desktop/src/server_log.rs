@@ -26,6 +26,17 @@ pub struct Entry {
     pub action: String,
 }
 
+impl Entry {
+    /// The line as it is read and searched: "Mara connected".
+    pub fn words(&self) -> String {
+        if self.name.is_empty() {
+            self.action.clone()
+        } else {
+            format!("{} {}", self.name, self.action)
+        }
+    }
+}
+
 /// One hour with something to show. `entries` index into the log.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Section {
@@ -56,6 +67,17 @@ pub fn find(text: &str, query: &str) -> Option<Range<usize>> {
             }
         }
         None
+    })
+}
+
+/// Every place `query` appears in `text`, one after the other.
+pub fn matches(text: &str, query: &str) -> impl Iterator<Item = Range<usize>> {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let found = find(&text[from..], query)?;
+        let found = found.start + from..found.end + from;
+        from = found.end;
+        Some(found)
     })
 }
 
@@ -161,9 +183,7 @@ impl Log {
         self.person
             .as_ref()
             .is_none_or(|person| *person == entry.name)
-            && (query.is_empty()
-                || find(&entry.name, query).is_some()
-                || find(&entry.action, query).is_some())
+            && (query.is_empty() || find(&entry.words(), query).is_some())
     }
 
     fn group(&mut self) {
@@ -179,7 +199,7 @@ impl Log {
                 hour = Some(this_hour);
                 let day = date
                     .is_some_and(|last| last != this_hour.0)
-                    .then(|| entry.at.format("%A %-d %B").to_string());
+                    .then(|| entry.at.format("%A, %-d %B").to_string());
                 date = Some(this_hour.0);
                 sections.push(Section {
                     key: format!("{} {}", this_hour.0, this_hour.1),
@@ -225,7 +245,7 @@ mod tests {
         assert_eq!(sections[0].entries, [0, 1]);
         assert_eq!(sections[0].day, None, "nothing to separate yet");
         assert_eq!(sections[1].label, "00:00");
-        assert_eq!(sections[1].day.as_deref(), Some("Monday 9 November"));
+        assert_eq!(sections[1].day.as_deref(), Some("Monday, 9 November"));
         assert_eq!(log.get(2).unwrap().time, "00:05");
     }
 
@@ -281,5 +301,25 @@ mod tests {
         assert_eq!(find("Größe", "GRÖ"), Some(0..4));
         assert_eq!(find("anything", "  "), None);
         assert_eq!(find("Lobby", "lobbyy"), None);
+        let all: Vec<_> = matches("Größe größe", "GRÖ").collect();
+        assert_eq!(all, [0..4, 8..12]);
+        assert_eq!(matches("anything", "").count(), 0);
+    }
+
+    #[test]
+    fn search_reads_a_line_as_it_stands_there() {
+        let mut log = sample();
+        log.add_at(at(9, 0, 10), Tone::Arrived, "", "Reconnected");
+        let mut found = |query: &str| -> Vec<usize> {
+            log.set_query(query.into());
+            let sections = log.sections().iter();
+            sections.flat_map(|s| s.entries.clone()).collect()
+        };
+        // From the name into what they did.
+        assert_eq!(found("mara conn"), [0]);
+        assert_eq!(found("s dis"), [3]);
+        // Not from one line into the next, and a line without a name starts with what happened.
+        assert!(found("connected Theo").is_empty());
+        assert_eq!(found("reconnected"), [4]);
     }
 }

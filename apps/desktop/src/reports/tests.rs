@@ -160,6 +160,59 @@ fn a_run_without_trouble_isnt_reported() {
 }
 
 #[test]
+fn a_refusal_is_reported_by_the_servers_name_for_it() {
+    let refused = |clock, source, error| {
+        line(
+            clock,
+            "INFO",
+            "flexspeak::connection",
+            "apps\\desktop\\src\\client.rs:1767",
+            serde_json::json!({
+                "msg": "request refused", "session": 1, "source": source, "error": error,
+                "missing_permission": "None",
+            }),
+        )
+    };
+    let logs = Logs::new();
+    logs.write(
+        "flexspeak-20261224-100000-01.jsonl",
+        &[
+            start("10:00:00"),
+            refused("10:01:00", "Move", "ChannelMaxclientsReached"),
+            refused("10:01:00", "Move", "Mara"),
+            problem("10:01:01", "Join", "The server didn't answer."),
+            problem(
+                "10:01:01",
+                "Move",
+                "Theo couldn't be moved: the channel is full.",
+            ),
+            problem(
+                "10:02:00",
+                "Move",
+                "Theo couldn't be moved: the server didn't answer.",
+            ),
+            end("11:00:00"),
+        ],
+    );
+    let runs = logs.look().send.runs;
+    let [run] = runs.as_slice() else {
+        panic!("{runs:?}");
+    };
+    let trouble = |what: &str, codes: &[&str], times| Trouble {
+        what: what.into(),
+        codes: codes.iter().map(|code| (*code).to_owned()).collect(),
+        times,
+    };
+    assert_eq!(
+        run.problems,
+        [
+            trouble("Join", &[], 1),
+            trouble("Move", &["ChannelMaxclientsReached"], 2),
+        ]
+    );
+}
+
+#[test]
 fn a_problem_goes_by_its_kind_and_codes_and_never_by_its_words() {
     let logs = Logs::new();
     logs.write(
@@ -224,6 +277,99 @@ fn a_problem_goes_by_its_kind_and_codes_and_never_by_its_words() {
     ] {
         assert!(!sent.contains(private), "{private} in {sent}");
     }
+}
+
+/// Some problems are told in plain words; a line of its own then has what was behind them.
+#[test]
+fn a_problem_told_in_plain_words_keeps_its_codes() {
+    let logs = Logs::new();
+    let behind = |clock, source, error| {
+        line(
+            clock,
+            "WARN",
+            "flexspeak::stream",
+            "apps\\desktop\\src\\streaming\\publishing.rs:2196",
+            serde_json::json!({"msg": "sharing trouble", "source": source, "error": error}),
+        )
+    };
+    logs.write(
+        "flexspeak-20261224-100000-01.jsonl",
+        &[
+            start("10:00:00"),
+            behind(
+                "10:02:00",
+                "StreamStart",
+                "Mara's camera is gone: 0x80070005",
+            ),
+            problem("10:02:00", "StreamStart", "Mara's camera is gone."),
+            // Never shown, so nothing went wrong for anyone.
+            behind("10:03:00", "StreamPublish", "ClientInvalidId"),
+            end("11:30:00"),
+        ],
+    );
+    let runs = logs.look().send.runs;
+    let [run] = runs.as_slice() else {
+        panic!("{runs:?}");
+    };
+    assert_eq!(
+        run.problems,
+        [Trouble {
+            what: "StreamStart".into(),
+            codes: vec!["0x80070005".into()],
+            times: 1,
+        }]
+    );
+    assert!(run.warnings.is_empty(), "told once: {:?}", run.warnings);
+}
+
+/// What fails on this computer is told without the system's number for it, which a line just
+/// before has.
+#[test]
+fn a_file_problem_keeps_the_systems_number_for_it() {
+    let logs = Logs::new();
+    let file = |clock, rest| {
+        line(
+            clock,
+            "INFO",
+            "flexspeak::file_words",
+            "apps\\desktop\\src\\file_words.rs:12",
+            rest,
+        )
+    };
+    let failed = "a file couldn't be read or written";
+    logs.write(
+        "flexspeak-20261224-100000-01.jsonl",
+        &[
+            start("10:00:00"),
+            file("10:01:00", serde_json::json!({"msg": failed, "code": 32})),
+            // One that became no problem anybody was shown says nothing about the next.
+            problem(
+                "10:02:00",
+                "Chat",
+                "Your permissions here don't allow that.",
+            ),
+            file("10:03:00", serde_json::json!({"msg": failed, "code": 5})),
+            problem("10:03:00", "Autostart", "This computer doesn't allow it."),
+            file("10:04:00", serde_json::json!({"msg": failed})),
+            problem("10:04:00", "Trace", "The disk is full."),
+            end("11:30:00"),
+        ],
+    );
+    let runs = logs.look().send.runs;
+    let [run] = runs.as_slice() else {
+        panic!("{runs:?}");
+    };
+    let codes: Vec<_> = (run.problems.iter())
+        .map(|problem| (problem.what.as_str(), problem.codes.join(",")))
+        .collect();
+    let codes: Vec<_> = codes
+        .iter()
+        .map(|(what, of)| (*what, of.as_str()))
+        .collect();
+    assert_eq!(
+        codes,
+        [("Autostart", "os error 5"), ("Chat", ""), ("Trace", "")]
+    );
 }
 
 #[test]

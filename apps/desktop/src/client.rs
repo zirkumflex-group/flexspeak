@@ -1,9 +1,11 @@
-use crate::audio::{AudioEngine, DeviceChoice, PlaybackVolume};
+use crate::audio::{DeviceChoice, PlaybackVolume};
 use crate::hub::{self, AudioHub, Link, SessionId, Voice};
+use crate::presence::{Away, Hardware, Nickname};
 use crate::profiler::{self, Category};
 use crate::usage::{self, ConnectionUsage, NetworkUsage, ServerUsage, TrafficMeter};
 use crate::{
     alerts::Source,
+    batches::{Asked, Batch, Batches, Outcome},
     command_flow::{AudioState, Controls, Flow, Operation, Ticket},
     streaming,
 };
@@ -11,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, OpenOptions},
     io::Write,
     path::PathBuf,
@@ -25,7 +27,8 @@ use std::{
 use tokio::sync::mpsc;
 use tsclientlib::{
     ChannelGroupId, ChannelId, ChannelPermissionHint, ClientDbId, ClientId, ClientPermissionHint,
-    Codec, Connection, DisconnectOptions, GroupType, Identity, ServerGroupId, StreamItem,
+    Codec, Connection, DisconnectOptions, GroupType, Identity, MaxClients, ServerGroupId,
+    StreamItem,
     events::{Event as BookEvent, PropertyId, PropertyValue},
     messages::c2s,
     prelude::*,
@@ -76,7 +79,7 @@ fn is_true(value: &bool) -> bool {
 pub struct Listening {
     /// What you've set for people, by identity. Anyone absent plays as the default.
     pub people: Mutex<HashMap<String, UserAudio>>,
-    /// Settings > Audio > Even out voices.
+    /// Settings > Sound > Even out voices.
     pub even_out: AtomicBool,
 }
 
@@ -114,7 +117,7 @@ pub struct Config {
     pub channel_health_visible: Arc<AtomicBool>,
     /// See every channel's members (subscribe to all), or only your own channel's.
     pub subscribe_all: Arc<AtomicBool>,
-    /// Settings > Server > Hide system clients: server query logins (`serveradmin`, bots run
+    /// Settings > Appearance > Hide system clients: server query logins (`serveradmin`, bots run
     /// over the query port) stay out of the tree and the activity feed.
     pub hide_system_clients: Arc<AtomicBool>,
     pub streaming_visible: Arc<AtomicBool>,
@@ -136,8 +139,9 @@ pub struct Config {
     /// one that dropped, until it works or someone cancels it. The computer may have started
     /// faster than its network.
     pub unattended: bool,
-    pub input: DeviceChoice,
-    pub output: DeviceChoice,
+    /// The devices chosen in Settings; `None` for the system's default.
+    pub input: Option<DeviceChoice>,
+    pub output: Option<DeviceChoice>,
 }
 
 #[derive(Debug)]
@@ -145,6 +149,10 @@ pub enum Command {
     Stop,
     Mute(bool),
     Deafen(bool),
+    /// You want to go by this name here from now on. [`Event::NameRefused`] says if you can't.
+    Rename(String),
+    /// You are away, with a message that may be empty, or back.
+    Away(Option<String>),
     Join(u64, String),
     RefreshStreams,
     WatchStream(String),
@@ -162,8 +170,9 @@ pub enum Command {
     PreviewSharing(Option<u64>, bool),
     /// Stops the stream with this ID, or every watched stream.
     StopWatching(Option<String>),
-    /// Pokes a client with a message.
-    Poke(u16, String),
+    /// Pokes these clients with a message. Each poke the server takes comes back as
+    /// [`Event::PokeSent`].
+    Poke(Vec<u16>, String),
     /// Sends a text message to your channel, the whole server, or one client, with the number
     /// the chat gave it (`chat::Chat::number`), which [`Event::ChatRefused`] names if the server
     /// refuses it; `None` for a message the chat isn't waiting on.
@@ -178,8 +187,9 @@ pub enum Command {
     RequestGroups,
     /// Asks what the server keeps about one client, for their Stats page.
     MemberStats(u16),
-    /// New devices or voice settings for the microphone test; a server takes them from the hub.
-    Retune(hub::Retune),
+    /// Asks for a channel's description, which comes as [`Event::ChannelDescription`], and again
+    /// each time it is changed until another channel's is asked for.
+    ChannelDescription(u64),
     /// Drops the connection and connects again now, instead of waiting for it to time out.
     Reconnect,
     /// Sends the tree again, after a setting that shapes it changed.
@@ -242,12 +252,66 @@ pub enum JoinAccess {
     #[default]
     Unknown,
     UnsupportedCodec,
+    /// It turned you away because it is full, and nobody has left since ([`FullChannels`]).
+    Full,
 }
 
 impl JoinAccess {
     pub fn can_request(self) -> bool {
-        matches!(self, Self::Allowed | Self::Unknown)
+        self.refusal().is_none()
     }
+
+    /// Why a channel can't be joined, for its tooltip and for whoever tries all the same.
+    pub fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Allowed | Self::Unknown => None,
+            Self::Denied => Some(MAY_NOT_JOIN),
+            Self::UnsupportedCodec => {
+                Some("This channel uses an audio codec Flexspeak doesn't support")
+            }
+            Self::Full => Some("It's full"),
+        }
+    }
+
+    /// Whether you may go in while there is room.
+    pub fn open_to_you(self) -> bool {
+        self.can_request() || self == Self::Full
+    }
+}
+
+/// Text somebody typed, on its way to the window. Its debug form, which is what the log gets of
+/// an event, tells only how long it is.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub struct Typed(pub String);
+
+impl Typed {
+    /// As one line of at most `limit` characters.
+    fn line(text: &str, limit: usize) -> Self {
+        let words: Vec<_> = text.split_whitespace().collect();
+        Self(clean(&words.join(" "), limit).trim_end().to_owned())
+    }
+}
+
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} characters", self.0.chars().count())
+    }
+}
+
+impl std::ops::Deref for Typed {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The start of a text without line breaks and other control characters.
+fn clean(text: &str, limit: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(limit)
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -262,6 +326,8 @@ pub struct Member {
     /// as opposed to muted; both can be true at once.
     pub mic_deactivated: bool,
     pub sound_muted: bool,
+    /// Their message while they are away, which can be empty; `None` while they are there.
+    pub away: Option<Typed>,
     /// Whether the server says you may poke and move this client; `None` when it hasn't said.
     pub can_poke: Option<bool>,
     pub can_move: Option<bool>,
@@ -467,8 +533,23 @@ pub struct Channel {
     pub depth: usize,
     pub join_access: JoinAccess,
     pub has_password: bool,
+    /// One line about the channel; empty without one.
+    pub topic: Typed,
+    /// How many people fit in, if it has a limit of its own.
+    pub limit: Option<u16>,
     pub members_visible: bool,
     pub members: Vec<Member>,
+}
+
+/// What came of asking for a channel's description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Description {
+    /// As the server has it, BBCode and all; empty without one.
+    Text(Typed),
+    /// You don't have the permission to see it.
+    Denied,
+    /// The server refused it for another reason, or didn't answer.
+    Failed,
 }
 
 /// How a spacer channel lays out its text across the tree.
@@ -601,14 +682,23 @@ fn resolve_whisper(
 }
 
 /// Whether the server takes a whisper from you. Unlike your voice, it gets out of a channel you
-/// may not talk in; the server checks the permission for it alone.
+/// may not talk in; the server checks the permission for it alone. Being away silences neither.
 fn can_whisper(state: &tsclientlib::data::Connection) -> bool {
     state.clients.get(&state.own_client).is_some_and(|own| {
         !own.input_muted
             && own.input_hardware_enabled
             && !own.output_muted
             && own.output_hardware_enabled
-            && own.away_message.is_none()
+    })
+}
+
+/// Whether an earlier connection of yours goes by this name, as after a crash or a lost goodbye.
+/// It does until the server gives up on it.
+fn held_by_yourself(state: &tsclientlib::data::Connection, name: &str) -> bool {
+    let own = state.clients.get(&state.own_client);
+    own.is_some_and(|own| {
+        let mut others = state.clients.values().filter(|other| other.id != own.id);
+        own.uid.is_some() && others.any(|other| other.uid == own.uid && other.name == name)
     })
 }
 
@@ -732,9 +822,9 @@ impl Cause {
             Self::Restarting => "The server is restarting",
             Self::Network => "The network isn't available",
             Self::NetworkChanged => "The network changed",
-            Self::Lookup => "The server's address can't be looked up",
+            Self::Lookup => "The server can't be found",
             Self::Full => "The server is full",
-            Self::Refused => "The server turned the connection away",
+            Self::Refused => "The server turned you away",
             Self::Requested => "Starting a new connection",
         }
     }
@@ -809,6 +899,49 @@ pub enum ActivityKind {
     ChannelGroupChanged,
 }
 
+/// Who did something to someone, and what they gave with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct By {
+    /// Their name, or "you". Empty where it was the server itself, or it doesn't say.
+    pub name: String,
+    pub reason: Typed,
+    /// How long a ban lasts; zero for one without an end.
+    pub ban: Option<Duration>,
+}
+
+impl By {
+    /// As it follows what was done: " by Mara for 2 hours: Take a break". Empty when none of it
+    /// is known.
+    pub fn words(&self) -> String {
+        let mut words = String::new();
+        if !self.name.is_empty() {
+            words = format!(" by {}", self.name);
+        }
+        if let Some(ban) = self.ban {
+            words.push_str(&ban_length(ban));
+        }
+        if !self.reason.is_empty() {
+            words.push_str(": ");
+            words.push_str(&self.reason);
+        }
+        words
+    }
+}
+
+/// How long a ban lasts, as it follows "banned", in the largest unit that fits.
+fn ban_length(ban: Duration) -> String {
+    let seconds = ban.as_secs();
+    if seconds == 0 {
+        return " forever".to_owned();
+    }
+    let (unit, name) = [(86_400, "day"), (3_600, "hour"), (60, "minute")]
+        .into_iter()
+        .find(|(unit, _)| seconds.is_multiple_of(*unit) || seconds >= 2 * unit)
+        .unwrap_or((1, "second"));
+    let count = (seconds + unit / 2) / unit;
+    format!(" for {count} {name}{}", if count == 1 { "" } else { "s" })
+}
+
 /// Something a person did on the server, for the log and its sounds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Activity {
@@ -816,6 +949,8 @@ pub struct Activity {
     pub name: String,
     /// Whose it is, as [`uid_key`] has it. Empty for your own and where it isn't known.
     pub uid: String,
+    /// Who moved, kicked or banned them.
+    pub by: By,
     /// The channel it happened in, or the group for a group change.
     pub channel: String,
     pub is_self: bool,
@@ -852,18 +987,38 @@ fn arriving(reason: Option<Reason>, was_here: bool) -> Option<ActivityKind> {
     }
 }
 
+/// The message someone was kicked or banned with, and how long a ban lasts.
+type Given = (Typed, Option<Duration>);
+
 /// What a change was, for the log and its sound. `were_here` are the people coming into view in
-/// this batch who were on the server already.
+/// this batch who were on the server already, and `given` is what those it kicks or bans were
+/// given with it.
 fn activity(
     state: &tsclientlib::data::Connection,
     change: &BookEvent,
     were_here: &BTreeSet<u16>,
+    given: &BTreeMap<u16, Given>,
 ) -> Option<Activity> {
-    let clean = |text: &str| {
-        text.chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect::<String>()
+    let clean = |text: &str| clean(text, 64);
+    let by = |kind: ActivityKind, whom: ClientId, invoker: &Option<tsclientlib::Invoker>| {
+        use ActivityKind::{Banned, KickedFromChannel, KickedFromServer, Moved, MovedAway};
+        let sent_away = matches!(kind, KickedFromChannel | KickedFromServer | Banned);
+        if !sent_away && !matches!(kind, Moved | MovedAway) {
+            return By::default();
+        }
+        let given = given.get(&whom.0).filter(|_| sent_away).cloned();
+        let (reason, ban) = given.unwrap_or_default();
+        By {
+            name: match invoker {
+                // The server has no number of its own.
+                Some(invoker) if invoker.id == ClientId(0) || invoker.id == whom => String::new(),
+                Some(invoker) if invoker.id == state.own_client => "you".to_owned(),
+                Some(invoker) => clean(&invoker.name),
+                None => String::new(),
+            },
+            reason,
+            ban: ban.filter(|_| kind == Banned),
+        }
     };
     let channel_name = |id| {
         state
@@ -890,6 +1045,7 @@ fn activity(
         kind,
         name: String::new(),
         uid: String::new(),
+        by: By::default(),
         channel,
         is_self: true,
         entered_yours: false,
@@ -898,14 +1054,16 @@ fn activity(
     match change {
         BookEvent::PropertyAdded {
             id: PropertyId::Client(id),
+            invoker,
             extra,
-            ..
         } if *id != state.own_client => {
             let client = state.clients.get(id)?;
+            let kind = arriving(extra.reason, were_here.contains(&id.0))?;
             Some(Activity {
-                kind: arriving(extra.reason, were_here.contains(&id.0))?,
+                kind,
                 name: clean(&client.name),
                 uid: identity(client),
+                by: by(kind, *id, invoker),
                 channel: channel_name(client.channel),
                 is_self: false,
                 entered_yours: Some(client.channel) == yours,
@@ -915,18 +1073,20 @@ fn activity(
         BookEvent::PropertyChanged {
             id: PropertyId::ClientChannel(id),
             old: PropertyValue::ChannelId(old),
+            invoker,
             extra,
-            ..
         } => {
             let client = state.clients.get(id)?;
+            let kind = match extra.reason {
+                Some(Reason::KickChannel) => ActivityKind::KickedFromChannel,
+                Some(Reason::Moved) => ActivityKind::Moved,
+                _ => ActivityKind::Switched,
+            };
             Some(Activity {
-                kind: match extra.reason {
-                    Some(Reason::KickChannel) => ActivityKind::KickedFromChannel,
-                    Some(Reason::Moved) => ActivityKind::Moved,
-                    _ => ActivityKind::Switched,
-                },
+                kind,
                 name: clean(&client.name),
                 uid: identity(client),
+                by: by(kind, *id, invoker),
                 channel: channel_name(client.channel),
                 is_self: *id == state.own_client,
                 entered_yours: Some(client.channel) == yours,
@@ -936,17 +1096,21 @@ fn activity(
         BookEvent::PropertyRemoved {
             id: PropertyId::Client(id),
             old: PropertyValue::Client(client),
+            invoker,
             extra,
-            ..
-        } => Some(Activity {
-            kind: leaving(extra.reason)?,
-            name: clean(&client.name),
-            uid: identity(client),
-            channel: channel_name(client.channel),
-            is_self: *id == state.own_client,
-            entered_yours: false,
-            left_yours: Some(client.channel) == yours,
-        }),
+        } => {
+            let kind = leaving(extra.reason)?;
+            Some(Activity {
+                kind,
+                name: clean(&client.name),
+                uid: identity(client),
+                by: by(kind, *id, invoker),
+                channel: channel_name(client.channel),
+                is_self: *id == state.own_client,
+                entered_yours: false,
+                left_yours: Some(client.channel) == yours,
+            })
+        }
         BookEvent::PropertyChanged {
             id: PropertyId::ClientIsRecording(id),
             old: PropertyValue::Bool(was),
@@ -961,6 +1125,7 @@ fn activity(
                 },
                 name: clean(&client.name),
                 uid: identity(client),
+                by: By::default(),
                 channel: channel_name(client.channel),
                 is_self: false,
                 entered_yours: true,
@@ -1056,11 +1221,25 @@ pub enum Event {
         id: u16,
         stats: MemberStats,
     },
+    /// A channel's description, or what became of asking for it.
+    ChannelDescription {
+        channel: u64,
+        description: Description,
+    },
+    /// You can't have the name you chose ([`Command::Rename`]), as somebody there goes by it if
+    /// it's `taken`, so you are `still` called what you were.
+    NameRefused {
+        wanted: String,
+        still: String,
+        taken: bool,
+    },
     Warning {
         source: Source,
         detail: String,
     },
     Recovered(Source),
+    /// The devices every server shares, once connected and whenever that changes.
+    Devices(hub::Devices),
     /// The server refused a command as flooding; `Recovered(Source::Flood)` ends it.
     Limited,
     Controls {
@@ -1081,6 +1260,13 @@ pub enum Event {
         sender: u16,
         message: String,
     },
+    /// The server took a poke of yours, one for each person it went to.
+    PokeSent {
+        /// What your private conversation with them is filed under (`chat_key`).
+        key: String,
+        name: String,
+        message: String,
+    },
     /// A text message arrived, your own included: the server sends those back.
     Chat(crate::chat::Incoming),
     /// The server refused a text message: the number it was sent with ([`Command::Chat`]), and
@@ -1096,8 +1282,10 @@ pub enum Event {
     },
     /// An icon asked for ([`Command::Icons`]): its file, or nothing if the server has none.
     Icon(u32, Option<Vec<u8>>),
-    /// The server accepted a poke or move you asked for.
+    /// What you asked for worked, for everybody it was for.
     Done(Source),
+    /// The server was asked for its groups and keeps at least one of the lists to itself.
+    GroupsHidden,
     Stopped(Option<(Source, String)>),
 }
 
@@ -1181,7 +1369,8 @@ pub fn start(
                 } else {
                     Source::Connection
                 };
-                (source, format!("{error:#}"))
+                // A sentence of ours in front gives its full stop up to the colon.
+                (source, format!("{error:#}").replace(".: ", ": "))
             })));
         })
         .inspect_err(|_| {
@@ -1190,30 +1379,20 @@ pub fn start(
     Ok((commands, output))
 }
 
-/// Tells the app what is wrong with the devices now, clearing what no longer is. False if the
-/// app's queue was full, to try again on the next tick.
-fn report_trouble(events: &mpsc::Sender<Event>, trouble: Option<&hub::Trouble>) -> bool {
-    let (warning, cleared): (Option<(Source, &str)>, &[Source]) = match trouble {
-        None => (None, &[Source::Audio, Source::AudioFallback]),
-        Some(hub::Trouble::Fallback(detail)) => {
-            (Some((Source::AudioFallback, detail)), &[Source::Audio])
-        }
-        Some(hub::Trouble::Unavailable(detail)) => {
-            (Some((Source::Audio, detail)), &[Source::AudioFallback])
-        }
+/// Joins the shared audio devices, which open with what is chosen in Settings.
+fn attach(config: &Config, loopback: bool) -> Result<hub::Link> {
+    let open = hub::Open {
+        input: config.input.clone(),
+        output: config.output.clone(),
+        volume: config.playback_volume.clone(),
+        processing: config.audio_processing.for_session(loopback),
+        transmission: config.transmission,
+        ptt: config.ptt.clone(),
+        whisper: config.whisper.clone(),
+        surfaces: config.video_surfaces.clone(),
+        loopback,
     };
-    let mut sent = cleared
-        .iter()
-        .all(|source| events.try_send(Event::Recovered(*source)).is_ok());
-    if let Some((source, detail)) = warning {
-        sent &= events
-            .try_send(Event::Warning {
-                source,
-                detail: detail.to_owned(),
-            })
-            .is_ok();
-    }
-    sent
+    Ok(config.hub.attach(config.id, open).map_err(AudioFailure)?)
 }
 
 fn report_transmission(events: &mpsc::Sender<Event>, reported: &mut bool, transmitting: bool) {
@@ -1224,7 +1403,7 @@ fn report_transmission(events: &mpsc::Sender<Event>, reported: &mut bool, transm
 
 pub fn identity_path() -> Result<PathBuf> {
     let dirs = directories::ProjectDirs::from("io", "Venator", "TeamSpeakNative")
-        .context("Cannot locate your application data directory")?;
+        .context("There is no folder to keep your identity in")?;
     Ok(dirs.data_local_dir().join("identity.txt"))
 }
 
@@ -1232,14 +1411,16 @@ pub fn identity_path() -> Result<PathBuf> {
 static IDENTITY_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) fn load_identity() -> Result<Identity> {
+    const UNREAD: &str = "Can't read your identity";
+    const UNSAVED: &str = "Can't save your identity";
     let _guard = IDENTITY_FILE.lock().unwrap();
     let path = identity_path()?;
     match fs::read_to_string(&path) {
         Ok(value) => return parse_identity(&value),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("Cannot read saved TeamSpeak identity"),
+        Err(error) => return Err(error).context(UNREAD),
     }
-    fs::create_dir_all(path.parent().context("Identity path has no parent")?)?;
+    fs::create_dir_all(path.parent().context(UNSAVED)?).context(UNSAVED)?;
     let identity = new_identity();
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -1250,14 +1431,14 @@ pub(crate) fn load_identity() -> Result<Identity> {
     }
     match options.open(&path) {
         Ok(mut file) => {
-            write!(file, "{}", encode_identity(&identity))?;
-            file.sync_all()?;
+            write!(file, "{}", encode_identity(&identity)).context(UNSAVED)?;
+            file.sync_all().context(UNSAVED)?;
             Ok(identity)
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            parse_identity(&fs::read_to_string(&path)?)
+            parse_identity(&fs::read_to_string(&path).context(UNREAD)?)
         }
-        Err(error) => Err(error).context("Cannot save TeamSpeak identity"),
+        Err(error) => Err(error).context(UNSAVED),
     }
 }
 
@@ -1283,9 +1464,10 @@ fn parse_identity(saved: &str) -> Result<Identity> {
     match Identity::new_from_ts_str(saved) {
         Ok(identity) => Ok(identity),
         // Identities saved before `new_identity` took care: the same key, read by hand.
-        Err(error) => recover_identity(saved)
-            .ok_or(error)
-            .context("Saved TeamSpeak identity is invalid; back it up before replacing it"),
+        Err(error) => recover_identity(saved).ok_or(error).context(
+            "identity.txt in Flexspeak's data folder is damaged. Move it away, and Flexspeak \
+                 makes a new identity",
+        ),
     }
 }
 
@@ -1497,8 +1679,11 @@ fn about_system_client(state: &tsclientlib::data::Connection, change: &BookEvent
 }
 
 /// The tree as the window shows it; with `hide_system`, server query logins are left out.
-fn snapshot(connection: &Connection, hide_system: bool) -> Result<Snapshot> {
-    let state = connection.get_state()?;
+fn snapshot(connection: &Connection, hide_system: bool, full: &FullChannels) -> Result<Snapshot> {
+    Ok(tree(connection.get_state()?, hide_system, full))
+}
+
+fn tree(state: &tsclientlib::data::Connection, hide_system: bool, full: &FullChannels) -> Snapshot {
     let current_id = state
         .clients
         .get(&state.own_client)
@@ -1525,6 +1710,10 @@ fn snapshot(connection: &Connection, hide_system: bool) -> Result<Snapshot> {
             sound_muted: client.output_muted
                 || client.output_only_muted
                 || !client.output_hardware_enabled,
+            away: client
+                .away_message
+                .as_ref()
+                .map(|message| Typed::line(message, 200)),
             can_poke: hint(ClientPermissionHint::POKE),
             can_move: hint(ClientPermissionHint::MOVE_CLIENT),
             can_kick_channel: hint(ClientPermissionHint::KICK_CHANNEL),
@@ -1550,8 +1739,18 @@ fn snapshot(connection: &Connection, hide_system: bool) -> Result<Snapshot> {
                     name: c.name.clone(),
                     parent: c.parent.0,
                     order: c.order.0,
-                    join_access: channel_join_access(c),
+                    join_access: match channel_join_access(c) {
+                        access if access.can_request() && full.still(state, c.id) => {
+                            JoinAccess::Full
+                        }
+                        access => access,
+                    },
                     has_password: c.has_password.unwrap_or(false),
+                    topic: Typed::line(c.topic.as_deref().unwrap_or_default(), 255),
+                    limit: match c.max_clients {
+                        Some(MaxClients::Limited(limit)) => Some(limit),
+                        _ => None,
+                    },
                     // The channel you just left can still be sent to you while its subscribed
                     // flag reads false; anyone listed is someone you can see.
                     members_visible: c.subscribed
@@ -1567,7 +1766,7 @@ fn snapshot(connection: &Connection, hide_system: bool) -> Result<Snapshot> {
         .iter()
         .find(|c| Some(ChannelId(c.id)) == current_id)
         .cloned();
-    Ok(Snapshot {
+    Snapshot {
         server: state.server.name.clone(),
         server_uid: state.server.public_key.get_uid(),
         server_uid6: uid6(&state.server.public_key),
@@ -1594,7 +1793,71 @@ fn snapshot(connection: &Connection, hide_system: bool) -> Result<Snapshot> {
                 group.icon.0,
             ))
         })),
-    })
+    }
+}
+
+/// Channels that turned you away because they were full, as they were then. Some people get in
+/// over the limit, by a permission the server doesn't tell anyone about, so a full channel is
+/// closed to you only once it has said so.
+#[derive(Default)]
+struct FullChannels(HashMap<ChannelId, Crowd>);
+
+/// What decided it: one of these has to change before it could answer otherwise.
+struct Crowd {
+    people: usize,
+    limit: Option<MaxClients>,
+    /// Your roles.
+    roles: HashSet<ServerGroupId>,
+}
+
+impl Crowd {
+    /// `None` where you can't see who is in there.
+    fn now(state: &tsclientlib::data::Connection, id: ChannelId) -> Option<Self> {
+        let channel = state
+            .channels
+            .get(&id)
+            .filter(|channel| channel.subscribed)?;
+        let inside = |client: &&tsclientlib::data::Client| client.channel == id;
+        Some(Self {
+            people: state.clients.values().filter(inside).count(),
+            limit: channel.max_clients,
+            roles: state.clients.get(&state.own_client)?.server_groups.clone(),
+        })
+    }
+}
+
+impl FullChannels {
+    fn turned_away(&mut self, state: &tsclientlib::data::Connection, id: ChannelId) {
+        if let Some(crowd) = Crowd::now(state, id) {
+            self.0.insert(id, crowd);
+        }
+    }
+
+    fn still(&self, state: &tsclientlib::data::Connection, id: ChannelId) -> bool {
+        self.0.get(&id).is_some_and(|then| {
+            Crowd::now(state, id).is_some_and(|now| {
+                now.people >= then.people && now.limit == then.limit && now.roles == then.roles
+            })
+        })
+    }
+}
+
+/// A channel's description as far as the server has sent it.
+fn description(state: &tsclientlib::data::Connection, id: ChannelId) -> Option<Description> {
+    let data = state.channels.get(&id)?.optional_data.as_ref()?;
+    let text = data.description.chars().take(8192).collect();
+    Some(Description::Text(Typed(text)))
+}
+
+/// Asks for a channel's description. `None` when the channel is gone or there's no room for it.
+fn ask_description(
+    state: &tsclientlib::data::Connection,
+    id: ChannelId,
+    flow: &RefCell<Flow>,
+) -> Option<Ticket> {
+    let request = state.channels.get(&id)?.description().to_packet();
+    let mut flow = flow.borrow_mut();
+    flow.enqueue(request, Operation::ChannelDescription).ok()
 }
 
 fn sorted_groups<'a>(groups: impl Iterator<Item = (i32, u64, &'a str, bool, u32)>) -> Vec<Group> {
@@ -1671,24 +1934,125 @@ fn group_packets(client: &tsclientlib::data::Client, edit: &GroupEdit) -> Vec<Ou
 /// How long a server's layout may still be arriving before it goes to the log.
 const LAYOUT_SETTLES: Duration = Duration::from_secs(1);
 
-const NO_PERMISSION: &str = "The server denied it: you don't have the permission.";
+/// The words for not being let into a channel, wherever that is said.
+pub const MAY_NOT_JOIN: &str = "You don't have permission to join this channel";
+/// Reasons Flexspeak can know of by itself, worded as [`refusal`] words the server's.
+pub const GONE: &str = "they're no longer on the server";
+pub const NO_CHANNEL: &str = "the channel no longer exists";
+pub const NO_ANSWER: &str = "the server didn't answer";
+pub const TOO_MANY: &str = "too many requests at once. Try again in a moment";
 
-/// Whether the server refused something for want of a permission. The log gets its own name for
-/// the error and the permission, which say nothing to the person who reads the message.
-fn refused(session: u64, error: &tsclientlib::CommandError) -> bool {
-    tracing::info!(target: "flexspeak::connection", session, error = ?error.error, missing_permission = ?error.missing_permission, "request refused");
+/// Whether the server refused something for want of a permission.
+pub fn denied(error: &tsclientlib::CommandError) -> bool {
+    use tsclientlib::TsError::{
+        Permissions, PermissionsClientInsufficient, PermissionsInsufficientGroupPower,
+        PermissionsInsufficientPermissionPower,
+    };
     error.missing_permission.is_some()
-        || error.error == tsclientlib::TsError::PermissionsClientInsufficient
+        || matches!(
+            error.error,
+            Permissions
+                | PermissionsClientInsufficient
+                | PermissionsInsufficientGroupPower
+                | PermissionsInsufficientPermissionPower
+        )
+}
+
+/// Why the server refused something, as the end of a sentence that says what: "Theo couldn't be
+/// moved: the channel is full." [`sentence`] makes one of its own of it. The server's name for
+/// the error says nothing to whoever reads this, so it only goes to the log ([`log_refusal`]).
+pub fn refusal(error: &tsclientlib::CommandError) -> &'static str {
+    use tsclientlib::TsError;
+    if denied(error) {
+        return "you don't have permission";
+    }
+    match error.error {
+        TsError::ChannelMaxclientsReached | TsError::ChannelMaxfamilyReached => {
+            "the channel is full"
+        }
+        TsError::ChannelInvalidPassword => "the channel has a password",
+        TsError::ChannelIsPrivateChannel => "the channel is private",
+        TsError::ChannelInvalidId => NO_CHANNEL,
+        // Kicked out of the channel everybody is sent to. A move there is done instead.
+        TsError::ChannelAlreadyIn => "they're in the default channel already",
+        TsError::ClientInvalidId => GONE,
+        TsError::ClientInvalidType => "that doesn't work with system clients",
+        TsError::PermissionInvalidGroupId => "the group no longer exists",
+        TsError::PermissionDefaultGroupForbidden => {
+            "nobody can be given the default group, or lose it, by hand"
+        }
+        TsError::ParameterInvalidSize => "the text is too long",
+        TsError::ClientIsFlooding | TsError::BanFlooding => {
+            "the server asked Flexspeak to slow down"
+        }
+        TsError::ServerMaxclientsReached
+        | TsError::ClientProtocolLimitReached
+        | TsError::AccountingSlotLimitReached => "the server is full",
+        TsError::ServerIsShuttingDown => "the server is shutting down",
+        TsError::CommandNotFound | TsError::NotImplemented => "this server can't do that",
+        TsError::CurrentlyNotPossible => "it isn't possible right now",
+        _ => "the server refused",
+    }
+}
+
+/// A reason as a sentence of its own: "The channel is full."
+pub fn sentence(reason: &str) -> String {
+    let mut letters = reason.chars();
+    let first = letters.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(letters).chain(['.']).collect()
+}
+
+/// Writes down a refusal in the server's own terms. Problem reports take the error from here,
+/// for the problem of this source that follows.
+pub fn log_refusal(session: u64, source: Source, error: &tsclientlib::CommandError) {
+    tracing::info!(target: "flexspeak::connection", session, ?source, error = ?error.error, missing_permission = ?error.missing_permission, "request refused");
 }
 
 /// Why you couldn't join a channel, under a heading that says you couldn't.
-fn join_refusal(error: &tsclientlib::CommandError, denied: bool) -> String {
-    use tsclientlib::TsError::{ChannelMaxclientsReached, ChannelMaxfamilyReached};
-    match error.error {
-        _ if denied => "You don't have permission to join this channel.".to_owned(),
-        ChannelMaxclientsReached | ChannelMaxfamilyReached => "The channel is full.".to_owned(),
-        _ => format!("The server refused it: {error}"),
+fn join_refusal(error: &tsclientlib::CommandError) -> String {
+    sentence(if denied(error) {
+        MAY_NOT_JOIN
+    } else {
+        refusal(error)
+    })
+}
+
+/// Why a text message or a join has to wait: the server had too much to do for this connection.
+fn slowed(seconds: u64) -> String {
+    format!("The server asked Flexspeak to slow down. Try again in about {seconds} seconds.")
+}
+
+/// What to tell once the server has taken a poke.
+fn poke_sent(client: &tsclientlib::data::Client, message: &str) -> Event {
+    let uid = (client.uid.as_ref()).map_or_else(String::new, |uid| uid_key(&uid.0));
+    let name = client.name.chars().filter(|c| !c.is_control()).take(64);
+    Event::PokeSent {
+        key: chat_key(&uid, client.id.0),
+        name: name.collect(),
+        message: message.to_owned(),
     }
+}
+
+/// Whether the server hasn't told its server groups or its channel groups.
+fn groups_missing(state: &tsclientlib::data::Connection) -> bool {
+    state.server_groups.is_empty() || state.channel_groups.is_empty()
+}
+
+/// Tells how something asked for one or several people went, if that is settled.
+fn report_outcome(events: &mpsc::Sender<Event>, outcome: Option<Outcome>) {
+    let Some(outcome) = outcome else {
+        return;
+    };
+    if outcome.denied {
+        let _ = events.try_send(Event::PermissionDenied);
+    }
+    let _ = events.try_send(match outcome.problem {
+        Some(detail) => Event::Warning {
+            source: outcome.source,
+            detail,
+        },
+        None => Event::Done(outcome.source),
+    });
 }
 
 /// Whether the channel you are in doesn't let you talk, whatever your microphone is set to.
@@ -1822,17 +2186,6 @@ fn order_channels(channels: Vec<Channel>) -> Vec<Channel> {
     ordered
 }
 
-/// Whether the server put a number behind the name we asked for, as it does while the
-/// connection we just lost still holds it.
-fn numbered(own: &str, wanted: &str) -> bool {
-    own.strip_prefix(wanted)
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// How often to ask for the name again, ten seconds apart. The server drops a lost connection
-/// after about thirty.
-const RENAMES: u8 = 5;
-
 fn update_codec(connection: &Connection, link: &Link) -> Result<()> {
     let state = connection.get_state()?;
     if let Some(client) = state.clients.get(&state.own_client)
@@ -1874,8 +2227,11 @@ pub enum Refusal {
     /// The server lets an identity connect only so often at the same time.
     IdentityInUse,
     /// Kicked from the server.
-    Kicked,
-    Banned,
+    Kicked(By),
+    /// Banned just now, or before you came: then nothing says by whom.
+    Banned(By),
+    /// Anything else, in words of ours. The library's stay in the log.
+    Other(&'static str),
 }
 
 /// [`Refusal::IdentityInUse`] with an identity brought over from TeamSpeak.
@@ -1884,13 +2240,36 @@ pub const IDENTITY_ELSEWHERE: &str = "This server has your identity connected al
      TeamSpeak, or try again in half a minute.";
 
 impl Refusal {
-    pub fn sentence(&self) -> &'static str {
+    /// What the notice says, with who sent you away and why.
+    pub fn sentence(&self) -> String {
+        let said = match self {
+            Self::Kicked(by) if by.name.is_empty() => {
+                format!("You were kicked from the server{}", by.words())
+            }
+            Self::Kicked(by) => format!("You were kicked{}", by.words()),
+            Self::Banned(by) if *by == By::default() => return self.plain().to_owned(),
+            Self::Banned(by) if by.name.is_empty() => {
+                format!("You were banned from this server{}", by.words())
+            }
+            Self::Banned(by) => format!("You were banned{}", by.words()),
+            Self::Other(said) => (*said).to_owned(),
+            _ => return self.plain().to_owned(),
+        };
+        if said.ends_with(['.', '!', '?', '…']) {
+            said
+        } else {
+            said + "."
+        }
+    }
+
+    /// The same without anything a person typed, as the log has it.
+    fn plain(&self) -> &'static str {
         match self {
             Self::HostNotFound => {
                 "The server's address wasn't found. Check its spelling, or enter an IP address."
             }
             Self::TimedOut => {
-                "The server didn't answer. Check the address and UDP port, or try again later."
+                "The server didn't answer. Check the address and port, or try again later."
             }
             Self::Password => "The server password is wrong.",
             Self::Full => "The server is full. Try again when someone leaves.",
@@ -1898,17 +2277,19 @@ impl Refusal {
                 "This server has you connected already. An earlier connection may not have ended \
                  there yet: try again in half a minute."
             }
-            Self::Kicked => "You were kicked from the server.",
-            Self::Banned => "You are banned from this server.",
+            Self::Kicked(_) => "You were kicked from the server.",
+            Self::Banned(_) => "You are banned from this server.",
+            Self::Other(said) => said,
         }
     }
 
     /// The server sent you away on purpose, so connecting straight back isn't offered.
     pub fn deliberate(&self) -> bool {
-        matches!(self, Self::Kicked | Self::Banned)
+        matches!(self, Self::Kicked(_) | Self::Banned(_))
     }
 
-    /// Reads the cause out of what the library reported.
+    /// Reads the cause out of what the library reported; `None` for one without advice of its
+    /// own.
     fn of(error: &tsclientlib::Error) -> Option<Self> {
         use tsclientlib::{Error, TsError};
         Some(match error {
@@ -1919,7 +2300,9 @@ impl Refusal {
             Error::ConnectTs(TsError::ServerInvalidPassword) => Self::Password,
             Error::ConnectTs(TsError::ServerMaxclientsReached) => Self::Full,
             Error::ConnectTs(TsError::ClientTooManyClonesConnected) => Self::IdentityInUse,
-            Error::ConnectTs(TsError::ConnectFailedBanned | TsError::BanFlooding) => Self::Banned,
+            Error::ConnectTs(TsError::ConnectFailedBanned | TsError::BanFlooding) => {
+                Self::Banned(By::default())
+            }
             other => {
                 let text = other.to_string().to_lowercase();
                 if text.contains("timeout") || text.contains("timed out") {
@@ -1934,17 +2317,52 @@ impl Refusal {
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.sentence())
+        f.write_str(self.plain())
     }
 }
 
+/// Why a server that answered wouldn't have you, where more can be said than that.
+fn turned_away(error: &tsclientlib::Error) -> Option<&'static str> {
+    use tsclientlib::{Error, TsError};
+    let answer = match error {
+        Error::ConnectTs(answer) => answer,
+        Error::ConnectFailed { errors, .. } => return errors.iter().find_map(turned_away),
+        _ => return None,
+    };
+    Some(match answer {
+        TsError::ClientNicknameInuse => {
+            "Somebody there is already called what you are. Change your nickname, then connect again"
+        }
+        TsError::ClientCouldNotValidateIdentity => "The server doesn't accept your identity",
+        TsError::ClientVersionOutdated => "The server asks for a newer TeamSpeak app",
+        TsError::ClientLoginNotPermitted
+        | TsError::PermissionsClientInsufficient
+        | TsError::Permissions => "You don't have permission to be on this server",
+        _ => return None,
+    })
+}
+
+/// What the library's error means, with the library's own words for the log behind it.
 fn connection_error(error: tsclientlib::Error) -> anyhow::Error {
-    let refusal = Refusal::of(&error);
-    let error = anyhow::Error::from(error);
-    match refusal {
-        Some(refusal) => error.context(refusal),
-        None => error,
-    }
+    use tsclientlib::Error;
+    let refusal = Refusal::of(&error).unwrap_or_else(|| {
+        Refusal::Other(match &error {
+            Error::ConnectionFailed(_)
+            | Error::ConnectionGone
+            | Error::NotConnected
+            | Error::SendPacket(_) => "The connection broke off",
+            Error::IdentityLevel(_)
+            | Error::IdentityLevelCorrupted { .. }
+            | Error::IdentityLevelIncreaseFailedThread => {
+                "The server asks for an identity with a higher security level"
+            }
+            // An attempt that failed, as the strip says it while another one follows.
+            attempt => {
+                turned_away(attempt).unwrap_or_else(|| Cause::of_attempt(attempt).sentence())
+            }
+        })
+    });
+    anyhow::Error::from(error).context(refusal)
 }
 
 async fn run_connection(
@@ -1954,44 +2372,38 @@ async fn run_connection(
 ) -> Result<()> {
     let hide_system = config.hide_system_clients.clone();
     let _ = events.try_send(Event::Status(
-        "Opening audio devices — allow microphone access if prompted…".into(),
+        "Opening your microphone and speakers · allow access if you're asked".into(),
     ));
     // Native permission dialogs may block device initialization. Finish them
     // before connecting so they cannot stall TeamSpeak's network event loop.
-    let mut audio = config
-        .hub
-        .attach(
-            config.id,
-            hub::Open {
-                input: config.input.clone(),
-                output: config.output.clone(),
-                volume: config.playback_volume.clone(),
-                processing: config.audio_processing.for_session(false),
-                transmission: config.transmission,
-                ptt: config.ptt.clone(),
-                whisper: config.whisper.clone(),
-                surfaces: config.video_surfaces.clone(),
-            },
-        )
-        .map_err(AudioFailure)?;
+    let mut audio = attach(&config, false)?;
+    // Asked for while the devices opened, which can take a while.
+    let mut early = VecDeque::new();
+    while let Ok(command) = commands.try_recv() {
+        early.push_back(command);
+    }
     if commands.is_closed()
         || events.is_closed()
-        || matches!(commands.try_recv(), Ok(Command::Stop))
+        || early.iter().any(|command| matches!(command, Command::Stop))
     {
         return Ok(());
     }
-    let _ = events.try_send(Event::Status("Resolving server and connecting…".into()));
+    let _ = events.try_send(Event::Status("Connecting…".into()));
     let identity = match config.identity {
         Some(identity) => identity,
-        None => load_identity()?,
+        None => load_identity()
+            .map_err(|error| anyhow::Error::msg(crate::file_words::sentence(&error)))?,
     };
+    let mut hardware = Hardware::new(audio.devices().ends);
     let mut options = Connection::build(config.address)
         .name(config.nickname.clone())
         .identity(identity)
         .password(config.password)
         .metadata(own_metadata())
         .keep_trying(config.unattended)
-        .input_muted(true);
+        .input_muted(true)
+        .input_hardware_enabled(hardware.ends().microphone)
+        .output_hardware_enabled(hardware.ends().output);
     #[cfg(windows)]
     {
         options = options.on_socket(crate::network::mark_voice);
@@ -2002,7 +2414,7 @@ async fn run_connection(
             options = options.channel_password(password);
         }
     }
-    let mut connection = options.connect()?;
+    let mut connection = options.connect().map_err(connection_error)?;
     let mut traffic = TrafficMeter::new(Instant::now());
     let mut reported_transmission = false;
     let flow = Rc::new(RefCell::new(Flow::default()));
@@ -2055,31 +2467,40 @@ async fn run_connection(
         watch.begin(crate::network::local_address(None));
         // Whether this computer had a way to the server at the last look; logged when it changes.
         let reachable = Cell::new(true);
-        // When to ask for your own name again after a reconnect, and how often still.
-        let mut rename: Option<(Instant, u8)> = None;
-        let mut pending_rename: Option<Ticket> = None;
+        let mut nickname = Nickname::new(config.nickname);
+        let mut away = Away::default();
+        let mut full = FullChannels::default();
         let mut server_info_enabled = true;
         let mut last_voice = None;
         let mut last_whisper: Option<Instant> = None;
         // Who the next batch brings into view from a channel that can't be seen into.
         let mut were_here = BTreeSet::new();
+        // What those the next batch kicks or bans were given with it.
+        let mut given = BTreeMap::new();
         let mut whisperers = Whisperers::default();
         let mut outgoing = Outgoing::default();
         let mut speakers = Speakers::default();
         let mut music_bots = BTreeSet::new();
         // What this server last told the app about the shared devices; `None` until it has.
-        let mut reported_trouble: Option<Option<hub::Trouble>> = None;
+        let mut reported_devices: Option<hub::Devices> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(10));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         enum Step { Network(Option<Result<StreamItem, tsclientlib::Error>>), Command(Option<Command>), Media(u64, Option<streaming::MediaEvent>), Voice(Option<Voice>), Tick }
-        // Pokes and moves in flight, so their replies can be reported.
-        let mut requests: HashMap<Ticket, Source> = HashMap::new();
+        // What was asked for people and is still being answered.
+        let mut batches = Batches::new(session);
+        // The pokes among it, and what to tell of each once the server has taken it.
+        let mut pokes: HashMap<Ticket, Event> = HashMap::new();
+        // The group lists asked for, until each is answered.
+        let mut group_lists: HashSet<Ticket> = HashSet::new();
         // Text messages in flight, with the chat's number for each, so a refusal names the
         // message it refuses.
         let mut chats: HashMap<Ticket, Option<u64>> = HashMap::new();
         // Stats pages waiting on the server: each question asked, and what has come back.
         let mut stats_tickets: HashMap<Ticket, (ClientId, StatsPart)> = HashMap::new();
         let mut stats_requests: HashMap<ClientId, StatsRequest> = HashMap::new();
+        // Descriptions waited for, and the channel whose is asked for again when it's changed.
+        let mut descriptions: HashMap<Ticket, ChannelId> = HashMap::new();
+        let mut described: Option<ChannelId> = None;
         // The connection dropped and the library is making a new one, so whatever belonged to the
         // old one goes: when the library says it dropped, or at once when we asked it to, before
         // anything else here can read a state that is no longer there.
@@ -2093,9 +2514,15 @@ async fn run_connection(
                 // The new connection numbers its commands afresh, so nothing still waiting on an
                 // old one may take a new one's reply.
                 chats.clear();
-                requests.clear();
+                batches.clear();
+                pokes.clear();
+                group_lists.clear();
                 stats_tickets.clear();
                 stats_requests.clear();
+                for (_, id) in descriptions.drain() {
+                    let _ = events.try_send(Event::ChannelDescription { channel: id.0, description: Description::Failed });
+                }
+                described = None;
                 controls.reconnect(Instant::now());
                 subscription = None;
                 subscribed = None;
@@ -2110,8 +2537,10 @@ async fn run_connection(
                 pending_join = None;
                 join_password.clear();
                 watch.begin(crate::network::local_address(connection.get_server_address()));
-                rename = None;
-                pending_rename = None;
+                nickname.lost();
+                away.lost(Instant::now());
+                hardware.lost(Instant::now());
+                full = FullChannels::default();
                 last_voice = None;
                 speakers.clear();
                 music_bots.clear();
@@ -2131,7 +2560,12 @@ async fn run_connection(
                     stream.poll_next_unpin(context)
                 });
                 tokio::select! {
-                    command = commands.recv() => Step::Command(command),
+                    command = async {
+                        match early.pop_front() {
+                            Some(command) => Some(command),
+                            None => commands.recv().await,
+                        }
+                    } => Step::Command(command),
                     event = next_event => Step::Network(event),
                     (generation, event) = streams.next_media() => Step::Media(generation, event),
                     voice = audio.next_voice() => Step::Voice(voice),
@@ -2157,6 +2591,9 @@ async fn run_connection(
                     controls.changed(&mut flow.borrow_mut(), Instant::now());
                     let _ = events.try_send(Event::Controls { confirmed: controls.confirmed, pending: controls.pending.is_some() || controls.confirmed != Some(controls.desired) });
                 },
+                // Neither waits for a connection to be asked for: the next one is told.
+                Step::Command(Some(Command::Rename(name))) => nickname.choose(name),
+                Step::Command(Some(Command::Away(message))) => away.set(message, Instant::now()),
                 // Connected, a new connection; waiting for the next attempt, that attempt now.
                 Step::Command(Some(Command::Reconnect)) => {
                     connection.reconnect();
@@ -2168,26 +2605,30 @@ async fn run_connection(
                     if !connected { continue; }
                     let state = connection.get_state()?;
                     // These only queue a packet: nothing the tree shows can have changed yet.
-                    let tree_unchanged = matches!(command, Command::Chat(..) | Command::Poke(..) | Command::RequestGroups | Command::MemberStats(_) | Command::Retune(_) | Command::Icons(_));
+                    let tree_unchanged = matches!(command, Command::Chat(..) | Command::Poke(..) | Command::RequestGroups | Command::MemberStats(_) | Command::ChannelDescription(_) | Command::Icons(_));
                     let resumed_in = match &command {
                         Command::ResumeSharing(channel, _) => Some(*channel),
                         _ => None,
                     };
                     match command {
                         // Handled above, whether connected or not.
-                        Command::Mute(_) | Command::Deafen(_) | Command::Reconnect => {},
+                        Command::Mute(_) | Command::Deafen(_) | Command::Rename(_) | Command::Away(_) | Command::Reconnect => {},
                         Command::Join(id, password) => {
-                            if flow.borrow().cooling_down(Instant::now()) {
-                                let _ = events.try_send(Event::Warning { source: Source::Flood, detail: flow.borrow().flood_detail(Operation::Join, Instant::now()) });
+                            let now = Instant::now();
+                            if flow.borrow().cooling_down(now) {
+                                let _ = events.try_send(Event::Warning { source: Source::Join, detail: slowed(flow.borrow().wait_seconds(now)) });
                                 continue;
                             }
                             if pending_join.is_some() {
-                                let _ = events.try_send(Event::Warning { source: Source::Join, detail: "A channel join is already in progress.".into() });
+                                let _ = events.try_send(Event::Warning { source: Source::Join, detail: "You're already on your way to another channel.".into() });
                                 continue;
                             }
-                            let access = state.channels.get(&ChannelId(id)).map(channel_join_access);
-                            if !access.is_some_and(JoinAccess::can_request) {
-                                let _ = events.try_send(Event::Warning { source: Source::Join, detail: "Cannot join: channel access is unavailable or denied.".into() });
+                            let refusal = match state.channels.get(&ChannelId(id)) {
+                                Some(channel) => channel_join_access(channel).refusal(),
+                                None => Some(NO_CHANNEL),
+                            };
+                            if let Some(refusal) = refusal {
+                                let _ = events.try_send(Event::Warning { source: Source::Join, detail: sentence(refusal) });
                                 continue;
                             }
                             if let Some(client) = state.clients.get(&state.own_client) {
@@ -2212,16 +2653,18 @@ async fn run_connection(
                             }
                         },
                         Command::StopWatching(id) => streams.stop(&mut connection, id.as_deref(), streaming::Phase::Stopped, "Stopped watching"),
-                        Command::Poke(id, message) => {
-                            let Some(client) = state.clients.get(&ClientId(id)) else {
-                                let _ = events.try_send(Event::Warning { source: Source::Poke, detail: "That client is no longer on the server.".into() });
-                                continue;
-                            };
+                        Command::Poke(ids, message) => {
                             let message: String = message.chars().filter(|c| !c.is_control()).take(100).collect();
-                            match flow.borrow_mut().enqueue(client.poke(&message), Operation::Poke) {
-                                Ok(ticket) => { requests.insert(ticket, Source::Poke); },
-                                Err(error) => { let _ = events.try_send(Event::Warning { source: Source::Poke, detail: error.to_string() }); },
+                            let mut batch = Batch::new(Asked::Poke);
+                            for client in ids.into_iter().filter_map(|id| state.clients.get(&ClientId(id))) {
+                                let person = batch.person(&client.name);
+                                let queued = flow.borrow_mut().enqueue(client.poke(&message), Operation::Poke);
+                                if let Ok(ticket) = &queued {
+                                    pokes.insert(*ticket, poke_sent(client, &message));
+                                }
+                                batch.queued(person, queued);
                             }
+                            report_outcome(events, batches.add(batch));
                         },
                         Command::Chat(target, text, number) => {
                             // A client the tree doesn't show, such as a server query client, is
@@ -2233,46 +2676,47 @@ async fn run_connection(
                             };
                             match flow.borrow_mut().enqueue(state.send_message(target, &text), Operation::Chat) {
                                 Ok(ticket) => { chats.insert(ticket, number); },
-                                Err(error) => { let _ = events.try_send(Event::ChatRefused(number, error.to_string())); },
+                                Err(_) => { let _ = events.try_send(Event::ChatRefused(number, sentence(TOO_MANY))); },
                             }
                         },
                         Command::Move(ids, channel) => {
                             if !state.channels.contains_key(&ChannelId(channel)) {
-                                let _ = events.try_send(Event::Warning { source: Source::Move, detail: "That channel no longer exists.".into() });
+                                let _ = events.try_send(Event::Warning { source: Source::Move, detail: sentence(NO_CHANNEL) });
                                 continue;
                             }
-                            for id in ids {
-                                let Some(client) = state.clients.get(&ClientId(id)) else { continue; };
-                                if client.channel == ChannelId(channel) { continue; }
-                                match flow.borrow_mut().enqueue(client.client_move(ChannelId(channel)).to_packet(), Operation::Move) {
-                                    Ok(ticket) => { requests.insert(ticket, Source::Move); },
-                                    Err(error) => { let _ = events.try_send(Event::Warning { source: Source::Move, detail: error.to_string() }); },
+                            let mut batch = Batch::new(Asked::Move);
+                            for client in ids.into_iter().filter_map(|id| state.clients.get(&ClientId(id))) {
+                                let person = batch.person(&client.name);
+                                if client.channel != ChannelId(channel) {
+                                    batch.queued(person, flow.borrow_mut().enqueue(client.client_move(ChannelId(channel)).to_packet(), Operation::Move));
                                 }
                             }
+                            report_outcome(events, batches.add(batch));
                         },
                         Command::Moderate(ids, action, reason) => {
                             let reason: String = reason.chars().filter(|c| !c.is_control()).take(80).collect();
-                            for id in ids.into_iter().map(ClientId).filter(|id| *id != state.own_client && state.clients.contains_key(id)) {
-                                match flow.borrow_mut().enqueue(moderation_packet(id, action, &reason), Operation::Moderate) {
-                                    Ok(ticket) => { requests.insert(ticket, Source::Moderate); },
-                                    Err(error) => { let _ = events.try_send(Event::Warning { source: Source::Moderate, detail: error.to_string() }); },
-                                }
+                            let mut batch = Batch::new(Asked::Moderate(action));
+                            for client in ids.into_iter().filter_map(|id| state.clients.get(&ClientId(id))).filter(|client| client.id != state.own_client) {
+                                let person = batch.person(&client.name);
+                                batch.queued(person, flow.borrow_mut().enqueue(moderation_packet(client.id, action, &reason), Operation::Moderate));
                             }
+                            report_outcome(events, batches.add(batch));
                         },
                         Command::SetGroups(ids, edit) => {
+                            let mut batch = Batch::new(Asked::Groups);
                             for client in ids.into_iter().filter_map(|id| state.clients.get(&ClientId(id))) {
+                                let person = batch.person(&client.name);
                                 for packet in group_packets(client, &edit) {
-                                    match flow.borrow_mut().enqueue(packet, Operation::Groups) {
-                                        Ok(ticket) => { requests.insert(ticket, Source::Groups); },
-                                        Err(error) => { let _ = events.try_send(Event::Warning { source: Source::Groups, detail: error.to_string() }); },
-                                    }
+                                    batch.queued(person, flow.borrow_mut().enqueue(packet, Operation::Groups));
                                 }
                             }
+                            report_outcome(events, batches.add(batch));
                         },
                         Command::RequestGroups => {
                             for packet in [c2s::OutServerGroupListRequestMessage::new(), c2s::OutChannelGroupListRequestMessage::new()] {
-                                if let Err(error) = flow.borrow_mut().enqueue(packet, Operation::Groups) {
-                                    let _ = events.try_send(Event::Warning { source: Source::Groups, detail: error.to_string() });
+                                match flow.borrow_mut().enqueue(packet, Operation::GroupLists) {
+                                    Ok(ticket) => { group_lists.insert(ticket); },
+                                    Err(_) => { let _ = events.try_send(Event::Warning { source: Source::Groups, detail: sentence(TOO_MANY) }); },
                                 }
                             }
                         },
@@ -2293,6 +2737,20 @@ async fn run_connection(
                                 stats_requests.insert(ClientId(id), asked);
                             }
                         },
+                        Command::ChannelDescription(id) => {
+                            let id = ChannelId(id);
+                            described = Some(id);
+                            // What it was when last asked for shows until the answer is in.
+                            let known = description(state, id);
+                            if let Some(description) = known.clone() {
+                                let _ = events.try_send(Event::ChannelDescription { channel: id.0, description });
+                            }
+                            match ask_description(state, id, &flow) {
+                                Some(ticket) => { descriptions.insert(ticket, id); },
+                                None if known.is_none() => { let _ = events.try_send(Event::ChannelDescription { channel: id.0, description: Description::Failed }); },
+                                None => {},
+                            }
+                        },
                         Command::StartSharing(options) | Command::ResumeSharing(_, options) => {
                             streams.sync(&mut connection);
                             let state = connection.get_state()?;
@@ -2303,28 +2761,25 @@ async fn run_connection(
                                 continue;
                             }
                             let result = if !connected || !(resumed_in.is_some() || streams.foreground()) {
-                                Err(anyhow::anyhow!("Open your connected server view to share"))
+                                Err(anyhow::anyhow!("Open this server to share on it."))
                             } else if !connection.get_state()?.server.version.starts_with("6.") {
-                                Err(anyhow::anyhow!("Sharing requires a TeamSpeak 6 server"))
+                                Err(anyhow::anyhow!("Sharing screens needs a TeamSpeak 6 server."))
                             } else {
                                 streams.publisher.start(options)
                             };
-                            if let Err(error) = result { let _ = events.try_send(Event::Warning { source: Source::StreamPublish, detail: error.to_string() }); }
+                            if let Err(error) = result { streams.publisher.not_started(&error); }
                         },
+                        // It ended in the meantime, which is told by itself.
                         Command::ConfigureSharing(key, live) => if let Err(error) = streams.publisher.configure(key, live) {
-                            let _ = events.try_send(Event::Warning { source: Source::StreamPublish, detail: error.to_string() });
+                            tracing::debug!(target: "flexspeak::stream", session, "a share wasn't changed: {error:#}");
                         },
                         Command::StopSharing(key) => streams.publisher.stop(key, "Stopped sharing"),
                         Command::PreviewSharing(key, on) => streams.publisher.set_preview(key, on),
-                        Command::DecideViewer(key, id, allow) => if let Err(error) = streams.publisher.decide(key, id, allow) {
-                            let _ = events.try_send(Event::Warning { source: Source::StreamPublish, detail: error.to_string() });
-                        },
-                        // The shared devices take new settings from the hub, not from here.
-                        Command::Retune(_) => {}
+                        Command::DecideViewer(key, id, allow) => streams.publisher.decide(key, id, allow),
                         Command::Stop => break,
                     }
                     if !tree_unchanged {
-                        let _ = events.try_send(Event::State(snapshot(&connection, hide_system.load(Ordering::Relaxed))?));
+                        let _ = events.try_send(Event::State(snapshot(&connection, hide_system.load(Ordering::Relaxed), &full)?));
                     }
                 },
                 // Between connections only news of getting one back is read. Anything else came
@@ -2336,8 +2791,13 @@ async fn run_connection(
                 },
                 Step::Network(Some(Ok(event))) => match event {
                     StreamItem::CameFromChannel(client) => { were_here.insert(client.0); },
+                    StreamItem::SentAway { client, message, ban_time } => {
+                        let ban = ban_time.and_then(|time| Duration::try_from(time).ok());
+                        given.insert(client.0, (Typed::line(&message, 200), ban));
+                    },
                     StreamItem::BookEvents(changes) => {
                         let were_here = std::mem::take(&mut were_here);
+                        let given = std::mem::take(&mut given);
                         outgoing.tree_changed();
                         // The first batch is everyone already here, not people arriving.
                         let first_batch = !connected;
@@ -2349,7 +2809,8 @@ async fn run_connection(
                                 // server's puzzle can take a while.
                                 hub::prioritize_audio_thread();
                             }
-                            rename = been_connected.then(|| (Instant::now() + Duration::from_secs(1), RENAMES));
+                            nickname.connected(been_connected, Instant::now());
+                            away.connected(Instant::now());
                             been_connected = true;
                             watch.begin(crate::network::local_address(connection.get_server_address()));
                             traffic.reset_transport(Instant::now());
@@ -2365,7 +2826,12 @@ async fn run_connection(
                             subscription = None;
                         }
                         let state = connection.get_state()?;
-                        let own_channel = state.clients.get(&state.own_client).map(|client| client.channel);
+                        let own = state.clients.get(&state.own_client);
+                        if let Some(own) = own {
+                            // The others here come in little by little.
+                            nickname.shown_as(&own.name, |name| held_by_yourself(state, name), Instant::now());
+                        }
+                        let own_channel = own.map(|client| client.channel);
                         channel_polls.sync(own_channel, state.clients.values()
                             .filter(|client| client.id != state.own_client && Some(client.channel) == own_channel)
                             .map(|client| client.id));
@@ -2375,10 +2841,10 @@ async fn run_connection(
                             let hide = hide_system.load(Ordering::Relaxed);
                             let happened: Vec<_> = changes.iter()
                                 .filter(|change| !(hide && about_system_client(state, change)))
-                                .filter_map(|change| activity(state, change, &were_here)).collect();
+                                .filter_map(|change| activity(state, change, &were_here, &given)).collect();
                             sent_away = sent_away.or_else(|| happened.iter().find(|done| done.is_self).and_then(|done| match done.kind {
-                                ActivityKind::KickedFromServer => Some(Refusal::Kicked),
-                                ActivityKind::Banned => Some(Refusal::Banned),
+                                ActivityKind::KickedFromServer => Some(Refusal::Kicked(done.by.clone())),
+                                ActivityKind::Banned => Some(Refusal::Banned(done.by.clone())),
                                 _ => None,
                             }));
                             if !happened.is_empty() {
@@ -2388,7 +2854,7 @@ async fn run_connection(
                         // Deliver membership first so new-channel samples cannot populate the old view.
                         // A batch of nothing but chat lines leaves the tree as it was.
                         if first_batch || !changes.iter().all(|change| matches!(change, BookEvent::Message { .. })) {
-                            let snapshot = snapshot(&connection, hide_system.load(Ordering::Relaxed))?;
+                            let snapshot = snapshot(&connection, hide_system.load(Ordering::Relaxed), &full)?;
                             if crate::server_layout::wanted() {
                                 layout_due.get_or_insert(Instant::now() + LAYOUT_SETTLES);
                             }
@@ -2408,7 +2874,7 @@ async fn run_connection(
                                 let own = invoker.id == state.own_client;
                                 let (scope, peer) = match target {
                                     tsclientlib::MessageTarget::Poke(_) => {
-                                        let _ = events.try_send(Event::Poked { from, key: sender, sender: invoker.id.0, message: clean(message, 200) });
+                                        let _ = events.try_send(Event::Poked { from, key: sender, sender: invoker.id.0, message: clean(&crate::chat::untabbed(message), 200) });
                                         continue;
                                     },
                                     tsclientlib::MessageTarget::Server => (crate::chat::Scope::Server, String::new()),
@@ -2453,6 +2919,12 @@ async fn run_connection(
                                 if asked.complete() { stats_requests.remove(&id); }
                                 let _ = events.try_send(Event::MemberStats { id: id.0, stats });
                             }
+                            // The server says that a description was changed, not to what.
+                            if let BookEvent::PropertyRemoved { id: PropertyId::OptionalChannelData(id), .. } = change
+                                && described == Some(*id)
+                                && let Some(ticket) = ask_description(state, *id, &flow) {
+                                descriptions.insert(ticket, *id);
+                            }
                         }
                         update_codec(&connection, &audio)?;
                         streams.sync(&mut connection);
@@ -2472,7 +2944,7 @@ async fn run_connection(
                             // One cue for a whisper, however many packets it takes.
                             if last_whisper.is_none_or(|at| now.saturating_duration_since(at) >= WHISPER_GAP) {
                                 let name = connection.get_state()?.clients.get(&ClientId(*from)).map_or_else(String::new, |client| client.name.chars().filter(|c| !c.is_control()).take(64).collect());
-                                let _ = events.try_send(Event::Activity(vec![Activity { kind: ActivityKind::Whispered, name, uid: String::new(), channel: String::new(), is_self: false, entered_yours: true, left_yours: false }]));
+                                let _ = events.try_send(Event::Activity(vec![Activity { kind: ActivityKind::Whispered, name, uid: String::new(), by: By::default(), channel: String::new(), is_self: false, entered_yours: true, left_yours: false }]));
                             }
                             last_whisper = Some(now);
                             whisperers.packet(*from, now);
@@ -2518,10 +2990,13 @@ async fn run_connection(
                             if reply.flooded {
                                 let _ = events.try_send(Event::Limited);
                                 // What Flexspeak resends by itself only shows in the footer;
-                                // something you asked for that didn't happen gets a message. A
-                                // text message is refused below as any other refusal is, so its
-                                // text goes back to its box rather than show as sent.
-                                if !reply.operation.retried() && !chats.contains_key(&ticket) {
+                                // something you asked for that didn't happen gets a message. For
+                                // a text message, a join and what was asked for people that is
+                                // the one any other refusal gets below, which says what it is
+                                // about and, for a text message, puts its text back in its box.
+                                let told_below = chats.contains_key(&ticket) || batches.holds(ticket)
+                                    || pending_join.is_some_and(|(pending, _, _)| pending == ticket);
+                                if !reply.operation.retried() && !told_below {
                                     let seconds = flow.borrow().wait_seconds(Instant::now());
                                     let detail = format!("The server asked Flexspeak to slow down, so the {} didn't go through. Try again in about {seconds} seconds.", reply.operation.label());
                                     let _ = events.try_send(Event::Warning { source: Source::Flood, detail });
@@ -2534,46 +3009,42 @@ async fn run_connection(
                                 if reply.result.is_ok() && !pending {
                                     let _ = events.try_send(Event::Recovered(Source::Controls));
                                 } else if !reply.flooded && let Err(error) = &reply.result {
-                                    let _ = events.try_send(Event::Warning { source: Source::Controls, detail: format!("Server rejected the mute/deafen update: {error}. Your local audio choice is still applied.") });
+                                    log_refusal(session, Source::Controls, error);
+                                    let _ = events.try_send(Event::Warning { source: Source::Controls, detail: format!("Others can't see the change: {}.", refusal(error)) });
                                 }
                             } else if let Some((_, wanted)) = subscription.filter(|(pending, _)| *pending == ticket) {
                                 subscription = None;
                                 if !reply.flooded { subscribed = Some(wanted); }
                                 if reply.result.is_ok() { let _ = events.try_send(Event::Recovered(Source::Subscription)); }
                                 else if !reply.flooded && let Err(error) = &reply.result {
-                                    let _ = events.try_send(Event::Warning { source: Source::Subscription, detail: format!("Channel subscription: {error}") });
+                                    log_refusal(session, Source::Subscription, error);
+                                    let _ = events.try_send(Event::Warning { source: Source::Subscription, detail: format!("People in other channels may be missing: {}.", refusal(error)) });
                                 }
                             } else if let Some(number) = chats.remove(&ticket) {
                                 match &reply.result {
                                     Ok(()) => { let _ = events.try_send(Event::Done(Source::Chat)); },
                                     Err(error) => {
-                                        let detail = if reply.flooded {
-                                            let seconds = flow.borrow().wait_seconds(Instant::now());
-                                            format!("The server asked Flexspeak to slow down. Try again in about {seconds} seconds.")
-                                        } else if error.error == tsclientlib::TsError::ClientInvalidId {
-                                            "They are no longer on the server.".to_owned()
-                                        } else if refused(session, error) {
+                                        log_refusal(session, Source::Chat, error);
+                                        if denied(error) {
                                             let _ = events.try_send(Event::PermissionDenied);
-                                            NO_PERMISSION.to_owned()
+                                        }
+                                        let detail = if reply.flooded {
+                                            slowed(flow.borrow().wait_seconds(Instant::now()))
                                         } else {
-                                            format!("The server rejected it: {error}")
+                                            sentence(refusal(error))
                                         };
                                         let _ = events.try_send(Event::ChatRefused(number, detail));
                                     },
                                 }
-                            } else if let Some(source) = requests.remove(&ticket) {
-                                match &reply.result {
-                                    Ok(()) => { let _ = events.try_send(Event::Done(source)); },
-                                    Err(error) if !reply.flooded => {
-                                        let detail = if refused(session, error) {
-                                            let _ = events.try_send(Event::PermissionDenied);
-                                            NO_PERMISSION.to_owned()
-                                        } else {
-                                            format!("The server rejected it: {error}")
-                                        };
-                                        let _ = events.try_send(Event::Warning { source, detail });
-                                    },
-                                    Err(_) => {},
+                            } else if batches.holds(ticket) {
+                                if let Some(sent) = pokes.remove(&ticket).filter(|_| reply.result.is_ok()) {
+                                    let _ = events.try_send(sent);
+                                }
+                                let wait = flow.borrow().wait_seconds(Instant::now());
+                                report_outcome(events, batches.answered(ticket, &reply.result, wait));
+                            } else if group_lists.remove(&ticket) {
+                                if !reply.flooded && group_lists.is_empty() && groups_missing(connection.get_state()?) {
+                                    let _ = events.try_send(Event::GroupsHidden);
                                 }
                             } else if icons.asked(ticket) {
                                 // Taken, the file itself is on its way.
@@ -2584,10 +3055,35 @@ async fn run_connection(
                                     if icons_wanted.remove(&icon) { let _ = events.try_send(Event::Icon(icon, None)); }
                                 }
                             } else if streams.message_result(&mut connection, ticket, &reply.result) {
-                            } else if pending_rename == Some(ticket) {
-                                // Refused, the lost connection still holds it.
-                                pending_rename = None;
-                                rename = rename.filter(|_| reply.result.is_err());
+                            } else if nickname.waits_for(ticket) {
+                                let answer = nickname.answered(reply.result.is_ok(), reply.flooded);
+                                if let (Some(wanted), Err(error)) = (answer, &reply.result) {
+                                    log_refusal(session, Source::Nickname, error);
+                                    let state = connection.get_state()?;
+                                    let _ = events.try_send(Event::NameRefused {
+                                        wanted,
+                                        still: state.clients.get(&state.own_client).map_or_else(String::new, |own| clean(&own.name, 64)),
+                                        taken: error.error == tsclientlib::TsError::ClientNicknameInuse,
+                                    });
+                                }
+                            } else if away.waits_for(ticket) {
+                                let unwanted = away.answered(reply.result.is_ok(), reply.flooded, Instant::now());
+                                if unwanted && let Err(error) = &reply.result {
+                                    log_refusal(session, Source::Away, error);
+                                    let _ = events.try_send(Event::Warning { source: Source::Away, detail: "The server refused it, so nobody sees that you're away.".into() });
+                                }
+                            } else if hardware.waits_for(ticket) {
+                                hardware.answered(reply.flooded, Instant::now());
+                            } else if let Some(id) = descriptions.remove(&ticket) {
+                                // An answer arrives as a book change before its acknowledgement.
+                                let description = match &reply.result {
+                                    Ok(()) => description(connection.get_state()?, id).unwrap_or(Description::Text(Typed::default())),
+                                    Err(error) => {
+                                        tracing::info!(target: "flexspeak::connection", session, error = ?error.error, missing_permission = ?error.missing_permission, "description refused");
+                                        if denied(error) { Description::Denied } else { Description::Failed }
+                                    }
+                                };
+                                let _ = events.try_send(Event::ChannelDescription { channel: id.0, description });
                             } else if pending_join.is_some_and(|(pending, _, _)| pending == ticket) {
                                 let (_, id, _) = pending_join.take().unwrap();
                                 let password = std::mem::take(&mut join_password);
@@ -2604,12 +3100,21 @@ async fn run_connection(
                                         let _ = events.try_send(Event::Recovered(Source::Join));
                                     } else if error.error == tsclientlib::TsError::ChannelInvalidPassword {
                                         let _ = events.try_send(Event::ChannelPasswordRequired(id));
-                                    } else if !reply.flooded {
-                                        let denied = refused(session, &error);
-                                        if denied {
+                                    } else {
+                                        log_refusal(session, Source::Join, &error);
+                                        if denied(&error) {
                                             let _ = events.try_send(Event::PermissionDenied);
                                         }
-                                        let _ = events.try_send(Event::Warning { source: Source::Join, detail: join_refusal(&error, denied) });
+                                        let detail = if reply.flooded {
+                                            slowed(flow.borrow().wait_seconds(Instant::now()))
+                                        } else {
+                                            join_refusal(&error)
+                                        };
+                                        let _ = events.try_send(Event::Warning { source: Source::Join, detail });
+                                        if error.error == tsclientlib::TsError::ChannelMaxclientsReached {
+                                            full.turned_away(connection.get_state()?, ChannelId(id));
+                                            let _ = events.try_send(Event::State(snapshot(&connection, hide_system.load(Ordering::Relaxed), &full)?));
+                                        }
                                     }
                                 } else { let _ = events.try_send(Event::Recovered(Source::Join)); }
                             } else if let Some((id, part)) = stats_tickets.remove(&ticket) {
@@ -2632,7 +3137,7 @@ async fn run_connection(
                             }
                         }
                     },
-                    StreamItem::AudioChange(_) => { let _ = events.try_send(Event::State(snapshot(&connection, hide_system.load(Ordering::Relaxed))?)); },
+                    StreamItem::AudioChange(_) => { let _ = events.try_send(Event::State(snapshot(&connection, hide_system.load(Ordering::Relaxed), &full)?)); },
                     StreamItem::StreamCommand { name, content } => streams.notification(&mut connection, &name, &content),
                     StreamItem::FileDownload(handle, file) => if let Some((icon, request)) = icons.answered(handle) {
                         if flow.borrow_mut().answered(request, Instant::now()) { let _ = events.try_send(Event::Recovered(Source::Flood)); }
@@ -2697,9 +3202,10 @@ async fn run_connection(
                     if !connected && !been_connected && !config.unattended && deadline.elapsed() > Duration::from_secs(40) { return Err(anyhow::anyhow!("Connection timed out after 40 seconds.").context(Refusal::TimedOut)); }
                     {
                         // A device going away is reported, never a reason to disconnect.
-                        let trouble = audio.trouble();
-                        if reported_trouble.as_ref() != Some(&trouble) && report_trouble(events, trouble.as_ref()) {
-                            reported_trouble = Some(trouble);
+                        let devices = audio.devices();
+                        hardware.set(devices.ends, Instant::now());
+                        if reported_devices.as_ref() != Some(&devices) && events.try_send(Event::Devices(devices.clone())).is_ok() {
+                            reported_devices = Some(devices);
                         }
                         streams.publisher.set_voice_output(audio.output());
                         let can_send = connected && controls.capture_allowed() && connection.can_send_audio();
@@ -2714,26 +3220,37 @@ async fn run_connection(
                         for (ticket, operation) in expired {
                             if controls.unanswered(ticket) {
                                 let _ = events.try_send(Event::Controls { confirmed: controls.confirmed, pending: true });
-                                let _ = events.try_send(Event::Warning { source: Source::Controls, detail: "The server did not acknowledge the mute/deafen update, so it is sent again. Local audio protection remains applied.".into() });
+                                let _ = events.try_send(Event::Warning { source: Source::Controls, detail: format!("Others can't see the change yet: {NO_ANSWER}. Trying again.") });
                             } else if let Some((_, wanted)) = subscription.filter(|(pending, _)| *pending == ticket) {
                                 subscription = None;
                                 subscribed = Some(wanted);
-                                let _ = events.try_send(Event::Warning { source: Source::Subscription, detail: "Channel subscription timed out.".into() });
+                                let _ = events.try_send(Event::Warning { source: Source::Subscription, detail: format!("People in other channels may be missing: {NO_ANSWER}.") });
                             } else if chats.remove(&ticket).is_some() {
                                 // Unanswered, it may still have gone: its line stays as shown.
-                                let _ = events.try_send(Event::Warning { source: Source::Chat, detail: "The server did not answer the message.".into() });
-                            } else if let Some(source) = requests.remove(&ticket) {
-                                let _ = events.try_send(Event::Warning { source, detail: format!("The server did not answer the {}.", operation.label()) });
+                                let _ = events.try_send(Event::Warning { source: Source::Chat, detail: sentence(NO_ANSWER) });
+                            } else if batches.holds(ticket) {
+                                pokes.remove(&ticket);
+                                report_outcome(events, batches.unanswered(ticket));
+                            } else if group_lists.remove(&ticket) {
+                                if group_lists.is_empty() && groups_missing(connection.get_state()?) {
+                                    let _ = events.try_send(Event::GroupsHidden);
+                                }
                             } else if let Some((id, part)) = stats_tickets.remove(&ticket) {
                                 if let Some(stats) = stats_without(&mut stats_requests, id, part, connection.get_state()?) {
                                     let _ = events.try_send(Event::MemberStats { id: id.0, stats });
                                 }
                             } else if streams.timeout(&mut connection, ticket) {
-                            } else if pending_rename == Some(ticket) {
-                                pending_rename = None;
+                            } else if nickname.waits_for(ticket) {
+                                nickname.unanswered();
+                            } else if away.waits_for(ticket) {
+                                away.unanswered(now);
+                            } else if hardware.waits_for(ticket) {
+                                hardware.answered(true, now);
+                            } else if let Some(id) = descriptions.remove(&ticket) {
+                                let _ = events.try_send(Event::ChannelDescription { channel: id.0, description: Description::Failed });
                             } else if pending_join.is_some_and(|(pending, _, _)| pending == ticket) {
                                 pending_join = None;
-                                let _ = events.try_send(Event::Warning { source: Source::Join, detail: "Channel join timed out. Try joining again.".into() });
+                                let _ = events.try_send(Event::Warning { source: Source::Join, detail: sentence(NO_ANSWER) });
                             } else if pending_info.is_some_and(|(pending, _, _, _)| pending == ticket) {
                                 let (_, id, channel, _) = pending_info.take().unwrap();
                                 if id == connection.get_state()?.own_client { server_info_enabled = false; server_usage = None; }
@@ -2773,18 +3290,33 @@ async fn run_connection(
                             tracing::info!(target: "flexspeak::connection", session, "the network is back or another one; trying now");
                             connection.reconnect();
                         }
-                        if connected && pending_rename.is_none() && let Some((at, left)) = rename && now >= at {
+                        // None goes out before the server has sent you: what you are told here
+                        // of yourself starts with that. No room among the commands is no reason to
+                        // disconnect.
+                        if connected && (nickname.due(now) || away.due(now) || hardware.due(now)) {
                             let state = connection.get_state()?;
-                            let own = state.clients.get(&state.own_client).map_or("", |client| client.name.as_str());
-                            if left == 0 || !numbered(own, &config.nickname) {
-                                rename = None;
-                            } else if state.clients.values().any(|client| client.name == config.nickname) {
-                                rename = Some((now + Duration::from_secs(1), left));
-                            } else {
-                                let command = state.client_update().set_name(&config.nickname);
-                                // No room among the commands is no reason to disconnect.
-                                pending_rename = flow.borrow_mut().enqueue(command.to_packet(), Operation::Rename).ok();
-                                rename = Some((now + Duration::from_secs(10), left - 1));
+                            let own = state.clients.get(&state.own_client);
+                            if nickname.due(now)
+                                && let Some(own) = own
+                                && let Some(name) = nickname.next(&own.name, |name| state.clients.values().any(|client| client.name == name), now)
+                            {
+                                let command = state.client_update().set_name(&name).to_packet();
+                                let ticket = flow.borrow_mut().enqueue(command, Operation::Rename).ok();
+                                nickname.asked(name, ticket, now);
+                            }
+                            if away.due(now) && own.is_some() {
+                                let command = state.client_update().set_away(away.message()).to_packet();
+                                let ticket = flow.borrow_mut().enqueue(command, Operation::Away).ok();
+                                away.told(ticket, now);
+                            }
+                            if hardware.due(now) && own.is_some() {
+                                let ends = hardware.ends();
+                                let command = state.client_update()
+                                    .set_input_hardware_enabled(ends.microphone)
+                                    .set_output_hardware_enabled(ends.output)
+                                    .to_packet();
+                                let ticket = flow.borrow_mut().enqueue(command, Operation::Hardware).ok();
+                                hardware.told(ticket, now);
                             }
                         }
                         // Debug logging was switched off: what is left to fetch for it isn't needed.
@@ -2792,7 +3324,7 @@ async fn run_connection(
                         if connected && layout_due.is_some_and(|due| now >= due) {
                             layout_due = None;
                             if crate::server_layout::wanted() {
-                                let snapshot = snapshot(&connection, hide_system.load(Ordering::Relaxed))?;
+                                let snapshot = snapshot(&connection, hide_system.load(Ordering::Relaxed), &full)?;
                                 for icon in layout.record(connection.get_state()?, &snapshot.channels) {
                                     icons.want(icon, false);
                                 }
@@ -2816,7 +3348,7 @@ async fn run_connection(
                         }
                         if pending_join.is_some_and(|(_, _, at)| now.duration_since(at) > Duration::from_secs(10)) {
                             if let Some((ticket, _, _)) = pending_join.take() { flow.borrow_mut().cancel(ticket); }
-                            let _ = events.try_send(Event::Warning { source: Source::Join, detail: "Channel join timed out. You can try again.".into() });
+                            let _ = events.try_send(Event::Warning { source: Source::Join, detail: sentence(NO_ANSWER) });
                         }
                         if now.duration_since(last_usage) >= usage::REFRESH_INTERVAL {
                             if let Ok(stats) = connection.get_network_stats() {
@@ -2906,67 +3438,40 @@ async fn run_connection(
     result
 }
 
+/// The microphone test: you hear yourself through the shared devices, by the settings a server
+/// would hear you with.
 async fn run_loopback(
     config: Config,
     mut commands: mpsc::Receiver<Command>,
     events: &mpsc::Sender<Event>,
 ) -> Result<()> {
-    let mut audio = AudioEngine::open(
-        &config.input,
-        &config.output,
-        config.playback_volume.clone(),
-        config.audio_processing.for_session(true),
-        config.transmission,
-    )
-    .map_err(AudioFailure)?;
-    let mut ptt_gate = crate::transmission::PttGate::default();
-    let mut opened = hub::Retune {
-        input: config.input.clone(),
-        output: config.output.clone(),
-        processing: config.audio_processing,
-        transmission: config.transmission,
-    };
-    let mut transmission = config.transmission;
+    let mut audio = attach(&config, true)?;
+    audio.set_can_send(true, false);
+    let mut reported_devices = None;
     let mut reported_transmission = false;
-    let _ = events.try_send(Event::Connected(audio.description.clone()));
+    let mut connected = false;
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_meter = Instant::now();
     let mut meter = MeterDelivery::default();
     loop {
         tokio::select! {
-            command = commands.recv() => match command {
-                None | Some(Command::Stop) => break,
-                // The test hears itself with the new choices straight away.
-                Some(Command::Retune(retune)) => {
-                    let same_devices = retune.input == opened.input
-                        && retune.output == opened.output
-                        && retune.processing == opened.processing;
-                    transmission = retune.transmission;
-                    if !(same_devices && audio.tune_transmission(transmission)) {
-                        // Let the old streams go before the same devices open again.
-                        drop(audio);
-                        audio = AudioEngine::open(
-                            &retune.input,
-                            &retune.output,
-                            config.playback_volume.clone(),
-                            retune.processing.for_session(true),
-                            transmission,
-                        )
-                        .map_err(AudioFailure)?;
-                        let _ = events.try_send(Event::Connected(audio.description.clone()));
-                    }
-                    opened = retune;
-                }
-
-                Some(_) => {}
-            },
+            command = commands.recv() => if let None | Some(Command::Stop) = command { break },
+            // It goes to no server.
+            _ = audio.next_voice() => {}
             _ = tick.tick() => {
-                if events.is_closed() { break; }
-                let capture = ptt_gate.allows(true, config.ptt.load(Ordering::Acquire), Instant::now(), transmission);
-
-                audio.set_capture(capture).map_err(AudioFailure)?;
-                audio.tick(true, |_| {}).map_err(AudioFailure)?;
+                let devices = audio.devices();
+                let ends = devices.ends;
+                if reported_devices.as_ref() != Some(&devices) {
+                    if events.send(Event::Devices(devices.clone())).await.is_err() { break; }
+                    reported_devices = Some(devices);
+                }
+                // It takes both, and the app has just been told which one is missing.
+                if ends != hub::Ends::default() { break; }
+                if !connected {
+                    connected = true;
+                    let _ = events.try_send(Event::Connected(audio.description().to_owned()));
+                }
                 report_transmission(events, &mut reported_transmission, audio.transmitting());
                 if last_meter.elapsed() >= Duration::from_millis(100) {
                     meter.send(events, audio.level(), 0, 0, audio.buffer_bytes());
@@ -3000,7 +3505,7 @@ pub fn probe(address: &str) -> Result<()> {
                     let event = connection.events().next().await;
                     match event {
                         Some(Ok(StreamItem::BookEvents(_))) => {
-                            let state = snapshot(&connection, false)?;
+                            let state = snapshot(&connection, false, &FullChannels::default())?;
                             let Some(current) = state.current else {
                                 continue;
                             };
@@ -3023,6 +3528,10 @@ pub fn probe(address: &str) -> Result<()> {
             result
         })
 }
+
+#[cfg(test)]
+#[path = "client_book_tests.rs"]
+mod book_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3152,18 +3661,6 @@ mod tests {
     }
 
     #[test]
-    fn a_number_behind_the_name_is_the_servers_doing() {
-        assert!(numbered("Alex1", "Alex"));
-        assert!(numbered("Alex12", "Alex"));
-        assert!(!numbered("Alex", "Alex"));
-        // Another name, given by someone else, is left alone.
-        assert!(!numbered("Alexa", "Alex"));
-        assert!(!numbered("Sam1", "Alex"));
-        assert!(!numbered("", "Alex"));
-        assert!(!numbered("Alex 1", "Alex"));
-    }
-
-    #[test]
     fn a_server_uid_as_teamspeak_6_writes_it() {
         use base64::prelude::*;
         use sha2::Digest;
@@ -3178,23 +3675,83 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_join_says_why_in_words() {
-        use tsclientlib::TsError;
-        let refusal = |error, missing_permission| {
-            let error = tsclientlib::CommandError {
-                error,
-                missing_permission,
-            };
-            join_refusal(&error, refused(1, &error))
+    fn a_refusal_says_why_in_words() {
+        use tsclientlib::{CommandError, TsError};
+        let refused = |error| CommandError {
+            error,
+            missing_permission: None,
         };
+        let join = |error| join_refusal(&refused(error));
         assert_eq!(
-            refusal(TsError::PermissionsClientInsufficient, None),
+            join(TsError::PermissionsClientInsufficient),
             "You don't have permission to join this channel."
         );
         assert_eq!(
-            refusal(TsError::ChannelMaxclientsReached, None),
+            join(TsError::ChannelMaxclientsReached),
             "The channel is full."
         );
+        // Whatever the error is called, a permission named with it is what was missing.
+        let missing = CommandError {
+            error: TsError::Undefined,
+            missing_permission: Some(tsproto_types::Permission(142)),
+        };
+        assert!(denied(&missing));
+        assert_eq!(refusal(&missing), "you don't have permission");
+        for error in [
+            TsError::ChannelInvalidPassword,
+            TsError::ChannelMaxfamilyReached,
+            TsError::ClientInvalidId,
+            TsError::ClientIsFlooding,
+            TsError::ParameterInvalidSize,
+            TsError::ServerMaxclientsReached,
+        ] {
+            let words = refusal(&refused(error));
+            assert_ne!(words, "the server refused", "{error} has words of its own");
+            assert!(!sentence(words).contains(&error.to_string()), "{words}");
+        }
+        // Others go to the log by the server's name for them, which is no use to a person.
+        for error in [TsError::Undefined, TsError::DatabaseConstraint] {
+            assert_eq!(sentence(refusal(&refused(error))), "The server refused.");
+        }
+        // One wording from a channel's tooltip to the card.
+        assert_eq!(JoinAccess::Denied.refusal(), Some(MAY_NOT_JOIN));
+        assert_eq!(JoinAccess::Unknown.refusal(), None);
+        assert!(JoinAccess::Unknown.can_request() && !JoinAccess::Denied.can_request());
+    }
+
+    #[test]
+    fn a_connection_that_failed_is_told_in_our_words_and_logged_in_the_librarys() {
+        use tsclientlib::{Error, TsError};
+        let attempts = |errors| Error::ConnectFailed {
+            address: "ts.example.org".into(),
+            errors,
+        };
+        for error in [
+            Error::ConnectionGone,
+            Error::NotConnected,
+            Error::IdentityLevel(12),
+            Error::IdentityLevelCorrupted {
+                needed: 12,
+                have: 12,
+            },
+            Error::InitserverTimeout,
+            Error::InitserverParamsMissing,
+            Error::Io(std::io::ErrorKind::NetworkUnreachable.into()),
+            Error::ConnectTs(TsError::ServerMaxclientsReached),
+            Error::ConnectTs(TsError::DatabaseConstraint),
+            Error::ConnectTs(TsError::ClientNicknameInuse),
+            Error::ConnectTs(TsError::PermissionsClientInsufficient),
+            attempts(Vec::new()),
+            attempts(vec![Error::ConnectTs(TsError::ClientVersionOutdated)]),
+            attempts(vec![Error::InitserverTimeout]),
+        ] {
+            let theirs = error.to_string();
+            let error = connection_error(error);
+            let refusal = error.downcast_ref::<Refusal>();
+            let ours = refusal.expect("it has words of ours").sentence();
+            assert!(ours.ends_with('.') && !ours.contains(&theirs), "{ours}");
+            assert!(format!("{error:#}").contains(&theirs), "{error:#}");
+        }
     }
 
     #[test]
@@ -3493,7 +4050,7 @@ mod tests {
                                     "Server version: {} · platform: {} · protocol: {}",
                                     server.version, server.platform, server.protocol_version
                                 );
-                                return snapshot(&connection, false);
+                                return snapshot(&connection, false, &FullChannels::default());
                             }
                         }
                     }

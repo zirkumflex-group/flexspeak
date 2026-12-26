@@ -149,7 +149,7 @@ pub fn of(channels: &[Channel], current: Option<u64>, set: Set, everyone: bool) 
                 sections: false,
             });
             head.quiet += 1;
-            head.joinable |= channel.join_access.can_request();
+            head.joinable |= channel.join_access.open_to_you();
         }
     });
     for (id, head) in &mut tree.heads {
@@ -161,7 +161,10 @@ pub fn of(channels: &[Channel], current: Option<u64>, set: Set, everyone: bool) 
     let mut above = None;
     walk(channels, set.folded, |place, label, step| {
         let channel = &channels[place];
-        let here = !channel.members.is_empty() || current == Some(channel.id);
+        // Folded, it stands for the channels in it as well.
+        let folded = channel.spacer().is_none() && set.folded.contains(&channel.id);
+        let here =
+            !channel.members.is_empty() || current == Some(channel.id) || (folded && used[place]);
         let head = label.and_then(|label| tree.heads.get(&channels[label].id));
         let look = if label == Some(place) {
             match head {
@@ -234,6 +237,14 @@ fn as_it_is(channels: &[Channel], folded: &HashSet<u64>) -> Vec<Line> {
         people_above = people;
     }
     lines
+}
+
+/// The channels in the one at `place`, as deep as they go: what folding it puts away.
+pub fn within(channels: &[Channel], place: usize) -> &[Channel] {
+    let after = channels.get(place + 1..).unwrap_or_default();
+    let depth = channels[place].depth;
+    let end = after.iter().position(|channel| channel.depth <= depth);
+    &after[..end.unwrap_or(after.len())]
 }
 
 /// Whether someone is in each channel or in one below it, or you are.
@@ -331,7 +342,7 @@ pub(super) fn runs<'a>(
     let kind = |place: usize| {
         let channel = &channels[place];
         (
-            channel.join_access.can_request(),
+            channel.join_access.open_to_you(),
             channel.has_password,
             channel.members_visible,
         )
@@ -710,6 +721,32 @@ mod tests {
         let tree = laid_out(&channels, &[2], &[], &[]);
         assert_eq!(shown(&channels, &tree), ["#Lounges", "Sofa", "Garden"]);
         assert_eq!(tree.heads[&1].quiet, 2, "as many as opening it shows");
+    }
+
+    #[test]
+    fn a_folded_channel_shows_in_full_while_someone_is_in_one_below_it() {
+        let channels = tree(&[
+            "[cspacer]Lounges",
+            "  Sofa",
+            "    Corner",
+            "      Window!",
+            "  Garden",
+            "    Pond",
+        ]);
+        let tree = laid_out(&channels, &[2, 5], &[], &[]);
+        assert_eq!(
+            shown(&channels, &tree),
+            ["#Lounges", "Sofa!", "Garden"],
+            "nobody is under the garden"
+        );
+        let ids = |place| -> Vec<u64> { within(&channels, place).iter().map(|c| c.id).collect() };
+        assert_eq!(
+            ids(1),
+            [3, 4],
+            "as deep as they go, and no further than its own"
+        );
+        assert!(ids(3).is_empty());
+        assert_eq!(ids(4), [6]);
     }
 
     #[test]

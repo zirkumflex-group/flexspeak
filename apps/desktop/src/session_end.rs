@@ -2,9 +2,10 @@
 //!
 //! Closing the window disconnects every server before the app quits. Two other endings would
 //! leave you on the server until it times you out: a crash, and Windows signing out, restarting
-//! or shutting down, which ends the app without a close. Both now disconnect first. A process
-//! killed outright (Task Manager's End Task) runs no code at all, so the server notices on its
-//! own timeout; nothing in the app can change that.
+//! or shutting down, which ends the app without a close. Both now disconnect first, and what is
+//! still to be saved is, by `App::save_rest` as Windows asks the app's window. A process killed
+//! outright (Task Manager's End Task) runs no code at all, so the server notices on its own
+//! timeout; nothing in the app can change that.
 
 use std::time::Duration;
 
@@ -40,9 +41,9 @@ mod windows {
         WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW,
     };
 
-    /// Windows tells top-level windows that the session is ending, then ends the process once
-    /// they have answered. Rune's window doesn't listen, so a hidden window of our own does, on
-    /// its own thread, so a busy UI thread can't delay the goodbye.
+    /// Windows asks a program's top-level windows whether the session may end, then tells them
+    /// that it does, and ends the process once they have answered. A hidden window of our own on
+    /// its own thread listens beside the app's, so a busy UI thread can't delay the goodbye.
     pub fn watch() {
         let _ = std::thread::Builder::new()
             .name("session-end".into())

@@ -1,11 +1,12 @@
 //! Settings > Account: signing in, what is in the account, and what Flexspeak sends about how
 //! you use it.
 
+use rune::El;
 use rune_kit::Kit;
 
+use super::super::monster;
 use super::super::theme::Theme;
-use super::super::widgets::{Variant, button, flush_start, form_row};
-use super::super::{icons, monster};
+use super::super::widgets::{Variant, button, form_row};
 use super::{Row, Section, item, switch};
 use crate::monster::{Action, Gate};
 use crate::{App, Message};
@@ -65,12 +66,11 @@ fn account(s: &App, t: &Theme, k: &Kit) -> Section {
             // The server hasn't said whose it is yet.
             me.map_or_else(|| "Signed in".into(), |me| me.name.clone()),
             Some(about.join(" · ").as_str()).filter(|about| !about.is_empty()),
-            button(
+            does(
                 t,
                 "account-sign-out",
                 "Sign Out",
-                None,
-                Variant::Secondary,
+                "Sign out",
                 Some(Message::Monster(Action::SignOut)),
             ),
         ),
@@ -86,34 +86,28 @@ fn account(s: &App, t: &Theme, k: &Kit) -> Section {
             } else {
                 "What others see on the leaderboard."
             }),
-            button(
+            does(
                 t,
                 "account-username",
-                if needs_name {
-                    "Choose Username"
-                } else {
-                    "Change Username"
-                },
-                Some(&icons::PENCIL),
-                Variant::Secondary,
+                if needs_name { "Choose…" } else { "Change…" },
+                "Change your username",
                 me.is_some().then_some(Message::Monster(Action::Rename)),
             ),
         ),
     ));
     rows.push(item(
-        "TeamSpeak identities",
-        "link identity identities teamspeak collection",
+        "Linked identities",
+        "link unlink identity teamspeak collection",
         form_row(
             t,
-            "TeamSpeak identities",
+            "Linked identities",
             None,
-            button(
+            does(
                 t,
                 "account-identities",
-                "Link Identities",
-                Some(&icons::LINK),
-                Variant::Secondary,
-                (s.monster.me.is_some()).then_some(Message::Monster(Action::Identities)),
+                "Change…",
+                "Change your linked identities",
+                me.is_some().then_some(Message::Monster(Action::Identities)),
             ),
         ),
     ));
@@ -124,17 +118,22 @@ fn account(s: &App, t: &Theme, k: &Kit) -> Section {
             t,
             "Delete account",
             None,
-            button(
+            does(
                 t,
                 "account-delete",
-                "Delete Account",
-                None,
-                Variant::Secondary,
+                "Delete…",
+                "Delete your account",
                 Some(Message::AccountDeleteAsk(true)),
             ),
         ),
     ));
     section(true, rows)
+}
+
+/// The button at the end of a row, which says only what the row's own label leaves open: `label`
+/// is the whole of it, for a screen reader.
+fn does(t: &Theme, key: &str, says: &str, label: &str, message: Option<Message>) -> El {
+    button(t, key, says, None, Variant::Secondary, message).label(label.to_owned())
 }
 
 /// The usage data and the problem reports, each with its own switch.
@@ -175,6 +174,22 @@ fn privacy(s: &App, t: &Theme, k: &Kit) -> Section {
                 ),
             ),
         ),
+        item(
+            "What is sent",
+            "what is sent list data telemetry privacy",
+            form_row(
+                t,
+                "What is sent",
+                None,
+                does(
+                    t,
+                    "privacy-whats-sent",
+                    "Show",
+                    "Show what is sent",
+                    Some(Message::WhatIsSent),
+                ),
+            ),
+        ),
     ];
     let holds = s.recap.holds();
     if holds || s.recap.erasing() {
@@ -185,12 +200,11 @@ fn privacy(s: &App, t: &Theme, k: &Kit) -> Section {
                 t,
                 "Delete usage data",
                 (!holds).then_some("Deleted here. Your account follows once the server answers."),
-                button(
+                does(
                     t,
                     "recap-delete",
-                    "Delete Data",
-                    None,
-                    Variant::Secondary,
+                    "Delete…",
+                    "Delete your usage data",
                     holds.then_some(Message::RecapDeleteAsk(true)),
                 ),
             ),
@@ -201,17 +215,5 @@ fn privacy(s: &App, t: &Theme, k: &Kit) -> Section {
         "Privacy",
         "privacy data telemetry sent collect gdpr",
         rows,
-    )
-    .note(
-        flush_start(button(
-            t,
-            "privacy-whats-sent",
-            "What Is Sent",
-            None,
-            Variant::Ghost,
-            Some(Message::WhatIsSent),
-        ))
-        .ml(2.0 - 12.0)
-        .self_start(),
     )
 }

@@ -173,7 +173,7 @@ fn colors(roles: &Roles) -> Result<Colors, String> {
     let optional = |role: &str| -> Result<Option<Color>, String> {
         roles
             .get(role)
-            .map(|value| color(value).ok_or_else(|| format!("{role} isn't a color")))
+            .map(|value| color(value).ok_or_else(|| format!("{role} isn't a colour")))
             .transpose()
     };
     let required = |role: &str| optional(role)?.ok_or_else(|| format!("is missing {role}"));

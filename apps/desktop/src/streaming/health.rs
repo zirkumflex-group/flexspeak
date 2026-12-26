@@ -342,7 +342,7 @@ impl Problem {
     pub fn label(self) -> &'static str {
         match (self.trouble, self.reconnecting) {
             (Trouble::StreamerPaused, _) => "Stream is paused",
-            (Trouble::FewerPictures, _) => "Fewer pictures are being sent",
+            (Trouble::FewerPictures, _) => "Streamer's frame rate is low",
             (Trouble::YourComputer, _) => "Your computer is falling behind",
             (Trouble::Yours, false) => "Your connection is unstable",
             (Trouble::Yours, true) => "Reconnecting · your connection dropped",
@@ -357,7 +357,7 @@ impl Problem {
     pub fn explanation(self) -> &'static str {
         match self.trouble {
             Trouble::StreamerPaused => {
-                "The connection is fine, but no new picture is arriving. The streamer's window may be minimised or their capture stopped. Try: ask them to restore the window."
+                "The connection is fine, but no new picture is arriving. The streamer's window may be minimized or their capture stopped. Try: ask them to restore the window."
             }
             Trouble::FewerPictures => {
                 "Nothing is lost on the way to you, but the streamer's app is sending fewer pictures than usual. It does that when it takes the connection for a slow one, or when their computer is busy. It usually recovers by itself within a few seconds."

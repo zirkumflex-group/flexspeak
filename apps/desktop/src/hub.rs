@@ -6,10 +6,14 @@
 //! watch belongs to the server on screen. It opens with the first connection and closes with
 //! the last.
 //!
-//! Losing a device never ends a connection. The hub plays through the system's default device
-//! while a chosen one is unplugged and goes back to it once it returns; with nothing usable at
-//! all it keeps everyone connected and tries again until a device works. Each server reads the
-//! outcome from [`Link::trouble`].
+//! Losing a device never ends a connection. With none chosen, the hub follows the system's
+//! default device; it also plays through that while a chosen one is unplugged, and goes back to
+//! it once it returns. Without a microphone you still hear everyone; with nothing to play
+//! through it keeps everyone connected and tries again until a device works. Each server reads
+//! the outcome from [`Link::devices`].
+//!
+//! Devices are found and opened on a thread of their own ([`Opener`]) while those that run play
+//! on, so moving from one to the other leaves no gap.
 
 use std::{
     collections::HashMap,
@@ -22,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use tokio::sync::mpsc;
 use tsclientlib::{ClientId, audio::AudioHandler};
 use tsproto_packets::packets::{AudioData, CodecType, InAudioBuf};
@@ -41,8 +45,16 @@ const RETRY: Duration = Duration::from_millis(1500);
 /// Devices that fail again this soon after opening wait before the next try, so a fault that
 /// opening can't fix doesn't spin.
 const SETTLE: Duration = Duration::from_secs(3);
-/// How often to look for a chosen device to come back while another stands in.
-const LOOK_BACK: Duration = Duration::from_secs(3);
+/// How often to look for a chosen device to come back while another stands in, and at which
+/// device is the system's default while that is followed.
+const LOOK_BACK: Duration = Duration::from_secs(2);
+/// How long things take to settle once a device goes or comes: the system still lists one that
+/// is gone, a headset goes and comes in two parts, and only then another device is the default.
+/// Until then what is wrong isn't worth telling, as it may be something else, or nothing, a
+/// moment later.
+const SETTLING: Duration = Duration::from_secs(2);
+/// How often to try again meanwhile.
+const SOON: Duration = Duration::from_millis(250);
 const BACKOFF_MAX: Duration = Duration::from_secs(15);
 /// A panic this soon after the devices opened waits before the next try, longer each time.
 const CALM: Duration = Duration::from_secs(60);
@@ -62,13 +74,60 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Something wrong with the devices that every server shares and none disconnects over.
+/// The devices as they are now, which every server shares.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Devices {
+    pub ends: Ends,
+    pub trouble: Option<Trouble>,
+}
+
+/// Whether there is a microphone, and something to play through. The servers show others what
+/// is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ends {
+    pub microphone: bool,
+    pub output: bool,
+}
+
+impl Default for Ends {
+    /// Nothing is known to be missing.
+    fn default() -> Self {
+        Self {
+            microphone: true,
+            output: true,
+        }
+    }
+}
+
+/// Something wrong with the devices. Nobody disconnects over it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Trouble {
-    /// A chosen device is gone and the system's default stands in until it's back.
-    Fallback(String),
-    /// Nothing could be opened. Flexspeak keeps trying.
-    Unavailable(String),
+pub struct Trouble {
+    pub problem: Problem,
+    /// What is wrong, as one sentence without its period.
+    pub what: String,
+    /// What to do about it, if anything, and what it means for you until then.
+    pub so: String,
+    /// What the system said about it, for the log.
+    pub cause: Option<String>,
+}
+
+impl Trouble {
+    /// What a notice says about it.
+    pub fn text(&self) -> String {
+        format!("{}. {}", self.what, self.so)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Problem {
+    /// There is nothing to play through, so no voice goes either way.
+    NoOutput,
+    /// There is no microphone. You hear everyone all the same.
+    NoMicrophone,
+    /// The chosen output is gone, perhaps with its microphone, and another one stands in.
+    OutputAway,
+    /// The chosen microphone is gone and another one stands in.
+    MicrophoneAway,
 }
 
 /// Identifies one server connection for as long as it runs; never reused.
@@ -89,8 +148,9 @@ pub struct Voice {
 /// Settings reaches the open devices through [`AudioHub::retune`].
 #[derive(Clone)]
 pub struct Open {
-    pub input: DeviceChoice,
-    pub output: DeviceChoice,
+    /// The device chosen for each end, or `None` for the system's default.
+    pub input: Option<DeviceChoice>,
+    pub output: Option<DeviceChoice>,
     pub volume: Arc<PlaybackVolume>,
     pub processing: crate::audio_processing::Settings,
     pub transmission: crate::transmission::Settings,
@@ -98,13 +158,15 @@ pub struct Open {
     /// The whisper going on. It opens the microphone like push-to-talk.
     pub whisper: Arc<crate::whisper::Shared>,
     pub surfaces: Arc<Surfaces>,
+    /// The microphone test: you hear yourself, and nobody else does.
+    pub loopback: bool,
 }
 
 /// The devices and voice settings chosen in Settings, for devices that are already open.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Retune {
-    pub input: DeviceChoice,
-    pub output: DeviceChoice,
+    pub input: Option<DeviceChoice>,
+    pub output: Option<DeviceChoice>,
     pub processing: crate::audio_processing::Settings,
     pub transmission: crate::transmission::Settings,
 }
@@ -415,7 +477,7 @@ impl Line {
 #[derive(Default)]
 struct Shared {
     lines: Mutex<Vec<Arc<Line>>>,
-    trouble: Mutex<Option<Trouble>>,
+    devices: Mutex<Devices>,
     /// Where voices play now: the chosen output, or its stand-in while that is gone.
     output: Mutex<Option<DeviceChoice>>,
     level: AtomicU32,
@@ -495,6 +557,11 @@ pub struct AudioHub {
     listen_muted: AtomicBool,
     /// You did, since the window last asked.
     talked_muted: AtomicBool,
+    /// The window shows how loud your voice is.
+    measure_voice: AtomicBool,
+    /// The loudest it was since the window last asked, in hundredths of a dB above -200 dBFS;
+    /// zero when nothing came since.
+    voice_level: AtomicU32,
     /// How much you said, since the window last asked.
     talk: TalkCount,
     /// Settings chosen while the devices are open, for the hub's thread to reopen them with.
@@ -537,6 +604,29 @@ impl AudioHub {
     /// Whether you talked while muted since this was last asked.
     pub fn talked_while_muted(&self) -> bool {
         self.talked_muted.swap(false, Ordering::AcqRel)
+    }
+
+    /// Whether to measure your voice, heard by a server or not.
+    pub fn measure_voice(&self, on: bool) {
+        self.measure_voice.store(on, Ordering::Release);
+    }
+
+    /// The loudest your voice was since this was last asked, in dBFS and as the voice gate gets
+    /// it; `None` when nothing came since.
+    pub fn voice_level(&self) -> Option<f32> {
+        let level = self.voice_level.swap(0, Ordering::AcqRel);
+        (level > 0).then(|| level as f32 / 100.0 - 200.0)
+    }
+
+    fn note_voice_level(&self, db: f64) {
+        let level = ((db + 200.0) * 100.0).clamp(1.0, 30_000.0) as u32;
+        self.voice_level.fetch_max(level, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub fn speak_at(&self, db: f64) -> bool {
+        self.note_voice_level(db);
+        self.measure_voice.load(Ordering::Acquire)
     }
 
     /// How much you said on any server since this was last asked.
@@ -696,6 +786,7 @@ pub(crate) fn prioritize_audio_thread() {
 impl Device {
     fn open(hub: Arc<AudioHub>, open: Open) -> Result<Self> {
         let shared = Arc::new(Shared::default());
+        let opener = Opener::new(Computer)?;
         let (stop, stopped) = std::sync::mpsc::channel();
         let (ready, opened) = std::sync::mpsc::channel();
         let thread_shared = shared.clone();
@@ -703,20 +794,19 @@ impl Device {
             .name("audio-hub".into())
             .spawn(move || {
                 prioritize_audio_thread();
-                // CPAL streams belong to the thread that made them, so they are opened here.
                 // Without a working device the connection goes ahead, and the hub keeps trying.
-                let mut core = Core::closed(thread_shared, hub, &open);
-                core.guarded(Instant::now(), Core::reopen);
+                let mut core = Core::closed(thread_shared, hub, &open, opener);
+                core.guarded(Instant::now(), |core, _| core.open_first());
                 let description = core.engine.as_ref().map_or_else(
                     || "No audio device".to_owned(),
                     |engine| engine.description.clone(),
                 );
-                let _ = ready.send(Ok::<_, anyhow::Error>(description));
+                let _ = ready.send(description);
                 core.run(&stopped);
             })?;
         let description = opened
             .recv()
-            .map_err(|_| anyhow!("The audio worker stopped while opening devices"))??;
+            .context("The audio worker stopped while opening devices")?;
         Ok(Self {
             shared,
             stop,
@@ -727,34 +817,287 @@ impl Device {
     }
 }
 
-/// An error as the start of a sentence that goes on.
-fn sentence(error: &anyhow::Error) -> String {
-    format!("{error:#}")
-        .trim_end()
-        .trim_end_matches('.')
-        .to_owned()
+/// The devices an engine runs on.
+#[derive(Debug, Clone)]
+struct Running {
+    /// `None` without a microphone, or after it stopped.
+    input: Option<DeviceChoice>,
+    output: DeviceChoice,
 }
 
-/// What to say when a stand-in replaced a chosen device, if one did.
-fn stand_in_notice(open: &Open, input: &DeviceChoice, output: &DeviceChoice) -> Option<Trouble> {
-    let output_gone = *output != open.output;
-    let input_gone = *input != open.input;
-    let text = match (output_gone, input_gone) {
-        (false, false) => return None,
-        (true, false) => format!(
-            "“{}” isn't connected, so you hear everyone through “{}” until it's back.",
-            open.output.name, output.name
+impl Running {
+    fn is(&self, input: Option<&DeviceChoice>, output: &DeviceChoice) -> bool {
+        let own = self.input.as_ref().map(|device| &device.id);
+        own == input.map(|device| &device.id) && self.output.id == output.id
+    }
+}
+
+/// Where devices come from: the computer, or what a test has plugged in.
+trait System: Send {
+    /// The device a choice means now, as [`crate::audio::stand_in`] has it.
+    fn find(&mut self, chosen: Option<&DeviceChoice>, input: bool) -> Option<DeviceChoice>;
+    fn open(
+        &mut self,
+        input: Option<&DeviceChoice>,
+        output: &DeviceChoice,
+        open: &Open,
+    ) -> Result<AudioEngine>;
+}
+
+struct Computer;
+
+impl System for Computer {
+    fn find(&mut self, chosen: Option<&DeviceChoice>, input: bool) -> Option<DeviceChoice> {
+        crate::audio::stand_in(chosen, input)
+    }
+
+    fn open(
+        &mut self,
+        input: Option<&DeviceChoice>,
+        output: &DeviceChoice,
+        open: &Open,
+    ) -> Result<AudioEngine> {
+        let volume = open.volume.clone();
+        AudioEngine::open(input, output, volume, open.processing, open.transmission)
+    }
+}
+
+/// A look at the devices: what is chosen, and what runs, which is left alone if it is still the
+/// right thing. Without the latter they are opened whatever they are.
+struct Ask {
+    open: Open,
+    running: Option<Running>,
+}
+
+/// What came of it.
+#[derive(Default)]
+struct Answer {
+    /// The device there is for each end.
+    input: Option<DeviceChoice>,
+    output: Option<DeviceChoice>,
+    /// Opened, as what runs isn't the right thing, or nothing does.
+    opened: Option<(Box<AudioEngine>, Running)>,
+    /// Why one of them wouldn't open.
+    refused: Option<anyhow::Error>,
+}
+
+impl Ask {
+    fn answer(&self, system: &mut dyn System) -> Answer {
+        let mut answer = Answer {
+            input: system.find(self.open.input.as_ref(), true),
+            output: system.find(self.open.output.as_ref(), false),
+            ..Answer::default()
+        };
+        let Some(output) = answer.output.clone() else {
+            return answer;
+        };
+        let input = answer.input.clone();
+        let runs = self.running.as_ref();
+        if runs.is_some_and(|runs| runs.is(input.as_ref(), &output)) {
+            return answer;
+        }
+        let mut open = |input: Option<DeviceChoice>| {
+            let engine = system.open(input.as_ref(), &output, &self.open)?;
+            let output = output.clone();
+            anyhow::Ok((Box::new(engine), Running { input, output }))
+        };
+        let mut opened = open(input.clone());
+        if let Err(error) = opened {
+            answer.refused = Some(error);
+            // It may be the microphone that won't open. What is played needs none, and goes on
+            // as it is where it is already played there.
+            if input.is_none() || runs.is_some_and(|runs| runs.output.id == output.id) {
+                return answer;
+            }
+            opened = open(None);
+        }
+        match opened {
+            Ok(opened) => answer.opened = Some(opened),
+            Err(error) => answer.refused = Some(error),
+        }
+        answer
+    }
+}
+
+enum Work {
+    Look(Box<Ask>),
+    /// Devices that aren't needed any more.
+    Close(Box<AudioEngine>),
+}
+
+/// Finds, opens and closes devices on a thread of its own. That can take a while, seconds for the
+/// microphone of a Bluetooth headset, and the hub's own thread has the next sound to play within
+/// milliseconds.
+struct Opener {
+    /// `None` once it is to stop.
+    work: Option<std::sync::mpsc::Sender<Work>>,
+    done: std::sync::mpsc::Receiver<Answer>,
+}
+
+impl Opener {
+    fn new(mut system: impl System + 'static) -> Result<Self> {
+        let (work, todo) = std::sync::mpsc::channel();
+        let (answers, done) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("audio-devices".into())
+            .spawn(move || {
+                while let Ok(work) = todo.recv() {
+                    // A driver that panics costs this attempt, not the thread.
+                    let ask = match work {
+                        Work::Look(ask) => ask,
+                        Work::Close(engine) => {
+                            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| drop(engine)));
+                            continue;
+                        }
+                    };
+                    let answer = AssertUnwindSafe(|| ask.answer(&mut system));
+                    let answer = std::panic::catch_unwind(answer).unwrap_or_else(|_| Answer {
+                        refused: Some(anyhow!("Opening the audio devices panicked")),
+                        ..Answer::default()
+                    });
+                    if answers.send(answer).is_err() {
+                        return;
+                    }
+                }
+            })?;
+        Ok(Self {
+            work: Some(work),
+            done,
+        })
+    }
+
+    fn look(&self, ask: Ask) {
+        self.order(Work::Look(Box::new(ask)));
+    }
+
+    fn close(&self, engine: Box<AudioEngine>) {
+        self.order(Work::Close(engine));
+    }
+
+    fn order(&self, work: Work) {
+        if let Some(todo) = &self.work {
+            let _ = todo.send(work);
+        }
+    }
+}
+
+impl Drop for Opener {
+    /// Waits for what is under way and closes it, so the devices the next connection opens
+    /// don't race these.
+    fn drop(&mut self) {
+        self.work = None;
+        while self.done.recv().is_ok() {}
+    }
+}
+
+/// The devices in words: which ends there are, and what is wrong with them. `input` and `output`
+/// are the devices there are, `running` what is in use of them, and `refused` says why one isn't.
+fn describe(
+    open: &Open,
+    input: Option<&DeviceChoice>,
+    output: Option<&DeviceChoice>,
+    running: Option<&Running>,
+    refused: Option<&anyhow::Error>,
+) -> Devices {
+    let advice = refused.and_then(crate::audio::advice);
+    let (advised, remedy) = advice.map_or(("", ""), |advice| {
+        advice.split_once(". ").unwrap_or((advice, ""))
+    });
+    let unusable = |device: &DeviceChoice| {
+        if advised.is_empty() {
+            format!("“{}” can't be used right now", device.name)
+        } else {
+            advised.to_owned()
+        }
+    };
+    let trouble = |problem, what, so: &str| {
+        Some(Trouble {
+            problem,
+            what,
+            so: format!("{remedy} {so}").trim_start().to_owned(),
+            cause: refused.map(|error| format!("{error:#}")),
+        })
+    };
+    let Some(running) = running else {
+        let missing = output.map_or_else(
+            || "No headphones or speakers are connected".to_owned(),
+            unusable,
+        );
+        let so = if open.loopback {
+            "The microphone test needs something to play your voice through."
+        } else {
+            "You can read and watch, but you hear nobody and nobody hears you."
+        };
+        return Devices {
+            ends: Ends {
+                microphone: input.is_some(),
+                output: false,
+            },
+            trouble: trouble(Problem::NoOutput, missing, so),
+        };
+    };
+    // The chosen device and the one in its place, by name.
+    let away = |chosen: &Option<DeviceChoice>, used: &DeviceChoice| {
+        let away = chosen.as_ref().filter(|chosen| chosen.id != used.id);
+        away.map(|chosen| (chosen.name.clone(), used.name.clone()))
+    };
+    let output_away = away(&open.output, &running.output);
+    let whom = if open.loopback {
+        "yourself"
+    } else {
+        "everyone"
+    };
+    let Some(used) = &running.input else {
+        let missing = match input {
+            None => "No microphone is connected".to_owned(),
+            Some(_) if refused.is_some_and(crate::audio::denied) => {
+                let system = if cfg!(windows) {
+                    "Windows"
+                } else {
+                    "The system"
+                };
+                format!("{system} doesn't let Flexspeak use a microphone")
+            }
+            Some(device) => unusable(device),
+        };
+        let so = match &output_away {
+            _ if open.loopback => "The microphone test needs one.".to_owned(),
+            None => "You hear everyone, but nobody hears you.".to_owned(),
+            Some((chosen, used)) => format!(
+                "You hear everyone through “{used}” until “{chosen}” is back, but nobody hears \
+                 you."
+            ),
+        };
+        return Devices {
+            ends: Ends {
+                microphone: false,
+                output: true,
+            },
+            trouble: trouble(Problem::NoMicrophone, missing, &so),
+        };
+    };
+    let (problem, what, so) = match (output_away, away(&open.input, used)) {
+        (None, None) => return Devices::default(),
+        (Some((chosen, used)), None) => (
+            Problem::OutputAway,
+            format!("“{chosen}” isn't connected"),
+            format!("You hear {whom} through “{used}” until it's back."),
         ),
-        (false, true) => format!(
-            "“{}” isn't connected, so you talk through “{}” until it's back.",
-            open.input.name, input.name
+        (None, Some((chosen, used))) => (
+            Problem::MicrophoneAway,
+            format!("“{chosen}” isn't connected"),
+            format!("You talk through “{used}” until it's back."),
         ),
-        (true, true) => format!(
-            "“{}” and “{}” aren't connected, so Flexspeak uses “{}” and “{}” until they're back.",
-            open.output.name, open.input.name, output.name, input.name
+        (Some((output, output_used)), Some((input, input_used))) => (
+            Problem::OutputAway,
+            format!("“{output}” and “{input}” aren't connected"),
+            format!("Flexspeak uses “{output_used}” and “{input_used}” until they're back."),
         ),
     };
-    Some(Trouble::Fallback(text))
+    Devices {
+        ends: Ends::default(),
+        trouble: trouble(problem, what, &so),
+    }
 }
 
 /// Whether a session is the one the window is showing, for code that isn't audio.
@@ -788,9 +1131,9 @@ impl Link {
         &self.description
     }
 
-    /// What's wrong with the devices right now, if anything. Every server shares this.
-    pub fn trouble(&self) -> Option<Trouble> {
-        lock(&self.shared.trouble).clone()
+    /// The devices as they are right now, with what's wrong with them. Every server shares this.
+    pub fn devices(&self) -> Devices {
+        lock(&self.shared.devices).clone()
     }
 
     /// Where voices play now, or last did while no device works.
@@ -903,13 +1246,23 @@ impl Route {
 /// Runs on the hub's thread: everything here is the device's, one set per app.
 struct Core {
     /// `None` while no device works.
-    engine: Option<AudioEngine>,
+    engine: Option<Box<AudioEngine>>,
+    /// The devices it runs on.
+    running: Option<Running>,
     /// What the first connection asked for, to open again after a device goes.
     open: Open,
-    /// When to next try to open devices, or to look for a chosen one to come back.
+    opener: Opener,
+    /// What the opener is at, if anything.
+    looking: Option<Looking>,
+    /// When to next look at the devices.
     next_attempt: Instant,
     opened_at: Instant,
     backoff: Duration,
+    /// When the devices last changed by themselves, after running for a while.
+    changed: Option<Instant>,
+    /// The devices as they are, and whether the servers have been told so.
+    devices: Devices,
+    told: bool,
     /// It panicked with no devices open: nothing runs until the next attempt.
     paused: bool,
     shared: Arc<Shared>,
@@ -928,23 +1281,31 @@ struct Core {
     levels: crate::voice_levels::VoiceLevels,
 }
 
-impl Core {
-    #[cfg(test)]
-    fn new(engine: AudioEngine, shared: Arc<Shared>, hub: Arc<AudioHub>, open: &Open) -> Self {
-        let mut core = Self::closed(shared, hub, open);
-        core.engine = Some(engine);
-        core
-    }
+/// A look at the devices that is under way.
+#[derive(Clone, Copy)]
+struct Looking {
+    /// Opens them whatever they are, for a change of what is chosen.
+    anew: bool,
+    /// What is chosen has changed since, so what comes of it is no good.
+    outdated: bool,
+}
 
+impl Core {
     /// A hub with no devices open yet.
-    fn closed(shared: Arc<Shared>, hub: Arc<AudioHub>, open: &Open) -> Self {
+    fn closed(shared: Arc<Shared>, hub: Arc<AudioHub>, open: &Open, opener: Opener) -> Self {
         let now = Instant::now();
         Self {
             engine: None,
+            running: None,
             open: open.clone(),
+            opener,
+            looking: None,
             next_attempt: now,
             opened_at: now,
             backoff: RETRY,
+            changed: None,
+            devices: Devices::default(),
+            told: true,
             paused: false,
             shared,
             hub,
@@ -985,20 +1346,32 @@ impl Core {
     fn step(&mut self, now: Instant) {
         let retune = lock(&self.hub.retune).take();
         if let Some(retune) = retune {
-            self.retune(retune, now);
+            self.retune(retune);
         }
         #[cfg(target_os = "ios")]
         if self.hub.restart.swap(false, Ordering::AcqRel) {
-            self.restart(now);
+            self.restart();
+        }
+        if let Ok(answer) = self.opener.done.try_recv() {
+            self.found(answer, now);
         }
         if now >= self.next_attempt {
-            self.maintain(now);
+            self.look(now);
         }
         if self.engine.is_none() {
             self.silence();
         } else if let Err(error) = self.tick(now) {
             self.lose(&error, now);
+        } else if let Some(error) = self.engine().microphone_lost() {
+            let error = anyhow!(error);
+            // A phone's microphone and playback are one, so there they go together.
+            if cfg!(target_os = "ios") {
+                self.lose(&error, now);
+            } else {
+                self.lose_microphone(&error, now);
+            }
         }
+        self.tell(now);
     }
 
     /// Runs `work`. Should it panic, the audio starts over: a fault in one block of it ends
@@ -1021,6 +1394,7 @@ impl Core {
     fn recover(&mut self, now: Instant) {
         let ran = (self.engine.is_some()).then(|| now.saturating_duration_since(self.opened_at));
         self.paused = ran.is_none();
+        self.changed = None;
         self.close();
         for line in lock(&self.shared.lines).iter() {
             *lock(&line.incoming) = AudioHandler::new();
@@ -1031,6 +1405,8 @@ impl Core {
         self.levels = Default::default();
         self.next_attempt = if ran.is_some_and(|ran| ran >= CALM) {
             self.backoff = RETRY;
+            // Back in a moment, it isn't worth a word.
+            self.changed = Some(now);
             now
         } else {
             let wait = self.backoff;
@@ -1039,11 +1415,20 @@ impl Core {
         };
         let wait = self.next_attempt.saturating_duration_since(now);
         tracing::error!(?ran, ?wait, "Audio panicked; starting it over");
-        self.set_trouble(Some(Trouble::Unavailable(
-            "Flexspeak's audio stopped unexpectedly. You stay connected, and Flexspeak tries \
-             again in a moment."
-                .into(),
-        )));
+        self.now_are(Devices {
+            ends: Ends {
+                output: false,
+                ..Ends::default()
+            },
+            trouble: Some(Trouble {
+                problem: Problem::NoOutput,
+                what: "Flexspeak's audio stopped unexpectedly".into(),
+                so: "You stay connected, and Flexspeak tries again in a moment.".into(),
+                cause: None,
+            }),
+        });
+        // Nothing runs until then, so nothing else would.
+        self.tell(now);
     }
 
     /// Whether a sound is on its way to the device or still coming out of it.
@@ -1078,133 +1463,239 @@ impl Core {
         }
     }
 
-    fn set_trouble(&self, trouble: Option<Trouble>) {
-        *lock(&self.shared.trouble) = trouble;
+    /// The first look at the devices, which the first connection waits for.
+    fn open_first(&mut self) {
+        self.open_devices(true);
+        while self.looking.is_some()
+            && let Ok(answer) = self.opener.done.recv()
+        {
+            self.found(answer, Instant::now());
+        }
+        self.tell(Instant::now());
     }
 
-    /// With no device, tries again. With a stand-in, goes back to the chosen devices once
-    /// they're both plugged in again.
-    fn maintain(&mut self, now: Instant) {
-        if self.engine.is_none() {
-            self.reopen(now);
+    /// Once in a while: looks for devices that work while there are none, for a chosen one that
+    /// is back, and whether the system's default is still the one in use.
+    fn look(&mut self, now: Instant) {
+        if self.looking.is_some() {
             return;
         }
-        let standing_in = matches!(*lock(&self.shared.trouble), Some(Trouble::Fallback(_)));
-        self.next_attempt = now + if standing_in { LOOK_BACK } else { RETRY };
-        if standing_in
-            && crate::audio::stand_in(&self.open.input, true).as_ref() == Some(&self.open.input)
-            && crate::audio::stand_in(&self.open.output, false).as_ref() == Some(&self.open.output)
-        {
-            self.close();
-            self.reopen(now);
+        self.next_attempt = now + LOOK_BACK;
+        if !self.runs_as_chosen() {
+            self.open_devices(false);
         }
     }
 
-    /// Opens the chosen devices, or the system's defaults in place of any that are gone.
-    fn reopen(&mut self, now: Instant) {
-        let input = crate::audio::stand_in(&self.open.input, true);
-        let output = crate::audio::stand_in(&self.open.output, false);
-        let opened = match (&input, &output) {
-            (None, None) => Err(anyhow!("No microphone or playback device is connected")),
-            (None, _) => Err(anyhow!("No microphone is connected")),
-            (_, None) => Err(anyhow!("No playback device is connected")),
-            (Some(input), Some(output)) => AudioEngine::open(
-                input,
-                output,
-                self.open.volume.clone(),
-                self.open.processing,
-                self.open.transmission,
-            ),
+    /// Whether both devices are chosen ones and in use, so there is nothing to look for.
+    fn runs_as_chosen(&self) -> bool {
+        let (Some(input), Some(output)) = (&self.open.input, &self.open.output) else {
+            return false;
         };
-        match opened {
-            Ok(engine) => {
-                self.engine = Some(engine);
-                self.opened_at = now;
-                self.next_attempt = now + RETRY;
-                lock(&self.shared.output).clone_from(&output);
-                self.set_trouble(stand_in_notice(
-                    &self.open,
-                    input.as_ref().expect("opened"),
-                    output.as_ref().expect("opened"),
-                ));
-            }
-            // Nothing to open, or it wouldn't open: cheap to ask again soon, so a device
-            // plugged back in is heard within a moment.
-            Err(error) => {
-                self.next_attempt = now + RETRY;
-                self.set_trouble(Some(Trouble::Unavailable(format!(
-                    "{}. You stay connected, and Flexspeak picks your audio up again as soon as \
-                     a device works.",
-                    sentence(&error)
-                ))));
-            }
+        (self.running.as_ref()).is_some_and(|running| running.is(Some(input), output))
+    }
+
+    /// Has the opener look at the devices and open what should run, which plays on meanwhile.
+    /// Unless `anew`, what runs is kept if it is still the right thing.
+    fn open_devices(&mut self, anew: bool) {
+        self.looking = Some(Looking {
+            anew,
+            outdated: false,
+        });
+        self.opener.look(Ask {
+            open: self.open.clone(),
+            running: self.running.clone().filter(|_| !anew),
+        });
+    }
+
+    /// [`Self::open_devices`] for a change of what is chosen, or of what the devices run at.
+    fn open_anew(&mut self) {
+        self.backoff = RETRY;
+        match &mut self.looking {
+            Some(looking) => looking.outdated = true,
+            None => self.open_devices(true),
         }
     }
 
-    /// A device stopped. Ends what you were saying, then opens whatever is there now, unless
-    /// the devices just opened and failed straight away, which waits a little first.
+    /// Takes in what the opener found.
+    fn found(&mut self, answer: Answer, now: Instant) {
+        let Some(looking) = self.looking.take() else {
+            return;
+        };
+        let Answer {
+            input,
+            output,
+            mut opened,
+            refused,
+        } = answer;
+        // Not every system lets the new ones in beside those that run.
+        let in_the_way =
+            looking.anew && self.engine.is_some() && (opened.is_none() || refused.is_some());
+        // The threshold may have been moved while these opened, which they take. Another way to
+        // transmit they don't, as when one was chosen and taken back meanwhile.
+        let other_way = (opened.as_mut())
+            .is_some_and(|(engine, _)| !engine.tune_transmission(self.open.transmission));
+        if looking.outdated || in_the_way || other_way {
+            if let Some((engine, _)) = opened {
+                self.opener.close(engine);
+            }
+            if in_the_way {
+                self.close();
+            }
+            return self.open_devices(true);
+        }
+        let nothing = opened.is_none();
+        if let Some((engine, running)) = opened {
+            if !looking.anew {
+                self.changed = Some(now);
+            }
+            self.take(engine, running, now);
+        } else if self.engine.is_none() && output.is_some() && refused.is_none() {
+            // It was asked about devices that are gone since.
+            return self.open_devices(true);
+        }
+        self.next_attempt = now
+            + match &self.running {
+                Some(running) if running.input.is_some() => LOOK_BACK,
+                _ if self.settling(now) => SOON,
+                _ => RETRY,
+            };
+        let running = self.running.as_ref();
+        let refused = refused.as_ref();
+        let devices = describe(
+            &self.open,
+            input.as_ref(),
+            output.as_ref(),
+            running,
+            refused,
+        );
+        if nothing
+            && let Some(error) = refused
+            && devices != self.devices
+        {
+            tracing::warn!(error = format!("{error:#}"), "Audio devices wouldn't open");
+        }
+        self.now_are(devices);
+    }
+
+    /// Goes on with newly opened devices, in place of those running so far.
+    fn take(&mut self, mut engine: Box<AudioEngine>, running: Running, now: Instant) {
+        if let Some(mut before) = self.engine.take() {
+            engine.follow_on(&mut before);
+            self.opener.close(before);
+        }
+        self.end_speech();
+        self.transmission = self.open.transmission;
+        lock(&self.shared.output).replace(running.output.clone());
+        self.engine = Some(engine);
+        self.running = Some(running);
+        self.opened_at = now;
+    }
+
+    fn now_are(&mut self, devices: Devices) {
+        self.devices = devices;
+        self.told = false;
+    }
+
+    /// Whether devices came or went just now.
+    fn settling(&self, now: Instant) -> bool {
+        self.changed
+            .is_some_and(|at| now.saturating_duration_since(at) < SETTLING)
+    }
+
+    /// Tells the servers how the devices are, once that is settled if something is wrong.
+    fn tell(&mut self, now: Instant) {
+        if !self.told && (self.devices.trouble.is_none() || !self.settling(now)) {
+            self.told = true;
+            lock(&self.shared.devices).clone_from(&self.devices);
+        }
+    }
+
+    /// The playback stopped, and with it everything. Ends what you were saying and looks at what
+    /// there is now.
     fn lose(&mut self, error: &anyhow::Error, now: Instant) {
         tracing::warn!(%error, "Audio device failed; reopening");
-        self.close();
+        let before = self.close();
+        let input = before.as_ref().and_then(|before| before.input.as_ref());
+        let output = before.as_ref().map(|before| &before.output);
+        let devices = describe(&self.open, input, output, None, Some(error));
+        self.look_after_loss(now);
+        self.now_are(devices);
+    }
+
+    /// The microphone stopped. Everyone is heard on, and what you were saying ends.
+    fn lose_microphone(&mut self, error: &anyhow::Error, now: Instant) {
+        tracing::warn!(%error, "Microphone failed; looking for one");
+        self.end_speech();
+        let input = self
+            .running
+            .as_mut()
+            .and_then(|running| running.input.take());
+        let running = self.running.as_ref();
+        let output = running.map(|running| &running.output);
+        let devices = describe(&self.open, input.as_ref(), output, running, Some(error));
+        self.look_after_loss(now);
+        self.now_are(devices);
+    }
+
+    /// Looks for devices at once, unless the lost ones had only just opened. Then it waits a
+    /// little first, longer each time, so a fault that opening can't fix doesn't spin.
+    fn look_after_loss(&mut self, now: Instant) {
         if now.saturating_duration_since(self.opened_at) < SETTLE {
             self.next_attempt = now + self.backoff;
             self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
-            self.set_trouble(Some(Trouble::Unavailable(format!(
-                "{}. You stay connected, and Flexspeak tries again in a moment.",
-                sentence(error)
-            ))));
         } else {
             self.backoff = RETRY;
-            self.reopen(now);
+            self.changed = Some(now);
+            self.next_attempt = now;
         }
     }
 
     /// Opens the devices again with new choices from Settings; nothing happens if they match.
-    fn retune(&mut self, retune: Retune, now: Instant) {
-        let processing = retune.processing.for_session(false);
-        if retune.input == self.open.input
-            && retune.output == self.open.output
-            && processing == self.open.processing
-            && retune.transmission == self.open.transmission
-        {
-            return;
-        }
+    fn retune(&mut self, retune: Retune) {
+        let processing = retune.processing.for_session(self.open.loopback);
         let same_devices = retune.input == self.open.input
             && retune.output == self.open.output
             && processing == self.open.processing;
+        if same_devices && retune.transmission == self.open.transmission {
+            return;
+        }
         self.open.input = retune.input;
         self.open.output = retune.output;
         self.open.processing = processing;
         self.open.transmission = retune.transmission;
-        self.transmission = retune.transmission;
-        // A new threshold or delay goes to the running engine; anything else reopens it.
+        // A new threshold or delay goes to the running engine; anything else opens another one.
         if same_devices
             && self
                 .engine
                 .as_mut()
                 .is_some_and(|engine| engine.tune_transmission(retune.transmission))
         {
+            self.transmission = retune.transmission;
             tracing::info!(transmission = ?retune.transmission, "voice gate retuned");
             return;
         }
-        self.close();
-
-        self.backoff = RETRY;
-        self.reopen(now);
+        self.open_anew();
     }
 
     /// Opens the devices again at once, however long the last failures had it wait.
     #[cfg(target_os = "ios")]
-    fn restart(&mut self, now: Instant) {
+    fn restart(&mut self) {
         tracing::info!("audio route changed; reopening the devices");
         self.close();
-        self.backoff = RETRY;
-        self.reopen(now);
+        self.open_anew();
     }
 
-    /// Drops the devices, and ends what you were saying on every server that heard it.
-    fn close(&mut self) {
-        self.engine = None;
+    /// Closes the devices, and says which they were.
+    fn close(&mut self) -> Option<Running> {
+        if let Some(engine) = self.engine.take() {
+            self.opener.close(engine);
+        }
+        self.end_speech();
+        self.running.take()
+    }
+
+    /// Ends what you were saying on every server that heard it.
+    fn end_speech(&mut self) {
         self.capturing = None;
         for line in lock(&self.shared.lines).iter() {
             line.finish(&mut lock(&line.speech));
@@ -1223,6 +1714,7 @@ impl Core {
         shared.level.store(0.0_f32.to_bits(), Ordering::Relaxed);
         shared.transmitting.store(false, Ordering::Relaxed);
         shared.buffer_bytes.store(0, Ordering::Relaxed);
+        self.hub.note_voice_level(f64::NEG_INFINITY);
     }
 
     fn engine(&mut self) -> &mut AudioEngine {
@@ -1256,12 +1748,15 @@ impl Core {
                 routed.push(line.id);
             }
         }
+        // Another way to transmit applies at once, though the engine for it still has to open:
+        // until then nothing goes out by the old one, nor counts as said to nobody.
+        let tuned = self.transmission.mode == self.open.transmission.mode;
         let capture = self.ptt_gate.allows(
             !routed.is_empty(),
             ptt || whispering,
             now,
             self.transmission,
-        );
+        ) && tuned;
         if self.routed != routed {
             tracing::info!(servers = ?routed, whisper = self.route.now.is_some(), "voice routed");
             self.routed = routed;
@@ -1270,13 +1765,18 @@ impl Core {
         self.engine().set_capture(capture)?;
         // With push-to-talk, what is said without the key was never meant for anybody here.
         let listen = self.hub.listen_muted.load(Ordering::Acquire)
+            && tuned
             && (!push_to_talk || ptt || whispering)
             // The window says so itself while a whisper reaches nobody.
             && self.route.now.as_ref().is_none_or(|going| *going.target != Target::Nobody);
         self.engine().listen_while_muted(listen);
+        let measure = self.hub.measure_voice.load(Ordering::Acquire);
+        self.engine().measure_voice(measure)?;
         self.surfaces
             .set_audio_enabled(active.is_some_and(|line| !line.silent.load(Ordering::Acquire)));
-        if self.hub.hushed.load(Ordering::Acquire) {
+        // In the microphone test you hear yourself alone.
+        let loopback = self.open.loopback;
+        if loopback || self.hub.hushed.load(Ordering::Acquire) {
             lock(&shared.sounds).clear();
             self.engine().hush();
         }
@@ -1290,7 +1790,7 @@ impl Core {
         engine.levels.on = crate::voice_levels::on();
         let metered = engine.levels.on;
         let lowers = surfaces.lower();
-        let spoken = engine.tick(false, |stereo| {
+        let spoken = engine.tick(loopback, |stereo| {
             let mut talking = false;
             for line in lines
                 .iter()
@@ -1338,6 +1838,12 @@ impl Core {
         levels.report(now, &mut engine.levels, self.open.volume.percent());
         if engine.talked_while_muted() {
             self.hub.talked_muted.store(true, Ordering::Release);
+        }
+        let microphone = self.running.as_ref().is_none_or(|on| on.input.is_some());
+        if let Some(level) = engine.voice_level().filter(|_| microphone) {
+            self.hub.note_voice_level(level);
+        } else if !microphone {
+            self.hub.note_voice_level(f64::NEG_INFINITY);
         }
         let mut heard = tsclientlib::audio::VoiceStats::default();
         let mut queued = 0;
@@ -1389,38 +1895,6 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_stand_in_is_named_only_when_a_chosen_device_is_gone() {
-        let device = |id: &str, name: &str| DeviceChoice {
-            id: id.into(),
-            name: name.into(),
-        };
-        let headset = device("headset", "Arctis");
-        let mic = device("mic", "Arctis Mic");
-        let open = Open {
-            input: mic.clone(),
-            output: headset.clone(),
-            volume: Arc::new(PlaybackVolume::default()),
-            processing: crate::audio_processing::Settings::default(),
-            transmission: crate::transmission::Settings::default(),
-            ptt: Arc::new(AtomicBool::new(false)),
-            whisper: Default::default(),
-            surfaces: Arc::new(Surfaces::default()),
-        };
-        assert_eq!(stand_in_notice(&open, &mic, &headset), None);
-        let speakers = device("speakers", "Speakers");
-        let Some(Trouble::Fallback(text)) = stand_in_notice(&open, &mic, &speakers) else {
-            panic!("expected a stand-in");
-        };
-        assert!(
-            text.contains("\u{201c}Arctis\u{201d}") && text.contains("\u{201c}Speakers\u{201d}")
-        );
-        assert!(matches!(
-            stand_in_notice(&open, &device("laptop", "Laptop Mic"), &speakers),
-            Some(Trouble::Fallback(text)) if text.contains("aren't connected")
-        ));
-    }
     use crate::audio::{FRAME, RATE};
     use audiopus::{Application, Channels, SampleRate, coder::Encoder};
     use tsproto_packets::packets::{Direction, OutAudio};
@@ -1431,28 +1905,100 @@ mod tests {
         hub: Arc<AudioHub>,
     }
 
-    fn rig(transmission: crate::transmission::Settings) -> Rig {
-        let hub = Arc::new(AudioHub::default());
-        let shared = Arc::new(Shared::default());
-        let open = Open {
-            input: DeviceChoice {
-                id: String::new(),
-                name: String::new(),
-            },
-            output: DeviceChoice {
-                id: String::new(),
-                name: String::new(),
-            },
+    /// What is plugged into the computer. The first of each list is the system's default.
+    #[derive(Default)]
+    struct Plugged {
+        inputs: Vec<&'static str>,
+        outputs: Vec<&'static str>,
+        /// Listed, but they won't open, for this reason.
+        refused: Vec<(&'static str, cpal::Error)>,
+        /// Nothing opens for this many tries.
+        busy: usize,
+        /// What was opened so far, in order.
+        opened: Vec<(Option<String>, String)>,
+        /// How often the devices were looked at.
+        looks: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct Sockets(Arc<Mutex<Plugged>>);
+
+    impl System for Sockets {
+        fn find(&mut self, chosen: Option<&DeviceChoice>, input: bool) -> Option<DeviceChoice> {
+            let mut plugged = lock(&self.0);
+            plugged.looks += 1;
+            let listed = if input {
+                &plugged.inputs
+            } else {
+                &plugged.outputs
+            };
+            let chosen = chosen.filter(|chosen| listed.contains(&chosen.id.as_str()));
+            chosen
+                .cloned()
+                .or_else(|| listed.first().map(|id| device(id)))
+        }
+
+        fn open(
+            &mut self,
+            input: Option<&DeviceChoice>,
+            output: &DeviceChoice,
+            open: &Open,
+        ) -> Result<AudioEngine> {
+            let mut plugged = lock(&self.0);
+            if plugged.busy > 0 {
+                plugged.busy -= 1;
+                return Err(cpal::Error::new(cpal::ErrorKind::DeviceBusy).into());
+            }
+            let ids = [input.map(|input| input.id.as_str()), Some(&output.id)];
+            let mut refused = plugged.refused.iter();
+            if let Some((_, error)) = refused.find(|(id, _)| ids.contains(&Some(id))) {
+                return Err(error.clone()).context("Cannot open it");
+            }
+            let opened = (input.map(|input| input.id.clone()), output.id.clone());
+            plugged.opened.push(opened);
+            AudioEngine::without_devices(open.transmission)
+        }
+    }
+
+    fn device(name: &str) -> DeviceChoice {
+        DeviceChoice {
+            id: name.into(),
+            name: name.into(),
+        }
+    }
+
+    fn defaults(transmission: crate::transmission::Settings) -> Open {
+        Open {
+            input: None,
+            output: None,
             volume: Arc::new(PlaybackVolume::default()),
             processing: crate::audio_processing::Settings::default(),
             transmission,
             ptt: Arc::new(AtomicBool::new(false)),
             whisper: Default::default(),
             surfaces: Arc::new(Surfaces::default()),
+            loopback: false,
+        }
+    }
+
+    fn rig(transmission: crate::transmission::Settings) -> Rig {
+        rig_on(&["Microphone"], &["Speakers"], &defaults(transmission)).0
+    }
+
+    /// The hub as the first connection has it, with these devices plugged in.
+    fn rig_on(inputs: &[&'static str], outputs: &[&'static str], open: &Open) -> (Rig, Sockets) {
+        let sockets = Sockets::default();
+        *lock(&sockets.0) = Plugged {
+            inputs: inputs.to_vec(),
+            outputs: outputs.to_vec(),
+            ..Plugged::default()
         };
-        let engine = AudioEngine::without_devices(transmission).unwrap();
-        let core = Core::new(engine, shared.clone(), hub.clone(), &open);
-        Rig { core, shared, hub }
+        let hub = Arc::new(AudioHub::default());
+        let shared = Arc::new(Shared::default());
+        let opener = Opener::new(sockets.clone()).unwrap();
+        let mut core = Core::closed(shared.clone(), hub.clone(), open, opener);
+        core.open_first();
+        (Rig { core, shared, hub }, sockets)
     }
 
     impl Rig {
@@ -1483,6 +2029,34 @@ mod tests {
             self.core.tick(now).unwrap();
         }
 
+        /// The hub's steps from now until `now + time`, each with the opener's answer in time.
+        fn run(&mut self, now: Instant, time: Duration) -> Instant {
+            let end = now + time;
+            let mut now = now;
+            while now < end {
+                self.step(now);
+                now += TICK;
+            }
+            now
+        }
+
+        fn step(&mut self, now: Instant) {
+            self.core.step(now);
+            while self.core.looking.is_some() {
+                let answer = self.core.opener.done.recv().unwrap();
+                self.core.found(answer, now);
+            }
+        }
+
+        fn devices(&self) -> Devices {
+            lock(&self.shared.devices).clone()
+        }
+
+        fn trouble(&self) -> Option<(Problem, String)> {
+            let trouble = self.devices().trouble;
+            trouble.map(|trouble| (trouble.problem, trouble.text()))
+        }
+
         /// How much was played over this many ticks, with the device draining between them.
         fn heard(&mut self, ticks: usize) -> f32 {
             let mut total = 0.0;
@@ -1493,6 +2067,471 @@ mod tests {
             }
             total
         }
+    }
+
+    const WHOLE: Devices = Devices {
+        ends: Ends {
+            microphone: true,
+            output: true,
+        },
+        trouble: None,
+    };
+
+    fn opened(sockets: &Sockets) -> Vec<(Option<String>, String)> {
+        lock(&sockets.0).opened.clone()
+    }
+
+    fn on(input: impl Into<Option<&'static str>>, output: &str) -> (Option<String>, String) {
+        (input.into().map(str::to_owned), output.to_owned())
+    }
+
+    /// As Windows words it when a headset has just gone.
+    fn gone() -> cpal::Error {
+        cpal::Error::with_message(
+            cpal::ErrorKind::DeviceNotAvailable,
+            "OS Error -2004287484 (os error -2004287484)",
+        )
+    }
+
+    #[test]
+    fn without_a_microphone_everyone_is_heard_until_one_comes() {
+        let (mut rig, sockets) = rig_on(&[], &["Speakers"], &defaults(Default::default()));
+        let missing = Devices {
+            ends: Ends {
+                microphone: false,
+                output: true,
+            },
+            trouble: Some(Trouble {
+                problem: Problem::NoMicrophone,
+                what: "No microphone is connected".into(),
+                so: "You hear everyone, but nobody hears you.".into(),
+                cause: None,
+            }),
+        };
+        assert_eq!(rig.devices(), missing);
+        let (line, _voice) = rig.line(1);
+        for packet in talking_packets(40) {
+            line.hear(ClientId(42), packet, Playback::default())
+                .unwrap();
+        }
+        assert!(rig.heard(20) > 0.0);
+        // It is looked for, and what plays goes on until there is one.
+        let now = rig.run(Instant::now(), 2 * RETRY);
+        assert_eq!(rig.devices(), missing);
+        assert_eq!(opened(&sockets), [on(None, "Speakers")]);
+        lock(&sockets.0).inputs.push("USB");
+        rig.run(now, 2 * RETRY);
+        assert_eq!(rig.devices(), WHOLE);
+        assert_eq!(
+            opened(&sockets),
+            [on(None, "Speakers"), on("USB", "Speakers")]
+        );
+    }
+
+    #[test]
+    fn a_microphone_that_goes_ends_what_you_say_and_nothing_you_hear() {
+        let (mut rig, sockets) = rig_on(&["USB"], &["Speakers"], &defaults(Default::default()));
+        let (line, mut voice) = rig.line(1);
+        let now = rig.run(Instant::now(), SETTLE);
+        rig.speak();
+        rig.speak();
+        drain(&mut voice);
+        for packet in talking_packets(40) {
+            line.hear(ClientId(42), packet, Playback::default())
+                .unwrap();
+        }
+        lock(&sockets.0).inputs.clear();
+        rig.core.engine().fail(true);
+        rig.step(now);
+        assert_eq!(drain(&mut voice), [Vec::<u8>::new()], "it ends there");
+        assert!(rig.heard(20) > 0.0, "and they talk on");
+        assert_eq!(rig.devices(), WHOLE, "not told before it is settled");
+        rig.run(now, SETTLING + 2 * TICK);
+        assert_eq!(
+            rig.trouble().map(|(problem, _)| problem),
+            Some(Problem::NoMicrophone)
+        );
+        assert!(!rig.devices().ends.microphone && rig.devices().ends.output);
+        assert_eq!(opened(&sockets), [on("USB", "Speakers")], "never reopened");
+    }
+
+    #[test]
+    fn a_microphone_kept_from_us_leaves_the_playback_alone_and_is_tried_again() {
+        let sockets = Sockets::default();
+        let kept = cpal::Error::new(cpal::ErrorKind::PermissionDenied);
+        *lock(&sockets.0) = Plugged {
+            inputs: vec!["USB"],
+            outputs: vec!["Speakers"],
+            refused: vec![("USB", kept)],
+            ..Plugged::default()
+        };
+        let mut rig = rig(Default::default());
+        rig.core = Core::closed(
+            rig.shared.clone(),
+            rig.hub.clone(),
+            &defaults(Default::default()),
+            Opener::new(sockets.clone()).unwrap(),
+        );
+        rig.core.open_first();
+        let (problem, text) = rig.trouble().unwrap();
+        assert_eq!(problem, Problem::NoMicrophone);
+        assert!(
+            text.contains("doesn't let Flexspeak use a microphone"),
+            "{text}"
+        );
+        let now = rig.run(Instant::now(), 3 * RETRY);
+        assert_eq!(opened(&sockets), [on(None, "Speakers")]);
+        // Allowed again, as in Windows' privacy settings.
+        lock(&sockets.0).refused.clear();
+        rig.run(now, 2 * RETRY);
+        assert_eq!(rig.devices(), WHOLE);
+        assert_eq!(opened(&sockets).last(), Some(&on("USB", "Speakers")));
+    }
+
+    #[test]
+    fn with_nothing_to_play_through_the_connection_stands_and_sound_comes_with_an_output() {
+        let (mut rig, sockets) = rig_on(&["USB"], &[], &defaults(Default::default()));
+        let (_line, _voice) = rig.line(1);
+        let (problem, text) = rig.trouble().unwrap();
+        assert_eq!(problem, Problem::NoOutput);
+        assert_eq!(
+            text,
+            "No headphones or speakers are connected. You can read and watch, but you hear \
+             nobody and nobody hears you."
+        );
+        let ends = Ends {
+            microphone: true,
+            output: false,
+        };
+        assert_eq!(rig.devices().ends, ends);
+        let now = rig.run(Instant::now(), 2 * RETRY);
+        lock(&sockets.0).outputs.push("Headphones");
+        rig.run(now, 2 * RETRY);
+        assert_eq!(rig.devices(), WHOLE);
+        assert_eq!(opened(&sockets), [on("USB", "Headphones")]);
+    }
+
+    #[test]
+    fn sound_follows_the_systems_default_only_while_nothing_is_chosen() {
+        let chosen = |input: Option<&str>, output: Option<&str>| Open {
+            input: input.map(device),
+            output: output.map(device),
+            ..defaults(Default::default())
+        };
+        let both = (&["Webcam", "Arctis"], &["Speakers", "Arctis"]);
+        let moved = |open: &Open| {
+            let (mut rig, sockets) = rig_on(both.0, both.1, open);
+            let (line, _voice) = rig.line(1);
+            let now = rig.run(Instant::now(), LOOK_BACK / 2);
+            for packet in talking_packets(40) {
+                line.hear(ClientId(42), packet, Playback::default())
+                    .unwrap();
+            }
+            rig.core.engine().play(Chime {
+                id: 1,
+                urgent: false,
+                samples: vec![0.1; 6 * RATE],
+            });
+            rig.heard(4);
+            // The headset becomes the default.
+            lock(&sockets.0).inputs.reverse();
+            lock(&sockets.0).outputs.reverse();
+            rig.run(now, 2 * LOOK_BACK);
+            assert_eq!(rig.devices(), WHOLE);
+            assert!(rig.core.sounding(), "a sound under way goes on there");
+            let looks = lock(&sockets.0).looks;
+            (opened(&sockets), looks)
+        };
+        let (opened, _) = moved(&chosen(None, None));
+        assert_eq!(
+            opened,
+            [on("Webcam", "Speakers"), on("Arctis", "Arctis")],
+            "once, both together"
+        );
+        let (opened, _) = moved(&chosen(Some("Webcam"), None));
+        assert_eq!(opened, [on("Webcam", "Speakers"), on("Webcam", "Arctis")]);
+        let (opened, looks) = moved(&chosen(Some("Webcam"), Some("Speakers")));
+        assert_eq!(opened, [on("Webcam", "Speakers")]);
+        assert_eq!(looks, 2, "there is nothing to look for either");
+    }
+
+    #[test]
+    fn a_lost_headset_is_told_once_and_in_plain_words() {
+        let open = Open {
+            input: Some(device("Arctis Mic")),
+            output: Some(device("Arctis")),
+            ..defaults(Default::default())
+        };
+        let (mut rig, sockets) = rig_on(&["Arctis Mic", "Webcam"], &["Arctis", "Speakers"], &open);
+        let mut now = rig.run(Instant::now(), SETTLE);
+        // Pulled out: the system goes on listing it for a moment.
+        lock(&sockets.0).refused = vec![("Arctis", gone()), ("Arctis Mic", gone())];
+        rig.core.engine().fail(false);
+        let mut told = vec![];
+        for left in [2, 1, 0] {
+            for _ in 0..40 {
+                rig.step(now);
+                now += TICK;
+                if told.last() != Some(&rig.devices()) {
+                    told.push(rig.devices());
+                }
+            }
+            let mut plugged = lock(&sockets.0);
+            if left == 2 {
+                plugged.outputs.remove(0);
+            } else if left == 1 {
+                plugged.inputs.remove(0);
+            }
+        }
+        assert_eq!(
+            told,
+            [WHOLE],
+            "nothing is said while that changes by the moment"
+        );
+        for _ in 0..500 {
+            rig.step(now);
+            now += TICK;
+            if told.last() != Some(&rig.devices()) {
+                told.push(rig.devices());
+            }
+        }
+        let [_, last] = &told[..] else {
+            panic!("{told:#?}");
+        };
+        let trouble = last.trouble.as_ref().unwrap();
+        assert_eq!(last.ends, Ends::default());
+        assert_eq!(trouble.problem, Problem::OutputAway);
+        assert_eq!(
+            trouble.text(),
+            "“Arctis” and “Arctis Mic” aren't connected. Flexspeak uses “Speakers” and “Webcam” \
+             until they're back."
+        );
+        // Back in, it is used again without a word.
+        *lock(&sockets.0) = Plugged {
+            inputs: vec!["Arctis Mic", "Webcam"],
+            outputs: vec!["Arctis", "Speakers"],
+            ..Plugged::default()
+        };
+        rig.run(now, 2 * LOOK_BACK);
+        assert_eq!(rig.devices(), WHOLE);
+        assert_eq!(opened(&sockets), [on("Arctis Mic", "Arctis")]);
+    }
+
+    #[test]
+    fn the_systems_own_words_for_a_failure_are_for_the_log_alone() {
+        let (mut rig, sockets) = rig_on(&["USB"], &["Arctis"], &defaults(Default::default()));
+        let now = rig.run(Instant::now(), SETTLE);
+        lock(&sockets.0).refused = vec![("Arctis", gone())];
+        rig.core.engine().fail(false);
+        rig.run(now, 2 * SETTLING);
+        let trouble = rig.devices().trouble.unwrap();
+        assert_eq!(
+            trouble.text(),
+            "“Arctis” can't be used right now. You can read and watch, but you hear nobody and \
+             nobody hears you."
+        );
+        assert!(trouble.cause.unwrap().contains("os error -2004287484"));
+    }
+
+    #[test]
+    fn a_headset_that_comes_back_in_two_parts_isnt_missing_half_in_between() {
+        let (mut rig, sockets) = rig_on(&[], &[], &defaults(Default::default()));
+        let mut now = rig.run(Instant::now(), RETRY / 2);
+        lock(&sockets.0).outputs.push("Arctis");
+        let mut told = vec![rig.trouble().map(|(problem, _)| problem)];
+        for tick in 0..500 {
+            if tick == 200 {
+                lock(&sockets.0).inputs.push("Arctis Mic");
+            }
+            rig.step(now);
+            now += TICK;
+            let trouble = rig.trouble().map(|(problem, _)| problem);
+            if told.last() != Some(&trouble) {
+                told.push(trouble);
+            }
+        }
+        assert_eq!(told, [Some(Problem::NoOutput), None]);
+    }
+
+    #[test]
+    fn a_choice_takes_over_without_a_gap_and_the_last_of_several_wins() {
+        let (mut rig, sockets) = rig_on(
+            &["Webcam", "USB"],
+            &["Speakers", "Arctis", "Monitor"],
+            &defaults(Default::default()),
+        );
+        let now = Instant::now();
+        let choose = |output: &str| Retune {
+            input: Some(device("USB")),
+            output: Some(device(output)),
+            processing: Default::default(),
+            transmission: Default::default(),
+        };
+        rig.core.retune(choose("Arctis"));
+        assert!(rig.core.engine.is_some(), "what runs plays on meanwhile");
+        rig.core.retune(choose("Monitor"));
+        rig.step(now);
+        let first = on("Webcam", "Speakers");
+        assert_eq!(
+            opened(&sockets),
+            [first, on("USB", "Arctis"), on("USB", "Monitor")]
+        );
+        assert_eq!(
+            rig.shared.output.lock().unwrap().as_ref().unwrap().id,
+            "Monitor"
+        );
+        // The same again changes nothing.
+        rig.core.retune(choose("Monitor"));
+        assert!(rig.core.looking.is_none());
+
+        // Where only one gets in at a time, the old one makes room for it.
+        lock(&sockets.0).busy = 2;
+        rig.core.retune(choose("Speakers"));
+        rig.step(now);
+        assert_eq!(opened(&sockets).last(), Some(&on("USB", "Speakers")));
+        assert_eq!(rig.devices(), WHOLE);
+    }
+
+    #[test]
+    fn another_way_to_transmit_applies_before_the_devices_have_opened_for_it() {
+        let (mut rig, _sockets) = rig_on(&["USB"], &["Speakers"], &defaults(Default::default()));
+        let (_line, mut voice) = rig.line(1);
+        rig.speak();
+        rig.speak();
+        assert!(voice_in(&drain(&mut voice)));
+        let push_to_talk = crate::transmission::Settings {
+            mode: crate::transmission::Mode::PushToTalk,
+            ..Default::default()
+        };
+        rig.core.retune(Retune {
+            input: None,
+            output: None,
+            processing: Default::default(),
+            transmission: push_to_talk,
+        });
+        rig.speak();
+        assert_eq!(drain(&mut voice), [Vec::<u8>::new()]);
+        let now = Instant::now();
+        rig.step(now);
+        assert_eq!(rig.core.transmission, push_to_talk);
+        rig.speak();
+        assert!(drain(&mut voice).is_empty(), "the key is up");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_moved_threshold_reaches_the_open_devices_and_those_that_are_opening() {
+        let voice = |voice_threshold_db| crate::transmission::Settings {
+            mode: crate::transmission::Mode::VoiceActivation,
+            voice_threshold_db,
+            ..Default::default()
+        };
+        let (mut rig, sockets) = rig_on(&["USB"], &["Speakers"], &defaults(voice(-40)));
+        let moved = |input: Option<DeviceChoice>, threshold| Retune {
+            input,
+            output: None,
+            processing: Default::default(),
+            transmission: voice(threshold),
+        };
+        rig.core.retune(moved(None, -30));
+        assert!(rig.core.looking.is_none(), "nothing to open");
+        assert_eq!(rig.core.transmission, voice(-30));
+        rig.core.retune(moved(Some(device("USB")), -30));
+        rig.core.retune(moved(Some(device("USB")), -20));
+        rig.step(Instant::now());
+        assert_eq!(rig.core.transmission, voice(-20));
+        assert_eq!(opened(&sockets).len(), 2, "opened once for the two changes");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_way_to_transmit_chosen_and_taken_back_leaves_the_one_you_had() {
+        use crate::transmission::Mode;
+        let way = |mode| crate::transmission::Settings {
+            mode,
+            ..Default::default()
+        };
+        let had = way(Mode::VoiceActivation);
+        let (mut rig, _sockets) = rig_on(&["USB"], &["Speakers"], &defaults(had));
+        for mode in [Mode::Continuous, Mode::VoiceActivation] {
+            rig.core.retune(Retune {
+                input: None,
+                output: None,
+                processing: Default::default(),
+                transmission: way(mode),
+            });
+        }
+        // The devices for the first choice are open by now, and it would let everything through.
+        rig.run(Instant::now(), SETTLE);
+        assert_eq!(rig.core.transmission, had);
+        assert!(rig.core.engine().tune_transmission(had), "it runs that way");
+    }
+
+    #[test]
+    fn in_the_microphone_test_you_hear_yourself_and_no_sounds() {
+        let open = Open {
+            loopback: true,
+            ..defaults(Default::default())
+        };
+        let (mut rig, sockets) = rig_on(&["USB"], &["Speakers"], &open);
+        let (_line, _voice) = rig.line(1);
+        lock(&rig.shared.sounds).push(Chime {
+            id: 1,
+            urgent: false,
+            samples: vec![0.5; RATE],
+        });
+        rig.tick();
+        rig.core.engine().drain_playback();
+        assert!(!rig.core.sounding());
+        rig.speak();
+        rig.speak();
+        let played = rig.core.engine().drain_playback();
+        assert!(played.iter().flatten().any(|value| value.abs() > 0.1));
+
+        // It needs both ends, and says which one is missing.
+        lock(&sockets.0).inputs.clear();
+        let now = rig.run(Instant::now(), SETTLE);
+        rig.core.engine().fail(true);
+        rig.run(now, 2 * SETTLING);
+        assert_eq!(
+            rig.trouble().unwrap().1,
+            "No microphone is connected. The microphone test needs one."
+        );
+        lock(&sockets.0).outputs.clear();
+        rig.core.engine().fail(false);
+        rig.run(now + 2 * SETTLING, 2 * SETTLING);
+        assert_eq!(
+            rig.trouble().unwrap().1,
+            "No headphones or speakers are connected. The microphone test needs something to \
+             play your voice through."
+        );
+    }
+
+    #[test]
+    fn your_voice_is_measured_while_muted_and_only_when_asked_for() {
+        let (mut rig, sockets) = rig_on(&["USB"], &["Speakers"], &defaults(Default::default()));
+        let (line, mut voice) = rig.line(1);
+        line.can_send.store(false, Ordering::Release);
+        let now = rig.run(Instant::now(), SETTLE);
+        for _ in 0..5 {
+            rig.speak();
+        }
+        assert_eq!(rig.hub.voice_level(), None);
+        rig.hub.measure_voice(true);
+        for _ in 0..5 {
+            rig.speak();
+        }
+        // A sine at 0.3 of full scale.
+        let level = rig.hub.voice_level().unwrap();
+        assert!((level + 13.5).abs() < 0.5, "{level}");
+        assert_eq!(rig.hub.voice_level(), None, "nothing since");
+        assert!(drain(&mut voice).is_empty(), "nobody hears it");
+        // Without the microphone there is nothing to show.
+        lock(&sockets.0).inputs.clear();
+        rig.core.engine().fail(true);
+        rig.step(now);
+        rig.step(now);
+        assert!(rig.hub.voice_level().unwrap() < -190.0);
     }
 
     #[test]
@@ -1593,6 +2632,7 @@ mod tests {
         // With push-to-talk, only what is said with the key held is meant for anybody.
         *line.incoming.lock().unwrap() = AudioHandler::new();
         rig.core.transmission.mode = crate::transmission::Mode::PushToTalk;
+        rig.core.open.transmission = rig.core.transmission;
         assert!(!talk(&mut rig, &line, false));
         rig.core.ptt.store(true, Ordering::Release);
         assert!(talk(&mut rig, &line, false));
@@ -2037,10 +3077,10 @@ mod tests {
             core.surfaces.mix_audio(&mut [0.0; 960], |_, _, _| unwind());
         });
         assert!(rig.core.engine.is_none());
-        assert!(matches!(
-            *lock(&rig.shared.trouble),
-            Some(Trouble::Unavailable(_))
-        ));
+        let Some((Problem::NoOutput, text)) = rig.trouble() else {
+            panic!("nothing was said");
+        };
+        assert!(text.contains("You stay connected"), "{text}");
         assert!(lock(&line.incoming).get_queues().is_empty());
         assert!(lock(&line.talkers).is_empty());
         assert_eq!(rig.core.next_attempt, now + RETRY);
@@ -2071,7 +3111,8 @@ mod tests {
         for tick in 0..60_000 {
             rig.core.guarded(start + tick * TICK, |core, now| {
                 if now >= core.next_attempt {
-                    core.engine = Some(AudioEngine::without_devices(core.transmission).unwrap());
+                    let engine = AudioEngine::without_devices(core.transmission).unwrap();
+                    core.engine = Some(Box::new(engine));
                     core.opened_at = now;
                 }
                 if core.engine.is_some() {
@@ -2094,7 +3135,7 @@ mod tests {
 
         // A single one after a long call: the devices are back at once.
         let engine = AudioEngine::without_devices(rig.core.transmission).unwrap();
-        rig.core.engine = Some(engine);
+        rig.core.engine = Some(Box::new(engine));
         rig.core.paused = false;
         rig.core.opened_at = start;
         let now = start + CALM;

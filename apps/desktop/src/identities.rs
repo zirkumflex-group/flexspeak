@@ -13,24 +13,28 @@
 //! carry, has none, and errors don't repeat what they couldn't read.
 
 use crate::client;
-use crate::ts6_import::{Field, fields};
+use crate::ts6_import::{self, Field, fields};
 use anyhow::{Context, Result, bail};
 use base64::prelude::*;
 use sha1::Digest;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use tsclientlib::Identity;
 
 /// What Flexspeak's own identity is called where one is chosen.
 pub const OWN: &str = "Flexspeak's Own";
+/// Said when TeamSpeak's settings could be read and hold none.
+pub const NONE_THERE: &str = "TeamSpeak has no identity on this computer.";
 /// The most taken from one place, and the longest name kept.
 const MOST: usize = 64;
 const NAME_CHARS: usize = 40;
 /// An exported identity is a few hundred bytes; anything much larger is some other file.
 const EXPORT_BYTES: u64 = 64 * 1024;
 
+/// What TeamSpeak's bookmarks call one of its items by.
+const ITEM_ID: u64 = 2;
 /// The settings record holding an identity, and its fields.
 const RECORD: u64 = 17;
 const KEY: u64 = 1;
@@ -56,6 +60,8 @@ pub struct Kept {
 
 /// An identity read from TeamSpeak, not kept yet.
 pub struct Found {
+    /// TeamSpeak's own ID of it, which its bookmarks name; empty in an exported file.
+    item: String,
     name: String,
     /// TeamSpeak uses this one where no other is chosen.
     default: bool,
@@ -71,6 +77,8 @@ pub struct Imported {
     pub known: Vec<String>,
     /// The one TeamSpeak uses where no other is chosen, or the only one found.
     pub usual: Option<String>,
+    /// Our ids of all of these by TeamSpeak's, as its bookmarks name them.
+    pub items: BTreeMap<String, String>,
 }
 
 /// The identities on this computer, and where the interface is with them.
@@ -80,6 +88,8 @@ pub struct Identities {
     pub folder: Option<PathBuf>,
     /// The settings databases of the TeamSpeak found here, to import from.
     pub teamspeak: Vec<PathBuf>,
+    /// The ids of those brought over since the app started, by TeamSpeak's own.
+    pub items: BTreeMap<String, String>,
     /// By name, without Flexspeak's own.
     pub kept: Vec<Kept>,
     pub importing: bool,
@@ -110,6 +120,12 @@ impl Identities {
     pub fn load(&self, id: &str) -> Result<Identity> {
         let folder = self.folder.as_deref().context("No identities are kept")?;
         load(folder, id)
+    }
+
+    /// The identity one of TeamSpeak's bookmarks uses, by TeamSpeak's ID of it, if it was
+    /// brought over.
+    pub fn of_bookmark(&self, item: &str) -> Option<&String> {
+        self.items.get(item)
     }
 }
 
@@ -143,7 +159,7 @@ pub fn from_databases(databases: &[PathBuf]) -> Result<Vec<Found>> {
     let mut found = Vec::new();
     let mut problem = None;
     for path in databases {
-        match read_database(path) {
+        match read_database(path).context(ts6_import::UNREADABLE) {
             Ok(more) => found.extend(more),
             Err(error) => {
                 tracing::warn!(path = %path.display(), "TeamSpeak's identities can't be read: {error:#}");
@@ -158,13 +174,10 @@ pub fn from_databases(databases: &[PathBuf]) -> Result<Vec<Found>> {
 }
 
 fn read_database(path: &Path) -> Result<Vec<Found>> {
-    let db = rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .context("Cannot open TeamSpeak's settings")?;
-    // TeamSpeak may be running and writing.
-    db.busy_timeout(Duration::from_secs(1))?;
+    let db = ts6_import::open_settings(path)?;
+    if !ts6_import::has_table(&db, ts6_import::ITEMS)? {
+        return Ok(Vec::new());
+    }
     let mut items = db.prepare("select value from ProtobufItems where key <> 'Checksum'")?;
     let mut rows = items.query([])?;
     let mut found = Vec::new();
@@ -178,25 +191,53 @@ fn read_database(path: &Path) -> Result<Vec<Found>> {
     Ok(found)
 }
 
+/// The first of these fields with this number that holds bytes.
+fn bytes<'a>(fields: &[(u64, Field<'a>)], wanted: u64) -> Option<&'a [u8]> {
+    fields.iter().find_map(|(number, field)| match field {
+        Field::Bytes(value) if *number == wanted => Some(*value),
+        _ => None,
+    })
+}
+
+/// One of these fields as a line of text.
+fn words(fields: &[(u64, Field<'_>)], wanted: u64) -> Option<String> {
+    tidy(std::str::from_utf8(bytes(fields, wanted)?).ok()?)
+}
+
+/// Whether an identity's record says it is the one used where no other is chosen.
+fn is_default(record: &[(u64, Field<'_>)]) -> bool {
+    record
+        .iter()
+        .any(|(number, field)| *number == DEFAULT && matches!(field, Field::Number(1)))
+}
+
 /// The identity a settings record holds, if it is one and its key is whole.
 fn record(item: &[u8]) -> Option<Found> {
-    let bytes = |fields: &[(u64, Field<'_>)], wanted: u64| {
-        fields.iter().find_map(|(number, field)| match field {
-            Field::Bytes(value) if *number == wanted => Some(value.to_vec()),
-            _ => None,
-        })
-    };
-    let record = bytes(&fields(item)?, RECORD)?;
-    let record = fields(&record)?;
-    let identity = read_key(std::str::from_utf8(&bytes(&record, KEY)?).ok()?)?;
-    let name = |number| tidy(std::str::from_utf8(&bytes(&record, number)?).ok()?);
+    let item = fields(item)?;
+    let record = fields(bytes(&item, RECORD)?)?;
     Some(Found {
-        name: name(NAME).or_else(|| name(NICKNAME)).unwrap_or_default(),
-        default: record
-            .iter()
-            .any(|(number, field)| *number == DEFAULT && matches!(field, Field::Number(1))),
-        identity,
+        item: words(&item, ITEM_ID).unwrap_or_default(),
+        name: words(&record, NAME)
+            .or_else(|| words(&record, NICKNAME))
+            .unwrap_or_default(),
+        default: is_default(&record),
+        identity: read_key(std::str::from_utf8(bytes(&record, KEY)?).ok()?)?,
     })
+}
+
+/// TeamSpeak's ID of the identity it uses where no other is chosen, and the nickname kept with
+/// it, if this settings record is that one. Its key isn't looked at.
+pub fn usual(item: &[u8]) -> Option<(String, Option<String>)> {
+    let item = fields(item)?;
+    let record = fields(bytes(&item, RECORD)?)?;
+    is_default(&record).then_some(())?;
+    Some((words(&item, ITEM_ID)?, words(&record, NICKNAME)))
+}
+
+/// Those of these identities that TeamSpeak has under one of these IDs.
+pub fn with_items(mut found: Vec<Found>, items: &BTreeSet<String>) -> Vec<Found> {
+    found.retain(|found| items.contains(&found.item));
+    found
 }
 
 /// The identities in files TeamSpeak 3 exported (Tools > Identities > Export).
@@ -204,9 +245,9 @@ pub fn from_files(files: &[PathBuf]) -> Result<Vec<Found>> {
     let mut found = Vec::new();
     for path in files.iter().take(MOST) {
         let file = path.file_name().unwrap_or_default().to_string_lossy();
-        let size = fs::metadata(path).with_context(|| format!("Cannot read {file}"))?;
+        let size = fs::metadata(path).with_context(|| format!("Can't read {file}"))?;
         let exported = (size.len() <= EXPORT_BYTES)
-            .then(|| fs::read(path).with_context(|| format!("Cannot read {file}")))
+            .then(|| fs::read(path).with_context(|| format!("Can't read {file}")))
             .transpose()?
             .and_then(|text| exported(&String::from_utf8_lossy(&text)));
         match exported {
@@ -232,6 +273,7 @@ fn exported(text: &str) -> Option<Found> {
         })
     };
     Some(Found {
+        item: String::new(),
         name: value("id")
             .and_then(tidy)
             .or_else(|| value("nickname").and_then(tidy))
@@ -312,6 +354,9 @@ pub fn keep(folder: &Path, found: Vec<Found>) -> Result<Imported> {
         if found.default && imported.usual.is_none() {
             imported.usual = Some(id.clone());
         }
+        if !found.item.is_empty() {
+            imported.items.insert(found.item, id.clone());
+        }
         let path = file(folder, &id).context("An identity has no file name")?;
         let name = match read(&path) {
             Some((here, name)) => {
@@ -338,7 +383,7 @@ pub fn keep(folder: &Path, found: Vec<Found>) -> Result<Imported> {
 
 fn write(path: &Path, identity: &Identity, name: &str) -> Result<()> {
     let folder = path.parent().context("An identity has no folder")?;
-    fs::create_dir_all(folder).context("Cannot create the folder for identities")?;
+    fs::create_dir_all(folder).context("Can't create the folder for identities")?;
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
     let result = (|| -> std::io::Result<()> {
         let mut options = OpenOptions::new();
@@ -357,7 +402,7 @@ fn write(path: &Path, identity: &Identity, name: &str) -> Result<()> {
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
-    result.context("Cannot save an identity")
+    result.context("Can't save an identity")
 }
 
 /// The identities kept here, by name.
@@ -403,7 +448,7 @@ pub fn load(folder: &Path, wanted: &str) -> Result<Identity> {
 
 pub fn remove(folder: &Path, id: &str) -> Result<()> {
     let path = file(folder, id).context("There is no such identity")?;
-    fs::remove_file(path).context("Cannot remove the identity")
+    fs::remove_file(path).context("Can't remove the identity")
 }
 
 /// The names to choose from, each told apart: identities of the same name also get the start of
@@ -464,6 +509,7 @@ pub(crate) mod tests {
 
     pub fn found(name: &str, identity: Identity) -> Found {
         Found {
+            item: String::new(),
             name: name.into(),
             default: false,
             identity,
@@ -485,11 +531,16 @@ pub(crate) mod tests {
 
     /// A settings record; an empty name marks TeamSpeak's default here, which has a nickname.
     fn record_of(key: &str, name: &str, nickname: &str) -> Vec<u8> {
+        record_with("record-id", key, name, nickname, name.trim().is_empty())
+    }
+
+    /// A settings record with TeamSpeak's ID of it.
+    pub fn record_with(id: &str, key: &str, name: &str, nickname: &str, default: bool) -> Vec<u8> {
         let mut inner = field(KEY, key.as_bytes());
         inner.extend(field(NAME, name.as_bytes()));
         inner.extend(field(NICKNAME, nickname.as_bytes()));
-        inner.extend([(DEFAULT << 3) as u8, u8::from(name.trim().is_empty())]);
-        let mut item = field(2, b"record-id");
+        inner.extend([(DEFAULT << 3) as u8, u8::from(default)]);
+        let mut item = field(ITEM_ID, id.as_bytes());
         item.extend(field(RECORD, &inner));
         item
     }
@@ -565,6 +616,45 @@ pub(crate) mod tests {
         let again = load(&kept, &list[1].id).unwrap();
         assert_eq!(again.key().to_short(), one.key().to_short());
         assert_eq!(again.counter(), 7);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A bookmark names its identity by TeamSpeak's ID, which has to lead to ours, whether the
+    /// identity is new here, was here before or is in both programs' settings.
+    #[test]
+    fn teamspeaks_ids_lead_to_the_identities_kept() {
+        let root = folder("items");
+        let path = root.join("settings.db");
+        let (one, two) = (made(1, 7), made(2, 0));
+        database(
+            &path,
+            &[
+                record_with("usual-id", &scrambled(&one), "", "Sam", true),
+                record_with("clan-id", &scrambled(&two), "Clan", "Sam [NVR]", false),
+                record_with("again-id", &scrambled(&two), "Clan", "Sam [NVR]", false),
+                record_with("broken-id", "7Vabc", "Broken", "", false),
+            ],
+        );
+        let kept = root.join("kept");
+        keep(&kept, vec![found("Work", two.clone())]).unwrap();
+        for _ in 0..2 {
+            let found = from_databases(std::slice::from_ref(&path)).unwrap();
+            let items = keep(&kept, found).unwrap().items;
+            let is = |identity: &Identity| Some(id(identity));
+            assert_eq!(items.get("usual-id").cloned(), is(&one));
+            assert_eq!(items.get("clan-id").cloned(), is(&two));
+            assert_eq!(items.get("again-id").cloned(), is(&two));
+            assert_eq!(items.len(), 3, "a key that can't be read leads nowhere");
+        }
+        // The one used where no other is chosen, without its key.
+        let item = |id: &str, default| record_with(id, "secret", "", " Sam ", default);
+        assert_eq!(
+            usual(&item("usual-id", true)),
+            Some(("usual-id".into(), Some("Sam".into())))
+        );
+        assert_eq!(usual(&item("usual-id", false)), None);
+        assert_eq!(usual(&item("", true)), None);
+        assert_eq!(usual(&field(16, b"\x0a\x03abc")), None);
         let _ = fs::remove_dir_all(root);
     }
 

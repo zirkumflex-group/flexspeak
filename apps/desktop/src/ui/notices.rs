@@ -2,16 +2,18 @@
 //! the update card: a tinted badge, a title, a sentence or two, a close button, and at most one
 //! thing to do about it. They never cover the window or take the keyboard. A problem that is a
 //! state (a missing device, a shortcut another app holds) closes itself once it recovers, a
-//! one-off failure fades after a few seconds, and any card can be closed.
+//! one-off failure fades after a few seconds, and any card can be closed. Only someone who asks
+//! to watch your share stays until you answer.
 
 use rune::{Color, El, Icon, col, el, icon, row, text};
 use rune_kit::Kit;
 
-use super::icons;
 use super::theme::{Theme, radius, shadow, size, ty};
-use super::widgets::{Variant, button, icon_button};
+use super::widgets::{Variant, button, icon_button, pulse};
+use super::{icons, streams};
 use crate::alerts::{Incident, Severity, Source};
-use crate::{App, Message, SettingsPage};
+use crate::shortcuts::Binding;
+use crate::{App, Message, ServerSession, SettingsPage, ShareEnd};
 
 pub const WIDTH: f32 = 340.0;
 /// Cards past this many wait behind a count, so the stack can't fill the window.
@@ -32,20 +34,32 @@ pub fn over_settings() -> El {
         .overlay_target(OVER_SETTINGS)
 }
 
-/// Every notice, newest problems last, pinned under the title bar. While Settings is open it
-/// sits in the bottom corner instead, clear of Settings' own header.
+/// Every notice, newest problems last, pinned under the title bar, and under the strip about the
+/// connection while there is one. While Settings is open it sits in the bottom corner instead,
+/// clear of Settings' own header, and beside the close button of what you share where the window
+/// hasn't room for both.
 pub fn stack(s: &App, t: &Theme, k: &Kit) -> Option<El> {
+    let request = watch_request(s, t);
     let update = super::updates::notice(s, t, k);
     let message = super::chat::toast(s, t);
     let microphone = microphone_on(s, t).or_else(|| muted_talk(s, t));
     let caffeine = caffeine_low(s, t);
     let data = data_notice(s, t);
-    let visible = s.alerts.visible();
-    if update.is_none()
+    // One question at a time: two cards would hide what a small window has beside them.
+    let sync = sync_choice(s, t).filter(|_| data.is_none());
+    let ended: Vec<El> = (s.sessions.iter())
+        .filter_map(|session| ended_shares(s, t, session))
+        .collect();
+    let mut visible = s.alerts.visible();
+    visible.retain(|incident| !said_on_the_page(s, incident.source));
+    if request.is_none()
+        && update.is_none()
         && message.is_none()
         && microphone.is_none()
         && caffeine.is_none()
         && data.is_none()
+        && sync.is_none()
+        && ended.is_empty()
         && visible.is_empty()
     {
         return None;
@@ -55,11 +69,15 @@ pub fn stack(s: &App, t: &Theme, k: &Kit) -> Option<El> {
         .key("notices")
         .w(WIDTH)
         .gap(8.0)
+        // Somebody waits for an answer, and not for long.
+        .children(request)
         .children(update)
         .children(message)
         .children(microphone)
         .children(caffeine)
         .children(data)
+        .children(sync)
+        .children(ended)
         .children(
             visible
                 .iter()
@@ -78,10 +96,16 @@ pub fn stack(s: &App, t: &Theme, k: &Kit) -> Option<El> {
             .mr(4.0),
         );
     }
+    // Where the close button of the share dialog starts, in the window's middle.
+    let close = (s.window_size.0 + super::streams::SHARE_DIALOG) / 2.0 - 48.0;
+    let right = s.window_size.0 - 16.0;
     Some(if s.settings_page.is_some() {
         stack.pin(None, None, Some(16.0), Some(16.0))
+    } else if s.server().streaming.share_open && right - WIDTH < close + 48.0 {
+        stack.pin(None, Some(8.0), Some(s.window_size.0 - close), None)
     } else {
-        stack.pin(None, Some(size::HEADER + 10.0), Some(16.0), None)
+        let top = size::HEADER + super::home::strip_height(s) + 10.0;
+        stack.pin(None, Some(top), Some(16.0), None)
     })
 }
 
@@ -112,38 +136,159 @@ pub fn top(
     close_key: &str,
     close: Option<Message>,
 ) -> El {
-    row()
-        .w_full()
-        .gap(12.0)
-        .items_start()
-        .child(badge(glyph, tint))
+    heading(t, badge(glyph, tint), title, detail.into()).child(close_button(t, close_key, close))
+}
+
+/// Closes a card, in its top corner.
+pub fn close_button(t: &Theme, key: &str, close: Option<Message>) -> El {
+    icon_button(t, key, &icons::CLOSE, "Close", Variant::Ghost, close)
+        .mt(-4.0)
+        .mr(-6.0)
+}
+
+/// A card's top without a way to close it, led by `mark`, usually a badge. A title alone stands
+/// in the mark's middle.
+pub fn heading(
+    t: &Theme,
+    mark: El,
+    title: impl Into<String>,
+    detail: impl Into<Option<String>>,
+) -> El {
+    let detail = detail.into();
+    let line = row().w_full().gap(12.0);
+    let mut words = col().grow(1.0).min_w(0.0).gap(3.0);
+    let line = if detail.is_some() {
+        words = words.pt(1.0);
+        line.items_start()
+    } else {
+        line.center_y()
+    };
+    // A folder or an address can be one word that is longer than the card is wide.
+    let words = words
         .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .pt(1.0)
-                .child(
-                    text(title.into())
-                        .font(ty::BODY_STRONG)
-                        .color(t.text)
-                        .wrap()
-                        .w_full(),
-                )
-                .child(
-                    text(shorten(&detail.into()))
-                        .font(ty::SMALL)
-                        .color(t.muted)
-                        .wrap()
-                        .w_full()
-                        .selectable(true),
+            text(title.into())
+                .font(ty::BODY_STRONG)
+                .color(t.text)
+                .wrap()
+                .wrap_anywhere()
+                .w_full(),
+        )
+        .children(detail.map(|detail| {
+            text(shorten(&detail))
+                .font(ty::SMALL)
+                .color(t.muted)
+                .wrap()
+                .wrap_anywhere()
+                .w_full()
+                .selectable(true)
+        }));
+    line.child(mark).child(words)
+}
+
+/// A title with the server it is about, where that needs saying.
+fn on_server(s: &App, session: &ServerSession, title: String) -> String {
+    match s.server_to_name(session.id) {
+        Some(server) => format!("{server}: {title}"),
+        None => title,
+    }
+}
+
+/// Someone asks to watch a share of yours while the live bar, which has that, isn't in view: in
+/// full screen, over Settings, or with another server on screen. One at a time; it goes once you
+/// answer or they give up.
+fn watch_request(s: &App, t: &Theme) -> Option<El> {
+    let mut asking = (s.sessions.iter())
+        .filter(|session| !streams::live_bar_showing(s, session.id))
+        .flat_map(|session| {
+            let shares = session.streaming.sharing.shares.iter();
+            shares.flat_map(move |share| {
+                let requests = share.requests.iter();
+                requests.map(move |(viewer, name)| (session, share, *viewer, name))
+            })
+        });
+    let (session, share, viewer, name) = asking.next()?;
+    let mut notes = Vec::new();
+    // Which one, where there are several to ask for.
+    if session.streaming.sharing.shares.len() > 1 {
+        notes.push(streams::share_name(share));
+    }
+    notes.extend(streams::full_words(share));
+    match asking.count() {
+        0 => {}
+        1 => notes.push("1 more is asking".to_owned()),
+        more => notes.push(format!("{more} more are asking")),
+    }
+    let title = on_server(s, session, format!("{name} wants to watch"));
+    let key = format!("notice-watch-{}-{}-{viewer}", session.id.0, share.key);
+    let detail = (!notes.is_empty()).then(|| notes.join(" · "));
+    Some(
+        card(t, key, title.clone())
+            .child(heading(t, badge(&icons::EYE, t.accent), title, detail))
+            .child(streams::request_answers(t, session.id, share, viewer).self_end()),
+    )
+}
+
+/// What you shared on a server ended without you stopping it, and can go on where you are now.
+/// The card stays until you answer it or share something there.
+fn ended_shares(s: &App, t: &Theme, session: &ServerSession) -> Option<El> {
+    let ended = (session.ended_shares.as_ref()).filter(|_| session.connected)?;
+    let channel = session.state.current.as_ref()?;
+    let what = if ended.names.len() > 1 {
+        "shares"
+    } else {
+        "share"
+    };
+    let title = match ended.by {
+        ShareEnd::ChangedChannels => format!("Your {what} ended because you changed channels"),
+        ShareEnd::Moved => format!("Your {what} ended because you were moved"),
+        ShareEnd::Kicked => format!("Your {what} ended because you were kicked from the channel"),
+        ShareEnd::ByServer => format!("The server ended your {what}"),
+    };
+    let title = on_server(s, session, title);
+    let mut names: Vec<String> = Vec::new();
+    for name in &ended.names {
+        let twice = ended.names.iter().filter(|other| *other == name).count() > 1;
+        // Two of your screens read as "your screens".
+        let name = if twice && name.starts_with("your ") {
+            format!("{name}s")
+        } else {
+            name.clone()
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let id = session.id;
+    let key = |part: &str| format!("notice-ended{part}-{}", id.0);
+    Some(
+        card(t, key(""), title.clone())
+            .child(top(
+                t,
+                &icons::SCREEN_SHARE,
+                t.accent,
+                title,
+                format!(
+                    "Share {} again in {}?",
+                    crate::listed(&names),
+                    channel.title()
                 ),
-        )
-        .child(
-            icon_button(t, close_key, &icons::CLOSE, "Close", Variant::Ghost, close)
-                .mt(-4.0)
-                .mr(-6.0),
-        )
+                &key("-close"),
+                Some(Message::EndedShares(id, false)),
+            ))
+            .child(row().w_full().justify_end().child(button(
+                t,
+                &key("-again"),
+                if ended.asks() {
+                    "Share Again…"
+                } else {
+                    "Share Again"
+                },
+                Some(&icons::SCREEN_SHARE),
+                Variant::Primary,
+                Some(Message::EndedShares(id, true)),
+            ))),
+    )
 }
 
 /// Says that usage data and problem reports are on, before anything is counted or sent. It stays
@@ -170,20 +315,7 @@ fn data_notice(s: &App, t: &Theme) -> Option<El> {
             "Flexspeak sends crash and problem reports. You can turn this off in Settings.",
         ),
     };
-    let heading = row()
-        .w_full()
-        .gap(12.0)
-        .items_start()
-        .child(badge(&icons::ACTIVITY, t.accent))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .pt(1.0)
-                .child(text(title).font(ty::BODY_STRONG).color(t.text).wrap())
-                .child(text(about).font(ty::SMALL).color(t.muted).wrap().w_full()),
-        );
+    let heading = asking(t, &icons::ACTIVITY, title, about);
     let answer = |key, label, variant, message| button(t, key, label, None, variant, Some(message));
     Some(
         card(t, "notice-data", title).child(heading).child(
@@ -208,14 +340,70 @@ fn data_notice(s: &App, t: &Theme) -> Option<El> {
     )
 }
 
+/// The top of a card that stays until it is answered, so it has no close button.
+fn asking(t: &Theme, glyph: &'static Icon, title: &'static str, about: impl Into<String>) -> El {
+    row()
+        .w_full()
+        .gap(12.0)
+        .items_start()
+        .child(badge(glyph, t.accent))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .pt(1.0)
+                .child(text(title).font(ty::BODY_STRONG).color(t.text).wrap())
+                .child(
+                    text(about.into())
+                        .font(ty::SMALL)
+                        .color(t.muted)
+                        .wrap()
+                        .w_full(),
+                ),
+        )
+}
+
+/// The account has other settings than this computer, and nothing syncs until you say which to
+/// keep. Setup and the Account page ask it in place.
+fn sync_choice(s: &App, t: &Theme) -> Option<El> {
+    if s.onboarding.is_some() || s.settings_page == Some(SettingsPage::Account) {
+        return None;
+    }
+    let about = super::monster::sync_question(s)?;
+    let title = super::monster::SYNC_QUESTION;
+    let [account, computer] = super::monster::sync_answers(t);
+    Some(
+        card(t, "notice-sync", title)
+            .child(asking(t, &icons::USER, title, about))
+            .child(
+                row()
+                    .w_full()
+                    .gap(size::GAP)
+                    .justify_end()
+                    .flex_wrap()
+                    .child(computer)
+                    .child(account),
+            ),
+    )
+}
+
 /// The round mark a card starts with.
 fn badge(glyph: &'static Icon, tint: Color) -> El {
+    round(tint).child(icon(glyph, 16.0).color(tint).a11y_hidden())
+}
+
+/// The same mark while something is under way.
+pub fn busy_badge(t: &Theme) -> El {
+    round(t.accent).child(pulse(t.accent))
+}
+
+fn round(tint: Color) -> El {
     el().size(32.0, 32.0)
         .radius(16.0)
         .center()
         .fill(tint.alpha(0.14))
         .border(1.0, tint.alpha(0.28))
-        .child(icon(glyph, 16.0).color(tint).a11y_hidden())
         .a11y_hidden()
 }
 
@@ -365,18 +553,25 @@ pub fn glyph(source: Source) -> &'static Icon {
         Source::Connection | Source::Dropped => &icons::DISCONNECT,
         Source::Audio => &icons::HEADPHONE_OFF,
         Source::AudioFallback => &icons::HEADPHONES,
+        Source::Microphone => &icons::MIC_OFF,
+        Source::MicrophoneFallback => &icons::MIC,
         Source::Shortcuts => &icons::KEYBOARD,
+        Source::PushToTalk => &icons::MIC_OFF,
         Source::SettingsLoad | Source::SettingsSave => &icons::FILE_TEXT,
         Source::Flood => &icons::GAUGE,
         Source::StreamDiscovery
         | Source::StreamWatch
         | Source::StreamEnded
         | Source::StreamFrame
+        | Source::StreamStart
         | Source::StreamPublish
+        | Source::StreamViewer
         | Source::StreamResume
         | Source::StreamCapture => &icons::SCREEN_SHARE,
         Source::StreamAudio => &icons::VOLUME_OFF,
-        Source::Install => &icons::DOWNLOAD,
+        Source::Install | Source::Installed => &icons::DOWNLOAD,
+        Source::Link => &icons::LINK,
+        Source::Folder => &icons::FOLDER,
         _ => &icons::TRIANGLE_ALERT,
     }
 }
@@ -408,6 +603,24 @@ fn alert(s: &App, t: &Theme, incident: &Incident) -> El {
     card
 }
 
+/// Where the shortcuts a card is about are changed.
+fn shortcuts_page(s: &App) -> SettingsPage {
+    let whisper = |binding: &Binding| matches!(binding, Binding::Whisper(_));
+    if !s.taken_shortcuts.is_empty() && s.taken_shortcuts.iter().all(whisper) {
+        SettingsPage::Whisper
+    } else {
+        SettingsPage::Shortcuts
+    }
+}
+
+/// Whether the page that is open says this itself, with what to do about it: a settings file that
+/// can't be read, on Diagnostics.
+fn said_on_the_page(s: &App, source: Source) -> bool {
+    source == Source::SettingsLoad
+        && s.settings_page == Some(SettingsPage::Diagnostics)
+        && (s.settings_damaged.is_some() || s.settings_edit_problem.is_some())
+}
+
 /// The one thing a card can offer to do about its problem, if any.
 fn action(s: &App, incident: &Incident) -> Option<(&'static str, &'static Icon, Message)> {
     let settings = |label, page| {
@@ -437,12 +650,26 @@ fn action(s: &App, incident: &Incident) -> Option<(&'static str, &'static Icon, 
                 Message::Connect(index),
             ))
         }
+        Source::Install => (s.install_offer.is_some() && !s.installing).then_some((
+            "Try Again",
+            &icons::DOWNLOAD,
+            Message::Install,
+        )),
+        // As when it reopens by itself: the installed copy takes you back where you are.
+        Source::Installed => Some(("Quit", &icons::DISCONNECT, Message::Installed(Ok(())))),
         // Setup has no Settings window to open.
         _ if s.onboarding.is_some() => None,
-        Source::Audio | Source::AudioFallback => settings("Audio Settings", SettingsPage::Audio),
-        Source::Shortcuts => settings("Change Shortcut", SettingsPage::Shortcuts),
+        Source::Audio | Source::AudioFallback => settings("Choose Output", SettingsPage::Sound),
+        Source::Microphone | Source::MicrophoneFallback => {
+            settings("Choose Microphone", SettingsPage::Microphone)
+        }
+        Source::Shortcuts => settings("Change Shortcut", shortcuts_page(s)),
+        Source::PushToTalk if crate::shortcuts::supported() => {
+            settings("Choose Key", SettingsPage::Shortcuts)
+        }
+        Source::PushToTalk => settings("Microphone Settings", SettingsPage::Microphone),
         Source::SettingsLoad | Source::SettingsSave => {
-            settings("Open Settings", SettingsPage::General)
+            settings("Open Settings", SettingsPage::Diagnostics)
         }
         _ => None,
     }

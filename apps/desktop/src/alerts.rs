@@ -16,25 +16,40 @@ pub enum Source {
     Connection,
     /// A connection the server or the network ended.
     Dropped,
-    /// No microphone or playback device could be opened.
+    /// There is nothing to play through, so nobody is heard.
     Audio,
-    /// A device went away and another one stands in until it's back.
+    /// The headphones or speakers went away and others stand in until they're back.
     AudioFallback,
+    /// There is no microphone, so nobody hears you.
+    Microphone,
+    /// The microphone went away and another one stands in until it's back.
+    MicrophoneFallback,
     Worker,
     Join,
     Controls,
+    /// The server wouldn't have you under the name you chose.
+    Nickname,
+    /// The server wouldn't have you away.
+    Away,
     Subscription,
     Flood,
     SettingsLoad,
     SettingsSave,
     Shortcuts,
+    /// Push-to-talk is on, but no key could ever open the microphone.
+    PushToTalk,
     Trace,
     StreamDiscovery,
     StreamWatch,
     /// A stream you watched ended for a reason other than you or its publisher stopping it.
     StreamEnded,
     StreamFrame,
+    /// A share that never went live.
+    StreamStart,
+    /// A live share that ended for a reason other than you or the server stopping it.
     StreamPublish,
+    /// Someone who wanted to watch your share couldn't be let in. It goes on for the others.
+    StreamViewer,
     /// Something you shared before an update's restart isn't live again.
     StreamResume,
     /// Fast capture gave up during a share, which carries on with the standard capture.
@@ -50,8 +65,16 @@ pub enum Source {
     Moderate,
     Groups,
     Install,
-    /// The log folder couldn't be shown, or a diagnostics bundle couldn't be saved.
+    /// The installed copy is there, but nothing could open it in this one's place.
+    Installed,
+    /// A diagnostics bundle couldn't be saved.
     Diagnostics,
+    /// The system wouldn't open a link.
+    Link,
+    /// The file manager wouldn't show a folder.
+    Folder,
+    /// Windows' list of what starts at sign-in couldn't be changed.
+    Autostart,
 }
 
 /// How much a problem matters, which sets its colour.
@@ -74,6 +97,8 @@ impl Source {
                 | Self::Dropped
                 | Self::Join
                 | Self::Controls
+                | Self::Nickname
+                | Self::Away
                 | Self::Subscription
                 | Self::Flood
                 | Self::Poke
@@ -85,7 +110,9 @@ impl Source {
                 | Self::StreamWatch
                 | Self::StreamEnded
                 | Self::StreamFrame
+                | Self::StreamStart
                 | Self::StreamPublish
+                | Self::StreamViewer
                 | Self::StreamResume
                 | Self::StreamCapture
                 | Self::StreamAudio
@@ -100,22 +127,40 @@ impl Source {
                 | Self::Dropped
                 | Self::Audio
                 | Self::AudioFallback
+                | Self::Microphone
+                | Self::MicrophoneFallback
                 | Self::Flood
                 | Self::SettingsLoad
                 | Self::SettingsSave
                 | Self::Shortcuts
+                | Self::PushToTalk
+                | Self::StreamStart
                 | Self::StreamPublish
                 | Self::StreamResume
                 | Self::Install
+                | Self::Installed
         )
+    }
+
+    /// What a problem on this server is called: its card's heading, and a notification's title.
+    pub fn about(self, server: &str) -> String {
+        match self {
+            Self::Connection => format!("Couldn't connect to {server}"),
+            Self::Dropped => format!("Disconnected from {server}"),
+            source => format!("{server}: {}", source.title()),
+        }
     }
 
     pub fn severity(self) -> Severity {
         match self {
             Self::Connection | Self::Dropped | Self::Audio => Severity::Error,
-            Self::AudioFallback | Self::Flood | Self::StreamEnded | Self::StreamCapture => {
-                Severity::Notice
-            }
+            Self::AudioFallback
+            | Self::MicrophoneFallback
+            | Self::Flood
+            | Self::StreamEnded
+            | Self::StreamViewer
+            | Self::StreamCapture
+            | Self::Installed => Severity::Notice,
             _ => Severity::Warning,
         }
     }
@@ -124,38 +169,50 @@ impl Source {
         match self {
             Self::Connection => "Couldn't connect",
             Self::Dropped => "Disconnected",
-            Self::Audio => "No audio device",
-            Self::AudioFallback => "Audio device switched",
+            Self::Audio => "No sound",
+            Self::AudioFallback => "Output switched",
+            Self::Microphone => "No microphone",
+            Self::MicrophoneFallback => "Microphone switched",
             Self::Worker => "Command not delivered",
             Self::Join => "Couldn't join channel",
             Self::Controls => "Mute state not synced",
+            Self::Nickname => "Nickname not changed",
+            Self::Away => "Away not set",
             Self::Subscription => "Channel list incomplete",
             Self::Flood => "Server is slowing requests",
             Self::SettingsLoad => "Settings not loaded",
             Self::SettingsSave => "Settings not saved",
             Self::Shortcuts => "Shortcut unavailable",
+            Self::PushToTalk => "Nobody hears you",
             Self::Trace => "Trace not saved",
             Self::StreamDiscovery => "Couldn't list streams",
             Self::StreamWatch => "Couldn't watch stream",
             Self::StreamEnded => "Stream ended",
             Self::StreamFrame => "Video frame dropped",
+            Self::StreamStart => "Couldn't start sharing",
             Self::StreamPublish => "Screen sharing stopped",
+            Self::StreamViewer => "A viewer couldn't connect",
             Self::StreamResume => "Not shared again",
             Self::StreamCapture => "Sharing with standard capture",
-            Self::StreamAudio => "System audio not shared",
+            Self::StreamAudio => "Your PC's sound isn't shared",
             Self::Poke => "Poke not sent",
             Self::Chat => "Message not sent",
             Self::ChatHistory => "Chat history not saved",
             Self::Move => "Couldn't move",
             Self::Moderate => "Couldn't kick or ban",
             Self::Groups => "Groups not changed",
-            Self::Install => "Install failed",
+            Self::Install => "Couldn't install Flexspeak",
+            Self::Installed => "Flexspeak is installed",
             Self::Diagnostics => "Diagnostics not saved",
+            Self::Link => "Couldn't open link",
+            Self::Folder => "Couldn't open folder",
+            Self::Autostart => "Start with Windows not changed",
         }
     }
 }
 
-/// How long a one-off failure stays up, counted from its last report.
+/// How long a one-off failure stays up, counted from its last report, or from when the window
+/// is seen again if it came while nobody could read it.
 pub const PASSING: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone)]
@@ -177,11 +234,9 @@ pub struct Incident {
 impl Incident {
     /// The row's heading: the problem, and the server when that needs saying.
     pub fn heading(&self) -> String {
-        match (&self.server, self.source) {
-            (Some(server), Source::Connection) => format!("Couldn't connect to {server}"),
-            (Some(server), Source::Dropped) => format!("Disconnected from {server}"),
-            (Some(server), source) => format!("{server}: {}", source.title()),
-            (None, source) => source.title().to_owned(),
+        match &self.server {
+            Some(server) => self.source.about(server),
+            None => self.source.title().to_owned(),
         }
     }
 }
@@ -225,7 +280,26 @@ pub struct Alerts {
 
 impl Alerts {
     pub fn raise(&mut self, source: Source, detail: impl AsRef<str>) {
-        self.insert((Scope::App, source), None, None, detail);
+        self.insert((Scope::App, source), None, None, detail, None);
+    }
+    /// Raises a lasting problem afresh, unless its card says just this already, shown or closed.
+    pub fn raise_once(&mut self, source: Source, detail: &str) {
+        let known = self.incidents.get(&(Scope::App, source));
+        if known.is_none_or(|incident| incident.detail != detail) {
+            self.begin(source);
+            self.raise(source, detail);
+        }
+    }
+    /// Like `raise`, for a problem the system has words of its own for: both logs keep `cause`,
+    /// and the card shows only `shown`.
+    pub fn raise_caused(&mut self, source: Source, shown: &str, cause: Option<&str>) {
+        let Some(cause) = cause else {
+            return self.raise(source, shown);
+        };
+        let key = (Scope::App, source);
+        let logged = format!("{shown} ({cause})");
+        self.insert(key.clone(), None, None, shown, Some(&logged));
+        self.elaborate(&key, logged);
     }
     /// Raises an alert for one server, naming it when `server` is given.
     pub fn raise_in(
@@ -235,7 +309,19 @@ impl Alerts {
         source: Source,
         detail: impl AsRef<str>,
     ) {
-        self.insert((Scope::Session(scope), source), server, None, detail);
+        self.insert((Scope::Session(scope), source), server, None, detail, None);
+    }
+    /// Like `raise_in`, for a detail with words somebody typed: the log file gets `logged`.
+    pub fn raise_typed_in(
+        &mut self,
+        scope: u64,
+        server: Option<String>,
+        source: Source,
+        shown: &str,
+        logged: &str,
+    ) {
+        let key = (Scope::Session(scope), source);
+        self.insert(key, server, None, shown, Some(logged));
     }
     /// Raises an alert about a server whose connection has ended, which connecting to the same
     /// address again clears.
@@ -251,10 +337,12 @@ impl Alerts {
             server,
             Some(address.to_owned()),
             detail,
+            None,
         );
     }
     /// Like `raise_at`, but the card shows `shown` while the Error Log keeps `logged`, the
-    /// library's own words. Without `offer_again` the card has no Try Again or Reconnect.
+    /// library's own words, with it. The log file gets those alone, as `shown` can have words
+    /// somebody typed. Without `offer_again` the card has no Try Again or Reconnect.
     pub fn raise_refused_at(
         &mut self,
         address: &str,
@@ -270,20 +358,22 @@ impl Alerts {
             server,
             offer_again.then(|| address.to_owned()),
             shown,
+            Some(logged),
         );
-        if let Some(incident) = self.incidents.get_mut(&key) {
-            if !offer_again {
-                incident.address = None;
-            }
-            let id = incident.id;
-            if let Some(entry) = self
-                .history
-                .iter_mut()
-                .rev()
-                .find(|entry| entry.incident == id)
-            {
-                entry.detail = format!("{shown} ({logged})");
-            }
+        if !offer_again && let Some(incident) = self.incidents.get_mut(&key) {
+            incident.address = None;
+        }
+        self.elaborate(&key, format!("{shown} ({logged})"));
+    }
+
+    /// Has the Error Log say more about a problem than its card.
+    fn elaborate(&mut self, key: &Key, detail: String) {
+        let Some(id) = self.incidents.get(key).map(|incident| incident.id) else {
+            return;
+        };
+        let mut entries = self.history.iter_mut().rev();
+        if let Some(entry) = entries.find(|entry| entry.incident == id) {
+            entry.detail = detail;
         }
     }
 
@@ -293,6 +383,7 @@ impl Alerts {
         server: Option<String>,
         address: Option<String>,
         detail: impl AsRef<str>,
+        logged: Option<&str>,
     ) {
         let detail: String = detail.as_ref().chars().take(4096).collect();
         let source = key.1;
@@ -326,7 +417,8 @@ impl Alerts {
         let incident = &self.incidents[&key];
         // Every problem shown also goes to the log file, with the server it happened on.
         let level = incident.source.severity();
-        let (heading, detail) = (incident.heading(), &incident.detail);
+        let heading = incident.heading();
+        let detail = logged.unwrap_or(&incident.detail);
         let (source, address) = (incident.source, incident.address.as_deref().unwrap_or(""));
         let reports = incident.reports;
         match level {
@@ -412,6 +504,12 @@ impl Alerts {
         shown.sort_by_key(|incident| incident.id);
         shown
     }
+    /// Whether a card about this kind of problem is up.
+    pub fn shows(&self, source: Source) -> bool {
+        self.incidents
+            .values()
+            .any(|incident| incident.source == source && !incident.hidden)
+    }
     #[cfg(test)]
     pub fn current(&self) -> Option<&Incident> {
         self.visible().into_iter().next()
@@ -433,6 +531,14 @@ impl Alerts {
         self.incidents
             .retain(|_, incident| incident.until.is_none_or(|until| until > now));
         before != self.visible().len()
+    }
+    /// The window is seen again: one-off failures that waited for it get their full time.
+    pub fn seen_again(&mut self, now: Instant) {
+        for incident in self.incidents.values_mut() {
+            if let Some(until) = &mut incident.until {
+                *until = now + PASSING;
+            }
+        }
     }
     /// When the next one-off failure fades, so the window can wake for it.
     pub fn next_expiry(&self) -> Option<Instant> {
@@ -525,6 +631,25 @@ mod tests {
     }
 
     #[test]
+    fn a_problem_raised_once_is_shown_once_until_it_says_something_else() {
+        let mut alerts = Alerts::default();
+        let raise = |alerts: &mut Alerts, detail| alerts.raise_once(Source::Shortcuts, detail);
+        raise(&mut alerts, "F20 is taken");
+        raise(&mut alerts, "F20 is taken");
+        assert_eq!(alerts.current().unwrap().reports, 1);
+        let id = alerts.current().unwrap().id;
+        alerts.dismiss(id);
+        raise(&mut alerts, "F20 is taken");
+        assert!(alerts.current().is_none(), "closed by hand");
+        raise(&mut alerts, "F21 is taken");
+        let shown = alerts.current().unwrap();
+        assert_eq!((shown.detail.as_str(), shown.reports), ("F21 is taken", 1));
+        alerts.recover(Source::Shortcuts);
+        raise(&mut alerts, "F21 is taken");
+        assert!(alerts.current().is_some(), "it came back");
+    }
+
+    #[test]
     fn one_servers_recovery_does_not_clear_another_servers_alert() {
         let mut alerts = Alerts::default();
         alerts.raise_in(1, Some("Work".into()), Source::Flood, "Busy");
@@ -555,6 +680,11 @@ mod tests {
         alerts.expire(Instant::now() + PASSING * 2);
         alerts.raise_in(1, None, Source::Poke, "Later");
         assert_eq!(alerts.visible().len(), 2);
+        // One that came while the window was away stays its full time once it is back.
+        let back = Instant::now() + PASSING * 10;
+        alerts.seen_again(back);
+        assert!(!alerts.expire(back + PASSING - Duration::from_millis(1)));
+        assert!(alerts.expire(back + PASSING));
     }
 
     #[test]
@@ -574,13 +704,24 @@ mod tests {
         assert_eq!(log[1].reports, 2);
         assert!(log[1].resolved);
         let text = alerts.history_text();
-        assert!(text.contains("Audio device switched: Speakers stand in (\u{d7}2) [resolved]"));
+        assert!(text.contains("Output switched: Speakers stand in (\u{d7}2) [resolved]"));
         // Retrying doesn't count as resolved.
         alerts.raise(Source::Shortcuts, "Taken");
         alerts.begin(Source::Shortcuts);
         assert!(!alerts.history().next().unwrap().resolved);
         alerts.clear_history();
         assert_eq!(alerts.history().count(), 0);
+    }
+
+    #[test]
+    fn the_systems_own_words_are_in_the_log_and_not_on_the_card() {
+        let mut alerts = Alerts::default();
+        alerts.raise_caused(Source::Audio, "It can't be used.", Some("os error -5"));
+        assert_eq!(alerts.current().unwrap().detail, "It can't be used.");
+        let logged = |alerts: &Alerts| alerts.history().next().unwrap().detail.clone();
+        assert_eq!(logged(&alerts), "It can't be used. (os error -5)");
+        alerts.raise_caused(Source::Audio, "It isn't connected.", None);
+        assert_eq!(logged(&alerts), "It isn't connected.");
     }
 
     #[test]

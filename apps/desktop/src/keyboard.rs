@@ -10,7 +10,7 @@
 //! On macOS a hotkey is a position, so there the key's place on a US keyboard is the right name.
 //! X11 goes by the character a key types, which isn't translated yet.
 
-use global_hotkey::hotkey::Code;
+use global_hotkey::hotkey::{Code, HotKey};
 
 /// The keys whose code the layout decides, in rows of consecutive scan codes, by what they are
 /// on a US keyboard. The last four are the extra keys of European, Japanese and Brazilian ones.
@@ -121,9 +121,31 @@ pub fn name(key: Code) -> String {
     short.unwrap_or(&name).to_owned()
 }
 
+/// What Shift, Ctrl and Alt are called where the left one and the right one are told apart.
+pub fn modifier(key: Code) -> Option<&'static str> {
+    Some(match key {
+        Code::ShiftLeft => "Left Shift",
+        Code::ShiftRight => "Right Shift",
+        Code::ControlLeft => "Left Ctrl",
+        Code::ControlRight => "Right Ctrl",
+        Code::AltLeft => "Left Alt",
+        Code::AltRight => "Right Alt",
+        _ => return None,
+    })
+}
+
+/// The same for a shortcut that is one of them by itself.
+fn lone_modifier(shortcut: &str) -> Option<&'static str> {
+    let key = shortcut.trim().parse::<HotKey>().ok()?;
+    modifier(key.key).filter(|_| key.mods.is_empty())
+}
+
 /// A saved shortcut as people read it: `Ctrl+#` for `Ctrl+Slash` on a German keyboard.
 pub fn label(shortcut: &str) -> String {
     let shortcut = shortcut.trim();
+    if let Some(name) = lone_modifier(shortcut) {
+        return name.to_owned();
+    }
     #[cfg(windows)]
     if let Some(label) = windows::label(shortcut, windows::typed) {
         return label;
@@ -134,7 +156,7 @@ pub fn label(shortcut: &str) -> String {
 /// The same within a sentence, where a lone character would be lost: “,” rather than a comma.
 pub fn in_words(shortcut: &str) -> String {
     let label = label(shortcut);
-    if label == shortcut.trim() {
+    if label == shortcut.trim() || lone_modifier(shortcut).is_some() {
         label
     } else {
         format!("“{label}”")
@@ -256,6 +278,14 @@ mod tests {
         }
         assert_eq!(label(" F8 "), "F8");
         assert_eq!(in_words(" Ctrl+F8 "), "Ctrl+F8");
+    }
+
+    #[test]
+    fn a_modifier_by_itself_says_which_side_it_is_on() {
+        assert_eq!(label("ControlLeft"), "Left Ctrl");
+        assert_eq!(label("AltRight"), "Right Alt");
+        assert_eq!(in_words(" ShiftRight "), "Right Shift", "no quotes needed");
+        assert_eq!(label("Ctrl+M"), "Ctrl+M");
     }
 
     #[cfg(windows)]

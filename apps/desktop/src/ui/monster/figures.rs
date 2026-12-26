@@ -21,7 +21,7 @@ pub type ByDay<'a> = BTreeMap<NaiveDate, Vec<&'a Can>>;
 /// How many days the row of small cans goes back.
 const FORTNIGHT: i64 = 14;
 /// The least room the four figures need side by side; in less they pair up.
-const ACROSS: f32 = 760.0;
+pub const ACROSS: f32 = 760.0;
 /// The height the large figures share, so that they stand on one line.
 const LINE: f32 = 70.0;
 /// A figure that isn't known.
@@ -97,7 +97,6 @@ pub fn figures(
         .map(|(_, cans)| cans.len())
         .sum();
     let pace = match (board.total, week) {
-        (0, _) if mine => "Add one and it starts counting".to_owned(),
         (0, _) => "None yet".to_owned(),
         (_, 0) => "None in the last 7 days".to_owned(),
         (_, n) => format!("{n} in the last 7 days"),
@@ -169,7 +168,12 @@ pub fn figures(
                 .h(NOTE)
                 .gap(10.0)
                 .center_y()
-                .child(share_bar(t, run as f32 / best as f32, t.accent).w(96.0))
+                .child(
+                    share_bar(t, run as f32 / best as f32, t.accent)
+                        .w(96.0)
+                        .shrink()
+                        .min_w(48.0),
+                )
                 .child(
                     text(match to_beat {
                         0 if mine => "You're on it now".to_owned(),
@@ -195,15 +199,24 @@ pub fn figures(
             t,
             format!("Drunk, with {} of caffeine", grams(board.caffeine_g)),
         ))
-        .children(comparison(s, t, board.total, today));
+        .children(comparison(s, t, board.total, today, column(room)));
 
     side_by_side([total, current, longest_block, consumed], room)
+}
+
+/// The room between two blocks.
+const APART: f32 = 28.0;
+
+/// How wide one of the blocks is.
+fn column(room: f32) -> f32 {
+    let across = if room >= ACROSS { 4.0 } else { 2.0 };
+    (room - APART * (across - 1.0)) / across
 }
 
 /// The four blocks in one row, or in two where `room` is short.
 fn side_by_side(blocks: [El; 4], room: f32) -> El {
     let row_of = |blocks: Vec<El>| {
-        row().w_full().gap(28.0).items_start().children(
+        row().w_full().gap(APART).items_start().children(
             blocks
                 .into_iter()
                 .map(|block| block.w(0.0).grow(1.0).min_w(0.0)),
@@ -340,23 +353,33 @@ pub fn what(cans: &[&Can]) -> String {
         .join(", ")
 }
 
-/// What the cans add up to in something else. Pressing it shows the next comparison, and each
-/// day starts with another one.
-fn comparison(s: &App, t: &Theme, total: u32, today: NaiveDate) -> Option<El> {
+/// What the cans add up to in something else, in a block `width` points wide. Pressing it shows
+/// the next comparison, and each day starts with another one.
+fn comparison(s: &App, t: &Theme, total: u32, today: NaiveDate, width: f32) -> Option<El> {
+    /// The icon beside the words, and a letter of them at least.
+    const ICON: f32 = 11.0;
+    const LETTER: f32 = 6.2;
     let lines = facts::adds_up_to(total);
     let at =
         (today.num_days_from_ce() as usize + s.ui.monster.comparison).checked_rem(lines.len())?;
-    let line = lines[at].clone();
+    // Each has the room the longest takes, so that the next one moves nothing. A second line
+    // hangs into the gap under the figures: how many cans there are moves nothing either.
+    let letters = lines.iter().map(|one| one.line.chars().count()).max()?;
+    let second = letters as f32 * LETTER > width - ICON - 12.0;
+    let hangs = if second { 14.0 } else { 0.0 };
+    let facts::Comparison { line, full } = lines[at].clone();
     Some(
         row()
             .key("figure-comparison")
             .role("button")
-            .label(format!("{line}. Show another comparison"))
-            .h(NOTE)
+            .label(format!("{full}. Show another comparison"))
+            .help(full)
+            .h(NOTE + hangs)
+            .mb(-hangs)
             .ml(-6.0)
             .px(6.0)
             .gap(6.0)
-            .center_y()
+            .items_start()
             .radius(radius::CONTROL)
             .focusable(true)
             .cursor(Cursor::Pointer)
@@ -369,14 +392,18 @@ fn comparison(s: &App, t: &Theme, total: u32, today: NaiveDate) -> Option<El> {
                     .key(format!("figure-comparison-{at}"))
                     .font(ty::SMALL)
                     .color(t.faint)
-                    .truncate()
+                    .shrink()
+                    .min_w(0.0)
+                    .pt(3.0)
+                    .wrap()
+                    .max_lines(if second { 2 } else { 1 })
                     .transition(Transition::roll(Edge::Bottom))
                     .motion(motion::SETTLE),
             )
             .child(
-                icon(&icons::REFRESH, 11.0)
-                    .color(t.faint)
-                    .shrink()
+                el().h(NOTE)
+                    .center_y()
+                    .child(icon(&icons::REFRESH, ICON).color(t.faint))
                     .a11y_hidden(),
             ),
     )

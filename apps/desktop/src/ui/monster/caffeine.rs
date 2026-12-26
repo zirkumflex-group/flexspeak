@@ -109,9 +109,9 @@ pub fn panel(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, w: f32) -> El {
                 "monster-caffeine-options-toggle",
                 &icons::SETTINGS,
                 if open {
-                    "Hide Caffeine Options"
+                    "Hide caffeine options"
                 } else {
-                    "Caffeine Options"
+                    "Caffeine options"
                 },
                 if open {
                     Variant::Active
@@ -954,6 +954,7 @@ fn options(s: &App, t: &Theme, k: &Kit) -> El {
                 },
             ),
         ))
+        .children(s.monster.online().then(|| tell_channel(s, t, k)))
         .child(el().h(1.0).w_full().px(size::CARD_PAD).child(divider(t)))
         .child(form_row(
             t,
@@ -963,6 +964,30 @@ fn options(s: &App, t: &Theme, k: &Kit) -> El {
         ))
         .child(el().h(1.0).w_full().px(size::CARD_PAD).child(divider(t)))
         .child(form_row(t, "Use my weight", Some(&weighing), weigh))
+}
+
+/// Whether the cards you open are told in your channel, which only happens with an identity
+/// linked.
+fn tell_channel(s: &App, t: &Theme, k: &Kit) -> El {
+    const LABEL: &str = "Tell my channel about new cards";
+    let linked = (s.monster.me.as_ref()).is_some_and(|me| !me.identities.is_empty());
+    let on = s.announce_cards;
+    col()
+        .w_full()
+        .child(el().h(1.0).w_full().px(size::CARD_PAD).child(divider(t)))
+        .child(form_row(
+            t,
+            LABEL,
+            (!linked).then_some("Works once you link an identity in Settings."),
+            Switch::new(on)
+                .label(LABEL)
+                .hide_label()
+                .on_toggle_tx(move |s: &mut App, tx| {
+                    super::super::dispatch(s, tx, Message::AnnounceCards(!on));
+                })
+                .build(k)
+                .key("monster-announce-cards"),
+        ))
 }
 
 #[cfg(test)]

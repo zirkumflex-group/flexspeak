@@ -8,7 +8,7 @@
 //! The oldest go when the folder passes `KEEP_BYTES` or a file passes `KEEP_DAYS`.
 //!
 //! Normally only Flexspeak's own information and every crate's warnings are written. Debug
-//! logging (Settings > Error Log) adds Flexspeak's debug events, what you click and choose, and
+//! logging (Settings > Diagnostics) adds Flexspeak's debug events, what you click and choose, and
 //! the voice and streaming libraries' information, until it is turned off again. `RUST_LOG`
 //! overrides both when set.
 //!

@@ -426,7 +426,7 @@ impl Layout<'_> {
     fn room(&mut self, place: usize, step: usize) {
         let channel = &self.channels[place];
         let people = !channel.members.is_empty() && !self.set.folded.contains(&channel.id);
-        let look = if self.here(place) {
+        let look = if self.stays(place) {
             Look::Room
         } else {
             Look::Quiet
@@ -996,7 +996,7 @@ mod tests {
             let tree = tree(&state.channels, Some(899), set, true, standing);
             let lines = read(&state, &tree);
             let police = section(&lines, first);
-            assert!(police.contains(&"Leitstelle - Altis".to_owned()));
+            assert!(police.contains(&"Leitstelle - Altis!".to_owned()));
             assert!(police.contains(&"Ausbildung I!".to_owned()));
             assert!(!lines.contains(&"Alpha!".to_owned()));
         }

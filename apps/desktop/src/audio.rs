@@ -176,7 +176,10 @@ impl Reference {
                     .expect("Only the worker consumes reference audio");
                 anyhow::ensure!(
                     sample.at.is_some(),
-                    "Echo cancellation cannot read playback timing. Disable it or choose another playback device."
+                    Advice(
+                        "Echo cancellation doesn't work with this output. Turn it off or choose \
+                         another one."
+                    )
                 );
                 if i == 0 {
                     at = sample.at;
@@ -275,7 +278,7 @@ pub fn find_choice<'a>(
 
 /// A saved choice among the devices there now: by id, else by name. One that isn't plugged in
 /// stays chosen, so a session can start while the audio hub stands in for it until it's back;
-/// `unnamed` names it when it was saved without a name. With nothing saved, the default.
+/// `unnamed` names it when it was saved without a name. With nothing saved, `default`.
 pub fn restore_choice(
     devices: &[DeviceChoice],
     id: Option<&str>,
@@ -321,9 +324,12 @@ fn locate(selected: &DeviceChoice, input: bool) -> Result<Option<Device>> {
     Ok(found.map(|index| devices.into_iter().nth(index).expect("found in the list")))
 }
 
-/// The chosen device while it's plugged in, else the system's default, else `None`.
-pub(crate) fn stand_in(selected: &DeviceChoice, input: bool) -> Option<DeviceChoice> {
-    if locate(selected, input).ok()?.is_some() {
+/// The device a choice means now: the chosen one while it's plugged in, else the system's
+/// default, which is also what choosing none means. `None` with nothing connected.
+pub(crate) fn stand_in(selected: Option<&DeviceChoice>, input: bool) -> Option<DeviceChoice> {
+    if let Some(selected) = selected
+        && locate(selected, input).ok()?.is_some()
+    {
         return Some(selected.clone());
     }
     let host = cpal::default_host();
@@ -335,13 +341,37 @@ pub(crate) fn stand_in(selected: &DeviceChoice, input: bool) -> Option<DeviceCho
     default.and_then(|d| choice(&d).ok())
 }
 
-pub(crate) fn find_device(selected: &DeviceChoice, input: bool) -> Result<Device> {
-    locate(selected, input)?.with_context(|| {
-        format!(
-            "Device '{}' is no longer available. Refresh devices and reconnect.",
-            selected.name
-        )
+/// An error in plain words that say what to do about it, for the window. The system's own words
+/// are for the log.
+#[derive(Debug)]
+pub struct Advice(pub &'static str);
+
+impl fmt::Display for Advice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Advice {}
+
+/// What to do about an error, where it says so.
+pub fn advice(error: &anyhow::Error) -> Option<&'static str> {
+    error.downcast_ref::<Advice>().map(|advice| advice.0)
+}
+
+/// Whether the system keeps the device from Flexspeak, as Windows' privacy settings can.
+pub fn denied(error: &anyhow::Error) -> bool {
+    /// `E_ACCESSDENIED`, which CPAL has no kind for.
+    const ACCESS_DENIED: &str = "(os error -2147024891)";
+    error.downcast_ref::<cpal::Error>().is_some_and(|error| {
+        error.kind() == cpal::ErrorKind::PermissionDenied
+            || cfg!(windows) && error.to_string().contains(ACCESS_DENIED)
     })
+}
+
+pub(crate) fn find_device(selected: &DeviceChoice, input: bool) -> Result<Device> {
+    locate(selected, input)?
+        .with_context(|| format!("Device '{}' is no longer available", selected.name))
 }
 
 fn config(device: &Device, input: bool) -> Result<SupportedStreamConfig> {
@@ -432,10 +462,13 @@ impl RateConverter {
 /// The audio devices and everything that works on their samples. One opens at a time: the
 /// hub's, shared by every server, or the local microphone test's.
 pub struct AudioEngine {
-    _streams: Option<(Stream, Stream)>,
+    /// The microphone's, if there is one, and the playback's.
+    _streams: Option<(Option<Stream>, Stream)>,
     capture: Arc<Capture>,
     playback: Arc<ArrayQueue<[f32; 2]>>,
+    /// What stopped the playback, and what stopped the microphone.
     errors: Arc<ArrayQueue<String>>,
+    microphone_errors: Arc<ArrayQueue<String>>,
     processor: Processor,
     voice_gate: crate::transmission::VoiceGate,
     packet_boundary: crate::transmission::PacketBoundary,
@@ -472,30 +505,43 @@ pub struct AudioEngine {
     /// Listens for you talking while nothing is sent, while the window wants to know.
     muted_talk: Option<crate::transmission::MutedTalk>,
     talked: bool,
+    /// Whether the voice's level is measured, sent or not, and the loudest since it was read.
+    measuring: bool,
+    voice_level: Option<f64>,
 }
 
 impl AudioEngine {
+    /// Opens the devices and starts them, the microphone first. Without one it only plays.
     pub fn open(
-        input: &DeviceChoice,
+        input: Option<&DeviceChoice>,
         output: &DeviceChoice,
         volume: Arc<PlaybackVolume>,
         processing: audio_processing::Settings,
         transmission: crate::transmission::Settings,
     ) -> Result<Self> {
         let voice_gate = crate::transmission::VoiceGate::new(transmission)?;
-        let input_device = find_device(input, true)?;
+        let microphone = input
+            .map(|input| {
+                let device = find_device(input, true)?;
+                let config = config(&device, true).context("No usable microphone configuration")?;
+                anyhow::Ok((device, config))
+            })
+            .transpose()?;
         let output_device = find_device(output, false)?;
-        let input_config =
-            config(&input_device, true).context("No usable microphone configuration")?;
         let output_config =
             config(&output_device, false).context("No usable playback configuration")?;
-        let gain_db = audio_processing::GAINS.start(&input.id);
+        // With no voice there is nothing to work on.
+        let processing = input.map_or_else(Default::default, |_| processing);
+        let id = input.map_or("", |input| input.id.as_str());
+        let gain_db = audio_processing::GAINS.start(id);
         let processor = Processor::starting_at(processing, gain_db)?;
+        let input_config = microphone.as_ref().map(|(_, config)| config);
+        let input_rate = input_config.map_or(RATE as u32, SupportedStreamConfig::sample_rate);
         tracing::info!(
-            input = input.name.as_str(),
-            input_rate = input_config.sample_rate(),
-            input_channels = input_config.channels(),
-            input_format = ?input_config.sample_format(),
+            input = input.map(|input| input.name.as_str()),
+            input_rate,
+            input_channels = input_config.map(SupportedStreamConfig::channels),
+            input_format = ?input_config.map(SupportedStreamConfig::sample_format),
             output = output.name.as_str(),
             output_rate = output_config.sample_rate(),
             output_channels = output_config.channels(),
@@ -507,7 +553,7 @@ impl AudioEngine {
         );
         let discontinuity = Arc::new(Discontinuity::default());
         let capture = Arc::new(Capture {
-            samples: ArrayQueue::new(input_config.sample_rate() as usize / 4),
+            samples: ArrayQueue::new(input_rate as usize / 4),
             generation: AtomicU64::new(0),
             level: AtomicU32::new(0.0_f32.to_bits()),
             sending: AtomicBool::new(false),
@@ -519,27 +565,33 @@ impl AudioEngine {
             .transpose()?;
         let playback = Arc::new(ArrayQueue::new(output_config.sample_rate() as usize / 4));
         let errors = Arc::new(ArrayQueue::new(4));
+        let microphone_errors = Arc::new(ArrayQueue::new(4));
 
-        macro_rules! input_stream {
-            ($t:ty) => {
-                make_input::<$t>(
-                    &input_device,
-                    &input_config,
-                    capture.clone(),
-                    errors.clone(),
-                    processing.echo_cancellation,
-                )
-            };
-        }
-        let input_stream = match input_config.sample_format() {
-            SampleFormat::F32 => input_stream!(f32),
-            SampleFormat::I16 => input_stream!(i16),
-            SampleFormat::U16 => input_stream!(u16),
-            SampleFormat::I32 => input_stream!(i32),
-            SampleFormat::F64 => input_stream!(f64),
-            format => bail!("Unsupported microphone sample format: {format}"),
-        }
-        .context("Cannot open microphone. Check microphone permission and device availability.")?;
+        let input_stream = microphone
+            .as_ref()
+            .map(|(device, config)| {
+                macro_rules! input_stream {
+                    ($t:ty) => {
+                        make_input::<$t>(
+                            device,
+                            config,
+                            capture.clone(),
+                            microphone_errors.clone(),
+                            processing.echo_cancellation,
+                        )
+                    };
+                }
+                match config.sample_format() {
+                    SampleFormat::F32 => input_stream!(f32),
+                    SampleFormat::I16 => input_stream!(i16),
+                    SampleFormat::U16 => input_stream!(u16),
+                    SampleFormat::I32 => input_stream!(i32),
+                    SampleFormat::F64 => input_stream!(f64),
+                    format => bail!("Unsupported microphone sample format: {format}"),
+                }
+                .context("Cannot open microphone")
+            })
+            .transpose()?;
         macro_rules! output_stream {
             ($t:ty) => {
                 make_output::<$t>(
@@ -565,33 +617,34 @@ impl AudioEngine {
             format => bail!("Unsupported playback sample format: {format}"),
         }
         .context("Cannot open playback device")?;
-        let input_rate = RateConverter::new(
-            input_config.sample_rate(),
-            RATE as u32,
-            1,
-            input_config.sample_rate() as usize / 100,
-        )?;
+        let input_converter =
+            RateConverter::new(input_rate, RATE as u32, 1, input_rate as usize / 100)?;
         let output_rate = RateConverter::new(RATE as u32, output_config.sample_rate(), 2, BLOCK)?;
         let description = format!(
-            "Input {} Hz / {} ch · Output {} Hz / {} ch · Opus 48 kHz",
-            input_config.sample_rate(),
-            input_config.channels(),
+            "Input {} · Output {} Hz / {} ch · Opus 48 kHz",
+            input_config.map_or_else(
+                || "none".to_owned(),
+                |config| format!("{} Hz / {} ch", config.sample_rate(), config.channels())
+            ),
             output_config.sample_rate(),
             output_config.channels()
         );
         output_stream.play()?;
-        input_stream.play()?;
+        if let Some(input_stream) = &input_stream {
+            input_stream.play().context("Cannot start microphone")?;
+        }
         Self::assemble(
-            input.id.clone(),
+            id.to_owned(),
             Some((input_stream, output_stream)),
             capture,
             playback,
             errors,
+            microphone_errors,
             processor,
             voice_gate,
             reference,
-            input_config.sample_rate(),
             input_rate,
+            input_converter,
             output_rate,
             playback_target(output_config.sample_rate(), cfg!(target_os = "ios")),
             description,
@@ -615,6 +668,7 @@ impl AudioEngine {
             }),
             Arc::new(ArrayQueue::new(RATE / 4)),
             Arc::new(ArrayQueue::new(4)),
+            Arc::new(ArrayQueue::new(4)),
             Processor::new(audio_processing::Settings::default())?,
             crate::transmission::VoiceGate::new(transmission)?,
             None,
@@ -629,10 +683,11 @@ impl AudioEngine {
     #[allow(clippy::too_many_arguments)]
     fn assemble(
         microphone: String,
-        streams: Option<(Stream, Stream)>,
+        streams: Option<(Option<Stream>, Stream)>,
         capture: Arc<Capture>,
         playback: Arc<ArrayQueue<[f32; 2]>>,
         errors: Arc<ArrayQueue<String>>,
+        microphone_errors: Arc<ArrayQueue<String>>,
         processor: Processor,
         voice_gate: crate::transmission::VoiceGate,
         reference: Option<Reference>,
@@ -651,6 +706,7 @@ impl AudioEngine {
             capture,
             playback,
             errors,
+            microphone_errors,
             processor,
             voice_gate,
             packet_boundary: crate::transmission::PacketBoundary::default(),
@@ -678,6 +734,8 @@ impl AudioEngine {
             levels: Default::default(),
             muted_talk: None,
             talked: false,
+            measuring: false,
+            voice_level: None,
         })
     }
 
@@ -699,10 +757,27 @@ impl AudioEngine {
                     .level
                     .store(0.0_f32.to_bits(), Ordering::Relaxed);
             }
-            self.processor.set_output_muted(!enabled)?;
+            self.processor
+                .set_output_muted(!enabled && !self.measuring)?;
             self.reset_sending()?;
         }
         Ok(())
+    }
+
+    /// Whether to measure the voice as the gate gets it, also while nothing is sent.
+    pub fn measure_voice(&mut self, on: bool) -> Result<()> {
+        if self.measuring != on {
+            self.measuring = on;
+            self.voice_level = None;
+            // What isn't used isn't cleaned of noise, which would then be measured with it.
+            self.processor.set_output_muted(!self.sending && !on)?;
+        }
+        Ok(())
+    }
+
+    /// The loudest the voice was since this was last asked, in dBFS, while it is measured.
+    pub fn voice_level(&mut self) -> Option<f64> {
+        self.voice_level.take()
     }
 
     /// Ends the utterance and drops what was on its way to the encoder.
@@ -756,6 +831,21 @@ impl AudioEngine {
     /// Drops every notification sound, playing or waiting.
     pub fn hush(&mut self) {
         self.chimes = Chimes::default();
+    }
+
+    /// Takes over the sounds `before` has under way, in whose place this goes on.
+    pub fn follow_on(&mut self, before: &mut Self) {
+        self.chimes = std::mem::take(&mut before.chimes);
+    }
+
+    /// Why the microphone stopped, once, if it has. What is heard plays on without it.
+    pub fn microphone_lost(&mut self) -> Option<String> {
+        let error = self.microphone_errors.pop()?;
+        // Nothing reads it any more, and the meters would show its last loudness for good.
+        self.capture
+            .level
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        Some(error)
     }
 
     /// The gaps to log now: the first at once, later ones at most a line a second, so a run of
@@ -904,11 +994,18 @@ impl AudioEngine {
                 self.levels.echo_energy.add(echo.energy);
             }
         }
-        if !self.sending {
+        if !self.sending && !self.measuring {
             // Processed and dropped: nothing is sent while muted.
             self.pcm.clear();
         }
         while let Some((frame, speech)) = self.pcm.frame::<FRAME>() {
+            if self.measuring {
+                let level = crate::transmission::level(&frame);
+                self.voice_level = Some(self.voice_level.map_or(level, |before| before.max(level)));
+            }
+            if !self.sending {
+                continue;
+            }
             self.voice_gate.process(frame, speech)?;
             self.last_frame = Some(Instant::now());
             while let Some(frame) = self.voice_gate.pop() {
@@ -997,6 +1094,16 @@ impl AudioEngine {
 
     pub fn drain_playback(&self) -> Vec<[f32; 2]> {
         std::iter::from_fn(|| self.playback.pop()).collect()
+    }
+
+    /// What a device's callback does when the device goes.
+    pub fn fail(&self, input: bool) {
+        let errors = if input {
+            &self.microphone_errors
+        } else {
+            &self.errors
+        };
+        let _ = errors.push("Device gone (os error -2004287484)".into());
     }
 }
 
@@ -1264,6 +1371,7 @@ pub enum Cue {
     FriendLeft,
     BlockedJoined,
     BlockedLeft,
+    StillMuted,
 }
 
 /// Sine notes, each with a quick attack and a soft decay.
@@ -1331,6 +1439,8 @@ pub fn cue_samples(cue: Cue) -> Vec<f32> {
         Cue::FriendLeft => tones(&[(1568.0, step), (987.8, step), (784.0, step)], 0.15),
         Cue::BlockedJoined => tones(&[(233.1, step), (207.7, step)], 0.24),
         Cue::BlockedLeft => tones(&[(207.7, step), (233.1, step)], 0.24),
+        // F5 and E5, close together and quick: a nudge, where muting is a fifth down.
+        Cue::StillMuted => tones(&[(698.5, step * 3 / 4), (659.3, step * 3 / 4)], 0.13),
     }
 }
 
@@ -1646,18 +1756,18 @@ where
 
 /// Plays one sound on the output with no server connected, for hearing it in Settings. The
 /// device opens on a thread of its own, so the window never waits, and closes once it's over.
-pub fn play_alone(output: DeviceChoice, samples: Vec<f32>, volume: Arc<PlaybackVolume>) {
+pub fn play_alone(output: Option<DeviceChoice>, samples: Vec<f32>, volume: Arc<PlaybackVolume>) {
     let _ = std::thread::Builder::new()
         .name("sound-preview".into())
         .spawn(move || {
-            if let Err(error) = play_alone_now(&output, &samples, volume) {
+            if let Err(error) = play_alone_now(output.as_ref(), &samples, volume) {
                 tracing::warn!(%error, "Sound preview failed");
             }
         });
 }
 
 fn play_alone_now(
-    output: &DeviceChoice,
+    output: Option<&DeviceChoice>,
     samples: &[f32],
     volume: Arc<PlaybackVolume>,
 ) -> Result<()> {
@@ -2175,6 +2285,7 @@ mod tests {
             Cue::ViewerLeft,
             Cue::StreamOn,
             Cue::StreamOff,
+            Cue::StillMuted,
         ]
         .map(cue_samples);
         for cue in &cues {
@@ -2942,5 +3053,48 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// What a look at the devices costs, which a page that lists them has every two seconds, and
+    /// the hub's smaller one. Neither opens a device.
+    #[test]
+    #[ignore = "reads which audio devices this computer has"]
+    fn looking_at_the_devices_costs_little() {
+        let time = |name: &str, look: &dyn Fn()| {
+            let mut took: Vec<_> = (0..40)
+                .map(|_| {
+                    let started = Instant::now();
+                    look();
+                    started.elapsed()
+                })
+                .collect();
+            let first = took[0];
+            took.sort();
+            println!(
+                "{name}: first {first:?}, then {:?}, at most {:?}",
+                took[20], took[39]
+            );
+            took[20]
+        };
+        let listed = devices().unwrap();
+        println!(
+            "{} microphones, {} outputs",
+            listed.inputs.len(),
+            listed.outputs.len()
+        );
+        let page = time("the lists", &|| drop(devices()));
+        let hub = time("the defaults", &|| {
+            for input in [true, false] {
+                stand_in(None, input);
+            }
+        });
+        let chosen = listed.inputs.first().zip(listed.outputs.first());
+        if let Some((input, output)) = chosen {
+            time("a chosen pair", &|| {
+                stand_in(Some(input), true);
+                stand_in(Some(output), false);
+            });
+        }
+        assert!(page < Duration::from_millis(500) && hub < Duration::from_millis(500));
     }
 }

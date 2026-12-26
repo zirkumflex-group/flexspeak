@@ -1,6 +1,6 @@
 //! Where the app was when Restart installed an update: the relaunched build reads it once and
-//! reconnects to the same servers and channels with the same microphone state and page, and
-//! shares there again what you were sharing.
+//! reconnects to the same servers and channels with the same microphone state and page, shares
+//! there again what you were sharing, and opens the streams you were watching.
 //!
 //! The file sits beside `settings.json`, readable only by its owner, and holds the sessions'
 //! server and channel passwords so a protected server or channel needs no re-entry. It's deleted
@@ -28,6 +28,7 @@ pub enum Page {
     #[default]
     Home,
     Statistics,
+    Monster,
     Settings,
 }
 
@@ -84,21 +85,32 @@ pub struct Server {
     /// It hadn't got through even once: `muted` and `deafened` say nothing, and the microphone
     /// starts there as on any new connection.
     pub untouched: bool,
+    /// The message you were away with, which can be empty; `None` if you weren't.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub away: Option<String>,
     /// What you shared there, the oldest first. Empty with Settings > Streaming > Share
     /// again by itself switched off.
     #[serde(deserialize_with = "readable", skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<Share>,
+    /// The people whose streams you watched there, by identity: a stream has another ID once
+    /// its streamer has restarted for the same update.
+    #[serde(deserialize_with = "readable", skip_serializing_if = "Vec::is_empty")]
+    pub watching: Vec<String>,
 }
 
-/// The shares that can be read. The build before the update wrote them, and one it knew more or
-/// less about must not cost you the way back to your servers.
-fn readable<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Share>, D::Error> {
+/// The shares, or the people watched, that can be read. The build before the update wrote them,
+/// and one it knew more or less about must not cost you the way back to your servers.
+fn readable<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
     let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
     Ok(values
         .into_iter()
         .filter_map(|value| {
             serde_json::from_value(value)
-                .map_err(|error| tracing::warn!("A share can't be taken up again: {error}"))
+                .map_err(|error| tracing::warn!("A stream can't be taken up again: {error}"))
                 .ok()
         })
         .collect())
@@ -234,6 +246,7 @@ mod tests {
                     channel: Some(4),
                     muted: false,
                     deafened: true,
+                    away: Some("back at 8".into()),
                     ..Server::default()
                 },
                 Server {
@@ -241,6 +254,8 @@ mod tests {
                     channel: Some(9),
                     channel_password: "lock".into(),
                     muted: true,
+                    // Away without a message isn't the same as being there.
+                    away: Some(String::new()),
                     ..Server::default()
                 },
             ],
@@ -277,10 +292,15 @@ mod tests {
         old.as_object_mut().unwrap().remove("everywhere");
         old["written_at"] = seconds(now).into();
         old["servers"][1]["muted"] = false.into();
+        // Nor did it know about being away.
+        for server in old["servers"].as_array_mut().unwrap() {
+            assert!(server.as_object_mut().unwrap().remove("away").is_some());
+        }
         fs::write(&path, old.to_string()).unwrap();
         let read = take(&path, now).unwrap();
         let muted: Vec<_> = read.servers.iter().map(|server| server.muted).collect();
         assert_eq!(muted, [true, false], "only the active one heard you");
+        assert!(read.servers.iter().all(|server| server.away.is_none()));
         fs::write(&path, "{ not json").unwrap();
         assert_eq!(take(&path, now), None);
         fs::remove_dir_all(dir).unwrap();
@@ -396,6 +416,30 @@ mod tests {
         value["shares"][0]["quality"]["later"] = true.into();
         let read: Server = serde_json::from_value(value).unwrap();
         assert_eq!(read.shares, server.shares[1..]);
+    }
+
+    /// A build that doesn't know them yet wrote no list, and a later one may write more than an
+    /// identity: neither costs you the way back to the server.
+    #[test]
+    fn the_people_you_watched_are_read_as_far_as_they_can_be() {
+        let server = Server {
+            address: "ts.example".into(),
+            watching: vec!["mara".into(), "theo".into()],
+            ..Server::default()
+        };
+        let mut value = serde_json::to_value(&server).unwrap();
+        let read = |value: &serde_json::Value| Server::deserialize(value).unwrap();
+        assert_eq!(read(&value), server);
+        value["watching"][0] = serde_json::json!({ "uid": "mara" });
+        assert_eq!(read(&value).watching, ["theo"]);
+        value.as_object_mut().unwrap().remove("watching");
+        let old = read(&value);
+        assert_eq!(
+            (old.address.as_str(), old.watching.len()),
+            ("ts.example", 0)
+        );
+        let none = serde_json::to_string(&Server::default()).unwrap();
+        assert!(!none.contains("watching"), "{none}");
     }
 
     #[test]

@@ -77,7 +77,7 @@ pub struct Settings {
     /// The people whose streams are joined as soon as they go live in your channel, by identity.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub auto_watch: BTreeSet<String>,
-    /// Settings > Server: your friends and blocked people, and whether they are marked. Blocking
+    /// Settings > Friends: your friends and blocked people, and whether they are marked. Blocking
     /// somebody also mutes them, which is in `user_audio`.
     #[serde(skip_serializing_if = "crate::contacts::Settings::is_default")]
     pub contacts: crate::contacts::Settings,
@@ -93,6 +93,11 @@ pub struct Settings {
     /// The quality, access and sound screen sharing last used.
     #[serde(skip_serializing_if = "crate::streaming::publishing::ShareDefaults::is_default")]
     pub share: crate::streaming::publishing::ShareDefaults,
+    /// The output picked last in the share dialog to take the sound from, unless that is the
+    /// system's default. Beside `share` rather than in it: that travels with the account, and an
+    /// output belongs to one computer.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub share_output: Option<crate::audio::DeviceChoice>,
     /// Settings > Streaming. Saved straight away when changed.
     #[serde(skip_serializing_if = "Streaming::is_default")]
     pub streaming: Streaming,
@@ -135,6 +140,9 @@ pub struct Settings {
     /// Those closed by hand. The rest are as `crate::ui::sections` has them.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub closed_sections: BTreeMap<String, BTreeSet<u64>>,
+    /// The servers, by address, where you see the people of your own channel only.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub own_channel_only: BTreeSet<String>,
     /// Settings > Chat. Saved straight away when changed.
     #[serde(skip_serializing_if = "Chat::is_default")]
     pub chat: Chat,
@@ -147,23 +155,27 @@ pub struct Settings {
     /// doesn't travel; left out until it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem_reports: Option<bool>,
-    /// Settings > Audio: whether the microphone comes on by itself on connecting.
+    /// Settings > Microphone: whether the microphone comes on by itself on connecting.
     #[serde(skip_serializing_if = "MicStart::is_default")]
     pub mic_start: MicStart,
     /// How the microphone and the sound were left on each server, by its address, for
     /// `MicStart::AsLeft`. Noted only while that is chosen, and kept on this computer.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub mic_left: BTreeMap<String, MicLeft>,
-    /// Settings > Audio: a notice says that you're muted when you talk all the same.
+    /// Settings > Microphone: a notice says that you're muted when you talk all the same.
     #[serde(skip_serializing_if = "is_true")]
     pub muted_notice: bool,
-    /// Settings > Audio: a notice says that your microphone is on when a server connects with it
+    /// Settings > Microphone: a notice says that your microphone is on when a server connects with it
     /// open.
     #[serde(skip_serializing_if = "is_true")]
     pub mic_on_notice: bool,
     /// The switches under the Monster page's caffeine chart. Saved straight away when changed.
     #[serde(skip_serializing_if = "Caffeine::is_default")]
     pub caffeine: Caffeine,
+    /// The switch among those for telling your channel about a card you opened. Beside
+    /// `caffeine`, as `message_notices` is beside `chat`.
+    #[serde(skip_serializing_if = "is_true")]
+    pub announce_cards: bool,
     /// Your weight in kilograms, if you gave it under the caffeine chart, for a half-life
     /// nearer your own. Kept on this computer: it is no part of `Synced`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -186,7 +198,7 @@ pub struct Settings {
     /// signing out, so the next account starts by comparing.
     #[serde(skip_serializing_if = "is_zero")]
     pub settings_sync_version: i64,
-    /// Settings > Error Log: the log file gets debug detail too (`crate::diagnostics`). Stays
+    /// Settings > Diagnostics: the log file gets debug detail too (`crate::diagnostics`). Stays
     /// on this computer; saved straight away when changed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub debug_logging: bool,
@@ -203,7 +215,7 @@ fn is_usual_size(value: &u16) -> bool {
     *value == 100
 }
 
-/// What the window's close button does while connected (Settings > Appearance > Window).
+/// What the window's close button does while connected (Settings > General).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseButton {
@@ -232,7 +244,7 @@ impl CloseButton {
     }
 }
 
-/// How the microphone starts on a server you connect to (Settings > Audio).
+/// How the microphone starts on a server you connect to (Settings > Microphone).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum MicStart {
@@ -350,8 +362,8 @@ pub struct StreamView {
     pub beside: bool,
     /// Codec, resolution, frame rate and transport show over each stream.
     pub details: bool,
-    /// Streams in your channel that you haven't joined take no room on the stage, only a
-    /// button each in an "Also live" row.
+    /// Streams in your channel that you don't watch take no room on the stage, only a button
+    /// each in an "Also live" row.
     pub hide_unjoined: bool,
 }
 
@@ -428,15 +440,18 @@ pub struct DefaultChannel {
     pub name: String,
 }
 
-/// The identity a server that is added starts with: the one every other uses, or Flexspeak's
-/// own.
+/// The identity a server that is added starts with: the one more than half of the others use.
+/// Where no single one is usual it is Flexspeak's own, which tells the server nothing about you.
 pub fn usual_identity(servers: &[Server]) -> String {
-    match servers {
-        [first, rest @ ..] if rest.iter().all(|other| other.identity == first.identity) => {
-            first.identity.clone()
-        }
-        _ => String::new(),
-    }
+    let usual = servers.iter().find(|server| {
+        let using = servers
+            .iter()
+            .filter(|other| other.identity == server.identity);
+        using.count() * 2 > servers.len()
+    });
+    usual
+        .map(|server| server.identity.clone())
+        .unwrap_or_default()
 }
 
 impl Server {
@@ -783,6 +798,12 @@ pub struct Synced {
         skip_serializing_if = "Option::is_none"
     )]
     pub caffeine: Option<Caffeine>,
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub announce_cards: Option<bool>,
 }
 
 /// A saved server as it travels: never its password, which stays sealed on its computer.
@@ -835,7 +856,11 @@ impl Synced {
             transmission: Some(settings.transmission),
             appearance: Some(settings.appearance.clone()),
             custom_themes: Some(settings.custom_themes.clone()),
-            chat: Some(settings.chat),
+            // Whether it stands open stays here, so opening or folding it is no change to send.
+            chat: Some(Chat {
+                hidden: Chat::default().hidden,
+                ..settings.chat
+            }),
             message_notices: Some(settings.message_notices),
             mic_start: Some(settings.mic_start),
             muted_notice: Some(settings.muted_notice),
@@ -857,6 +882,7 @@ impl Synced {
             stream_volumes: Some(settings.stream_volumes.clone()),
             stream_muted: Some(settings.stream_muted.clone()),
             caffeine: Some(settings.caffeine),
+            announce_cards: Some(settings.announce_cards),
         }
     }
 
@@ -870,7 +896,7 @@ impl Synced {
     /// keeps its remembered password, and the identity and picture chosen for it. One whose
     /// address changed keeps those two, by its name or as the only one that differs at its place
     /// in the list, but not the password: that never goes to another address.
-    /// A new one starts with the identity every server here uses, as one added here does.
+    /// A new one starts with the identity most servers here use, as one added here does.
     pub fn apply(self, settings: &mut Settings) {
         if let Some(servers) = self.servers.filter(|servers| {
             !servers.is_empty()
@@ -1033,6 +1059,9 @@ impl Synced {
         if let Some(caffeine) = self.caffeine {
             settings.caffeine = caffeine;
         }
+        if let Some(on) = self.announce_cards {
+            settings.announce_cards = on;
+        }
     }
 
     /// Whether taking this copy would change nothing on a computer with `settings`.
@@ -1069,6 +1098,7 @@ impl Default for Settings {
             collapsed_channels: BTreeMap::new(),
             open_sections: BTreeMap::new(),
             closed_sections: BTreeMap::new(),
+            own_channel_only: BTreeSet::new(),
             auto_download_updates: true,
             share_after_update: true,
             appearance: Appearance::default(),
@@ -1081,6 +1111,7 @@ impl Default for Settings {
             hide_system_clients: true,
             sounds: crate::sounds::Settings::default(),
             share: Default::default(),
+            share_output: None,
             streaming: Streaming::default(),
             stream_view: StreamView::default(),
             custom_themes: Vec::new(),
@@ -1095,6 +1126,7 @@ impl Default for Settings {
             muted_notice: true,
             mic_on_notice: true,
             caffeine: Caffeine::default(),
+            announce_cards: true,
             caffeine_weight_kg: None,
             retired_server: None,
             backend_session: None,
@@ -1112,7 +1144,7 @@ impl Default for Settings {
 pub fn debug_logging_saved() -> bool {
     path()
         .ok()
-        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|path| read(&path).ok())
         .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
         .and_then(|value| value.get("debug_logging")?.as_bool())
         .unwrap_or(false)
@@ -1152,17 +1184,32 @@ impl Settings {
     }
 }
 
+/// What follows while the file couldn't be read at launch.
+pub const NOT_KEPT: &str = "What you change isn't kept until it is repaired or you start over.";
+
+/// What follows from an edit that can't be read, while the app runs.
+pub const GOES_ON: &str = "Flexspeak goes on with the settings it has.";
+
 pub fn path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("NATIVE_VOICE_SETTINGS") {
         return Ok(PathBuf::from(path));
     }
     let dirs = directories::ProjectDirs::from("io", "Venator", "TeamSpeakNative")
-        .context("Cannot locate the settings directory")?;
+        .context("Can't find a folder for the settings")?;
     Ok(dirs.data_local_dir().join("settings.json"))
 }
 
+/// The file's text. Editors on Windows may put a mark before it that says it is UTF-8.
+fn read(path: &Path) -> std::io::Result<String> {
+    let text = fs::read_to_string(path)?;
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_owned(),
+        None => text,
+    })
+}
+
 pub fn load(path: &Path) -> Result<Option<Settings>> {
-    match fs::read_to_string(path) {
+    match read(path) {
         Ok(json) => {
             let settings = serde_json::from_str::<Settings>(&json)
                 .context("Invalid settings.json; the file was not changed")?
@@ -1175,7 +1222,54 @@ pub fn load(path: &Path) -> Result<Option<Settings>> {
     }
 }
 
+/// What is wrong with a settings file that didn't load. It quotes nothing from it: what stands
+/// in the wrong place may be a password.
+pub fn unreadable(error: &anyhow::Error) -> String {
+    let parse = error.downcast_ref::<serde_json::Error>();
+    match parse.map(serde_json::Error::line) {
+        Some(line) if line > 0 => {
+            format!("The settings file can't be read: something is wrong in line {line}.")
+        }
+        Some(_) => "The settings file can't be read.".into(),
+        None => {
+            let encoded = |error: &std::io::Error| error.kind() == std::io::ErrorKind::InvalidData;
+            if error.downcast_ref().is_some_and(encoded) {
+                return "The settings file can't be read: it has to be saved as UTF-8.".into();
+            }
+            let why = crate::file_words::why_any(error);
+            format!(
+                "The settings file can't be used: {}.",
+                why.trim_end_matches('.')
+            )
+        }
+    }
+}
+
+/// A free name beside the settings file for one that can't be read, so nothing in it is lost.
+pub fn spare_name(path: &Path) -> PathBuf {
+    let names = (1..).map(|n| match n {
+        1 => "settings.damaged.json".to_owned(),
+        n => format!("settings.damaged-{n}.json"),
+    });
+    let mut spare = names.map(|name| path.with_file_name(name));
+    spare.find(|spare| !spare.exists()).unwrap_or_default()
+}
+
+/// What tells one state of a file from another: when it was last written, and its length.
+pub type Stamp = (SystemTime, u64);
+
+pub fn stamp(path: &Path) -> Option<Stamp> {
+    let file = fs::metadata(path).ok()?;
+    Some((file.modified().ok()?, file.len()))
+}
+
 pub fn save(path: &Path, settings: &Settings) -> Result<()> {
+    save_over(path, settings, None).map(drop)
+}
+
+/// Saves over a file that was last `known` like this, and says how it is now. What somebody else
+/// wrote to it since is kept beside it, under a name of its own.
+pub fn save_over(path: &Path, settings: &Settings, known: Option<Stamp>) -> Result<Option<Stamp>> {
     settings.validate()?;
     let parent = path
         .parent()
@@ -1183,7 +1277,7 @@ pub fn save(path: &Path, settings: &Settings) -> Result<()> {
     fs::create_dir_all(parent)?;
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let temporary = parent.join(format!(".settings-{}-{nonce}.tmp", std::process::id()));
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<Option<Stamp>> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1197,8 +1291,15 @@ pub fn save(path: &Path, settings: &Settings) -> Result<()> {
         file.write_all(&json)?;
         file.sync_all()?;
         drop(file);
+        // Taken before the new name: from then on somebody else can write to it.
+        let written = stamp(&temporary);
+        if known.is_some() && stamp(path).is_some_and(|now| Some(now) != known) {
+            let kept = spare_name(path);
+            let copied = fs::copy(path, &kept).is_ok();
+            tracing::warn!(copied, kept = %kept.display(), "an edit that wasn't taken over is replaced");
+        }
         fs::rename(&temporary, path)?;
-        Ok(())
+        Ok(written)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -1211,13 +1312,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_damaged_file_is_described_without_quoting_from_it_and_kept_under_a_free_name() {
+        let folder = std::env::temp_dir().join(format!("flexspeak-damaged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.json");
+        fs::write(
+            &path,
+            "{\n  \"nickname\": \"Sam\",\n  \"servers\": \"hunter2\"\n}",
+        )
+        .unwrap();
+        let error = load(&path).unwrap_err();
+        assert_eq!(
+            unreadable(&error),
+            "The settings file can't be read: something is wrong in line 3."
+        );
+        assert!(
+            format!("{error:#}").contains("hunter2"),
+            "why it isn't shown"
+        );
+        // Notepad's "Unicode" isn't UTF-8, and its UTF-8 may start with a mark.
+        fs::write(&path, b"\xff\xfe{\0}\0").unwrap();
+        assert_eq!(
+            unreadable(&load(&path).unwrap_err()),
+            "The settings file can't be read: it has to be saved as UTF-8."
+        );
+        let good = r#"{"nickname": "Sam", "servers": [{"address": "one.example"}]}"#;
+        fs::write(&path, format!("\u{feff}{good}")).unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().nickname, "Sam");
+        fs::write(&path, good.replace("Sam", " ")).unwrap();
+        assert_eq!(
+            unreadable(&load(&path).unwrap_err()),
+            "The settings file can't be used: Enter a nickname."
+        );
+        assert_eq!(spare_name(&path), folder.join("settings.damaged.json"));
+        fs::write(spare_name(&path), "").unwrap();
+        assert_eq!(spare_name(&path), folder.join("settings.damaged-2.json"));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn the_caffeine_extras_are_on_until_turned_off_and_travel_with_the_account() {
         // A file from before them gets both, at the usual level, and stays as short.
         let old: Settings = serde_json::from_str(r#"{"nickname":"Sam"}"#).unwrap();
         assert_eq!(old.caffeine, Caffeine::default());
         assert!(old.caffeine.beside_names && old.caffeine.low_notice);
+        assert!(old.announce_cards);
         assert_eq!(old.caffeine.low(), crate::monster::CAFFEINE_LOW_MG);
-        assert!(!serde_json::to_string(&old).unwrap().contains("caffeine"));
+        let untouched = serde_json::to_string(&old).unwrap();
+        assert!(!untouched.contains("caffeine") && !untouched.contains("announce_cards"));
 
         let changed = Settings {
             caffeine: Caffeine {
@@ -1225,13 +1368,11 @@ mod tests {
                 low_notice: true,
                 low_mg: 120,
             },
+            announce_cards: false,
             ..Settings::default()
         };
         let text = serde_json::to_string(&changed).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Settings>(&text).unwrap().caffeine,
-            changed.caffeine
-        );
+        assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), changed);
         // One switch written alone leaves the other on.
         let part: Settings = serde_json::from_str(r#"{"caffeine":{"low_notice":false}}"#).unwrap();
         assert!(part.caffeine.beside_names && !part.caffeine.low_notice);
@@ -1245,6 +1386,13 @@ mod tests {
         let mut onto = Settings::default();
         Synced::from_settings(&changed).apply(&mut onto);
         assert_eq!(onto.caffeine, changed.caffeine);
+        assert!(!onto.announce_cards);
+        // A copy from a version without the switch, or with one this version can't read,
+        // leaves it as it is here.
+        for copy in ["{}", r#"{"announce_cards":"loudly"}"#] {
+            Synced::read(&serde_json::from_str(copy).unwrap()).apply(&mut onto);
+            assert!(!onto.announce_cards, "{copy}");
+        }
     }
 
     #[test]
@@ -1388,6 +1536,23 @@ mod tests {
         Ok(())
     }
 
+    /// Older builds refuse a file with a field they don't know.
+    #[test]
+    fn the_servers_with_only_your_channels_people_are_written_once_there_are_any() {
+        let untouched = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!untouched.contains("own_channel_only"), "{untouched}");
+        let read: Settings = serde_json::from_str(&untouched).unwrap();
+        assert!(read.own_channel_only.is_empty());
+
+        let narrowed = Settings {
+            own_channel_only: BTreeSet::from(["voice.example".into()]),
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&narrowed).unwrap();
+        let read: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(read, narrowed);
+    }
+
     #[test]
     fn a_body_weight_is_saved_here_and_never_travels_with_the_account() {
         let weighed = Settings {
@@ -1408,6 +1573,33 @@ mod tests {
         let mut onto = Settings::default();
         Synced::from_settings(&weighed).apply(&mut onto);
         assert_eq!(onto.caffeine_weight_kg, None);
+    }
+
+    #[test]
+    fn the_output_a_share_takes_its_sound_from_is_kept_on_this_computer_only() {
+        let picked = Settings {
+            share_output: Some(crate::audio::DeviceChoice {
+                id: "wasapi:{headset}".into(),
+                name: "Headset".into(),
+            }),
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&picked).unwrap();
+        let read: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(read, picked);
+        let untouched = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!untouched.contains("share_output"), "{untouched}");
+        // One written in another way costs only itself, never the rest of the file.
+        let other = r#"{"share_output":{"device":7},"share":{"access":"public"}}"#;
+        let read: Settings = serde_json::from_str(other).unwrap();
+        assert_eq!(read.share_output, None);
+        assert_eq!(
+            read.share.access,
+            crate::streaming::publishing::Access::Public
+        );
+
+        let travelling = serde_json::to_string(&Synced::from_settings(&picked)).unwrap();
+        assert!(!travelling.contains("eadset"), "{travelling}");
     }
 
     #[test]
@@ -1755,6 +1947,7 @@ mod tests {
     fn synced_settings_round_trip_what_travels() {
         let from = travelling();
         let json = serde_json::to_value(Synced::from_settings(&from)).unwrap();
+        assert_eq!(Synced::read(&json), Synced::from_settings(&from));
         let mut onto = Settings::default();
         Synced::read(&json).apply(&mut onto);
         assert_eq!(onto.nickname, "Sam");
@@ -1778,6 +1971,20 @@ mod tests {
         assert_eq!(onto.servers[0].name, "Friends");
         assert_eq!(onto.servers[0].nickname, "Sammy");
         assert!(Synced::read(&json).matches(&onto));
+    }
+
+    #[test]
+    fn opening_or_folding_the_chat_changes_nothing_that_travels() {
+        let folded = travelling();
+        let mut open = folded.clone();
+        open.chat.hidden = !folded.chat.hidden;
+        assert_eq!(Synced::from_settings(&open), Synced::from_settings(&folded));
+        // Neither does a copy from a version that sends it.
+        let mut copy = Synced::from_settings(&folded);
+        copy.chat = Some(open.chat);
+        let mut onto = folded.clone();
+        copy.apply(&mut onto);
+        assert_eq!(onto.chat, folded.chat);
     }
 
     #[test]
@@ -1956,6 +2163,7 @@ mod tests {
             collapsed_channels: BTreeMap::from([("voice.example".into(), BTreeSet::from([4]))]),
             open_sections: BTreeMap::from([("voice.example".into(), BTreeSet::from([5]))]),
             closed_sections: BTreeMap::from([("voice.example".into(), BTreeSet::from([6]))]),
+            own_channel_only: BTreeSet::from(["voice.example".into()]),
             streaming: Streaming {
                 hardware_av1: true,
                 fast_capture: false,
@@ -1983,6 +2191,7 @@ mod tests {
             "collapsed",
             "open_sections",
             "closed_sections",
+            "own_channel_only",
             "own_name",
             "icon",
             "streaming",
@@ -2012,6 +2221,7 @@ mod tests {
         assert_eq!(here.collapsed_channels, before.collapsed_channels);
         assert_eq!(here.open_sections, before.open_sections);
         assert_eq!(here.closed_sections, before.closed_sections);
+        assert_eq!(here.own_channel_only, before.own_channel_only);
         assert_eq!(here.streaming, before.streaming);
         assert!(here.skip_install_prompt);
         assert_eq!(here.backend_session, before.backend_session);

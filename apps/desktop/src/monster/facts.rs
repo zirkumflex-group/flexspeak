@@ -168,8 +168,8 @@ pub fn stack(total: u32) -> Stack {
 }
 
 /// A whole number with its thousands parted, as a total reads: 12,480.
-pub fn thousands(n: u32) -> String {
-    let digits = n.to_string();
+pub fn thousands(n: impl Into<u64>) -> String {
+    let digits = n.into().to_string();
     let mut out = String::new();
     for (place, digit) in digits.chars().enumerate() {
         if place > 0 && (digits.len() - place).is_multiple_of(3) {
@@ -186,8 +186,35 @@ const BATHTUB_LITRES: f32 = 150.0;
 /// Germany's deposit on a can.
 const DEPOSIT_CENTS: u32 = 25;
 
-/// What this many cans add up to in other things, one line each.
-pub fn adds_up_to(total: u32) -> Vec<String> {
+/// What the cans add up to in something else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comparison {
+    /// As it stands under a figure, where there is little room.
+    pub line: String,
+    /// The same in full.
+    pub full: String,
+}
+
+impl Comparison {
+    fn plain(line: impl Into<String>) -> Self {
+        let line = line.into();
+        Self {
+            full: line.clone(),
+            line,
+        }
+    }
+
+    /// About the cans on top of each other.
+    fn stacked(line: String) -> Self {
+        Self {
+            full: format!("Stacked up, {line}"),
+            line,
+        }
+    }
+}
+
+/// What this many cans add up to in other things.
+pub fn adds_up_to(total: u32) -> Vec<Comparison> {
     if total == 0 {
         return Vec::new();
     }
@@ -201,38 +228,38 @@ pub fn adds_up_to(total: u32) -> Vec<String> {
         format!("{:.0} m", stack.metres)
     };
     lines.push(match stack.over {
-        Some(over) => format!("Stacked up, {height}: taller than {over}"),
-        None => format!("Stacked up, {height}"),
+        Some(over) => Comparison::stacked(format!("{height}, taller than {over}")),
+        None => Comparison::plain(format!("{height} stacked up")),
     });
     if let Some((next, more)) = stack.next {
-        lines.push(match more {
-            1 => format!("Stacked up, one more reaches {next}"),
-            more => format!("Stacked up, {} more reach {next}", thousands(more)),
-        });
+        lines.push(Comparison::stacked(match more {
+            1 => format!("one more reaches {next}"),
+            more => format!("{} more reach {next}", thousands(more)),
+        }));
     }
     let espressos = total * CAFFEINE_MG_PER_CAN / ESPRESSO_MG;
-    lines.push(format!(
+    lines.push(Comparison::plain(format!(
         "The caffeine of {} espressos",
         thousands(espressos)
-    ));
+    )));
     let bathtubs = total as f32 * LITRES_PER_CAN / BATHTUB_LITRES;
-    lines.push(if bathtubs < 1.0 {
+    lines.push(Comparison::plain(if bathtubs < 1.0 {
         format!("Fills {:.0}% of a bathtub", (bathtubs * 100.0).max(1.0))
     } else {
         format!("Fills {bathtubs:.1} bathtubs")
-    });
+    }));
     let minutes = total * DRINKING_MINUTES;
-    lines.push(match minutes / 60 {
+    lines.push(Comparison::plain(match minutes / 60 {
         0 => format!("{minutes} minutes of drinking"),
         1 => "About an hour of drinking".to_owned(),
         hours => format!("About {} hours of drinking", thousands(hours)),
-    });
+    }));
     let cents = total * DEPOSIT_CENTS;
-    lines.push(format!(
+    lines.push(Comparison::plain(format!(
         "{}.{:02} € of German can deposit",
         thousands(cents / 100),
         cents % 100
-    ));
+    )));
     lines
 }
 
@@ -480,11 +507,15 @@ mod tests {
     #[test]
     fn what_cans_add_up_to_reads_right_from_the_first_one_on() {
         assert!(adds_up_to(0).is_empty());
+        let lines = |total| -> Vec<String> {
+            let all = adds_up_to(total).into_iter();
+            all.map(|comparison| comparison.line).collect()
+        };
         assert_eq!(
-            adds_up_to(1),
+            lines(1),
             [
-                "Stacked up, 17 cm",
-                "Stacked up, 11 more reach a door",
+                "17 cm stacked up",
+                "11 more reach a door",
                 "The caffeine of 2 espressos",
                 "Fills 1% of a bathtub",
                 "20 minutes of drinking",
@@ -492,16 +523,19 @@ mod tests {
             ]
         );
         assert_eq!(
-            adds_up_to(487),
+            lines(487),
             [
-                "Stacked up, 81.8 m: taller than the Leaning Tower of Pisa",
-                "Stacked up, 67 more reach the Statue of Liberty",
+                "81.8 m, taller than the Leaning Tower of Pisa",
+                "67 more reach the Statue of Liberty",
                 "The caffeine of 1,236 espressos",
                 "Fills 1.6 bathtubs",
                 "About 162 hours of drinking",
                 "121.75 € of German can deposit",
             ]
         );
+        // What the figure is of is only said in full.
+        let full = &adds_up_to(487)[1].full;
+        assert_eq!(full, "Stacked up, 67 more reach the Statue of Liberty");
     }
 
     #[test]
@@ -553,7 +587,7 @@ mod tests {
     #[test]
     fn totals_part_their_thousands() {
         assert_eq!(
-            [0, 999, 1_000, 63_125, 1_234_567].map(thousands),
+            [0u32, 999, 1_000, 63_125, 1_234_567].map(thousands),
             ["0", "999", "1,000", "63,125", "1,234,567"]
         );
     }

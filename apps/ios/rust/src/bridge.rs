@@ -1,4 +1,5 @@
 use crate::{
+    alerts::Source,
     audio::{self, PlaybackVolume},
     chat,
     client::{
@@ -10,7 +11,7 @@ use crate::{
         publishing::{Access, Options, Quality, Resolution, ShareSource, SourceKind},
     },
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -107,7 +108,6 @@ fn start(
     password: String,
     channel: Option<(u64, String)>,
 ) -> Result<(Session, mpsc::Receiver<Event>)> {
-    let devices = audio::devices().context("Cannot list audio devices")?;
     let id = SessionId(1);
     let hub = Arc::new(AudioHub::default());
     hub.set_active(Some(id));
@@ -133,8 +133,9 @@ fn start(
             identity: None,
             channel,
             unattended: false,
-            input: devices.input.context("This device has no microphone")?,
-            output: devices.output.context("This device has no audio output")?,
+            // Whichever the phone uses; `AudioRoutes.swift` tells it which microphone that is.
+            input: None,
+            output: None,
         },
         false,
     )?;
@@ -410,7 +411,7 @@ fn decode(value: Value, share: u64) -> Option<Command> {
         "mute" => Command::Mute(flag("value")?),
         "deafen" => Command::Deafen(flag("value")?),
         "join" => Command::Join(id("channel")?, text("password").unwrap_or_default()),
-        "poke" => Command::Poke(u16::try_from(id("client")?).ok()?, text("message")?),
+        "poke" => Command::Poke(vec![u16::try_from(id("client")?).ok()?], text("message")?),
         "chat" => Command::Chat(
             match text("to")?.as_str() {
                 "channel" => ChatTarget::Channel,
@@ -507,25 +508,26 @@ fn activity(activity: &Activity) -> Option<String> {
     let name = &activity.name;
     let place = &activity.channel;
     let own = activity.is_self;
+    let by = activity.by.words();
     Some(match activity.kind {
         Connected => format!("{name} connected"),
         Disconnected => format!("{name} disconnected"),
         LostConnection => format!("{name} lost connection"),
         Switched if own => format!("You joined {place}"),
-        Moved if own => format!("You were moved to {place}"),
+        Moved if own => format!("You were moved to {place}{by}"),
         Switched if activity.entered_yours => format!("{name} joined your channel"),
         Switched | SwitchedAway if activity.left_yours => format!("{name} left your channel"),
-        Moved if activity.entered_yours => format!("{name} was moved to your channel"),
+        Moved if activity.entered_yours => format!("{name} was moved to your channel{by}"),
         Moved | MovedAway if activity.left_yours => {
-            format!("{name} was moved out of your channel")
+            format!("{name} was moved out of your channel{by}")
         }
         Moved | Switched | MovedAway | SwitchedAway => return None,
-        KickedFromChannel if own => "You were kicked from the channel".to_owned(),
-        KickedFromChannel => format!("{name} was kicked from the channel"),
-        KickedFromServer if own => "You were kicked from the server".to_owned(),
-        KickedFromServer => format!("{name} was kicked from the server"),
-        Banned if own => "You were banned".to_owned(),
-        Banned => format!("{name} was banned"),
+        KickedFromChannel if own => format!("You were kicked from the channel{by}"),
+        KickedFromChannel => format!("{name} was kicked from the channel{by}"),
+        KickedFromServer if own => format!("You were kicked from the server{by}"),
+        KickedFromServer => format!("{name} was kicked from the server{by}"),
+        Banned if own => format!("You were banned{by}"),
+        Banned => format!("{name} was banned{by}"),
         RecordingStarted => format!("{name} started recording"),
         RecordingStopped => format!("{name} stopped recording"),
         TalkPowerGranted => format!("{name} got talk power"),
@@ -572,6 +574,15 @@ fn stream(stream: &StreamInfo) -> Value {
         "viewers": stream.viewers,
         "hasAudio": stream.has_audio,
     })
+}
+
+/// A problem as the strip over the voice controls says it. The desktop app has these words under
+/// a heading that names what didn't work, and some of them don't say it themselves.
+fn problem(source: Source, detail: String) -> String {
+    match source {
+        Source::Join | Source::Chat | Source::Controls => format!("{}. {detail}", source.title()),
+        _ => detail,
+    }
 }
 
 fn encode(event: Event) -> Value {
@@ -622,9 +633,18 @@ fn encode(event: Event) -> Value {
         Event::Warning { source, detail } => json!({
             "type": "warning",
             "source": format!("{source:?}"),
-            "text": detail,
+            "text": problem(source, detail),
         }),
         Event::Recovered(source) => json!({ "type": "recovered", "source": format!("{source:?}") }),
+        // One source for all of it, so each takes the last one's place and nothing missing ends it.
+        Event::Devices(devices) => match devices.trouble {
+            Some(trouble) => json!({
+                "type": "warning",
+                "source": "Audio",
+                "text": trouble.text(),
+            }),
+            None => json!({ "type": "recovered", "source": "Audio" }),
+        },
         Event::Controls { confirmed, pending } => json!({
             "type": "controls",
             "muted": confirmed.map(|state| state.muted),
@@ -642,15 +662,18 @@ fn encode(event: Event) -> Value {
         Event::ChatRefused(_, detail) => json!({
             "type": "warning",
             "source": "Chat",
-            "text": detail,
+            "text": problem(Source::Chat, detail),
         }),
-        Event::Welcome { .. } | Event::Whispers { .. } | Event::MusicBots(_) => {
-            json!({ "type": "ignored" })
-        }
+        Event::Welcome { .. }
+        | Event::Whispers { .. }
+        | Event::MusicBots(_)
+        | Event::ChannelDescription { .. }
+        | Event::NameRefused { .. } => json!({ "type": "ignored" }),
         Event::Limited => json!({ "type": "limited" }),
         Event::PermissionDenied => json!({ "type": "denied" }),
         Event::Refused(refusal) => json!({ "type": "refused", "text": refusal.sentence() }),
         Event::Done(source) => json!({ "type": "done", "source": format!("{source:?}") }),
+        Event::PokeSent { .. } | Event::GroupsHidden => json!({ "type": "ignored" }),
         Event::Streaming(streaming::Event::Lost) => json!({ "type": "ignored" }),
         Event::Streaming(streaming::Event::Catalog(list)) => json!({
             "type": "catalog",

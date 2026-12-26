@@ -6,16 +6,22 @@
 use std::time::Duration;
 
 use rune::{Drag, El, Phase, PointerPress, Tx, col, el, icon, row, text};
-use rune_kit::{Kit, MenuEntry, MenuItem, context_menu};
+use rune_kit::{Kit, MenuEntry, MenuItem};
 
+use super::menus::{self, INSET, glyph, heading};
+use super::monster::words::{local_date, moment, short_date};
+use super::places::{self, Row};
 use super::theme::{Theme, radius, size, ty};
 use super::{GroupsMenu, MemberDrag, dispatch, icons};
 use crate::contacts::Standing;
 use crate::contacts_app::Msg;
+use crate::monster::facts::thousands;
 use crate::{App, GroupMark, Message, client};
 
 /// How far the pointer travels before a press on a member becomes a drag.
 const DRAG_START: f32 = 4.0;
+/// Why an entry is greyed out, where the server says so beforehand.
+pub(super) const DENIED: &str = "You don't have permission";
 
 /// The member row with selection, its context menu and dragging.
 pub fn interactive(s: &App, t: &Theme, member: &client::Member, row: El) -> El {
@@ -80,13 +86,11 @@ pub fn interactive(s: &App, t: &Theme, member: &client::Member, row: El) -> El {
                     if let Some(drag) = &mut s.ui.drag {
                         drag.at = at;
                         tx.element_at(at.0, at.1, |s: &mut App, picked, _tx: &mut Tx| {
-                            // A spacer is a label, not somewhere to go.
-                            let target =
-                                picked.and_then(|p| channel_in_path(p.path())).filter(|id| {
-                                    s.server().state.channels.iter().any(|channel| {
-                                        channel.id == *id && channel.spacer().is_none()
-                                    })
-                                });
+                            let under = picked.and_then(|p| channel_in_path(p.path()));
+                            let target = under.filter(|id| {
+                                let drag = s.ui.drag.as_ref();
+                                drag.is_some_and(|drag| takes(s, *id, &drag.ids))
+                            });
                             if let Some(drag) = &mut s.ui.drag {
                                 drag.target = target;
                             }
@@ -116,12 +120,25 @@ pub fn interactive(s: &App, t: &Theme, member: &client::Member, row: El) -> El {
         })
 }
 
-/// A member row's tooltip: the full name, which a long one loses on the row, their volume when
-/// you changed it, then what the row does.
+/// That someone is away, with what they left to say: "Away", or "Away: back at 8".
+pub(super) fn away(member: &client::Member) -> Option<String> {
+    let message = member.away.as_deref()?;
+    Some(if message.is_empty() {
+        "Away".to_owned()
+    } else {
+        format!("Away: {message}")
+    })
+}
+
+/// A member row's tooltip: the full name, which a long one loses on the row, whether they are
+/// away, their volume when you changed it, then what the row does.
 fn help(s: &App, member: &client::Member) -> String {
     let mut help = member.name.clone();
     if member.is_self {
         help.push_str(" (you)");
+    }
+    if let Some(away) = away(member) {
+        help.push_str(&format!("\n{away}"));
     }
     let roles = s.server().role_icons.of(member);
     if !roles.is_empty() {
@@ -129,7 +146,7 @@ fn help(s: &App, member: &client::Member) -> String {
         help.push_str(&format!("\n{}", names.join(" · ")));
     }
     if member.is_self {
-        help.push_str("\nRight-click for options · drag onto a channel to join it");
+        help.push_str("\nRight-click for options");
         return help;
     }
     match s.contacts.standing(&member.uid) {
@@ -143,11 +160,7 @@ fn help(s: &App, member: &client::Member) -> String {
     } else if !member.uid.is_empty() && audio.volume_percent != 100 {
         help.push_str(&format!("\nVolume {}%", audio.volume_percent));
     }
-    help.push_str(if cfg!(target_os = "macos") {
-        "\nClick to select · ⌘-click to add · double-click to message · right-click for options"
-    } else {
-        "\nClick to select · Ctrl-click to add · double-click to message · right-click for options"
-    });
+    help.push_str("\nDouble-click to message · right-click for options");
     help
 }
 
@@ -160,6 +173,16 @@ fn dragged_ids(s: &App, id: u16) -> Vec<u16> {
     }
 }
 
+/// Whether these people can be dropped on a channel. A spacer is a label, not somewhere to go,
+/// and yourself you can only drop where you may join.
+fn takes(s: &App, channel: u64, ids: &[u16]) -> bool {
+    if ids.iter().all(|id| s.own_id() == Some(*id)) {
+        return s.can_request_join(channel);
+    }
+    let mut channels = s.server().state.channels.iter();
+    channels.any(|one| one.id == channel && one.spacer().is_none())
+}
+
 /// The channel whose node holds an element, from its key path (`channel-42`).
 pub fn channel_in_path(path: &str) -> Option<u64> {
     path.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
@@ -168,51 +191,21 @@ pub fn channel_in_path(path: &str) -> Option<u64> {
 }
 
 fn close(s: &mut App) {
-    s.ui.member_menu = None;
-    s.ui.member_stats = false;
-    s.ui.move_menu = false;
-    s.ui.whisper_menu = false;
-    s.ui.manage_menu = false;
-    s.ui.groups_menu = None;
+    s.ui.close_member_menu();
     s.server_mut().group_edit = None;
 }
 
-/// How far the menu's words stand from its edge, as the kit's own rows do.
-const INSET: f32 = 12.0;
-
-/// The kit for this menu: what stands beside or under an entry's words (a volume, why it is
-/// greyed out) is there to be read, so it is `muted` where the kit has it `faint`.
-fn menu_kit(t: &Theme, k: &Kit) -> Kit {
-    let mut k = k.clone();
-    k.c.text_faint = t.muted;
-    k.ty.small = ty::SMALL;
-    k.ty.small_medium = ty::NUMERIC;
-    k
-}
-
-/// The glyph an entry is found by, quieter than its words, which say the rest.
-fn glyph(t: &Theme, of: &'static rune::Icon) -> El {
-    icon(of, 14.0).color(t.muted.alpha(0.8))
-}
-
-/// Who the menu is about, over what can be done with them. It stands where the Stats page has it.
-fn heading(t: &Theme, title: String) -> El {
-    row()
-        .key("member-menu-title")
-        .h(size::CONTROL)
-        .px(INSET)
-        .center_y()
-        // The menu itself has this name for a screen reader.
-        .a11y_hidden()
-        .child(text(title).font(ty::BODY_STRONG).color(t.text).truncate())
-}
-
 /// A group submenu's rows; ticking one applies it straight away and leaves the menu open.
-fn group_entries(rows: Vec<MenuEntry>) -> Vec<MenuEntry> {
-    if rows.is_empty() {
-        return vec![MenuEntry::Label("Waiting for the server…".into())];
+fn group_entries(s: &App, rows: Vec<MenuEntry>) -> Vec<MenuEntry> {
+    if !rows.is_empty() {
+        return rows;
     }
-    rows
+    let why = if s.server().groups_hidden {
+        "The server doesn't show its groups."
+    } else {
+        "Waiting for the server…"
+    };
+    vec![MenuEntry::Label(why.into())]
 }
 
 /// Tickable rows: any number of server groups for everyone picked.
@@ -268,8 +261,9 @@ fn channel_group_rows(s: &App, ids: &[u16]) -> Vec<MenuEntry> {
 
 /// The member context menu, about one person or everyone picked. What you do every day stands in
 /// it by what it is for: talking to them, how you hear and see them, what they are to you while
-/// Settings has friends and blocked people marked, then who and where they are. Their groups, kicking and banning wait in Manage, so the menu itself is short
-/// and has no red in it.
+/// Settings has friends and blocked people marked, then who and where they are. Their groups,
+/// kicking and banning wait in Manage, so the menu itself is short and has no red in it. For
+/// several people it has only what makes sense to do with all of them at once.
 pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let Some((id, point)) = s.ui.member_menu else {
         return;
@@ -285,16 +279,16 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     } else {
         member.name.clone()
     };
-    let k = &menu_kit(t, k);
+    let k = &menus::kit(t, k);
     if s.ui.member_stats && ids.len() == 1 {
         stats(s, t, k, layer, member, title, point);
         return;
     }
-    let mut menu = context_menu("member-menu", el(), Some(point))
+    let mut menu = menus::at_pointer(s, "member-menu", point, layer)
         .label(title.clone())
         .min_width(200.0)
         .on_close(close)
-        .custom(heading(t, title))
+        .custom(heading(t, "member-menu-title", title))
         .separator();
     // An entry that is done once it is picked.
     let pick = |item: MenuItem, message: Message| {
@@ -303,15 +297,56 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             dispatch(s, tx, message.clone());
         })
     };
-    if ids.len() == 1 && !member.is_self {
-        let denied = member.can_poke == Some(false);
-        let mut poke = MenuItem::new("Poke…")
-            .key("member-menu-poke")
-            .lead(glyph(t, &icons::POKE))
-            .disabled(denied);
-        if denied {
-            poke = poke.description("Not allowed by the server");
+    if ids.len() == 1 && member.is_self {
+        let (label, message) = if s.server().away.is_some() {
+            ("I'm Back", Message::ComeBack)
+        } else {
+            ("Away…", Message::OpenAway)
+        };
+        menu = menu
+            .item(pick(
+                MenuItem::new(label)
+                    .key("member-menu-away")
+                    .lead(glyph(t, &icons::MOON)),
+                message,
+            ))
+            .item(
+                MenuItem::new("Change Nickname…")
+                    .key("member-menu-nickname")
+                    .lead(glyph(t, &icons::PENCIL))
+                    .on_select_tx(|s: &mut App, tx: &mut Tx| {
+                        close(s);
+                        super::settings::change_nickname(s, tx);
+                    }),
+            )
+            .separator();
+    }
+    let others: Vec<&client::Member> = (ids.iter())
+        .filter_map(|id| s.find_member(*id))
+        .filter(|member| !member.is_self)
+        .collect();
+    let mut poke = MenuItem::new("Poke…")
+        .key("member-menu-poke")
+        .lead(glyph(t, &icons::POKE));
+    if others.iter().any(|member| member.can_poke == Some(false)) {
+        poke = poke.disabled(true).description(DENIED);
+    }
+    let mute = |muted| {
+        MenuItem::new(if muted { "Unmute" } else { "Mute" })
+            .key("member-menu-mute")
+            // One glyph for both, so it never looks like Volume's below it.
+            .lead(glyph(t, &icons::SPEAKER_X))
+    };
+    if ids.len() > 1 {
+        menu = menu.item(pick(poke, Message::PokePeople(ids.clone())));
+        // Without their identity there is nothing to remember it by.
+        let mut known = others.iter().filter(|member| !member.uid.is_empty());
+        if known.clone().next().is_some() {
+            let muted = known.all(|member| s.user_audio(&member.uid).muted);
+            menu = menu.item(pick(mute(muted), Message::MutePeople(ids.clone(), !muted)));
         }
+        menu = menu.separator();
+    } else if !member.is_self {
         menu = menu
             .item(pick(
                 MenuItem::new("Message")
@@ -331,13 +366,7 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             menu = menu
                 .item(whisper_item(s, t, member))
                 .separator()
-                .item(pick(
-                    MenuItem::new(if audio.muted { "Unmute" } else { "Mute" })
-                        .key("member-menu-mute")
-                        // One glyph for both, so it never looks like Volume's below it.
-                        .lead(glyph(t, &icons::SPEAKER_X)),
-                    Message::ToggleUserMute(id),
-                ))
+                .item(pick(mute(audio.muted), Message::ToggleUserMute(id)))
                 .item(pick(volume, Message::OpenUserVolume(id)))
                 .item(pick(
                     MenuItem::new("Always Watch")
@@ -388,6 +417,9 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 }),
         );
     }
+    if let Some((item, bring)) = bring_item(s, t, &ids) {
+        menu = menu.item(pick(item, bring));
+    }
     menu = menu
         .item(move_item(s, t, member, &ids))
         .item(manage_item(s, t, &ids));
@@ -403,44 +435,69 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let _ = menu.build(k, layer);
 }
 
+/// Bringing whoever isn't in your channel there, without a search for it among all of them.
+fn bring_item(s: &App, t: &Theme, ids: &[u16]) -> Option<(MenuItem, Message)> {
+    let yours = s.server().state.current.as_ref()?.id;
+    let ids: Vec<u16> = (ids.iter().copied())
+        .filter(|id| s.own_id() != Some(*id) && s.member_channel(*id) != Some(yours))
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let mut item = MenuItem::new("Move to Your Channel")
+        .key("member-menu-bring")
+        .lead(glyph(t, &icons::LOCATE));
+    if !s.can_move(&ids) {
+        // Move to Channel right under it is off as well, and says why in the menu itself.
+        item = item.aria_disabled(true).help(DENIED);
+    }
+    Some((item, Message::MoveMembers(ids, yours)))
+}
+
 /// Moving everyone picked to a channel, or joining one yourself.
 fn move_item(s: &App, t: &Theme, member: &client::Member, ids: &[u16]) -> MenuItem {
-    let channels: Vec<MenuEntry> = s
-        .server()
-        .state
-        .channels
-        .iter()
-        .filter(|channel| {
-            channel.spacer().is_none()
-                && !ids
-                    .iter()
-                    .all(|id| channel.members.iter().any(|member| member.id == *id))
-        })
-        .map(|channel| {
-            let ids = ids.to_vec();
-            let target = channel.id;
+    let yourself = member.is_self && ids.len() == 1;
+    let server = s.server();
+    let list = &server.state.channels;
+    // The channel all of them are in already.
+    let here = (ids.first().and_then(|id| s.member_channel(*id)))
+        .filter(|here| ids.iter().all(|id| s.member_channel(*id) == Some(*here)));
+    let entry = |row| match row {
+        Row::Label(name) => MenuEntry::Label(name),
+        Row::Line => MenuEntry::Separator,
+        Row::Channel { place, name, step } => {
+            let channel = &list[place];
             let kind = if channel.has_password {
                 &icons::LOCK
             } else {
                 &icons::VOLUME
             };
-            MenuEntry::item(
-                MenuItem::new(format!(
-                    "{}{}",
-                    "    ".repeat(channel.depth.min(6)),
-                    channel.name
-                ))
-                .lead(glyph(t, kind))
+            let (people, target) = (ids.to_vec(), channel.id);
+            let mut item = MenuItem::new(name)
+                .lead(glyph(t, kind).ml(super::home::indent(step)))
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                     close(s);
-                    dispatch(s, tx, Message::MoveMembers(ids.clone(), target));
-                }),
-            )
-        })
+                    dispatch(s, tx, Message::MoveMembers(people.clone(), target));
+                });
+            if here == Some(target) {
+                item = item.aria_disabled(true).help(match (yourself, ids) {
+                    (true, _) => "You're in this channel".to_owned(),
+                    (false, [_]) => format!("{} is in this channel", member.name),
+                    _ => "They're all in this channel".to_owned(),
+                });
+            } else if let Some(refusal) = channel.join_access.refusal().filter(|_| yourself) {
+                item = item.aria_disabled(true).help(refusal);
+            }
+            MenuEntry::item(item)
+        }
+    };
+    let channels: Vec<MenuEntry> = places::rows(list, &server.whole_tree(), here)
+        .into_iter()
+        .map(entry)
         .collect();
     let allowed = s.can_move(ids);
     let movable = allowed && !channels.is_empty();
-    let item = MenuItem::new(if member.is_self && ids.len() == 1 {
+    let item = MenuItem::new(if yourself {
         "Join Channel"
     } else {
         "Move to Channel"
@@ -452,7 +509,7 @@ fn move_item(s: &App, t: &Theme, member: &client::Member, ids: &[u16]) -> MenuIt
         item.submenu(channels, s.ui.move_menu)
             .on_submenu(|s: &mut App, open| s.ui.move_menu = open)
     } else if !allowed {
-        item.description("Not allowed by the server")
+        item.description(DENIED)
     } else {
         item
     }
@@ -483,7 +540,7 @@ fn manage_item(s: &App, t: &Theme, ids: &[u16]) -> MenuItem {
             MenuItem::new(label)
                 .key(key)
                 .lead(glyph(t, of))
-                .submenu(group_entries(rows), s.ui.groups_menu == Some(which))
+                .submenu(group_entries(s, rows), s.ui.groups_menu == Some(which))
                 .on_submenu_tx(move |s: &mut App, open, tx: &mut Tx| {
                     if open {
                         s.ui.groups_menu = Some(which);
@@ -534,7 +591,7 @@ fn manage_item(s: &App, t: &Theme, ids: &[u16]) -> MenuItem {
         entries.push(MenuEntry::item(
             MenuItem::new(label)
                 .key(key)
-                .lead(icon(of, 14.0).color(t.poor.alpha(0.75)))
+                .lead(menus::danger_glyph(t, of))
                 .danger(true)
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                     close(s);
@@ -572,7 +629,7 @@ fn stats(
     // Back is the page's only entry, and carries the name the menu is headed by.
     let mut k = k.clone();
     k.ty.ui_compact = ty::BODY_STRONG;
-    let menu = context_menu("member-menu", el(), Some(point))
+    let menu = menus::at_pointer(s, "member-menu", point, layer)
         .label(format!("Stats of {title}"))
         .min_width(300.0)
         .on_close(close)
@@ -599,6 +656,11 @@ fn stats(
         .items_stretch()
         .py(4.0);
     let mut empty = true;
+    if let Some(message) = &member.away {
+        let message = if message.is_empty() { "Yes" } else { message };
+        table = table.child(fact_words(t, "Away", message));
+        empty = false;
+    }
     for (index, facts) in facts(stats, since, chrono::Local::now())
         .into_iter()
         .filter(|facts| !facts.is_empty())
@@ -616,25 +678,27 @@ fn stats(
     }
     if empty {
         table = table.child(
-            row()
-                .h(FACT_ROW)
-                .px(INSET)
-                .center_y()
-                .child(text("The server didn't say").font(ty::BODY).color(t.muted)),
+            row().h(FACT_ROW).px(INSET).center_y().child(
+                text("The server doesn't show their stats")
+                    .font(ty::BODY)
+                    .color(t.muted),
+            ),
         );
     }
     let _ = menu.custom(table).build(&k, layer);
 }
 
 /// A line of the Stats page, lower than a menu's, as nothing presses it.
-const FACT_ROW: f32 = 24.0;
+pub(super) const FACT_ROW: f32 = 24.0;
 /// The column its labels stand in, so that the values start on one line close beside them.
 const FACT_LABEL: f32 = 72.0;
+/// How far words somebody typed run beside a label before they go on below.
+const FACT_WORDS: f32 = 222.0;
 
 /// One line of the Stats page: what it is, and what the server said or `None` until it has.
 type Fact = (&'static str, Option<String>);
 
-fn fact_row(t: &Theme, label: &'static str, value: Option<String>) -> El {
+pub(super) fn fact_row(t: &Theme, label: &'static str, value: Option<String>) -> El {
     let value = match value {
         Some(value) => text(value).color(t.text),
         None => text("–").color(t.faint).a11y_hidden(),
@@ -653,6 +717,35 @@ fn fact_row(t: &Theme, label: &'static str, value: Option<String>) -> El {
                 .child(text(label).font(ty::BODY).color(t.muted)),
         )
         .child(el().role("definition").child(value.font(ty::BODY)))
+}
+
+/// The same with words somebody typed, which can take several lines: the label stands beside the
+/// first.
+pub(super) fn fact_words(t: &Theme, label: &'static str, words: &str) -> El {
+    row()
+        .key(format!("fact-{label}"))
+        .role("none")
+        .min_h(FACT_ROW)
+        .px(INSET)
+        .py(4.0)
+        .gap(INSET)
+        .items_start()
+        .child(
+            el().role("term")
+                .w(FACT_LABEL)
+                .shrink_by(0.0)
+                .child(text(label).font(ty::BODY).color(t.muted)),
+        )
+        .child(
+            col().role("definition").w(FACT_WORDS).child(
+                text(words.to_owned())
+                    .font(ty::BODY)
+                    .color(t.text)
+                    .w_full()
+                    .wrap()
+                    .wrap_anywhere(),
+            ),
+        )
 }
 
 /// What the Stats page says: about them, then about the client they use. The lines nearly
@@ -684,8 +777,8 @@ fn facts(
         "Visits",
         stats.connections.map(|count| {
             let count = thousands(count);
-            match stats.first_seen {
-                Some(first) => format!("{count} since {}", day(first, now)),
+            match stats.first_seen.and_then(local_date) {
+                Some(first) => format!("{count} since {}", short_date(first, now.date_naive())),
                 None => count,
             }
         }),
@@ -697,7 +790,7 @@ fn facts(
         None => !stats.complete,
     };
     if let Some(at) = stats.last_connected.filter(|at| !this_visit(*at)) {
-        them.push(("Last visit", Some(moment(at, now))));
+        them.push(("Last visit", Some(moment(at))));
     }
     // TeamSpeak's own client gives a bare number; "3.?.?" is somebody else's.
     let version = stats.version.as_deref().map(|version| {
@@ -758,48 +851,6 @@ fn span(time: Duration) -> String {
         (_, 0) => format!("{days} d"),
         _ => format!("{days} d {hours} h"),
     }
-}
-
-fn local(unix: i64) -> Option<chrono::DateTime<chrono::Local>> {
-    chrono::DateTime::from_timestamp(unix, 0).map(|at| at.with_timezone(&chrono::Local))
-}
-
-/// A date, with its year only when it isn't this one: "14 Mar 2024", "2 Nov".
-fn day(unix: i64, now: chrono::DateTime<chrono::Local>) -> String {
-    use chrono::Datelike;
-    local(unix).map_or_else(String::new, |at| {
-        if at.year() == now.year() {
-            at.format("%-d %b").to_string()
-        } else {
-            at.format("%-d %b %Y").to_string()
-        }
-    })
-}
-
-/// A moment, by its day when that is recent: "Today 09:12", "Yesterday 21:40", "2 Nov, 18:05".
-fn moment(unix: i64, now: chrono::DateTime<chrono::Local>) -> String {
-    let Some(at) = local(unix) else {
-        return String::new();
-    };
-    let time = at.format("%H:%M");
-    match (now.date_naive() - at.date_naive()).num_days() {
-        0 => format!("Today {time}"),
-        1 => format!("Yesterday {time}"),
-        _ => format!("{}, {time}", day(unix, now)),
-    }
-}
-
-/// A count with thin separators every three digits: "1 284".
-pub(super) fn thousands(count: impl Into<u64>) -> String {
-    let digits = count.into().to_string();
-    let mut out = String::new();
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push('\u{202f}');
-        }
-        out.push(digit);
-    }
-    out
 }
 
 /// Whispering to someone: now, until stopped, or as part of a saved list.
@@ -884,12 +935,10 @@ pub fn ghost(s: &App, t: &Theme, layer: &mut Vec<El>) {
         many => format!("{} people", many.len()),
     };
     let target = drag.target.and_then(|id| {
-        s.server()
-            .state
-            .channels
-            .iter()
-            .find(|channel| channel.id == id)
-            .map(|channel| channel.name.clone())
+        let mut channels = s.server().state.channels.iter();
+        let channel = channels.find(|channel| channel.id == id)?;
+        let shown = s.server().whole_tree().names.remove(&id);
+        Some(shown.map_or_else(|| channel.name.clone(), |shown| shown.name))
     });
     let label = match target {
         Some(channel) => format!("{who} → {channel}"),
@@ -921,7 +970,7 @@ pub fn ghost(s: &App, t: &Theme, layer: &mut Vec<El>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{channel_in_path, facts, moment, span, thousands};
+    use super::{channel_in_path, facts, span};
     use crate::client::MemberStats;
     use std::time::Duration;
 
@@ -963,7 +1012,7 @@ mod tests {
             [
                 ("Online", "1 min".to_owned()),
                 ("Last active", "Now".to_owned()),
-                ("Visits", "1\u{202f}284".to_owned()),
+                ("Visits", "1,284".to_owned()),
                 ("App", "TeamSpeak 3.6.2 · Linux".to_owned()),
             ]
         );
@@ -1000,14 +1049,6 @@ mod tests {
             "3 d 4 h"
         );
         assert_eq!(span(Duration::from_secs(86400 + 30 * 60)), "1 d");
-        assert_eq!(thousands(7u32), "7");
-        assert_eq!(thousands(1284u32), "1\u{202f}284");
-        assert_eq!(thousands(1_000_000u32), "1\u{202f}000\u{202f}000");
-        let now = chrono::Local::now();
-        let at = now.timestamp();
-        assert!(moment(at, now).starts_with("Today "));
-        assert!(moment(at - 86400, now).starts_with("Yesterday "));
-        assert!(moment(at - 10 * 86400, now).contains(", "));
     }
 
     #[test]

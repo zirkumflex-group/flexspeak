@@ -6,30 +6,50 @@
 //! choosing one opens its category at that row.
 
 mod account_page;
+mod bookmarks;
 mod contacts;
 mod whisper_page;
 
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
-use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, text};
-use rune_kit::{Kit, Switch, TextInput};
+use rune::{Color, El, Icon, Tx, col, el, icon, row, text};
+use rune_kit::{Kit, Select, SelectOption, Switch, TextInput};
 
 use super::theme::{Theme, motion, radius, shadow, size, ty};
 use super::widgets::{
     Range, Variant, button, choice, choice_of_words, divider, faint, field, form_row,
     form_row_with, group, group_note, group_title, icon_button, labelled, live_meter,
-    percent_slider, picker, scroll_page, slider, with_figure,
+    percent_slider, picker, scroll_page, slider, threshold_slider, with_figure,
 };
 use super::{dispatch, icons, send, updates};
+use crate::audio::DeviceChoice;
 use crate::settings::{Appearance, ColorScheme, ThemeName};
 use crate::{
     App, Message, SettingsPage, audio_processing, keyboard, permissions, shortcuts, transmission,
 };
 
+/// How wide a row's trailing control is. In a small window it leaves more of the row to the words
+/// beside it.
+fn control_width(s: &App) -> f32 {
+    if s.settings_page.is_some() && narrow(s.window_size.0) {
+        260.0
+    } else {
+        size::FORM_CONTROL
+    }
+}
+
 /// A trailing control at the form's control width.
-fn trailing(e: El) -> El {
-    el().w(size::FORM_CONTROL).child(e)
+fn trailing(s: &App, e: El) -> El {
+    el().w(control_width(s)).child(e)
+}
+
+/// A part of a page that starts folded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fold {
+    Sounds(crate::sounds::Group),
+    Contacts(crate::contacts::Standing),
+    MoreThemes,
 }
 
 /// One row of a section, what a search result calls it and the words that find it.
@@ -37,11 +57,11 @@ struct Row {
     /// Empty for a row with no name of its own: finding it offers its section.
     title: String,
     terms: String,
-    /// `None` for what search finds by its own name without a row of its own: a sound
-    /// folded away inside `group`, or a theme, which is a card inside the row at `at`.
+    /// `None` for what search finds by its own name without a row of its own: a sound or a person
+    /// folded away inside `fold`, or a theme, which is a card inside the row at `at`.
     el: Option<El>,
-    /// The sound group that has to be open for the row to show.
-    group: Option<crate::sounds::Group>,
+    /// What has to be open for the row to show.
+    fold: Option<Fold>,
     /// The key a result opens at, when that isn't this row.
     at: Option<String>,
     /// What tells the row apart in its section, where its title may be another's too.
@@ -60,7 +80,7 @@ fn item(title: impl Into<String>, terms: impl Into<String>, el: El) -> Row {
         title: title.into(),
         terms: terms.into(),
         el: Some(el),
-        group: None,
+        fold: None,
         at: None,
         id: None,
     }
@@ -72,7 +92,7 @@ fn found_at(title: impl Into<String>, at: impl Into<String>) -> Row {
         title: title.into(),
         terms: String::new(),
         el: None,
-        group: None,
+        fold: None,
         at: Some(at.into()),
         id: None,
     }
@@ -156,18 +176,33 @@ impl Section {
         self
     }
 
+    /// Whether a result can name the section: its title stands on `page`, over the rows or in the
+    /// header. Of one with a row that has no name, the section is all there is to find.
+    fn named_on(&self, page: SettingsPage) -> bool {
+        self.titled
+            || self.title == page.title()
+            || self.rows.iter().any(|row| row.title.is_empty())
+    }
+
     /// What `query` finds here on `page`: the section when it is named or one of its untitled
     /// rows is, and every titled row. The words may be spread over a row, its section and its
-    /// category, so "audio output" finds Output.
+    /// category, so "sound output" finds Output, but the category's name alone doesn't bring up
+    /// everything in it.
     fn find(&self, page: SettingsPage, query: &str, hits: &mut Vec<Hit>) {
-        let around = format!("{} {} {}", page.title(), self.title, self.terms);
-        let mut whole = matches(&around, query);
+        let own = format!("{} {}", self.title, self.terms);
+        let around = format!("{} {own}", page.title());
+        let mut whole = matches(&around, query) && touches(&own, query);
         let mut rows = Vec::new();
         for row in &self.rows {
             // What has no row of its own is found by its name alone, so naming the section
             // lists its rows and not every sound or theme in them.
             let found = match row.el {
-                Some(_) => matches(&format!("{around} {} {}", row.title, row.terms), query),
+                Some(_) => {
+                    let words = format!("{} {}", row.title, row.terms);
+                    matches(&format!("{around} {words}"), query)
+                        && touches(&format!("{own} {words}"), query)
+                }
+                None if row.at.is_some() => matches(&format!("{} {}", row.title, row.terms), query),
                 None => matches(&row.title, query),
             };
             if !found {
@@ -181,17 +216,17 @@ impl Section {
                     rank: rank(&row.title, &row.terms, query),
                     key: row.at.clone().unwrap_or_else(|| row.key(self.key)),
                     title: row.title.clone(),
-                    group: row.group,
+                    fold: row.fold,
                 });
             }
         }
-        if whole {
+        if whole && self.named_on(page) {
             hits.push(Hit {
                 page,
                 rank: rank(self.title, &around, query),
                 key: title_key(self.key),
                 title: self.title.to_owned(),
-                group: None,
+                fold: None,
             });
         }
         hits.extend(rows);
@@ -252,24 +287,42 @@ impl Section {
     }
 }
 
-/// One search result: a row or a section, and where it is.
+/// One search result: a row, a section or a whole category, and where it is.
 #[derive(Clone)]
 struct Hit {
     page: SettingsPage,
     title: String,
-    /// The key of what it opens on the page.
+    /// The key of what it opens on the page; empty for the category itself.
     key: String,
-    group: Option<crate::sounds::Group>,
+    fold: Option<Fold>,
     /// How well the title answers the query; higher leads.
     rank: u8,
 }
 
-/// Whether every word of `query` appears in `haystack`, ignoring case. An empty query finds all.
+/// Whether every word of `query` appears in `haystack`, whatever the case: "push-to-talk" finds
+/// "Push to talk", and "notifications" what only says notification. An empty query finds all.
 fn matches(haystack: &str, query: &str) -> bool {
-    let haystack = haystack.to_lowercase();
-    query
+    let haystack = plain(haystack);
+    plain(query)
         .split_whitespace()
-        .all(|word| haystack.contains(&word.to_lowercase()))
+        .all(|word| holds(&haystack, word))
+}
+
+/// Whether any word of `query` appears in `haystack`, by the same rules.
+fn touches(haystack: &str, query: &str) -> bool {
+    let haystack = plain(haystack);
+    plain(query)
+        .split_whitespace()
+        .any(|word| holds(&haystack, word))
+}
+
+fn plain(words: &str) -> String {
+    words.to_lowercase().replace('-', " ")
+}
+
+fn holds(haystack: &str, word: &str) -> bool {
+    let one = word.strip_suffix('s').filter(|one| one.len() > 2);
+    haystack.contains(word) || one.is_some_and(|one| haystack.contains(one))
 }
 
 /// A title that is the query leads, then one that starts with it, holds it, or holds its words;
@@ -295,7 +348,7 @@ fn rank(title: &str, terms: &str, query: &str) -> u8 {
 }
 
 /// Everything `query` finds in Settings, best first and otherwise in the categories' order.
-fn search(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, query: &str) -> Vec<Hit> {
+fn search(s: &App, t: &Theme, k: &Kit, query: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     // The sections are built only to be read, so the menus they open go nowhere.
     let mut menus = Vec::new();
@@ -303,20 +356,76 @@ fn search(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, query: &str) -> Vec<Hit
         .into_iter()
         .filter(|page| offered(s, *page))
     {
-        for section in sections(s, cx, t, k, &mut menus, page) {
+        let before = hits.len();
+        for section in sections(s, t, k, &mut menus, page) {
             section.find(page, query, &mut hits);
+        }
+        // The category itself, unless something in it is called the same.
+        if matches(page.title(), query)
+            && hits[before..].iter().all(|hit| hit.title != page.title())
+        {
+            hits.push(Hit {
+                page,
+                rank: rank(page.title(), "", query),
+                key: String::new(),
+                title: page.title().to_owned(),
+                fold: None,
+            });
         }
     }
     hits.sort_by_key(|hit| std::cmp::Reverse(hit.rank));
     hits
 }
 
+/// Opens the field for what you are called on the server on screen, ready to type in: the
+/// server's own, where it has one, or the nickname all the others go by.
+pub(super) fn change_nickname(s: &mut App, tx: &mut Tx) {
+    let address = s.server().address.trim();
+    let own = s
+        .servers
+        .iter()
+        .position(|server| server.address.trim() == address && server.own_nickname().is_some());
+    // Selected, so that what is typed takes the old one's place.
+    let select = |field: &mut rune::TextEdit| {
+        (field.anchor, field.focus) = (0, field.text.len());
+        field.focused = true;
+    };
+    if let Some(index) = own {
+        dispatch(s, tx, Message::EditServer(index));
+        s.sync_fields();
+        select(&mut s.ui.server_nickname);
+        return;
+    }
+    let hit = Hit {
+        page: SettingsPage::Servers,
+        title: "Nickname".to_owned(),
+        key: row_key("identity", "Nickname"),
+        fold: None,
+        rank: 0,
+    };
+    open_hit(s, tx, &hit);
+    s.sync_fields();
+    select(&mut s.ui.nickname);
+    // Of two fields that want the cursor, the first on the page would get it.
+    s.ui.settings_search.focused = false;
+}
+
 /// Opens a result's category at its row and marks the row for a moment.
 fn open_hit(s: &mut App, tx: &mut Tx, hit: &Hit) {
-    if let Some(group) = hit.group {
-        s.ui.sound_groups.insert(group);
+    match hit.fold {
+        Some(Fold::Sounds(group)) => {
+            s.ui.sound_groups.insert(group);
+        }
+        Some(Fold::Contacts(standing)) => {
+            s.ui.all_contacts.insert(standing);
+        }
+        Some(Fold::MoreThemes) => s.ui.more_themes = Some(true),
+        None => {}
     }
     dispatch(s, tx, Message::OpenSettings(hit.page));
+    if hit.key.is_empty() {
+        return;
+    }
     s.ui.settings_jumps += 1;
     let jump = s.ui.settings_jumps;
     s.ui.settings_target = Some((hit.key.clone(), jump));
@@ -333,19 +442,20 @@ fn open_hit(s: &mut App, tx: &mut Tx, hit: &Hit) {
 
 fn page_icon(page: SettingsPage) -> &'static Icon {
     match page {
-        SettingsPage::Server => &icons::SERVER,
+        SettingsPage::Servers => &icons::SERVER,
+        SettingsPage::Friends => &icons::USERS,
         SettingsPage::Appearance => &icons::PALETTE,
         SettingsPage::Chat => &icons::MESSAGE,
         SettingsPage::Streaming => &icons::MONITOR_UP,
-        SettingsPage::Audio => &icons::AUDIO_LINES,
-        SettingsPage::Sounds => &icons::VOLUME_2,
+        SettingsPage::Microphone => &icons::MIC,
+        SettingsPage::Sound => &icons::VOLUME_2,
         SettingsPage::Shortcuts => &icons::KEYBOARD,
         SettingsPage::Whisper => &icons::WHISPER,
         SettingsPage::Permissions => &icons::SHIELD,
         SettingsPage::Account => &icons::USER,
         SettingsPage::General => &icons::SETTINGS,
         SettingsPage::Updates => &icons::DOWNLOAD,
-        SettingsPage::Errors => &icons::TRIANGLE_ALERT,
+        SettingsPage::Diagnostics => &icons::TRIANGLE_ALERT,
     }
 }
 
@@ -354,7 +464,8 @@ const NAV: &[(Option<&str>, &[SettingsPage])] = &[
     (
         None,
         &[
-            SettingsPage::Server,
+            SettingsPage::Servers,
+            SettingsPage::Friends,
             SettingsPage::Appearance,
             SettingsPage::Chat,
             SettingsPage::Streaming,
@@ -363,11 +474,10 @@ const NAV: &[(Option<&str>, &[SettingsPage])] = &[
     (
         Some("Voice"),
         &[
-            SettingsPage::Audio,
-            SettingsPage::Sounds,
+            SettingsPage::Microphone,
+            SettingsPage::Sound,
             SettingsPage::Shortcuts,
             SettingsPage::Whisper,
-            SettingsPage::Permissions,
         ],
     ),
     (
@@ -376,52 +486,47 @@ const NAV: &[(Option<&str>, &[SettingsPage])] = &[
             SettingsPage::Account,
             SettingsPage::General,
             SettingsPage::Updates,
-            SettingsPage::Errors,
+            SettingsPage::Permissions,
+            SettingsPage::Diagnostics,
         ],
     ),
 ];
 
-fn sections(
-    s: &App,
-    cx: &mut Cx<App>,
-    t: &Theme,
-    k: &Kit,
-    layer: &mut Vec<El>,
-    page: SettingsPage,
-) -> Vec<Section> {
+fn sections(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, page: SettingsPage) -> Vec<Section> {
     match page {
-        SettingsPage::Server => vec![
-            servers_section(s, t, k),
-            identity_section(s, t, k),
-            contacts::section(s, t, k),
-            channel_tree_section(s, t, k),
-        ],
+        SettingsPage::Servers => vec![servers_section(s, t, k), identity_section(s, t, k)],
+        SettingsPage::Friends => contacts::sections(s, t, k),
         SettingsPage::Appearance => appearance_sections(s, t, k),
         SettingsPage::Chat => chat_sections(s, t, k),
         SettingsPage::Streaming => vec![watching_section(s, t, k), streaming_section(s, t, k)],
-        SettingsPage::Audio => vec![
+        SettingsPage::Microphone => vec![
             Section::boxed(
-                "audio",
-                "Devices",
-                "audio sound refresh",
-                audio_rows(s, cx, t, k, layer),
-            )
-            .action(refresh_devices(t)),
+                "microphone",
+                "Device",
+                "audio sound capture",
+                microphone_rows(s, t, k, layer),
+            ),
+            transmission_section(s, t, k, layer),
             Section::boxed(
                 "processing",
-                "Microphone Processing",
+                "Processing",
                 "audio voice filter",
                 processing_rows(s, t, k, layer),
             ),
-            Section::boxed(
-                "transmission",
-                "Voice Transmission",
-                "audio talk send",
-                transmission_rows(s, t, k, layer),
-            ),
             muting_section(s, t, k),
         ],
-        SettingsPage::Sounds => sound_sections(s, t, k, layer),
+        SettingsPage::Sound => {
+            let mut playback = playback_rows(s, t, k, layer);
+            playback.push(even_out_voices_row(s, t, k));
+            let mut sections = vec![Section::boxed(
+                "playback",
+                "Playback",
+                "audio sound",
+                playback,
+            )];
+            sections.extend(sound_sections(s, t, k, layer));
+            sections
+        }
         SettingsPage::Shortcuts => {
             let mut section = shortcut_section(s, t, k);
             section.rows.push(extra_modifiers_row(s, t, k));
@@ -442,8 +547,12 @@ fn sections(
             ),
         ],
         SettingsPage::Account => account_page::sections(s, t, k),
-        SettingsPage::General => general_sections(s, t, k),
-        SettingsPage::Errors => vec![diagnostics_section(s, t, k), error_log_section(s, t)],
+        SettingsPage::General => vec![window_section(s, t, k)],
+        SettingsPage::Diagnostics => vec![
+            diagnostics_section(s, t, k),
+            file_section(s, t),
+            error_log_section(s, t),
+        ],
     }
 }
 
@@ -640,14 +749,7 @@ const PANEL: f32 = 936.0;
 
 /// The floating Settings window, when it is open. Its menus go above it in `layer`. It takes
 /// every press while it is open, so the `notices` over it belong to it.
-pub fn window(
-    s: &App,
-    cx: &mut Cx<App>,
-    t: &Theme,
-    k: &Kit,
-    notices: Option<El>,
-    layer: &mut Vec<El>,
-) {
+pub fn window(s: &App, t: &Theme, k: &Kit, notices: Option<El>, layer: &mut Vec<El>) {
     let Some(page) = s.settings_page else {
         return;
     };
@@ -655,7 +757,7 @@ pub fn window(
     let searching = !query.is_empty();
     let mut menus = Vec::new();
     let hits: Rc<[Hit]> = if searching {
-        search(s, cx, t, k, query).into()
+        search(s, t, k, query).into()
     } else {
         Rc::from([])
     };
@@ -666,7 +768,7 @@ pub fn window(
         .padding(size::PAGE)
         .gap(18.0)
         .children(
-            sections(s, cx, t, k, &mut menus, page)
+            sections(s, t, k, &mut menus, page)
                 .into_iter()
                 .map(|section| section.render(t, target)),
         );
@@ -734,7 +836,7 @@ pub fn window(
             if searching {
                 results(s, t, k, query, &hits)
             } else {
-                nav(s, t, page)
+                nav(s, t, k, page)
             },
             sidebar_width(s.window_size.0),
         ))
@@ -775,6 +877,7 @@ pub fn window(
     server_dialog(s, t, k, layer);
     whisper_page::dialogs(s, t, k, layer);
     contacts::dialog(s, t, k, layer);
+    bookmarks::dialog(s, t, k, layer);
 }
 
 /// Below the default width, the panel keeps a smaller margin and a narrower sidebar.
@@ -803,13 +906,23 @@ fn sidebar(t: &Theme, search: El, list: El, width: f32) -> El {
         .child(list)
 }
 
-/// Whether there is such a page here: a build that knows no backend has no accounts.
+/// Whether there is such a page here: a build that knows no backend has no accounts, and where
+/// the system asks about nothing but the microphone, its answer stands on that page.
 fn offered(s: &App, page: SettingsPage) -> bool {
-    page != SettingsPage::Account || s.monster.online()
+    use permissions::{Kind, Status};
+    match page {
+        SettingsPage::Account => s.monster.online(),
+        SettingsPage::Permissions => [Kind::Screen, Kind::SystemAudio]
+            .into_iter()
+            .any(|kind| s.permissions.status[kind.index()] != Status::NotRequired),
+        _ => true,
+    }
 }
 
-/// The categories under their headings.
-fn nav(s: &App, t: &Theme, page: SettingsPage) -> El {
+/// The categories under their headings. In a small window they stand closer, and scroll if they
+/// still don't fit.
+fn nav(s: &App, t: &Theme, k: &Kit, page: SettingsPage) -> El {
+    let height = if narrow(s.window_size.0) { 28.0 } else { 32.0 };
     let mut nav = col()
         .key("settings-nav")
         .w_full()
@@ -823,15 +936,19 @@ fn nav(s: &App, t: &Theme, page: SettingsPage) -> El {
                     .font(ty::CAPTION)
                     .color(t.faint)
                     .px(10.0)
-                    .pt(14.0)
+                    .pt(height - 18.0)
                     .pb(4.0),
             );
         }
         for &p in pages.iter().filter(|page| offered(s, **page)) {
-            nav = nav.child(nav_item(t, p, p == page));
+            nav = nav.child(nav_item(t, p, p == page).h(height));
         }
     }
-    nav
+    el().key("settings-nav-pane")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(scroll_page(k, "settings-nav-scroll", nav))
 }
 
 /// What a search found, in the categories' place: each result names a setting and its
@@ -877,10 +994,15 @@ fn results(s: &App, t: &Theme, k: &Kit, query: &str, hits: &Rc<[Hit]>) -> El {
 
 fn result(t: &Theme, hits: &Rc<[Hit]>, index: usize, hit: &Hit, picked: bool) -> El {
     let hits = hits.clone();
+    let place = if hit.key.is_empty() {
+        "Category"
+    } else {
+        hit.page.title()
+    };
     row()
         .key(format!("result-{index}"))
         .role("option")
-        .label(format!("{}, {}", hit.title, hit.page.title()))
+        .label(format!("{}, {place}", hit.title))
         .checked(picked)
         .w_full()
         .min_h(40.0)
@@ -923,11 +1045,12 @@ fn result(t: &Theme, hits: &Rc<[Hit]>, index: usize, hit: &Hit, picked: bool) ->
                     text(hit.title.clone())
                         .font(ty::BODY)
                         .color(t.text)
-                        .truncate()
+                        .w_full()
+                        .max_lines(2)
                         .a11y_hidden(),
                 )
                 .child(
-                    text(hit.page.title())
+                    text(place)
                         .font(ty::CAPTION)
                         .color(t.faint)
                         .truncate()
@@ -1000,7 +1123,6 @@ fn nav_item(t: &Theme, page: SettingsPage, active: bool) -> El {
         .label(page.title())
         .checked(active)
         .w_full()
-        .h(32.0)
         .px(10.0)
         .gap(10.0)
         .center_y()
@@ -1086,10 +1208,10 @@ fn servers_section(s: &App, t: &Theme, k: &Kit) -> Section {
                     .children(session.map(|session| {
                         badge(
                             t,
-                            if session.connected {
+                            if session.connected && !session.stopping {
                                 "Connected"
                             } else {
-                                "Connecting"
+                                session.progress()
                             },
                         )
                     })),
@@ -1099,7 +1221,7 @@ fn servers_section(s: &App, t: &Theme, k: &Kit) -> Section {
             }
             if let Some(channel) = &server.default_channel {
                 names = names.child(
-                    text(format!("Joins {} on connect", channel.name))
+                    text(format!("Joins {}", channel.name))
                         .font(ty::CAPTION)
                         .color(t.faint)
                         .truncate_fade(),
@@ -1145,7 +1267,6 @@ fn servers_section(s: &App, t: &Theme, k: &Kit) -> Section {
                         Variant::Secondary,
                         Some(Message::Connect(index)),
                     )
-                    .help(format!("Connect to {}", server.title()))
                 }))
                 .child(
                     row()
@@ -1185,8 +1306,8 @@ fn servers_section(s: &App, t: &Theme, k: &Kit) -> Section {
                 ..item(
                     server.title(),
                     format!(
-                        "server {} {} {} auto connect launch startup password default channel \
-                         icon picture nickname",
+                        "server {} {} {} auto connect autoconnect launch startup password \
+                         default channel icon picture nickname",
                         server.name, server.own_name, server.address
                     ),
                     e,
@@ -1195,21 +1316,29 @@ fn servers_section(s: &App, t: &Theme, k: &Kit) -> Section {
         })
         .collect();
     rows.push(found_at("Add server", title_key("servers")));
-    Section::boxed(
+    let import = bookmarks::import_button(s, t);
+    if import.is_some() {
+        rows.push(found_at(bookmarks::IMPORT, title_key("servers")));
+    }
+    let section = Section::boxed(
         "servers",
         "Saved Servers",
         "servers list bookmarks address hostname",
         rows,
     )
     // Where the saved servers' card has it while you're disconnected.
-    .action(icon_button(
+    .action(row().gap(2.0).children(import).child(icon_button(
         t,
         "add-server-settings",
         &icons::PLUS,
         "Add server",
         Variant::Ghost,
         Some(Message::AddServer),
-    ))
+    )));
+    match bookmarks::note(s, t) {
+        Some(note) => section.note(note),
+        None => section,
+    }
 }
 
 /// A word beside a name in the accent colour: the server in use.
@@ -1218,13 +1347,12 @@ fn badge(t: &Theme, label: &str) -> El {
 }
 
 fn identity_section(s: &App, t: &Theme, k: &Kit) -> Section {
-    let idle = s.idle();
-    let mut control = col().w(size::FORM_CONTROL).gap(4.0).child(field(
+    let mut control = col().w(control_width(s)).gap(4.0).child(field(
         k,
         &s.ui.nickname,
         |s| &mut s.ui.nickname,
         "Nickname",
-        idle.then_some(Message::Nickname as fn(String) -> Message),
+        Some(Message::Nickname as fn(String) -> Message),
         Some(Message::CommitNickname),
     ));
     if let Some(error) = &s.nickname_error {
@@ -1243,27 +1371,21 @@ fn identity_section(s: &App, t: &Theme, k: &Kit) -> Section {
     };
     let import = row()
         .gap(size::GAP)
-        .child(
+        .children((!s.identities.teamspeak.is_empty()).then(|| {
             button(
                 t,
                 "import-identities",
                 if s.identities.importing {
                     "Importing…"
                 } else {
-                    "Import From TeamSpeak"
+                    "Import"
                 },
                 Some(&icons::DOWNLOAD),
                 Variant::Secondary,
-                (!s.identities.importing && !s.identities.teamspeak.is_empty())
-                    .then_some(Message::ImportIdentities),
+                (!s.identities.importing).then_some(Message::ImportIdentities),
             )
-            .help(if s.identities.teamspeak.is_empty() {
-                "TeamSpeak has no settings on this computer. Export your identity there and \
-                 import the file."
-            } else {
-                "Copies your identities. TeamSpeak keeps its own."
-            }),
-        )
+            .help("From TeamSpeak on this computer, which keeps its own")
+        }))
         .child(
             button(
                 t,
@@ -1279,16 +1401,7 @@ fn identity_section(s: &App, t: &Theme, k: &Kit) -> Section {
         item(
             "Nickname",
             "nickname name username identity",
-            form_row(
-                t,
-                "Nickname",
-                if idle {
-                    elsewhere.as_deref()
-                } else {
-                    Some("Disconnect to change it.")
-                },
-                control,
-            ),
+            form_row(t, "Nickname", elsewhere.as_deref(), control),
         ),
         item(
             "TeamSpeak identities",
@@ -1298,10 +1411,7 @@ fn identity_section(s: &App, t: &Theme, k: &Kit) -> Section {
                 .child(form_row(
                     t,
                     "TeamSpeak identities",
-                    Some(
-                        "A server knows you, and the groups it gave you, by your identity. Bring \
-                         yours over, then choose one for each server in Edit Server.",
-                    ),
+                    Some("Choose one for each server in Edit Server."),
                     import,
                 ))
                 .children(
@@ -1463,35 +1573,9 @@ pub(super) fn identity_field(
     )
 }
 
-/// Who the channel tree lists, on every server.
-fn channel_tree_section(s: &App, t: &Theme, k: &Kit) -> Section {
-    Section::boxed(
-        "channel-tree",
-        "Channel Tree",
-        "channels list members people clients",
-        vec![item(
-            "Hide system clients",
-            "hide system clients serveradmin server query bot admin lobby",
-            form_row(
-                t,
-                "Hide system clients",
-                Some("Such as serveradmin, the server's own query login."),
-                switch(
-                    "hide-system-clients",
-                    "Hide system clients",
-                    s.hide_system_clients
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                    true,
-                    k,
-                    |_, on| Message::HideSystemClients(on),
-                ),
-            ),
-        )],
-    )
-}
-
-/// The Add or Edit Server dialog, above the Settings window.
-fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+/// The Add or Edit Server dialog, while it is open: over the Settings window, or over whatever
+/// else it was opened from.
+pub fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let Some(editor) = &s.server_editor else {
         return;
     };
@@ -1526,6 +1610,22 @@ fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let chosen = editor.picture.is_some() || !editor.icon.is_empty();
     let called = [&editor.name, own, &editor.address];
     let called = called.into_iter().find(|name| !name.trim().is_empty());
+    let face = match (picture, called) {
+        // Nothing is known of it yet, so it has no initials and no color of its own.
+        (None, None) => el()
+            .size(size::CONTROL, size::CONTROL)
+            .center()
+            .fill(t.recess)
+            .child(icon(&icons::SERVER, 14.0).color(t.muted)),
+        (picture, called) => super::rail::face_of(
+            s,
+            picture,
+            called.unwrap_or_default(),
+            &editor.address,
+            size::CONTROL,
+            ty::SMALL_STRONG,
+        ),
+    };
     // Its picture leads its name, as in every list: the two are how the server looks here, and
     // what you are called on it is the field after them.
     let mut looks = row()
@@ -1533,17 +1633,9 @@ fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .gap(size::GAP)
         .center_y()
         .child(
-            super::rail::face_of(
-                s,
-                picture,
-                called.unwrap_or_default(),
-                &editor.address,
-                size::CONTROL,
-                ty::SMALL_STRONG,
-            )
-            .key("server-icon")
-            .radius(radius::CONTROL)
-            .a11y_hidden(),
+            face.key("server-icon")
+                .radius(radius::CONTROL)
+                .a11y_hidden(),
         )
         .child(
             field(
@@ -1617,7 +1709,7 @@ fn server_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 |s| &mut s.ui.server_nickname,
                 // The one you have there while this is empty.
                 s.nickname.trim(),
-                (!in_use).then_some(Message::ServerNickname as fn(String) -> Message),
+                Some(Message::ServerNickname as fn(String) -> Message),
                 Some(Message::SubmitServer),
             ),
         ))
@@ -1742,48 +1834,64 @@ fn file_section(s: &App, t: &Theme) -> Section {
         .as_ref()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "Unavailable".into());
-    Section::boxed(
+    let damaged = s.settings_damaged.as_ref().map(|why| {
+        let detail = format!("{why} {}", crate::settings::NOT_KEPT);
+        let detail = super::widgets::error_text(t, detail).w_full();
+        let start = button(
+            t,
+            "start-over",
+            "Start Over",
+            None,
+            Variant::Secondary,
+            idle.then_some(Message::StartOver),
+        );
+        item(
+            "Settings not loaded",
+            "damaged broken start over reset",
+            form_row_with(
+                t,
+                "Settings not loaded",
+                Some(detail),
+                start.help(if idle {
+                    "Starts with setup again and keeps the file as settings.damaged.json"
+                } else {
+                    "Disconnect to start over"
+                }),
+            ),
+        )
+    });
+    let section = Section::boxed(
         "settings-file",
         "Settings File",
         "storage save",
-        vec![
-            item(
+        damaged
+            .into_iter()
+            .chain([item(
                 "Location",
-                "settings file location path copy json portable reload disk",
+                "settings file location path copy json portable disk edit",
                 form_row(
                     t,
                     "Location",
                     Some(location.as_str()),
-                    row()
-                        .gap(size::GAP)
-                        .child(
-                            button(
-                                t,
-                                "reload",
-                                "Reload",
-                                Some(&icons::REFRESH),
-                                Variant::Secondary,
-                                idle.then_some(Message::ReloadSettings),
-                            )
-                            .help(if idle {
-                                "Read the file again after editing it"
-                            } else {
-                                "Disconnect to read the file again"
-                            }),
-                        )
-                        .child(button(
-                            t,
-                            "copy-path",
-                            "Copy Path",
-                            Some(&icons::COPY),
-                            Variant::Secondary,
-                            s.settings_path.as_ref().map(|_| Message::CopySettingsPath),
-                        )),
+                    button(
+                        t,
+                        "copy-path",
+                        "Copy Path",
+                        Some(&icons::COPY),
+                        Variant::Secondary,
+                        s.settings_path.as_ref().map(|_| Message::CopySettingsPath),
+                    ),
                 ),
-            ),
-            found_at("Reload settings file", row_key("settings-file", "Location")),
-        ],
-    )
+            )])
+            .collect(),
+    );
+    match &s.settings_edit_problem {
+        Some(why) => {
+            let problem = format!("{why} {}", crate::settings::GOES_ON);
+            section.note(super::widgets::error_text(t, problem).px(2.0))
+        }
+        None => section,
+    }
 }
 
 /// The width a page's sections have, from the window's.
@@ -1795,11 +1903,11 @@ fn content_width(s: &App) -> f32 {
         - 2.0 * size::PAGE
 }
 
-/// Cards in as many equal columns as `width` holds at `least` points each. A short last row
-/// keeps the columns' width.
-fn grid(width: f32, least: f32, cards: Vec<El>) -> El {
+/// Cards in as many equal columns as `width` holds at `least` points each, but no more than
+/// `most`. A short last row keeps the columns' width.
+fn grid(width: f32, least: f32, most: usize, cards: Vec<El>) -> El {
     const GAP: f32 = 12.0;
-    let columns = (((width + GAP) / (least + GAP)) as usize).max(1);
+    let columns = (((width + GAP) / (least + GAP)) as usize).clamp(1, most);
     let mut rows = col().w_full().gap(GAP);
     let mut cards = cards.into_iter().peekable();
     while cards.peek().is_some() {
@@ -1814,11 +1922,6 @@ fn grid(width: f32, least: f32, cards: Vec<El>) -> El {
         rows = rows.child(line);
     }
     rows
-}
-
-/// How the app sits on the desktop, then its settings file.
-fn general_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
-    vec![window_section(s, t, k), file_section(s, t)]
 }
 
 /// This build and the next one, whether updates download by themselves, and installing Flexspeak while it runs from somewhere temporary.
@@ -1873,7 +1976,7 @@ fn update_section(s: &App, t: &Theme, k: &Kit) -> Section {
     Section::boxed(
         "updates",
         "Updates",
-        "update upgrade version release download install restart automatic",
+        "update upgrade version release download install restart automatic about",
         rows,
     )
     .untitled()
@@ -1885,17 +1988,19 @@ fn appearance_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
     let width = content_width(s);
     let schemes = grid(
         width,
-        170.0,
+        150.0,
+        ColorScheme::ALL.len(),
         ColorScheme::ALL
             .into_iter()
             .map(|scheme| scheme_card(t, current, scheme))
             .collect(),
     )
     .role("radiogroup")
-    .label("Color scheme");
+    .label("Colour scheme");
     let themes = grid(
         width,
         112.0,
+        ThemeName::ALL.len(),
         ThemeName::ALL
             .into_iter()
             .map(|name| theme_card(t, current, name))
@@ -1905,8 +2010,8 @@ fn appearance_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
         interface_section(s, t, k),
         Section::open(
             "scheme",
-            "Color Scheme",
-            "appearance light dark system mode",
+            "Colour Scheme",
+            "appearance color light dark system mode",
             vec![item("", "", schemes)],
         ),
         Section::open(
@@ -1978,6 +2083,83 @@ fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
             )],
         ),
         Section::boxed(
+            "chat-new",
+            "New Messages",
+            "chat notification",
+            vec![
+                item(
+                    "Show while chat is folded",
+                    "show new messages popup pop-up toast hide hidden fold stream full screen",
+                    form_row(
+                        t,
+                        "Show while chat is folded",
+                        Some("For 5 seconds in the chat's corner, in full screen too."),
+                        switch(
+                            "chat-popups",
+                            "Show while chat is folded",
+                            options.popups,
+                            true,
+                            k,
+                            |s, popups| {
+                                Message::Chat(crate::chat::Action::Options(crate::settings::Chat {
+                                    popups,
+                                    ..s.chat_options
+                                }))
+                            },
+                        ),
+                    ),
+                ),
+                item(
+                    "Only private messages",
+                    "popup pop-up while chat is folded",
+                    form_row(
+                        t,
+                        "Only private messages",
+                        Some("Others only put a dot on the chat's button."),
+                        switch(
+                            "chat-popups-private",
+                            "Only private messages",
+                            options.popups_private_only,
+                            options.popups,
+                            k,
+                            |s, popups_private_only| {
+                                Message::Chat(crate::chat::Action::Options(crate::settings::Chat {
+                                    popups_private_only,
+                                    ..s.chat_options
+                                }))
+                            },
+                        ),
+                    ),
+                ),
+                item(
+                    "Notify me in the background",
+                    "tell me who wrote to me private messages mentions system windows mac notify \
+                     banner toast minimized tray away",
+                    form_row(
+                        t,
+                        "Notify me in the background",
+                        Some("Of private messages and mentions: who wrote, never what."),
+                        switch(
+                            "message-notices",
+                            "Notify me in the background",
+                            s.message_notices,
+                            true,
+                            k,
+                            |_, on| Message::TellOfMessages(on),
+                        ),
+                    ),
+                ),
+            ],
+        )
+        .note(group_note(
+            t,
+            if cfg!(target_os = "macos") {
+                "⇧⌘C opens and folds the chat."
+            } else {
+                "Ctrl+Shift+C opens and folds the chat."
+            },
+        )),
+        Section::boxed(
             "chat-history",
             "History",
             "chat history keep save store saved messages restart clear delete forget private database share shared account",
@@ -2029,11 +2211,16 @@ fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
                     form_row(
                         t,
                         "Saved conversations",
-                        Some(if s.ui.chat_clear_armed {
-                            "Every server's messages and pokes go for good."
-                        } else {
-                            "From every server, on this computer."
-                        }),
+                        Some(
+                            match (s.ui.chat_clear_armed, s.ui.chat_clear_failed) {
+                                (true, _) if options.shared_history && s.monster.session.is_some() => {
+                                    "Everything on this computer goes for good. Shared channels stay on the server."
+                                }
+                                (true, _) => "Everything on this computer goes for good.",
+                                (_, true) => "Couldn't clear the history. Try again in a moment.",
+                                _ => "From every server, on this computer.",
+                            },
+                        ),
                         button(
                             t,
                             "chat-history-clear",
@@ -2054,87 +2241,6 @@ fn chat_sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
             t,
             "Private messages and pokes stay on this computer, as plain text in chat.db.",
         )),
-        Section::boxed(
-            "chat-hidden",
-            "While Chat Is Folded",
-            "chat messages hide hidden fold folded popup pop-up notification toast stream",
-            vec![
-                item("Show new messages", 
-                    "show new messages popup pop-up notification",
-                    form_row(
-                        t,
-                        "Show new messages",
-                        Some("For 5 seconds in the chat's corner, in full screen too."),
-                        switch(
-                            "chat-popups",
-                            "Show new messages",
-                            options.popups,
-                            true,
-                            k,
-                            |s, popups| {
-                                Message::Chat(crate::chat::Action::Options(crate::settings::Chat {
-                                    popups,
-                                    ..s.chat_options
-                                }))
-                            },
-                        ),
-                    ),
-                ),
-                item("Only private messages", 
-                    "only private messages popup pop-up",
-                    form_row(
-                        t,
-                        "Only private messages",
-                        Some("Others only put a dot on the chat's button."),
-                        switch(
-                            "chat-popups-private",
-                            "Only private messages",
-                            options.popups_private_only,
-                            options.popups,
-                            k,
-                            |s, popups_private_only| {
-                                Message::Chat(crate::chat::Action::Options(crate::settings::Chat {
-                                    popups_private_only,
-                                    ..s.chat_options
-                                }))
-                            },
-                        ),
-                    ),
-                ),
-            ],
-        )
-        .note(group_note(
-            t,
-            if cfg!(target_os = "macos") {
-                "⇧⌘C opens and folds the chat."
-            } else {
-                "Ctrl+Shift+C opens and folds the chat."
-            },
-        )),
-        Section::boxed(
-            "chat-away",
-            "While the Window Is Away",
-            "chat messages notification toast banner minimized hidden tray background away",
-            vec![item(
-                "Tell me who wrote to me",
-                "private messages mentions notification system windows mac notify",
-                form_row(
-                    t,
-                    "Tell me who wrote to me",
-                    Some(
-                        "A system notification for private messages and mentions, without what they say.",
-                    ),
-                    switch(
-                        "message-notices",
-                        "Tell me who wrote to me",
-                        s.message_notices,
-                        true,
-                        k,
-                        |_, on| Message::TellOfMessages(on),
-                    ),
-                ),
-            )],
-        ),
     ]
 }
 
@@ -2170,7 +2276,7 @@ fn tray_row(s: &App, t: &Theme, k: &Kit) -> Row {
 }
 
 /// How large text and controls are drawn, a zoom over the whole window for screens where the
-/// usual size reads small, and whether anything moves.
+/// usual size reads small, whether anything moves, and who the channel tree lists.
 fn interface_section(s: &App, t: &Theme, k: &Kit) -> Section {
     use crate::settings::INTERFACE_SIZES;
     let sizes = choice_of_words(
@@ -2185,10 +2291,12 @@ fn interface_section(s: &App, t: &Theme, k: &Kit) -> Section {
             .iter()
             .position(|size| *size == s.interface_size),
     );
+    // The window may be too small to show what is chosen; see `super::interface_zoom`.
+    let held_back = super::interface_zoom(s) + 0.005 < f32::from(s.interface_size) / 100.0;
     Section::boxed(
         "interface",
         "Interface",
-        "size motion",
+        "",
         vec![
             item(
                 "Interface size",
@@ -2196,7 +2304,9 @@ fn interface_section(s: &App, t: &Theme, k: &Kit) -> Section {
                 form_row(
                     t,
                     "Interface size",
-                    Some(if cfg!(target_os = "macos") {
+                    Some(if held_back {
+                        "Make the window larger to see this size."
+                    } else if cfg!(target_os = "macos") {
                         "Also \u{2318}+ and \u{2318}\u{2212}."
                     } else {
                         "Also Ctrl+Plus and Ctrl+Minus."
@@ -2226,6 +2336,24 @@ fn interface_section(s: &App, t: &Theme, k: &Kit) -> Section {
                     ),
                 ),
             ),
+            item(
+                "Hide system clients",
+                "serveradmin server query bot admin lobby channel tree list members people clients",
+                form_row(
+                    t,
+                    "Hide system clients",
+                    Some("Such as serveradmin, the server's own query login."),
+                    switch(
+                        "hide-system-clients",
+                        "Hide system clients",
+                        s.hide_system_clients
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                        true,
+                        k,
+                        |_, on| Message::HideSystemClients(on),
+                    ),
+                ),
+            ),
         ],
     )
     .untitled()
@@ -2243,7 +2371,14 @@ fn window_section(s: &App, t: &Theme, k: &Kit) -> Section {
         "Close button",
         CloseButton::ALL
             .into_iter()
-            .map(|choice| (choice.title().to_owned(), Message::SetCloseButton(choice)))
+            .map(|choice| {
+                let title = match choice {
+                    // With no tray icon to come back from.
+                    CloseButton::HideToTray if !s.tray_available() => "Minimize",
+                    choice => choice.title(),
+                };
+                (title.to_owned(), Message::SetCloseButton(choice))
+            })
             .collect(),
         CloseButton::ALL
             .iter()
@@ -2308,7 +2443,7 @@ fn window_section(s: &App, t: &Theme, k: &Kit) -> Section {
     let idle = s.idle();
     rows.push(item(
         "First-run setup",
-        "run setup again onboarding welcome wizard redo restart",
+        "run setup again onboarding welcome wizard redo restart reset",
         form_row(
             t,
             "First-run setup",
@@ -2323,13 +2458,7 @@ fn window_section(s: &App, t: &Theme, k: &Kit) -> Section {
             ),
         ),
     ));
-    Section::boxed(
-        "window",
-        "Window",
-        "window close quit tray start startup",
-        rows,
-    )
-    .untitled()
+    Section::boxed("window", "Window", "", rows).untitled()
 }
 
 /// Only on an Omarchy desktop, where the app follows the desktop's theme unless told not to.
@@ -2369,19 +2498,32 @@ fn omarchy_section(s: &App, t: &Theme, k: &Kit, name: &str) -> Section {
     )
 }
 
-/// The bundled collections and the user's own themes, one group each.
+/// The bundled collections and the user's own themes, one group each. They are folded away
+/// until you open them or use one.
 fn more_themes(s: &App, t: &Theme) -> Section {
     let groups = s.theme_library.collections();
+    let used = [false, true]
+        .into_iter()
+        .any(|dark| s.appearance.extra_theme(dark).is_some());
+    let open = s.ui.more_themes.unwrap_or(used);
     let width = content_width(s);
-    let rows = groups
+    let names: Vec<&str> = groups.iter().map(|(name, _)| *name).collect();
+    let count: usize = groups.iter().map(|(_, themes)| themes.len()).sum();
+    let line = super::widgets::fold_row(
+        t,
+        "more-themes-open",
+        names.join(", "),
+        format!("{count} themes"),
+        open,
+        move |s| s.ui.more_themes = Some(!open),
+    );
+    let mut rows = vec![item("", "", line)];
+    let collections = groups
         .iter()
         .enumerate()
         .flat_map(|(index, (name, themes))| {
-            let cards = themes.iter().map(|theme| extra_card(s, t, theme));
-            let grid = grid(width, 140.0, cards.collect());
-            let collection = item(
-                name.to_string(),
-                "",
+            let cards = || {
+                let cards = themes.iter().map(|theme| extra_card(s, t, theme));
                 col()
                     .key(format!("collection-{name}"))
                     .w_full()
@@ -2389,49 +2531,69 @@ fn more_themes(s: &App, t: &Theme) -> Section {
                     .pt(if index == 0 { 0.0 } else { 8.0 })
                     .gap(6.0)
                     .child(faint(t, (*name).to_owned()).px(2.0))
-                    .child(grid),
-            );
+                    .child(grid(width, 140.0, usize::MAX, cards.collect()))
+            };
+            let collection = Row {
+                el: open.then(cards),
+                fold: Some(Fold::MoreThemes),
+                ..item(name.to_string(), "", el())
+            };
             // Each theme is found by name and opens at its collection.
             let at = row_key("more-themes", name);
             let themes: Vec<Row> = themes
                 .iter()
-                .map(|theme| found_at(format!("{name} {}", theme.label), at.clone()))
+                .map(|theme| Row {
+                    fold: Some(Fold::MoreThemes),
+                    ..found_at(format!("{name} {}", theme.label), at.clone())
+                })
                 .collect();
             std::iter::once(collection).chain(themes)
-        })
-        .collect();
-    let mut note =
-        col().w_full().gap(4.0).child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .child(
-                    col().grow(1.0).min_w(0.0).px(2.0).child(
-                        faint(t, "Add your own as custom_themes in settings.json.").w_full(),
-                    ),
-                )
-                .child(button(
-                    t,
-                    "open-settings-folder",
-                    "Open Folder",
-                    Some(&icons::FOLDER_OPEN),
-                    Variant::Secondary,
-                    s.settings_path
-                        .as_ref()
-                        .map(|_| Message::OpenSettingsFolder),
-                )),
-        );
-    for problem in &s.theme_library.problems {
-        note = note.child(super::widgets::error_text(t, format!("Skipped {problem}")));
-    }
-    Section::open(
+        });
+    rows.extend(collections);
+    let section = Section::open(
         "more-themes",
         "More Themes",
         "appearance theme custom tokyo night catppuccin omarchy",
         rows,
-    )
-    .note(note)
+    );
+    let problems = &s.theme_library.problems;
+    let unread = &s.settings_edit_problem;
+    if !open && problems.is_empty() && unread.is_none() {
+        return section;
+    }
+    let mut note = col().w_full().gap(4.0).child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(
+                col().grow(1.0).min_w(0.0).px(2.0).child(
+                    faint(
+                        t,
+                        "Add your own as custom_themes in settings.json. They show up here \
+                             when you save it.",
+                    )
+                    .w_full(),
+                ),
+            )
+            .child(button(
+                t,
+                "open-settings-folder",
+                "Open Folder",
+                Some(&icons::FOLDER_OPEN),
+                Variant::Secondary,
+                s.settings_path
+                    .as_ref()
+                    .map(|_| Message::OpenSettingsFolder),
+            )),
+    );
+    for problem in problems {
+        note = note.child(super::widgets::error_text(t, format!("Skipped {problem}")));
+    }
+    if let Some(problem) = unread {
+        note = note.child(super::widgets::error_text(t, problem.clone()));
+    }
+    section.note(note)
 }
 
 fn extra_card(s: &App, t: &Theme, theme: &crate::themes::Extra) -> El {
@@ -2548,9 +2710,7 @@ fn scheme_card(t: &Theme, current: &Appearance, scheme: ColorScheme) -> El {
         .role("radio")
         .label(scheme.title())
         .checked(selected)
-        .grow(1.0)
-        .w(0.0)
-        .min_w(150.0)
+        .w_full()
         .padding(8.0)
         .gap(8.0)
         .radius(radius::CARD)
@@ -2735,46 +2895,87 @@ fn orb(t: &Theme, current: &Appearance, name: ThemeName, dark: bool) -> El {
     e
 }
 
-/// Devices and the microphone test, then processing and transmission. Onboarding shows it.
-pub fn audio(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
-    let sections = sections(s, cx, t, k, layer, SettingsPage::Audio);
+/// What setup asks about sound: the devices, how loud, and when your voice is sent. The rest of
+/// the Microphone and Sound pages can wait until somebody misses it.
+pub fn audio(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
+    let mut devices = microphone_rows(s, t, k, layer);
+    devices.extend(playback_rows(s, t, k, layer));
+    let sections = [
+        Section::boxed("devices", "Devices", "", devices),
+        transmission_section(s, t, k, layer),
+    ];
     col()
         .w_full()
         .gap(18.0)
-        .children(sections.into_iter().map(|section| section.render(t, None)))
+        .children(sections.map(|section| section.render(t, None)))
 }
 
-/// Looks for microphones and speakers again, at the end of the devices' title, as the share
-/// dialog has it beside what to share.
-fn refresh_devices(t: &Theme) -> El {
-    icon_button(
-        t,
-        "refresh-devices",
-        &icons::REFRESH,
-        "Refresh devices",
-        Variant::Ghost,
-        Some(Message::Refresh),
-    )
+/// The microphone's row or the output's: what it is called, and what there is of its kind.
+struct DeviceRow<'a> {
+    key: &'static str,
+    label: &'static str,
+    /// What to say with none connected.
+    none: &'static str,
+    devices: &'a [DeviceChoice],
+    /// The system's default, which stands for a device that is gone, too.
+    default: Option<&'a DeviceChoice>,
+    chosen: Option<&'a DeviceChoice>,
+    choose: fn(Option<DeviceChoice>) -> Message,
 }
 
-fn audio_rows(s: &App, _cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Row> {
-    let busy = !s.idle();
-    let volume = s.playback_volume.percent();
-    let inputs: Vec<String> = s.devices.inputs.iter().map(|d| d.name.clone()).collect();
-    let outputs: Vec<String> = s.devices.outputs.iter().map(|d| d.name.clone()).collect();
-    // A chosen device that's unplugged stays chosen, and says so.
-    let shown = |chosen: &Option<crate::audio::DeviceChoice>,
-                 devices: &[crate::audio::DeviceChoice]| {
-        chosen.as_ref().map(|chosen| {
-            if devices.contains(chosen) {
-                chosen.name.clone()
-            } else {
-                format!("{} (not connected)", chosen.name)
+impl DeviceRow<'_> {
+    /// Offers the system's default and then every device, and names the one in use in the small
+    /// line where the picker doesn't. A device that's unplugged stays chosen, and says so. The
+    /// list goes by the devices' ids, so one that comes or goes while it is open moves no other.
+    fn render(self, s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
+        /// Devices' own ids begin with the name of the system's audio, so none is this.
+        const SYSTEM_DEFAULT: &str = "default";
+        let gone = self.chosen.filter(|chosen| !self.devices.contains(chosen));
+        let in_use = match (self.chosen, self.default) {
+            (None, Some(device)) => Some(device.name.clone()),
+            (None, None) => Some(self.none.to_owned()),
+            (Some(_), Some(device)) if gone.is_some() => {
+                Some(format!("Using {} until it's back.", device.name))
             }
-        })
-    };
-    let input = shown(&s.input, &s.devices.inputs);
-    let output = shown(&s.output, &s.devices.outputs);
+            (Some(_), _) => None,
+        };
+        // The small line says so as well, and a narrow field has no room for both.
+        let brief = self.default.is_some() && control_width(s) < size::FORM_CONTROL;
+        let gone = gone.map(|device| match brief {
+            true => device.name.clone(),
+            false => format!("{} (not connected)", device.name),
+        });
+        let options = std::iter::once(SelectOption::new(SYSTEM_DEFAULT, "System default")).chain(
+            self.devices
+                .iter()
+                .map(|device| SelectOption::new(device.id.as_str(), device.name.as_str())),
+        );
+        let (devices, choose) = (self.devices.to_vec(), self.choose);
+        let select = Select::options(self.key, options)
+            .current(Some(
+                self.chosen.map_or(SYSTEM_DEFAULT, |device| &device.id),
+            ))
+            .current_label(gone)
+            .label(self.label)
+            .on_choose(move |s: &mut App, id: &str, tx: &mut Tx| {
+                s.ui.open = None;
+                let device = devices.iter().find(|device| device.id == id);
+                if device.is_some() || id == SYSTEM_DEFAULT {
+                    dispatch(s, tx, choose(device.cloned()));
+                }
+            });
+        form_row(
+            t,
+            self.label,
+            in_use.as_deref(),
+            super::widgets::select_field(k, s, self.key, select, control_width(s), layer),
+        )
+    }
+}
+
+/// Which microphone, whether the system lets Flexspeak use it, and how loud it hears you.
+fn microphone_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Row> {
+    let busy = !s.idle();
     let testing = busy && s.loopback;
     let input_status: String = if busy {
         s.microphone_status().to_string()
@@ -2806,34 +3007,21 @@ fn audio_rows(s: &App, _cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El
     } else {
         "Hear your own microphone"
     });
-    vec![
+    let mut rows = vec![
         item(
             "Microphone",
-            "microphone input device mic",
-            form_row(
-                t,
-                "Microphone",
-                None,
-                picker(
-                    k,
-                    s,
-                    "input-device",
-                    inputs,
-                    input.as_deref(),
-                    if s.devices.inputs.is_empty() {
-                        "No microphone detected"
-                    } else {
-                        "Choose…"
-                    },
-                    true,
-                    size::FORM_CONTROL,
-                    {
-                        let devices = s.devices.inputs.clone();
-                        move |index| Message::Input(devices[index].clone())
-                    },
-                    layer,
-                ),
-            ),
+            "microphone input device mic headset capture permission access privacy allow system \
+             default",
+            DeviceRow {
+                key: "input-device",
+                label: "Microphone",
+                none: "No microphone is connected.",
+                devices: &s.devices.inputs,
+                default: s.devices.input.as_ref(),
+                chosen: s.input.as_ref(),
+                choose: Message::Input,
+            }
+            .render(s, t, k, layer),
         ),
         item(
             "Input level",
@@ -2843,6 +3031,7 @@ fn audio_rows(s: &App, _cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El
                 "Input level",
                 Some(input_status.as_str()),
                 trailing(
+                    s,
                     row()
                         .w_full()
                         .gap(12.0)
@@ -2857,33 +3046,48 @@ fn audio_rows(s: &App, _cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El
                 ),
             ),
         ),
+    ];
+    rows.splice(1..1, access_row(s, t));
+    rows
+}
+
+/// What the system says about the microphone, where it refuses it and there is no Permissions
+/// page to say so.
+fn access_row(s: &App, t: &Theme) -> Option<Row> {
+    use permissions::Status;
+    let kind = permissions::Kind::Microphone;
+    let refused = matches!(
+        s.permissions.status[kind.index()],
+        Status::Denied | Status::NotDetermined
+    );
+    (refused && !offered(s, SettingsPage::Permissions)).then(|| {
+        permission_row(
+            s,
+            t,
+            kind,
+            "Microphone access",
+            "Nobody hears you until Flexspeak may use it.",
+        )
+    })
+}
+
+/// What you hear people through, and how loud.
+fn playback_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Row> {
+    let volume = s.playback_volume.percent();
+    vec![
         item(
             "Output",
-            "output playback device speakers headphones",
-            form_row(
-                t,
-                "Output",
-                None,
-                picker(
-                    k,
-                    s,
-                    "output-device",
-                    outputs,
-                    output.as_deref(),
-                    if s.devices.outputs.is_empty() {
-                        "No playback device detected"
-                    } else {
-                        "Choose…"
-                    },
-                    true,
-                    size::FORM_CONTROL,
-                    {
-                        let devices = s.devices.outputs.clone();
-                        move |index| Message::Output(devices[index].clone())
-                    },
-                    layer,
-                ),
-            ),
+            "output playback device speakers headphones headset system default",
+            DeviceRow {
+                key: "output-device",
+                label: "Output",
+                none: "No headphones or speakers are connected.",
+                devices: &s.devices.outputs,
+                default: s.devices.output.as_ref(),
+                chosen: s.output.as_ref(),
+                choose: Message::Output,
+            }
+            .render(s, t, k, layer),
         ),
         item(
             "Output volume",
@@ -2892,38 +3096,44 @@ fn audio_rows(s: &App, _cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El
                 t,
                 "Output volume",
                 None,
-                trailing(with_figure(
-                    t,
-                    percent_slider(
+                trailing(
+                    s,
+                    with_figure(
                         t,
-                        "volume",
-                        "Playback volume",
-                        volume,
-                        |s| s.playback_volume.percent(),
-                        Message::PlaybackVolume,
+                        percent_slider(
+                            t,
+                            "volume",
+                            "Playback volume",
+                            volume,
+                            |s| s.playback_volume.percent(),
+                            Message::PlaybackVolume,
+                        ),
+                        format!("{volume}%"),
                     ),
-                    format!("{volume}%"),
-                )),
-            ),
-        ),
-        item(
-            "Even out voices",
-            "even out voices level loudness quiet loud normalize equalize volume",
-            form_row(
-                t,
-                "Even out voices",
-                Some("Turns quiet people up and loud people down."),
-                switch(
-                    "even-out-voices",
-                    "Even out voices",
-                    s.even_out_voices,
-                    true,
-                    k,
-                    |_, on| Message::EvenOutVoices(on),
                 ),
             ),
         ),
     ]
+}
+
+fn even_out_voices_row(s: &App, t: &Theme, k: &Kit) -> Row {
+    item(
+        "Even out voices",
+        "even out voices level loudness quiet loud normalize equalize volume",
+        form_row(
+            t,
+            "Even out voices",
+            Some("Turns quiet people up and loud people down."),
+            switch(
+                "even-out-voices",
+                "Even out voices",
+                s.even_out_voices,
+                true,
+                k,
+                |_, on| Message::EvenOutVoices(on),
+            ),
+        ),
+    )
 }
 
 /// The OS's current answer as an icon and a word in its colour, so the row reads at a glance.
@@ -2986,15 +3196,15 @@ fn watching_section(s: &App, t: &Theme, k: &Kit) -> Section {
         "watch streams stage view sound",
         vec![
             item(
-                "Hide streams you haven't joined",
-                "hide streams not joined unjoined unwatched others previews also live stage",
+                "Hide streams you don't watch",
+                "hide streams not watched unwatched joined unjoined others previews also live stage",
                 form_row(
                     t,
-                    "Hide streams you haven't joined",
-                    Some("They wait as buttons over the stage instead of taking room on it."),
+                    "Hide streams you don't watch",
+                    Some("They wait as buttons under the stage."),
                     switch(
                         "hide-unjoined",
-                        "Hide streams you haven't joined",
+                        "Hide streams you don't watch",
                         s.stream_view.hide_unjoined,
                         true,
                         k,
@@ -3047,7 +3257,7 @@ fn watching_section(s: &App, t: &Theme, k: &Kit) -> Section {
 fn streaming_section(s: &App, t: &Theme, k: &Kit) -> Section {
     let options = s.stream_options;
     let available = cfg!(windows);
-    let rows = vec![
+    let mut rows = vec![
         item(
             "Hardware AV1 encoding",
             "hardware av1 encoding nvidia nvenc gpu graphics card codec vp8 cpu",
@@ -3106,8 +3316,13 @@ fn streaming_section(s: &App, t: &Theme, k: &Kit) -> Section {
             ),
         ),
     ];
+    rows.push(Row {
+        terms: "frame rate fps resolution bitrate bandwidth 4k 1080p 60".into(),
+        ..found_at("Stream quality", title_key("streaming"))
+    });
     let note = if available {
-        "Hardware encoding and fast capture apply from your next share on."
+        "You choose quality and frame rate when you go live. Hardware encoding and fast capture \
+         apply from your next share on."
     } else {
         "Hardware encoding and fast capture are available on Windows."
     };
@@ -3220,13 +3435,18 @@ fn sound_group_row(s: &App, t: &Theme, k: &Kit, group: crate::sounds::Group, ope
 /// One sound inside an opened group, set in from the group's name.
 fn sound_row(s: &App, t: &Theme, k: &Kit, sound: crate::sounds::Sound) -> El {
     let on = s.sounds.sound_on(sound);
+    let silent = s.sounds.volume == 0;
     let preview = icon_button(
         t,
         &format!("preview-{}", sound.key()),
         &icons::PLAY,
-        format!("Play \u{201c}{}\u{201d}", sound.title()),
+        if silent {
+            "Sound volume is at 0%".to_owned()
+        } else {
+            format!("Play \u{201c}{}\u{201d}", sound.title())
+        },
         Variant::Ghost,
-        Some(Message::PreviewSound(sound)),
+        (!silent).then_some(Message::PreviewSound(sound)),
     );
     row()
         .w_full()
@@ -3262,25 +3482,26 @@ fn sound_row(s: &App, t: &Theme, k: &Kit, sound: crate::sounds::Sound) -> El {
 /// one: a switch for each group, opening to a switch for each sound.
 fn sound_sections(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Section> {
     use crate::sounds::{Group, Pack};
-    const TERMS: &str = "audio sound cues";
+    const TERMS: &str = "audio sound cues notification notify soundpack";
     let volume = s.sounds.volume;
-    let packs: Vec<Pack> = Pack::ALL
-        .into_iter()
-        .filter(|&pack| pack != Pack::TeamSpeak || !s.sound_bank.is_empty())
-        .collect();
-    let pack_names = packs.iter().map(|p| p.title().to_owned()).collect();
-    let pack_picker = picker(
-        k,
-        s,
+    // Two packs may go by the same name, so a choice is told by its place.
+    let (packs, names): (Vec<Pack>, Vec<&str>) = s.sound_bank.packs().into_iter().unzip();
+    let plays = s.sound_bank.shown(&s.sounds.pack);
+    let chosen = packs.iter().position(|pack| *pack == plays);
+    let options = names.iter().enumerate();
+    let pack_picker = Select::options(
         "sound-pack",
-        pack_names,
-        Some(s.sound_bank.shown(s.sounds.pack).title()),
-        "Choose…",
-        s.sound_cues,
-        size::FORM_CONTROL,
-        move |index| Message::SoundPack(packs[index]),
-        layer,
-    );
+        options.map(|(place, name)| SelectOption::new(place.to_string(), *name)),
+    )
+    .current(chosen.map(|place| place.to_string()).as_deref())
+    .label("Sound pack")
+    .disabled(!s.sound_cues)
+    .on_choose(move |s: &mut App, place: &str, tx: &mut Tx| {
+        s.ui.open = None;
+        if let Some(pack) = place.parse().ok().and_then(|place: usize| packs.get(place)) {
+            dispatch(s, tx, Message::SoundPack(pack.clone()));
+        }
+    });
     let rows = vec![
         sound_cues_row(s, t, k),
         item(
@@ -3290,18 +3511,21 @@ fn sound_sections(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Secti
                 t,
                 "Sound volume",
                 None,
-                trailing(with_figure(
-                    t,
-                    percent_slider(
+                trailing(
+                    s,
+                    with_figure(
                         t,
-                        "sound-volume",
-                        "Sound volume",
-                        volume,
-                        |s| s.sounds.volume,
-                        Message::SoundVolume,
+                        percent_slider(
+                            t,
+                            "sound-volume",
+                            "Sound volume",
+                            volume,
+                            |s| s.sounds.volume,
+                            Message::SoundVolume,
+                        ),
+                        format!("{volume}%"),
                     ),
-                    format!("{volume}%"),
-                )),
+                ),
             ),
         ),
         item(
@@ -3313,7 +3537,14 @@ fn sound_sections(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Secti
                 s.sound_bank
                     .is_empty()
                     .then_some("Install TeamSpeak to use its sounds too."),
-                trailing(pack_picker),
+                super::widgets::select_field(
+                    k,
+                    s,
+                    "sound-pack",
+                    pack_picker,
+                    control_width(s),
+                    layer,
+                ),
             ),
         ),
     ];
@@ -3334,13 +3565,13 @@ fn sound_sections(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Secti
         for sound in group.sounds() {
             events.push(Row {
                 el: open.then(|| sound_row(s, t, k, sound)),
-                group: Some(group),
+                fold: Some(Fold::Sounds(group)),
                 ..item(sound.title(), "sound cues", el())
             });
         }
     }
     vec![
-        Section::boxed("sounds", "Sound Cues", TERMS, rows).untitled(),
+        Section::boxed("sounds", "Notification Sounds", TERMS, rows),
         Section::boxed("sound-events", "Events", TERMS, events),
     ]
 }
@@ -3375,7 +3606,7 @@ fn suppression_row(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Row {
                 Some(chosen.to_string().as_str()),
                 "Choose…",
                 true,
-                size::FORM_CONTROL,
+                control_width(s),
                 move |index| Message::AudioProcessing(options.with_suppression(choices[index])),
                 layer,
             ),
@@ -3420,7 +3651,7 @@ fn processing_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Row>
                     Some(options.suppression_level.to_string().as_str()),
                     "Choose…",
                     true,
-                    size::FORM_CONTROL,
+                    control_width(s),
                     move |index| {
                         Message::AudioProcessing(audio_processing::Settings {
                             suppression_level: audio_processing::SuppressionLevel::ALL[index],
@@ -3464,7 +3695,10 @@ fn processing_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Row>
         .key("echo-cancellation"),
     ];
     let names = [
-        ("Automatic gain", "control volume loudness"),
+        (
+            "Automatic gain",
+            "control volume loudness agc boost level my voice",
+        ),
         ("Echo cancellation", "playback feedback"),
     ];
     rows.extend(
@@ -3476,13 +3710,24 @@ fn processing_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Row>
     rows
 }
 
+/// When your voice is sent, and what that mode needs: its key or its threshold.
+fn transmission_section(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Section {
+    Section::boxed(
+        "transmission",
+        "Voice Transmission",
+        "audio talk send",
+        transmission_rows(s, t, k, layer),
+    )
+}
+
 fn transmission_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Row> {
     let settings = s.transmission;
     let modes: Vec<String> = transmission::Mode::ALL
         .iter()
         .map(ToString::to_string)
         .collect();
-    let ptt_key = s.keybinds.push_to_talk.trim();
+    // As its row shows it. In setup a key just chosen counts, though it isn't saved yet.
+    let ptt_key = s.keybind_draft.push_to_talk.trim();
     let detail: String = match settings.mode {
         transmission::Mode::Continuous => "Sends whenever you're unmuted.".into(),
         transmission::Mode::PushToTalk if !shortcuts::supported() => {
@@ -3509,7 +3754,7 @@ fn transmission_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Ro
                 Some(settings.mode.to_string().as_str()),
                 "Choose…",
                 true,
-                size::FORM_CONTROL,
+                control_width(s),
                 move |index| {
                     Message::Transmission(transmission::Settings {
                         mode: transmission::Mode::ALL[index],
@@ -3524,13 +3769,13 @@ fn transmission_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Ro
     // The key itself, so push-to-talk is set up in one place.
     if settings.mode == transmission::Mode::PushToTalk && shortcuts::supported() {
         rows.push((
-            "Push-to-talk key",
+            "Push to talk key",
             shortcut_row(
                 s,
                 t,
                 k,
                 shortcuts::Binding::PushToTalk,
-                "Push-to-talk key",
+                "Push to talk key",
                 None,
             )
             .key("transmission-ptt-key"),
@@ -3544,30 +3789,33 @@ fn transmission_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Ro
                 t,
                 "Release delay",
                 Some("Keeps sending briefly after you let go."),
-                trailing(with_figure(
-                    t,
-                    slider(
+                trailing(
+                    s,
+                    with_figure(
                         t,
-                        "ptt-release",
-                        "Push-to-talk release delay",
-                        i32::from(settings.ptt_release_ms),
-                        format!("{} milliseconds", settings.ptt_release_ms),
-                        Range {
-                            min: 0,
-                            max: 500,
-                            step: 25,
-                            key_step: 25,
-                        },
-                        |s| i32::from(s.transmission.ptt_release_ms),
-                        move |value| {
-                            Message::Transmission(transmission::Settings {
-                                ptt_release_ms: value.clamp(0, 500) as u16,
-                                ..settings
-                            })
-                        },
+                        slider(
+                            t,
+                            "ptt-release",
+                            "Push-to-talk release delay",
+                            i32::from(settings.ptt_release_ms),
+                            format!("{} milliseconds", settings.ptt_release_ms),
+                            Range {
+                                min: 0,
+                                max: 500,
+                                step: 25,
+                                key_step: 25,
+                            },
+                            |s| i32::from(s.transmission.ptt_release_ms),
+                            move |value| {
+                                Message::Transmission(transmission::Settings {
+                                    ptt_release_ms: value.clamp(0, 500) as u16,
+                                    ..settings
+                                })
+                            },
+                        ),
+                        format!("{} ms", settings.ptt_release_ms),
                     ),
-                    format!("{} ms", settings.ptt_release_ms),
-                )),
+                ),
             )
             .key("ptt-release"),
         )),
@@ -3577,30 +3825,29 @@ fn transmission_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Ro
                 t,
                 "Voice threshold",
                 Some("Further right needs a louder voice."),
-                trailing(with_figure(
-                    t,
-                    slider(
+                trailing(
+                    s,
+                    with_figure(
                         t,
-                        "voice-threshold",
-                        "Voice activation threshold",
-                        i32::from(settings.voice_threshold_db),
-                        format!("{} decibels", settings.voice_threshold_db),
-                        Range {
-                            min: -60,
-                            max: 0,
-                            step: 1,
-                            key_step: 2,
-                        },
-                        |s| i32::from(s.transmission.voice_threshold_db),
-                        move |value| {
-                            Message::Transmission(transmission::Settings {
-                                voice_threshold_db: value.clamp(-60, 0) as i16,
-                                ..settings
-                            })
-                        },
+                        threshold_slider(
+                            t,
+                            "voice-threshold",
+                            "Voice activation threshold",
+                            i32::from(settings.voice_threshold_db),
+                            format!("{} decibels", settings.voice_threshold_db),
+                            THRESHOLD,
+                            voice_meter(s),
+                            |s| i32::from(s.transmission.voice_threshold_db),
+                            move |value| {
+                                Message::Transmission(transmission::Settings {
+                                    voice_threshold_db: value.clamp(-60, 0) as i16,
+                                    ..settings
+                                })
+                            },
+                        ),
+                        format!("{} dB", settings.voice_threshold_db),
                     ),
-                    format!("{} dB", settings.voice_threshold_db),
-                )),
+                ),
             )
             .key("voice-threshold"),
         )),
@@ -3609,11 +3856,60 @@ fn transmission_rows(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> Vec<Ro
         .map(|(title, e)| {
             item(
                 title,
-                "transmission mode push to talk voice activation continuous",
+                "transmission mode push to talk ptt voice activation activity vad sensitivity continuous",
                 e,
             )
         })
         .collect()
+}
+
+/// The voice threshold's scale in dBFS, on which your voice shows as well.
+const THRESHOLD: Range = Range {
+    min: -60,
+    max: 0,
+    step: 1,
+    key_step: 2,
+};
+
+/// Your voice in the threshold's slider, moved to how loud it is now against where the handle is
+/// now. It draws itself, so a new reading needs no new view.
+fn voice_meter(s: &App) -> &[rune::Live<f32>; 2] {
+    let handle = THRESHOLD.fraction(s.transmission.voice_threshold_db.into());
+    // To a decibel, as the handle goes: a smaller move can't be told apart.
+    let level =
+        s.ui.voice_db
+            .map_or(0.0, |db| THRESHOLD.fraction(db.round() as i32));
+    let share = |of: f32, whole: f32| if whole > 0.0 { of / whole } else { 1.0 };
+    let [under, over] = &s.ui.voice_meter;
+    under.set(if level == 0.0 {
+        0.0
+    } else {
+        share(level.min(handle), handle)
+    });
+    over.set(if level <= handle {
+        0.0
+    } else {
+        share(level - handle, 1.0 - handle)
+    });
+    &s.ui.voice_meter
+}
+
+/// Reads how loud your voice is while the voice threshold is on screen, whether anybody hears it
+/// or not, and moves it in the slider. False while there is nothing to read.
+pub fn follow_voice(s: &mut App) -> bool {
+    let shown = s.transmission.mode == transmission::Mode::VoiceActivation
+        && (s.settings_page == Some(SettingsPage::Microphone)
+            || s.onboarding == Some(crate::onboarding::Step::Devices))
+        && !s.ui.unseen;
+    s.hub.measure_voice(shown);
+    let running = shown && !s.idle();
+    if !running {
+        s.ui.voice_db = None;
+    } else if let Some(db) = s.hub.voice_level() {
+        s.ui.voice_db = Some(db);
+    }
+    voice_meter(s);
+    running
 }
 
 /// How the microphone starts on a server, and the notices that it is on or that you talk while
@@ -3622,7 +3918,7 @@ fn muting_section(s: &App, t: &Theme, k: &Kit) -> Section {
     use crate::settings::MicStart;
     let mut rows = vec![item(
         "When connecting",
-        "when connecting start muted unmuted open microphone as i left it last remember join",
+        "when connecting start muted unmuted open microphone as i left it last remember join afk",
         form_row(
             t,
             "When connecting",
@@ -3650,7 +3946,7 @@ fn muting_section(s: &App, t: &Theme, k: &Kit) -> Section {
         form_row(
             t,
             "Tell me when my microphone is on",
-            Some("A notice as you connect to a server where people hear you straight away."),
+            Some("As you connect to a server where people hear you straight away."),
             switch(
                 "mic-on-notice",
                 "Tell me when my microphone is on",
@@ -3665,11 +3961,14 @@ fn muting_section(s: &App, t: &Theme, k: &Kit) -> Section {
     if audio_processing::AVAILABLE {
         rows.push(item(
             "Tell me when I talk while muted",
-            "talking while muted notice hint reminder warning",
+            "talking while muted notice sound hint reminder warning",
             form_row(
                 t,
                 "Tell me when I talk while muted",
-                Some("A notice in the corner, once a minute at most."),
+                Some(
+                    "With a notice, or a sound while the window is out of sight, once a minute \
+                     at most.",
+                ),
                 switch(
                     "muted-notice",
                     "Tell me when I talk while muted",
@@ -3697,58 +3996,9 @@ pub fn permissions(s: &App, t: &Theme) -> El {
 }
 
 fn permission_section(s: &App, t: &Theme) -> Section {
-    use permissions::Status;
-    let enabled = s.permissions.pending.is_none() && s.idle();
-    let mut rows = Vec::new();
-    for kind in permissions::Kind::ALL {
-        let status = s.permissions.status[kind.index()];
-        let pending = s.permissions.pending == Some(kind);
-        let detail = match &s.permissions.messages[kind.index()] {
-            Some(message) => format!("{} {message}", kind.detail()),
-            None => kind.detail().to_owned(),
-        };
-        let mut controls = row().gap(size::GAP).center_y();
-        if pending {
-            controls = controls.child(super::widgets::pulse(t.accent));
-        }
-        controls = controls.child(status_pill(t, status));
-        // Once denied, the OS won't ask again: the switch lives in its privacy settings.
-        let give = match status {
-            Status::NotDetermined | Status::Unknown => Some(Message::RequestPermission(kind)),
-            Status::Denied => Some(Message::OpenPermissionSettings(kind)),
-            Status::Granted | Status::NotRequired => None,
-        };
-        if let Some(give) = give {
-            controls = controls.child(button(
-                t,
-                "request",
-                "Give Access",
-                None,
-                Variant::Secondary,
-                enabled.then_some(give),
-            ));
-        }
-        if cfg!(any(target_os = "macos", windows)) && status != Status::NotRequired {
-            controls = controls.child(icon_button(
-                t,
-                "os-settings",
-                &icons::SETTINGS,
-                "Open system settings",
-                Variant::Secondary,
-                enabled.then_some(Message::OpenPermissionSettings(kind)),
-            ));
-        }
-        rows.push(item(
-            kind.title(),
-            format!(
-                "{} {detail} {} access privacy",
-                kind.title(),
-                status.label()
-            ),
-            form_row(t, kind.title(), Some(detail.as_str()), controls)
-                .key(format!("permission-{}", kind.index())),
-        ));
-    }
+    let rows = permissions::Kind::ALL
+        .map(|kind| permission_row(s, t, kind, kind.title(), kind.detail()))
+        .into();
     let section = Section::boxed("permissions", "Permissions", "privacy access", rows).untitled();
     // Only what stands in the way, or comes as a surprise, needs a note.
     if !s.idle() {
@@ -3766,6 +4016,79 @@ fn permission_section(s: &App, t: &Theme) -> Section {
     }
 }
 
+/// What the system says about one thing Flexspeak wants to use, and the way to be let in.
+fn permission_row(s: &App, t: &Theme, kind: permissions::Kind, title: &str, detail: &str) -> Row {
+    use permissions::Status;
+    let free = s.permissions.pending.is_none();
+    let status = s.permissions.status[kind.index()];
+    let detail = match &s.permissions.messages[kind.index()] {
+        Some(message) => format!("{detail} {message}"),
+        None => detail.to_owned(),
+    };
+    let mut controls = row().gap(size::GAP).center_y();
+    if s.permissions.pending == Some(kind) {
+        controls = controls.child(super::widgets::pulse(t.accent));
+    }
+    controls = controls.child(status_pill(t, status));
+    // Once denied, the OS won't ask again: the switch lives in its privacy settings, which can
+    // be opened at any time. It asks only while no server or test uses the microphone.
+    controls = controls.children(match status {
+        Status::NotDetermined | Status::Unknown => Some(button(
+            t,
+            "request",
+            "Give Access",
+            None,
+            Variant::Secondary,
+            (free && s.idle()).then_some(Message::RequestPermission(kind)),
+        )),
+        Status::Denied => Some(button(
+            t,
+            "request",
+            "Give Access",
+            None,
+            Variant::Secondary,
+            free.then_some(Message::OpenPermissionSettings(kind)),
+        )),
+        Status::Granted if cfg!(any(target_os = "macos", windows)) => Some(icon_button(
+            t,
+            "os-settings",
+            &icons::SETTINGS,
+            "Open system settings",
+            Variant::Secondary,
+            free.then_some(Message::OpenPermissionSettings(kind)),
+        )),
+        Status::Granted | Status::NotRequired => None,
+    });
+    item(
+        title,
+        format!("{title} {detail} {} access privacy", status.label()),
+        form_row(t, title, Some(detail.as_str()), controls)
+            .key(format!("permission-{}", kind.index())),
+    )
+}
+
+/// A shortcut as the rows show it, set or not.
+fn key_well(t: &Theme, shortcut: &str) -> El {
+    let shortcut = shortcut.trim();
+    let (words, ink) = if shortcut.is_empty() {
+        ("Not set".to_owned(), t.faint)
+    } else {
+        (keyboard::label(shortcut), t.text)
+    };
+    row()
+        .h(size::CONTROL)
+        .px(10.0)
+        .center_y()
+        .radius(radius::CONTROL)
+        .fill(t.recess)
+        .border(1.0, t.hairline)
+        .child(text(words).font(ty::NUMERIC).color(ink).truncate_fade())
+}
+
+/// The width of a shortcut's Change button and of the Cancel that takes its place, so the field
+/// beside them keeps its own.
+const CHANGE_WIDTH: f32 = 74.0;
+
 /// A shortcut and its Change button; pressed, the row listens for the new key combination.
 fn shortcut_row(
     s: &App,
@@ -3779,31 +4102,15 @@ fn shortcut_row(
         let current = s.whisper_key(binding);
         let current = current.trim();
         // Another app holding the key says so on its row, in place of the explanation.
-        let detail = if s.taken_shortcuts.contains(&binding) && !current.is_empty() {
+        let detail = if s.shortcut_taken(binding) {
             Some(faint(t, "In use by another app").color(t.fair))
         } else {
             detail.map(|detail| faint(t, detail))
         };
-        let shown = row()
+        let shown = key_well(t, current)
             .key("shortcut-value")
             .grow(1.0)
-            .min_w(0.0)
-            .h(size::CONTROL)
-            .px(10.0)
-            .center_y()
-            .radius(radius::CONTROL)
-            .fill(t.recess)
-            .border(1.0, t.hairline)
-            .child(
-                text(if current.is_empty() {
-                    "Not set".to_owned()
-                } else {
-                    keyboard::label(current)
-                })
-                .font(ty::NUMERIC)
-                .color(if current.is_empty() { t.faint } else { t.text })
-                .truncate_fade(),
-            );
+            .min_w(0.0);
         let change = button(
             t,
             &format!("change-{binding:?}"),
@@ -3811,12 +4118,14 @@ fn shortcut_row(
             None,
             Variant::Secondary,
             Some(Message::RecordShortcut(binding)),
-        );
+        )
+        .w(CHANGE_WIDTH);
         return form_row_with(
             t,
             label,
             detail,
             trailing(
+                s,
                 row()
                     .w_full()
                     .gap(8.0)
@@ -3826,13 +4135,19 @@ fn shortcut_row(
             ),
         );
     };
-    let mouse = cfg!(windows) && binding == shortcuts::Binding::PushToTalk;
+    let waiting = match cfg!(windows) {
+        true if control_width(s) < size::FORM_CONTROL => "Press a key or button…",
+        true => "Press a key or mouse button…",
+        false => "Press a shortcut…",
+    };
+    // Without the focus nothing says when a held one is let go.
+    let held = capture
+        .held
+        .shown()
+        .filter(|_| s.ui.key_capture.focused)
+        .unwrap_or_else(|| waiting.to_owned());
     let recorder = TextInput::new(&s.ui.key_capture)
-        .placeholder(if mouse {
-            "Press a key or mouse button…"
-        } else {
-            "Press a shortcut…"
-        })
+        .placeholder(held)
         .label(format!("Press the new shortcut for {label}"))
         .width(None)
         .height(size::CONTROL)
@@ -3840,10 +4155,15 @@ fn shortcut_row(
         // Taking Return here keeps it from pressing the window's default button.
         .on_submit(|_: &mut App, _: &mut Tx| {})
         .on_physical_input(|s: &mut App, input: &rune::PhysicalInput, tx: &mut Tx| {
-            let Some(recorded) = shortcuts::record_physical(input, super::alt_gr(tx)) else {
+            let alt_gr = super::alt_gr(tx);
+            let recorded = shortcuts::record_physical(input, alt_gr);
+            if recorded.is_some() {
+                keyboard::forget_accent();
+            }
+            let held = || s.key_capture.as_mut()?.follow(input, alt_gr);
+            let Some(recorded) = recorded.or_else(held) else {
                 return false;
             };
-            keyboard::forget_accent();
             dispatch(s, tx, Message::Recorded(recorded));
             true
         })
@@ -3859,14 +4179,17 @@ fn shortcut_row(
             .gap(8.0)
             .center_y()
             .child(el().grow(1.0).min_w(0.0).child(recorder))
-            .child(button(
-                t,
-                "cancel-recording",
-                "Cancel",
-                None,
-                Variant::Secondary,
-                Some(Message::CancelRecording),
-            )),
+            .child(
+                button(
+                    t,
+                    "cancel-recording",
+                    "Cancel",
+                    None,
+                    Variant::Secondary,
+                    Some(Message::CancelRecording),
+                )
+                .w(CHANGE_WIDTH),
+            ),
     );
     if let Some(error) = &capture.error {
         control = control.child(super::widgets::error_text(t, error.clone()));
@@ -3874,15 +4197,20 @@ fn shortcut_row(
     form_row(
         t,
         label,
-        Some("Esc to cancel · Backspace to clear"),
-        trailing(control),
+        Some("Esc cancels · Backspace clears"),
+        trailing(s, control),
     )
 }
 
-/// The mute, deafen and push-to-talk shortcuts. Onboarding shows it too.
+/// The mute and deafen shortcuts, for setup. The key for push to talk is set on its Audio step,
+/// where that is chosen.
 pub fn shortcut_settings(s: &App, t: &Theme, k: &Kit) -> El {
-    shortcut_section(s, t, k).render(t, None)
+    let mut section = shortcut_section(s, t, k);
+    section.rows.retain(|row| row.title != PUSH_TO_TALK);
+    section.render(t, None)
 }
+
+const PUSH_TO_TALK: &str = "Push to talk";
 
 /// Whether shortcuts work while Shift, Ctrl or Alt is held for something else.
 fn extra_modifiers_row(s: &App, t: &Theme, k: &Kit) -> Row {
@@ -3920,32 +4248,34 @@ fn shortcut_section(s: &App, t: &Theme, k: &Kit) -> Section {
     let section = Section::boxed(
         "shortcuts",
         "Keyboard Shortcuts",
-        "hotkeys keybinds keys",
+        if cfg!(windows) {
+            "hotkeys keybinds keybindings keys mouse button"
+        } else {
+            "hotkeys keybinds keybindings keys"
+        },
         vec![
             item(
-                "Toggle microphone",
+                "Mute microphone",
                 "toggle microphone mute unmute",
-                shortcut_row(s, t, k, shortcuts::Binding::Mute, "Toggle microphone", None),
+                shortcut_row(s, t, k, shortcuts::Binding::Mute, "Mute microphone", None),
             ),
             item(
-                "Toggle deafen",
-                "toggle deafen undeafen",
-                shortcut_row(s, t, k, shortcuts::Binding::Deafen, "Toggle deafen", None),
+                "Deafen",
+                "toggle deafen undeafen sound output mute",
+                shortcut_row(s, t, k, shortcuts::Binding::Deafen, "Deafen", None),
             ),
             item(
-                "Push to talk",
-                if cfg!(windows) {
-                    "push to talk ptt hold transmit mouse button"
-                } else {
-                    "push to talk ptt hold transmit"
-                },
+                PUSH_TO_TALK,
+                "push to talk ptt hold transmit",
                 shortcut_row(
                     s,
                     t,
                     k,
                     shortcuts::Binding::PushToTalk,
-                    "Push to talk",
-                    Some("In push-to-talk mode."),
+                    PUSH_TO_TALK,
+                    // In that mode it goes without saying.
+                    (s.transmission.mode != transmission::Mode::PushToTalk)
+                        .then_some("In push-to-talk mode."),
                 ),
             ),
         ],
@@ -3953,9 +4283,7 @@ fn shortcut_section(s: &App, t: &Theme, k: &Kit) -> Section {
     .untitled();
     // Only trouble needs a note: the rows already say which keys do what.
     match &s.shortcut_error {
-        Some(error) => section.note(
-            super::widgets::error_text(t, format!("Global shortcuts unavailable: {error}")).px(2.0),
-        ),
+        Some(error) => section.note(super::widgets::error_text(t, error.clone()).px(2.0)),
         None => section,
     }
 }

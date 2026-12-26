@@ -1,14 +1,15 @@
-//! Usage & Statistics: resource history, connection metrics, peers, traces and memory.
+//! Statistics: resource history, connection metrics, peers, and folded under them what the app
+//! itself spends its time and memory on.
 
 use rune::{Color, Cx, El, Transition, col, el, icon, row, text};
 use rune_kit::Kit;
 
-use super::members::thousands;
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{
-    Variant, button, divider, faint, heading, health_dot, muted, scroll_page, title, well,
+    Variant, button, divider, faint, fold_row, heading, health_dot, muted, scroll_page, well,
 };
 use super::{charts, icons, send};
+use crate::monster::facts::thousands;
 use crate::{
     App, Message,
     memory::HeapUsage,
@@ -27,9 +28,33 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
     if s.server().connected && !s.loopback {
         content = content.child(client_connections(s, cx, t));
     }
+    let open = s.ui.app_internals;
     content = content
-        .child(divider(t).my(8.0))
-        .child(title(t, "CPU Trace"))
+        .child(
+            fold_row(
+                t,
+                "app-internals-open",
+                "CPU trace and memory".to_owned(),
+                "For troubleshooting".to_owned(),
+                open,
+                move |s| s.ui.app_internals = !open,
+            )
+            .mt(12.0),
+        )
+        .children(open.then(|| internals(s, t)));
+    scroll_page(k, "statistics-scroll", content)
+}
+
+/// Where the app's processor time and memory go: for finding out why it is slow or large, which
+/// is rarely why anybody opens this page.
+fn internals(s: &App, t: &Theme) -> El {
+    let mut content = col()
+        .key("app-internals")
+        .w_full()
+        .gap(12.0)
+        .pt(8.0)
+        .transition(Transition::opacity())
+        .child(heading(t, "CPU Trace"))
         .child(muted(
             t,
             "Times what the app does for 30 seconds. No audio, messages or passwords are in it.",
@@ -60,7 +85,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
                 "Record 30 s Trace"
             },
             Some(&icons::RECORD),
-            Variant::Primary,
+            Variant::Secondary,
             (!s.trace_saving).then_some(Message::RecordTrace),
         ))
     });
@@ -91,7 +116,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
     if let Some(summary) = &s.trace_summary {
         content = content.child(trace(t, summary));
     }
-    content = content.child(divider(t).my(8.0)).child(memory(
+    content.child(divider(t).my(8.0)).child(memory(
         t,
         s.process_usage.memory_bytes,
         s.heap_usage,
@@ -101,8 +126,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
             + s.server().connection_history.buffer_bytes()
             + s.server().client_history.buffer_bytes(),
         profiler::buffer_bytes(),
-    ));
-    scroll_page(k, "statistics-scroll", content)
+    ))
 }
 
 /// Readings as a plain table under a heading: the label leads, the figure trails, and hairlines
@@ -176,12 +200,12 @@ fn usage_view(s: &App, cx: &mut Cx<App>, t: &Theme) -> El {
                     t,
                     "ram",
                     "RAM",
-                    usage::format_mib(s.process_usage.memory_bytes),
+                    usage::format_memory(s.process_usage.memory_bytes),
                     &s.ram_history,
                     false,
                     Some((
                         usage::MEMORY_DETAIL_LABEL,
-                        usage::format_mib(s.process_usage.memory_detail_bytes),
+                        usage::format_memory(s.process_usage.memory_detail_bytes),
                     )),
                 )),
         )
@@ -273,19 +297,12 @@ fn history_card(
         if cpu {
             usage::format_cpu_percent(value)
         } else {
-            usage::format_bytes(value)
+            usage::format_memory(Some(value as u64))
         }
     };
-    let values = history.percentiles.map_or_else(
-        || "P50 —   ·   P90 —   ·   P99 —".into(),
-        |p| {
-            format!(
-                "P50 {}   ·   P90 {}   ·   P99 {}",
-                format(p.p50),
-                format(p.p90),
-                format(p.p99)
-            )
-        },
+    let (typical, peaks) = history.percentiles.map_or_else(
+        || ("—".into(), "—".into()),
+        |p| (format(p.p50), format(p.p99)),
     );
     let color = if cpu { t.cpu } else { t.ram };
     let mut heading_row = row()
@@ -331,12 +348,12 @@ fn history_card(
                 .gap(12.0)
                 .center_y()
                 .child(
-                    text(values)
+                    text(format!("Typical {typical}   ·   Peaks {peaks}"))
                         .font(ty::NUMERIC)
                         .color(t.muted)
-                        .grow(1.0)
-                        .min_w(0.0),
+                        .help("Half the readings are below the first figure, 99 of 100 below the second"),
                 )
+                .child(el().grow(1.0))
                 .child(faint(t, "Last 5 min")),
         )
 }
@@ -438,14 +455,14 @@ struct Bar {
 #[derive(Clone, Copy)]
 enum Unit {
     Time,
-    Bytes,
+    Memory,
 }
 
 impl Unit {
     fn format(self, value: f64) -> String {
         match self {
             Self::Time => duration_text(value),
-            Self::Bytes => usage::format_bytes(value),
+            Self::Memory => usage::format_memory(Some(value as u64)),
         }
     }
 }
@@ -544,7 +561,7 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
                 t,
                 "Recording",
                 format!("{:.1} s", summary.duration.as_secs_f64()),
-                format!("{} events", summary.event_count),
+                format!("{} events", thousands(summary.event_count as u64)),
             ))
             .child(stat_card(
                 t,
@@ -559,7 +576,7 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
                 t,
                 "Accounted For",
                 duration_text(summary.captured_cpu().as_secs_f64()),
-                format!("{} events dropped", summary.dropped),
+                format!("{} events dropped", thousands(summary.dropped)),
             )),
     );
     if summary.dropped > 0 {
@@ -581,7 +598,7 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
                         "Most recorded CPU: {} · {} across {} calls",
                         operation_label(costliest.name),
                         duration_text(costliest.timing.cpu.as_secs_f64()),
-                        costliest.timing.calls
+                        thousands(costliest.timing.calls)
                     ),
                 ))
                 .child(super::widgets::body(
@@ -609,7 +626,7 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
                 color: t.cpu,
                 detail: format!(
                     "{} calls · {} of one core on average",
-                    timing.calls,
+                    thousands(timing.calls),
                     usage::format_cpu_percent(
                         timing.cpu.as_secs_f64() / summary.duration.as_secs_f64().max(0.001)
                             * 100.0
@@ -630,7 +647,7 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
     content = content.child(bars(
         t,
         "CPU Time by Area",
-        "The gray bar is what the trace can't put down to an area.",
+        "The grey bar is what the trace can't put down to an area.",
         subsystem_bars,
         Unit::Time,
     ));
@@ -645,7 +662,7 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
                 detail: format!(
                     "{} · {} calls · {} of CPU each",
                     operation.name,
-                    operation.timing.calls,
+                    thousands(operation.timing.calls),
                     duration_text(
                         operation.timing.cpu.as_secs_f64() / operation.timing.calls as f64
                     )
@@ -669,7 +686,7 @@ fn trace(t: &Theme, summary: &TraceSummary) -> El {
                 detail: format!(
                     "{} · {} calls · {} each on average",
                     operation.name,
-                    operation.timing.calls,
+                    thousands(operation.timing.calls),
                     duration_text(
                         operation.timing.wall.as_secs_f64() / operation.timing.calls as f64
                     )
@@ -740,19 +757,18 @@ fn memory(
     col()
         .w_full()
         .gap(14.0)
-        .child(title(t, "Memory"))
         .child(bars(
             t,
-            "App and Heap",
+            "Memory",
             "The heap is part of the whole app, so the bars don't add up.",
             process,
-            Unit::Bytes,
+            Unit::Memory,
         ))
         .child(bars(
             t,
             "Buffers",
             "Parts of the Rust heap, on a scale of their own.",
             buffers,
-            Unit::Bytes,
+            Unit::Memory,
         ))
 }

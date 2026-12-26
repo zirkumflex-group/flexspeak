@@ -1,6 +1,7 @@
 //! Named states for headless previews: `teamspeak-native --snap out.png --scene connected`.
 //! They change only what the view shows; no session, device or file is touched.
 
+pub mod arrival;
 pub mod lyl;
 
 use std::sync::{LazyLock, OnceLock};
@@ -24,6 +25,8 @@ pub const SCENES: &[Scene] = &[
     ("servers", servers_rail),
     ("server-switch", server_switch),
     ("server-switch-two", server_switch_two),
+    ("server-switch-saved", server_switch_saved),
+    ("server-switch-several", server_switch_several),
     ("server-switch-light", server_switch_light),
     ("servers-poked", servers_poked),
     ("servers-switched", servers_switched),
@@ -32,6 +35,7 @@ pub const SCENES: &[Scene] = &[
     ("servers-connecting-waiting", servers_connecting_waiting),
     ("server-reconnecting", server_reconnecting),
     ("server-reconnecting-waiting", server_reconnecting_waiting),
+    ("server-reconnecting-notices", server_reconnecting_notices),
     (
         "server-reconnecting-requested",
         server_reconnecting_requested,
@@ -42,19 +46,41 @@ pub const SCENES: &[Scene] = &[
     ),
     ("server-unstable", server_unstable),
     ("server-unstable-severe", server_unstable_severe),
+    ("server-unstable-severe-light", server_unstable_severe_light),
     ("servers-add", servers_add),
     ("servers-eight", servers_eight),
     ("servers-eight-light", servers_eight_light),
     ("servers-heard", servers_heard),
     ("servers-heard-light", servers_heard_light),
     ("servers-nobody-hears", servers_nobody_hears),
+    ("servers-no-microphone", servers_no_microphone),
     ("servers-live-elsewhere", servers_live_elsewhere),
     ("servers-reconnecting", servers_reconnecting),
     ("servers-rail-menu", servers_rail_menu),
+    ("servers-rail-menu-waiting", servers_rail_menu_waiting),
     ("servers-found-me", servers_found_me),
-    ("setup-ts6-offer", setup_ts6_offer),
-    ("setup-ts6-server", setup_ts6_server),
-    ("setup-ts6-devices", setup_ts6_devices),
+    ("setup-name", arrival::setup_name),
+    ("setup-ts6-offer", arrival::setup_ts6_offer),
+    ("setup-ts3-offer", arrival::setup_ts3_offer),
+    ("setup-teamspeak-offer", arrival::setup_teamspeak_offer),
+    (
+        "setup-teamspeak-importing",
+        arrival::setup_teamspeak_importing,
+    ),
+    ("setup-teamspeak-unread", arrival::setup_teamspeak_unread),
+    ("setup-teamspeak-nothing", arrival::setup_teamspeak_nothing),
+    ("setup-ts3-done", arrival::setup_ts3_done),
+    ("setup-ts3-problem", arrival::setup_ts3_problem),
+    ("setup-ts3-name", arrival::setup_ts3_name),
+    ("setup-ts6-server", arrival::setup_ts6_server),
+    ("setup-ts6-server-light", arrival::setup_ts6_server_light),
+    ("setup-teamspeak-servers", arrival::setup_teamspeak_servers),
+    ("setup-teamspeak-twelve", arrival::setup_teamspeak_twelve),
+    ("setup-identity", arrival::setup_identity),
+    ("setup-identity-import", arrival::setup_identity_import),
+    ("setup-ts6-devices", arrival::setup_ts6_devices),
+    ("setup-teamspeak-devices", arrival::setup_teamspeak_devices),
+    ("setup-again", arrival::setup_again),
     ("permissions-not-asked", permissions_not_asked),
     ("permissions-allowed", permissions_allowed),
     ("permissions-denied", permissions_denied),
@@ -72,6 +98,7 @@ pub const SCENES: &[Scene] = &[
     ("limited", limited),
     ("connection-card", connection_card),
     ("statistics", statistics),
+    ("statistics-internals", statistics_internals),
     ("settings", settings_page),
     ("settings-nickname-empty", settings_nickname_empty),
     ("settings-appearance", settings_appearance),
@@ -81,6 +108,8 @@ pub const SCENES: &[Scene] = &[
     ("account-sync-up-to-date", settings_sync_up_to_date),
     ("account-sync-choose", settings_sync_choose),
     ("account-sync-offline", settings_sync_offline),
+    ("account-sync-notice", settings_sync_notice),
+    ("account-sync-notice-data", settings_sync_notice_data),
     ("monster-empty", monster_empty),
     ("monster-board", monster_board),
     ("monster-add-confirm", monster_add_confirm),
@@ -115,6 +144,10 @@ pub const SCENES: &[Scene] = &[
         monster_caffeine_reading_light,
     ),
     ("monster-caffeine-options", monster_caffeine_options),
+    (
+        "monster-caffeine-options-signed-in",
+        monster_caffeine_options_signed_in,
+    ),
     ("monster-caffeine-quiet", monster_caffeine_quiet),
     ("monster-caffeine-sleep", monster_caffeine_sleep),
     ("monster-caffeine-sleep-light", monster_caffeine_sleep_light),
@@ -168,6 +201,7 @@ pub const SCENES: &[Scene] = &[
     ("data-notice-reports", data_notice_reports),
     ("monster-loading", monster_loading),
     ("monster-unreachable", monster_unreachable),
+    ("monster-import-failed", monster_import_failed),
     ("monster-adding", monster_adding),
     ("account-sign-in-email", account_sign_in_email),
     ("account-sign-in-code", account_sign_in_code),
@@ -233,8 +267,10 @@ pub const SCENES: &[Scene] = &[
     ("settings-sounds-pack", settings_sounds_pack),
     ("server-log", server_log),
     ("server-log-tall", server_log_tall),
+    ("server-log-by", server_log_by),
     ("server-log-folded", server_log_folded),
     ("server-log-search", server_log_search),
+    ("server-log-search-line", server_log_search_line),
     ("server-log-people", server_log_people),
     ("server-log-person", server_log_person),
     ("server-log-none", server_log_none),
@@ -242,12 +278,19 @@ pub const SCENES: &[Scene] = &[
     ("settings-sounds-open", settings_sounds_open),
     ("settings-sounds-search", settings_sounds_search),
     ("settings-more-themes", settings_more_themes),
+    ("settings-more-themes-open", settings_more_themes_open),
     ("settings-audio", settings_audio),
+    ("settings-audio-devices", settings_audio_devices),
+    ("settings-audio-no-microphone", settings_audio_no_microphone),
+    ("settings-audio-voice", settings_audio_voice),
+    ("settings-audio-voice-light", settings_audio_voice_light),
+    ("settings-audio-voice-quiet", settings_audio_voice_quiet),
     ("settings-audio-ptt", settings_audio_ptt),
     ("settings-audio-ptt-recording", settings_audio_ptt_recording),
     ("settings-audio-as-left", settings_audio_as_left),
     ("settings-audio-even-out", settings_audio_even_out),
     ("settings-audio-unplugged", settings_audio_unplugged),
+    ("settings-audio-refused", settings_audio_refused),
     ("member-volume-even-out", member_volume_even_out),
     ("member-volume-left-out", member_volume_left_out),
     ("settings-streaming", settings_streaming),
@@ -269,23 +312,41 @@ pub const SCENES: &[Scene] = &[
     ("server-edit-nickname", server_edit_nickname),
     ("settings-server-nickname", settings_server_nickname),
     ("home-server-nickname", home_server_nickname),
+    ("home-many-servers", home_many_servers),
     ("server-add-import", server_add_import),
     ("settings-identities", settings_identities),
     ("settings-identities-light", settings_identities_light),
     ("settings-identities-none", settings_identities_none),
-    ("setup-identity", setup_identity),
-    ("setup-identity-import", setup_identity_import),
+    ("settings-servers-import", arrival::settings_servers_import),
+    (
+        "settings-servers-import-light",
+        arrival::settings_servers_import_light,
+    ),
+    (
+        "settings-servers-import-many",
+        arrival::settings_servers_import_many,
+    ),
+    (
+        "settings-servers-imported",
+        arrival::settings_servers_imported,
+    ),
     ("account-identities", account_identities),
+    ("account-identities-unlinking", account_identities_unlinking),
     ("home-connecting", home_connecting),
     ("home-connecting-waiting", home_connecting_waiting),
+    ("home-connecting-several", home_connecting_several),
+    ("home-microphone-test", home_microphone_test),
     ("settings-shortcuts", settings_shortcuts),
     ("settings-shortcuts-recording", settings_shortcuts_recording),
+    ("settings-shortcuts-held", settings_shortcuts_held),
     ("settings-shortcuts-layout", settings_shortcuts_layout),
     ("settings-shortcuts-taken", settings_shortcuts_taken),
+    ("settings-shortcuts-none", settings_shortcuts_none),
     ("settings-shortcuts-extra", settings_shortcuts_extra),
     ("settings-shortcuts-extra-pad", settings_shortcuts_extra_pad),
     ("settings-permissions", settings_permissions),
     ("settings-file", settings_file),
+    ("settings-file-unread", settings_file_unread),
     ("settings-search", settings_search),
     ("settings-tray", settings_tray),
     ("settings-empty-search", settings_empty_search),
@@ -301,12 +362,19 @@ pub const SCENES: &[Scene] = &[
     ("audio-processing-standard", audio_processing_standard),
     ("push-to-talk", push_to_talk_page),
     ("push-to-talk-connected", push_to_talk_connected),
+    ("push-to-talk-no-key", push_to_talk_no_key),
     ("settings-whisper-empty", settings_whisper_empty),
     ("settings-whisper", settings_whisper),
+    ("settings-whisper-taken", settings_whisper_taken),
+    ("settings-whisper-taken-light", settings_whisper_taken_light),
     ("settings-whisper-edit", settings_whisper_edit),
+    ("settings-whisper-edit-many", settings_whisper_edit_many),
+    ("settings-whisper-edit-away", settings_whisper_edit_away),
     ("settings-whisper-new", settings_whisper_new),
     ("settings-whisper-group", settings_whisper_group),
+    ("settings-whisper-group-away", settings_whisper_group_away),
     ("settings-whisper-import", settings_whisper_import),
+    ("settings-whisper-import-many", settings_whisper_import_many),
     (
         "settings-whisper-import-empty",
         settings_whisper_import_empty,
@@ -316,6 +384,7 @@ pub const SCENES: &[Scene] = &[
     ("connected-whisper-nobody", connected_whisper_nobody),
     ("connected-whisper-muted", connected_whisper_muted),
     ("connected-whisper-elsewhere", connected_whisper_elsewhere),
+    ("connected-whisper-deleted", connected_whisper_deleted),
     ("whispered", whispered),
     ("member-menu-whisper", member_menu_whisper),
     ("member-menu", member_menu),
@@ -333,35 +402,50 @@ pub const SCENES: &[Scene] = &[
     ("settings-contacts-many", settings_contacts_many),
     ("settings-contacts-import", settings_contacts_import),
     (
+        "settings-contacts-import-many",
+        settings_contacts_import_many,
+    ),
+    (
         "settings-contacts-import-light",
         settings_contacts_import_light,
     ),
     ("settings-contacts-sounds", settings_contacts_sounds),
-    ("setup-ts3-offer", setup_ts3_offer),
-    ("setup-ts3-done", setup_ts3_done),
     ("member-menu-manage", member_menu_manage),
     ("member-menu-light", member_menu_light),
     ("member-menu-changed", member_menu_changed),
     ("member-menu-self", member_menu_self),
+    ("member-menu-self-away", member_menu_self_away),
+    ("member-menu-join", member_menu_join),
+    ("member-menu-elsewhere", member_menu_elsewhere),
+    ("member-menu-elsewhere-denied", member_menu_elsewhere_denied),
+    ("member-menu-several", member_menu_several),
     ("member-stats", member_stats),
     ("member-stats-loading", member_stats_loading),
     ("member-stats-flexspeak", member_stats_flexspeak),
     ("member-stats-refused", member_stats_refused),
+    ("member-stats-away", member_stats_away),
     ("member-groups", member_groups),
     ("member-groups-selection", member_groups_selection),
     ("member-channel-group", member_channel_group),
     ("member-groups-guest", member_groups_guest),
+    ("member-groups-hidden", member_groups_hidden),
     ("member-kick", member_kick),
     ("member-kick-several", member_kick_several),
     ("member-ban", member_ban),
+    ("member-ban-forever", member_ban_forever),
     ("servers-menu", servers_menu),
     ("member-volume", member_volume),
     ("member-muted", member_muted),
     ("member-selection", member_selection),
+    ("member-selection-light", member_selection_light),
+    ("member-move-large", member_move_large),
     ("member-drag", member_drag),
     ("poke", poke),
+    ("poke-several", poke_several),
     ("poked", poked),
+    ("poked-twice", poked_twice),
     ("poked-bbcode", poked_bbcode),
+    ("away", away),
     ("share", share),
     ("share-opened", share_opened),
     ("share-windows", share_windows),
@@ -373,6 +457,9 @@ pub const SCENES: &[Scene] = &[
     ("share-quick-no-game", share_quick_no_game),
     ("share-quick-streams", share_quick_streams),
     ("channel-tree", channel_tree),
+    ("channel-tree-folded-below", channel_tree_folded_below),
+    ("channel-tree-away", channel_tree_away),
+    ("channel-tree-away-light", channel_tree_away_light),
     ("channel-tree-spacers", channel_tree_spacers),
     ("channel-tree-spacer-lobby", channel_tree_spacer_lobby),
     ("channel-tree-large", channel_tree_large),
@@ -385,6 +472,7 @@ pub const SCENES: &[Scene] = &[
     ("lyl-police", lyl::lyl_police),
     ("lyl-clans", lyl::lyl_clans),
     ("lyl-light", lyl::lyl_light),
+    ("lyl-move", lyl::lyl_move),
     ("channel-tree-mic-deactivated", channel_tree_mic_deactivated),
     (
         "channel-tree-mic-deactivated-light",
@@ -392,12 +480,18 @@ pub const SCENES: &[Scene] = &[
     ),
     ("channel-menu", channel_menu),
     ("channel-menu-default", channel_menu_default),
+    ("channel-menu-full", channel_menu_full),
+    ("channel-about", channel_about),
+    ("channel-about-light", channel_about_light),
+    ("channel-about-long", channel_about_long),
+    ("channel-about-loading", channel_about_loading),
+    ("channel-about-none", channel_about_none),
+    ("channel-about-refused", channel_about_refused),
+    ("channel-about-failed", channel_about_failed),
     ("sharing", sharing),
     ("sharing-stream-options", sharing_stream_options),
-    (
-        "sharing-stream-options-unavailable",
-        sharing_stream_options_unavailable,
-    ),
+    ("sharing-options-starting", sharing_options_starting),
+    ("sharing-options-full", sharing_options_full),
     (
         "sharing-fast-capture-fallback",
         sharing_fast_capture_fallback,
@@ -416,11 +510,21 @@ pub const SCENES: &[Scene] = &[
     ),
     ("sharing-sound-lost", sharing_sound_lost),
     ("sharing-dialog-sound-lost", sharing_dialog_sound_lost),
+    ("sharing-sound-starting", sharing_sound_starting),
+    ("sharing-viewer-trouble", sharing_viewer_trouble),
+    ("sharing-not-started", sharing_not_started),
     ("not-shared-again", not_shared_again),
+    ("share-ended", share_ended),
+    ("share-ended-moved", share_ended_moved),
+    ("sharing-request-full", sharing_request_full),
+    ("sharing-request-fullscreen", sharing_request_fullscreen),
+    ("sharing-request-settings", sharing_request_settings),
+    ("sharing-request-elsewhere", sharing_request_elsewhere),
     ("sharing-preview", sharing_preview),
     ("sharing-preview-hover", sharing_preview_hover),
     ("sharing-screen-hover", sharing_screen_hover),
     ("sharing-starting", sharing_starting),
+    ("sharing-starting-two", sharing_starting_two),
     ("sharing-two", sharing_two),
     ("sharing-two-request", sharing_two_request),
     ("sharing-three", sharing_three),
@@ -455,7 +559,10 @@ pub const SCENES: &[Scene] = &[
     ("watching-others-hidden-hover", watching_others_hidden_hover),
     ("watching-toolbar", watching_toolbar),
     ("watching-1440p", watching_1440p),
+    ("stream-live-chat", stream_live_chat),
+    ("stream-live-relayed", stream_live_relayed),
     ("streams-live", streams_live),
+    ("streams-live-menu", streams_live_menu),
     ("streams-live-hidden", streams_live_hidden),
     ("streams-live-one", streams_live_one),
     ("stream-playing", stream_playing),
@@ -477,12 +584,15 @@ pub const SCENES: &[Scene] = &[
     ("multiview-four", multiview_four),
     ("multiview-three-below", multiview_three_below),
     ("multiview-three-beside", multiview_three_beside),
+    ("watching-asked", watching_asked),
+    ("watching-left", watching_left),
     ("watching-reconnecting", watching_reconnecting),
     ("multiview-reconnecting", multiview_reconnecting),
     ("multiview-fullscreen", multiview_fullscreen),
     ("multiview-fullscreen-hover", multiview_fullscreen_hover),
     ("multiview-fullscreen-light", multiview_fullscreen_light),
     ("multiview-strip-hover", multiview_strip_hover),
+    ("multiview-grid-chat", multiview_grid_chat),
     ("multiview-fold-beside", multiview_fold_beside),
     ("multiview-fold-below", multiview_fold_below),
     ("multiview-fold-chat", multiview_fold_chat),
@@ -527,29 +637,43 @@ pub const SCENES: &[Scene] = &[
     ("install", install),
     ("close-prompt", close_prompt),
     ("close-prompt-no-tray", close_prompt_no_tray),
+    ("close-prompt-live", close_prompt_live),
+    ("close-prompt-connecting", close_prompt_connecting),
+    ("close-prompt-files", close_prompt_files),
     ("disconnect-sharing", disconnect_sharing),
+    ("disconnect-sharing-two", disconnect_sharing_two),
+    ("disconnect-files", disconnect_files),
     ("password", password),
     ("server-password", server_password),
     ("server-password-wrong", server_password_wrong),
     ("alert", alert),
     ("alert-dropped", alert_dropped),
     ("alert-kicked", alert_kicked),
+    ("alert-banned", alert_banned),
+    ("alert-nickname-taken", alert_nickname_taken),
     ("alert-audio-fallback", alert_audio_fallback),
     ("alert-no-audio", alert_no_audio),
+    ("alert-no-microphone", alert_no_microphone),
+    ("alert-no-microphone-light", alert_no_microphone_light),
+    ("alert-microphone-fallback", alert_microphone_fallback),
     ("alert-shortcut-taken", alert_shortcut_taken),
     ("alert-several", alert_several),
+    ("alert-move", alert_move),
     ("alert-details", alert_details),
     ("alert-settings", alert_settings),
+    ("settings-file-damaged", settings_file_damaged),
     ("settings-error-log", settings_error_log),
     ("settings-error-log-empty", settings_error_log_empty),
     ("settings-diagnostics-debug", settings_diagnostics_debug),
     ("update-available", update_available),
     ("update-whats-new", update_whats_new),
     ("update-downloading", update_downloading),
+    ("update-downloading-light", update_downloading_light),
     ("update-ready", update_ready),
     ("update-installing", update_installing),
     ("update-download-failed", update_download_failed),
     ("update-install-failed", update_install_failed),
+    ("update-installed", update_installed),
     ("update-settings", update_settings),
     ("update-settings-first-check", update_settings_first_check),
     ("update-settings-changelog", update_settings_changelog),
@@ -568,6 +692,9 @@ pub const SCENES: &[Scene] = &[
     ("chat-composer-lines", chat_composer_lines),
     ("chat-composer-limit", chat_composer_limit),
     ("chat-composer-cut", chat_composer_cut),
+    ("chat-unsent", chat_unsent),
+    ("chat-unsent-light", chat_unsent_light),
+    ("chat-unsent-feed", chat_unsent_feed),
     ("chat-feed", chat_feed),
     ("chat-feed-private", chat_feed_private),
     ("chat-feed-target", chat_feed_target),
@@ -579,6 +706,7 @@ pub const SCENES: &[Scene] = &[
     ("chat-hidden-message", chat_hidden_message),
     ("chat-hidden-private", chat_hidden_private),
     ("chat-hidden-settings", chat_hidden_settings),
+    ("chat-hidden-settings-file", chat_hidden_settings_file),
     ("chat-hidden-fullscreen", chat_hidden_fullscreen),
     ("chat-hidden-collection", chat_hidden_collection),
     ("chat-fullscreen", chat_fullscreen),
@@ -607,6 +735,7 @@ pub const SCENES: &[Scene] = &[
     ("evening-server-switch", evening_server_switch),
     ("chat-pokes-tabs", chat_pokes_tabs),
     ("chat-pokes-feed", chat_pokes_feed),
+    ("chat-poke-menu", chat_poke_menu),
     ("chat-servers", chat_servers),
     ("chat-history-tabs", chat_history_tabs),
     ("chat-history-open", chat_history_open),
@@ -622,6 +751,10 @@ pub const SCENES: &[Scene] = &[
     ("chat-feed-grouped-people", chat_feed_grouped_people),
     ("chat-feed-grouped-channel", chat_feed_grouped_channel),
     ("chat-feed-grouped-person", chat_feed_grouped_person),
+    ("chat-feed-elsewhere", chat_feed_elsewhere),
+    ("chat-many-channels", chat_many_channels),
+    ("chat-many-people", chat_many_people),
+    ("chat-many-send-to", chat_many_send_to),
     ("chat-mention", chat_mention),
     ("chat-files", chat_files),
     ("chat-files-light", chat_files_light),
@@ -632,6 +765,9 @@ pub const SCENES: &[Scene] = &[
     ("chat-attached-light", chat_attached_light),
     ("chat-attached-one", chat_attached_one),
     ("chat-attached-busy", chat_attached_busy),
+    ("chat-files-everywhere", chat_files_everywhere),
+    ("chat-files-everywhere-light", chat_files_everywhere_light),
+    ("chat-files-opened", chat_files_opened),
     ("chat-folder", chat_folder),
     ("chat-folder-light", chat_folder_light),
     ("chat-folder-one", chat_folder_one),
@@ -669,7 +805,14 @@ pub const SCENES: &[Scene] = &[
     ("setup-account", setup_account),
     ("setup-account-code", setup_account_code),
     ("setup-account-passkey", setup_account_passkey),
+    ("setup-account-username", setup_account_username),
+    ("setup-account-identity", setup_account_identity),
+    (
+        "setup-account-identities",
+        arrival::setup_account_identities,
+    ),
     ("setup-account-signed-in", setup_account_signed_in),
+    ("setup-account-choose", setup_account_choose),
     ("setup-chat-feed", setup_chat_feed),
 ];
 
@@ -720,43 +863,20 @@ fn saved(s: &mut App) {
 fn setup(s: &mut App) {
     dark(s);
     s.begin_setup();
+    // The steps most people get: signing in, and nothing the system has to be asked for.
+    use_scene_server(s);
+    s.setup.permissions = false;
+    // And the keys somebody new starts with, whatever this computer has saved. None is
+    // registered: other previews running beside this one hold the same.
+    s.keybinds = Default::default();
+    s.keybind_draft = Default::default();
+    s.taken_shortcuts.clear();
+    s.shortcuts = None;
     s.nickname = "Jan".into();
     s.onboarding = Some(onboarding::Step::Server);
     s.address = "ts.zirkumflex.io".into();
     s.alerts = Default::default();
     s.sync_fields();
-}
-
-fn setup_ts6_offer(s: &mut App) {
-    setup(s);
-    s.onboarding = Some(onboarding::Step::Username);
-    s.ts6_path = Some("settings.db".into());
-    s.ts6 = None;
-}
-
-fn setup_ts6_server(s: &mut App) {
-    setup_ts6_offer(s);
-    let input = s.devices.inputs.first().map(|device| device.name.clone());
-    let output = s.devices.outputs.first().map(|device| device.name.clone());
-    s.ts6 = Some(crate::ts6_import::Imported {
-        nickname: Some("Jan".into()),
-        servers: vec![
-            "ts.zirkumflex.io".into(),
-            "games.example.org:1234".into(),
-            "friends.example.net".into(),
-        ],
-        names: [("ts.zirkumflex.io".to_owned(), "Zirkumflex".to_owned())].into(),
-        input,
-        output,
-        push_to_talk: true,
-        ptt_release_ms: 200,
-    });
-    s.onboarding = Some(onboarding::Step::Server);
-}
-
-fn setup_ts6_devices(s: &mut App) {
-    setup_ts6_server(s);
-    s.onboarding = Some(onboarding::Step::Devices);
 }
 
 /// One more server, connected, with nothing on screen for it yet.
@@ -786,7 +906,7 @@ fn servers(s: &mut App) -> [hub::SessionId; 3] {
     }
     let friends = add_session(s, "Friends", "friends.example");
     if let Some(session) = s.session_mut(friends) {
-        session.status = "Resolving server and connecting…".into();
+        session.status = "Connecting…".into();
     }
     [raid, work, friends]
 }
@@ -806,6 +926,29 @@ fn server_switch_two(s: &mut App) {
     if let Some(session) = s.session_mut(friday) {
         session.muted = true;
     }
+}
+
+/// Eight saved servers: a small window has room for the whole list, down to the way out.
+fn server_switch_saved(s: &mut App) {
+    server_switch(s);
+    for (name, address) in [
+        ("Raid Night", "raid.example"),
+        ("Work", "work.example"),
+        ("Minecraft", "craft.example"),
+        ("Uni", "uni.example"),
+        ("Beta", "beta.example"),
+    ] {
+        s.servers.push(settings::Server {
+            name: name.into(),
+            ..settings::Server::new(address)
+        });
+    }
+}
+
+/// On eight servers, one of them down: what waits on each stands beside it, as on the rail.
+fn server_switch_several(s: &mut App) {
+    servers_eight(s);
+    s.ui.servers_menu = Some(super::ServersMenu::Name);
 }
 
 fn server_switch_light(s: &mut App) {
@@ -891,6 +1034,15 @@ fn servers_nobody_hears(s: &mut App) {
     }
 }
 
+/// Without a microphone nobody hears you on the servers you are unmuted on either.
+fn servers_no_microphone(s: &mut App) {
+    servers_heard(s);
+    for session in &mut s.sessions {
+        session.talking.remove(&1);
+    }
+    microphone_missing(s);
+}
+
 /// Your screen goes out on a server that isn't on screen, and two watch it.
 fn servers_live_elsewhere(s: &mut App) {
     let [raid, ..] = servers(s);
@@ -909,14 +1061,22 @@ fn servers_live_elsewhere(s: &mut App) {
 /// The server on screen dropped out: its page is dimmed, the rail beside it isn't.
 fn servers_reconnecting(s: &mut App) {
     servers(s);
-    let session = s.server_mut();
-    session.connected = false;
-    session.reconnecting = true;
-    session.talking.clear();
-    session.outage = Some(crate::Outage {
-        cause: client::Cause::Restarting,
-        next_try: Instant::now() + Duration::from_millis(11_500),
-    });
+    drop_connection(s, client::Cause::Restarting, Duration::from_millis(11_500));
+}
+
+/// The connection to the server on screen drops, as the app hears of it: tried again after
+/// `wait`, or at once.
+fn drop_connection(s: &mut App, cause: client::Cause, wait: Duration) {
+    let Some(id) = s.active else { return };
+    // The line about it would have the time of day in it.
+    let log = std::mem::take(&mut s.server_mut().log);
+    for event in [
+        client::Event::Status(client::CONNECTION_LOST.into()),
+        client::Event::Reconnecting { wait, cause },
+    ] {
+        let _ = s.update(crate::Message::Backend(id, event));
+    }
+    s.server_mut().log = log;
 }
 
 /// A right-click on a server in the rail, while you share there.
@@ -925,6 +1085,21 @@ fn servers_rail_menu(s: &mut App) {
     let raid = s.rail_sessions().nth(1).expect("raid").id;
     many_channels(s, raid);
     s.ui.rail_menu = Some((raid, rune::PointerPress { x: 40.0, y: 150.0 }));
+}
+
+/// The same on one that never got through and waits for its next try.
+fn servers_rail_menu_waiting(s: &mut App) {
+    let [.., friends] = servers(s);
+    s.servers.push(settings::Server {
+        name: "Friends".into(),
+        ..settings::Server::new("friends.example")
+    });
+    s.session_mut(friends).expect("friends").outage = Some(crate::Outage {
+        cause: client::Cause::NoAnswer,
+        next_try: Instant::now() + Duration::from_millis(8_500),
+    });
+    // Saved, it stands right under the first one on the rail.
+    s.ui.rail_menu = Some((friends, rune::PointerPress { x: 40.0, y: 150.0 }));
 }
 
 /// Find Me was just picked: your own row is marked for a moment.
@@ -1026,37 +1201,33 @@ fn servers_connecting_waiting(s: &mut App) {
 }
 
 /// The server shut down: the last known channels and chat stay, dimmed, under one line, while
-/// an attempt to reconnect is under way.
+/// an attempt to reconnect is under way. The buttons under the channels go on working.
 fn server_reconnecting(s: &mut App) {
     connected(s);
-    let session = s.server_mut();
-    session.connected = false;
-    session.reconnecting = true;
-    session.status = crate::client::CONNECTION_LOST.into();
-    session.outage = Some(crate::Outage {
-        cause: client::Cause::ServerStopped,
-        next_try: Instant::now(),
-    });
+    drop_connection(s, client::Cause::ServerStopped, Duration::ZERO);
 }
 
 /// Between two attempts: the line says why the server isn't back and when it is tried next,
 /// and Try Now doesn't wait.
 fn server_reconnecting_waiting(s: &mut App) {
-    server_reconnecting(s);
-    s.server_mut().outage = Some(crate::Outage {
-        cause: client::Cause::Restarting,
-        next_try: Instant::now() + Duration::from_millis(11_500),
-    });
+    connected(s);
+    drop_connection(s, client::Cause::Restarting, Duration::from_millis(11_500));
 }
 
-/// Reconnect Now, from the Connection unstable band: a new connection is on its way, and there
+/// The same with problems to read: the cards start below the line, clear of its buttons.
+fn server_reconnecting_notices(s: &mut App) {
+    server_reconnecting_waiting(s);
+    s.alerts.raise(
+        crate::alerts::Source::Audio,
+        "No headphones or speakers are connected.",
+    );
+}
+
+/// Reconnect Now, from the Connection unstable strip: a new connection is on its way, and there
 /// is nothing to explain.
 fn server_reconnecting_requested(s: &mut App) {
-    server_reconnecting(s);
-    s.server_mut().outage = Some(crate::Outage {
-        cause: client::Cause::Requested,
-        next_try: Instant::now(),
-    });
+    connected(s);
+    drop_connection(s, client::Cause::Requested, Duration::ZERO);
 }
 
 fn server_reconnecting_waiting_light(s: &mut App) {
@@ -1065,18 +1236,23 @@ fn server_reconnecting_waiting_light(s: &mut App) {
     s.appearance.light_theme = settings::ThemeName::Ocean;
 }
 
-/// Still connected, but the server has answered nothing for a while: an amber band over the
-/// window, which stays usable, and the ping says so.
+/// Still connected, but the server has answered nothing for a while: a strip with an amber dot
+/// over the window, which stays usable, and the ping says so.
 fn server_unstable(s: &mut App) {
     connected(s);
     s.server_mut().connection_usage.server_silent_seconds = Some(8);
 }
 
-/// The server has been quiet for over half the time before the connection gives up: the band
+/// The server has been quiet for over half the time before the connection gives up: the dot
 /// turns red.
 fn server_unstable_severe(s: &mut App) {
     connected(s);
     s.server_mut().connection_usage.server_silent_seconds = Some(18);
+}
+
+fn server_unstable_severe_light(s: &mut App) {
+    server_unstable_severe(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// The rail's +: the saved servers you aren't on, beside it.
@@ -1340,6 +1516,52 @@ fn chat_composer_cut(s: &mut App) {
     s.sync_fields();
 }
 
+/// A line of yours the server turned away.
+fn unsent(s: &mut App, scope: chat::Scope, place: &str, text: &str, time: &str) {
+    s.server_mut().chat.add(
+        scope,
+        chat::Kind::Unsent,
+        true,
+        "Jan".into(),
+        place.into(),
+        text,
+        time.into(),
+    );
+}
+
+/// Turned away while the next one was being written, a line stays where it was said, marked, and
+/// can be sent again.
+fn chat_unsent(s: &mut App) {
+    chat_tabs(s);
+    unsent(
+        s,
+        chat::Scope::Channel,
+        "Lobby",
+        "tank goes left, everyone else stacks behind Ines",
+        "21:08",
+    );
+    s.server_mut().chat.draft = "and bring potions".into();
+    s.ui.chat_input.focused = true;
+    s.sync_fields();
+}
+
+fn chat_unsent_light(s: &mut App) {
+    chat_unsent(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// In the feed: one to Mara, and one to someone who has left since, which can't go again.
+fn chat_unsent_feed(s: &mut App) {
+    chat_tabs(s);
+    s.chat_options.layout = chat::Layout::Feed;
+    unsent(s, mara(), MARA.1, "I have the spare key", "21:08");
+    let nora = chat::Scope::Private("uid-9".into());
+    unsent(s, nora, "Nora", "see you tomorrow then", "21:09");
+    s.server_mut().chat.draft = "one more pull?".into();
+    s.server_mut().chat.mark_seen(chat::Layout::Feed);
+    s.sync_fields();
+}
+
 fn chat_feed(s: &mut App) {
     chat_tabs(s);
     s.chat_options.layout = chat::Layout::Feed;
@@ -1397,10 +1619,10 @@ fn leave_draft(s: &mut App, scope: chat::Scope, name: &str, text: &str) {
     s.sync_fields();
 }
 
-/// The feed narrowed to private messages.
+/// The feed narrowed to private messages: the message box turns to who wrote last.
 fn chat_feed_private(s: &mut App) {
     chat_feed(s);
-    s.server_mut().chat.filter = chat::Filter::Private;
+    s.server_mut().chat.show_kind(chat::Filter::Private);
 }
 
 /// The feed's message box pointed at Mara, with the list of places open.
@@ -1491,7 +1713,17 @@ fn chat_hidden_private(s: &mut App) {
 /// Settings covers the stage, so a message that arrives then is a notice card.
 fn chat_hidden_settings(s: &mut App) {
     chat_hidden_private(s);
-    s.settings_page = Some(SettingsPage::Sounds);
+    s.settings_page = Some(SettingsPage::Sound);
+}
+
+/// A file sent then is named on the card, not spelled out with its link.
+fn chat_hidden_settings_file(s: &mut App) {
+    chat_hidden(s);
+    file_line(s, "Mara", "raid-notes-week-49.pdf", 2_400_000, "21:12", 1);
+    if let Some(entry) = s.server().chat.entries().last().cloned() {
+        chat_toast(s, entry);
+    }
+    s.settings_page = Some(SettingsPage::Sound);
 }
 
 /// The same over a full-screen picture.
@@ -1644,6 +1876,20 @@ fn chat_pokes_tabs(s: &mut App) {
 fn chat_pokes_feed(s: &mut App) {
     chat_pokes(s);
     s.chat_options.layout = chat::Layout::Feed;
+}
+
+/// Right-clicking a poke: write to Mara, poke her back, or copy the note.
+fn chat_poke_menu(s: &mut App) {
+    chat_pokes_tabs(s);
+    let poke = s
+        .server()
+        .chat
+        .entries()
+        .find(|entry| entry.kind == chat::Kind::Poke && !entry.own)
+        .map(|entry| entry.id);
+    // As far down as the smallest window goes.
+    let at = rune::PointerPress { x: 900.0, y: 548.0 };
+    s.ui.chat_line_menu = poke.map(|id| (id, at));
 }
 
 /// Private messages waiting on a server that isn't on screen mark its tile on the rail.
@@ -1818,6 +2064,85 @@ fn chat_feed_grouped_channel(s: &mut App) {
 fn chat_feed_grouped_person(s: &mut App) {
     chat_feed_grouped(s);
     s.server_mut().chat.narrow(mara());
+}
+
+/// Narrowed to Mara with a message to the channel begun: it stays the channel's, which the box
+/// then names, and what Ines wrote meanwhile still counts on the chip.
+fn chat_feed_elsewhere(s: &mut App) {
+    chat_feed_grouped(s);
+    let chat = &mut s.server_mut().chat;
+    chat.draft = "one more round after this?".into();
+    chat.narrow(mara());
+    chat.mark_unread(&chat::Scope::Private(INES.0.into()));
+    s.sync_fields();
+}
+
+/// Whom you wrote with over the weeks.
+const WROTE_WITH: [&str; 12] = [
+    "Lukas", "Nora", "Felix", "Sofia", "Emil", "Lea", "Anton", "Clara", "Oskar", "Frieda", "Paul",
+    "Henrik",
+];
+
+/// After weeks in the grouped bar: a dozen more channels you have been in, and as many people
+/// you wrote with, most of them offline.
+fn chat_many(s: &mut App) {
+    chat_grouped(s);
+    let rooms = [
+        "Valorant 1",
+        "Valorant 2",
+        "Rocket League",
+        "Movie night",
+        "Music",
+        "Support",
+        "Factorio",
+        "Minecraft",
+        "Late shift",
+        "Board games",
+        "Trackmania",
+        "Waiting room for the tournament",
+    ];
+    for (room, name) in (20..).zip(rooms) {
+        s.server_mut().chat.enter(room, name);
+        say(
+            s,
+            chat::Scope::Channel,
+            false,
+            "Ines",
+            name,
+            "hi all",
+            "20:50",
+        );
+    }
+    s.server_mut().chat.enter(1, "Lobby");
+    for (n, name) in (20..).zip(WROTE_WITH) {
+        let scope = chat::Scope::Private(format!("uid-{n}"));
+        say(s, scope, false, name, name, "see you later", "20:55");
+    }
+    s.server_mut().chat.mark_seen(chat::Layout::Tabs);
+}
+
+/// More rows than the window has room for: the list ends above its edge, and scrolls.
+fn chat_many_channels(s: &mut App) {
+    chat_many(s);
+    s.ui.chat_lists[0].pinned = true;
+}
+
+fn chat_many_people(s: &mut App) {
+    chat_many(s);
+    s.ui.chat_lists[1].pinned = true;
+}
+
+/// The message box's own list grows upwards, and ends under the window's top edge. It has only
+/// who can get a message: all of them but the last are here.
+fn chat_many_send_to(s: &mut App) {
+    chat_many(s);
+    let here = (20..).zip(&WROTE_WITH[..WROTE_WITH.len() - 1]);
+    let here = here.map(|(id, name)| member(id, name, false, true));
+    if let Some(channel) = s.server_mut().state.channels.last_mut() {
+        channel.members.extend(here);
+    }
+    s.chat_options.layout = chat::Layout::Feed;
+    s.ui.chat_lists[2].pinned = true;
 }
 
 /// After a restart: yesterday's conversations are back from the history, a line between the
@@ -2144,8 +2469,8 @@ fn chat_files_light(s: &mut App) {
     s.appearance.scheme = settings::ColorScheme::Light;
 }
 
-/// As many files as the list takes, one on its way: the list scrolls and the message box stays.
-/// Snap it short, `--size 1040x560`.
+/// As many files as the list takes, one on its way: the list scrolls under a line that says how
+/// far along they are, and leaves the message box and some of the conversation in view.
 fn chat_files_many(s: &mut App) {
     use crate::chat_files::{LISTED, Source};
     chat_tabs(s);
@@ -2234,8 +2559,8 @@ fn chat_attached_one(s: &mut App) {
     s.ui.chat_input.focused = true;
 }
 
-/// Both lists full: as many files on their way as can be, and eight more waiting in the box.
-/// Snap it short, `--size 1040x560`, to see what is left of the conversation.
+/// Both lists full: as many files on their way as can be, and eight more waiting in the box. At
+/// `--size 760x560` each is a line.
 fn chat_attached_busy(s: &mut App) {
     chat_files_many(s);
     for n in 1..=8 {
@@ -2245,6 +2570,56 @@ fn chat_attached_busy(s: &mut App) {
             1_100_000 + n * 41_000,
         );
     }
+}
+
+/// All three lists at once: files waiting, files on their way, and three being saved, one of
+/// which broke off.
+fn chat_files_everywhere(s: &mut App) {
+    use crate::chat_preview::{Download, Saving};
+    use std::sync::{Arc, atomic::AtomicBool};
+    chat_attached_busy(s);
+    let running = || Saving::Running(Arc::new(AtomicBool::new(false)));
+    for (n, name, got, total, state) in [
+        (
+            1,
+            "Raid Helper Setup 2.4.exe",
+            7_100_000,
+            18_300_000,
+            running(),
+        ),
+        (2, "boss-kill.jpg", 1_200_000, 3_400_000, running()),
+        (
+            3,
+            "modpack-1.20.zip",
+            0,
+            48_200_000,
+            Saving::Failed("The download broke off.".into()),
+        ),
+    ] {
+        s.previews.show_download(
+            &format!("{:A<43}", format!("scene{n}")),
+            Download {
+                name: name.into(),
+                path: Some(format!("C:\\Users\\jan\\Downloads\\{name}").into()),
+                got,
+                total,
+                state,
+            },
+        );
+    }
+}
+
+fn chat_files_everywhere_light(s: &mut App) {
+    chat_files_everywhere(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// The same with the files being sent opened by a press on their line: the others are a line
+/// each, and in a small window it takes most of the conversation's place.
+fn chat_files_opened(s: &mut App) {
+    chat_files_everywhere(s);
+    s.ui.chat_files
+        .pick(super::file_lists::Files::Sending, true);
 }
 
 /// Puts a folder in the message box as dropping it does, counted or still being counted.
@@ -2305,7 +2680,7 @@ fn chat_folder_zipping(s: &mut App) {
     files.next();
     files.zipped(
         locked,
-        Err("mail.pst can't be read: The process cannot access the file because it is being used by another process. (os error 32)".into()),
+        Err("mail.pst can't be read: another program is using it.".into()),
     );
     files.next();
     files.zipping(logs, 1_340_000_000);
@@ -2551,7 +2926,7 @@ fn chat_file_states(s: &mut App) {
             format!("{:A<43}", "scene9"),
             "modpack-1.20.zip",
             0,
-            Saving::Failed("Zirkumflex Files broke off.".into()),
+            Saving::Failed("The download broke off.".into()),
         ),
     ];
     for (token, name, got, state) in downloads {
@@ -2618,14 +2993,12 @@ fn setup_chat_feed(s: &mut App) {
 /// The shortcuts step, which saves setup before the account step.
 fn setup_shortcuts(s: &mut App) {
     setup(s);
-    use_scene_server(s);
     s.onboarding = Some(onboarding::Step::Hotkeys);
 }
 
-/// Setup's last step: signing in, with the large button that skips it.
+/// Setup's last step: signing in, or skipping it.
 fn setup_account(s: &mut App) {
     setup(s);
-    use_scene_server(s);
     s.monster.session_read = true;
     s.monster.gate = Some(crate::monster::Gate::Email);
     s.ui.monster_email.text = SCENE_EMAIL.into();
@@ -2643,6 +3016,20 @@ fn setup_account_passkey(s: &mut App) {
     s.monster.gate = Some(passkey_step(crate::monster::PasskeyStep::Confirm, true));
 }
 
+/// Signed in there with a new account, which asks for a username next.
+fn setup_account_username(s: &mut App) {
+    setup_account_signed_in(s);
+    unnamed(s);
+    s.monster.gate = Some(crate::monster::Gate::Name { asked: false });
+    s.ui.monster_name.text = "Jan".into();
+}
+
+/// The last thing signing in asks there.
+fn setup_account_identity(s: &mut App) {
+    setup_account_signed_in(s);
+    s.monster.gate = Some(crate::monster::Gate::Identity(vec![own_identity(false)]));
+}
+
 fn setup_account_signed_in(s: &mut App) {
     setup_account(s);
     s.monster.gate = None;
@@ -2650,14 +3037,49 @@ fn setup_account_signed_in(s: &mut App) {
     s.monster.me = Some(scene_me());
 }
 
+/// The account signed in to there has other settings than this computer.
+fn setup_account_choose(s: &mut App) {
+    settings_sync_choose(s);
+    let (sync, saved) = (std::mem::take(&mut s.settings_sync), s.saved.take());
+    setup_account_signed_in(s);
+    s.settings_page = None;
+    // Setup is saved by the time this step comes up.
+    (s.settings_sync, s.saved) = (sync, saved);
+}
+
 fn devices(s: &mut App) {
     setup(s);
+    plugged_in(s);
     s.onboarding = Some(onboarding::Step::Devices);
+}
+
+/// The same microphones, headphones and speakers in every picture, with none of them chosen.
+fn plugged_in(s: &mut App) {
+    let device = |id: &str, name: &str| crate::audio::DeviceChoice {
+        id: id.into(),
+        name: name.into(),
+    };
+    let inputs = vec![
+        device("headset-in", "Microphone (Arctis Nova 7)"),
+        device("webcam", "Webcam (HD Pro C920)"),
+    ];
+    let outputs = vec![
+        device("headset", "Headphones (Arctis Nova 7)"),
+        device("speakers", "Speakers (Realtek Audio)"),
+    ];
+    s.devices = crate::audio::Devices {
+        input: inputs.first().cloned(),
+        output: outputs.first().cloned(),
+        inputs,
+        outputs,
+    };
+    (s.input, s.output) = (None, None);
 }
 
 /// The setup step with the OS reporting `status` for microphone, screen and system audio.
 fn permissions_step(s: &mut App, status: [Status; 3]) {
     setup(s);
+    s.setup.permissions = true;
     s.onboarding = Some(onboarding::Step::Permissions);
     s.permissions.status = status;
 }
@@ -2704,6 +3126,7 @@ fn member(id: u16, name: &str, is_self: bool, mic_muted: bool) -> client::Member
         mic_muted,
         mic_deactivated: false,
         sound_muted: false,
+        away: None,
         can_poke: None,
         can_move: (!is_self).then_some(id != 3),
         can_kick_channel: (!is_self).then_some(id != 3),
@@ -2842,7 +3265,8 @@ fn connected_quiet(s: &mut App) {
 /// channels keep their people to themselves.
 fn own_channel_only(s: &mut App) {
     connected(s);
-    s.subscribe_all
+    s.server_mut()
+        .subscribe_all
         .store(false, std::sync::atomic::Ordering::Relaxed);
     for channel in s.server_mut().state.channels.iter_mut().skip(1) {
         channel.members.clear();
@@ -2962,6 +3386,15 @@ fn statistics(s: &mut App) {
     };
 }
 
+/// Its last line opened, on a server without company so it isn't below the fold.
+fn statistics_internals(s: &mut App) {
+    statistics(s);
+    if let Some(channel) = &mut s.server_mut().state.current {
+        channel.members.retain(|member| member.is_self);
+    }
+    s.ui.app_internals = true;
+}
+
 /// Signed in to the collection server on Settings' Account page, settings sync's first check
 /// out. The steps run on their own, so no request goes anywhere and nothing is saved.
 fn settings_sync_started(s: &mut App, seen: i64) -> crate::settings_sync::SettingsSync {
@@ -3020,8 +3453,15 @@ fn settings_sync_up_to_date(s: &mut App) {
 /// First contact, and the account keeps other settings: nothing changes until a choice.
 fn settings_sync_choose(s: &mut App) {
     let sync = settings_sync_started(s, 0);
+    let servers = [
+        "voice.friday.gg",
+        "ts.example.com",
+        "raid.example.org",
+        "night.example.net",
+    ];
     let theirs = settings::Settings {
         nickname: "Sam".into(),
+        servers: servers.map(settings::Server::new).into(),
         ..settings::Settings::default()
     };
     settings_sync_answer(
@@ -3030,6 +3470,20 @@ fn settings_sync_choose(s: &mut App) {
         Instant::now(),
         Ok(Some(settings_sync_copy(6, &theirs))),
     );
+}
+
+/// The same question anywhere but on the Account page and in setup: on a card.
+fn settings_sync_notice(s: &mut App) {
+    settings_sync_choose(s);
+    s.settings_page = None;
+    s.tab = Tab::Home;
+}
+
+/// With the card about usage data above it, as after signing in on a new computer.
+fn settings_sync_notice_data(s: &mut App) {
+    settings_sync_notice(s);
+    s.recap = crate::recap::Recap::in_memory();
+    s.problem_reports = None;
 }
 
 fn settings_sync_offline(s: &mut App) {
@@ -3358,10 +3812,19 @@ fn monster_caffeine_reading_light(s: &mut App) {
     s.ui.caffeine_hover = Some(chrono::Utc::now().timestamp() / 60 * 60 + 200 * 60);
 }
 
-/// The gear on the chart pressed: its rows unfold under it, Use My Weight still off.
+/// The gear on the chart pressed: its rows unfold under it, Use my weight still off.
 fn monster_caffeine_options(s: &mut App) {
     monster_caffeine(s);
     s.ui.caffeine_options = true;
+}
+
+/// Signed in there is one more, about the cards you open. Without a linked identity it says what
+/// it is waiting for.
+fn monster_caffeine_options_signed_in(s: &mut App) {
+    monster_caffeine_options(s);
+    let cans = std::mem::take(&mut s.monster.cans);
+    signed_in(s);
+    s.monster.cans = cans;
 }
 
 /// The switches under the chart off: no level line on it, and no slider beside a switch.
@@ -3402,7 +3865,7 @@ fn monster_caffeine_sleep_light(s: &mut App) {
     s.appearance.light_theme = settings::ThemeName::Ocean;
 }
 
-/// Use My Weight switched on under the chart, at 86 kg: its slider, and the half-life it
+/// Use my weight switched on under the chart, at 86 kg: its slider, and the half-life it
 /// comes to.
 fn monster_caffeine_weight(s: &mut App) {
     monster_caffeine_options(s);
@@ -3463,7 +3926,7 @@ fn caffeine_low(s: &mut App) {
     s.monster.cans.push(Can {
         id: 1,
         flavour: "original".into(),
-        at: chrono::Utc::now().timestamp() - 5 * 3600 - 20 * 60,
+        at: chrono::Utc::now().timestamp() - 5 * 3600 - 40 * 60,
         rarity: Rarity::Common,
         seed: 0,
     });
@@ -3665,6 +4128,17 @@ fn monster_unreachable(s: &mut App) {
     s.monster.loading = false;
     s.monster.notice = Some(crate::monster::Notice::Failed(
         "Can't reach the Flexspeak server. Check your connection.".into(),
+    ));
+}
+
+/// The cans kept on this computer couldn't be sent yet, which is the longest that can go wrong
+/// beside Add a Can.
+fn monster_import_failed(s: &mut App) {
+    signed_in(s);
+    s.monster.notice = Some(crate::monster::Notice::Failed(
+        "Your cans from this computer aren't in your account yet. Can't reach the Flexspeak \
+         server. Check your connection."
+            .into(),
     ));
 }
 
@@ -3902,6 +4376,7 @@ fn own_identity(linked: bool) -> crate::monster::FoundIdentity {
         name: "Sam".into(),
         uid: SCENE_UID.into(),
         linked,
+        here: true,
     }
 }
 
@@ -4182,7 +4657,7 @@ fn connected_system_clients(s: &mut App) {
 }
 
 fn settings_page(s: &mut App) {
-    settings_at(s, SettingsPage::Server);
+    settings_at(s, SettingsPage::Servers);
 }
 
 fn settings_at(s: &mut App, page: SettingsPage) {
@@ -4199,10 +4674,23 @@ fn settings_more_themes(s: &mut App) {
     s.settings_query = "mocha".into();
 }
 
-/// Settings › Sounds: one pack for all of them, and a switch for each group.
+/// More Themes opened, with Catppuccin's collection just found by search.
+fn settings_more_themes_open(s: &mut App) {
+    settings_appearance(s);
+    s.ui.more_themes = Some(true);
+    s.ui.settings_target = Some(("row-more-themes-catppuccin".into(), 1));
+}
+
+/// Settings › Sound while connected: the output, one pack of sounds and a switch for each group.
 fn settings_sounds(s: &mut App) {
     connected(s);
-    s.settings_page = Some(SettingsPage::Sounds);
+    plugged_in(s);
+    s.sound_bank = std::sync::Arc::new(crate::sounds::Bank::offering(&[
+        ("default_male", "Default Sound Pack (Male)"),
+        ("Clean", "Clean sounds & Short TTS"),
+        ("Polish", "Female Polish Soundpack - Marshmallow"),
+    ]));
+    s.settings_page = Some(SettingsPage::Sound);
 }
 
 /// Settings › General: the tray icon and running setup again.
@@ -4263,6 +4751,48 @@ fn server_log_search(s: &mut App) {
     s.sync_fields();
 }
 
+/// Searched for what a line says, from the name into what they did.
+fn server_log_search_line(s: &mut App) {
+    server_log_search(s);
+    s.server_mut().log.set_query("mara conn".into());
+    s.sync_fields();
+}
+
+/// Who moved, kicked or banned someone, and what they gave as the reason.
+fn server_log_by(s: &mut App) {
+    use crate::server_log::Tone;
+    server_log_tall(s);
+    let night = chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
+        .unwrap()
+        .and_hms_opt(0, 21, 0)
+        .unwrap();
+    let log = &mut s.server_mut().log;
+    for (minute, tone, name, action) in [
+        (0, Tone::Moved, "Theo", "was moved to Raid night by Mara"),
+        (2, Tone::Moved, "You", "were moved to Raid night by Mara"),
+        (5, Tone::Left, "Lukas", "was kicked by Mara"),
+        (
+            9,
+            Tone::Left,
+            "Priya with a long name",
+            "was kicked from the channel by Mara: Wrong one, try the lobby",
+        ),
+        (
+            12,
+            Tone::Left,
+            "Lukas",
+            "was banned by Mara for 2 hours: Take a break",
+        ),
+    ] {
+        log.add_at(
+            night + chrono::Duration::minutes(minute),
+            tone,
+            name,
+            action,
+        );
+    }
+}
+
 fn server_log_people(s: &mut App) {
     server_log(s);
     s.server_mut().log.searching = true;
@@ -4282,17 +4812,18 @@ fn server_log_none(s: &mut App) {
     s.sync_fields();
 }
 
-/// The Soft pack chosen, with the pack menu open.
+/// One of the packs TeamSpeak has besides its own chosen, with the pack menu open.
 fn settings_sounds_pack(s: &mut App) {
     settings_sounds(s);
-    s.sounds.pack = crate::sounds::Pack::Soft;
+    s.sounds.pack = crate::sounds::Pack::Listed("default_male".into());
     s.ui.open = Some("sound-pack");
 }
 
-/// A group opened to its sounds with one of them off, and another group switched off whole.
+/// Two groups opened to their sounds, one of which is off, and another group switched off whole.
 fn settings_sounds_open(s: &mut App) {
     use crate::sounds::{Group, Sound};
     settings_sounds(s);
+    s.ui.sound_groups.insert(Group::Controls);
     s.ui.sound_groups.insert(Group::Streams);
     s.sounds.set_sound(Sound::ViewerLeft, false);
     s.sounds.set_group(Group::Channel, false);
@@ -4307,7 +4838,7 @@ fn settings_sounds_search(s: &mut App) {
 /// On a computer without TeamSpeak, with the pack menu open.
 fn settings_sounds_no_teamspeak(s: &mut App) {
     settings_sounds(s);
-    s.sound_bank = crate::sounds::Bank::default();
+    s.sound_bank = std::sync::Arc::default();
     s.ui.open = Some("sound-pack");
 }
 
@@ -4327,19 +4858,62 @@ fn settings_appearance(s: &mut App) {
     settings_at(s, SettingsPage::Appearance);
 }
 
+/// Settings › Microphone with nothing chosen: the system's default, named under its label.
 fn settings_audio(s: &mut App) {
-    settings_at(s, SettingsPage::Audio);
+    settings_at(s, SettingsPage::Microphone);
+    plugged_in(s);
 }
 
-/// Voices evened out.
+/// The list of microphones, which begins with the system's default.
+fn settings_audio_devices(s: &mut App) {
+    settings_audio(s);
+    s.ui.open = Some("input-device");
+}
+
+/// None is connected, and none was chosen.
+fn settings_audio_no_microphone(s: &mut App) {
+    settings_audio(s);
+    s.devices.inputs.clear();
+    s.devices.input = None;
+}
+
+/// Connected and muted, you say something: loud enough to be sent if you weren't.
+fn settings_audio_voice(s: &mut App) {
+    connected(s);
+    plugged_in(s);
+    s.server_mut().muted = true;
+    s.transmission.mode = crate::transmission::Mode::VoiceActivation;
+    s.open_settings(SettingsPage::Microphone);
+    s.ui.voice_db = Some(-18.0);
+}
+
+fn settings_audio_voice_light(s: &mut App) {
+    settings_audio_voice(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// The same with the noise of a quiet room, which stays under the threshold.
+fn settings_audio_voice_quiet(s: &mut App) {
+    settings_audio_voice(s);
+    s.ui.voice_db = Some(-52.0);
+}
+
+/// What you hear: the output, its volume, voices evened out and the notification sounds.
 fn settings_audio_even_out(s: &mut App) {
-    settings_at(s, SettingsPage::Audio);
+    settings_at(s, SettingsPage::Sound);
+    plugged_in(s);
     s.even_out_voices = true;
+}
+
+/// Windows refuses the microphone: the page says so first, with the way to allow it.
+fn settings_audio_refused(s: &mut App) {
+    settings_audio(s);
+    s.permissions.status = [Status::Denied, Status::NotRequired, Status::NotRequired];
 }
 
 /// The chosen microphone isn't plugged in: it stays chosen, and says so.
 fn settings_audio_unplugged(s: &mut App) {
-    settings_at(s, SettingsPage::Audio);
+    settings_audio(s);
     s.input = Some(crate::audio::DeviceChoice {
         id: "unplugged".into(),
         name: "Yeti Stereo Microphone".into(),
@@ -4360,7 +4934,7 @@ fn member_volume_left_out(s: &mut App) {
 
 /// Push to talk chosen: its key is set right there, under the mode.
 fn settings_audio_ptt(s: &mut App) {
-    settings_at(s, SettingsPage::Audio);
+    settings_audio(s);
     s.transmission.mode = crate::transmission::Mode::PushToTalk;
 }
 
@@ -4375,7 +4949,7 @@ fn settings_audio_ptt_recording(s: &mut App) {
 
 /// The microphone goes back to how it was left on each server.
 fn settings_audio_as_left(s: &mut App) {
-    settings_at(s, SettingsPage::Audio);
+    settings_audio(s);
     s.mic_start = settings::MicStart::AsLeft;
     s.muted_notice = false;
 }
@@ -4510,7 +5084,34 @@ fn home_server_nickname(s: &mut App) {
     s.servers[1].nickname = "Jan Petersen".into();
 }
 
-/// The same with the list open.
+/// More saved servers than the window has room for.
+fn home_many_servers(s: &mut App) {
+    home(s);
+    for (index, name) in [
+        "Weekend Racing",
+        "Night Raiders",
+        "Chess and Tea",
+        "Old Friends",
+        "Milsim North",
+        "Radio Club",
+        "Sunday League",
+        "Test Server",
+        "Board Games",
+        "Harbour",
+        "Lantern",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.servers.push(crate::settings::Server {
+            name: name.into(),
+            address: format!("server{index}.example.org"),
+            ..s.servers[0].clone()
+        });
+    }
+}
+
+/// Edit Server with its list of identities open.
 fn server_edit_identities(s: &mut App) {
     server_edit_identity(s);
     s.ui.open = Some("server-identity");
@@ -4524,7 +5125,7 @@ fn server_add_import(s: &mut App) {
     s.sync_fields();
 }
 
-/// Settings > Server right after importing.
+/// Settings > Servers right after importing.
 fn settings_identities(s: &mut App) {
     settings_page(s);
     identities(s);
@@ -4543,21 +5144,6 @@ fn settings_identities_none(s: &mut App) {
     s.identities.note = Some(Err("TeamSpeak has no identity on this computer.".into()));
 }
 
-/// Setup's Server step after using TeamSpeak's settings, its identities among them.
-fn setup_identity(s: &mut App) {
-    setup_ts6_server(s);
-    s.servers.push(settings::Server::default());
-    identities(s);
-    s.servers.clear();
-    s.setup_identity = Some((None, "a".repeat(40)));
-}
-
-/// The same where only TeamSpeak 3 is found, so there was nothing else to carry over.
-fn setup_identity_import(s: &mut App) {
-    setup(s);
-    s.identities.teamspeak = vec!["settings.db".into()];
-}
-
 /// Identities opened from the account: one linked at sign-in, the rest brought over since.
 fn account_identities(s: &mut App) {
     identity_step(s, true);
@@ -4566,13 +5152,25 @@ fn account_identities(s: &mut App) {
         name: name.into(),
         uid: uid.into(),
         linked: false,
+        here: true,
     };
     s.monster.gate = Some(crate::monster::Gate::Identity(vec![
         own_identity(true),
         brought("Default", "q0Fz7mGQyV1oBk2sW8xTnLrHd4E="),
         brought("Raid Night", "Zt3pXc9LhUuK5wSaRj0vMyNbQe8="),
+        crate::monster::FoundIdentity {
+            linked: true,
+            here: false,
+            ..brought("", "u7Hd2kPaVx9sTgLmEw3qRzYfBc0=")
+        },
     ]));
     s.monster.identities_asked = true;
+}
+
+/// Unlink pressed on the linked one, and the server not heard from yet.
+fn account_identities_unlinking(s: &mut App) {
+    account_identities(s);
+    let _ = s.update(crate::Message::Monster(crate::monster::Action::Unlink(0)));
 }
 
 /// Remove pressed once in Edit Server: the second press removes the server.
@@ -4581,12 +5179,12 @@ fn server_edit_remove(s: &mut App) {
     let _ = s.update(crate::Message::RemoveServer);
 }
 
-/// Connecting to the second server: the others wait for it.
+/// Connecting to the second server: its row says so in the address's place.
 fn home_connecting(s: &mut App) {
     home(s);
     let id = add_session(s, "Friday Squad", "voice.friday.gg:9988");
     s.activate(Some(id));
-    s.server_mut().status = "Connecting to voice.friday.gg:9988…".into();
+    s.server_mut().status = "Connecting…".into();
 }
 
 /// Signed in before the internet was up: the server set to connect at sign-in keeps trying.
@@ -4596,6 +5194,29 @@ fn home_connecting_waiting(s: &mut App) {
         cause: client::Cause::Lookup,
         next_try: Instant::now() + Duration::from_millis(4_500),
     });
+}
+
+/// Two of them at sign-in: each row says how its own server is doing, with its own way to try at
+/// once and to cancel.
+fn home_connecting_several(s: &mut App) {
+    home_connecting_waiting(s);
+    let id = add_session(s, "Zirkumflex", "ts.zirkumflex.io");
+    let session = s.session_mut(id).expect("just added");
+    session.outage = Some(crate::Outage {
+        cause: client::Cause::ServerStopped,
+        next_try: Instant::now(),
+    });
+}
+
+/// The microphone test runs beside no server: Home says so under its list.
+fn home_microphone_test(s: &mut App) {
+    home(s);
+    let id = add_session(s, "", "");
+    s.activate(Some(id));
+    s.loopback = true;
+    let session = s.server_mut();
+    session.connected = true;
+    session.status = "Local microphone test · only you hear this".into();
 }
 
 /// The microphone menu open inside the window: it draws above the panel.
@@ -4610,6 +5231,19 @@ fn settings_shortcuts_recording(s: &mut App) {
         crate::shortcuts::Binding::Deafen,
     ));
     s.sync_fields();
+}
+
+/// Ctrl and Shift held down while the new key for deafen is awaited: one more is needed.
+fn settings_shortcuts_held(s: &mut App) {
+    settings_shortcuts_recording(s);
+    let held = rune::Mods {
+        ctrl: true,
+        shift: true,
+        ..rune::Mods::default()
+    };
+    if let Some(capture) = &mut s.key_capture {
+        capture.follow(&rune::PhysicalInput::Modifiers(held), false);
+    }
 }
 
 fn settings_shortcuts(s: &mut App) {
@@ -4640,6 +5274,13 @@ fn settings_shortcuts_taken(s: &mut App) {
     s.sync_fields();
 }
 
+/// The system gives this app no shortcuts at all.
+fn settings_shortcuts_none(s: &mut App) {
+    settings_shortcuts(s);
+    let told = "Global shortcuts don't work now. Restart Flexspeak to try again.";
+    s.shortcut_error = Some(told.into());
+}
+
 /// Shortcuts that also work while Shift, Ctrl or Alt is held: `#` on a German keyboard.
 fn settings_shortcuts_extra(s: &mut App) {
     settings_shortcuts(s);
@@ -4659,14 +5300,26 @@ fn settings_permissions(s: &mut App) {
     s.permissions.status = [Status::Granted, Status::Denied, Status::NotDetermined];
 }
 
+/// The settings file was edited by hand while the app runs, and taken over.
 fn settings_file(s: &mut App) {
-    settings_at(s, SettingsPage::General);
+    settings_at(s, SettingsPage::Diagnostics);
     s.settings_message = Some("Settings reloaded".into());
+}
+
+/// An edit to it that can't be read: the card and the place it leads to.
+fn settings_file_unread(s: &mut App) {
+    settings_at(s, SettingsPage::Diagnostics);
+    let why = "The settings file can't be read: something is wrong in line 14.";
+    s.settings_edit_problem = Some(why.into());
+    s.alerts.raise_once(
+        Source::SettingsLoad,
+        &format!("{why} Flexspeak goes on with the settings it has."),
+    );
 }
 
 /// A query that finds rows in several categories, listed in the categories' place.
 fn settings_search(s: &mut App) {
-    settings_at(s, SettingsPage::Server);
+    settings_at(s, SettingsPage::Servers);
     s.settings_query = "mic".into();
     s.sync_fields();
 }
@@ -4679,14 +5332,14 @@ fn settings_tray(s: &mut App) {
 }
 
 fn settings_empty_search(s: &mut App) {
-    settings_at(s, SettingsPage::Server);
+    settings_at(s, SettingsPage::Servers);
     s.settings_query = "bluetooth".into();
     s.sync_fields();
 }
 
 /// A search result just opened: its category, with the row it names marked.
 fn settings_search_opened(s: &mut App) {
-    settings_at(s, SettingsPage::Audio);
+    settings_at(s, SettingsPage::Microphone);
     s.ui.settings_target = Some(("row-processing-noise-suppression".into(), 1));
 }
 
@@ -4700,7 +5353,7 @@ fn settings_search_picked(s: &mut App) {
 fn settings_connected(s: &mut App) {
     connected(s);
     s.settings_path = Some("/Users/jan/Library/Application Support/Flexspeak/settings.json".into());
-    s.open_settings(SettingsPage::Server);
+    s.open_settings(SettingsPage::Servers);
 }
 
 fn settings_light(s: &mut App) {
@@ -4735,7 +5388,7 @@ fn settings_interface_size(s: &mut App) {
 
 /// Settings with every microphone effect on and voice activation chosen.
 fn audio_processing_page(s: &mut App) {
-    settings_at(s, SettingsPage::Audio);
+    settings_at(s, SettingsPage::Microphone);
     s.audio_processing = audio_processing::Settings {
         noise_suppression: true,
         suppression_level: audio_processing::SuppressionLevel::High,
@@ -4758,7 +5411,7 @@ fn audio_processing_standard(s: &mut App) {
 
 /// Settings with push-to-talk chosen and its key set.
 fn push_to_talk_page(s: &mut App) {
-    settings_at(s, SettingsPage::Audio);
+    settings_at(s, SettingsPage::Microphone);
     s.transmission = transmission::Settings {
         mode: transmission::Mode::PushToTalk,
         ptt_release_ms: 200,
@@ -4778,6 +5431,13 @@ fn push_to_talk_connected(s: &mut App) {
     };
     s.server_mut().transmitting = false;
     s.server_mut().talking = [2].into();
+}
+
+/// Connected in push-to-talk without a key for it: a card says that nobody hears you.
+fn push_to_talk_no_key(s: &mut App) {
+    push_to_talk_connected(s);
+    s.keybinds.push_to_talk.clear();
+    s.check_push_to_talk();
 }
 
 /// The list TeamSpeak 3 exported (tests/fixtures), as imported.
@@ -4832,6 +5492,18 @@ fn settings_whisper_empty(s: &mut App) {
 fn settings_whisper(s: &mut App) {
     settings_at(s, SettingsPage::Whisper);
     s.whisper = whisper_lists();
+}
+
+/// Another app holds the shortcut of the second list.
+fn settings_whisper_taken(s: &mut App) {
+    settings_whisper(s);
+    let list = WhisperKey::List(1);
+    s.taken_shortcuts = vec![crate::shortcuts::Binding::Whisper(list)];
+}
+
+fn settings_whisper_taken_light(s: &mut App) {
+    settings_whisper_taken(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// A server whose channels the exported list names, with people in them.
@@ -4892,6 +5564,10 @@ fn connected_altis(s: &mut App) {
     ];
     s.server_mut().state.current = Some(lobby);
     s.server_mut().talking = [1].into();
+    // Lena is the one you're with here who could be live.
+    let stream = &mut s.server_mut().streaming.catalog[0];
+    stream.publisher = 15;
+    stream.name = "Lena’s screen".into();
     s.server_mut().state.server_groups = vec![client::Group {
         id: 12,
         name: "Officers".into(),
@@ -4915,6 +5591,29 @@ fn settings_whisper_edit(s: &mut App) {
     s.sync_fields();
 }
 
+/// Twelve people on the list: they scroll, and the buttons stay.
+fn settings_whisper_edit_many(s: &mut App) {
+    connected_altis(s);
+    if let crate::whisper::Whom::Listed(entries) = &mut s.whisper.lists[1].to {
+        entries.extend((1..=9).map(|n| crate::whisper::Entry::Client {
+            uid: format!("uid-squad-{n}"),
+            name: format!("Squad member {n}"),
+        }));
+    }
+    s.open_settings(SettingsPage::Whisper);
+    let _ = s.update(crate::Message::Whisper(crate::whisper_app::Msg::Edit(1)));
+    s.sync_fields();
+}
+
+/// Editing a list for another server than the one you are on: nobody can be added.
+fn settings_whisper_edit_away(s: &mut App) {
+    connected_altis(s);
+    s.whisper.lists[1].server = "voice.friday.gg:9988".into();
+    s.open_settings(SettingsPage::Whisper);
+    let _ = s.update(crate::Message::Whisper(crate::whisper_app::Msg::Edit(1)));
+    s.sync_fields();
+}
+
 fn settings_whisper_new(s: &mut App) {
     connected_altis(s);
     s.open_settings(SettingsPage::Whisper);
@@ -4929,7 +5628,16 @@ fn settings_whisper_group(s: &mut App) {
     s.sync_fields();
 }
 
-/// The exported list, and lists TeamSpeak 3's settings had.
+/// The same for a group: its name is only known there. The server isn't saved here.
+fn settings_whisper_group_away(s: &mut App) {
+    connected_altis(s);
+    s.whisper.lists[2].server = "ts.altis-life.example:9988".into();
+    s.open_settings(SettingsPage::Whisper);
+    let _ = s.update(crate::Message::Whisper(crate::whisper_app::Msg::Edit(2)));
+    s.sync_fields();
+}
+
+/// The exported list, and lists TeamSpeak's settings had, one for a server that isn't saved here.
 fn settings_whisper_import(s: &mut App) {
     use crate::whisper::{Entry, List, Whom};
     settings_at(s, SettingsPage::Whisper);
@@ -4973,9 +5681,30 @@ fn settings_whisper_import(s: &mut App) {
                 },
                 Some("Mouse:4"),
             ),
+            found(
+                List {
+                    server: "ts.altis-life.example:9988".into(),
+                    ..whisper_lists().lists.remove(2)
+                },
+                None,
+            ),
         ],
         error: None,
     });
+}
+
+/// More lists than the window has room for.
+fn settings_whisper_import_many(s: &mut App) {
+    settings_whisper_import(s);
+    let import = s.whisper_import.as_mut().expect("the import");
+    let template = import.found[1].clone();
+    import.found.extend((1..=12).map(|n| {
+        let mut more = template.clone();
+        more.found.list.id = format!("squad-{n}");
+        more.found.list.name = format!("Squad {n}");
+        more.found.list.key = String::new();
+        more
+    }));
 }
 
 fn settings_whisper_import_empty(s: &mut App) {
@@ -5029,6 +5758,17 @@ fn connected_whisper_elsewhere(s: &mut App) {
         scope: crate::whisper::Scope::Everywhere,
     });
     s.start_whisper(WhisperKey::List(1), true);
+}
+
+/// The list was deleted while you whisper to it: nobody hears the rest, until you press Stop.
+fn connected_whisper_deleted(s: &mut App) {
+    connected_altis(s);
+    // A preview takes no keys from the system.
+    s.shortcuts = None;
+    s.start_whisper(WhisperKey::List(1), false);
+    let mut next = s.whisper.clone();
+    next.lists.remove(1);
+    s.save_whisper(next);
 }
 
 /// Someone is whispering to you.
@@ -5122,9 +5862,8 @@ fn member_menu_blocked(s: &mut App) {
 }
 
 fn settings_contacts_off(s: &mut App) {
-    settings_at(s, SettingsPage::Server);
+    settings_at(s, SettingsPage::Friends);
     s.identities.teamspeak = vec!["TS3Client/settings.db".into()];
-    s.ui.settings_target = Some(("contacts-title".into(), 1));
 }
 
 fn settings_contacts(s: &mut App) {
@@ -5175,6 +5914,23 @@ fn settings_contacts_import(s: &mut App) {
     s.contacts_import = Some(Import::new(found, &s.contacts));
 }
 
+/// More people than the window has room for: the list scrolls, its buttons stay.
+fn settings_contacts_import_many(s: &mut App) {
+    use crate::contacts::{Candidate, Found, Standing};
+    settings_contacts_import(s);
+    let import = s.contacts_import.as_mut().unwrap();
+    import.found.extend((1..=40).map(|n| Candidate {
+        found: Found {
+            uids: [format!("squad-{n}")].into(),
+            name: format!("Squad member {n}"),
+            standing: Standing::Friend,
+            muted: false,
+        },
+        picked: true,
+        here: None,
+    }));
+}
+
 fn settings_contacts_import_light(s: &mut App) {
     settings_contacts_import(s);
     s.appearance.scheme = settings::ColorScheme::Light;
@@ -5185,19 +5941,6 @@ fn settings_contacts_sounds(s: &mut App) {
     settings_sounds(s);
     s.contacts.on = true;
     s.ui.sound_groups.insert(crate::sounds::Group::Contacts);
-}
-
-/// Setup on a computer with TeamSpeak 3 alone.
-fn setup_ts3_offer(s: &mut App) {
-    setup_ts6_offer(s);
-    s.ts6_path = None;
-    s.identities.teamspeak = vec!["TS3Client/settings.db".into()];
-}
-
-fn setup_ts3_done(s: &mut App) {
-    setup_ts3_offer(s);
-    s.identities.note = Some(Ok("1 identity added.".into()));
-    s.contacts_note = Some(Ok("2 friends added.".into()));
 }
 
 fn member_menu_restricted(s: &mut App) {
@@ -5234,6 +5977,52 @@ fn member_menu_changed(s: &mut App) {
 fn member_menu_self(s: &mut App) {
     connected(s);
     s.ui.member_menu = Some((1, rune::PointerPress { x: 150.0, y: 90.0 }));
+}
+
+/// While you are away: it brings you back.
+fn member_menu_self_away(s: &mut App) {
+    member_menu_self(s);
+    go_away(s, 1, "back at 8");
+    s.server_mut().away = Some("back at 8".into());
+}
+
+/// Has someone be away, with a message or none.
+fn go_away(s: &mut App, id: u16, message: &str) {
+    let channels = s.server_mut().state.channels.iter_mut();
+    for member in channels.flat_map(|channel| &mut channel.members) {
+        if member.id == id {
+            member.away = Some(client::Typed(message.into()));
+        }
+    }
+}
+
+/// Where you can go yourself: a channel you can't join is greyed out.
+fn member_menu_join(s: &mut App) {
+    member_menu_self(s);
+    s.ui.move_menu = true;
+}
+
+/// Someone in another channel: one press brings them into yours.
+fn member_menu_elsewhere(s: &mut App) {
+    connected(s);
+    s.ui.member_menu = Some((4, rune::PointerPress { x: 150.0, y: 240.0 }));
+}
+
+/// The same where the server has said that you may neither poke nor move them.
+fn member_menu_elsewhere_denied(s: &mut App) {
+    member_menu_elsewhere(s);
+    for channel in &mut s.server_mut().state.channels {
+        for member in &mut channel.members {
+            (member.can_poke, member.can_move) = (Some(false), Some(false));
+        }
+    }
+}
+
+/// The menu on several people at once.
+fn member_menu_several(s: &mut App) {
+    connected(s);
+    s.server_mut().selected_members = [2, 4].into();
+    s.ui.member_menu = Some((4, rune::PointerPress { x: 150.0, y: 240.0 }));
 }
 
 /// The member menu switched to its Stats page, with what the server said about them.
@@ -5281,6 +6070,16 @@ fn member_stats_refused(s: &mut App) {
         .insert(2, (Instant::now(), stats));
 }
 
+/// The Stats page of someone away, whose message takes more than a line.
+fn member_stats_away(s: &mut App) {
+    member_stats(s);
+    go_away(
+        s,
+        2,
+        "Dinner, then the gym. Poke me if the raid starts early",
+    );
+}
+
 /// The Stats page before the server has answered.
 fn member_stats_loading(s: &mut App) {
     member_menu(s);
@@ -5309,11 +6108,18 @@ fn with_groups(s: &mut App) {
     ];
 }
 
+/// People of the server on screen, as a dialog about them keeps them.
+fn people(s: &App, ids: &[u16]) -> Vec<crate::Person> {
+    let members = ids.iter().filter_map(|id| s.find_member(*id));
+    members.map(crate::Person::of).collect()
+}
+
 fn member_groups(s: &mut App) {
     connected(s);
     with_groups(s);
+    let people = people(s, &[2]);
     s.server_mut().group_edit = Some(crate::GroupEditDraft {
-        ids: vec![2],
+        people,
         wanted: [(7, true), (10, true)].into(),
         channel_group: Some(6),
     });
@@ -5326,8 +6132,9 @@ fn member_groups(s: &mut App) {
 fn member_groups_guest(s: &mut App) {
     connected(s);
     with_groups(s);
+    let people = people(s, &[3]);
     s.server_mut().group_edit = Some(crate::GroupEditDraft {
-        ids: vec![3],
+        people,
         ..Default::default()
     });
     s.ui.member_menu = Some((3, rune::PointerPress { x: 150.0, y: 220.0 }));
@@ -5340,12 +6147,20 @@ fn member_channel_group(s: &mut App) {
     s.ui.groups_menu = Some(super::GroupsMenu::Channel);
 }
 
+/// On a server that keeps its groups to itself.
+fn member_groups_hidden(s: &mut App) {
+    member_menu_manage(s);
+    s.server_mut().groups_hidden = true;
+    s.ui.groups_menu = Some(super::GroupsMenu::Server);
+}
+
 fn member_groups_selection(s: &mut App) {
     connected(s);
     with_groups(s);
     s.server_mut().selected_members = [2, 4].into();
+    let people = people(s, &[2, 4]);
     s.server_mut().group_edit = Some(crate::GroupEditDraft {
-        ids: vec![2, 4],
+        people,
         ..Default::default()
     });
     s.ui.member_menu = Some((4, rune::PointerPress { x: 150.0, y: 240.0 }));
@@ -5355,8 +6170,9 @@ fn member_groups_selection(s: &mut App) {
 
 fn moderation_draft(s: &mut App, action: client::Moderation, reason: &str) {
     connected(s);
+    let people = people(s, &[2]);
     s.server_mut().moderation = Some(crate::ModerationDraft {
-        ids: vec![2],
+        people,
         action,
         reason: reason.into(),
     });
@@ -5370,8 +6186,9 @@ fn member_kick(s: &mut App) {
 /// Kicking several people at once names each of them.
 fn member_kick_several(s: &mut App) {
     moderation_draft(s, client::Moderation::KickChannel, "");
+    let people = people(s, &[2, 3, 4]);
     if let Some(draft) = &mut s.server_mut().moderation {
-        draft.ids = vec![2, 3, 4];
+        draft.people = people;
     }
 }
 
@@ -5379,10 +6196,31 @@ fn member_ban(s: &mut App) {
     moderation_draft(s, client::Moderation::Ban(Some(604_800)), "Repeated spam");
 }
 
+fn member_ban_forever(s: &mut App) {
+    moderation_draft(s, client::Moderation::Ban(None), "Repeated spam");
+}
+
 fn member_selection(s: &mut App) {
     connected(s);
     s.server_mut().selected_members = [2, 4].into();
     s.ui.member_menu = Some((4, rune::PointerPress { x: 150.0, y: 240.0 }));
+    s.ui.move_menu = true;
+}
+
+fn member_selection_light(s: &mut App) {
+    member_selection(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// Moving someone on a server of a hundred channels: they stand under the labels of its tree.
+fn member_move_large(s: &mut App) {
+    channel_tree_large(s);
+    let everyone = s.server_mut().state.channels.iter_mut();
+    let mut everyone = everyone.flat_map(|channel| &mut channel.members);
+    let mara = everyone.find(|member| member.name == "Mara").expect("Mara");
+    mara.can_move = None;
+    let id = mara.id;
+    s.ui.member_menu = Some((id, rune::PointerPress { x: 150.0, y: 250.0 }));
     s.ui.move_menu = true;
 }
 
@@ -5430,12 +6268,21 @@ fn member_drag(s: &mut App) {
 
 fn poke(s: &mut App) {
     connected(s);
+    let people = people(s, &[2]);
     s.server_mut().poke = Some(crate::PokeDraft {
-        id: 2,
-        name: "Mara".into(),
+        people,
         message: "Raid starts in 5".into(),
     });
     s.sync_fields();
+}
+
+/// Poking everybody picked: the title says whom.
+fn poke_several(s: &mut App) {
+    poke(s);
+    let people = people(s, &[2, 3, 4]);
+    if let Some(draft) = &mut s.server_mut().poke {
+        draft.people = people;
+    }
 }
 
 fn poked(s: &mut App) {
@@ -5444,6 +6291,16 @@ fn poked(s: &mut App) {
         from: "Theo".into(),
         key: "uid-3".into(),
         message: "Can you hear me?".into(),
+    });
+}
+
+/// Poked again before the first is answered.
+fn poked_twice(s: &mut App) {
+    poked(s);
+    s.server_mut().pokes.push(crate::Poke {
+        from: "Mara".into(),
+        key: "uid-2".into(),
+        message: String::new(),
     });
 }
 
@@ -5458,6 +6315,13 @@ fn poked_bbcode(s: &mut App) {
             "[b]Raid[/b] starts now, the route is on [URL]https://raid.zirkumflex.io/tonight[/URL]",
         ),
     });
+}
+
+/// Going away, with the message the others get to see.
+fn away(s: &mut App) {
+    connected(s);
+    s.server_mut().away_draft = Some("Dinner, back at 8".into());
+    s.sync_fields();
 }
 
 fn share_sources(s: &mut App) {
@@ -5584,6 +6448,63 @@ fn channel_tree(s: &mut App) {
     ];
     s.server_mut().state.current = Some(lobby);
     s.server_mut().talking.clear();
+}
+
+/// Folded over the people in the channels under them: a channel nobody is in itself, one with
+/// someone of its own, one you are in two levels down, and one with nobody at all.
+fn channel_tree_folded_below(s: &mut App) {
+    channel_tree(s);
+    let room = |id, name: &str, depth, members| client::Channel {
+        id,
+        name: name.into(),
+        depth,
+        members,
+        members_visible: true,
+        join_access: client::JoinAccess::Allowed,
+        ..client::Channel::default()
+    };
+    let person = |id, name: &str| member(id, name, false, false);
+    let yours = room(
+        9,
+        "Quiet corner",
+        2,
+        vec![member(1, "Jan", true, false), person(2, "Mara")],
+    );
+    s.server_mut().state.channels = vec![
+        room(1, "Lobby", 0, vec![person(3, "Theo")]),
+        room(2, "Games", 0, Vec::new()),
+        room(
+            3,
+            "Raid night",
+            1,
+            vec![person(4, "Ines"), person(5, "Noor")],
+        ),
+        room(4, "Scrims", 1, vec![person(6, "Kofi")]),
+        room(5, "Music", 0, vec![person(7, "Lena")]),
+        room(6, "Requests", 1, vec![person(8, "Lukas")]),
+        room(7, "Late shift", 0, Vec::new()),
+        room(8, "Upstairs", 1, Vec::new()),
+        yours.clone(),
+        room(10, "War room", 0, Vec::new()),
+        room(11, "Strategy", 1, Vec::new()),
+        room(12, "Reading room", 0, Vec::new()),
+    ];
+    s.server_mut().state.current = Some(yours);
+    s.server_mut().collapsed_channels = [2, 5, 7, 10].into();
+}
+
+/// Some of them away, with a message and without, one of them you.
+fn channel_tree_away(s: &mut App) {
+    channel_tree(s);
+    for (id, message) in [(1, ""), (3, "back at 8"), (4, ""), (7, "Dinner")] {
+        go_away(s, id, message);
+    }
+    s.server_mut().away = Some(String::new());
+}
+
+fn channel_tree_away_light(s: &mut App) {
+    channel_tree_away(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// The evening tree with Kofi's microphone switched off in their client rather than muted, beside
@@ -5785,7 +6706,8 @@ fn channel_tree_large_open(s: &mut App) {
 /// nothing says which of the others are empty.
 fn channel_tree_large_narrowed(s: &mut App) {
     channel_tree_large(s);
-    s.subscribe_all
+    s.server_mut()
+        .subscribe_all
         .store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -5830,6 +6752,81 @@ fn channel_menu_default(s: &mut App) {
             name: "Raid night".into(),
         });
     }
+}
+
+/// The channel the menu scenes are about: Raid night.
+fn raid_night(s: &mut App) -> &mut client::Channel {
+    &mut s.server_mut().state.channels[2]
+}
+
+/// It turned you away for being full, and still is.
+fn channel_menu_full(s: &mut App) {
+    channel_menu(s);
+    let channel = raid_night(s);
+    channel.limit = Some(1);
+    channel.join_access = client::JoinAccess::Full;
+}
+
+/// About Channel, with what its owner wrote for TeamSpeak: a banner, a heading, a line, a list
+/// and a link.
+fn channel_about(s: &mut App) {
+    channel_about_loading(s);
+    describe(
+        s,
+        "[center][img]https://example.org/banner.png[/img][/center]\n[center][size=14][b]Bring \
+         food and a flask[/b][/size][/center]\n[hr]\nWe start on time.\n[list]\n[*]Tank: \
+         Noor\n[*]Healer: Kofi\n[/list]\nThe plan: [url]https://example.org/raids/plan[/url]",
+    );
+}
+
+fn channel_about_light(s: &mut App) {
+    channel_about(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// Everything about it is long, and it needs a password.
+fn channel_about_long(s: &mut App) {
+    channel_about_loading(s);
+    let rules = (1..=24).map(|n| format!("{n}. Be kind to whoever joins, they may be new here.\n"));
+    describe(s, &rules.collect::<String>());
+    let channel = raid_night(s);
+    channel.name = "Raid night with everyone who has ever been on a boss with us".into();
+    channel.topic = client::Typed(
+        "Wednesdays and Sundays at 20:00, on Fridays only if Mara has the evening off".into(),
+    );
+    channel.has_password = true;
+}
+
+/// While the server is still asked for the description.
+fn channel_about_loading(s: &mut App) {
+    channel_menu(s);
+    s.ui.channel_about = true;
+    let channel = raid_night(s);
+    channel.topic = client::Typed("Wednesdays and Sundays at 20:00".into());
+    channel.limit = Some(10);
+}
+
+/// The server sent this as the description of [`raid_night`].
+fn describe(s: &mut App, source: &str) {
+    let words = client::Typed(super::channel_info::readable(source));
+    s.server_mut().description = Some((3, client::Description::Text(words)));
+}
+
+/// A channel with nothing to say about itself.
+fn channel_about_none(s: &mut App) {
+    channel_menu(s);
+    s.ui.channel_about = true;
+    describe(s, "");
+}
+
+fn channel_about_refused(s: &mut App) {
+    channel_about_loading(s);
+    s.server_mut().description = Some((3, client::Description::Denied));
+}
+
+fn channel_about_failed(s: &mut App) {
+    channel_about_loading(s);
+    s.server_mut().description = Some((3, client::Description::Failed));
 }
 
 fn share(s: &mut App) {
@@ -5982,7 +6979,7 @@ fn share_custom(s: &mut App) {
     s.server_mut().streaming.sharing.quality.frame_rate = 60;
 }
 
-/// Sharing with system audio going out: the sound button is lit and the meter moves.
+/// Sharing with your PC's sound going out: its button is lit.
 fn sharing_sound(s: &mut App) {
     sharing(s);
     let status = first_share(s);
@@ -5990,15 +6987,15 @@ fn sharing_sound(s: &mut App) {
     status.audio_level = 0.45;
 }
 
-/// Sharing without system audio: the sound button is off and there is no meter.
+/// Sharing without your PC's sound: its button is crossed out.
 fn sharing_audio_off(s: &mut App) {
     sharing(s);
     s.server_mut().streaming.sharing.audio = false;
     first_share(s).system_audio = false;
 }
 
-/// The sound button was pressed with no output device to take system audio from: it stays
-/// off and a notice says why, rather than nothing happening.
+/// The sound button was pressed with no output to take your PC's sound from: it stays off and a
+/// notice says why, rather than nothing happening.
 fn sharing_audio_no_device(s: &mut App) {
     sharing_audio_off(s);
     no_system_audio_device(s);
@@ -6010,7 +7007,7 @@ fn sharing_audio_no_device_light(s: &mut App) {
     s.appearance.light_theme = settings::ThemeName::Ocean;
 }
 
-/// The same from the open dialog of the running share: its System audio switch stays off.
+/// The same from the open dialog of the running share: the switch stays off.
 fn sharing_dialog_audio_no_device(s: &mut App) {
     sharing_stream_options(s);
     s.server_mut().streaming.sharing.audio = false;
@@ -6040,8 +7037,128 @@ fn lose_sound(s: &mut App) {
         id,
         None,
         Source::StreamAudio,
-        "System audio stopped (the device is no longer available). Your share carries on, and the sound comes back as soon as an output works.",
+        "It can't be recorded right now. Your share goes on, and the sound follows as soon as it can.",
     );
+}
+
+/// The sound was switched on a moment ago, and whether it can be recorded isn't known yet: its
+/// button is neither lit nor crossed out.
+fn sharing_sound_starting(s: &mut App) {
+    sharing(s);
+    let share = first_share(s);
+    (share.system_audio, share.sound_starting) = (false, true);
+}
+
+/// Theo couldn't be let in: a notice says so for a moment, and the share goes on.
+fn sharing_viewer_trouble(s: &mut App) {
+    sharing(s);
+    let id = s.active.expect("connected").0;
+    s.alerts.raise_in(
+        id,
+        None,
+        Source::StreamViewer,
+        "The connection to Theo couldn't be made. They can try again.",
+    );
+}
+
+/// A share that never went live.
+fn sharing_not_started(s: &mut App) {
+    connected(s);
+    let id = s.active.expect("connected").0;
+    s.alerts.raise_in(
+        id,
+        None,
+        Source::StreamStart,
+        "No picture came from the window. If it's minimized, open it and share it again.",
+    );
+}
+
+/// You went to another channel while you shared a game: a card says that nobody sees it any
+/// more, and offers it there.
+fn share_ended(s: &mut App) {
+    sharing(s);
+    s.server_mut().streaming.catalog.clear();
+    let id = s.active.expect("connected");
+    leave_shares(s, id, crate::ShareEnd::ChangedChannels);
+}
+
+/// Somebody moved you on a server that isn't on screen, where you shared two things.
+fn share_ended_moved(s: &mut App) {
+    let [raid, ..] = servers(s);
+    let channels = s.server().state.channels.clone();
+    let session = s.session_mut(raid).expect("the server");
+    session.state.channels = channels;
+    for share in [screen_share(1), camera_share(2)] {
+        let event = crate::streaming::Event::Publishing(share);
+        session.streaming.update(event);
+    }
+    leave_shares(s, raid, crate::ShareEnd::Moved);
+}
+
+/// Your shares on a server end as you turn up in its second channel.
+fn leave_shares(s: &mut App, id: hub::SessionId, by: crate::ShareEnd) {
+    let session = s.session_mut(id).expect("connected");
+    session.changed_channel = Some((by, Instant::now()));
+    session.state.current = session.state.channels.get(1).cloned();
+    for mut share in session.streaming.sharing.shares.clone() {
+        let ending = crate::streaming::publishing::Ending::LeftChannel;
+        s.share_ended(id, share.key, ending);
+        share.active = false;
+        let session = s.session_mut(id).expect("connected");
+        session
+            .streaming
+            .update(crate::streaming::Event::Publishing(share));
+    }
+}
+
+/// Someone asks to watch while four people do already: only then is there no Allow.
+fn sharing_request_full(s: &mut App) {
+    sharing(s);
+    fill_share(s);
+}
+
+/// The same in the dialog.
+fn sharing_options_full(s: &mut App) {
+    sharing_stream_options(s);
+    fill_share(s);
+}
+
+fn fill_share(s: &mut App) {
+    let watching = [(2, "Mara"), (3, "Theo"), (5, "Noor"), (6, "Emil")];
+    first_share(s).viewers = watching
+        .map(|(id, name)| (id, name.into(), id != 6))
+        .to_vec();
+}
+
+/// The friend whose stream fills the screen asks to watch yours. The live bar isn't there.
+fn sharing_request_fullscreen(s: &mut App) {
+    evening_fullscreen(s);
+    let share = crate::streaming::publishing::Status {
+        access: crate::streaming::publishing::Access::Private,
+        requests: vec![(2, "Mara".into())],
+        viewers: Vec::new(),
+        ..screen_share(1)
+    };
+    add_share(s, share);
+}
+
+/// The same with Settings over the server.
+fn sharing_request_settings(s: &mut App) {
+    sharing(s);
+    s.settings_page = Some(SettingsPage::Sound);
+}
+
+/// Two people ask on a server that isn't on screen: one after the other.
+fn sharing_request_elsewhere(s: &mut App) {
+    let [raid, ..] = servers(s);
+    let session = s.session_mut(raid).expect("the server");
+    let share = crate::streaming::publishing::Status {
+        requests: vec![(7, "Lena".into()), (8, "Noor".into())],
+        ..screen_share(1)
+    };
+    session
+        .streaming
+        .update(crate::streaming::Event::Publishing(share));
 }
 
 /// Back after an update: the second screen was unplugged, and the game is still minimized.
@@ -6085,7 +7202,7 @@ fn no_system_audio_device(s: &mut App) {
         .raise_in(id, None, Source::StreamAudio, crate::NO_SYSTEM_AUDIO_DEVICE);
 }
 
-/// The open dialog of a running share says that AV1 and fast capture are both in use.
+/// The open dialog of a running share: what it shows and who watches, then what can change.
 fn sharing_stream_options(s: &mut App) {
     sharing(s);
     let status = first_share(s);
@@ -6096,20 +7213,24 @@ fn sharing_stream_options(s: &mut App) {
     sharing.sharing.editing = Some(1);
 }
 
-/// AV1 and fast capture were asked for but are unavailable: the dialog says what runs.
-fn sharing_stream_options_unavailable(s: &mut App) {
+/// Its options opened right after Go Live, before anyone can watch.
+fn sharing_options_starting(s: &mut App) {
     sharing_stream_options(s);
-    first_share(s).detail = "Public · VP8 · Standard capture".into();
+    let share = first_share(s);
+    share.live = false;
+    share.detail = "Waiting for the server…".into();
+    (share.system_audio, share.sound_starting) = (false, true);
+    share.viewers.clear();
+    share.requests.clear();
 }
 
-/// Fast capture gave up during the share: a notice says so, and the dialog names the
-/// standard capture the share carries on with.
+/// Fast capture gave up during the share, which goes on without it: a notice says so.
 fn sharing_fast_capture_fallback(s: &mut App) {
     sharing_stream_options(s);
     first_share(s).detail = "Public · Standard capture".into();
     s.alerts.raise(
         Source::StreamCapture,
-        "Fast capture stopped working (the GPU has not finished a frame in 2 s). Your share carries on.",
+        "Fast capture stopped working. Your share goes on without it.",
     );
 }
 
@@ -6261,7 +7382,26 @@ fn sharing_starting(s: &mut App) {
     evening(s);
     let status = first_share(s);
     status.live = false;
+    status.detail = "Waiting for the server…".into();
     status.viewers.clear();
+}
+
+/// Two on their way at once, before anyone can watch either.
+fn sharing_starting_two(s: &mut App) {
+    connected(s);
+    share_sources(s);
+    s.server_mut().streaming.catalog.clear();
+    for share in [screen_share(1), camera_share(2)] {
+        let status = crate::streaming::publishing::Status {
+            live: false,
+            detail: "Waiting for the server…".into(),
+            viewers: Vec::new(),
+            system_audio: false,
+            sound_starting: share.system_audio,
+            ..share
+        };
+        add_share(s, status);
+    }
 }
 
 /// Your screen and camera at once, each on its line; the camera's picture is on the stage.
@@ -6346,7 +7486,7 @@ fn watch(s: &mut App, streams: &[(&str, u16, &str, crate::streaming::Phase)]) {
                 slot,
                 stream: info,
                 phase: *phase,
-                detail: "Receiving stream · audio follows playback volume and deafen".into(),
+                detail: String::new(),
             });
         if *phase == crate::streaming::Phase::Receiving {
             publish_demo(&surface, generation, slot);
@@ -6433,18 +7573,21 @@ fn watching_five(s: &mut App) {
             ("s5", 7, "Lin’s second monitor", Phase::Negotiating),
         ],
     );
-    let lobby = s
-        .server_mut()
-        .state
-        .current
-        .as_mut()
-        .expect("the demo joins the lobby");
-    lobby.members.extend([
-        member(5, "Kai", false, false),
-        member(6, "Noor", false, false),
-        member(7, "Lin", false, false),
-    ]);
-    s.server_mut().state.channels[0] = lobby.clone();
+    joins_you(s, 5, "Kai");
+    joins_you(s, 6, "Noor");
+    joins_you(s, 7, "Lin");
+}
+
+/// Stands somebody in the lobby beside you, as everybody is whose stream you can see, whatever
+/// channel the demo has them in.
+fn joins_you(s: &mut App, id: u16, name: &str) {
+    let state = &mut s.server_mut().state;
+    for channel in &mut state.channels {
+        channel.members.retain(|member| member.id != id);
+    }
+    let lobby = state.current.as_mut().expect("the demo joins the lobby");
+    lobby.members.push(member(id, name, false, false));
+    state.channels[0] = lobby.clone();
 }
 
 fn watching_five_below(s: &mut App) {
@@ -6492,8 +7635,33 @@ fn watching_solo_hover(s: &mut App) {
     s.ui.streams_hover = true;
 }
 
+/// Right after Watch on a private stream, with the chat open: the streamer has to let you in.
+fn watching_asked(s: &mut App) {
+    use crate::streaming::Phase;
+    watch(s, &[("s1", 2, "Mara’s screen", Phase::Requesting)]);
+    s.chat_options.hidden = false;
+}
+
+/// Mara left the channel while you watched her, and isn't back after a few seconds.
+fn watching_left(s: &mut App) {
+    watching_solo(s);
+    let mut state = s.server().state.clone();
+    let lobby = state.current.as_mut().expect("the demo joins the lobby");
+    lobby.members.retain(|member| member.id != 2);
+    state.channels[0] = lobby.clone();
+    let id = s.active.expect("the demo is connected");
+    let mut tell = |event| {
+        let _ = s.update(crate::Message::Backend(id, event));
+    };
+    tell(client::Event::State(state));
+    let catalog = crate::streaming::Event::Catalog(Vec::new());
+    tell(client::Event::Streaming(catalog));
+    s.server_mut().streaming.clear_picture();
+    s.tell_of_departures(Instant::now() + crate::BACK_SOON);
+}
+
 /// A lone stream in a wide window with the chat folded away, its sound turned up and evened out,
-/// while streams you haven't joined are hidden: render at `--size 2560x1440 --scale 1`.
+/// while streams you don't watch are hidden: render at `--size 2560x1440 --scale 1`.
 fn watching_solo_wide(s: &mut App) {
     use crate::streaming::Phase;
     watch(s, &[("s1", 2, "Screen share", Phase::Receiving)]);
@@ -6776,7 +7944,7 @@ fn evening_watching_light(s: &mut App) {
     s.appearance.scheme = settings::ColorScheme::Light;
 }
 
-/// Your share's name pressed: who watches it, and the way to its settings.
+/// Your share's name pressed: who watches it, and the way to its options.
 fn evening_share_open(s: &mut App) {
     evening(s);
     let key = first_share(s).key;
@@ -6877,6 +8045,7 @@ fn watching_others_hidden_hover(s: &mut App) {
 fn watching(s: &mut App) {
     use crate::streaming::Phase;
     watch(s, &[("s1", 2, "Mara’s screen", Phase::Receiving)]);
+    joins_you(s, 4, "Ines");
     s.server_mut()
         .streaming
         .catalog
@@ -6918,6 +8087,7 @@ fn watching_second_light(s: &mut App) {
 /// Five watched and more on offer than share the pane, so the grid scrolls in pairs.
 fn watching_crowded(s: &mut App) {
     watching_five(s);
+    joins_you(s, 4, "Ines");
     for id in 0..8 {
         s.server_mut()
             .streaming
@@ -6971,8 +8141,7 @@ fn sharp_picture() -> crate::streaming::Image {
     }
 }
 
-/// Streams running in the channel that you haven't joined.
-/// Hide streams you haven't joined with one friend live: watching them leads, and going live
+/// Hide streams you don't watch with one friend live: watching them leads, and going live
 /// yourself steps back.
 fn streams_live_one(s: &mut App) {
     share_quick(s);
@@ -6980,13 +8149,13 @@ fn streams_live_one(s: &mut App) {
     s.server_mut().streaming.catalog.truncate(1);
 }
 
-/// Hide streams you haven't joined, watching nothing: the pane names who is live instead.
+/// Hide streams you don't watch, watching nothing: the pane names who is live instead.
 fn streams_live_hidden(s: &mut App) {
     streams_live(s);
     s.stream_view.hide_unjoined = true;
 }
 
-/// Hide streams you haven't joined, watching one: it fills the pane on its own.
+/// Hide streams you don't watch, watching one: it fills the pane on its own.
 fn watching_hide_unjoined(s: &mut App) {
     watching(s);
     s.stream_view.hide_unjoined = true;
@@ -6998,7 +8167,7 @@ fn watching_hide_unjoined_hover(s: &mut App) {
     s.ui.streams_hover = true;
 }
 
-/// Hide streams you haven't joined, watching two: they share the stage, the third is a button.
+/// Hide streams you don't watch, watching two: they share the stage, the third is a button.
 fn watching_two_hide_unjoined(s: &mut App) {
     use crate::streaming::Phase;
     watch(
@@ -7008,6 +8177,7 @@ fn watching_two_hide_unjoined(s: &mut App) {
             ("s3", 3, "Theo’s window", Phase::Receiving),
         ],
     );
+    joins_you(s, 4, "Ines");
     s.server_mut()
         .streaming
         .catalog
@@ -7022,8 +8192,10 @@ fn watching_two_hide_unjoined(s: &mut App) {
     s.stream_view.hide_unjoined = true;
 }
 
+/// Streams running in the channel, none of which you watch yet.
 fn streams_live(s: &mut App) {
     connected(s);
+    joins_you(s, 4, "Ines");
     for (id, publisher, name, viewers, has_audio) in [
         ("s2", 4, "Ines’s game", 1, false),
         ("s3", 3, "Theo’s window", 0, true),
@@ -7040,6 +8212,25 @@ fn streams_live(s: &mut App) {
                 server_relayed: false,
             });
     }
+}
+
+/// The ⋯ menu for all of them, before you watch any.
+fn streams_live_menu(s: &mut App) {
+    streams_live(s);
+    s.ui.stream_menu = Some(super::StreamMenu::Stage);
+}
+
+/// One stream on offer beside the open chat, which leaves its Watch button free. The pane is
+/// this stream's before you watch it as after: compare with `watching-asked`.
+fn stream_live_chat(s: &mut App) {
+    connected(s);
+    s.chat_options.hidden = false;
+}
+
+/// The same stream when it goes through the server, which Flexspeak can't play.
+fn stream_live_relayed(s: &mut App) {
+    connected(s);
+    s.server_mut().streaming.catalog[0].server_relayed = true;
 }
 
 /// Your own share running while you watch someone else's.
@@ -7066,6 +8257,7 @@ fn watching_grid(s: &mut App) {
             ("s3", 3, "Theo’s window", Phase::Requesting),
         ],
     );
+    joins_you(s, 4, "Ines");
 }
 
 /// Every stream playing: pictures fill their boxes, no bar under them.
@@ -7079,6 +8271,7 @@ fn watching_grid_live(s: &mut App) {
             ("s3", 3, "Theo’s window", Phase::Receiving),
         ],
     );
+    joins_you(s, 4, "Ines");
 }
 
 /// Three streams playing with the chat folded away: render at `--size 2000x1100`, a wide pane.
@@ -7092,6 +8285,7 @@ fn multiview_three(s: &mut App) {
             ("s3", 3, "Theo’s camera", Phase::Receiving),
         ],
     );
+    joins_you(s, 4, "Ines");
     s.chat_options.hidden = true;
 }
 
@@ -7107,6 +8301,8 @@ fn multiview_four(s: &mut App) {
             ("s4", 5, "Kai’s screen", Phase::Receiving),
         ],
     );
+    joins_you(s, 4, "Ines");
+    joins_you(s, 5, "Kai");
     s.chat_options.hidden = true;
 }
 
@@ -7164,6 +8360,15 @@ fn multiview_fold_beside(s: &mut App) {
 fn multiview_fold_below(s: &mut App) {
     multiview_fold_beside(s);
     s.server_mut().streaming.strip = crate::streaming::Strip::Below;
+}
+
+/// A grid with the chat open over its bottom right: a bar that would run under it is centred in
+/// what it leaves of the box.
+fn multiview_grid_chat(s: &mut App) {
+    multiview_three(s);
+    s.chat_options.hidden = false;
+    s.ui.streams_hover = true;
+    s.ui.stream_hover = Some("s1".into());
 }
 
 /// The same with the chat open as tall as it goes, over the small streams and the handle's place.
@@ -7234,7 +8439,7 @@ fn multiview_hidden_fullscreen(s: &mut App) {
     s.ui.streams_hover = true;
 }
 
-/// The pointer over a stream you haven't joined, beside the one you watch.
+/// The pointer over a stream you don't watch, beside the one you do.
 fn multiview_offer_hover(s: &mut App) {
     watching(s);
     s.stream_view.hide_unjoined = false;
@@ -7264,7 +8469,7 @@ fn multiview_strip_menu(s: &mut App) {
     });
 }
 
-/// A right-click on a stream you haven't joined.
+/// A right-click on a stream you don't watch.
 fn watching_offer_menu(s: &mut App) {
     watching(s);
     if let Some(stream) = s.server_mut().streaming.catalog.last_mut() {
@@ -7469,7 +8674,7 @@ fn watching_same_streamer_light(s: &mut App) {
     s.appearance.scheme = settings::ColorScheme::Light;
 }
 
-/// The open "You are sharing" dialog with system audio on: quality and sound change live.
+/// The dialog of a running share with your PC's sound on: how loud it is shows under the switch.
 fn sharing_live_audio(s: &mut App) {
     sharing_stream_options(s);
     s.server_mut().streaming.sharing.audio = true;
@@ -7518,6 +8723,17 @@ fn close_prompt(s: &mut App) {
     s.close_prompt = true;
 }
 
+/// While you share, set to quit without a question: this one is asked all the same.
+fn close_prompt_live(s: &mut App) {
+    sharing(s);
+    s.saved = Some(settings::Settings {
+        close_button: settings::CloseButton::Quit,
+        ..Default::default()
+    });
+    s.appearance.hide_tray_icon = false;
+    s.close_prompt = true;
+}
+
 /// The same with the tray icon switched off: nowhere to hide, so Quit is the default.
 fn close_prompt_no_tray(s: &mut App) {
     connected(s);
@@ -7525,9 +8741,37 @@ fn close_prompt_no_tray(s: &mut App) {
     s.close_prompt = true;
 }
 
+/// Nothing is up yet, but two servers are still being tried.
+fn close_prompt_connecting(s: &mut App) {
+    home_connecting_several(s);
+    s.appearance.hide_tray_icon = false;
+    s.close_prompt = true;
+}
+
+/// Two files are on their way to the chat.
+fn close_prompt_files(s: &mut App) {
+    chat_files(s);
+    s.appearance.hide_tray_icon = false;
+    s.close_prompt = true;
+}
+
 /// Disconnect while sharing live asks first.
 fn disconnect_sharing(s: &mut App) {
     sharing(s);
+    s.disconnect_prompt = s.active;
+}
+
+/// The same with two streams and files on their way to the chat.
+fn disconnect_sharing_two(s: &mut App) {
+    chat_files(s);
+    add_share(s, screen_share(1));
+    add_share(s, camera_share(2));
+    s.disconnect_prompt = s.active;
+}
+
+/// Nothing is shared, but two files are on their way.
+fn disconnect_files(s: &mut App) {
+    chat_files(s);
     s.disconnect_prompt = s.active;
 }
 
@@ -7539,19 +8783,18 @@ fn password(s: &mut App) {
 /// The server refused to let you in without its password.
 fn server_password(s: &mut App) {
     home(s);
-    s.server_password_prompt = Some(crate::ServerPasswordPrompt {
+    s.ask_password(crate::ServerPasswordPrompt {
         index: 0,
         title: "Zirkumflex".into(),
         ..Default::default()
     });
-    s.ui.prompt_password.focused = true;
 }
 
 /// The password tried was wrong: the prompt stays with a reason.
 fn server_password_wrong(s: &mut App) {
     server_password(s);
-    if let Some(prompt) = &mut s.server_password_prompt {
-        prompt.error = Some("That password wasn't accepted.".into());
+    if let Some(prompt) = s.server_password_prompts.front_mut() {
+        prompt.error = Some("That password is wrong.".into());
     }
 }
 
@@ -7562,48 +8805,146 @@ fn alert(s: &mut App) {
         "ts.zirkumflex.io",
         Some("Zirkumflex".into()),
         Source::Connection,
-        "The server did not answer within 10 seconds. Check the address and your network, then try again.",
+        "The server didn't answer. Check the address and port, or try again later.",
     );
 }
 
-/// Kicked from a server: back on the saved servers, with a way back in.
+/// Thrown off a server: back on the saved servers, with a way back in.
 fn alert_dropped(s: &mut App) {
     home(s);
-    s.alerts.raise_at(
-        "ts.zirkumflex.io",
-        Some("Zirkumflex".into()),
-        Source::Dropped,
-        "TeamSpeak connection failed: You were kicked from the server: Take a break",
+    ended(s, &client::Refusal::Other("The connection broke off"));
+}
+
+/// Kicked: the strip says by whom and why, and offers no Reconnect.
+fn alert_kicked(s: &mut App) {
+    home(s);
+    sent_away(s, client::Refusal::Kicked, "Take a break", None);
+}
+
+/// Banned for a while, for a reason that takes some words.
+fn alert_banned(s: &mut App) {
+    home(s);
+    sent_away(
+        s,
+        client::Refusal::Banned,
+        "You were asked three times to stop playing music into Raid night. Come back tomorrow \
+         and we'll talk about it",
+        Some(Duration::from_secs(7200)),
     );
 }
 
-/// Kicked: the strip says so and offers no Reconnect.
-fn alert_kicked(s: &mut App) {
-    home(s);
+fn sent_away(
+    s: &mut App,
+    refusal: fn(client::By) -> client::Refusal,
+    reason: &str,
+    ban: Option<Duration>,
+) {
+    let by = client::By {
+        name: "Mara".into(),
+        reason: client::Typed(reason.into()),
+        ban,
+    };
+    ended(s, &refusal(by));
+}
+
+/// The connection to a server is over for this reason, with the library's words behind it.
+fn ended(s: &mut App, refusal: &client::Refusal) {
     s.alerts.raise_refused_at(
         "ts.zirkumflex.io",
         Some("Zirkumflex".into()),
         Source::Dropped,
-        crate::client::Refusal::Kicked.sentence(),
-        "TeamSpeak connection failed: Connection aborted",
-        false,
+        &refusal.sentence(),
+        &format!("TeamSpeak connection failed: {refusal}: Connection aborted"),
+        !refusal.deliberate(),
     );
 }
 
-const FALLBACK: &str = "“Arctis Nova 7” isn't connected, so you hear everyone through “Speakers (Realtek Audio)” until it's back.";
+/// A name you chose in Settings, which someone on this server goes by already.
+fn alert_nickname_taken(s: &mut App) {
+    connected(s);
+    let Some(id) = s.active else { return };
+    let refused = client::Event::NameRefused {
+        wanted: "Mara".into(),
+        still: "Jan".into(),
+        taken: true,
+    };
+    let _ = s.update(crate::Message::Backend(id, refused));
+}
+
+/// Every server telling the same of the devices they share: which ends there are, and what is
+/// wrong with them.
+fn devices_told(s: &mut App, microphone: bool, output: bool, trouble: (hub::Problem, &str, &str)) {
+    let (problem, what, so) = trouble;
+    let devices = hub::Devices {
+        ends: hub::Ends { microphone, output },
+        trouble: Some(hub::Trouble {
+            problem,
+            what: what.into(),
+            so: so.into(),
+            cause: None,
+        }),
+    };
+    let voice = microphone && output;
+    if !voice {
+        s.level = 0.0;
+    }
+    let servers: Vec<_> = s.sessions.iter().map(|session| session.id).collect();
+    for id in servers {
+        s.session_mut(id).expect("listed").transmitting &= voice;
+        let told = client::Event::Devices(devices.clone());
+        let _ = s.update(crate::Message::Backend(id, told));
+    }
+}
+
+const FALLBACK: &str = "“Arctis Nova 7” isn't connected. You hear everyone through “Speakers (Realtek Audio)” until it's back.";
 
 /// Headphones unplugged mid-call: still connected, playing through the speakers.
 fn alert_audio_fallback(s: &mut App) {
     connected(s);
-    s.alerts.raise(Source::AudioFallback, FALLBACK);
+    let (what, so) = FALLBACK.split_once(". ").expect("two sentences");
+    devices_told(s, true, true, (hub::Problem::OutputAway, what, so));
 }
 
+/// Nothing to play through: still connected, to read and to watch.
 fn alert_no_audio(s: &mut App) {
     connected(s);
-    s.alerts.raise(
-        Source::Audio,
-        "No playback device is connected. You stay connected, and Flexspeak picks your audio up again as soon as a device works.",
+    let missing = (
+        hub::Problem::NoOutput,
+        "No headphones or speakers are connected",
+        "You can read and watch, but you hear nobody and nobody hears you.",
     );
+    devices_told(s, true, false, missing);
+}
+
+fn microphone_missing(s: &mut App) {
+    let missing = (
+        hub::Problem::NoMicrophone,
+        "No microphone is connected",
+        "You hear everyone, but nobody hears you.",
+    );
+    devices_told(s, false, true, missing);
+}
+
+/// No microphone: the card says so, and the button and your own row show it like anybody else's.
+fn alert_no_microphone(s: &mut App) {
+    connected(s);
+    microphone_missing(s);
+}
+
+fn alert_no_microphone_light(s: &mut App) {
+    alert_no_microphone(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// The chosen microphone unplugged, and the system's default in its place.
+fn alert_microphone_fallback(s: &mut App) {
+    connected(s);
+    let away = (
+        hub::Problem::MicrophoneAway,
+        "“Yeti Stereo Microphone” isn't connected",
+        "You talk through “Microphone (Arctis Nova 7)” until it's back.",
+    );
+    devices_told(s, true, true, away);
 }
 
 const TAKEN: &str = "Another app is using Ctrl+Shift+M, so the mute shortcut is off. Flexspeak takes it as soon as it's free.";
@@ -7623,9 +8964,21 @@ fn alert_several(s: &mut App) {
             id,
             None,
             Source::Poke,
-            "That client is no longer on the server.",
+            "Theo couldn't be poked: they're no longer on the server.",
         );
     }
+}
+
+/// Several people moved at once, and some of them stayed: one card says who, and why.
+fn alert_move(s: &mut App) {
+    connected(s);
+    let id = s.active.expect("connected").0;
+    s.alerts.raise_in(
+        id,
+        None,
+        Source::Move,
+        "Theo and Mara couldn't be moved: you don't have permission.",
+    );
 }
 
 /// A long detail, cut to fit the card.
@@ -7633,18 +8986,26 @@ fn alert_details(s: &mut App) {
     home(s);
     s.alerts.raise(
         Source::SettingsLoad,
-        "expected `,` or `}` at line 14 column 3 in settings.json. The file was not changed. \
-         Repair it and Reload, or Save to replace it with the values shown.",
+        "The settings file can't be read: something is wrong in line 14. What you change isn't \
+         kept until it is repaired or you start over.",
     );
 }
 
+/// The page it leads to, with the way out.
+fn settings_file_damaged(s: &mut App) {
+    settings_at(s, SettingsPage::Diagnostics);
+    alert_details(s);
+    s.settings_damaged =
+        Some("The settings file can't be read: something is wrong in line 14.".into());
+}
+
 fn settings_error_log_empty(s: &mut App) {
-    settings_at(s, SettingsPage::Errors);
+    settings_at(s, SettingsPage::Diagnostics);
 }
 
 /// Debug logging on, and a diagnostics bundle just saved for a bug report.
 fn settings_diagnostics_debug(s: &mut App) {
-    settings_at(s, SettingsPage::Errors);
+    settings_at(s, SettingsPage::Diagnostics);
     s.debug_logging = true;
     s.diagnostics_path =
         Some("/Users/jan/Downloads/flexspeak-diagnostics-20261113-142210.zip".into());
@@ -7659,20 +9020,11 @@ fn settings_error_log(s: &mut App) {
     s.alerts.raise(Source::AudioFallback, FALLBACK);
     s.alerts.raise(Source::AudioFallback, FALLBACK);
     s.alerts.recover(Source::AudioFallback);
-    s.alerts.raise_at(
-        "ts.zirkumflex.io",
-        Some("Zirkumflex".into()),
-        Source::Dropped,
-        "TeamSpeak connection failed: The server closed the connection.",
-    );
+    ended(s, &client::Refusal::Other("The connection broke off"));
     s.alerts.recover_at("ts.zirkumflex.io");
     for _ in 0..3 {
-        s.alerts.raise_in(
-            id,
-            None,
-            Source::Poke,
-            "That client is no longer on the server.",
-        );
+        s.alerts
+            .raise_in(id, None, Source::Poke, "They're no longer on the server.");
     }
     s.alerts = {
         // Their notices are long gone; only the log remains.
@@ -7689,7 +9041,7 @@ fn settings_error_log(s: &mut App) {
     };
     s.settings_path = Some("/Users/jan/Library/Application Support/Flexspeak/settings.json".into());
     s.log_folder = Some("/Users/jan/Library/Application Support/Flexspeak/logs".into());
-    s.open_settings(SettingsPage::Errors);
+    s.open_settings(SettingsPage::Diagnostics);
 }
 
 /// Over Settings, the cards move to the bottom corner, clear of its header.
@@ -7763,6 +9115,11 @@ fn update_downloading(s: &mut App) {
     with_update(s, downloading());
 }
 
+fn update_downloading_light(s: &mut App) {
+    update_downloading(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
 fn update_ready(s: &mut App) {
     connected(s);
     with_update(s, Phase::Ready);
@@ -7779,9 +9136,15 @@ fn update_download_failed(s: &mut App) {
         s,
         Phase::Failed {
             retry: Retry::Download,
-            detail: "The download ended after 12118000 of 25237970 bytes.".into(),
+            detail: "The connection to the update server was lost.".into(),
         },
     );
+}
+
+/// In place, where nothing could open it.
+fn update_installed(s: &mut App) {
+    connected(s);
+    with_update(s, Phase::Installed);
 }
 
 fn update_install_failed(s: &mut App) {
@@ -7790,7 +9153,12 @@ fn update_install_failed(s: &mut App) {
         s,
         Phase::Failed {
             retry: Retry::Install,
-            detail: "Cannot update /Applications/Flexspeak.app: Permission denied (os error 13). Check that you can write to /Applications.".into(),
+            detail: crate::updater::unwritable(
+                std::path::Path::new(
+                    "C:\\Users\\anna.schmidt\\AppData\\Local\\Programs\\Flexspeak",
+                ),
+                &std::io::ErrorKind::PermissionDenied.into(),
+            ),
         },
     );
 }
@@ -7826,11 +9194,18 @@ fn update_settings_first_check(s: &mut App) {
 fn update_check_failed(s: &mut App) {
     settings_at(s, SettingsPage::Updates);
     s.updater = updater::Updater::new(Some(RUNNING), Ok(updater::Package::MacApp), false);
-    s.updater.check_error = Some("error sending request for url (https://api.github.com/repos/zirkumflex-group/flexspeak/releases/latest): dns error".into());
+    s.updater.check_error =
+        Some("The update server can't be reached. Check your internet connection.".into());
 }
 
 #[cfg(test)]
 mod tests {
+    mod arrival;
+    mod chat_panel;
+    mod fit;
+    mod servers;
+    mod shortcuts;
+
     use super::super::ShareMenu;
     use super::super::home::initials;
     use super::super::theme;
@@ -7939,35 +9314,6 @@ mod tests {
         // Statistics shows the counters, so every one of them counts there.
         rt.state.tab = Tab::Statistics;
         assert!(a_second_in_a_call(&mut rt, |_| 0.0, good) >= 10);
-    }
-
-    #[test]
-    fn every_scene_builds_at_the_minimum_and_a_large_size() {
-        // Hundreds of scene runs take most of the suite's time, so spread them over every core.
-        let cases: Vec<_> = SCENES
-            .iter()
-            .flat_map(|scene| [(scene, crate::MIN_SIZE), (scene, (1400.0, 900.0))])
-            .collect();
-        // One at a time: neighbours in the list are alike, so fixed shares left one thread with
-        // all the slow ones.
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let take = || cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
-                    while let Some(&((name, scene), size)) = take() {
-                        let mut rt = runtime(*scene, size);
-                        run(&mut rt, 30, 1.0 / 30.0);
-                        assert!(
-                            rt.find("content").is_some(),
-                            "{name} at {size:?} has no content"
-                        );
-                        put_away(rt);
-                    }
-                });
-            }
-        });
     }
 
     /// Goes about the app as a person might, only faster and at random: other scenes, Settings
@@ -8403,7 +9749,7 @@ mod tests {
         let mut peek = super::super::HoverList::default();
         peek.press();
         assert!(peek.open(now));
-        assert!(peek.unpin());
+        assert!(peek.put_away() && !peek.put_away());
         assert!(!peek.open(now));
     }
 
@@ -8619,6 +9965,18 @@ mod tests {
         }
         let (_, opacity) = rt.presented("connection-card").unwrap();
         assert!(opacity > 0.85, "{opacity}");
+        // Escape puts it away under the pointer too, until that comes back to it.
+        key(&mut rt, rune::Key::Escape, false);
+        assert!(rt.find("connection-card").is_none());
+        assert_eq!(rt.state.tab, Tab::Home);
+        rt.pointer_move(x + 1.0, y);
+        settle(&mut rt);
+        assert!(rt.find("connection-card").is_none());
+        rt.pointer_move(x, y + 300.0);
+        settle(&mut rt);
+        rt.pointer_move(x, y);
+        settle(&mut rt);
+        assert!(rt.find("connection-card").is_some());
     }
 
     #[test]
@@ -8698,6 +10056,73 @@ mod tests {
         assert!(!rt.state.session(first).unwrap().muted);
     }
 
+    #[test]
+    fn a_missing_microphone_shows_on_its_button_your_row_and_the_rail() {
+        let mut rt = runtime(servers_no_microphone, (1280.0, 800.0));
+        settle(&mut rt);
+        let help = super::super::home::microphone_help(&rt.state);
+        assert!(help.starts_with("No microphone is connected\n"), "{help}");
+        assert_eq!(tooltip(&mut rt, "mute"), help);
+        assert!(!super::super::home::deafen_help(&rt.state).contains("connected"));
+        let own = format!("member-{}/voice", rt.state.server().own_id().unwrap());
+        assert_eq!(tooltip(&mut rt, &own), "No microphone is connected");
+        let shown = rt.state.active.unwrap();
+        let mark = tooltip(&mut rt, &format!("rail-mic-{}", shown.0));
+        assert!(mark.starts_with("No microphone is connected · "), "{mark}");
+        // Muted, you are muted; the reason nobody hears you stays what it is.
+        rt.state.server_mut().muted = true;
+        assert!(!rt.state.lacking_here());
+        assert!(
+            super::super::home::microphone_help(&rt.state)
+                .starts_with(help.lines().next().unwrap())
+        );
+        // Without headphones the other button says it as well.
+        let mut rt = runtime(alert_no_audio, (900.0, 790.0));
+        settle(&mut rt);
+        for key in ["mute", "deafen"] {
+            let help = tooltip(&mut rt, key);
+            let missing = "No headphones or speakers are connected\n";
+            assert!(help.starts_with(missing), "{key}: {help}");
+        }
+    }
+
+    #[test]
+    fn a_card_about_a_device_leads_to_where_that_one_is_chosen() {
+        for (scene, title, button, page) in [
+            (
+                alert_no_audio as fn(&mut App),
+                "No sound",
+                "Choose Output",
+                SettingsPage::Sound,
+            ),
+            (
+                alert_audio_fallback,
+                "Output switched",
+                "Choose Output",
+                SettingsPage::Sound,
+            ),
+            (
+                alert_no_microphone,
+                "No microphone",
+                "Choose Microphone",
+                SettingsPage::Microphone,
+            ),
+            (
+                alert_microphone_fallback,
+                "Microphone switched",
+                "Choose Microphone",
+                SettingsPage::Microphone,
+            ),
+        ] {
+            let mut rt = runtime(scene, (900.0, 790.0));
+            settle(&mut rt);
+            assert!(says(&rt, title) && says(&rt, button), "{title}");
+            let card = rt.state.alerts.current().unwrap().id;
+            click(&mut rt, &format!("notice-action-{card}"));
+            assert_eq!(rt.state.settings_page, Some(page), "{title}");
+        }
+    }
+
     /// Unmuting changed nothing you could see there, and the mark was dead after it.
     #[test]
     fn a_channel_that_does_not_let_you_talk_looks_unlike_a_muted_one() {
@@ -8727,7 +10152,7 @@ mod tests {
             key(&mut rt, rune::Key::Command(number), true);
             assert_eq!(rt.state.active, Some(servers[shown]), "{number}");
         }
-        rt.state.settings_page = Some(crate::SettingsPage::Server);
+        rt.state.settings_page = Some(crate::SettingsPage::Servers);
         key(&mut rt, rune::Key::Command('2'), true);
         assert_eq!(rt.state.active, Some(servers[0]), "not under Settings");
     }
@@ -9135,6 +10560,145 @@ mod tests {
         );
     }
 
+    /// What people get to see, who they are and whether they hear your PC come first, and
+    /// nothing of the dialog hides under its edge until Advanced is opened.
+    #[test]
+    fn the_share_dialog_shows_who_may_watch_in_the_smallest_window() {
+        let scenes = [share_opened as fn(&mut App), share_windows, share_camera];
+        for (index, scene) in scenes.into_iter().enumerate() {
+            let mut rt = runtime(scene, crate::MIN_SIZE);
+            settle(&mut rt);
+            let [_, top, _, height] = rect(&rt, "share-scroll");
+            let fields = [
+                "share-source",
+                "share-privacy",
+                "share-audio",
+                "share-preset",
+                "share-advanced",
+            ]
+            .map(|key| rect(&rt, key));
+            for pair in fields.windows(2) {
+                let end = pair[0][1] + pair[0][3];
+                assert!(end <= pair[1][1], "{index}: {fields:?}");
+            }
+            let [_, last, _, tall] = fields[4];
+            assert!(
+                fields[0][1] >= top && last + tall <= top + height,
+                "{index}: {fields:?} in {top} + {height}"
+            );
+        }
+    }
+
+    /// Advanced opens under everything else, where the smallest window has no room left.
+    #[test]
+    fn opening_advanced_brings_all_of_it_into_view() {
+        for scene in [share_opened as fn(&mut App), sharing_stream_options] {
+            let mut rt = runtime(scene, crate::MIN_SIZE);
+            settle(&mut rt);
+            click(&mut rt, "share-advanced");
+            settle(&mut rt);
+            let shown = |key: &str| rt.presented(key).unwrap().0;
+            let [_, top, _, height] = shown("share-scroll");
+            let fields = ["share-advanced", "share-struggle", "share-audio-bitrate"].map(shown);
+            for [_, y, _, tall] in fields {
+                assert!(
+                    y >= top && y + tall <= top + height,
+                    "{fields:?} in {top} + {height}"
+                );
+            }
+        }
+    }
+
+    /// Who asks to watch shows in the live bar, and on a card wherever that isn't in view.
+    #[test]
+    fn a_request_to_watch_can_be_answered_wherever_you_are() {
+        use crate::client::Command;
+        fn card(rt: &Runtime<App>) -> Option<[f32; 4]> {
+            let elements = rt.elements();
+            let is_it = |key: &str| key.starts_with("notice-watch-");
+            let mut cards = elements
+                .iter()
+                .filter(|e| !e.exiting && e.key.as_deref().is_some_and(is_it));
+            let card = cards.next().map(|e| e.target);
+            assert!(cards.next().is_none(), "one at a time");
+            card
+        }
+        let mut rt = runtime(sharing, crate::MIN_SIZE);
+        settle(&mut rt);
+        assert!(rt.find("allow").is_some() && card(&rt).is_none());
+        for (scene, asking) in [
+            (sharing_request_fullscreen as fn(&mut App), 2),
+            (sharing_request_settings, 4),
+            (sharing_request_elsewhere, 7),
+        ] {
+            let mut rt = runtime(scene, crate::MIN_SIZE);
+            let (sender, mut commands) = tokio::sync::mpsc::channel(8);
+            let asked_on = |s: &mut App| {
+                let sessions = s.sessions.iter_mut();
+                let mut shares =
+                    sessions.filter(|session| !session.streaming.sharing.shares.is_empty());
+                shares.next().unwrap().id
+            };
+            let id = asked_on(&mut rt.state);
+            rt.state.session_mut(id).unwrap().session = Some(sender);
+            settle(&mut rt);
+            let [x, y, width, height] = card(&rt).unwrap();
+            // The live bar may have the same button, out of sight.
+            let elements = rt.elements();
+            let allow = elements.iter().find(|e| {
+                let [left, top, ..] = e.target;
+                e.key.as_deref() == Some("allow")
+                    && (x..x + width).contains(&left)
+                    && (y..y + height).contains(&top)
+            });
+            let [left, top, wide, tall] = allow.unwrap().target;
+            click_at(&mut rt, left + wide / 2.0, top + tall / 2.0);
+            match &asked(&mut commands)[..] {
+                [Command::DecideViewer(1, viewer, true)] => assert_eq!(*viewer, asking),
+                other => panic!("Unexpected commands: {other:?}"),
+            }
+            // Answered or withdrawn, it goes; the next one has their turn.
+            let session = rt.state.session_mut(id).unwrap();
+            let requests = &mut session.streaming.sharing.shares[0].requests;
+            requests.remove(0);
+            let more = requests.len();
+            rt.invalidate();
+            settle(&mut rt);
+            assert_eq!(card(&rt).is_some(), more > 0);
+        }
+    }
+
+    #[test]
+    fn once_four_watch_only_deny_is_left_and_it_says_why() {
+        for scene in [sharing_request_full as fn(&mut App), sharing_options_full] {
+            let mut rt = runtime(scene, crate::MIN_SIZE);
+            settle(&mut rt);
+            assert!(rt.find("allow").is_none() && rt.find("deny").is_some());
+            assert!(says(&rt, "4 of 4 are watching"));
+        }
+    }
+
+    #[test]
+    fn nothing_says_you_are_live_before_you_are() {
+        for scene in [
+            sharing_starting_two as fn(&mut App),
+            sharing_options_starting,
+        ] {
+            let mut rt = runtime(scene, (1180.0, 790.0));
+            // A lone offer has the stage to itself, without the line that says so.
+            rt.state.server_mut().streaming.catalog.clear();
+            rt.invalidate();
+            settle(&mut rt);
+            assert!(says(&rt, "Going live"));
+            assert!(!says(&rt, "You're live") && !says(&rt, " of 4"));
+            // One of them is, and that is what counts.
+            first_share(&mut rt.state).live = true;
+            rt.invalidate();
+            settle(&mut rt);
+            assert!(says(&rt, "You're live"));
+        }
+    }
+
     #[test]
     fn share_quality_controls_are_independent_validate_and_change_live() {
         use crate::Message;
@@ -9302,6 +10866,285 @@ mod tests {
         assert_eq!(rt.state.server().expected_channel, None);
     }
 
+    /// The first label that ends in one of `ends`, in the element with this key.
+    fn label_in(rt: &Runtime<App>, key: &str, ends: &[&str]) -> Option<String> {
+        rt.elements()
+            .iter()
+            .filter(|e| !e.exiting && e.path.split('/').any(|part| part == key))
+            .filter_map(|e| e.label.clone())
+            .find(|label| ends.iter().any(|end| label.ends_with(end)))
+    }
+
+    /// The tooltip that shows once the pointer has rested on an element.
+    fn tooltip(rt: &mut Runtime<App>, key: &str) -> String {
+        hover(rt, key);
+        rt.frame(rt.help_delay + 0.2);
+        let shown = rt.help_tooltip().map(|(tip, _)| tip.to_owned());
+        shown.unwrap_or_else(|| panic!("no tooltip on {key}"))
+    }
+
+    /// The connection of the server on screen, to read what it is told.
+    fn commands(rt: &mut Runtime<App>) -> tokio::sync::mpsc::Receiver<client::Command> {
+        let (sender, commands) = tokio::sync::mpsc::channel(8);
+        rt.state.server_mut().session = Some(sender);
+        commands
+    }
+
+    /// A folded channel stands for everyone in it and in the channels under it.
+    #[test]
+    fn a_folded_channel_counts_the_people_in_the_channels_under_it() {
+        let mut rt = runtime(channel_tree_folded_below, (900.0, 790.0));
+        settle(&mut rt);
+        let count = |rt: &Runtime<App>, id: u64| {
+            label_in(rt, &format!("channel-{id}"), &[" people", " person"])
+        };
+        assert_eq!(
+            count(&rt, 2).as_deref(),
+            Some("3 people"),
+            "none of its own"
+        );
+        assert_eq!(count(&rt, 5).as_deref(), Some("2 people"), "one of its own");
+        assert_eq!(
+            count(&rt, 7).as_deref(),
+            Some("2 people"),
+            "two levels down"
+        );
+        assert_eq!(count(&rt, 10), None, "nobody is in there");
+        assert_eq!(count(&rt, 1), None, "its people show");
+        assert!(rt.find("member-1").is_none());
+        let tip = tooltip(&mut rt, "channel-7/name");
+        assert!(tip.contains("\nYou're in one of its channels\n"), "{tip}");
+        let tip = tooltip(&mut rt, "channel-2/name");
+        assert!(!tip.contains("one of its channels"), "{tip}");
+
+        // Someone leaves a channel that doesn't show itself.
+        rt.state.server_mut().state.channels[3].members.clear();
+        rt.invalidate();
+        settle(&mut rt);
+        assert_eq!(count(&rt, 2).as_deref(), Some("2 people"));
+        rt.state.server_mut().collapsed_channels.clear();
+        rt.invalidate();
+        settle(&mut rt);
+        assert_eq!(count(&rt, 2), None);
+        assert!(rt.find("member-1").is_some());
+    }
+
+    /// The marks beside a name change while nothing else in that channel does, in any channel.
+    #[test]
+    fn what_stands_beside_someone_in_another_channel_is_up_to_date() {
+        let mut rt = runtime(sharing, (900.0, 790.0));
+        let shown = |rt: &mut Runtime<App>, key: &str| {
+            rt.invalidate();
+            settle(rt);
+            rt.find(key).is_some()
+        };
+        let eye = "watches-you-4";
+        assert!(!shown(&mut rt, eye));
+        let watching = (4, "Ines".to_owned(), false);
+        first_share(&mut rt.state).viewers.push(watching);
+        assert!(shown(&mut rt, eye));
+        let says = |rt: &Runtime<App>| label_in(rt, eye, &[""]).unwrap();
+        assert!(says(&rt).starts_with("Connecting to your "));
+        first_share(&mut rt.state).viewers[1].2 = true;
+        assert!(shown(&mut rt, eye));
+        assert!(says(&rt).starts_with("Watching your "));
+        first_share(&mut rt.state).viewers.pop();
+        assert!(!shown(&mut rt, eye));
+
+        let caffeine = "member-caffeine-4";
+        assert!(!shown(&mut rt, caffeine));
+        let now = chrono::Utc::now().timestamp();
+        rt.state.levels.set("uid-4", vec![now - 3600]);
+        assert!(shown(&mut rt, caffeine));
+        rt.state.caffeine.beside_names = false;
+        assert!(!shown(&mut rt, caffeine));
+
+        let card = crate::monster::Unboxed {
+            rarity: crate::monster::Rarity::Legendary,
+            flavour: "Ultra Gold".into(),
+            number: 7,
+        };
+        let lit = crate::monster::Lit::new(card);
+        rt.state.server_mut().unboxed.insert(4, lit);
+        assert!(shown(&mut rt, "unboxed-glow-4"));
+        rt.state.server_mut().unboxed.clear();
+        assert!(!shown(&mut rt, "unboxed-glow-4"));
+    }
+
+    /// Someone away has a moon on their row, with what they left to say.
+    #[test]
+    fn someone_away_is_marked_on_their_row_and_in_their_stats() {
+        let mut rt = runtime(channel_tree_away, (900.0, 790.0));
+        settle(&mut rt);
+        assert_eq!(
+            label_in(&rt, "away-3", &["8"]).as_deref(),
+            Some("Away: back at 8")
+        );
+        assert_eq!(label_in(&rt, "away-4", &["Away"]).as_deref(), Some("Away"));
+        assert!(rt.find("away-1").is_some(), "you, too");
+        assert!(rt.find("away-2").is_none());
+        let tip = tooltip(&mut rt, "member-3");
+        assert!(tip.starts_with("Theo\nAway: back at 8\n"), "{tip}");
+        // It goes as they come back.
+        rt.state.server_mut().state.channels[0].members[2].away = None;
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(rt.find("away-3").is_none());
+
+        let mut rt = runtime(member_stats_away, (900.0, 790.0));
+        settle(&mut rt);
+        assert!(rt.find("fact-Away").is_some());
+        assert!(says(&rt, "Dinner, then the gym"));
+        let mut rt = runtime(member_stats, (900.0, 790.0));
+        settle(&mut rt);
+        assert!(rt.find("fact-Away").is_none());
+    }
+
+    /// Your own menu has you go away and come back, and nobody else's does.
+    #[test]
+    fn your_own_menu_sets_you_away_and_brings_you_back() {
+        let mut rt = runtime(member_menu_self, (900.0, 790.0));
+        let mut commands = commands(&mut rt);
+        settle(&mut rt);
+        assert!(says(&rt, "Away…") && !says(&rt, "I'm Back"));
+        click(&mut rt, "member-menu-away");
+        assert!(rt.state.ui.member_menu.is_none());
+        assert!(rt.state.ui.away_message.focused, "ready to be typed in");
+        typed(&mut rt, "back at 8");
+        assert!(says(&rt, "9 / 80"));
+        key(&mut rt, rune::Key::Enter, false);
+        settle(&mut rt);
+        assert!(rt.find("set-away").is_none(), "the dialog is closed");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::Away(Some(message))) if message == "back at 8"
+        ));
+
+        rt.state.ui.member_menu = Some((1, rune::PointerPress { x: 150.0, y: 90.0 }));
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(says(&rt, "I'm Back") && !says(&rt, "Away…"));
+        click(&mut rt, "member-menu-away");
+        assert!(rt.state.ui.member_menu.is_none() && rt.state.server().away_draft.is_none());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::Away(None))
+        ));
+
+        let mut rt = runtime(member_menu, (900.0, 790.0));
+        settle(&mut rt);
+        assert!(rt.find("member-menu-away").is_none());
+    }
+
+    /// Your own menu leads to the field your name is in, ready to type another: the one all
+    /// servers share, or this server's where it has one of its own.
+    #[test]
+    fn your_own_menu_leads_to_your_nickname() {
+        let mut rt = runtime(member_menu_self, (900.0, 790.0));
+        settle(&mut rt);
+        click(&mut rt, "member-menu-nickname");
+        settle(&mut rt);
+        assert!(rt.state.ui.member_menu.is_none());
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Servers));
+        typed(&mut rt, "Robin Hood");
+        assert_eq!(rt.state.nickname, "Robin Hood");
+
+        let mut rt = runtime(member_menu_self, (900.0, 790.0));
+        let address = rt.state.server().address.trim().to_owned();
+        let mut servers = rt.state.servers.iter_mut();
+        let server = servers.find(|server| server.address.trim() == address);
+        server.expect("it is saved").nickname = "Captain".into();
+        rt.invalidate();
+        settle(&mut rt);
+        click(&mut rt, "member-menu-nickname");
+        settle(&mut rt);
+        assert_eq!(rt.state.settings_page, None);
+        typed(&mut rt, "Major");
+        assert_eq!(rt.state.server_editor.as_ref().unwrap().nickname, "Major");
+    }
+
+    /// The name stays where it is between the menu and its About page, and Back leads back.
+    #[test]
+    fn about_channel_opens_in_the_menus_place() {
+        let mut rt = runtime(channel_menu, (900.0, 790.0));
+        let mut commands = commands(&mut rt);
+        settle(&mut rt);
+        let (_, title) = rt.find("channel-menu-title").expect("the name");
+        click(&mut rt, "channel-about");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::ChannelDescription(3))
+        ));
+        assert!(rt.find("channel-join").is_none() && says(&rt, "Loading…"));
+        let (_, back) = rt.find("channel-about-back").expect("the name, with Back");
+        assert!((title - back).abs() < 0.5, "{title} and {back}");
+        let id = rt.state.active.unwrap();
+        let words = client::Typed("[b]Bring[/b] food".into());
+        let answer = client::Event::ChannelDescription {
+            channel: 3,
+            description: client::Description::Text(words),
+        };
+        deliver(&mut rt, crate::Message::Backend(id, answer));
+        settle(&mut rt);
+        assert!(says(&rt, "Bring food") && !says(&rt, "Loading…"));
+        click(&mut rt, "channel-about-back");
+        assert!(rt.state.ui.channel_menu.is_some() && rt.find("channel-join").is_some());
+
+        // Left on the page, the next menu starts with its entries again.
+        click(&mut rt, "channel-about");
+        key(&mut rt, rune::Key::Escape, false);
+        settle(&mut rt);
+        assert!(rt.state.ui.channel_menu.is_none());
+        right_click(&mut rt, "channel-2/name");
+        assert!(rt.find("channel-join").is_some());
+    }
+
+    /// Everything a channel says of itself has room in the smallest window: what is long scrolls.
+    #[test]
+    fn a_long_description_scrolls_inside_the_page() {
+        let mut rt = runtime(channel_about_long, crate::MIN_SIZE);
+        settle(&mut rt);
+        for key in ["channel-about-back", "channel-description"] {
+            let [x, y, w, h] = rect(&rt, key);
+            let (width, height) = crate::MIN_SIZE;
+            assert!(x >= 0.0 && x + w <= width, "{key}");
+            assert!(y >= 0.0 && y + h <= height, "{key}");
+        }
+        let end = |rt: &Runtime<App>| {
+            let rules = |text: &str| text.starts_with("1. Be kind");
+            let elements = rt.elements();
+            let words = elements
+                .iter()
+                .find(|e| e.text.as_deref().is_some_and(rules));
+            let [_, y, _, h] = words.expect("the description").rect;
+            y + h
+        };
+        let [x, y, w, h] = rect(&rt, "channel-description");
+        assert!(end(&rt) > y + h, "it goes on below");
+        for _ in 0..30 {
+            rt.wheel(x + w / 2.0, y + h / 2.0, -60.0);
+            settle(&mut rt);
+        }
+        assert!(end(&rt) <= y + h, "it can be read to its end");
+    }
+
+    /// A channel that turned you away for being full can't be joined, and says so where you
+    /// would.
+    #[test]
+    fn a_full_channel_says_so_where_you_would_join_it() {
+        let mut rt = runtime(channel_menu_full, (900.0, 790.0));
+        settle(&mut rt);
+        assert!(says(&rt, "It's full"));
+        click(&mut rt, "channel-join");
+        assert_eq!(rt.state.server().expected_channel, None);
+        key(&mut rt, rune::Key::Escape, false);
+        settle(&mut rt);
+        let tip = tooltip(&mut rt, "channel-3/name");
+        assert!(tip.ends_with("\n1 of 1 person\nIt's full"), "{tip}");
+        click(&mut rt, "channel-3/name");
+        assert_eq!(rt.state.server().expected_channel, None);
+    }
+
     /// TeamSpeak can put people in a spacer, and they were missing from the tree there, you
     /// among them.
     #[test]
@@ -9382,6 +11225,7 @@ mod tests {
         // Seeing only your own channel's people, nothing says which are empty: none is left out.
         let _ = rt.state.update(crate::Message::ShowEmptyChannels(false));
         rt.state
+            .server()
             .subscribe_all
             .store(false, std::sync::atomic::Ordering::Relaxed);
         rt.invalidate();
@@ -9541,7 +11385,7 @@ mod tests {
         click(&mut rt, "member-menu-kick-channel");
         settle(&mut rt);
         let draft = rt.state.server().moderation.as_ref().expect("the dialog");
-        assert_eq!(draft.ids, [2]);
+        assert!(matches!(&draft.people[..], [mara] if mara.id == 2));
         let ui = &rt.state.ui;
         assert!(ui.member_menu.is_none() && !ui.manage_menu && ui.groups_menu.is_none());
     }
@@ -9560,6 +11404,138 @@ mod tests {
         click(&mut rt, "member-menu-back");
         settle(&mut rt);
         assert!(!rt.state.ui.member_stats && rt.find("member-menu-mute").is_some());
+    }
+
+    /// Also at the window's edges, and where the window has got smaller since.
+    #[test]
+    fn a_menu_at_the_pointer_moves_until_all_of_it_shows() {
+        type Scene = fn(&mut App);
+        let (wide, tall) = crate::MIN_SIZE;
+        let scenes: [(Scene, &str); 6] = [
+            (member_menu_friend, "member-menu"),
+            (member_menu_blocked, "member-menu"),
+            (member_menu_elsewhere_denied, "member-menu"),
+            (channel_menu, "channel-menu"),
+            (servers_rail_menu, "rail-menu"),
+            (chat_line_menu, "chat-line-menu"),
+        ];
+        for (scene, menu) in scenes {
+            for (x, y) in [
+                (4.0, 4.0),
+                (wide - 4.0, 4.0),
+                (4.0, tall - 4.0),
+                (wide - 4.0, tall - 4.0),
+                (wide / 2.0, tall / 2.0),
+                (wide + 200.0, tall + 200.0),
+            ] {
+                let mut rt = runtime(scene, crate::MIN_SIZE);
+                let point = rune::PointerPress { x, y };
+                let ui = &mut rt.state.ui;
+                let member = ui.member_menu.as_mut().map(|(_, at)| at);
+                let channel = ui.channel_menu.as_mut().map(|(_, at)| at);
+                let server = ui.rail_menu.as_mut().map(|(_, at)| at);
+                let line = ui.chat_line_menu.as_mut().map(|(_, at)| at);
+                let opened = member.or(channel).or(server).or(line);
+                *opened.expect("a menu") = point;
+                rt.invalidate();
+                settle(&mut rt);
+                let within = |[x, y, w, h]: [f32; 4], [left, top, width, height]: [f32; 4]| {
+                    x >= left - 0.5
+                        && y >= top - 0.5
+                        && x + w <= left + width + 0.5
+                        && y + h <= top + height + 0.5
+                };
+                let surface = rect(&rt, &format!("{menu}-menu"));
+                let window = [0.0, 0.0, wide, tall];
+                assert!(within(surface, window), "{menu} at {x}, {y}: {surface:?}");
+                let own = ["menu", "trigger", "scrim"].map(|part| format!("{menu}-{part}"));
+                let entries: Vec<_> = (rt.elements().into_iter())
+                    .filter(|e| {
+                        let key = e.key.as_deref().unwrap_or_default();
+                        key.starts_with(&format!("{menu}-")) && !own.iter().any(|own| own == key)
+                    })
+                    .map(|e| (e.key, e.target))
+                    .collect();
+                assert!(entries.len() > 1, "{menu}: {entries:?}");
+                for (key, entry) in entries {
+                    assert!(within(entry, surface), "{key:?} at {x}, {y}: {entry:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_menu_on_several_people_is_about_all_of_them() {
+        let picked = |entry: &str| {
+            let mut rt = runtime(member_menu_several, (900.0, 790.0));
+            settle(&mut rt);
+            click(&mut rt, entry);
+            settle(&mut rt);
+            assert!(rt.state.ui.member_menu.is_none(), "{entry}");
+            rt
+        };
+        let rt = picked("member-menu-mute");
+        for uid in ["uid-2", "uid-4"] {
+            assert!(rt.state.user_audio(uid).muted, "{uid}");
+        }
+        let mut rt = picked("member-menu-poke");
+        let draft = rt.state.server().poke.as_ref().expect("the dialog");
+        assert_eq!(draft.names(), "Mara and Ines");
+        // Escape closes that first, and only then lets go of them.
+        key(&mut rt, rune::Key::Escape, false);
+        assert!(rt.state.server().poke.is_none());
+        assert_eq!(rt.state.server().selected_members.len(), 2);
+        key(&mut rt, rune::Key::Escape, false);
+        assert!(rt.state.server().selected_members.is_empty());
+    }
+
+    #[test]
+    fn bringing_somebody_over_is_one_press_unless_you_may_not() {
+        for (scene, may) in [
+            (member_menu_elsewhere as fn(&mut App), true),
+            (member_menu_elsewhere_denied, false),
+        ] {
+            let mut rt = runtime(scene, (900.0, 790.0));
+            settle(&mut rt);
+            click(&mut rt, "member-menu-bring");
+            settle(&mut rt);
+            assert_eq!(rt.state.ui.member_menu.is_none(), may);
+        }
+        // Nobody has to be brought to where they are.
+        let mut rt = runtime(member_menu, (900.0, 790.0));
+        settle(&mut rt);
+        assert!(rt.find("member-menu-bring").is_none());
+    }
+
+    #[test]
+    fn dragging_yourself_offers_only_what_you_may_join() {
+        let mut rt = runtime(connected, (900.0, 790.0));
+        settle(&mut rt);
+        // The channel they would be dropped on, held over AFK, which is closed to you, and then
+        // over the one with Ines in it.
+        let mut offered = |who: &str| {
+            let (x, y) = rt.find(who).expect(who);
+            rt.pointer_move(x, y);
+            rt.frame(1.0 / 60.0);
+            rt.pointer_down(x, y);
+            let targets = ["channel-4", "channel-2"].map(|channel| {
+                let (x, y) = rt.find(channel).expect(channel);
+                rt.pointer_move(x, y);
+                rt.frame(1.0 / 60.0);
+                rt.frame(1.0 / 60.0);
+                rt.state.ui.drag.as_ref().expect("dragging").target
+            });
+            // Let go over nothing, so that nobody goes anywhere.
+            rt.pointer_move(880.0, 400.0);
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            rt.pointer_up(880.0, 400.0);
+            settle(&mut rt);
+            targets
+        };
+        assert_eq!(offered("member-1"), [None, Some(2)]);
+        // Whether somebody else may go there, the server knows.
+        assert_eq!(offered("member-2"), [Some(4), Some(2)]);
     }
 
     /// Crossing other rows on the way must not throw off where the drop lands.
@@ -9605,8 +11581,7 @@ mod tests {
         ] {
             let mut rt = runtime(scene, (900.0, 790.0));
             settle(&mut rt);
-            let places =
-                |rt: &Runtime<App>| [button, "later", "update-whats-new"].map(|key| rect(rt, key));
+            let places = |rt: &Runtime<App>| [button, "update-whats-new"].map(|key| rect(rt, key));
             let before = places(&rt);
             let card = rect(&rt, "update-notice");
             hover(&mut rt, "update-notice");
@@ -9631,15 +11606,45 @@ mod tests {
     }
 
     #[test]
+    fn return_never_presses_the_update_card() {
+        for scene in [
+            update_available as fn(&mut App),
+            update_ready,
+            update_download_failed,
+        ] {
+            let mut rt = runtime(scene, (900.0, 790.0));
+            settle(&mut rt);
+            let before = rt.state.updater.phase.clone();
+            rt.state.servers.clear();
+            settle(&mut rt);
+            key(&mut rt, rune::Key::Enter, false);
+            settle(&mut rt);
+            assert_eq!(rt.state.updater.phase, before);
+        }
+    }
+
+    #[test]
+    fn a_running_update_download_can_be_stopped() {
+        for (scene, key) in [
+            (update_downloading as fn(&mut App), "cancel-update"),
+            (update_settings_downloading, "settings-cancel-download"),
+        ] {
+            let mut rt = runtime(scene, (900.0, 790.0));
+            settle(&mut rt);
+            click(&mut rt, key);
+            assert_eq!(rt.state.updater.phase, Phase::Available);
+            assert!(rt.find("update-notice").is_none(), "it waits in Settings");
+        }
+    }
+
+    #[test]
     fn notices_over_settings_take_presses_and_leave_settings_open() {
         fn scene(s: &mut App) {
             update_settings(s);
             s.updater.dismissed = false;
         }
-        for (key, size) in [
-            ("later", (900.0, 790.0)),
-            ("dismiss-update", (1600.0, 1000.0)),
-        ] {
+        let key = "dismiss-update";
+        for size in [(900.0, 790.0), (1600.0, 1000.0)] {
             let mut rt = runtime(scene, size);
             settle(&mut rt);
             assert!(
@@ -9690,11 +11695,14 @@ mod tests {
         settle(&mut rt);
         assert!(rt.find("found-appearance-catppuccin-mocha").is_some());
         assert!(rt.find("found-appearance-tokyo-night-night").is_none());
-        // The page under the results is whole: nothing is filtered out of it.
-        assert!(rt.find("extra-tokyo-night-night").is_some());
-        assert!(rt.find("open-settings-folder").is_some());
+        // The page under the results stays as it was, its collections folded.
+        assert!(rt.find("more-themes-open").is_some());
+        assert!(rt.find("extra-catppuccin-mocha").is_none());
         click(&mut rt, "result-0");
+        settle(&mut rt);
         assert_eq!(rt.state.settings_query, "");
+        assert!(rt.find("extra-catppuccin-mocha").is_some(), "it opens them");
+        assert!(rt.find("open-settings-folder").is_some());
         assert_eq!(
             rt.state
                 .ui
@@ -9718,6 +11726,9 @@ mod tests {
         settle(&mut rt);
         assert!(rt.find(&latest).is_some());
         assert!(rt.find(&oldest).is_some());
+        // With its day as the app writes one, not as the changelog has it.
+        let day = entries[entries.len() - 1].date;
+        assert!(day.starts_with("20") && !says(&rt, day), "{day}");
         click(&mut rt, "changelog-earlier");
         settle(&mut rt);
         assert!(rt.find(&oldest).is_none());
@@ -9730,9 +11741,33 @@ mod tests {
         assert!(rt.find("follow-omarchy").is_none());
     }
 
+    /// One theme of your own is a card like the others, not one as wide as the page.
+    #[test]
+    fn every_theme_card_has_the_same_width() {
+        let mut rt = runtime(settings_more_themes_open, (1180.0, 1500.0));
+        rt.state.theme_library = crate::themes::Library::new(&[serde_json::json!({
+            "id": "mine",
+            "label": "Mine",
+            "appearance": "dark",
+            "colors": {
+                "canvas": "#111",
+                "surface": "#222",
+                "text": "#eee",
+                "accent": "#4080ff"
+            }
+        })]);
+        rt.invalidate();
+        settle(&mut rt);
+        let width = |id: &str| rect(&rt, &format!("extra-{id}"))[2].round();
+        assert_eq!(width("mine"), width("catppuccin-mocha"));
+    }
+
     #[test]
     fn choosing_a_bundled_theme_uses_it_and_a_builtin_replaces_it() {
         let mut rt = runtime(settings_appearance, (1000.0, 1500.0));
+        settle(&mut rt);
+        scroll_into_view(&mut rt, "settings-body-Appearance", "more-themes-open");
+        click(&mut rt, "more-themes-open");
         settle(&mut rt);
         scroll_into_view(
             &mut rt,
@@ -10282,6 +12317,24 @@ mod tests {
         assert_eq!(ranked(&people, Ranking::Flavours, true)[0].user, 2);
     }
 
+    /// The server lists every account, also those that only keep settings.
+    #[test]
+    fn only_people_with_a_card_are_on_the_leaderboard() {
+        fn scene(s: &mut App) {
+            monster_leaderboard(s);
+            for person in &mut s.monster.people {
+                if matches!(person.user, 1 | 4) {
+                    person.standing = crate::monster::standing(&[]);
+                }
+            }
+        }
+        let mut rt = runtime(scene, (1100.0, 1200.0));
+        settle(&mut rt);
+        assert!(rt.find("monster-person-3").is_some());
+        assert!(rt.find("monster-person-4").is_none());
+        assert!(rt.find("monster-person-1").is_some(), "you are, to hide");
+    }
+
     #[test]
     fn hiding_takes_you_off_the_leaderboard() {
         use crate::monster::Effect;
@@ -10670,8 +12723,20 @@ mod tests {
         assert_eq!(saved(), Some(taller as u16));
         // It never leaves the stage, nor gets too short to read in.
         pull(&mut rt, -2000.0);
-        let under = stage[1] + theme::size::PANEL_HEADER;
-        assert_eq!(rect(&rt, "chat")[1], under, "clear of the stage's own line");
+        assert_eq!(rect(&rt, "chat")[1], stage[1], "up to the top");
+        // Over several streams it stays under their own line.
+        let catalog = &mut rt.state.server_mut().streaming.catalog;
+        let mut second = catalog[0].clone();
+        second.id = "s2".into();
+        catalog.push(second);
+        rt.invalidate();
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "chat")[1], rect(&rt, "tiles")[1]);
+        assert_eq!(
+            rect(&rt, "chat")[1],
+            stage[1] + theme::size::PANEL_HEADER,
+            "clear of the stage's own line"
+        );
         pull(&mut rt, 2000.0);
         assert!(rect(&rt, "chat")[3] >= 200.0 && !rt.state.chat_options.hidden);
         // A double-click gives it its usual height back.
@@ -11119,7 +13184,7 @@ mod tests {
         settle(&mut rt);
         assert!(rt.find("chat-toast").is_some() && rt.find("chat-peek").is_none());
 
-        // Statistics has no channels and no chat either. Open Chat goes back to them.
+        // Statistics has no channels and no chat either. Pressed, the notice goes back to them.
         let mut rt = runtime(chat_hidden_message, (1180.0, 790.0));
         let root = temp_settings(&mut rt, "chat-toast-open");
         settle(&mut rt);
@@ -11129,7 +13194,7 @@ mod tests {
         rt.invalidate();
         settle(&mut rt);
         assert!(rt.find("chat-toast").is_some() && rt.find("chat-peek").is_none());
-        click(&mut rt, "chat-toast-open");
+        click(&mut rt, "chat-toast");
         assert_eq!(rt.state.tab, crate::Tab::Home);
         assert!(!rt.state.chat_options.hidden && rt.find("chat").is_some());
         assert!(rt.find("chat-toast").is_none());
@@ -11251,6 +13316,70 @@ mod tests {
         assert_eq!(rt.state.saved.as_ref(), Some(&current));
         assert!(rt.state.settings_sync_sent.is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Nothing syncs until it is answered, so it is asked wherever you are.
+    #[test]
+    fn a_card_asks_which_settings_to_keep_until_it_is_answered() {
+        use crate::settings_sync::Effect;
+        let mut rt = runtime(settings_sync_notice, crate::MIN_SIZE);
+        let root = temp_settings(&mut rt, "sync-notice");
+        settle(&mut rt);
+        assert!(says(&rt, "Your account has 4 servers, this computer 3."));
+        deliver(
+            &mut rt,
+            crate::Message::OpenSettings(SettingsPage::Shortcuts),
+        );
+        settle(&mut rt);
+        assert!(rt.find("notice-sync").is_some());
+        // The Account page asks it itself.
+        deliver(&mut rt, crate::Message::OpenSettings(SettingsPage::Account));
+        settle(&mut rt);
+        assert!(rt.find("notice-sync").is_none());
+        assert!(rt.find("settings-sync-choice").is_some());
+        deliver(&mut rt, crate::Message::CloseSettings);
+        settle(&mut rt);
+        click(&mut rt, "settings-sync-computer");
+        settle(&mut rt);
+        assert!(rt.find("notice-sync").is_none());
+        assert_eq!(rt.state.nickname, "Jan");
+        let sent = rt.state.settings_sync_sent.as_slice();
+        assert!(matches!(sent, [Effect::Save { base: 6, .. }]), "{sent:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Together they would hide most of a small window.
+    #[test]
+    fn the_card_about_your_settings_waits_until_the_one_about_usage_data_is_answered() {
+        let mut rt = runtime(settings_sync_notice_data, crate::MIN_SIZE);
+        let root = temp_settings(&mut rt, "sync-notice-data");
+        settle(&mut rt);
+        assert!(rt.find("notice-sync").is_none());
+        click(&mut rt, "notice-data-ok");
+        settle(&mut rt);
+        assert!(rt.find("notice-data").is_none());
+        click(&mut rt, "settings-sync-account");
+        settle(&mut rt);
+        assert_eq!(rt.state.nickname, "Sam");
+        assert!(rt.find("notice-sync").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn setup_asks_which_settings_to_keep_on_the_account_step() {
+        for size in [crate::MIN_SIZE, (900.0, 790.0)] {
+            let mut rt = runtime(setup_account_choose, size);
+            let root = temp_settings(&mut rt, "sync-setup");
+            settle(&mut rt);
+            assert!(rt.find("notice-sync").is_none());
+            assert!(rt.find("setup-signed-in").is_some());
+            click(&mut rt, "settings-sync-account");
+            settle(&mut rt);
+            assert_eq!(rt.state.nickname, "Sam");
+            assert!(rt.find("settings-sync-choice").is_none());
+            assert_eq!(rt.state.onboarding, Some(onboarding::Step::Account));
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]
@@ -11687,11 +13816,11 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_mouse_button_pressed_anywhere_becomes_the_push_to_talk_key_being_recorded() {
+    fn a_mouse_button_pressed_anywhere_becomes_the_shortcut_being_recorded() {
         use crate::shortcuts::Binding;
         use rune::PointerButton;
         fn setup_ptt(s: &mut App) {
-            setup_shortcuts(s);
+            devices(s);
             s.transmission.mode = crate::transmission::Mode::PushToTalk;
             let _ = s.update(crate::Message::RecordShortcut(Binding::PushToTalk));
             s.sync_fields();
@@ -11709,12 +13838,12 @@ mod tests {
                 assert_eq!(rt.state.keybind_draft.push_to_talk, "Mouse4");
             }
         }
-        // Mute is a shortcut of the system's, which has no mouse buttons.
         let mut rt = runtime(settings_shortcuts_recording, (1100.0, 900.0));
         settle(&mut rt);
         rt.button_down(500.0, 400.0, PointerButton::Back);
         settle(&mut rt);
-        assert!(rt.state.key_capture.is_some());
+        assert!(rt.state.key_capture.is_none());
+        assert_eq!(rt.state.keybind_draft.toggle_deafen, "Mouse4");
     }
 
     #[test]
@@ -11897,7 +14026,10 @@ mod tests {
             ("the back button", |rt| click(rt, "back")),
             ("another tab", |rt| click(rt, "monster-tab-flavours")),
             ("Settings", |rt| {
-                deliver(rt, crate::Message::OpenSettings(crate::SettingsPage::Audio));
+                deliver(
+                    rt,
+                    crate::Message::OpenSettings(crate::SettingsPage::Microphone),
+                );
             }),
             ("the window put away", |rt| {
                 rt.state.ui.unseen = true;
@@ -12046,6 +14178,19 @@ mod tests {
         let (index, _) = flavour_by_id("viking-berry").unwrap();
         assert_eq!(rt.state.monster.section, Section::Flavour(index));
         assert_eq!(rt.state.ui.monster.lit, None);
+    }
+
+    #[test]
+    fn the_days_of_the_year_are_named_as_people_say_them() {
+        let mut rt = runtime(monster_usual, (1400.0, 1500.0));
+        settle(&mut rt);
+        let tips: Vec<String> = rt.elements().into_iter().filter_map(|e| e.help).collect();
+        let some = |with: &str| tips.iter().any(|tip| tip.starts_with(with));
+        assert!(some("Today: ") && some("Yesterday: "));
+        assert!(!tips.iter().any(|tip| tip.contains(", Today")));
+        assert!(tips.iter().any(|tip| tip.ends_with(" on Sundays")));
+        // Every older day has its weekday.
+        assert!(some("Mon, ") && some("Sun, "));
     }
 
     #[test]
@@ -12271,6 +14416,128 @@ mod tests {
         assert_eq!(rt.state.monster.section, crate::monster::Section::Flavours);
     }
 
+    /// In a small window the figures would fill the page before there is anything to do on it.
+    #[test]
+    fn with_little_room_adding_a_can_comes_before_the_figures() {
+        let tops = |size| {
+            let mut rt = runtime(monster_usual, size);
+            settle(&mut rt);
+            ["monster-add", "monster-figures"].map(|key| rect(&rt, key)[1])
+        };
+        let [add, figures] = tops(crate::MIN_SIZE);
+        assert!(add < figures && add < crate::MIN_SIZE.1);
+        let [add, figures] = tops((1400.0, 1500.0));
+        assert!(figures < add);
+    }
+
+    #[test]
+    fn an_empty_collection_has_no_figures_until_the_first_can() {
+        for size in [crate::MIN_SIZE, (1400.0, 900.0)] {
+            let mut rt = runtime(monster_empty, size);
+            settle(&mut rt);
+            assert!(rt.find("monster-figures").is_none());
+            assert!(rt.find("monster-add").is_some());
+            deliver(&mut rt, crate::Message::MonsterAdd(0));
+            settle(&mut rt);
+            assert!(rt.state.monster.reveal.is_some());
+            // They are there before the card is out, which stays where it is as they count it.
+            assert!(rt.find("monster-figures").is_some());
+            assert!(says(&rt, "None yet"));
+            let stage = rect(&rt, "monster-stage")[1];
+            for _ in 0..10 {
+                deliver(&mut rt, crate::Message::MonsterRevealTick);
+            }
+            settle(&mut rt);
+            assert!(rt.state.monster.reveal.is_none());
+            assert!(!says(&rt, "None yet"));
+            assert_eq!(rect(&rt, "monster-stage")[1], stage, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn what_went_wrong_beside_add_a_can_stays_inside_its_panel() {
+        for scene in [monster_unreachable as fn(&mut App), monster_import_failed] {
+            for size in [crate::MIN_SIZE, (1000.0, 790.0), (1400.0, 900.0)] {
+                let mut rt = runtime(scene, size);
+                settle(&mut rt);
+                let panel = rect(&rt, "monster-add");
+                let search = rect(&rt, "monster-search");
+                let [x, y, w, h] = rect(&rt, "monster-notice");
+                assert!(x >= panel[0] && x + w <= panel[0] + panel[2], "{size:?}");
+                assert!(w > 100.0 && h > 0.0 && y >= panel[1], "{size:?}");
+                let clear = x + w <= search[0] || y + h <= search[1];
+                assert!(clear, "over the search field at {size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn your_channel_hearing_of_new_cards_is_a_switch_for_accounts() {
+        let mut rt = runtime(monster_caffeine_options, (1100.0, 1500.0));
+        settle(&mut rt);
+        assert!(rt.find("monster-announce-cards").is_none(), "no account");
+        let mut rt = runtime(monster_caffeine_options_signed_in, (1100.0, 1500.0));
+        let root = temp_settings(&mut rt, "announce-switch");
+        settle(&mut rt);
+        assert!(says(&rt, "Works once you link an identity"));
+        click(&mut rt, "monster-announce-cards");
+        settle(&mut rt);
+        assert!(!rt.state.announce_cards);
+        assert!(!rt.state.saved.as_ref().unwrap().announce_cards);
+        click(&mut rt, "monster-announce-cards");
+        settle(&mut rt);
+        assert!(rt.state.announce_cards);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_linked_identity_is_unlinked_from_its_row() {
+        use crate::monster::Effect;
+        let mut rt = runtime(account_identities, (1100.0, 900.0));
+        settle(&mut rt);
+        click(&mut rt, "monster-unlink-identity-0");
+        assert_eq!(rt.state.monster.sent, [Effect::Unlink(SCENE_UID.into())]);
+        assert!(says(&rt, "Unlinking…"));
+        assert!(!says(&rt, "Linking…"), "the others only wait");
+        // One at a time.
+        click(&mut rt, "monster-link-identity-1");
+        assert_eq!(rt.state.monster.sent.len(), 1);
+        let answer = crate::monster::Answer::Linked(SCENE_UID.into(), Ok(scene_me()));
+        deliver(&mut rt, crate::Message::MonsterAnswer(answer));
+        settle(&mut rt);
+        assert!(rt.find("monster-link-identity-0").is_some());
+    }
+
+    /// A row says what it is about, and its button only what pressing it does.
+    #[test]
+    fn the_account_page_says_each_thing_once() {
+        let mut rt = runtime(account_signed_in, (1100.0, 1500.0));
+        settle(&mut rt);
+        let shown: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for once in [
+            "Username",
+            "Linked identities",
+            "Delete account",
+            "What is sent",
+            "Delete usage data",
+        ] {
+            let said = |text: &&String| text.to_lowercase().contains(&once.to_lowercase());
+            assert_eq!(shown.iter().filter(said).count(), 1, "{once}");
+        }
+        // Read out on its own, a button says all of it.
+        for (button, label) in [
+            ("account-username", "Change your username"),
+            ("account-identities", "Change your linked identities"),
+            ("account-delete", "Delete your account"),
+            ("recap-delete", "Delete your usage data"),
+        ] {
+            let elements = rt.elements();
+            let is_it = |e: &&rune::ElementInfo| e.key.as_deref() == Some(button);
+            let found = elements.iter().find(is_it).and_then(|e| e.label.as_deref());
+            assert_eq!(found, Some(label));
+        }
+    }
+
     #[test]
     fn a_collection_still_on_its_way_is_not_called_empty() {
         for (scene, says_why) in [
@@ -12281,7 +14548,7 @@ mod tests {
             settle(&mut rt);
             assert!(says(&rt, says_why));
             for wrong in [
-                "it starts counting",
+                "None yet",
                 "Your first",
                 "kept here",
                 "No streak",
@@ -12323,6 +14590,32 @@ mod tests {
             assert_eq!(figure(&rt, "figure-total"), Some(format!("{count} cans")));
             assert_eq!(row_from(&rt), before);
             assert!(rt.find("monster-heatmap").is_some());
+        }
+    }
+
+    /// What the cans add up to takes one line or two, by their number and the window's width.
+    #[test]
+    fn how_many_cans_there_are_moves_nothing_under_the_figures() {
+        let mut all = sample_cans(3, 5);
+        all.extend(all.clone());
+        for width in [820.0, 1000.0, 1180.0, 1400.0] {
+            let tops: Vec<_> = [1, 154, 155, 400]
+                .into_iter()
+                .map(|count| {
+                    let mut rt = runtime(monster_usual, (width, 1000.0));
+                    rt.state.monster.cans = all[..count].to_vec();
+                    rt.invalidate();
+                    settle(&mut rt);
+                    let shown = format!("{count} {}", if count == 1 { "can" } else { "cans" });
+                    let labels = rt.elements();
+                    assert!(labels.iter().any(|e| e.label.as_ref() == Some(&shown)));
+                    let words = rect(&rt, "figure-comparison");
+                    let top = rect(&rt, "monster-top")[1];
+                    assert!(words[1] + words[3] < top, "{count} cans at {width}");
+                    top.round()
+                })
+                .collect();
+            assert!(tops.iter().all(|top| *top == tops[0]), "{width}: {tops:?}");
         }
     }
 
@@ -12379,16 +14672,22 @@ mod tests {
 
     #[test]
     fn a_server_that_keeps_trying_says_so_and_can_be_tried_now() {
-        for scene in [home_connecting_waiting, servers_connecting_waiting] {
+        for (scene, button) in [
+            (home_connecting_waiting as fn(&mut App), "try-now-1"),
+            (servers_connecting_waiting, "reconnect-now"),
+        ] {
             let rt = runtime(scene, (900.0, 790.0));
             assert!(says(&rt, "trying again in "));
-            assert!(rt.find("reconnect-now").is_some());
+            assert!(rt.find(button).is_some());
         }
         // Connecting by hand, there is nothing to wait for.
-        for scene in [home_connecting, servers_connecting] {
+        for (scene, button) in [
+            (home_connecting as fn(&mut App), "try-now-1"),
+            (servers_connecting, "reconnect-now"),
+        ] {
             let rt = runtime(scene, (900.0, 790.0));
             assert!(!says(&rt, "trying again"));
-            assert!(rt.find("reconnect-now").is_none());
+            assert!(rt.find(button).is_none());
         }
     }
 
@@ -12417,6 +14716,47 @@ mod tests {
         for c in text.chars() {
             key(rt, rune::Key::Text(c.to_string()), false);
         }
+    }
+
+    /// The scroll viewport of what the chat shows.
+    fn chat_view(rt: &Runtime<App>) -> String {
+        super::super::chat_view(&rt.state)
+    }
+
+    /// Each step of signing in is ready to type into as it comes up, in Settings and in setup.
+    #[test]
+    fn a_sign_in_step_has_the_cursor_in_its_field() {
+        let send_code = |rt: &mut Runtime<App>| {
+            let to = "sam@example.com".to_owned();
+            let press = crate::monster::Action::SendCode(to.clone());
+            let _ = rt.state.update(crate::Message::Monster(press));
+            let sent = crate::monster::Answer::LoginStarted(to, Ok(()));
+            let _ = rt.state.update(crate::Message::MonsterAnswer(sent));
+            rt.invalidate();
+            settle(rt);
+        };
+        let mut rt = runtime(account_sign_in_email, (1180.0, 790.0));
+        rt.state.ui.monster_email.replace_text("");
+        rt.state.ui.monster_login_code.replace_text("");
+        let _ = rt.state.update(crate::Message::CloseSettings);
+        rt.invalidate();
+        settle(&mut rt);
+        let account = crate::SettingsPage::Account;
+        let _ = rt.state.update(crate::Message::OpenSettings(account));
+        rt.invalidate();
+        settle(&mut rt);
+        typed(&mut rt, "sam@example.com");
+        assert_eq!(rt.state.ui.monster_email.text, "sam@example.com");
+        send_code(&mut rt);
+        typed(&mut rt, "123456");
+        assert_eq!(rt.state.ui.monster_login_code.text, "123456");
+        assert_eq!(rt.state.ui.settings_search.text, "");
+
+        let mut rt = runtime(setup_account, (1180.0, 790.0));
+        rt.state.ui.monster_login_code.replace_text("");
+        send_code(&mut rt);
+        typed(&mut rt, "123456");
+        assert_eq!(rt.state.ui.monster_login_code.text, "123456");
     }
 
     #[test]
@@ -12458,7 +14798,7 @@ mod tests {
             if layout == chat::Layout::Tabs {
                 assert_eq!(rt.state.server().chat.target, mara());
             }
-            let [_, top, _, height] = rect(&rt, "chat-scroll");
+            let [_, top, _, height] = rect(&rt, &chat_view(&rt));
             let ([_, y, _, h], _) = rt.presented(&line).expect("the line is drawn");
             assert!(
                 y >= top && y + h <= top + height,
@@ -12474,8 +14814,10 @@ mod tests {
         let mut rt = runtime(chat_earlier, (1400.0, 900.0));
         rt.state.ui.chat_reveal = None;
         settle(&mut rt);
-        assert_eq!(rt.scroll_at_bottom("chat-scroll"), Some(true));
-        rt.update(|_, tx| tx.scroll_to_instant("chat-scroll", 0.0, 400.0));
+        let view = chat_view(&rt);
+        assert_eq!(rt.scroll_at_bottom(&view), Some(true));
+        let back = view.clone();
+        rt.update(move |_, tx| tx.scroll_to_instant(back, 0.0, 400.0));
         settle(&mut rt);
         assert!(rt.state.ui.chat_back);
         assert!(rt.find("chat-fresh").is_none(), "nothing new yet");
@@ -12486,17 +14828,13 @@ mod tests {
             deliver(&mut rt, crate::Message::Backend(id, event));
             settle(&mut rt);
         }
-        assert_eq!(
-            rt.scroll_at_bottom("chat-scroll"),
-            Some(false),
-            "left alone"
-        );
+        assert_eq!(rt.scroll_at_bottom(&view), Some(false), "left alone");
         assert!(rt.find("chat-fresh").is_some());
 
         click(&mut rt, "chat-fresh");
         settle(&mut rt);
         settle(&mut rt);
-        assert_eq!(rt.scroll_at_bottom("chat-scroll"), Some(true));
+        assert_eq!(rt.scroll_at_bottom(&view), Some(true));
         assert!(rt.find("chat-fresh").is_none());
         assert!(!rt.state.ui.chat_back);
     }
@@ -12523,8 +14861,41 @@ mod tests {
         assert!(!rt.state.server().chat.searching);
         assert_eq!(rt.state.server().chat.query, "");
         assert!(rt.find("chat-bar").is_some());
-        assert_eq!(rt.scroll_at_bottom("chat-scroll"), Some(true));
+        assert_eq!(rt.scroll_at_bottom(&chat_view(&rt)), Some(true));
         assert!(!rt.state.ui.chat_back);
+    }
+
+    #[test]
+    fn another_conversation_opens_at_its_newest_line() {
+        let mut rt = runtime(chat_tabs, (1400.0, 900.0));
+        for n in 0..80 {
+            let line = format!("pull {n}");
+            for (scope, place) in [(chat::Scope::Channel, "Lobby"), (mara(), "Mara")] {
+                say(&mut rt.state, scope, false, "Mara", place, &line, "21:00");
+            }
+        }
+        rt.invalidate();
+        settle(&mut rt);
+        let lobby = chat_view(&rt);
+        let back = lobby.clone();
+        rt.update(move |_, tx| tx.scroll_to_instant(back, 0.0, 400.0));
+        settle(&mut rt);
+        assert!(rt.state.ui.chat_back);
+        // What Mara wrote meanwhile is read as soon as her tab is opened.
+        rt.state.server_mut().chat.mark_unread(&mara());
+        rt.invalidate();
+        settle(&mut rt);
+        click(&mut rt, &super::super::chat::tab_key(&mara()));
+        settle(&mut rt);
+        let hers = chat_view(&rt);
+        assert_ne!(hers, lobby);
+        assert_eq!(rt.scroll_at_bottom(&hers), Some(true));
+        assert!(!rt.state.ui.chat_back);
+        assert_eq!(rt.state.server().chat.unread(&mara()), 0);
+        // And the channel starts at its newest line again too.
+        click(&mut rt, &super::super::chat::tab_key(&chat::Scope::Channel));
+        settle(&mut rt);
+        assert_eq!(rt.scroll_at_bottom(&lobby), Some(true));
     }
 
     #[test]
@@ -12535,7 +14906,8 @@ mod tests {
         deliver(&mut rt, crate::Message::Chat(chat::Action::Show(id)));
         rt.state.ui.chat_reveal = None;
         settle(&mut rt);
-        rt.update(|_, tx| tx.scroll_to_instant("chat-scroll", 0.0, 0.0));
+        let view = chat_view(&rt);
+        rt.update(move |_, tx| tx.scroll_to_instant(view, 0.0, 0.0));
         settle(&mut rt);
         let shown = rt.state.server().chat.shown(chat::Layout::Tabs);
         let earlier = rt.state.server().chat.earlier;
@@ -12585,6 +14957,18 @@ mod tests {
         settle(&mut rt);
         assert!(!rt.state.server().log.searching);
         assert!(!rt.state.server().log.filtering());
+    }
+
+    /// What a line shows is what finds it, from the name into what they did.
+    #[test]
+    fn the_log_finds_the_words_a_line_shows() {
+        let mut rt = runtime(server_log, (900.0, 790.0));
+        settle(&mut rt);
+        click(&mut rt, "log-search-open");
+        typed(&mut rt, "mara conn");
+        settle(&mut rt);
+        assert!(says(&rt, "Mara connected"));
+        assert!(!says(&rt, "Theo connected") && !says(&rt, "Mara lost connection"));
     }
 
     #[test]
@@ -13241,6 +15625,458 @@ mod tests {
         assert!(rt.find("stream-always").is_some());
     }
 
+    /// Everything that stands in a stream's box, whatever its key.
+    fn in_box(rt: &Runtime<App>, id: &str) -> Vec<rune::runtime::ElementInfo> {
+        let elements = rt.elements();
+        let tile = format!("tile-{id}");
+        let tile = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&tile) && !e.exiting)
+            .unwrap_or_else(|| panic!("no box for {id}"));
+        let within = format!("{}/", tile.path);
+        let inside = |e: &&rune::runtime::ElementInfo| !e.exiting && e.path.starts_with(&within);
+        elements.iter().filter(inside).cloned().collect()
+    }
+
+    /// The words that stand in a stream's box.
+    fn words_in(rt: &Runtime<App>, id: &str) -> Vec<String> {
+        let inside = in_box(rt, id).into_iter();
+        inside.filter_map(|e| e.text).collect()
+    }
+
+    /// Where an element of a stream's box is.
+    fn place_in(rt: &Runtime<App>, id: &str, key: &str) -> [f32; 4] {
+        let mut inside = in_box(rt, id).into_iter();
+        inside
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no {key} in the box of {id}"))
+            .target
+    }
+
+    /// Whether the open chat leaves this place free.
+    fn clear_of_the_chat(rt: &Runtime<App>, [x, y, width, height]: [f32; 4]) -> bool {
+        let [left, top, _, _] = rect(rt, "chat");
+        x + width <= left || y + height <= top
+    }
+
+    /// Windows from the smallest to a large screen.
+    const WINDOWS: [(f32, f32); 5] = [
+        crate::MIN_SIZE,
+        (900.0, 640.0),
+        (1180.0, 790.0),
+        (1400.0, 900.0),
+        (1920.0, 1080.0),
+    ];
+
+    #[test]
+    fn the_menu_for_all_streams_stays_open_before_you_watch_any() {
+        let mut rt = runtime(streams_live, (1180.0, 790.0));
+        settle(&mut rt);
+        click(&mut rt, "more-streams");
+        pass(&mut rt, std::time::Duration::ZERO);
+        assert_eq!(
+            rt.state.ui.stream_menu,
+            Some(super::super::StreamMenu::Stage)
+        );
+        assert!(rt.find("refresh-streams").is_some());
+        click(&mut rt, "hide-unjoined");
+        assert!(rt.state.stream_view.hide_unjoined);
+        // Its button went with the streams, so it can't stay behind.
+        rt.state.ui.stream_menu = Some(super::super::StreamMenu::Stage);
+        pass(&mut rt, std::time::Duration::ZERO);
+        assert_eq!(rt.state.ui.stream_menu, None);
+    }
+
+    /// A stream on its own has the pane before you watch it as after, and nothing on the stage
+    /// moves for Watch: not its box, nor the chat's button on the corner.
+    #[test]
+    fn watching_the_only_stream_moves_nothing() {
+        use crate::streaming::{Event, Phase};
+        for size in WINDOWS {
+            let mut rt = runtime(connected, size);
+            settle(&mut rt);
+            assert!(rt.find("stage-header").is_none(), "at {size:?}");
+            let places = |rt: &Runtime<App>| ["tile-s1", "chat-corner"].map(|key| rect(rt, key));
+            let before = places(&rt);
+            assert_eq!(before[0], rect(&rt, "main-pane"), "at {size:?}");
+            let streaming = &mut rt.state.server_mut().streaming;
+            let stream = streaming.catalog[0].clone();
+            let generation = streaming.surfaces.get(0).begin();
+            for phase in [Phase::Requesting, Phase::Negotiating] {
+                rt.state.server_mut().streaming.update(Event::State {
+                    generation,
+                    slot: 0,
+                    stream: stream.clone(),
+                    phase,
+                    detail: String::new(),
+                });
+                rt.invalidate();
+                settle(&mut rt);
+                assert!(rt.find("solo-bar").is_some(), "Stop is at hand");
+                assert_eq!(places(&rt), before, "{phase:?} at {size:?}");
+                assert_eq!(drawn(&rt, "tile-s1").1, 1, "one box all along");
+            }
+        }
+    }
+
+    /// Whatever the channel is called, and with your own share on the line as well, the tools
+    /// over the streams stay on the stage and nothing runs into them.
+    #[test]
+    fn a_long_channel_name_pushes_none_of_the_stages_tools_away() {
+        for size in WINDOWS {
+            for name in [
+                "Lobby",
+                "Einsatzleitung Altis, Funkkreis 4 (bitte nur mit Headset)",
+            ] {
+                let mut rt = runtime(sharing_watching, size);
+                let state = &mut rt.state.server_mut().state;
+                let current = state.current.as_mut().expect("the demo joins the lobby");
+                current.name = name.into();
+                rt.invalidate();
+                settle(&mut rt);
+                let right = |[x, _, width, _]: [f32; 4]| x + width;
+                let end = right(rect(&rt, "stage-header")) - 12.0;
+                let at = format!("{name} at {size:?}");
+                assert_eq!(right(rect(&rt, "chat-button")), end, "{at}");
+                let line = rt.elements().into_iter();
+                let line: Vec<_> = line.filter(|e| e.path.contains("/stage-header/")).collect();
+                let live = line
+                    .iter()
+                    .find(|e| e.text.as_deref() == Some("You're live"));
+                let live = live.expect("you share");
+                assert!(right(live.target) <= rect(&rt, "streams-tools")[0], "{at}");
+                let title = line.iter().find(|e| e.text.as_deref() == Some(name));
+                let cut = title.expect("the channel's name").text_cut;
+                assert_eq!(cut, name != "Lobby" && size.0 < 1000.0, "{at}");
+                put_away(rt);
+            }
+        }
+    }
+
+    #[test]
+    fn the_only_stream_offers_what_the_stages_menu_would_on_a_right_click() {
+        let mut rt = runtime(connected, (1180.0, 790.0));
+        settle(&mut rt);
+        assert!(rt.find("more-streams").is_none());
+        right_click(&mut rt, "stream-name");
+        for entry in [
+            "stream-watch",
+            "stream-always",
+            "hide-unjoined",
+            "refresh-streams",
+        ] {
+            assert!(rt.find(entry).is_some(), "{entry}");
+        }
+        // Beside others the stage's own menu has it.
+        let mut rt = runtime(streams_live, (1180.0, 790.0));
+        settle(&mut rt);
+        right_click(&mut rt, "tile-s1");
+        assert!(rt.find("stream-watch").is_some());
+        assert!(rt.find("refresh-streams").is_none());
+    }
+
+    /// The press on the chat's button is not one on the stream it floats over.
+    #[test]
+    fn the_chats_button_over_the_only_stream_opens_the_chat_and_not_the_stream() {
+        let mut rt = runtime(connected, (1180.0, 790.0));
+        let root = temp_settings(&mut rt, "chat-over-offer");
+        settle(&mut rt);
+        let (sender, mut commands) = tokio::sync::mpsc::channel(8);
+        rt.state.server_mut().session = Some(sender);
+        click(&mut rt, "chat-button");
+        assert!(rt.find("chat").is_some());
+        while let Ok(command) = commands.try_recv() {
+            assert!(!matches!(command, crate::client::Command::WatchStream(_)));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// With the chat open, whose stream it is and the way in stand in what the chat leaves, on
+    /// the line the stream's bar will be centred on.
+    #[test]
+    fn the_open_chat_leaves_the_only_streams_watch_button_free() {
+        let middle = |r: [f32; 4]| r[0] + r[2] / 2.0;
+        for size in WINDOWS {
+            let mut rt = runtime(stream_live_chat, size);
+            settle(&mut rt);
+            for key in ["stream-name", "watch-s1"] {
+                let place = rect(&rt, key);
+                assert!(
+                    clear_of_the_chat(&rt, place),
+                    "{key} at {size:?}: {place:?}"
+                );
+            }
+            let offer = middle(rect(&rt, "watch-s1"));
+            let mut rt = runtime(watching_asked, size);
+            settle(&mut rt);
+            let bar = middle(rect(&rt, "solo-bar"));
+            assert!((offer - bar).abs() < 1.0, "{offer} and {bar} at {size:?}");
+        }
+        // Where there is room for both, it stays in the middle of the pane.
+        let mut rt = runtime(stream_live_chat, (2560.0, 1392.0));
+        settle(&mut rt);
+        let (offer, pane) = (rect(&rt, "watch-s1"), rect(&rt, "main-pane"));
+        assert!((middle(offer) - middle(pane)).abs() < 1.0);
+    }
+
+    /// Whatever the size of the window, the buttons over a large stream can be reached beside
+    /// the open chat, as tall as it goes.
+    #[test]
+    fn the_open_chat_covers_nothing_of_a_large_streams_bar() {
+        use crate::streaming::Strip;
+        for size in WINDOWS {
+            let mut rt = runtime(multiview_fold_chat, size);
+            for strip in [Strip::Beside, Strip::Below] {
+                rt.state.server_mut().streaming.strip = strip;
+                rt.invalidate();
+                settle(&mut rt);
+                let large = rect(&rt, "tile-s2");
+                let bar = place_in(&rt, "s2", "tile-bar");
+                assert!(
+                    clear_of_the_chat(&rt, bar),
+                    "{strip:?} at {size:?}: {bar:?}"
+                );
+                assert!(bar[0] >= large[0], "{strip:?} at {size:?}: {bar:?}");
+                for key in ["stream-name", "more", "fullscreen", "stop-watching"] {
+                    let [x, _, width, _] = place_in(&rt, "s2", key);
+                    assert!(
+                        x >= bar[0] && x + width <= bar[0] + bar[2],
+                        "{key}, {strip:?} at {size:?}"
+                    );
+                }
+            }
+        }
+        // So can those over a box in the grid, as long as the chat leaves enough of it.
+        let mut rt = runtime(multiview_grid_chat, (1180.0, 790.0));
+        settle(&mut rt);
+        let bar = place_in(&rt, "s1", "tile-bar");
+        assert!(clear_of_the_chat(&rt, bar), "{bar:?}");
+    }
+
+    /// What a stream is waiting for stands in its box, once, and whose it is on its bar, clear
+    /// of the buttons.
+    #[test]
+    fn a_stream_still_connecting_says_its_state_once_and_keeps_its_name() {
+        for size in WINDOWS {
+            let mut rt = runtime(watching_toolbar, size);
+            settle(&mut rt);
+            for (id, name, state) in [
+                ("s2", "Ines", "Connecting video"),
+                ("s3", "Theo", "Waiting to be let in"),
+            ] {
+                let words = words_in(&rt, id);
+                let said = |what: &str| words.iter().filter(|line| line.contains(what)).count();
+                assert_eq!(said(state), 1, "{id} at {size:?}: {words:?}");
+                assert_eq!(said(name), 1, "{id} at {size:?}: {words:?}");
+                let inside = in_box(&rt, id);
+                let shown = inside.iter().find(|e| e.text.as_deref() == Some(name));
+                let shown = shown.expect("the name stands on the bar");
+                assert!(!shown.text_cut, "{id} at {size:?}");
+                let sound = place_in(&rt, id, "stream-sound");
+                assert!(shown.target[0] + shown.target[2] <= sound[0], "{id}");
+            }
+        }
+        // One that broke off and is tried again, on its own as well as large among others.
+        for (build, id, name) in [
+            (watching_reconnecting as fn(&mut App), "s1", "Mara"),
+            (multiview_reconnecting, "s2", "Ines"),
+        ] {
+            let mut rt = runtime(build, (1180.0, 790.0));
+            settle(&mut rt);
+            let words = words_in(&rt, id);
+            for one in [name, "Reconnecting"] {
+                let said = words.iter().filter(|line| *line == one).count();
+                assert_eq!(said, 1, "{one}: {words:?}");
+            }
+        }
+    }
+
+    /// However many streams there are, and whatever they are called, what one says before you
+    /// watch it stands inside its box.
+    #[test]
+    fn an_offer_never_reaches_over_its_box() {
+        fn long_names(s: &mut App) {
+            streams_crowded(s);
+            for stream in &mut s.server_mut().streaming.catalog {
+                stream.name = "The second monitor on the left with everything on it".into();
+            }
+        }
+        fn long_nickname(s: &mut App) {
+            watching(s);
+            joins_you(s, 4, "Ines, thirty letters at most..");
+            s.server_mut().streaming.strip = crate::streaming::Strip::Beside;
+        }
+        let scenes: [fn(&mut App); 7] = [
+            watching,
+            streams_live,
+            streams_crowded,
+            long_names,
+            long_nickname,
+            watching_crowded,
+            stream_live_chat,
+        ];
+        for (scene, build) in scenes.into_iter().enumerate() {
+            for size in WINDOWS {
+                let mut rt = runtime(build, size);
+                settle(&mut rt);
+                let offers: Vec<String> = rt
+                    .elements()
+                    .into_iter()
+                    .filter_map(|e| Some(e.key?.strip_prefix("watch-")?.to_owned()))
+                    .filter(|id| rt.find(&format!("tile-{id}")).is_some())
+                    .collect();
+                assert!(!offers.is_empty(), "scene {scene} at {size:?}");
+                for id in offers {
+                    let [left, top, wide, tall] = rect(&rt, &format!("tile-{id}"));
+                    for part in in_box(&rt, &id) {
+                        let [x, y, width, height] = part.target;
+                        let inside = x >= left - 0.5
+                            && y >= top - 0.5
+                            && x + width <= left + wide + 0.5
+                            && y + height <= top + tall + 0.5;
+                        assert!(
+                            inside,
+                            "scene {scene} at {size:?}: {:?} of {id} is at {:?} in a box at {:?}",
+                            part.key.or(part.text),
+                            part.target,
+                            [left, top, wide, tall],
+                        );
+                    }
+                }
+                put_away(rt);
+            }
+        }
+    }
+
+    /// Whose stream it is stands over it once. What the stream calls itself follows only where
+    /// that says more.
+    #[test]
+    fn a_stream_goes_by_its_streamer_and_by_its_own_name_only_where_that_adds_something() {
+        for (build, about) in [
+            (connected as fn(&mut App), "2 viewers"),
+            (watching_solo_hover, "270p"),
+        ] {
+            let mut rt = runtime(build, (1180.0, 790.0));
+            for (name, adds) in [
+                ("Mara’s screen", ""),
+                ("Mara's Stream", ""),
+                ("Screen share", ""),
+                ("Mara", ""),
+                ("", ""),
+                ("Mara’s game", "Game · "),
+                ("Mara's camera", "Camera · "),
+                ("Camera", "Camera · "),
+                ("Counter-Strike 2", "Counter-Strike 2 · "),
+                // A name of its own stays as it is written.
+                ("osu!", "osu! · "),
+                ("iRacing", "iRacing · "),
+            ] {
+                let streaming = &mut rt.state.server_mut().streaming;
+                for stream in &mut streaming.catalog {
+                    stream.name = name.into();
+                }
+                for watch in &mut streaming.watching {
+                    watch.stream.name = name.into();
+                }
+                rt.invalidate();
+                settle(&mut rt);
+                let words = words_in(&rt, "s1");
+                let whose = words.iter().filter(|line| line.contains("Mara")).count();
+                assert_eq!(whose, 1, "{name}: {words:?}");
+                let about = format!("{adds}{about}");
+                assert!(
+                    words.iter().any(|line| line.starts_with(&about)),
+                    "{name}: {words:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_or_a_file_that_cant_be_shown_says_so() {
+        use super::super::{Task, execute, open_link};
+        let mut rt = runtime(connected, (1180.0, 790.0));
+        let told = |rt: &Runtime<App>| {
+            let alert = rt.state.alerts.current()?;
+            Some((alert.source, alert.detail.clone()))
+        };
+        rt.update(|s, tx| open_link(s, "https://example.org/notes", tx));
+        settle(&mut rt);
+        assert_eq!(told(&rt), None);
+        rt.update(|s, tx| open_link(s, "steam://run/570", tx));
+        settle(&mut rt);
+        let (source, why) = told(&rt).unwrap();
+        assert_eq!(source, Source::Link);
+        assert!(why.ends_with("not steam: links."), "{why}");
+        let card = rt.state.alerts.current().unwrap().id;
+        rt.state.alerts.dismiss(card);
+        // Downloaded and deleted since.
+        let gone = std::env::temp_dir().join("flexspeak-a-file-nobody-made.pdf");
+        rt.update(|s, tx| execute(s, tx, Task::Reveal(gone)));
+        settle(&mut rt);
+        let (source, why) = told(&rt).unwrap();
+        assert_eq!(source, Source::Folder);
+        assert_eq!(why, "The file isn't there any more.");
+    }
+
+    #[test]
+    fn a_stream_you_cant_watch_says_why() {
+        use crate::streaming;
+        for (build, key, words, why) in [
+            (
+                watching_crowded as fn(&mut App),
+                "watch-extra-0",
+                "5 streams at most",
+                "You can watch 5 streams at once. Stop one first.",
+            ),
+            (
+                stream_live_relayed,
+                "watch-s1",
+                "Can't be played yet",
+                streaming::THROUGH_THE_SERVER,
+            ),
+        ] {
+            let mut rt = runtime(build, (1180.0, 790.0));
+            settle(&mut rt);
+            assert!(says(&rt, words));
+            let button = rt.elements().into_iter();
+            let mut button = button.filter(|e| e.key.as_deref() == Some(key));
+            assert_eq!(button.next().unwrap().help.as_deref(), Some(why));
+        }
+    }
+
+    /// The menu's tick and the switch in the settings are the same way round, under one name.
+    #[test]
+    fn hiding_the_streams_you_dont_watch_is_ticked_while_it_is_on() {
+        let ticked = |rt: &Runtime<App>| {
+            let elements = rt.elements();
+            let entry = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("hide-unjoined") && !e.exiting)
+                .expect("offered");
+            let mark = format!("{}/", entry.path);
+            let mark = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("indicator") && e.path.starts_with(&mark))
+                .expect("it can have a tick");
+            let glyph = format!("{}/", mark.path);
+            let glyph = elements.iter().find(|e| e.path.starts_with(&glyph));
+            glyph.expect("drawn, if only clear").opacity > 0.5
+        };
+        let mut rt = runtime(streams_live_menu, (1180.0, 790.0));
+        settle(&mut rt);
+        assert!(says(&rt, "Hide Streams You Don't Watch"));
+        assert!(!ticked(&rt));
+        let mut rt = runtime(watching_two_hide_unjoined, (1180.0, 790.0));
+        settle(&mut rt);
+        click(&mut rt, "more-streams");
+        assert!(ticked(&rt));
+        let mut rt = runtime(settings_streaming, (1180.0, 790.0));
+        settle(&mut rt);
+        assert!(says(&rt, "Hide streams you don't watch"));
+        assert!(says(&rt, "They wait as buttons under the stage."));
+    }
+
     #[test]
     fn a_large_streams_bar_hugs_what_it_holds() {
         let mut wide = runtime(watching_solo_wide, (2560.0, 1440.0));
@@ -13529,20 +16365,121 @@ mod tests {
     fn settings_opens_over_home_switches_categories_and_closes() {
         let mut rt = runtime(home, (900.0, 790.0));
         press(&mut rt, "Settings");
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Server));
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Servers));
         assert_eq!(rt.state.tab, Tab::Home, "Settings floats over the page");
         assert!(rt.find("settings-window").is_some());
-        press(&mut rt, "nav-Audio");
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Audio));
-        assert!(rt.find("refresh-devices").is_some());
+        press(&mut rt, "nav-Microphone");
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Microphone));
+        assert!(rt.find("input-device-trigger").is_some());
         press(&mut rt, "close-settings");
         assert_eq!(rt.state.settings_page, None);
         // It reopens on the category it was left on, from ⌘, too.
         key(&mut rt, rune::Key::Command(','), true);
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Audio));
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Microphone));
         key(&mut rt, rune::Key::Escape, false);
         assert_eq!(rt.state.settings_page, None);
         assert_eq!(rt.state.tab, Tab::Home);
+    }
+
+    #[test]
+    fn the_device_lists_start_with_the_systems_default_and_say_which_is_in_use() {
+        let mut rt = runtime(settings_audio, (900.0, 790.0));
+        settle(&mut rt);
+        let in_use = "Microphone (Arctis Nova 7)";
+        assert!(says(&rt, "System default") && says(&rt, in_use));
+        click(&mut rt, "input-device-trigger");
+        assert_eq!(rt.state.ui.open, Some("input-device"));
+        let row = |id: &str| format!("input-device-option-{id}");
+        let place = |rt: &Runtime<App>, id: &str| rect(rt, &row(id))[1];
+        let before = ["default", "headset-in", "webcam"].map(|id| place(&rt, id));
+        assert!(before.is_sorted(), "{before:?}");
+        // One more is plugged in and another goes while the list is open: the rest stay put.
+        let mut now = rt.state.devices.clone();
+        now.inputs.remove(1);
+        now.inputs.push(crate::audio::DeviceChoice {
+            id: "usb".into(),
+            name: "Yeti Stereo Microphone".into(),
+        });
+        deliver(&mut rt, crate::Message::DevicesRead(Ok(now)));
+        settle(&mut rt);
+        assert_eq!(
+            ["default", "headset-in"].map(|id| place(&rt, id)),
+            before[..2]
+        );
+        assert!(rt.find(&row("webcam")).is_none());
+        // Chosen, a device is named by the picker alone; unplugged, it says what stands in.
+        click(&mut rt, &row("usb"));
+        assert_eq!(rt.state.input.as_ref().unwrap().id, "usb");
+        assert!(says(&rt, "Yeti Stereo Microphone") && !says(&rt, in_use));
+        rt.state.devices.inputs.pop();
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(says(&rt, "Yeti Stereo Microphone (not connected)"));
+        assert!(says(
+            &rt,
+            "Using Microphone (Arctis Nova 7) until it's back."
+        ));
+        click(&mut rt, "input-device-trigger");
+        click(&mut rt, &row("default"));
+        assert_eq!(rt.state.input, None);
+        assert!(says(&rt, "System default"));
+
+        let mut rt = runtime(settings_audio_no_microphone, (900.0, 790.0));
+        settle(&mut rt);
+        assert!(says(&rt, "No microphone is connected."));
+    }
+
+    #[test]
+    fn the_threshold_shows_your_voice_while_muted_without_building_the_view() {
+        let mut app = App::with_devices(crate::audio::Devices::default(), None);
+        settings_audio_voice(&mut app);
+        app.ui.voice_db = None;
+        app.transmission.voice_threshold_db = -40;
+        // Only your voice wakes the window here.
+        app.next_usage_tick = Instant::now() + Duration::from_secs(3600);
+        app.ui.next_device_read = app.next_usage_tick;
+        let mut rt = Runtime::new(app, counted_view, (1180.0, 790.0), Env::new(true, 1.0));
+        rt.poll = Some(super::super::poll);
+        run(&mut rt, 60, 1.0 / 30.0);
+        let shown = |rt: &Runtime<App>| {
+            let [under, over] = &rt.state.ui.voice_meter;
+            (under.get(), over.get())
+        };
+        let hear = |rt: &mut Runtime<App>, db: f64| {
+            let asked = rt.state.hub.speak_at(db);
+            rt.frame(0.1);
+            asked
+        };
+        assert_eq!(shown(&rt), (0.0, 0.0), "nothing until you say something");
+        VIEWS.set(0);
+        assert!(rt.state.server().muted && hear(&mut rt, -50.0));
+        // Half the way from -60 to the handle at -40.
+        assert_eq!(shown(&rt), (0.5, 0.0));
+        hear(&mut rt, -30.0);
+        assert_eq!(shown(&rt), (1.0, 0.25));
+        hear(&mut rt, -90.0);
+        assert_eq!(shown(&rt), (0.0, 0.0));
+        hear(&mut rt, 0.0);
+        assert_eq!(shown(&rt), (1.0, 1.0));
+        assert_eq!(VIEWS.get(), 0);
+
+        // Off the page, or with nothing running, there is nothing to measure or to draw.
+        let _ = rt
+            .state
+            .update(crate::Message::OpenSettings(SettingsPage::Sound));
+        rt.invalidate();
+        hear(&mut rt, -30.0);
+        assert!(!hear(&mut rt, -30.0));
+        assert_eq!(shown(&rt), (0.0, 0.0));
+        let _ = rt
+            .state
+            .update(crate::Message::OpenSettings(SettingsPage::Microphone));
+        rt.state.sessions.clear();
+        rt.state.active = None;
+        rt.invalidate();
+        hear(&mut rt, -30.0);
+        hear(&mut rt, -30.0);
+        assert_eq!(shown(&rt), (0.0, 0.0));
     }
 
     #[test]
@@ -13570,11 +16507,11 @@ mod tests {
         assert_eq!(rt.state.settings_query, "deaf");
         assert!(rt.find("settings-nav").is_none(), "results take its place");
         assert!(
-            rt.find("found-shortcuts-toggle-deafen").is_some(),
+            rt.find("found-shortcuts-deafen").is_some(),
             "the deafen shortcut matches"
         );
         assert!(
-            rt.find("found-server-nickname").is_none(),
+            rt.find("found-servers-nickname").is_none(),
             "server rows don't"
         );
         // The page stays as it was while results are listed.
@@ -13603,28 +16540,49 @@ mod tests {
         };
         search(&mut rt, "ember");
         assert!(rt.find("found-appearance-ember").is_some());
+        // A category's name finds the category, and in it only what says the word itself.
+        search(&mut rt, "streaming");
+        assert!(rt.find("found-streaming-streaming").is_some());
+        assert!(rt.find("found-streaming-fast-capture").is_none());
+        search(&mut rt, "mic");
+        assert!(rt.find("found-microphone-microphone").is_some());
+        assert!(rt.find("found-microphone-echo-cancellation").is_none());
+        // Where the system asks about nothing else, the microphone's page answers for it.
         search(&mut rt, "permissions");
-        assert!(rt.find("found-permissions-microphone").is_some());
+        assert!(rt.find("found-microphone-microphone").is_some());
         search(&mut rt, "bluetooth");
         assert!(rt.find("no-results").is_some());
         // A saved server is found by what its row holds, and says which category it is in.
         search(&mut rt, "password");
-        assert!(rt.find("found-server-zirkumflex").is_some());
+        assert!(rt.find("found-servers-zirkumflex").is_some());
         search(&mut rt, "auto connect");
-        assert!(rt.find("found-server-zirkumflex").is_some());
+        assert!(rt.find("found-servers-zirkumflex").is_some());
         // The words may be spread over a row and its category.
         search(&mut rt, "audio output");
-        assert!(rt.find("found-audio-output").is_some());
-        assert!(rt.find("found-audio-microphone").is_none());
+        assert!(rt.find("found-sound-output").is_some());
+        assert!(rt.find("found-microphone-microphone").is_none());
         search(&mut rt, "muted");
-        assert!(rt.find("found-audio-when-connecting").is_some());
+        assert!(rt.find("found-microphone-when-connecting").is_some());
         assert_eq!(
-            rt.find("found-audio-tell-me-when-i-talk-while-muted")
+            rt.find("found-microphone-tell-me-when-i-talk-while-muted")
                 .is_some(),
             crate::audio_processing::AVAILABLE
         );
-        search(&mut rt, "notification");
-        assert!(rt.find("found-chat-tell-me-who-wrote-to-me").is_some());
+        for word in ["notification", "notifications"] {
+            search(&mut rt, word);
+            assert!(rt.find("found-chat-notify-me-in-the-background").is_some());
+        }
+        // The names TeamSpeak has for things, and what is chosen elsewhere.
+        for (word, found) in [
+            ("sensitivity", "found-microphone-transmission"),
+            ("headset", "found-sound-output"),
+            ("bitrate", "found-streaming-stream-quality"),
+            ("autoconnect", "found-servers-zirkumflex"),
+            ("push-to-talk", "found-shortcuts-push-to-talk"),
+        ] {
+            search(&mut rt, word);
+            assert!(rt.find(found).is_some(), "{word}");
+        }
         search(&mut rt, "mouse button");
         assert_eq!(
             rt.find("found-shortcuts-push-to-talk").is_some(),
@@ -13635,7 +16593,7 @@ mod tests {
         assert!(rt.find("found-chat-keep-chat-history").is_some());
         assert!(
             rt.find("found-updates-what-s-new").is_none()
-                && rt.find("found-error-log-error-log").is_none()
+                && rt.find("found-diagnostics-error-log").is_none()
         );
     }
 
@@ -13653,11 +16611,11 @@ mod tests {
         }
         // The best title leads: the microphone itself before what only mentions it.
         key(&mut rt, rune::Key::Text("mic".into()), false);
-        assert!(rt.find("found-audio-microphone").is_some());
+        assert!(rt.find("found-microphone-microphone").is_some());
         key(&mut rt, rune::Key::Enter, false);
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Audio));
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Microphone));
         assert_eq!(rt.state.settings_query, "");
-        assert_eq!(target(&rt).as_deref(), Some("row-audio-microphone"));
+        assert_eq!(target(&rt).as_deref(), Some("row-microphone-microphone"));
         // A row far down its page is brought into view.
         key(&mut rt, rune::Key::Text("echo".into()), false);
         key(&mut rt, rune::Key::Enter, false);
@@ -13668,7 +16626,7 @@ mod tests {
         );
         assert!(shown(
             &rt,
-            "settings-body-Audio",
+            "settings-body-Microphone",
             "row-processing-echo-cancellation"
         ));
         // The mark goes when its own timer says so, not an earlier jump's.
@@ -13697,10 +16655,10 @@ mod tests {
         key(&mut rt, rune::Key::Text("whisper to".into()), false);
         click(&mut rt, "result-0");
         settle(&mut rt);
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Sounds));
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Sound));
         let key_of = target(&rt).unwrap();
         assert_eq!(key_of, "row-sound-events-someone-is-whispering-to-you");
-        assert!(shown(&rt, "settings-body-Sounds", &key_of));
+        assert!(shown(&rt, "settings-body-Sound", &key_of));
     }
 
     #[test]
@@ -13709,7 +16667,7 @@ mod tests {
         assert!(rt.find("server-editor-dialog").is_some());
         key(&mut rt, rune::Key::Escape, false);
         assert!(rt.state.server_editor.is_none());
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Server));
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Servers));
         press(&mut rt, "edit-server-2");
         assert_eq!(rt.state.server_editor.as_ref().unwrap().index, Some(2));
     }
@@ -13720,13 +16678,6 @@ mod tests {
         assert!(rt.find("server-2").is_some());
         // The card fades in before it takes presses.
         run(&mut rt, 30, 1.0 / 60.0);
-        // The + opens Settings on the server list with a new server.
-        press(&mut rt, "add-server");
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Server));
-        assert_eq!(rt.state.server_editor.as_ref().unwrap().index, None);
-        // Settings opened only for the dialog, so it closes with it.
-        key(&mut rt, rune::Key::Escape, false);
-        assert_eq!(rt.state.settings_page, None);
         press(&mut rt, "connect-1");
         assert_eq!(rt.state.address, "voice.friday.gg:9988");
     }
@@ -13735,11 +16686,11 @@ mod tests {
     fn settings_stays_closed_during_setup() {
         let mut app = App::with_devices(crate::audio::Devices::default(), None);
         setup(&mut app);
-        let _ = app.update(crate::Message::OpenSettings(SettingsPage::Audio));
+        let _ = app.update(crate::Message::OpenSettings(SettingsPage::Microphone));
         assert_eq!(app.settings_page, None);
         home(&mut app);
-        let _ = app.update(crate::Message::OpenSettings(SettingsPage::Audio));
-        assert_eq!(app.settings_page, Some(SettingsPage::Audio));
+        let _ = app.update(crate::Message::OpenSettings(SettingsPage::Microphone));
+        assert_eq!(app.settings_page, Some(SettingsPage::Microphone));
     }
 
     #[test]
@@ -13865,17 +16816,17 @@ mod tests {
                 "settings",
                 settings_audio,
                 "settings-scroll",
-                "refresh-devices",
+                "input-device-trigger",
             ),
             (
                 "statistics",
                 statistics,
                 "statistics-scroll",
-                "record-trace",
+                "app-internals-open",
             ),
             ("streams", crowded_streams, "streams-scroll", "tile-s1"),
             ("channels", connected, "channel-scroll", "channels"),
-            ("setup", devices, "setup-scroll", "refresh-devices"),
+            ("setup", devices, "setup-scroll", "input-device-trigger"),
         ];
         for (name, scene, viewport, probe) in cases {
             let mut rt = runtime(scene, (760.0, 420.0));

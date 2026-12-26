@@ -73,6 +73,22 @@ pub fn unseen() -> bool {
     false
 }
 
+/// Whether the window is the one in front, or `None` where there is none to ask about. Windows
+/// sends no word about a window that opened behind another one, as after an update while you
+/// play, and one you minimize can keep the focus until another takes it.
+#[cfg(windows)]
+pub fn in_front() -> Option<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let hwnd = window()?;
+    // SAFETY: takes nothing; the returned handle is only compared.
+    Some(unsafe { GetForegroundWindow() } == hwnd && !unseen())
+}
+
+#[cfg(not(windows))]
+pub fn in_front() -> Option<bool> {
+    None
+}
+
 /// Whether the top of a saved window still lies on a connected display, so a monitor that has
 /// gone since doesn't open it out of reach.
 #[cfg(windows)]
@@ -434,6 +450,68 @@ fn covers(window: [i32; 4], bar: [i32; 4]) -> bool {
     across.min(down) > 6
 }
 
+/// Whether another app is in front and fills the monitor the window is on, as a game does.
+/// Windows calls the window visible all the same, see [`unseen`].
+#[cfg(windows)]
+pub fn behind_full_screen() -> bool {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowRect,
+    };
+    let Some(hwnd) = window() else {
+        return false;
+    };
+    // SAFETY: only reads the window in front, a monitor and their places; a handle that has
+    // died by then fails the calls.
+    unsafe {
+        let front = GetForegroundWindow();
+        if front.is_null() || front == hwnd {
+            return false;
+        }
+        let mut class = [0_u16; 32];
+        let length = GetClassNameW(front, class.as_mut_ptr(), class.len() as i32);
+        let class = String::from_utf16_lossy(&class[..length.max(0) as usize]);
+        // The desktop fills the monitor too, but lies under every window.
+        if matches!(class.as_str(), "Progman" | "WorkerW") {
+            return false;
+        }
+        let mut place = RECT::default();
+        let mut monitor = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let on = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        GetWindowRect(front, &mut place) != 0
+            && GetMonitorInfoW(on, &mut monitor) != 0
+            && fills(
+                [place.left, place.top, place.right, place.bottom],
+                [
+                    monitor.rcMonitor.left,
+                    monitor.rcMonitor.top,
+                    monitor.rcMonitor.right,
+                    monitor.rcMonitor.bottom,
+                ],
+            )
+    }
+}
+
+#[cfg(not(windows))]
+pub fn behind_full_screen() -> bool {
+    false
+}
+
+/// Whether a window leaves nothing of a monitor free. Both are `[left, top, right, bottom]`.
+#[cfg(any(windows, test))]
+fn fills(window: [i32; 4], monitor: [i32; 4]) -> bool {
+    window[0] <= monitor[0]
+        && window[1] <= monitor[1]
+        && window[2] >= monitor[2]
+        && window[3] >= monitor[3]
+}
+
 /// Tells the taskbar that the window is full screen. It acts on a change, so it hears first
 /// that the window isn't.
 #[cfg(windows)]
@@ -544,5 +622,17 @@ mod tests {
         assert!(!covers(window, [-2560, 1438, 0, 1486]));
         // The other monitor's.
         assert!(!covers(window, [0, 1392, 2560, 1440]));
+    }
+
+    #[test]
+    fn a_game_fills_its_monitor_and_a_maximized_window_leaves_the_taskbar() {
+        let monitor = [-2560, 0, 0, 1440];
+        assert!(fills(monitor, monitor));
+        // Across both monitors.
+        assert!(fills([-2560, 0, 2560, 1440], monitor));
+        // Maximized, a window's borders reach past the edges, but not over the taskbar.
+        assert!(!fills([-2568, -8, 8, 1400], monitor));
+        // On the other monitor.
+        assert!(!fills([0, 0, 2560, 1440], monitor));
     }
 }

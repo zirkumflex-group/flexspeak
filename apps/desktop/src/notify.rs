@@ -1,5 +1,5 @@
-//! System notifications, for pokes, messages and watch requests that arrive while Flexspeak is
-//! behind other windows.
+//! System notifications, for pokes, messages, watch requests and servers you are thrown off while
+//! Flexspeak is behind other windows.
 //!
 //! Each platform uses what it ships with: Notification Center on macOS (an `osascript`
 //! fallback outside an app bundle), a toast on Windows, and `notify-send` on Linux. Delivery is
@@ -33,6 +33,8 @@ pub enum About {
     Watch(SessionId),
     /// Your microphone, which came on as you connected.
     Microphone(SessionId),
+    /// The server at this address, which you aren't on any more or couldn't get to.
+    Server(String),
     Caffeine,
 }
 
@@ -41,7 +43,14 @@ pub enum About {
 pub struct Links {
     run: String,
     next: u64,
-    about: VecDeque<(u64, About)>,
+    kept: VecDeque<Kept>,
+}
+
+struct Kept {
+    number: u64,
+    about: About,
+    /// Its notification was shown and not taken away again.
+    out: bool,
 }
 
 impl Default for Links {
@@ -49,7 +58,7 @@ impl Default for Links {
         Self {
             run: format!("{:032x}", crate::chat_share::key()),
             next: 1,
-            about: VecDeque::new(),
+            kept: VecDeque::new(),
         }
     }
 }
@@ -58,23 +67,52 @@ impl Links {
     /// More than these at once, and a click on the oldest only brings the window forward.
     const KEPT: usize = 64;
 
-    /// The link for a notification about `about`: the one it had before, so that Windows puts
-    /// the newer notification in the older one's place.
+    /// The link for the notification about `about` that is shown now: the one it had before, so
+    /// that Windows puts the newer notification in the older one's place.
     pub fn link(&mut self, about: About) -> String {
-        let known = self.about.iter().find(|(_, kept)| *kept == about);
-        let number = match known {
-            Some((number, _)) => *number,
+        let number = match self.kept.iter_mut().find(|kept| kept.about == about) {
+            Some(kept) => {
+                kept.out = true;
+                kept.number
+            }
             None => {
                 let number = self.next;
                 self.next += 1;
-                if self.about.len() == Self::KEPT {
-                    self.about.pop_front();
+                if self.kept.len() == Self::KEPT {
+                    self.kept.pop_front();
                 }
-                self.about.push_back((number, about));
+                self.kept.push_back(Kept {
+                    number,
+                    about,
+                    out: true,
+                });
                 number
             }
         };
+        self.written(number)
+    }
+
+    fn written(&self, number: u64) -> String {
         format!("{SCHEME}://open/{}/{number}", self.run)
+    }
+
+    /// What the notifications are about that were shown and not taken away again.
+    pub fn out(&self) -> impl Iterator<Item = &About> {
+        self.kept
+            .iter()
+            .filter(|kept| kept.out)
+            .map(|kept| &kept.about)
+    }
+
+    /// The link to take the notification about `about` away by. A click on it still leads there.
+    pub fn take_back(&mut self, about: &About) -> Option<String> {
+        let kept = self
+            .kept
+            .iter_mut()
+            .find(|kept| kept.out && kept.about == *about)?;
+        kept.out = false;
+        let number = kept.number;
+        Some(self.written(number))
     }
 
     pub fn about(&self, link: &str) -> Option<&About> {
@@ -84,10 +122,10 @@ impl Links {
             .strip_prefix(self.run.as_str())?
             .strip_prefix('/')?;
         let number: u64 = number.trim_end_matches('/').parse().ok()?;
-        self.about
+        self.kept
             .iter()
-            .find(|(kept, _)| scheme.eq_ignore_ascii_case(SCHEME) && *kept == number)
-            .map(|(_, about)| about)
+            .find(|kept| scheme.eq_ignore_ascii_case(SCHEME) && kept.number == number)
+            .map(|kept| &kept.about)
     }
 }
 
@@ -111,8 +149,8 @@ pub fn show(title: &str, body: &str, link: String) {
         });
 }
 
-/// Takes the notification with this link away again, once what it said has been seen. Windows
-/// keeps them in its notification centre otherwise; elsewhere this does nothing.
+/// Takes the notification with this link away again, once what it said has been seen or dealt
+/// with. Windows keeps them in its notification centre otherwise; elsewhere this does nothing.
 pub fn withdraw(link: String) {
     #[cfg(windows)]
     let _ = std::thread::Builder::new()
@@ -448,7 +486,15 @@ mod tests {
         assert!(is_link(&written));
         assert_eq!(links.about(&written), Some(&mara));
         // The next one about the same takes its place.
+        assert_eq!(links.link(mara.clone()), first);
+        // Taken away, its link still leads there, and the next one has it again.
+        assert_eq!(links.out().count(), 2);
+        assert_eq!(links.take_back(&mara).as_ref(), Some(&first));
+        assert_eq!(links.take_back(&mara), None, "once");
+        assert!(links.out().eq([&About::Watch(SessionId(2))]));
+        assert_eq!(links.about(&first), Some(&mara));
         assert_eq!(links.link(mara), first);
+        assert_eq!(links.out().count(), 2);
 
         for made_up in [
             "flexspeak-notice://open",

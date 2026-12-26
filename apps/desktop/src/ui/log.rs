@@ -3,13 +3,11 @@
 
 use std::borrow::Cow;
 
-use rune::{
-    Cx, Drag, El, GrowthSpec, Phase, ScrollSpec, Span, Transition, Tx, col, el, icon, rich, row,
-    text,
-};
-use rune_kit::{Kit, TextInput};
+use rune::{Cx, Drag, El, GrowthSpec, Phase, ScrollSpec, Span, Tx, col, el, icon, rich, row, text};
+use rune_kit::{Kit, Menu, MenuItem, Placement, TextInput};
 
 use super::home::WORDS;
+use super::menus;
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{Variant, button, faint, icon_button, icon_button_with, muted};
 use super::{dispatch, icons, send};
@@ -19,8 +17,10 @@ use crate::{App, Message};
 const FOLD: f32 = 48.0;
 /// The least an open one shows: a few events.
 const LEAST: f32 = 72.0;
-/// What the channels keep however tall the log is dragged.
-const CHANNELS: f32 = 104.0;
+/// What the channels keep however tall the log is dragged, and whatever you share: six rows.
+const CHANNELS: f32 = 160.0;
+/// The list of the people in the log.
+const PEOPLE: &str = "log-people";
 /// Your voice's controls, until they have been laid out.
 const VOICE: f32 = 122.0;
 /// The splitter's grab band over the log's line.
@@ -50,7 +50,6 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
         return foot;
     }
     foot.child(log(s, t, k, tall))
-        .children(s.ui.log_people.then(|| log_people(s, t, k)))
 }
 
 /// The hairline over the log, with a taller band to grab: drag it to resize the log, past the
@@ -252,14 +251,8 @@ fn log(s: &App, t: &Theme, k: &Kit, tall: f32) -> El {
 /// While searching the log: the search field and the person filter.
 fn log_search(s: &App, t: &Theme, k: &Kit) -> El {
     let log = &s.server().log;
-    // The person's name stands beside the field, which their button leaves little room.
-    let placeholder = if log.person().is_some() {
-        "Search"
-    } else {
-        "Search the log"
-    };
     let input = TextInput::new(&s.ui.log_search)
-        .placeholder(placeholder)
+        .placeholder("Search")
         .label("Search the server log")
         .leading_icon(&icons::SEARCH)
         .width(None)
@@ -310,18 +303,21 @@ fn log_search(s: &App, t: &Theme, k: &Kit) -> El {
                 Some(Message::LogPerson(None)),
             )
         }
-        None => icon_button(
-            t,
-            "log-people",
-            &icons::USER,
-            "Filter by person",
-            if s.ui.log_people {
-                Variant::Active
-            } else {
-                Variant::Secondary
-            },
-            Some(Message::LogPeople),
-        ),
+        None => Menu::new(PEOPLE)
+            .open(s.ui.log_people)
+            .trigger(icon_button(
+                t,
+                "log-people",
+                &icons::USER,
+                "Filter by person",
+                if s.ui.log_people {
+                    Variant::Active
+                } else {
+                    Variant::Secondary
+                },
+                Some(Message::LogPeople),
+            ))
+            .build_trigger(k),
     };
     row()
         .key("log-search-bar")
@@ -336,69 +332,39 @@ fn log_search(s: &App, t: &Theme, k: &Kit) -> El {
 }
 
 /// Everyone in the log, to narrow it to one of them.
-fn log_people(s: &App, t: &Theme, k: &Kit) -> El {
-    const ROW: f32 = 26.0;
-    const WIDTH: f32 = 170.0;
+pub(super) fn people_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+    if !s.ui.log_people {
+        return;
+    }
     let people = s.server().log.people();
     let everyone: usize = people.iter().map(|(_, count)| count).sum();
     let line = |key: String, name: String, count: usize, message: Message| {
-        row()
+        MenuItem::new(name)
             .key(key)
-            .w_full()
-            .h(ROW)
-            .px(8.0)
-            .gap(8.0)
-            .center_y()
-            .radius(radius::ROW)
-            .hover(t.wash(0.08))
-            .on_press(send(message))
-            .child(
-                text(name)
-                    .font(ty::SMALL)
-                    .color(t.text)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate_fade(),
-            )
-            .child(text(count.to_string()).font(ty::NUMERIC).color(t.faint))
+            .shortcut(count.to_string())
+            .on_select_tx(move |s: &mut App, tx: &mut Tx| dispatch(s, tx, message.clone()))
     };
-    let mut items = col().w_full().child(line(
-        "log-person-all".to_owned(),
-        "Everyone".to_owned(),
-        everyone,
-        Message::LogPerson(None),
-    ));
-    let rows = people.len() + 1;
+    let mut menu = Menu::new(PEOPLE)
+        .label("Filter by person")
+        .open(true)
+        .placement(Placement::BottomEnd)
+        .min_width(180.0)
+        .max_width(260.0)
+        .on_close(|s: &mut App| s.ui.log_people = false)
+        .item(line(
+            "log-person-all".to_owned(),
+            "Everyone".to_owned(),
+            everyone,
+            Message::LogPerson(None),
+        ));
+    if !people.is_empty() {
+        menu = menu.separator();
+    }
     for (index, (name, count)) in people.into_iter().enumerate() {
         let message = Message::LogPerson(Some(name.clone()));
-        items = items.child(line(format!("log-person-{index}"), name, count, message));
+        menu = menu.item(line(format!("log-person-{index}"), name, count, message));
     }
-    col()
-        .key("log-people-menu")
-        // Under the search bar, level with the button that opens it.
-        .absolute(
-            size::SIDEBAR - size::EDGE - WIDTH,
-            SPLITTER + size::DOCK_HEADER + size::CONTROL + 4.0,
-        )
-        .w(WIDTH)
-        .padding(4.0)
-        // Concentric with its rows: their radius plus this padding.
-        .radius(radius::ROW + 4.0)
-        .fill(t.raised)
-        .border(1.0, t.hairline)
-        .transition(Transition::opacity())
-        .child(
-            k.scroll_bar(
-                col()
-                    .key("log-people-scroll")
-                    .w_full()
-                    .h(rows.min(5) as f32 * ROW)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(items),
-            ),
-        )
+    menu.build_overlay(&menus::kit(t, k), layer);
 }
 
 fn log_key(s: &App, index: usize) -> Cow<'_, str> {
@@ -479,7 +445,7 @@ fn log_section_content(s: &App, t: &Theme, index: usize) -> El {
 }
 
 fn log_row(s: &App, t: &Theme, index: usize) -> El {
-    use crate::server_log::{Tone, find};
+    use crate::server_log::{Tone, matches};
     let log = &s.server().log;
     let Some(entry) = log.get(index) else {
         return el();
@@ -503,22 +469,12 @@ fn log_row(s: &App, t: &Theme, index: usize) -> El {
         .w(1.0)
         .fill(t.hairline)
         .a11y_hidden();
-    let named = if entry.name.is_empty() {
-        0
-    } else {
-        entry.name.len() + 1
-    };
-    let words = if entry.name.is_empty() {
-        entry.action.clone()
-    } else {
-        format!("{} {}", entry.name, entry.action)
-    };
-    let mark = |range: std::ops::Range<usize>, start: usize| {
-        Span::new(range.start + start, range.end + start).bg(t.fair.alpha(0.35), 1.0)
-    };
+    let words = entry.words();
     let mut spans = vec![Span::new(0, entry.name.len()).bold()];
-    spans.extend(find(&entry.name, log.query()).map(|range| mark(range, 0)));
-    spans.extend(find(&entry.action, log.query()).map(|range| mark(range, named)));
+    spans.extend(
+        matches(&words, log.query())
+            .map(|found| Span::new(found.start, found.end).bg(t.fair.alpha(0.35), 1.0)),
+    );
     let help = format!("{words}\n{}", entry.at.format("%A, %-d %B %Y, %H:%M:%S"));
     row()
         .w_full()
@@ -533,13 +489,14 @@ fn log_row(s: &App, t: &Theme, index: usize) -> El {
         .child(thread)
         .child(marker)
         .child(
-            // What happened goes on under the name rather than being cut short.
+            // What happened goes on under the name rather than being cut short, as far as the
+            // longest there is needs: who banned someone, for how long and why.
             rich(words, spans)
                 .font(ty::SMALL)
                 .color(t.text)
                 .wrap()
                 .wrap_anywhere()
-                .max_lines(3)
+                .max_lines(5)
                 .grow(1.0)
                 .min_w(0.0),
         )

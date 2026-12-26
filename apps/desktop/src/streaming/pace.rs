@@ -506,10 +506,6 @@ impl Looks {
     pub fn due(&self, now: Instant) -> bool {
         self.next.is_some_and(|next| now >= next)
     }
-    /// Whether none is to come.
-    pub fn over(&self) -> bool {
-        self.next.is_none()
-    }
 }
 
 #[cfg(test)]

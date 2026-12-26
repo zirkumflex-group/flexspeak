@@ -27,23 +27,12 @@ pub fn is_mark(mark: u32) -> bool {
     matches!(mark, LIGHT | DRINK)
 }
 
-/// Where the middle of the card is in the cabinet, in points.
-#[derive(Debug, Clone, Copy)]
-pub enum CardAt {
-    /// Over the cabinet's own middle.
-    OverMiddle(f32),
-    FromTop(f32),
-}
-
-/// The light in the cabinet, which fills it. `radius` is that of the cabinet's corners, and
-/// `room` how wide it will be once it has opened up.
-pub fn light(card: CardAt, radius: f32, room: f32) -> rune::El {
-    let (from_top, by) = match card {
-        CardAt::OverMiddle(by) => (0.0, by),
-        CardAt::FromTop(by) => (1.0, by),
-    };
+/// The light in the cabinet, which fills it. `card` is how far down the cabinet the middle of the
+/// card is, `radius` that of the cabinet's corners, and `room` how wide it will be once it has
+/// opened up.
+pub fn light(card: f32, radius: f32, room: f32) -> rune::El {
     rune::effect(LIGHT)
-        .effect_data([from_top, by, radius, room])
+        .effect_data([card, radius, room, 0.0])
         .effect_applies_opacity(true)
         .a11y_hidden()
 }
@@ -571,7 +560,7 @@ impl Openings {
             self.showing = None;
             return false;
         };
-        let [from_top, by, radius, room] = data;
+        let [card, radius, room, _] = data;
         // On the clock that times its beats. `rt.t`, which motion runs on, falls behind that
         // whenever a frame comes late.
         let (rarity, t) = (reveal.rarity, reveal.at(f.rt.clock));
@@ -611,13 +600,8 @@ impl Openings {
         // A larger region is drawn coarser, so from the start it would tell which one spills.
         let spilt = spills(rarity) && showing.walkout.opened(t);
         let region = if spilt { beyond } else { within };
-        let [left, top, width, height] = cabinet;
-        let card = if from_top > 0.5 {
-            top + by * scale
-        } else {
-            top + height / 2.0 - by * scale
-        };
-        let middle = [left + width / 2.0, card];
+        let [left, top, width, _] = cabinet;
+        let middle = [left + width / 2.0, top + card * scale];
         let Some((_, gpu)) = &self.gpu else {
             return true;
         };

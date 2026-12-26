@@ -5,7 +5,7 @@
 //! somebody blocked can be unmuted and is still blocked.
 
 use crate::contacts::{self, Contact, Found, Import, Standing};
-use crate::{App, Message, Task};
+use crate::{App, Message, Task, file_words};
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -98,7 +98,7 @@ impl App {
         self.contacts_note = None;
         Task::Perform(Box::new(move || {
             Message::Contacts(Msg::Found(
-                contacts::read(&path).map_err(|error| format!("{error:#}")),
+                contacts::read(&path).map_err(|error| file_words::sentence(&error)),
             ))
         }))
     }
@@ -111,7 +111,7 @@ impl App {
             Ok(found) => found,
             Err(error) => {
                 tracing::warn!("TeamSpeak's contacts can't be read: {error}");
-                self.contacts_note = Some(Err(format!("{error}.")));
+                self.contacts_note = Some(Err(error));
                 return;
             }
         };

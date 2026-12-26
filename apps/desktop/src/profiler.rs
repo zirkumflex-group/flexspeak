@@ -3,7 +3,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io::BufWriter,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -359,17 +359,23 @@ pub struct TraceReport {
 }
 
 impl TraceReport {
-    fn write_json(&self, writer: impl std::io::Write) -> Result<()> {
-        serde_json::to_writer(writer, &TraceExport(self))?;
-        Ok(())
+    fn write_json(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
+        serde_json::to_writer(writer, &TraceExport(self))
     }
 
     pub fn save(&self) -> Result<PathBuf> {
         let dirs = directories::ProjectDirs::from("io", "Venator", "TeamSpeakNative")
             .context("Cannot find app data directory")?;
         let folder = dirs.data_local_dir().join("traces");
-        fs::create_dir_all(&folder)?;
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+        self.save_in(&folder)
+            .with_context(|| format!("Can't write to {}", folder.display()))
+    }
+
+    /// Writes it into `folder`, and says where. Nothing is left there of one that failed.
+    fn save_in(&self, folder: &Path) -> std::io::Result<PathBuf> {
+        fs::create_dir_all(folder)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let stamp = now.unwrap_or_default().as_millis();
         let path = folder.join(format!("trace-{stamp}-{}.json", std::process::id()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -378,11 +384,14 @@ impl TraceReport {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options.open(&path)?;
-        let mut writer = BufWriter::new(file);
-        self.write_json(&mut writer)?;
+        let mut writer = BufWriter::new(options.open(&path)?);
+        let written = self.write_json(&mut writer).map_err(std::io::Error::from);
         use std::io::Write;
-        writer.flush()?;
+        if let Err(error) = written.and_then(|()| writer.flush()) {
+            drop(writer);
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
         Ok(path)
     }
 }

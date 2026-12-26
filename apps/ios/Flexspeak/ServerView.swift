@@ -218,7 +218,7 @@ struct ServerView: View {
                     LiveDot()
                     Text(stream.name).fontWeight(.semibold).foregroundStyle(.white).lineLimit(1)
                 }
-                Text("\(publisher) · \(stream.viewers) watching\(stream.hasAudio ? " · Includes audio" : "")")
+                Text("\(publisher) · \(stream.viewers) watching\(stream.hasAudio ? " · With sound" : "")")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.62))
                     .lineLimit(1)
