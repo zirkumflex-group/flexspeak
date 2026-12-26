@@ -285,7 +285,9 @@ fn people_are_listed_by_name_with_the_talk_power_they_have_now() {
         let one = |member: Member| (member.name, member.talk_power);
         members.into_iter().map(one).collect()
     };
-    let people = |theo| [("Jan".into(), 0), ("Mara".into(), 0), ("Theo".into(), theo)];
+    let people = |theo: i32| {
+        [("Jan", 0), ("Mara", 0), ("Theo", theo)].map(|(name, power)| (name.to_owned(), power))
+    };
     assert_eq!(listed(&server), people(75));
     server.says("notifyclientupdated clid=3 client_talk_power=-1");
     assert_eq!(listed(&server), people(-1));

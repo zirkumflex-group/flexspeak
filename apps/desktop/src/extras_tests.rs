@@ -200,8 +200,8 @@ fn liveyourlife_shows_as_itself_once_you_are_there_unless_switched_off() {
     let (mut app, root) = saved_fixture("extras-lyl");
     assert!(!app.lyl_known());
     let (id, _commands) = connection(&mut app);
-    let people = [
-        (899, "Jan", &[][..], 0),
+    let people: [(u64, &'static str, &'static [u64], u64); 3] = [
+        (899, "Jan", &[], 0),
         (899, "Mika", &[], 0),
         (899, "Nele", &[207], 0),
     ];

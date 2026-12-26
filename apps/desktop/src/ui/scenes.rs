@@ -3162,6 +3162,7 @@ fn member(id: u16, name: &str, is_self: bool, mic_muted: bool) -> client::Member
             _ => vec![8],
         },
         channel_group: if id == 4 { 5 } else { 7 },
+        talk_power: 0,
         system: false,
     }
 }
