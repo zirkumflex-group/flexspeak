@@ -42,7 +42,8 @@ fn server(
     server.state.server_groups = vec![client::Group {
         id: 12,
         name: format!("Officers of {name}"),
-        fixed: false,
+        default: false,
+        named: false,
         icon: 0,
     }];
     connected

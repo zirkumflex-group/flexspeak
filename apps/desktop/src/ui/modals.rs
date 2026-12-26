@@ -1056,6 +1056,8 @@ pub fn build(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         moderation(s, t, k, layer, draft);
     } else if let Some(draft) = &s.server().poke {
         poke(s, t, k, layer, draft);
+    } else if let Some(draft) = &s.server().group_edit {
+        super::groups::dialog(s, t, k, layer, draft);
     } else if let Some(message) = &s.server().away_draft {
         away(s, t, k, layer, message);
     } else if let Some(poke) = s.server().pokes.first() {

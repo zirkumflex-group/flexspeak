@@ -12,11 +12,11 @@ use super::menus::{self, INSET, glyph, heading};
 use super::monster::words::{local_date, moment, short_date};
 use super::places::{self, Row};
 use super::theme::{Theme, radius, size, ty};
-use super::{GroupsMenu, MemberDrag, dispatch, icons};
+use super::{MemberDrag, dispatch, icons};
 use crate::contacts::Standing;
 use crate::contacts_app::Msg;
 use crate::monster::facts::thousands;
-use crate::{App, GroupMark, Message, client};
+use crate::{App, Message, client, lyl};
 
 /// How far the pointer travels before a press on a member becomes a drag.
 const DRAG_START: f32 = 4.0;
@@ -145,6 +145,16 @@ fn help(s: &App, member: &client::Member) -> String {
         let names: Vec<_> = roles.iter().map(|role| role.name.as_str()).collect();
         help.push_str(&format!("\n{}", names.join(" · ")));
     }
+    // The rest of what they are in, which the row has no room for.
+    let (mut groups, here) = groups_of(s, member, false);
+    let told = |name: &String| roles.iter().any(|role| role.name == *name);
+    groups.retain(|name| !told(name));
+    if !groups.is_empty() {
+        help.push_str(&format!("\nGroups: {}", groups.join(", ")));
+    }
+    if let Some(here) = here.filter(|name| !told(name)) {
+        help.push_str(&format!("\nChannel group: {here}"));
+    }
     if member.is_self {
         help.push_str("\nRight-click for options");
         return help;
@@ -192,71 +202,38 @@ pub fn channel_in_path(path: &str) -> Option<u64> {
 
 fn close(s: &mut App) {
     s.ui.close_member_menu();
-    s.server_mut().group_edit = None;
 }
 
-/// A group submenu's rows; ticking one applies it straight away and leaves the menu open.
-fn group_entries(s: &App, rows: Vec<MenuEntry>) -> Vec<MenuEntry> {
-    if !rows.is_empty() {
-        return rows;
-    }
-    let why = if s.server().groups_hidden {
-        "The server doesn't show its groups."
-    } else {
-        "Waiting for the server…"
-    };
-    vec![MenuEntry::Label(why.into())]
-}
-
-/// Tickable rows: any number of server groups for everyone picked.
-fn server_group_rows(s: &App, ids: &[u16]) -> Vec<MenuEntry> {
-    let draft = s.server().group_edit.as_ref();
-    s.server()
-        .state
-        .server_groups
-        .iter()
-        .map(|group| {
-            let id = group.id;
-            let wanted = draft.and_then(|draft| draft.wanted.get(&id).copied());
-            let mark = GroupMark::of(wanted, s.server_group_mark(ids, id));
-            let mut item = MenuItem::new(group.name.clone())
-                .checked(mark == GroupMark::On)
-                .disabled(group.fixed)
-                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                    dispatch(s, tx, Message::ToggleServerGroup(id));
-                });
-            if mark == GroupMark::Mixed {
-                // Plain text, as a menu's trailing detail reads, not a badge.
-                item = item.shortcut("Some");
+/// The names of the groups somebody is in, in the server's order, and of their group in the
+/// channel. The defaults say nothing about anybody, so they are left out unless `all` are asked
+/// for.
+fn groups_of(s: &App, member: &client::Member, all: bool) -> (Vec<String>, Option<String>) {
+    let state = &s.server().state;
+    let filed = lyl::is(state);
+    let named = |group: &client::Group| {
+        // A heading is no group, though people are put in it.
+        let told = (all || !group.default) && !(filed && lyl::title(&group.name).is_some());
+        told.then(|| {
+            if filed {
+                lyl::plain(&group.name)
+            } else {
+                group.name.trim().to_owned()
             }
-            MenuEntry::item(item)
         })
-        .collect()
-}
-
-/// Rows with one choice: someone has one channel group per channel.
-fn channel_group_rows(s: &App, ids: &[u16]) -> Vec<MenuEntry> {
-    let picked = s
-        .server()
-        .group_edit
-        .as_ref()
-        .and_then(|draft| draft.channel_group)
-        .or_else(|| s.shared_channel_group(ids));
-    s.server()
-        .state
-        .channel_groups
-        .iter()
-        .map(|group| {
-            let id = group.id;
-            MenuEntry::item(
-                MenuItem::new(group.name.clone())
-                    .checked(picked == Some(id))
-                    .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                        dispatch(s, tx, Message::PickChannelGroup(id));
-                    }),
-            )
-        })
-        .collect()
+    };
+    let mut server: Vec<String> = Vec::new();
+    for group in &state.server_groups {
+        if member.server_groups.contains(&group.id)
+            && let Some(name) = named(group)
+            // A role there can have a twin whose name doesn't stand before its holder's.
+            && !(filed && server.contains(&name))
+        {
+            server.push(name);
+        }
+    }
+    let mut channel = state.channel_groups.iter();
+    let channel = channel.find(|group| group.id == member.channel_group);
+    (server, channel.and_then(named))
 }
 
 /// The member context menu, about one person or everyone picked. What you do every day stands in
@@ -515,44 +492,19 @@ fn move_item(s: &App, t: &Theme, member: &client::Member, ids: &[u16]) -> MenuIt
     }
 }
 
-/// What the people who run a server do with someone: their groups, kicking and banning.
+/// What the people who run a server do with someone: their groups (`ui::groups`), kicking and
+/// banning.
 fn manage_item(s: &App, t: &Theme, ids: &[u16]) -> MenuItem {
-    let mut entries: Vec<MenuEntry> = [
-        (
-            "Server Groups",
-            "member-menu-server-groups",
-            &icons::SERVER,
-            GroupsMenu::Server,
-            server_group_rows(s, ids),
-        ),
-        (
-            "Channel Group",
-            "member-menu-channel-group",
-            &icons::HASH,
-            GroupsMenu::Channel,
-            channel_group_rows(s, ids),
-        ),
-    ]
-    .into_iter()
-    .map(|(label, key, of, which, rows)| {
-        let ids = ids.to_vec();
-        MenuEntry::item(
-            MenuItem::new(label)
-                .key(key)
-                .lead(glyph(t, of))
-                .submenu(group_entries(s, rows), s.ui.groups_menu == Some(which))
-                .on_submenu_tx(move |s: &mut App, open, tx: &mut Tx| {
-                    if open {
-                        s.ui.groups_menu = Some(which);
-                        // Manage asked already, unless the connection was away just then.
-                        dispatch(s, tx, Message::OpenGroups(ids.clone()));
-                    } else if s.ui.groups_menu == Some(which) {
-                        s.ui.groups_menu = None;
-                    }
-                }),
-        )
-    })
-    .collect();
+    let people = ids.to_vec();
+    let mut entries = vec![MenuEntry::item(
+        MenuItem::new("Groups…")
+            .key("member-menu-groups")
+            .lead(glyph(t, &icons::USERS))
+            .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                close(s);
+                dispatch(s, tx, Message::OpenGroups(people.clone()));
+            }),
+    )];
     // Permission hints are per target, so everyone picked has to allow it.
     let allowed = |hint: fn(&client::Member) -> Option<bool>| {
         ids.iter().all(|id| {
@@ -599,20 +551,11 @@ fn manage_item(s: &App, t: &Theme, ids: &[u16]) -> MenuItem {
                 }),
         ));
     }
-    let ids = ids.to_vec();
     MenuItem::new("Manage")
         .key("member-menu-manage")
         .lead(glyph(t, &icons::SHIELD))
         .submenu(entries, s.ui.manage_menu)
-        .on_submenu_tx(move |s: &mut App, open, tx: &mut Tx| {
-            s.ui.manage_menu = open;
-            if open {
-                // Asks for the server's groups before either list of them opens.
-                dispatch(s, tx, Message::OpenGroups(ids.clone()));
-            } else {
-                s.ui.groups_menu = None;
-            }
-        })
+        .on_submenu(|s: &mut App, open| s.ui.manage_menu = open)
 }
 
 /// The member menu's Stats page, in place of the actions until Back: what the server says about
@@ -661,6 +604,15 @@ fn stats(
         table = table.child(fact_words(t, "Away", message));
         empty = false;
     }
+    let (groups, here) = groups_of(s, member, true);
+    let groups = groups.join(", ");
+    if !groups.is_empty() {
+        table = table.child(fact_words(t, "Groups", &groups));
+    }
+    if let Some(here) = &here {
+        table = table.child(fact_words(t, "In channel", here));
+    }
+    let after_groups = here.is_some() || !groups.is_empty();
     for (index, facts) in facts(stats, since, chrono::Local::now())
         .into_iter()
         .filter(|facts| !facts.is_empty())
@@ -668,7 +620,7 @@ fn stats(
     {
         empty = false;
         let mut block = col().key(format!("block-{index}")).role("none");
-        if index > 0 {
+        if index > 0 || after_groups {
             block = block.pt(size::GAP);
         }
         for (label, value) in facts {

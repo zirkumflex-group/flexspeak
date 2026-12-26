@@ -167,11 +167,11 @@ fn a_slider_moved_here_stays_as_its_group_first_comes_into_the_file() {
     (app.caffeine.low_mg, app.caffeine_unsaved) = (90, true);
     edit(&path, |file| {
         assert!(file.get("sounds").is_none() && file.get("caffeine").is_none());
-        file["sounds"] = serde_json::json!({"off": ["talking_while_muted"]});
+        file["sounds"] = serde_json::json!({"off": ["poke"]});
         file["caffeine"] = serde_json::json!({"beside_names": false});
     });
     app.take_edits();
-    let off = |app: &App| !app.sounds.plays(sounds::Sound::TalkingWhileMuted);
+    let off = |app: &App| !app.sounds.plays(sounds::Sound::Poke);
     assert_eq!((app.sounds.volume, off(&app)), (35, true));
     assert_eq!(
         (app.caffeine.low_mg, app.caffeine.beside_names),

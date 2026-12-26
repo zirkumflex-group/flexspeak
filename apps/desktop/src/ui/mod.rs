@@ -12,6 +12,7 @@ mod connection;
 mod file_card;
 mod file_lists;
 mod fx;
+pub mod groups;
 mod home;
 pub mod icons;
 mod log;
@@ -228,8 +229,10 @@ impl ChatToast {
     const AFTER_HOVER: Duration = Duration::from_secs(2);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GroupsMenu {
+/// Which groups the dialog about somebody's shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GroupsTab {
+    #[default]
     Server,
     Channel,
 }
@@ -308,6 +311,7 @@ pub enum Field {
     PokeMessage,
     AwayMessage,
     ModerationReason,
+    GroupSearch,
 }
 
 /// Members being dragged onto a channel.
@@ -401,6 +405,8 @@ pub struct UiState {
     /// The password prompt a server's refusal opens.
     pub prompt_password: TextEdit,
     pub poke_message: TextEdit,
+    /// The search in the dialog with somebody's groups.
+    pub group_search: TextEdit,
     pub away_message: TextEdit,
     pub moderation_reason: TextEdit,
     /// The device or source picker whose list is open.
@@ -476,8 +482,6 @@ pub struct UiState {
     /// Whether the page with the sound packs was open when TeamSpeak's were last looked for;
     /// `None` before the first look, at launch.
     pub sounds_listed: Option<bool>,
-    /// Which group submenu is open in the member menu's Manage.
-    pub groups_menu: Option<GroupsMenu>,
     pub drag: Option<MemberDrag>,
     pub tile_drag: Option<TileDrag>,
     /// The update notice lists what's new. A press opens it, so nothing moves on the way to its
@@ -603,6 +607,7 @@ impl Default for UiState {
             server_password: TextEdit::new("").secure(),
             prompt_password: TextEdit::new("").secure(),
             poke_message: TextEdit::new(""),
+            group_search: TextEdit::new(""),
             away_message: TextEdit::new(""),
             moderation_reason: TextEdit::new(""),
             open: None,
@@ -642,7 +647,6 @@ impl Default for UiState {
             reading_devices: false,
             next_device_read: Instant::now(),
             sounds_listed: None,
-            groups_menu: None,
             drag: None,
             tile_drag: None,
             update_notes: false,
@@ -804,6 +808,9 @@ impl App {
             .as_ref()
             .map_or(String::new(), |draft| draft.message.clone());
         mirror(&mut self.ui.poke_message, &poke);
+        let groups = self.server().group_edit.as_ref();
+        let group_query = groups.map_or(String::new(), |draft| draft.query.clone());
+        mirror(&mut self.ui.group_search, &group_query);
         let away = self.server().away_draft.clone().unwrap_or_default();
         mirror(&mut self.ui.away_message, &away);
         let reason = self
@@ -827,7 +834,6 @@ impl UiState {
         self.move_menu = false;
         self.whisper_menu = false;
         self.manage_menu = false;
-        self.groups_menu = None;
     }
 
     /// Closes everything that is about people or channels of the server on screen.
@@ -1137,6 +1143,7 @@ fn execute(s: &mut App, tx: &mut Tx, task: Task) {
         Task::Focus(Field::PokeMessage) => s.ui.poke_message.focused = true,
         Task::Focus(Field::AwayMessage) => s.ui.away_message.focused = true,
         Task::Focus(Field::ModerationReason) => s.ui.moderation_reason.focused = true,
+        Task::Focus(Field::GroupSearch) => s.ui.group_search.focused = true,
         Task::Perform(job) => {
             let handle = s.handle.clone();
             let spawned = std::thread::Builder::new()
@@ -1633,12 +1640,14 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         dispatch(s, tx, Message::Chat(crate::chat::Action::Toggle));
         return true;
     }
-    // Escape drops a member selection first.
+    // Escape drops a member selection first, unless a dialog about those people is open.
     if key.key == rune::Key::Escape
         && !s.server().selected_members.is_empty()
         && s.settings_page.is_none()
         && s.ui.member_menu.is_none()
         && s.server().moderation.is_none()
+        && s.server().poke.is_none()
+        && s.server().group_edit.is_none()
     {
         dispatch(s, tx, Message::ClearSelection);
         return true;

@@ -8,7 +8,8 @@ use crate::{App, settings};
 
 /// Its channels in order: two spaces for each step in, the id, `*` for a password, the name.
 const CHANNELS: &str = include_str!("lyl-channels.txt");
-/// Its roles in order: `s` for the server's or `c` for a channel's, the id, the icon, the name.
+/// Its roles in order: `s` for the server's or `c` for a channel's, the id, the icon, with a `+`
+/// where the server shows the role's name beside people's, the name.
 const ROLES: &str = include_str!("lyl-roles.txt");
 
 /// People as a channel's id, a name, their server roles and their role in the channel.
@@ -87,13 +88,14 @@ pub fn state(people: &[Person]) -> Snapshot {
         let mine = ROLES.lines().filter_map(|line| line.strip_prefix(kind));
         mine.map(|line| {
             let mut parts = line.trim_start().splitn(3, ' ');
-            let mut number = || parts.next().and_then(|part| part.parse().ok());
-            let (id, icon) = (number().expect("an id"), number().expect("an icon"));
+            let mut part = || parts.next().expect("an id, an icon and a name");
+            let (id, icon) = (part(), part());
             Group {
-                id,
-                icon: icon as u32,
-                name: parts.next().unwrap_or_default().into(),
-                fixed: false,
+                id: id.parse().expect("a number"),
+                icon: icon.trim_end_matches('+').parse().expect("a number"),
+                named: icon.ends_with('+'),
+                name: part().into(),
+                default: false,
             }
         })
         .collect()
@@ -181,4 +183,91 @@ pub fn lyl_move(s: &mut App) {
     let id = s.server().state.current_members()[1].id;
     s.ui.member_menu = Some((id, rune::PointerPress { x: 150.0, y: 250.0 }));
     s.ui.move_menu = true;
+}
+
+/// People whose roles the server has no picture of, so their names stand there.
+pub fn lyl_names(s: &mut App) {
+    let state = state(&[]);
+    let id = |name: &str| {
+        let named = |group: &&Group| crate::lyl::plain(&group.name) == name;
+        let mut all = state.server_groups.iter().chain(&state.channel_groups);
+        all.find(named).expect(name).id
+    };
+    let roles: [&'static [u64]; 5] = [
+        &[],
+        vec![id("BKA"), 262].leak(),
+        vec![id("SEK"), id("LS"), 255].leak(),
+        vec![id("BKA"), id("SEK"), id("LS"), 241].leak(),
+        vec![id("Teamleitung"), 208].leak(),
+    ];
+    on_lyl(
+        s,
+        &[
+            (949, YOU, roles[0], 0),
+            (949, "Ole", roles[1], 0),
+            (949, "Finn", roles[2], 180),
+            (949, "Ida Sommerfeld-Brandt", roles[3], 0),
+            (949, "Greta", roles[4], 0),
+        ],
+    );
+}
+
+/// The dialog with the groups of somebody who has a few.
+pub fn lyl_groups(s: &mut App) {
+    lyl_names(s);
+    let id = s.server().state.current_members()[2].id;
+    let _ = s.update(crate::Message::OpenGroups(vec![id]));
+    s.sync_fields();
+}
+
+pub fn lyl_groups_light(s: &mut App) {
+    lyl_groups(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+fn searched(s: &mut App, query: &str) {
+    lyl_groups(s);
+    let _ = s.update(crate::Message::GroupQuery(query.into()));
+    s.sync_fields();
+}
+
+/// Looking for the ranks of the police: the heading is found as the names are.
+pub fn lyl_groups_search(s: &mut App) {
+    searched(s, "polizei");
+}
+
+pub fn lyl_groups_none(s: &mut App) {
+    searched(s, "feuerwache 7");
+}
+
+pub fn lyl_channel_group(s: &mut App) {
+    lyl_groups(s);
+    let _ = s.update(crate::Message::GroupsTab(crate::ui::GroupsTab::Channel));
+}
+
+/// The Stats page of somebody with a dozen groups.
+pub fn lyl_stats(s: &mut App) {
+    lyl_names(s);
+    let id = s.server().state.current_members()[2].id;
+    s.ui.member_menu = Some((id, rune::PointerPress { x: 150.0, y: 150.0 }));
+    s.ui.member_stats = true;
+}
+
+/// The same for somebody with far more of them than anyone has.
+pub fn lyl_stats_many(s: &mut App) {
+    lyl_stats(s);
+    let groups: Vec<_> = s
+        .server()
+        .state
+        .server_groups
+        .iter()
+        .map(|g| g.id)
+        .collect();
+    let state = &mut s.server_mut().state;
+    let here = state.channels.iter_mut().chain(&mut state.current);
+    for member in here.flat_map(|channel| &mut channel.members) {
+        if member.name == "Finn" {
+            member.server_groups = groups[..45].to_vec();
+        }
+    }
 }

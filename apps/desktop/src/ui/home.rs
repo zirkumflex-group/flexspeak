@@ -1495,6 +1495,14 @@ fn channel_tree(s: &App, t: &Theme) -> El {
     let whispering = s.whispering_here();
     let laid_out = s.server().tree(everyone);
     let names = &laid_out.names;
+    // The tooltips of all rows name people's groups, which can come after the people do.
+    let groups = {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let state = &s.server().state;
+        let mut hasher = DefaultHasher::new();
+        (&state.server_groups, &state.channel_groups).hash(&mut hasher);
+        hasher.finish()
+    };
     for line in laid_out.lines {
         let (index, look, level, gap) = match line {
             Line::Channel {
@@ -1598,7 +1606,7 @@ fn channel_tree(s: &App, t: &Theme) -> El {
             (
                 channel,
                 (collapsed, foldable, look, level, gap, shown, count),
-                (current, inside),
+                (current, inside, groups),
                 member_versions,
                 t,
                 can_join,
@@ -2388,6 +2396,8 @@ fn member_row(
             .color(t.name_ink(s.contacts.standing(&member.uid), ink))
             .truncate_fade()
             .grow(1.0)
+            // Asks for the room it needs, which the long names of roles make for it.
+            .flex_basis(streams::text_width(&member.name, ty::TREE.size))
             // Gives way to the marks after it when the name is long.
             .min_w(0.0),
     );
@@ -2444,7 +2454,7 @@ fn member_row(
         entry = entry.child(signal_bars(t, lit, colour).help(help.clone()).label(help));
     }
     // Who they are on this server comes right after the name; what they are doing after that.
-    entry = entry.children(role_marks(s, member));
+    entry = entry.children(role_marks(s, t, member));
     if let Some(help) = away {
         entry = entry.child(
             el().key(format!("away-{}", member.id))
@@ -2505,19 +2515,57 @@ fn member_row(
         .children(level)
 }
 
-/// The pictures of the roles that say who someone is, on a server Flexspeak knows (`lyl`).
+/// The roles that say who someone is, on a server Flexspeak knows (`lyl`): their pictures, and
+/// the names of those the server has no picture of.
 const ROLE_ICON: f32 = 16.0;
+/// What a long name takes of the row at most, and what it keeps as it makes room for the
+/// person's own, which comes first. A short one, like BKA, says nothing unless it is whole.
+const ROLE_NAME: std::ops::RangeInclusive<f32> = 30.0..=76.0;
+const SHORT_ROLE: usize = 5;
+const ROLE_GAP: f32 = 5.0;
 
-fn role_marks(s: &App, member: &client::Member) -> Option<El> {
+fn role_marks(s: &App, t: &Theme, member: &client::Member) -> Option<El> {
     let mut drawn = s.server().role_icons.drawn(member).peekable();
     drawn.peek()?;
-    let marks = drawn.map(|(role, picture)| {
-        el().size(ROLE_ICON, ROLE_ICON)
-            .pixels_fit(picture, rune::SurfaceFit::Fit)
-            .help(role.name.clone())
-            .label(role.name.clone())
-    });
-    Some(row().key("roles").gap(3.0).center_y().children(marks))
+    // The row can only get narrower by its long names, down to `least`.
+    let mut least = 0.0;
+    let mut gives_way = false;
+    let mut marks = Vec::new();
+    for (role, picture) in drawn {
+        let (mark, width) = if let Some(picture) = picture {
+            let picture = el()
+                .size(ROLE_ICON, ROLE_ICON)
+                .pixels_fit(picture, rune::SurfaceFit::Fit);
+            (picture, ROLE_ICON)
+        } else {
+            let name = text(role.name.clone()).font(ty::CAPTION).color(t.muted);
+            let letters = role.name.chars().count();
+            if letters <= SHORT_ROLE {
+                // They are mostly capitals.
+                (
+                    name.shrink_by(0.0),
+                    letters as f32 * ty::CAPTION.size * 0.72,
+                )
+            } else {
+                gives_way = true;
+                let (least, most) = ROLE_NAME.into_inner();
+                (name.truncate_fade().min_w(least).max_w(most), least)
+            }
+        };
+        least += width + ROLE_GAP;
+        marks.push(mark.help(role.name.clone()).label(role.name.clone()));
+    }
+    let roles = row()
+        .key("roles")
+        .gap(ROLE_GAP)
+        .center_y()
+        .justify_end()
+        .children(marks);
+    Some(if gives_way {
+        roles.shrink_by(1000.0).min_w(least - ROLE_GAP)
+    } else {
+        roles.shrink_by(0.0)
+    })
 }
 
 /// What the whispers going on mean for one channel's row and its people.

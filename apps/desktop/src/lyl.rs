@@ -15,6 +15,8 @@ const UID: &str = "434vwrnukODFTcJmqk7utCDpPdQ";
 
 /// How many roles a person's row shows: more would leave a long name no room.
 pub const SHOWN: usize = 3;
+/// How many of those can be a name, for want of a picture.
+pub const NAMED: usize = 2;
 
 pub fn is(state: &Snapshot) -> bool {
     state.server_uid.trim_end_matches('=') == UID
@@ -44,7 +46,7 @@ pub enum Kind {
 pub struct Role {
     pub kind: Kind,
     pub name: String,
-    /// The number of its icon on the server.
+    /// The number of its icon on the server, or 0 for one that is shown by its name.
     pub icon: u32,
 }
 
@@ -65,8 +67,8 @@ pub struct Standing {
 /// The roles that say who somebody is, by their ids on the server.
 #[derive(Debug, Default)]
 pub struct Roles {
-    /// With each one's place in the server's order. Some have no picture.
-    server: HashMap<u64, (usize, Role)>,
+    /// With each one's place in the server's order, and whether there is anything to show it by.
+    server: HashMap<u64, (usize, bool, Role)>,
     channel: HashMap<u64, Role>,
 }
 
@@ -130,14 +132,14 @@ impl Part {
 }
 
 /// The words of a role that is only a title, or nothing for any other.
-fn title(name: &str) -> Option<&str> {
+pub fn title(name: &str) -> Option<&str> {
     let words = name.trim().strip_prefix("- - ")?.strip_suffix(" - -")?;
     Some(words.trim_matches(|c: char| c == '-' || c.is_whitespace()))
 }
 
 /// A role's name as it is read: without the invisible marks some have, and without the ending
 /// of one whose name TeamSpeak leaves out before its holder's.
-fn plain(name: &str) -> String {
+pub fn plain(name: &str) -> String {
     let seen = |c: &char| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}');
     let name: String = name.chars().filter(seen).collect();
     let name = name.trim();
@@ -154,7 +156,7 @@ impl Roles {
             if let Some(title) = title(&group.name) {
                 part = Part::titled(title);
             } else if let Some(kind) = part.kind(&group.name) {
-                server.insert(group.id, (place, role(kind, group)));
+                server.insert(group.id, (place, shows(group), role(kind, group)));
             }
         }
         let clubs = |group: &Group| {
@@ -165,32 +167,51 @@ impl Roles {
                         || other_one.strip_suffix("-L") == Some(one))
             })
         };
+        // Without a picture there is only the name to go by: `THW`, `THW-Aushilfe`.
+        let one_of_several = |group: &Group| {
+            let family = |name: &str| name.trim().split('-').next().map(str::to_owned);
+            let mut others = state.channel_groups.iter().filter(|one| one.id != group.id);
+            others.any(|other| family(&other.name) == family(&group.name))
+        };
         let channel = state
             .channel_groups
             .iter()
             // Everyone in a club's channels wears its badge: that says no more than the channel.
-            .filter(|group| uploaded(group.icon) && !clubs(group))
+            .filter(|group| {
+                let theirs = if uploaded(group.icon) {
+                    clubs(group)
+                } else {
+                    one_of_several(group)
+                };
+                shows(group) && !theirs
+            })
             .map(|group| (group.id, role(Kind::Duty, group)))
             .collect();
         Self { server, channel }
     }
 
-    /// The roles that say who somebody is, the most telling first: of each kind the highest.
+    /// The roles that say who somebody is, the most telling first: of each kind the highest that
+    /// has a picture, and every one the server shows by its name. A unit such as the SEK is no
+    /// rank, so it stands beside one.
     pub fn of(&self, member: &Member) -> Vec<Role> {
         let mut held: Vec<_> = member
             .server_groups
             .iter()
             .filter_map(|id| self.server.get(id))
-            .filter(|(_, role)| uploaded(role.icon))
+            .filter(|(_, shows, _)| *shows)
             .collect();
-        held.sort_by_key(|(place, role)| (role.kind, *place));
-        let staff = held.iter().any(|(_, role)| role.kind == Kind::Staff);
+        held.sort_by_key(|(place, _, role)| (role.kind, role.icon == 0, *place));
+        let staff = held.iter().any(|(_, _, role)| role.kind == Kind::Staff);
         let mut roles: Vec<Role> = Vec::new();
         let duty = self.channel.get(&member.channel_group);
-        for role in held.into_iter().map(|(_, role)| role).chain(duty) {
+        for role in held.into_iter().map(|(_, _, role)| role).chain(duty) {
             let told = roles
                 .iter()
-                .any(|shown| shown.kind == role.kind || shown.icon == role.icon)
+                .any(|shown| {
+                    let pictures = shown.icon != 0 && role.icon != 0;
+                    let same = shown.kind == role.kind || shown.icon == role.icon;
+                    shown.name == role.name || (pictures && same)
+                })
                 // Being in the team at all is what any role in it says already.
                 || (staff && role.name == IN_TEAM);
             if !told {
@@ -203,7 +224,7 @@ impl Roles {
 
     pub fn standing(&self, member: &Member) -> Standing {
         let mut standing = Standing::default();
-        for (_, role) in member
+        for (_, _, role) in member
             .server_groups
             .iter()
             .filter_map(|id| self.server.get(id))
@@ -222,11 +243,17 @@ impl Roles {
     }
 }
 
+/// Whether there is anything to show a role by: its picture, or without one its name, where the
+/// server has that stand beside its holders'.
+fn shows(group: &Group) -> bool {
+    uploaded(group.icon) || group.named
+}
+
 fn role(kind: Kind, group: &Group) -> Role {
     Role {
         kind,
         name: plain(&group.name),
-        icon: group.icon,
+        icon: if uploaded(group.icon) { group.icon } else { 0 },
     }
 }
 
@@ -280,11 +307,26 @@ mod tests {
             (&[464], 0, &["Sicherheitsbeauftragter"]),
             (&[280, 217], 0, &["Taxifahrer", "Streamer"]),
             (&[222], 0, &["MusikBot"]),
-            // A clan's badge says no more than its channel, and this rank has no picture.
-            (&[242], 165, &[]),
+            // A clan's badge says no more than its channel, whether it has a picture or not.
+            (&[], 165, &[]),
+            (&[], 355, &[]),
+            (&[], 178, &[]),
             (&[999], 999, &[]),
-            // A team lead's own role has no picture. This one has, and says as much.
-            (&[421, 233], 0, &["Teammitglied"]),
+            // The units have no picture, so they go by their names, each beside the rank.
+            (&[242], 0, &["SEK"]),
+            (
+                &[242, 480, 395, 262],
+                0,
+                &["Polizeioberkommissar", "LS", "BKA", "SEK"],
+            ),
+            // What you may do on some website, which the server shows nowhere either.
+            (&[473, 444], 0, &[]),
+            // Leading this patrol is said once, with a role on the server for it as well.
+            (&[], 183, &["Einsatzleitung"]),
+            (&[396], 183, &["Einsatzleitung"]),
+            // A team lead's own role has no picture and says more than being in the team does.
+            (&[421, 233], 0, &["Teamleitung"]),
+            (&[298], 0, &[]),
         ] {
             let person = member(&[held, &noise].concat(), duty);
             let names: Vec<_> = roles

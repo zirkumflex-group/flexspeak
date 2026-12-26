@@ -198,6 +198,12 @@ impl Sound {
         }
     }
 
+    /// Whether it stays silent until you switch it on yourself. Any other plays until you switch
+    /// it off.
+    fn on_request(self) -> bool {
+        matches!(self, Self::TalkingWhileMuted)
+    }
+
     /// The older sound this one took its choice from in settings files written when every
     /// sound chose its own pack. Only reading those files uses it.
     fn follows(self) -> Option<Self> {
@@ -740,6 +746,8 @@ pub struct Settings {
     off_groups: BTreeSet<Group>,
     /// Single sounds switched off.
     off: BTreeSet<Sound>,
+    /// Sounds switched on of those that only play then ([`Sound::on_request`]).
+    on: BTreeSet<Sound>,
 }
 
 impl Default for Settings {
@@ -750,6 +758,7 @@ impl Default for Settings {
             pack: Pack::default(),
             off_groups: BTreeSet::new(),
             off: BTreeSet::new(),
+            on: BTreeSet::new(),
         }
     }
 }
@@ -790,7 +799,11 @@ impl Settings {
 
     /// The sound's own switch, which only counts while its group is on.
     pub fn sound_on(&self, sound: Sound) -> bool {
-        !self.off.contains(&sound)
+        if sound.on_request() {
+            self.on.contains(&sound)
+        } else {
+            !self.off.contains(&sound)
+        }
     }
 
     pub fn set_group(&mut self, group: Group, on: bool) {
@@ -802,10 +815,16 @@ impl Settings {
     }
 
     pub fn set_sound(&mut self, sound: Sound, on: bool) {
-        if on {
-            self.off.remove(&sound);
+        // Each list has only what isn't as at first.
+        let (changed, list) = if sound.on_request() {
+            (on, &mut self.on)
         } else {
-            self.off.insert(sound);
+            (!on, &mut self.off)
+        };
+        if changed {
+            list.insert(sound);
+        } else {
+            list.remove(&sound);
         }
     }
 }
@@ -858,6 +877,10 @@ struct Saved {
     off_groups: BTreeSet<Group>,
     #[serde(deserialize_with = "known", skip_serializing_if = "BTreeSet::is_empty")]
     off: BTreeSet<Sound>,
+    /// Those that stay silent until they are asked for. Build 182 played them unless they were in
+    /// `off`, so what it wrote says nothing about whether anybody wants them.
+    #[serde(deserialize_with = "known", skip_serializing_if = "BTreeSet::is_empty")]
+    on: BTreeSet<Sound>,
     /// From when each sound chose its own pack, or none.
     #[serde(skip_serializing)]
     sources: BTreeMap<Sound, Legacy>,
@@ -889,6 +912,7 @@ impl From<Settings> for Saved {
             folder,
             off_groups: settings.off_groups,
             off: settings.off,
+            on: settings.on,
             ..Self::default()
         }
     }
@@ -931,7 +955,10 @@ impl Settings {
             },
             off_groups: saved.off_groups.clone(),
             off: saved.off.clone(),
+            on: saved.on.clone(),
         };
+        settings.off.retain(|sound| !sound.on_request());
+        settings.on.retain(|sound| sound.on_request());
         if saved.sources.is_empty() {
             return settings;
         }
@@ -947,11 +974,11 @@ impl Settings {
         .map_or_else(Pack::default, |(_, pack)| pack);
         settings.off.extend(
             was.iter()
-                .filter(|(_, choice)| *choice == Legacy::Off)
+                .filter(|(sound, choice)| *choice == Legacy::Off && !sound.on_request())
                 .map(|(sound, _)| *sound),
         );
         for group in Group::ALL {
-            if group.sounds().all(|sound| settings.off.contains(&sound)) {
+            if group.sounds().all(|sound| !settings.sound_on(sound)) {
                 settings.off_groups.insert(group);
                 settings.off.retain(|sound| sound.group() != group);
             }
@@ -1883,7 +1910,14 @@ mod tests {
     #[test]
     fn a_group_switch_silences_its_sounds_and_keeps_their_own_switches() {
         let mut settings = Settings::default();
-        assert!(Sound::ALL.into_iter().all(|sound| settings.plays(sound)));
+        let silent: Vec<_> = (Sound::ALL.into_iter())
+            .filter(|sound| !settings.plays(*sound))
+            .collect();
+        assert_eq!(
+            silent,
+            [Sound::TalkingWhileMuted],
+            "only once it is asked for"
+        );
 
         settings.set_sound(Sound::ViewerLeft, false);
         assert!(!settings.plays(Sound::ViewerLeft));
@@ -1922,6 +1956,36 @@ mod tests {
         let read: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(read, settings);
         assert!(serde_json::from_str::<Settings>(r#"{"packs":1}"#).is_err());
+    }
+
+    /// Build 182 played it to everybody, and wrote it down only for those who switched it off.
+    #[test]
+    fn the_sound_for_talking_while_muted_waits_until_it_is_switched_on() {
+        for before in [
+            r#"{"volume":50}"#,
+            r#"{"volume":50,"off":["talking_while_muted"]}"#,
+        ] {
+            let mut settings: Settings = serde_json::from_str(before).unwrap();
+            assert!(!settings.plays(Sound::TalkingWhileMuted), "{before}");
+            assert!(settings.is_default(), "{before}");
+
+            settings.set_sound(Sound::TalkingWhileMuted, true);
+            assert!(settings.plays(Sound::TalkingWhileMuted));
+            let json = serde_json::to_string(&settings).unwrap();
+            assert_eq!(json, r#"{"volume":50,"on":["talking_while_muted"]}"#);
+            assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), settings);
+            // Off with its group, it is back with it.
+            settings.set_group(Group::Controls, false);
+            assert!(!settings.plays(Sound::TalkingWhileMuted));
+            settings.set_group(Group::Controls, true);
+            assert!(settings.plays(Sound::TalkingWhileMuted));
+
+            settings.set_sound(Sound::TalkingWhileMuted, false);
+            assert!(settings.is_default());
+        }
+        // The list is only for sounds that wait to be asked for.
+        let odd: Settings = serde_json::from_str(r#"{"on":["poke","robot_joined"]}"#).unwrap();
+        assert!(odd.is_default());
     }
 
     /// What the versions read that know TeamSpeak's own pack alone.

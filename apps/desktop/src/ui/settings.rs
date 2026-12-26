@@ -301,7 +301,7 @@ struct Hit {
 
 /// Whether every word of `query` appears in `haystack`, whatever the case: "push-to-talk" finds
 /// "Push to talk", and "notifications" what only says notification. An empty query finds all.
-fn matches(haystack: &str, query: &str) -> bool {
+pub(super) fn matches(haystack: &str, query: &str) -> bool {
     let haystack = plain(haystack);
     plain(query)
         .split_whitespace()
@@ -316,7 +316,7 @@ fn touches(haystack: &str, query: &str) -> bool {
         .any(|word| holds(&haystack, word))
 }
 
-fn plain(words: &str) -> String {
+pub(super) fn plain(words: &str) -> String {
     words.to_lowercase().replace('-', " ")
 }
 
@@ -3966,8 +3966,8 @@ fn muting_section(s: &App, t: &Theme, k: &Kit) -> Section {
                 t,
                 "Tell me when I talk while muted",
                 Some(
-                    "With a notice, or a sound while the window is out of sight, once a minute \
-                     at most.",
+                    "With a notice, once a minute at most. Sound has a sound for while the \
+                     window is out of sight.",
                 ),
                 switch(
                     "muted-notice",
