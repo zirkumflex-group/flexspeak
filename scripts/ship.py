@@ -57,6 +57,13 @@ def changed_files():
     return sorted({*names, *output("git", "ls-files", "--others", "--exclude-standard").splitlines()})
 
 
+def pull_request_files(number):
+    """Every file of a pull request. `gh pr diff` refuses one of more than 20,000 lines, and `files`
+    from `gh pr view` stops at 100."""
+    return gh("api", "--paginate", f"repos/{REPOSITORY}/pulls/{number}/files?per_page=100",
+              "--jq", ".[] | .filename, (.previous_filename // empty)").splitlines()
+
+
 def push_paths(workflow):
     """The `paths` filter of a workflow's `push` trigger, in order."""
     text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
@@ -225,11 +232,7 @@ def pull_request(number, *fields):
 
 
 def plan(options):
-    if options.number:
-        # Not `files` from gh, which stops at 100.
-        files = gh("pr", "diff", options.number, "--name-only").splitlines()
-    else:
-        files = changed_files()
+    files = pull_request_files(options.number) if options.number else changed_files()
     print("Merging publishes:")
     print("\n".join(f"- {line}" for line in consequences(files)))
 
@@ -351,7 +354,7 @@ def follow(options):
     pr = wait("the merge", merged, 40)
     commit = pr["mergeCommit"]["oid"]
     print(f"#{pr['number']} is on main as {commit[:7]}.", flush=True)
-    files = gh("pr", "diff", pr["number"], "--name-only").splitlines()
+    files = pull_request_files(pr["number"])
 
     def finished(workflow):
         def ready():
