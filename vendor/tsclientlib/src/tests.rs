@@ -1,6 +1,6 @@
 use once_cell::sync::Lazy;
 use ts_bookkeeping::messages::s2c::InMessage;
-use tsproto_packets::packets::{Direction, Flags, OutPacket, PacketType};
+use tsproto_packets::packets::{Direction, Flags, OutCommand, OutPacket, PacketType};
 
 static TRACING: Lazy<()> = Lazy::new(|| tracing_subscriber::fmt().with_test_writer().init());
 
@@ -24,6 +24,25 @@ fn an_error_reply_with_an_unknown_id_still_settles_its_command() {
 	assert_eq!(crate::unknown_error_reply(b"error id=0 msg=ok return_code=17"), None);
 	assert_eq!(crate::unknown_error_reply(b"error id=5635 msg=no\\scode"), None);
 	assert_eq!(crate::unknown_error_reply(b"notifystreamstopped id=5635"), None);
+}
+
+#[test]
+fn the_return_code_goes_into_the_first_part() {
+	let written = |parts: &[u16]| {
+		let mut packet =
+			OutCommand::new(Direction::C2S, Flags::empty(), PacketType::Command, "clientmove");
+		packet.write_arg("cid", &4);
+		for (index, part) in parts.iter().enumerate() {
+			if index > 0 {
+				packet.start_new_part();
+			}
+			packet.write_arg("clid", part);
+		}
+		crate::write_return_code(&mut packet, 17);
+		String::from_utf8(packet.0.content().to_vec()).unwrap()
+	};
+	assert_eq!(written(&[1]), "clientmove cid=4 clid=1 return_code=17");
+	assert_eq!(written(&[1, 2, 3]), "clientmove cid=4 clid=1 return_code=17|clid=2|clid=3");
 }
 
 /// How a server greets us. We are 1.

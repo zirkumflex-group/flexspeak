@@ -584,13 +584,15 @@ impl AudioHub {
     /// nor while the devices are opening or closing: this is called from the window's thread,
     /// which must not wait for them.
     pub fn play(&self, chime: Chime) {
-        /// More than the device will line up anyway, should it stop taking them.
+        /// More than the device plays at once anyway, should it stop taking them.
         const PENDING: usize = 8;
         if let Ok(device) = self.device.try_lock()
             && let Some(device) = device.as_ref()
         {
             let mut sounds = lock(&device.shared.sounds);
-            if sounds.len() < PENDING {
+            // Ten people moved together are ten times the same news, and leave room for the rest.
+            let known = !chime.urgent && sounds.iter().any(|due| due.id == chime.id);
+            if sounds.len() < PENDING && !known {
                 sounds.push(chime);
             }
         }

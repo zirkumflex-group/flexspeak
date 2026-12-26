@@ -450,8 +450,8 @@ impl Sound {
         }
     }
 
-    /// Whether this answers something you just did, so it plays at once, in place of whatever
-    /// was playing. Everything else waits its turn.
+    /// Whether this answers something you just did, so it always plays, in place of the last one
+    /// that did.
     pub fn urgent(self) -> bool {
         matches!(
             self,

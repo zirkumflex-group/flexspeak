@@ -818,17 +818,17 @@ impl AudioEngine {
         }
     }
 
-    /// Plays a short sound over the voices, after any sound already going unless it is urgent.
+    /// Plays a short sound over the voices and any sound already going.
     pub fn play(&mut self, chime: Chime) {
         self.chimes.add(chime);
     }
 
-    /// Whether a notification sound is playing or waiting.
+    /// Whether a notification sound is playing.
     pub fn sounding(&self) -> bool {
         self.chimes.sounding()
     }
 
-    /// Drops every notification sound, playing or waiting.
+    /// Drops every notification sound.
     pub fn hush(&mut self) {
         self.chimes = Chimes::default();
     }
@@ -1267,35 +1267,36 @@ fn soft_limit(sample: f32) -> f32 {
 /// One notification sound on its way to the output.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chime {
-    /// Which sound this is. One that is already playing or waiting isn't added again.
+    /// Which sound this is. One that has only just begun isn't added again.
     pub id: u16,
-    /// Starts now, in place of whatever was playing: what you just did yourself must answer at
-    /// once, and doing it again must not line up behind itself.
+    /// Answers something you just did yourself. It always plays, and in place of the one before
+    /// it, so that doing something over and over doesn't pile up.
     pub urgent: bool,
     pub samples: Vec<f32>,
 }
 
-/// The sounds due on the output: one playing, and a short line behind it.
+/// The sounds playing on the output, over each other.
 ///
-/// Sounds wait their turn rather than cut each other off, but only a little: a burst of events
-/// is heard as its first few sounds, not as a backlog that plays on after it is over.
+/// None waits for another: what happens together is heard together, and a burst of events is
+/// over when they are, instead of playing on as a backlog.
 #[derive(Debug, Default)]
 struct Chimes {
-    playing: VecDeque<f32>,
-    playing_id: Option<u16>,
-    /// How much of the playing sound has been heard.
+    playing: Vec<Playing>,
+}
+
+#[derive(Debug)]
+struct Playing {
+    chime: Chime,
+    /// How much of it has been heard.
     played: usize,
-    waiting: VecDeque<Chime>,
 }
 
 impl Chimes {
-    /// How many sounds may wait behind the one playing.
-    const WAITING: usize = 2;
-    /// A sound that would start later than this says nothing useful any more.
-    const LATE: usize = RATE * 3;
+    /// How many sounds may play at once. More than these only make noise.
+    const AT_ONCE: usize = 4;
     /// The same sound again this soon is the same news, as when several people arrive at once.
     const REPEAT: usize = RATE;
-    /// How long a replaced sound takes to fade, so cutting it doesn't click.
+    /// How long a sound that is cut off takes to fade, so it doesn't click.
     const FADE: usize = RATE / 200;
 
     fn add(&mut self, chime: Chime) {
@@ -1303,52 +1304,51 @@ impl Chimes {
             return;
         }
         if chime.urgent {
-            self.waiting.retain(|waiting| waiting.id != chime.id);
-            let fading: Vec<f32> = self.playing.iter().take(Self::FADE).copied().collect();
-            self.start(chime);
-            let length = fading.len();
-            for (index, (sample, old)) in self.playing.iter_mut().zip(fading).enumerate() {
-                *sample += old * (length - index) as f32 / length as f32;
+            for playing in &mut self.playing {
+                if playing.chime.urgent || playing.chime.id == chime.id {
+                    playing.cut();
+                }
             }
-            return;
+        } else {
+            let same_news =
+                |playing: &Playing| playing.chime.id == chime.id && playing.played < Self::REPEAT;
+            if self.playing.len() >= Self::AT_ONCE || self.playing.iter().any(same_news) {
+                return;
+            }
         }
-        if !self.sounding() {
-            return self.start(chime);
-        }
-        let repeated = (self.playing_id == Some(chime.id) && self.played < Self::REPEAT)
-            || self.waiting.iter().any(|waiting| waiting.id == chime.id);
-        let delay = self.playing.len()
-            + self
-                .waiting
-                .iter()
-                .map(|waiting| waiting.samples.len())
-                .sum::<usize>();
-        if !repeated && self.waiting.len() < Self::WAITING && delay <= Self::LATE {
-            self.waiting.push_back(chime);
-        }
-    }
-
-    fn start(&mut self, chime: Chime) {
-        self.playing = chime.samples.into();
-        self.playing_id = Some(chime.id);
-        self.played = 0;
+        self.playing.push(Playing { chime, played: 0 });
     }
 
     fn next(&mut self) -> Option<f32> {
         if self.playing.is_empty() {
-            let chime = self.waiting.pop_front()?;
-            self.start(chime);
+            return None;
         }
-        let sample = self.playing.pop_front();
-        self.played += 1;
-        if self.playing.is_empty() {
-            self.playing_id = None;
-        }
-        sample
+        let mut mixed = 0.0;
+        self.playing.retain_mut(|playing| {
+            mixed += playing.chime.samples[playing.played];
+            playing.played += 1;
+            playing.played < playing.chime.samples.len()
+        });
+        Some(mixed)
     }
 
     fn sounding(&self) -> bool {
-        !self.playing.is_empty() || !self.waiting.is_empty()
+        !self.playing.is_empty()
+    }
+}
+
+impl Playing {
+    /// Ends it within [`Chimes::FADE`].
+    fn cut(&mut self) {
+        let left = self.chime.samples.len() - self.played;
+        // One that is fading already goes on as it was.
+        if left <= Chimes::FADE {
+            return;
+        }
+        self.chime.samples.truncate(self.played + Chimes::FADE);
+        for (index, sample) in self.chime.samples[self.played..].iter_mut().enumerate() {
+            *sample *= (Chimes::FADE - index) as f32 / Chimes::FADE as f32;
+        }
     }
 }
 
@@ -2324,87 +2324,83 @@ mod tests {
     }
 
     #[test]
-    fn sounds_wait_their_turn_instead_of_cutting_each_other_off() {
+    fn sounds_play_over_each_other() {
         let mut chimes = Chimes::default();
-        chimes.add(chime(1, 0.1, 3));
-        chimes.add(chime(2, 0.2, 2));
-        assert_eq!(chimes.next(), Some(0.1), "the first is already playing");
-        chimes.add(chime(3, 0.3, 1));
-        assert_eq!(heard(&mut chimes), [0.1, 0.1, 0.2, 0.2, 0.3]);
+        chimes.add(chime(1, 0.25, 3));
+        chimes.add(chime(2, 0.5, 2));
+        assert_eq!(chimes.next(), Some(0.75), "both at once");
+        chimes.add(chime(3, 1.0, 1));
+        assert_eq!(heard(&mut chimes), [1.75, 0.25]);
         assert!(!chimes.sounding());
         chimes.add(chime(1, 0.1, 0));
         assert!(!chimes.sounding(), "nothing to play");
     }
 
     #[test]
-    fn a_burst_of_sounds_is_cut_down_to_its_first_few() {
+    fn a_burst_of_the_same_news_is_heard_once() {
+        // Five people arriving at once are one sound, no louder than for one of them, and so
+        // are two a moment apart.
         let mut chimes = Chimes::default();
-        for id in 1..=10 {
-            chimes.add(chime(id, f32::from(id), 2));
-        }
-        assert_eq!(heard(&mut chimes), [1.0, 1.0, 2.0, 2.0, 3.0, 3.0]);
-
-        // Five people arriving at once are one sound, and so are two a moment apart.
         for _ in 0..5 {
-            chimes.add(chime(7, 0.7, RATE * 2));
+            chimes.add(chime(7, 0.5, RATE * 2));
         }
-        assert!(chimes.waiting.is_empty());
+        assert_eq!(chimes.next(), Some(0.5));
         for _ in 0..RATE / 2 {
             chimes.next();
         }
-        chimes.add(chime(7, 0.7, RATE * 2));
-        assert!(chimes.waiting.is_empty(), "still the same news");
+        chimes.add(chime(7, 0.5, RATE * 2));
+        assert_eq!(chimes.playing.len(), 1, "still the same news");
         // Later than that it is someone else, heard once more however many follow.
         for _ in 0..RATE {
             chimes.next();
         }
-        chimes.add(chime(7, 0.7, RATE * 2));
-        chimes.add(chime(7, 0.7, RATE * 2));
-        assert_eq!(chimes.waiting.len(), 1);
+        chimes.add(chime(7, 0.5, RATE * 2));
+        chimes.add(chime(7, 0.5, RATE * 2));
+        assert_eq!(chimes.playing.len(), 2);
 
-        // Nothing lines up to start seconds after the event it is about.
+        // Many different ones stay within bounds.
         let mut chimes = Chimes::default();
-        chimes.add(chime(1, 0.1, Chimes::LATE + 1));
-        chimes.add(chime(2, 0.2, 2));
-        assert!(chimes.waiting.is_empty(), "would start too late");
-        for _ in 0..2 {
-            chimes.next();
+        for id in 1..=10 {
+            chimes.add(chime(id, 0.1, 2));
         }
-        chimes.add(chime(2, 0.2, 2));
-        assert_eq!(chimes.waiting.len(), 1);
+        assert_eq!(chimes.playing.len(), Chimes::AT_ONCE);
     }
 
     #[test]
-    fn what_you_just_did_is_heard_at_once_and_never_lines_up() {
-        // Like a real sound, it starts from silence.
+    fn what_you_do_over_and_over_does_not_pile_up() {
         let urgent = |id, level: f32| Chime {
             id,
             urgent: true,
-            samples: [vec![0.0; Chimes::FADE], vec![level; Chimes::FADE]].concat(),
+            samples: vec![level; Chimes::FADE * 3],
         };
         let mut chimes = Chimes::default();
-        chimes.add(chime(1, 0.5, RATE));
-        chimes.add(chime(2, 0.2, 2));
-        chimes.next();
-        // Muting and unmuting over and over: only the last one is left to play.
-        for _ in 0..6 {
-            chimes.add(urgent(8, 0.1));
-            chimes.add(urgent(9, 0.3));
+        for id in 1..=Chimes::AT_ONCE as u16 {
+            chimes.add(chime(id, 0.0, 2));
         }
+        chimes.add(urgent(8, 0.5));
+        assert_eq!(chimes.next(), Some(0.5), "heard however much is going on");
+        chimes.next();
+        chimes.add(urgent(9, 0.25));
         let played = heard(&mut chimes);
-        assert_eq!(played.len(), Chimes::FADE * 2 + 2, "then what was waiting");
-        assert_eq!(played[0], 0.5, "carries on from where the old sound was");
+        assert_eq!(played.len(), Chimes::FADE * 3, "only the last one is left");
+        assert_eq!(played[0], 0.75, "carries on from where the old sound was");
         assert!(
             played[..Chimes::FADE]
                 .windows(2)
-                .all(|pair| pair[1] < pair[0])
+                .all(|pair| pair[1] < pair[0]),
+            "which fades out under the new one"
         );
-        assert!(
-            played[Chimes::FADE - 1] < 0.01,
-            "and fades out under the new one"
-        );
-        assert_eq!(played[Chimes::FADE..Chimes::FADE * 2], [0.3; Chimes::FADE]);
-        assert_eq!(played[Chimes::FADE * 2..], [0.2, 0.2]);
+        assert_eq!(played[Chimes::FADE..], [0.25; Chimes::FADE * 2]);
+        // Without a moment between them either.
+        for id in [8, 9, 8, 9] {
+            chimes.add(urgent(id, 0.1));
+        }
+        assert_eq!(heard(&mut chimes).len(), Chimes::FADE * 3);
+        // What happens on the server plays on beside it.
+        chimes.add(chime(1, 0.25, RATE));
+        chimes.add(urgent(8, 0.5));
+        assert_eq!(chimes.next(), Some(0.75));
+        assert_eq!(heard(&mut chimes).len(), RATE - 1);
     }
 
     #[test]
