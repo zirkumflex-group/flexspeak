@@ -40,6 +40,8 @@ Local changes:
   reconnect, and moving elsewhere forgets it.
 - `Connection::get_server_address` and `get_server_silence`, and `ConnectOptions::on_socket`,
   which hands out the UDP socket once it is made.
+- `Connection::set_identity` has the next connection go by another identity, so that changing it
+  is a reconnect.
 - The return code of a command with several parts goes into the first (`write_return_code`);
   upstream appends it to the last.
 - The jitter buffer in `src/audio.rs` is largely rewritten: packets that come out of order at

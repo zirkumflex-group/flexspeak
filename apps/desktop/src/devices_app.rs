@@ -28,10 +28,8 @@ fn notice(problem: Problem) -> Source {
 impl App {
     /// Whether a list of devices is on screen.
     pub fn devices_listed(&self) -> bool {
-        matches!(
-            self.settings_page,
-            Some(SettingsPage::Microphone | SettingsPage::Sound)
-        ) || self.onboarding == Some(onboarding::Step::Devices)
+        self.settings_page == Some(SettingsPage::Audio)
+            || self.onboarding == Some(onboarding::Step::Audio)
     }
 
     /// Looks which devices there are, beside this thread and one look at a time.
@@ -352,15 +350,14 @@ mod tests {
         let mut app = App::with_devices(Devices::default(), None);
         assert!(!app.devices_listed());
         for (page, listed) in [
-            (SettingsPage::Microphone, true),
-            (SettingsPage::Sound, true),
+            (SettingsPage::Audio, true),
             (SettingsPage::Shortcuts, false),
         ] {
             app.settings_page = Some(page);
             assert_eq!(app.devices_listed(), listed, "{page:?}");
         }
         app.settings_page = None;
-        app.onboarding = Some(onboarding::Step::Devices);
+        app.onboarding = Some(onboarding::Step::Audio);
         assert!(app.devices_listed());
         app.onboarding = None;
 

@@ -2,13 +2,12 @@ use crate::settings::DefaultChannel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
-    Username,
-    Server,
+    /// What people call you and the servers you use, typed in or brought over from TeamSpeak.
+    Start,
     /// Only where the system still has to be asked for something.
     Permissions,
-    Devices,
-    Chat,
-    Hotkeys,
+    /// What you talk and listen with, and how you talk.
+    Audio,
     /// Signing in to the backend, or skipping it. Setup is saved before it, so leaving here
     /// either way only closes setup. Builds without a backend never show it.
     Account,
@@ -17,37 +16,23 @@ pub enum Step {
 impl Step {
     /// Every step there is, in order. A setup has those of them it has a use for
     /// (`App::setup_steps`).
-    pub const ALL: [Self; 7] = [
-        Self::Username,
-        Self::Server,
-        Self::Permissions,
-        Self::Devices,
-        Self::Chat,
-        Self::Hotkeys,
-        Self::Account,
-    ];
+    pub const ALL: [Self; 4] = [Self::Start, Self::Permissions, Self::Audio, Self::Account];
 
     /// The step's name in the row of steps.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Username => "Nickname",
-            Self::Server => "Server",
+            Self::Start => "Name and Server",
             Self::Permissions => "Permissions",
-            Self::Devices => "Audio",
-            Self::Chat => "Chat",
-            Self::Hotkeys => "Shortcuts",
+            Self::Audio => "Audio",
             Self::Account => "Account",
         }
     }
-    /// What the step asks, over its fields.
+    /// What the step is about, over its fields.
     pub fn title(self) -> &'static str {
         match self {
-            Self::Username => "What should people call you?",
-            Self::Server => "Which server do you use?",
+            Self::Start => "Your Name and Servers",
             Self::Permissions => "What may Flexspeak use?",
-            Self::Devices => "What do you talk and listen with?",
-            Self::Chat => "How should chat look?",
-            Self::Hotkeys => "Which keys mute and deafen you?",
+            Self::Audio => "How do you talk and listen?",
             Self::Account => "Do you want an account?",
         }
     }
@@ -61,13 +46,14 @@ impl Step {
         let before = steps.iter().take_while(|step| **step != self);
         before.last().copied()
     }
+    /// Whether what this step has is enough to go on. A server can also be added later.
     pub fn validate(self, nickname: &str, address: &str) -> Result<(), &'static str> {
         match self {
-            Self::Username => nickname_problem(nickname).map_or(Ok(()), Err),
-            Self::Server if address.trim().is_empty() => {
-                Err("Enter the server you want to connect to.")
-            }
-            Self::Server => normalize_address(address).map(drop),
+            Self::Start => match nickname_problem(nickname) {
+                Some(problem) => Err(problem),
+                None if address.trim().is_empty() => Ok(()),
+                None => normalize_address(address).map(drop),
+            },
             _ => Ok(()),
         }
     }
@@ -225,8 +211,8 @@ pub fn normalize_address(address: &str) -> Result<String, &'static str> {
 mod tests {
     use super::*;
     #[test]
-    fn setup_requires_identity_and_server_and_visits_every_step_in_order() {
-        let mut step = Step::Username;
+    fn setup_asks_for_a_nickname_and_visits_every_step_in_order() {
+        let mut step = Step::Start;
         assert!(step.validate("   ", "server").is_err());
         assert!(step.previous(&Step::ALL).is_none());
         for expected in Step::ALL.iter().skip(1) {
@@ -237,19 +223,19 @@ mod tests {
         }
         assert!(step.next(&Step::ALL).is_none());
         // A setup without a step goes past it both ways.
-        let fewer = [Step::Username, Step::Server, Step::Devices];
-        assert_eq!(Step::Server.next(&fewer), Some(Step::Devices));
-        assert_eq!(Step::Devices.previous(&fewer), Some(Step::Server));
-        assert_eq!(Step::Devices.next(&fewer), None);
-        assert!(Step::Server.validate("Alex", "").is_err());
-        assert!(Step::Server.validate("Alex", "voice.example:9987").is_ok());
-        assert!(Step::Server.validate("Alex", "voice.example:port").is_err());
+        let fewer = [Step::Start, Step::Audio];
+        assert_eq!(Step::Start.next(&fewer), Some(Step::Audio));
+        assert_eq!(Step::Audio.previous(&fewer), Some(Step::Start));
+        assert_eq!(Step::Audio.next(&fewer), None);
+        assert!(Step::Start.validate("Alex", " ").is_ok(), "added later");
+        assert!(Step::Start.validate("Alex", "voice.example:9987").is_ok());
+        assert!(Step::Start.validate("Alex", "voice.example:port").is_err());
     }
 
     #[test]
     fn nicknames_are_checked_against_what_servers_accept() {
-        assert!(Step::Username.validate("Al", "").is_err());
-        assert!(Step::Username.validate("  Alex  ", "").is_ok());
+        assert!(Step::Start.validate("Al", "").is_err());
+        assert!(Step::Start.validate("  Alex  ", "").is_ok());
         assert_eq!(nickname_problem(""), Some("Enter a nickname."));
         assert!(nickname_problem(&"x".repeat(30)).is_none());
         assert!(nickname_problem(&"x".repeat(31)).is_some());

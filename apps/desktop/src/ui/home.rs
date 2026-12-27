@@ -13,7 +13,7 @@ use super::widgets::{
 };
 use super::{
     ServersMenu, channel_info, chat, connection, dispatch, icons, log, members, menus, monster,
-    rail, send, statistics, streams,
+    rail, send, settings, statistics, streams,
 };
 use crate::extras::Extra;
 use crate::whisper_app::Msg;
@@ -124,9 +124,9 @@ fn header(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
             bar.child(text(title).font(ty::HEADING).color(t.text).truncate())
         }
     };
-    bar = bar
-        .child(el().grow(1.0))
-        .child(connection::reading(s, t).mr(4.0));
+    // Without a server there is no connection to speak of.
+    let reading = (!s.sessions.is_empty()).then(|| connection::reading(s, t).mr(4.0));
+    bar = bar.child(el().grow(1.0)).children(reading);
     bar = bar.children(trackers(s, t));
     let open = s.settings_page.is_some();
     bar = bar.child(icon_button(
@@ -352,16 +352,31 @@ fn unstable_strip(s: &App, t: &Theme, (seconds, health): (u64, usage::Health)) -
 fn reconnecting_strip(s: &App, t: &Theme) -> El {
     let session = s.server();
     let wait = session.retry_in(Instant::now());
+    let cause = session.outage.map(|outage| outage.cause);
+    let asked = matches!(cause, None | Some(client::Cause::Requested));
+    // Nothing was lost where you wanted a new connection yourself.
+    let (title, detail) = if asked && wait.is_none() {
+        let detail = if session.recognition.changing() {
+            let whose = if session.identity.is_some() {
+                "your TeamSpeak"
+            } else {
+                "Flexspeak's own"
+            };
+            format!("With {whose} identity…")
+        } else {
+            "Starting a new connection…".into()
+        };
+        ("Reconnecting", detail)
+    } else {
+        let detail = reconnect_detail(cause, wait, "reconnecting…");
+        ("Connection lost", detail)
+    };
     strip(
         t,
         "reconnecting-strip",
         rail::down_dot(t, session),
-        "Connection lost",
-        reconnect_detail(
-            session.outage.map(|outage| outage.cause),
-            wait,
-            "reconnecting…",
-        ),
+        title,
+        detail,
     )
     .child(button(
         t,
@@ -419,6 +434,36 @@ fn pane(t: &Theme) -> El {
     col().h_full().fill(t.canvas)
 }
 
+/// Who you connect as, which leads to where that is changed.
+fn connect_as(t: &Theme, nickname: &str) -> El {
+    row()
+        .key("home-nickname")
+        .role("button")
+        .label(format!("Connect as {nickname}. Change your nickname"))
+        .help("Change your nickname")
+        .h(size::CONTROL)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .min_w(0.0)
+        .radius(radius::CONTROL)
+        .focusable(true)
+        .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.wash(0.06))
+        .press(t.wash(0.10))
+        .on_press(settings::change_nickname)
+        .child(
+            text(format!("Connect as {nickname}"))
+                .font(ty::SMALL)
+                .color(t.muted)
+                .truncate_fade()
+                .min_w(0.0)
+                .a11y_hidden(),
+        )
+        .child(icon(&icons::PENCIL, 12.0).color(t.faint).a11y_hidden())
+}
+
 /// The saved servers, each with its own Connect. Only a microphone test holds them back. The card
 /// is as tall as they are; where the window hasn't the room for all of them, the list scrolls.
 fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
@@ -432,23 +477,10 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
                 .px(8.0)
                 .gap(8.0)
                 .center_y()
-                .child(heading(t, "Saved Servers").grow(1.0))
-                // Who you connect as: a plain caption, not a control.
-                .child(
-                    text(format!("Connect as {}", saved.nickname))
-                        .font(ty::SMALL)
-                        .color(t.muted)
-                        .truncate_fade()
-                        .min_w(0.0),
-                )
-                .child(icon_button(
-                    t,
-                    "add-server",
-                    &icons::PLUS,
-                    "Add server",
-                    Variant::Ghost,
-                    Some(Message::AddServer),
-                )),
+                .child(heading(t, "Servers").shrink_by(0.0))
+                .child(el().grow(1.0))
+                .child(connect_as(t, &saved.nickname))
+                .child(settings::add_button(t, "add-server").shrink_by(0.0)),
         );
         let ready = s.permissions.pending.is_none();
         let mut list = col().key("server-list").w_full().gap(2.0);
@@ -499,19 +531,29 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
     } else {
         content = content
             .px(8.0)
-            .child(super::widgets::title(t, "No saved server yet"))
+            .child(super::widgets::title(t, "Add Your First Server"))
+            .child(muted(
+                t,
+                "All you need is its address, such as voice.example.org.",
+            ))
             .child(
-                button(
-                    t,
-                    "open-settings",
-                    "Add Server",
-                    Some(&icons::PLUS),
-                    Variant::Primary,
-                    Some(Message::AddServer),
-                )
-                .self_end(),
+                row()
+                    .w_full()
+                    .gap(size::GAP)
+                    .justify_end()
+                    .children(settings::import_button(s, t, "home-import-servers"))
+                    .child(button(
+                        t,
+                        "open-settings",
+                        "Add Server…",
+                        Some(&icons::PLUS),
+                        Variant::Primary,
+                        Some(Message::AddServer),
+                    )),
             );
     }
+    // How bringing over TeamSpeak's went, where the list alone doesn't tell.
+    content = content.children(settings::servers_note(s, t).map(|note| note.px(8.0)));
     let hero = card(t)
         .key("saved-server")
         .max_w(560.0)
@@ -534,8 +576,9 @@ fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
         .child(hero)
 }
 
-/// One saved server: its name and address, and Connect. While it connects, how that is going
-/// stands in the address's place, with the ways to try at once and to cancel.
+/// One saved server: its name, its address and who you are there where that isn't as everywhere,
+/// the way to all of it, and Connect. While it connects, how that is going stands in the
+/// address's place, with the ways to try at once and to cancel.
 fn server_row(
     s: &App,
     t: &Theme,
@@ -554,16 +597,19 @@ fn server_row(
     );
     // The card's heading says who you connect as; a server where you are someone else says so.
     let nickname = server.own_nickname().map(|name| format!("as {name}"));
-    let known: Vec<_> = server.subtitle().into_iter().chain(nickname).collect();
+    let identity = settings::identity_fact(s, server).filter(|_| !server.identity.is_empty());
+    let you: Vec<_> = nickname.into_iter().chain(identity).collect();
     if let Some(session) = session.filter(|session| !session.stopping) {
         names = names.child(attempt_line(session, t).key(format!("server-status-{index}")));
-    } else if !known.is_empty() {
+    } else if settings::identity_gone(s, server) {
         names = names.child(
-            text(known.join(" · "))
+            text("Its identity isn't on this computer")
                 .font(ty::SMALL)
-                .color(t.muted)
+                .color(t.fair)
                 .truncate_fade(),
         );
+    } else {
+        names = names.children(known_line(index, server.subtitle(), &you, t));
     }
     let (label, action) = if let Some(session) = session {
         (
@@ -624,7 +670,36 @@ fn server_row(
         .child(saved_tile(s, server.title(), &server.address))
         .child(names)
         .children(session.and_then(|session| try_now(session, t, &format!("try-now-{index}"))))
+        .children((!mine).then(|| settings::edit_button(t, "home-edit", index, server).mr(-4.0)))
         .child(connect)
+}
+
+/// Where the server at `index` is and who you are there, on one line of its row. A long address
+/// gives way to who you are.
+fn known_line(index: usize, place: Option<String>, you: &[String], t: &Theme) -> Option<El> {
+    let words = |key: &str, words: String, whole: String| {
+        text(words)
+            .key(format!("server-{key}-{index}"))
+            .font(ty::SMALL)
+            .color(t.muted)
+            .truncate_fade()
+            .min_w(0.0)
+            .help_when_truncated(whole)
+    };
+    let you = you.join(" · ");
+    let (Some(place), false) = (&place, you.is_empty()) else {
+        let one = place.or_else(|| (!you.is_empty()).then_some(you));
+        return one.map(|one| words("place", one.clone(), one));
+    };
+    let place = words("place", place.clone(), place.clone());
+    let you = words("you", format!("· {you}"), you);
+    Some(
+        row()
+            .w_full()
+            .gap(3.0)
+            .child(place.shrink())
+            .child(you.shrink_by(0.0).max_w(260.0)),
+    )
 }
 
 /// How a server's connection is coming along, on one line of its row. What comes first gives way
@@ -784,7 +859,10 @@ fn servers_menu(s: &App, t: &Theme, key: &str, joined: bool) -> Menu {
         }
     }
     if let Some(session) = s.active.and_then(|id| s.session(id)).filter(|_| joined) {
-        menu = menu.separator();
+        // One group for what is about the server on screen.
+        if !s.live() {
+            menu = menu.separator();
+        }
         for (item, message) in rail::leaving(s, t, session, "servers") {
             menu = menu.item(pick(item, message));
         }

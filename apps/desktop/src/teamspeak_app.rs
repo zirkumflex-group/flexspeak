@@ -19,7 +19,7 @@ pub enum Msg {
     TookOver(Imported, Vec<Program>),
     /// Setup: leaves the bookmark with this address out of the servers it adds.
     LeaveOut(String),
-    /// Settings: reads the bookmarks, to pick from.
+    /// Reads the bookmarks, to pick from: in Settings, or in place of adding one by hand.
     Import,
     Found(Imported, Vec<Program>),
     Pick(usize, bool),
@@ -44,9 +44,9 @@ pub struct State {
     /// How the identities came over with the rest. An import asked for beside the picker of
     /// one says so there.
     pub identities: Option<Result<String, String>>,
-    /// The bookmarks to pick from, while the dialog in Settings is open.
+    /// The bookmarks to pick from, while that dialog is open.
     pub import: Option<Import>,
-    /// How the last import in Settings went, or why it didn't work.
+    /// How the last import of bookmarks went, or why it didn't work.
     pub note: Option<Result<String, String>>,
 }
 
@@ -57,7 +57,7 @@ impl State {
     }
 }
 
-/// The dialog in Settings.
+/// The dialog with the bookmarks to pick from.
 #[derive(Debug, Clone, Default)]
 pub struct Import {
     /// The ones that aren't saved here yet.
@@ -178,8 +178,9 @@ impl App {
                 return read(databases, Msg::Found);
             }
             Msg::Found(found, unread) => {
-                // Settings closed meanwhile: nobody waits for it any more.
-                if std::mem::take(&mut self.teamspeak.reading) && self.settings_page.is_some() {
+                // Settings or the dialog closed meanwhile: nobody waits for it any more.
+                let waiting = self.settings_page.is_some() || self.adding_server();
+                if std::mem::take(&mut self.teamspeak.reading) && waiting {
                     self.bookmarks_found(found, unread);
                 }
             }
@@ -232,7 +233,7 @@ impl App {
         self.teamspeak.reading || self.identities.importing || self.contacts_reading
     }
 
-    fn took_over(&mut self, found: Imported, unread: Vec<Program>) {
+    fn took_over(&mut self, mut found: Imported, unread: Vec<Program>) {
         tracing::info!(
             nickname = found.nickname.is_some(),
             bookmarks = found.bookmarks.len(),
@@ -243,24 +244,22 @@ impl App {
             "TeamSpeak's settings read for setup"
         );
         if unread.len() < self.identities.teamspeak.len() {
-            self.apply_teamspeak(&found);
+            self.apply_teamspeak(&mut found);
             self.teamspeak.taken = Some(found);
             self.onboarding_error = None;
         }
         self.teamspeak.unread = unread;
     }
 
-    /// Fills in setup with what TeamSpeak has. Every value stays editable on its step.
-    fn apply_teamspeak(&mut self, found: &Imported) {
-        if self.nickname.trim().is_empty()
-            && let Some((_, nickname)) = &found.nickname
-        {
-            self.nickname.clone_from(nickname);
-        }
-        if self.address.trim().is_empty()
-            && let Some((_, first)) = found.bookmarks.first()
-        {
-            self.enter_setup_address(first.address.clone());
+    /// Fills in setup with what TeamSpeak has. Every value stays editable on its step; its
+    /// servers are listed there.
+    fn apply_teamspeak(&mut self, found: &mut Imported) {
+        let typed = self.nickname.trim();
+        match &found.nickname {
+            Some((_, name)) if typed.is_empty() => self.nickname.clone_from(name),
+            // The name you typed stays, so TeamSpeak's isn't among what came over.
+            Some((_, name)) if typed != name => found.nickname = None,
+            _ => {}
         }
         if let Some((_, wanted)) = &found.input
             && let Some(device) = device_here(wanted, &self.devices.inputs)
@@ -302,6 +301,12 @@ impl App {
         problems
     }
 
+    /// Whether the dialog that adds a server is open.
+    fn adding_server(&self) -> bool {
+        let editor = self.server_editor.as_ref();
+        editor.is_some_and(|editor| editor.index.is_none())
+    }
+
     /// Offers the bookmarks that aren't saved here yet, or says why there are none.
     fn bookmarks_found(&mut self, found: Imported, unread: Vec<Program>) {
         let all = found.bookmarks.len();
@@ -316,6 +321,10 @@ impl App {
             .collect();
         tracing::info!(all, new = new.len(), "TeamSpeak bookmarks read");
         if !new.is_empty() {
+            // They take the place of the one that was to be added by hand.
+            if self.adding_server() {
+                self.server_editor = None;
+            }
             self.teamspeak.import = Some(Import {
                 saved: all - new.len(),
                 found: new,

@@ -79,7 +79,7 @@ Link tracking must be off for the sending domain, so the email service doesn't r
 
 ## Signing in
 
-Four steps the first time, shown as a strip above the form. Later sign-ins are the passkey alone.
+Four steps the first time, shown as a strip above the form. Later sign-ins are the passkey alone. (Since late December 2026 it is less: the code from the email signs in by itself, the username is the nickname, and a passkey is there for those who made one. `PASSKEYS` in the backend's README says how a server asks for more.)
 
 | Step | The person | Can it be skipped? |
 | --- | --- | --- |

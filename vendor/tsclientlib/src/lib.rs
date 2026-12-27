@@ -1401,6 +1401,12 @@ impl Connection {
 		}
 	}
 
+	/// Be `identity` on the server from the next connection on, which [`Connection::reconnect`]
+	/// makes at once.
+	pub fn set_identity(&mut self, identity: Identity) {
+		self.options.identity = Some(identity);
+	}
+
 	/// Send audio to the server.
 	///
 	/// This function does only accept `Voice` and `VoiceWhisper` packets. Commands should be send

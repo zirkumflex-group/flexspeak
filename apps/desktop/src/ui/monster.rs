@@ -337,6 +337,14 @@ fn signed_out(s: &App) -> bool {
 /// In the page's place while signed out: the way to the account, which is in Settings.
 fn needs_account(s: &App, t: &Theme) -> El {
     let begun = !matches!(s.monster.gate, None | Some(Gate::Email));
+    let mark = el()
+        .size(44.0, 44.0)
+        .radius(22.0)
+        .fill(t.recess)
+        .border(1.0, t.hairline)
+        .center()
+        .child(icon(&icons::USER, 20.0).color(t.accent))
+        .a11y_hidden();
     col()
         .key("monster-needs-account")
         .w_full()
@@ -348,7 +356,7 @@ fn needs_account(s: &App, t: &Theme) -> El {
         .radius(radius::CARD)
         .fill(t.surface)
         .border(1.0, t.hairline)
-        .child(gate_mark(t, &icons::USER))
+        .child(mark)
         .child(title(t, "Sign In to Your Collection"))
         .child(muted(
             t,
@@ -368,58 +376,8 @@ fn needs_account(s: &App, t: &Theme) -> El {
             },
             None,
             Variant::Primary,
-            Some(Message::OpenSettings(SettingsPage::Account)),
+            Some(Message::OpenSettings(SettingsPage::Profile)),
         )]))
-}
-
-/// The sign-in steps, as the strip above the form names them.
-const GATE_STEPS: [&str; 5] = ["Email", "Code", "Passkey", "Username", "Identity"];
-
-/// The strip of steps: those done are ticked, the current one is filled.
-fn gate_steps(t: &Theme, current: usize) -> El {
-    let mut strip = row().w_full().center_y().gap(8.0).a11y_hidden();
-    for (n, name) in GATE_STEPS.into_iter().enumerate() {
-        if n > 0 {
-            let line = if n <= current { t.accent } else { t.hairline };
-            strip = strip.child(el().grow(1.0).h(1.0).fill(line));
-        }
-        let badge = el().size(22.0, 22.0).radius(11.0).center();
-        let badge = if n < current {
-            badge
-                .border(1.0, t.accent)
-                .child(icon(&icons::CHECK, 12.0).color(t.accent))
-        } else if n == current {
-            badge.fill(t.accent).child(
-                text((n + 1).to_string())
-                    .font(ty::SMALL_STRONG)
-                    .color(t.on_accent),
-            )
-        } else {
-            badge
-                .border(1.0, t.hairline)
-                .child(text((n + 1).to_string()).font(ty::SMALL).color(t.faint))
-        };
-        let ink = if n == current { t.text } else { t.faint };
-        strip = strip.child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(badge)
-                .child(text(name).font(ty::SMALL_STRONG).color(ink)),
-        );
-    }
-    strip
-}
-
-/// The round mark above a step's title.
-fn gate_mark(t: &Theme, glyph: &'static rune::Icon) -> El {
-    el().size(44.0, 44.0)
-        .radius(22.0)
-        .fill(t.recess)
-        .border(1.0, t.hairline)
-        .center()
-        .child(icon(glyph, 20.0).color(t.accent))
-        .a11y_hidden()
 }
 
 fn gate_buttons(buttons: impl IntoIterator<Item = El>) -> El {
@@ -432,11 +390,11 @@ fn gate_buttons(buttons: impl IntoIterator<Item = El>) -> El {
         .children(buttons)
 }
 
-/// The primary button of a step: its label while ready, "Sending…" while its request is out.
+/// The primary button of a step: what it does while ready, and `doing` while its request is out.
 fn gate_primary(
     t: &Theme,
     key: &str,
-    label: &str,
+    (label, doing): (&str, &str),
     glyph: Option<&'static rune::Icon>,
     busy: bool,
     message: Option<Message>,
@@ -444,7 +402,7 @@ fn gate_primary(
     button(
         t,
         key,
-        if busy { "Sending…" } else { label },
+        if busy { doing } else { label },
         glyph,
         Variant::Primary,
         message.filter(|_| !busy),
@@ -461,10 +419,10 @@ fn wrong_code(tries_left: Option<u32>) -> String {
     }
 }
 
-/// Signing in, on Settings' Account page: an email code, then a passkey, then a username for a
-/// new account, then the TeamSpeak identity if the person wants it linked.
-/// `in_setup` when it is setup's last step, which says what an account is for itself and has a
-/// row of steps already.
+/// Signing in, in Settings: an email address, the code sent there, and the TeamSpeak identity if
+/// the person wants it linked. A passkey is asked for where the server wants one, and a username
+/// where the nickname can't be it.
+/// `in_setup` when it is setup's account step, which says itself what an account is for.
 pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) -> El {
     let tracker = &s.monster;
     let busy = tracker.busy;
@@ -476,9 +434,21 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 .contains('@')
                 .then(|| act(Action::SendCode(email)))
                 .flatten();
-            vec![
-                title(t, "Sign In or Create an Account"),
-                muted(t, "We'll email you a six-digit code."),
+            let mut form = Vec::new();
+            let how = "We email you a code to sign in, so there's no password.";
+            if in_setup {
+                form.push(muted(t, how));
+            } else {
+                form.push(title(t, "Sign In or Create an Account"));
+                form.push(muted(
+                    t,
+                    format!(
+                        "An account keeps your settings, and what you track, on every computer \
+                         you use. {how}"
+                    ),
+                ));
+            }
+            form.extend([
                 field(
                     k,
                     &s.ui.monster_email,
@@ -491,7 +461,7 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                     gate_primary(
                         t,
                         "monster-send-code",
-                        "Send Code",
+                        ("Send Code", "Sending…"),
                         Some(&icons::MAIL),
                         busy,
                         next,
@@ -499,13 +469,15 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                     button(
                         t,
                         "monster-passkey-sign-in",
-                        "Sign In With a Passkey",
+                        "Use a Passkey",
                         Some(&icons::KEY_ROUND),
                         Variant::Ghost,
                         act(Action::PasskeySignIn).filter(|_| !busy),
-                    ),
+                    )
+                    .help("If your account has one"),
                 ]),
-            ]
+            ]);
+            form
         }
         Gate::Code {
             email,
@@ -513,9 +485,8 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
             tries_left,
             resent,
         } => {
-            let code = s.ui.monster_login_code.text.trim().to_owned();
-            let whole = code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit());
-            let next = whole.then(|| act(Action::CheckCode(code))).flatten();
+            let code = crate::monster::whole_code(&s.ui.monster_login_code.text);
+            let next = code.and_then(|code| act(Action::CheckCode(code)));
             let mut form = vec![
                 title(t, "Check Your Email"),
                 muted(
@@ -537,7 +508,14 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 form.push(faint(t, "New code sent. The old one no longer works."));
             }
             form.push(gate_buttons([
-                gate_primary(t, "monster-check-code", "Continue", None, busy, next),
+                gate_primary(
+                    t,
+                    "monster-check-code",
+                    ("Continue", "Checking…"),
+                    None,
+                    busy,
+                    next,
+                ),
                 button(
                     t,
                     "monster-send-again",
@@ -640,6 +618,10 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
             }));
             form
         }
+        // The nickname is being taken as it, which is a moment.
+        Gate::Name { .. } if tracker.naming => {
+            vec![title(t, "Signing In…").key("monster-signing-in")]
+        }
         Gate::Name { asked } => {
             let typed = s.ui.monster_name.text.clone();
             let next = (!typed.trim().is_empty())
@@ -686,6 +668,34 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                         None,
                         Variant::Ghost,
                         act(Action::KeepName).filter(|_| !busy),
+                    ),
+                ]),
+            ]
+        }
+        // One to link needs no list of it.
+        Gate::Identity(found)
+            if !tracker.identities_asked
+                && matches!(&found[..], [identity] if !identity.linked) =>
+        {
+            vec![
+                title(t, "Link Your TeamSpeak Identity?"),
+                muted(t, LINKING),
+                gate_buttons([
+                    gate_primary(
+                        t,
+                        "monster-link-identity-0",
+                        ("Link", "Linking…"),
+                        Some(&icons::LINK),
+                        busy,
+                        act(Action::Link(0)),
+                    ),
+                    button(
+                        t,
+                        "monster-enter",
+                        "Not Now",
+                        None,
+                        Variant::Ghost,
+                        act(Action::Enter),
                     ),
                 ]),
             ]
@@ -783,11 +793,11 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                         t,
                         "monster-link-all",
                         if none_linked {
-                            format!("Link All {unlinked}")
+                            "Link All"
                         } else if unlinked == 1 {
-                            "Link the Other One".to_owned()
+                            "Link the Other One"
                         } else {
-                            format!("Link the Other {unlinked}")
+                            "Link the Others"
                         },
                         Some(&icons::LINK),
                         Variant::Primary,
@@ -800,7 +810,7 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                     if s.monster.identities_asked {
                         "Done"
                     } else if none_linked {
-                        "Skip for Now"
+                        "Not Now"
                     } else {
                         "Continue"
                     },
@@ -820,20 +830,11 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                     t,
                     if tracker.identities_asked {
                         "Linked Identities"
-                    } else if found.len() > 1 {
-                        "Link Your TeamSpeak Identities"
                     } else {
-                        "Link Your TeamSpeak Identity"
+                        "Link Your TeamSpeak Identities?"
                     },
                 ),
-                muted(
-                    t,
-                    if tracker.identities_asked {
-                        "Your channel sees your caffeine and new cards under these."
-                    } else {
-                        "Optional. Your channel then sees your caffeine and new cards."
-                    },
-                ),
+                muted(t, LINKING),
                 list,
                 gate_buttons(buttons),
             ]
@@ -847,42 +848,22 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
             error_text(t, problem.clone()).key("monster-gate-problem"),
         );
     }
-    // Setup has a row of steps of its own, and a small window no room for a second one.
-    let mark = (!in_setup).then(|| {
-        gate_mark(
-            t,
-            match gate {
-                Gate::Email | Gate::Code { .. } => &icons::MAIL,
-                Gate::Passkey { .. } => &icons::KEY_ROUND,
-                Gate::Name { .. } => &icons::USER,
-                Gate::Identity(_) => &icons::LINK,
-            },
-        )
-    });
-    // Opened from the page it stands alone; there is no sign-in to be a step of.
-    let alone = tracker.identities_asked || *gate == Gate::Name { asked: true };
-    let card = col().key("monster-sign-in").w_full().gap(20.0);
+    let card = col()
+        .key("monster-sign-in")
+        .w_full()
+        .padding(24.0)
+        .gap(12.0)
+        .radius(radius::CARD)
+        .fill(t.surface)
+        .border(1.0, t.hairline)
+        .children(form);
     // In Settings it is as wide as the boxes under it.
-    let card = if in_setup { card.max_w(460.0) } else { card };
-    card.children((!in_setup && !alone).then(|| gate_steps(t, gate.step())))
-        .child(
-            col()
-                .w_full()
-                .padding(24.0)
-                .gap(12.0)
-                .radius(radius::CARD)
-                .fill(t.surface)
-                .border(1.0, t.hairline)
-                .children(mark)
-                .children(form),
-        )
-        .children((!in_setup && *gate == Gate::Email).then(|| {
-            faint(
-                t,
-                "Optional. Keeps your settings and caffeine tracking on every computer you use.",
-            )
-        }))
+    if in_setup { card.max_w(460.0) } else { card }
 }
+
+/// What linking an identity to the account is for.
+const LINKING: &str = "It tells your account who you are on a server. Channel history, sending \
+                       files and sharing what you track work once it's linked.";
 
 /// Enough of an email address to know it by, for a window others may be watching:
 /// `s•••@e•••.com`.

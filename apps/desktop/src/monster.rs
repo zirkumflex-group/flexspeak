@@ -899,6 +899,12 @@ pub enum Gate {
     Identity(Vec<FoundIdentity>),
 }
 
+/// The code from the email, once all six digits of it are typed or pasted.
+pub fn whole_code(typed: &str) -> Option<String> {
+    let code: String = typed.chars().filter(|c| !c.is_whitespace()).collect();
+    (code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())).then_some(code)
+}
+
 /// What the passkey page is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasskeyStep {
@@ -924,19 +930,6 @@ pub struct FoundIdentity {
     pub here: bool,
 }
 
-impl Gate {
-    /// Its place among the five steps.
-    pub fn step(&self) -> usize {
-        match self {
-            Self::Email => 0,
-            Self::Code { .. } => 1,
-            Self::Passkey { .. } => 2,
-            Self::Name { .. } => 3,
-            Self::Identity(_) => 4,
-        }
-    }
-}
-
 /// The page's state. Empty until the page first opens.
 #[derive(Debug, Default)]
 pub struct Tracker {
@@ -951,6 +944,11 @@ pub struct Tracker {
     /// likely to open, and its card shaders are built before it does. Until the account has said
     /// more, it also decides whether the page is on (`crate::extras`).
     pub used_before: bool,
+    /// What you are called on servers: an account that has no username yet takes it as it is
+    /// signed in to. Empty to have it asked for.
+    pub nickname: String,
+    /// That is on its way, and the Name step isn't asking for anything meanwhile.
+    pub naming: bool,
     /// The account signed in, as the server last described it.
     pub me: Option<api::Me>,
     /// The sign-in step in the page's place; `None` once signed in, and without a server.
@@ -1398,6 +1396,16 @@ mod tests {
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    #[test]
+    fn a_code_is_whole_with_its_six_digits_however_it_is_pasted() {
+        for typed in ["482913", " 482 913 ", "482\t913\n"] {
+            assert_eq!(whole_code(typed).as_deref(), Some("482913"), "{typed}");
+        }
+        for typed in ["", "48291", "4829131", "48291a", "482-913"] {
+            assert_eq!(whole_code(typed), None, "{typed}");
+        }
     }
 
     /// Cans dated by day number from 2026-01-01, so `at` is the day.

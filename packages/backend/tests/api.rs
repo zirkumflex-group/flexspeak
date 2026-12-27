@@ -14,7 +14,7 @@ use tsproto_types::crypto::EccKeyPrivP256;
 
 #[tokio::test]
 async fn signing_in_with_a_code_makes_an_account() {
-    let server = Server::new(false);
+    let server = Server::new();
     let finished = server.code_sign_in("  Sam@Example.com ").await;
     assert_eq!(finished.status, StatusCode::OK, "{:?}", finished.body);
     assert_eq!(finished.body["next"], "signed_in");
@@ -48,7 +48,7 @@ async fn signing_in_with_a_code_makes_an_account() {
 
 #[tokio::test]
 async fn calls_need_a_session() {
-    let server = Server::new(false);
+    let server = Server::new();
     for (method, path) in [
         (Method::GET, "/v1/me"),
         (Method::GET, "/v1/cans"),
@@ -66,7 +66,7 @@ async fn calls_need_a_session() {
 
 #[tokio::test]
 async fn health_and_unknown_routes() {
-    let server = Server::new(false);
+    let server = Server::new();
     let health = server.send(Method::GET, "/health", None, None, None).await;
     assert_eq!(health.status, StatusCode::OK);
     let nothing = server
@@ -90,7 +90,7 @@ async fn health_and_unknown_routes() {
 
 #[tokio::test]
 async fn wrong_codes_count_down_then_cancel_the_code() {
-    let server = Server::new(false);
+    let server = Server::new();
     let email = "sam@example.com";
     server
         .post("/v1/login/start", None, json!({ "email": email }))
@@ -120,7 +120,7 @@ async fn wrong_codes_count_down_then_cancel_the_code() {
 
 #[tokio::test]
 async fn a_code_runs_out_after_ten_minutes() {
-    let server = Server::new(false);
+    let server = Server::new();
     let email = "sam@example.com";
     server
         .post("/v1/login/start", None, json!({ "email": email }))
@@ -159,7 +159,7 @@ async fn a_code_runs_out_after_ten_minutes() {
 
 #[tokio::test]
 async fn codes_are_rate_limited_by_address_and_network_address() {
-    let server = Server::new(false);
+    let server = Server::new();
     let start = |email: &'static str, ip: &'static str| {
         let server = &server;
         async move {
@@ -222,7 +222,7 @@ async fn codes_are_rate_limited_by_address_and_network_address() {
 
 #[tokio::test]
 async fn sessions_last_thirty_days_from_their_last_use() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (session, _) = server.sign_in("sam@example.com").await;
     let day = 24 * 3600;
     server.clock.advance(29 * day);
@@ -238,7 +238,7 @@ async fn sessions_last_thirty_days_from_their_last_use() {
 
 #[tokio::test]
 async fn names_and_hiding_can_change() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (session, _) = server.sign_in("sam@example.com").await;
     let patched = server
         .send(
@@ -280,7 +280,7 @@ async fn names_and_hiding_can_change() {
 
 #[tokio::test]
 async fn a_username_belongs_to_one_account() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (sam, _) = server.sign_in("sam@example.com").await;
     server.clock.advance(61);
     let (kim, kim_id) = server.sign_in("kim@example.com").await;
@@ -306,7 +306,7 @@ async fn a_username_belongs_to_one_account() {
 
 #[tokio::test]
 async fn adding_and_removing_cans() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (session, _) = server.sign_in("sam@example.com").await;
 
     let first = server.add_can(&session, "mango-loco", "k1").await;
@@ -379,7 +379,7 @@ async fn adding_and_removing_cans() {
 
 #[tokio::test]
 async fn adding_is_limited_to_ten_cans_a_minute() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (session, _) = server.sign_in("sam@example.com").await;
     for i in 0..10 {
         let added = server.add_can(&session, "original", &format!("k{i}")).await;
@@ -402,7 +402,7 @@ async fn adding_is_limited_to_ten_cans_a_minute() {
 
 #[tokio::test]
 async fn an_import_happens_once_and_isnt_counted() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (session, user) = server.sign_in("sam@example.com").await;
     let added = server.add_can(&session, "original", "k1").await;
 
@@ -456,7 +456,7 @@ async fn an_import_happens_once_and_isnt_counted() {
 
 #[tokio::test]
 async fn an_import_is_checked() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (session, _) = server.sign_in("sam@example.com").await;
     let bad_flavour = json!({ "cans": [
         { "flavour": "pumpkin-spice", "at": common::START - 10, "rarity": "common", "seed": 1 },
@@ -485,7 +485,7 @@ async fn the_flavours_can_be_added_to_and_corrected_while_the_server_runs() {
     use flexspeak_api::tracker::{Item, Items, Tracker};
     use flexspeak_backend::{items, put_item, remove_item};
 
-    let server = Server::new(false);
+    let server = Server::new();
     let (session, _) = server.sign_in("sam@example.com").await;
     let dir = server.data_dir();
     let monster = Tracker::Monster;
@@ -543,7 +543,7 @@ async fn the_flavours_can_be_added_to_and_corrected_while_the_server_runs() {
 
 #[tokio::test]
 async fn the_leaderboard_ranks_collections_and_leaves_out_hidden_people() {
-    let server = Server::new(false);
+    let server = Server::new();
     let mut people = Vec::new();
     for email in [
         "ann@example.com",
@@ -648,7 +648,7 @@ async fn the_leaderboard_ranks_collections_and_leaves_out_hidden_people() {
 
 #[tokio::test]
 async fn another_persons_collection() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (sam, sam_id) = server.sign_in("sam@example.com").await;
     server.clock.advance(61);
     let (kim, _) = server.sign_in("kim@example.com").await;
@@ -672,7 +672,7 @@ async fn another_persons_collection() {
 /// An app from before the backend's rename signs the old prefix, and still links.
 #[tokio::test]
 async fn an_older_app_signing_the_old_prefix_still_links() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (sam, _) = server.sign_in("sam@example.com").await;
     let key = EccKeyPrivP256::create();
     let challenge = server
@@ -721,7 +721,7 @@ async fn link_with(
 
 #[tokio::test]
 async fn linking_a_teamspeak_identity() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (sam, _) = server.sign_in("sam@example.com").await;
     let key = EccKeyPrivP256::create();
     let linked = link(&server, &sam, &key).await;
@@ -755,7 +755,7 @@ async fn linking_a_teamspeak_identity() {
 
 #[tokio::test]
 async fn a_challenge_works_once_for_its_own_account_and_runs_out() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (sam, _) = server.sign_in("sam@example.com").await;
     server.clock.advance(61);
     let (kim, _) = server.sign_in("kim@example.com").await;
@@ -840,7 +840,7 @@ async fn a_challenge_works_once_for_its_own_account_and_runs_out() {
 
 #[tokio::test]
 async fn an_identity_belongs_to_one_account() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (sam, _) = server.sign_in("sam@example.com").await;
     server.clock.advance(61);
     let (kim, _) = server.sign_in("kim@example.com").await;
@@ -868,7 +868,7 @@ async fn caffeine(server: &Server, session: &str, uids: &[&str]) -> common::Answ
 
 #[tokio::test]
 async fn caffeine_comes_from_the_recent_cans_behind_each_linked_uid() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (sam, _) = server.sign_in("sam@example.com").await;
     server.clock.advance(61);
     let (kim, _) = server.sign_in("kim@example.com").await;
@@ -917,7 +917,7 @@ fn ts6_uid(key: &EccKeyPrivP256) -> String {
 
 #[tokio::test]
 async fn caffeine_knows_people_by_the_uid_a_teamspeak_6_server_shows() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (sam, _) = server.sign_in("sam@example.com").await;
     server.clock.advance(61);
     let (kim, _) = server.sign_in("kim@example.com").await;
@@ -938,7 +938,7 @@ async fn caffeine_knows_people_by_the_uid_a_teamspeak_6_server_shows() {
 
 #[tokio::test]
 async fn caffeine_leaves_out_hidden_people_but_not_yourself() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (dan, _) = server.sign_in("dan@example.com").await;
     server.clock.advance(61);
     let (kim, _) = server.sign_in("kim@example.com").await;
@@ -971,7 +971,7 @@ async fn caffeine_leaves_out_hidden_people_but_not_yourself() {
 
 #[tokio::test]
 async fn a_caffeine_query_is_limited_in_size() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (sam, _) = server.sign_in("sam@example.com").await;
     let empty = caffeine(&server, &sam, &[]).await;
     assert_eq!(empty.status, StatusCode::OK);
@@ -986,7 +986,7 @@ async fn a_caffeine_query_is_limited_in_size() {
 
 #[tokio::test]
 async fn deleting_the_account_removes_everything() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (sam, sam_id) = server.sign_in("sam@example.com").await;
     server.clock.advance(61);
     let (kim, _) = server.sign_in("kim@example.com").await;

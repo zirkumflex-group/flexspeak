@@ -368,7 +368,7 @@ fn a_file_damaged_at_launch_is_read_once_it_is_repaired() {
     app.load_settings(path.clone());
     std::fs::remove_file(&path).unwrap();
     let _ = app.update(Message::StartOver);
-    assert_eq!(app.onboarding, Some(onboarding::Step::Username));
+    assert_eq!(app.onboarding, Some(onboarding::Step::Start));
     assert!(app.alerts.current().is_none());
     let _ = std::fs::remove_dir_all(root);
 }

@@ -1,38 +1,45 @@
-//! Settings > Servers: bringing over the servers TeamSpeak has bookmarked, where there is a
-//! TeamSpeak on this computer.
+//! Bringing over the servers TeamSpeak has bookmarked, where there is a TeamSpeak on this
+//! computer: from Settings > Servers, and from the dialog that adds one.
 
 use rune::{El, col, el, row, text};
 use rune_kit::{Checkbox, Kit};
 
 use super::super::theme::{Theme, size, ty};
 use super::super::widgets::{
-    Variant, button, dialog_body, error_text, faint, icon_button, labelled, scroll_group,
+    Variant, button, dialog_body, error_text, faint, labelled, scroll_group,
 };
 use super::super::{dispatch, icons};
 use crate::teamspeak_app::{Candidate, Msg, servers, unread_problem};
 use crate::{App, Message};
 
-/// What the icon is called, also by search.
+/// What search calls it.
 pub(super) const IMPORT: &str = "Import servers from TeamSpeak";
 
-/// The button beside Add server.
-pub(super) fn import_button(s: &App, t: &Theme) -> Option<El> {
+/// The button that does, wherever servers are added.
+pub(in crate::ui) fn import_button(s: &App, t: &Theme, key: &str) -> Option<El> {
     if s.identities.teamspeak.is_empty() {
         return None;
     }
-    let import = Message::TeamSpeak(Msg::Import);
-    Some(icon_button(
-        t,
-        "import-servers",
-        &icons::DOWNLOAD,
-        IMPORT,
-        Variant::Ghost,
-        (!s.teamspeak.reading).then_some(import),
-    ))
+    let reading = s.teamspeak.reading;
+    Some(
+        button(
+            t,
+            key,
+            if reading {
+                "Reading TeamSpeak…"
+            } else {
+                "Import From TeamSpeak…"
+            },
+            Some(&icons::DOWNLOAD),
+            Variant::Secondary,
+            (!reading).then_some(Message::TeamSpeak(Msg::Import)),
+        )
+        .help("The servers you have bookmarked there"),
+    )
 }
 
 /// How the last import went, or why it didn't work.
-pub(super) fn note(s: &App, t: &Theme) -> Option<El> {
+pub(in crate::ui) fn note(s: &App, t: &Theme) -> Option<El> {
     let note = match s.teamspeak.note.as_ref()? {
         Ok(done) => labelled(&icons::CHECK, done.clone(), t.good),
         Err(problem) => error_text(t, problem.clone()),

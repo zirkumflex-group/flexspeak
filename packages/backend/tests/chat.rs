@@ -169,7 +169,7 @@ fn pairs(lines: &[(&str, &str)]) -> Vec<(String, String)> {
 
 #[tokio::test]
 async fn a_backend_without_a_teamspeak_server_keeps_no_chat() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (session, _) = server.sign_in("sam@example.com").await;
     let answer = server.get("/v1/chat/server", &session).await;
     assert_eq!(answer.status, StatusCode::NOT_FOUND);

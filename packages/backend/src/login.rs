@@ -1,4 +1,5 @@
-//! Signing in: a code by email, then a passkey (or, with passkeys off, straight in).
+//! Signing in: by a code sent by email, which a server that requires passkeys has finished with
+//! one, or by a passkey alone.
 
 use axum::{Json, extract::State, http::StatusCode};
 use flexspeak_api::{LoginFinish, LoginFinished, LoginStart, Polled, Ticket};
@@ -6,7 +7,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use webauthn_rs::prelude::Uuid;
 
 use crate::{
-    AppState, ClientIp, db,
+    AppState, ClientIp,
+    config::Passkeys,
+    db,
     error::{ApiError, ApiResult, Body},
     hit, hits,
     me::{load_me, new_session},
@@ -138,7 +141,7 @@ pub async fn finish(
     let tx = db.transaction()?;
     tx.execute("DELETE FROM login_codes WHERE email = ?1", [&email])?;
     let user = find_or_create_user(&tx, &email, now)?;
-    let answer = if state.config.passkeys {
+    let answer = if state.config.passkeys == Passkeys::Required {
         LoginFinished::Passkey {
             ticket: passkey::new_ticket(&tx, TicketKind::Create, Some(user), now)?,
             has_passkey: passkey::has_passkey(&tx, user)?,
@@ -182,7 +185,7 @@ pub async fn with_passkey(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
 ) -> ApiResult<Json<Ticket>> {
-    if !state.config.passkeys {
+    if state.config.passkeys == Passkeys::Off {
         return Err(ApiError::not_found(
             "This server doesn't use passkeys. Sign in with a code.",
         ));

@@ -1,4 +1,4 @@
-<!-- Compiled into the app and shown under Settings → Updates, newest first. Each release adds
+<!-- Compiled into the app and shown in Settings → General, newest first. Each release adds
 itself and any build missing here, from its commit's New:/Fixed:/Changed: lines, to the finished
 app (`scripts/release.py`), so this file only needs editing to reword an entry. -->
 

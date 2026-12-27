@@ -483,27 +483,22 @@ fn one_feed_marks_and_brings_back_a_message_begun_in_tabs() {
 
 #[test]
 fn both_layouts_are_named_beside_each_other_in_the_smallest_window() {
-    for (scene, page) in [
-        (settings_chat as fn(&mut App), "settings-body-Chat"),
-        (setup_chat, "setup-scroll"),
-    ] {
-        let mut rt = runtime(scene, crate::MIN_SIZE);
-        settle(&mut rt);
-        let around = rect(&rt, page);
-        let [tabs, feed] = ["chat-layout-Tabs", "chat-layout-Feed"].map(|key| rect(&rt, key));
-        assert_eq!(tabs[1], feed[1], "{page}: side by side");
-        assert!(tabs[0] + tabs[2] <= feed[0]);
-        for layout in Layout::ALL {
-            let named = |e: &ElementInfo| e.text.as_deref() == Some(layout.title());
-            let name = rt.elements().into_iter().find(named);
-            let [_, y, _, tall] = name.expect("the layout is named").target;
-            assert!(y >= around[1] && y + tall <= around[1] + around[3]);
-        }
-        assert!(
-            within(&rt, "chat-layout-Tabs", around),
-            "{page}: {tabs:?} in {around:?}"
-        );
+    let mut rt = runtime(settings_chat, crate::MIN_SIZE);
+    settle(&mut rt);
+    let around = rect(&rt, "settings-body-Chat");
+    let [tabs, feed] = ["chat-layout-Tabs", "chat-layout-Feed"].map(|key| rect(&rt, key));
+    assert_eq!(tabs[1], feed[1], "side by side");
+    assert!(tabs[0] + tabs[2] <= feed[0]);
+    for layout in Layout::ALL {
+        let named = |e: &ElementInfo| e.text.as_deref() == Some(layout.title());
+        let name = rt.elements().into_iter().find(named);
+        let [_, y, _, tall] = name.expect("the layout is named").target;
+        assert!(y >= around[1] && y + tall <= around[1] + around[3]);
     }
+    assert!(
+        within(&rt, "chat-layout-Tabs", around),
+        "{tabs:?} in {around:?}"
+    );
 }
 
 #[test]

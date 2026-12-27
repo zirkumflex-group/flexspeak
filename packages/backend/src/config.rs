@@ -65,6 +65,19 @@ impl std::fmt::Debug for ChatFiles {
 /// Twice the largest file, so anything Files takes can be sent.
 pub const CHAT_FILES_DAILY_GB: u64 = 50;
 
+/// What part passkeys play in signing in. Whoever reads an account's email can make it a new
+/// passkey, so asking for one as well as the code adds a step and no safety.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Passkeys {
+    /// A code signs in by itself, and so does a passkey the account has already.
+    #[default]
+    Optional,
+    /// A sign-in by code has to be finished with a passkey.
+    Required,
+    /// There are none.
+    Off,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub port: u16,
@@ -72,8 +85,7 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// The server's own origin. The passkey relying party's id and origin come from it.
     pub public_url: Url,
-    /// Whether a sign-in by code must be finished by creating a passkey.
-    pub passkeys: bool,
+    pub passkeys: Passkeys,
     pub mail: Mail,
     /// Where saved channel chat checks who is in which channel. Without it the chat calls
     /// answer 404 and everything else works.
@@ -107,9 +119,14 @@ impl Config {
             return Err("PUBLIC_URL must name a host, such as https://example.com".into());
         }
         let passkeys = match var("PASSKEYS").as_deref().map(str::trim) {
-            None | Some("required") => true,
-            Some("off") => false,
-            Some(other) => return Err(format!("PASSKEYS must be required or off, not {other:?}")),
+            None | Some("optional") => Passkeys::Optional,
+            Some("required") => Passkeys::Required,
+            Some("off") => Passkeys::Off,
+            Some(other) => {
+                return Err(format!(
+                    "PASSKEYS must be optional, required or off, not {other:?}"
+                ));
+            }
         };
         let mail = match (var("DEV_CODE"), var("RESEND_API_KEY")) {
             (Some(_), Some(_)) => {
@@ -256,15 +273,19 @@ mod tests {
         assert!(config(&[("DEV_CODE", "12345")]).is_err());
         let ok = config(&[("DEV_CODE", "123456")]).unwrap();
         assert_eq!(ok.port, 8787);
-        assert!(ok.passkeys);
+        assert_eq!(ok.passkeys, Passkeys::Optional);
         assert_eq!(ok.public_url.as_str(), "http://localhost:8787/");
     }
 
     #[test]
-    fn passkeys_can_be_turned_off() {
-        let off = config(&[("DEV_CODE", "123456"), ("PASSKEYS", "off")]).unwrap();
-        assert!(!off.passkeys);
-        assert!(config(&[("DEV_CODE", "123456"), ("PASSKEYS", "maybe")]).is_err());
+    fn passkeys_can_be_asked_for_or_turned_off() {
+        let passkeys = |value| {
+            config(&[("DEV_CODE", "123456"), ("PASSKEYS", value)]).map(|config| config.passkeys)
+        };
+        assert_eq!(passkeys("optional"), Ok(Passkeys::Optional));
+        assert_eq!(passkeys("required"), Ok(Passkeys::Required));
+        assert_eq!(passkeys("off"), Ok(Passkeys::Off));
+        assert!(passkeys("maybe").is_err());
     }
 
     #[test]

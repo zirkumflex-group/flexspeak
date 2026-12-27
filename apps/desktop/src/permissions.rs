@@ -276,7 +276,7 @@ pub async fn request(
                 Ok(if allowed { "Screen recording access allowed." } else { "Enable Flexspeak in System Settings → Privacy & Security → Screen & System Audio Recording. macOS may ask you to restart the app." }.into())
             }
             Kind::SystemAudio => {
-                let device = output_device.ok_or_else(||anyhow::anyhow!("Choose a playback device in Settings → Sound, then ask for your PC's sound again."))?;
+                let device = output_device.ok_or_else(||anyhow::anyhow!("Choose a playback device in Settings → Audio, then ask for your PC's sound again."))?;
                 tokio::task::spawn_blocking(move || {
                     crate::streaming::request_system_audio_access(device)
                 })
@@ -290,7 +290,7 @@ pub async fn request(
         match kind {
             Kind::Microphone => {
                 open_settings(kind)?;
-                Ok("Microphone privacy settings opened. Allow microphone access for desktop apps, then test your device in the next step.".into())
+                Ok("Allow desktop apps to use it in the settings that opened, then come back here.".into())
             },
             Kind::Screen => Ok("Windows desktop capture needs no setup grant. Select a screen or window when starting a share; OS or organization policies can still restrict capture.".into()),
             Kind::SystemAudio => Ok("Windows captures your chosen playback output without a separate setup grant. Protected audio may be excluded.".into()),

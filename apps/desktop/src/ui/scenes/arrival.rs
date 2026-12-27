@@ -1,10 +1,12 @@
-//! Setup on a computer that has TeamSpeak, and the servers brought over from it in Settings.
+//! Setup from its first page on, with and without TeamSpeak on the computer, and the servers
+//! brought over from it in Settings.
 
-use super::{identities, settings_page, setup};
+use super::{settings_page, setup};
 use crate::audio::DeviceChoice;
 use crate::identities::Kept;
 use crate::monster::{FoundIdentity, Gate, TEAMSPEAK_SOURCE};
 use crate::onboarding::Step;
+use crate::onboarding_app::FromAccount;
 use crate::teamspeak_app::Msg;
 use crate::transmission::Mode;
 use crate::ts6_import::{Bookmark, Device, Imported, Program, Talk};
@@ -86,7 +88,7 @@ fn begin(s: &mut App, programs: &[Program]) {
             Three => "TS3Client/settings.db".into(),
         })
         .collect();
-    s.onboarding = Some(Step::Username);
+    s.onboarding = Some(Step::Start);
     s.sync_fields();
 }
 
@@ -113,6 +115,29 @@ fn with_identity(s: &mut App) {
 /// The first page there is, with no TeamSpeak here.
 pub fn setup_name(s: &mut App) {
     begin(s, &[]);
+}
+
+/// Continue without a name.
+pub fn setup_name_missing(s: &mut App) {
+    begin(s, &[]);
+    let _ = s.setup_next();
+}
+
+/// An address that can't be one.
+pub fn setup_address_wrong(s: &mut App) {
+    begin(s, &[]);
+    s.nickname = "Jan".into();
+    s.address = "my server".into();
+    s.sync_fields();
+    let _ = s.setup_next();
+}
+
+/// An invitation pasted as the address, which had the password in it.
+pub fn setup_invitation(s: &mut App) {
+    begin(s, &[]);
+    s.nickname = "Jan".into();
+    s.enter_setup_address("ts3server://voice.friday.gg?port=9988&password=friday".into());
+    s.sync_fields();
 }
 
 pub fn setup_ts6_offer(s: &mut App) {
@@ -166,23 +191,15 @@ pub fn setup_ts3_problem(s: &mut App) {
     ));
 }
 
-/// Another name typed after the import, with TeamSpeak's still at hand.
-pub fn setup_ts3_name(s: &mut App) {
-    setup_ts3_done(s);
-    s.nickname = "Jan Petersen".into();
-    s.sync_fields();
-}
-
-pub fn setup_ts6_server(s: &mut App) {
+pub fn setup_ts6_done(s: &mut App) {
     begin(s, &[Six]);
     let found = found(s, Six, THREE_SERVERS);
     take(s, found, Vec::new());
     with_identity(s);
-    s.onboarding = Some(Step::Server);
 }
 
-pub fn setup_ts6_server_light(s: &mut App) {
-    setup_ts6_server(s);
+pub fn setup_ts6_done_light(s: &mut App) {
+    setup_ts6_done(s);
     s.appearance.scheme = settings::ColorScheme::Light;
 }
 
@@ -202,12 +219,11 @@ pub fn setup_teamspeak_servers(s: &mut App) {
     ));
     take(s, found, Vec::new());
     with_identity(s);
-    s.onboarding = Some(Step::Server);
 }
 
 /// More of them than the window has room for.
 pub fn setup_teamspeak_twelve(s: &mut App) {
-    setup_ts6_server(s);
+    setup_ts6_done(s);
     if let Some(taken) = &mut s.teamspeak.taken {
         let more: Vec<(String, String)> = (4..=12)
             .map(|n| (format!("Clan server {n}"), format!("clan-{n}.example.org")))
@@ -219,47 +235,61 @@ pub fn setup_teamspeak_twelve(s: &mut App) {
     }
 }
 
-/// The same step with several identities to choose from.
-pub fn setup_identity(s: &mut App) {
-    setup_ts6_server(s);
-    let databases = s.identities.teamspeak.clone();
-    // Its helper gives the first saved server an identity, and setup hasn't saved one yet.
-    s.servers.push(settings::Server::default());
-    identities(s);
-    s.servers.clear();
-    s.identities.teamspeak = databases;
-    s.choose_identity_in_setup("a".repeat(40));
+/// Push to talk came over from TeamSpeak, and its key can't.
+pub fn setup_ts6_audio(s: &mut App) {
+    setup_ts6_done(s);
+    s.onboarding = Some(Step::Audio);
 }
 
-/// The same step where TeamSpeak is found but wasn't asked.
-pub fn setup_identity_import(s: &mut App) {
-    begin(s, &[Three]);
+/// The way in for somebody who has an account: it is the first step then.
+pub fn setup_sign_in(s: &mut App) {
+    begin(s, &[]);
+    s.monster.session_read = true;
+    let _ = s.setup_sign_in();
+}
+
+/// Signed in there, with what came of the account's settings.
+fn signed_in_first(s: &mut App, from_account: FromAccount) {
+    setup_sign_in(s);
+    s.monster.gate = None;
+    s.monster.session = Some("scene".into());
+    s.monster.me = Some(super::scene_me());
+    s.setup.from_account = from_account;
+}
+
+pub fn setup_sign_in_reading(s: &mut App) {
+    signed_in_first(s, FromAccount::Reading);
+}
+
+pub fn setup_sign_in_done(s: &mut App) {
+    signed_in_first(s, FromAccount::Came(3));
+}
+
+/// Nothing was ever saved in the account.
+pub fn setup_sign_in_empty(s: &mut App) {
+    signed_in_first(s, FromAccount::Empty);
+}
+
+pub fn setup_sign_in_failed(s: &mut App) {
+    signed_in_first(s, FromAccount::Failed);
+}
+
+/// The next step after that: the name and the servers are the account's.
+pub fn setup_from_account(s: &mut App) {
+    setup_sign_in_done(s);
     s.nickname = "Jan".into();
-    s.address = "ts.zirkumflex.io".into();
-    s.onboarding = Some(Step::Server);
+    s.setup.servers = THREE_SERVERS
+        .iter()
+        .map(|(name, address)| settings::Server {
+            name: (*name).into(),
+            ..settings::Server::new(*address)
+        })
+        .collect();
+    s.onboarding = Some(Step::Start);
     s.sync_fields();
 }
 
-/// Everything TeamSpeak uses is in use here as well, so only the key is worth a word.
-pub fn setup_ts6_devices(s: &mut App) {
-    setup_ts6_server(s);
-    s.onboarding = Some(Step::Devices);
-}
-
-/// A microphone that isn't connected, and an output that was chosen here instead of the one
-/// TeamSpeak has. How you talk is changed as well.
-pub fn setup_teamspeak_devices(s: &mut App) {
-    begin(s, &[Six, Three]);
-    let mut found = found(s, Six, THREE_SERVERS);
-    found.input = Some((Three, Device::Named("Microphone (Blue Snowball)".into())));
-    take(s, found, Vec::new());
-    s.output = s.devices.outputs.last().cloned();
-    s.transmission.mode = Mode::Continuous;
-    s.onboarding = Some(Step::Devices);
-}
-
-/// Setup run again for a server that is saved with its password. One of TeamSpeak's servers is
-/// new here.
+/// Setup run again with a server saved. Two of TeamSpeak's servers are new here.
 pub fn setup_again(s: &mut App) {
     super::saved(s);
     super::use_scene_server(s);
@@ -272,9 +302,6 @@ pub fn setup_again(s: &mut App) {
     found.nickname = None;
     take(s, found, Vec::new());
     with_identity(s);
-    s.password = "a password".into();
-    s.setup.remember = Some(true);
-    s.onboarding = Some(Step::Server);
     s.sync_fields();
 }
 

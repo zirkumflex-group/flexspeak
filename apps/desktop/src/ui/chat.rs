@@ -3534,7 +3534,7 @@ fn sample(t: &Theme, k: &Kit, layout: Layout, tab_bar: TabBar) -> El {
 }
 
 /// The two layouts side by side, each a card with its name and what it is over a sample; the
-/// chosen one is ringed. Used by setup's chat step and Settings › Chat.
+/// chosen one is ringed. Used by Settings › Chat.
 pub fn layout_choice(s: &App, t: &Theme, k: &Kit) -> El {
     const KEY: &str = "chat-layouts";
     let current = s.chat_options.layout;

@@ -28,7 +28,7 @@ mod places;
 mod rail;
 pub mod scenes;
 pub mod sections;
-mod settings;
+pub mod settings;
 mod statistics;
 mod streams;
 mod theme;
@@ -533,17 +533,15 @@ pub struct UiState {
     pub warm_blur: bool,
     /// Nobody could see the window at the last poll: hidden in the tray, or minimized.
     pub unseen: bool,
-    /// Settings → Updates lists every release, not only the latest.
+    /// What's New in Settings lists every release, not only the latest.
     pub changelog_open: bool,
-    /// The groups of sounds opened to their single sounds in Settings → Sound.
-    pub sound_groups: std::collections::BTreeSet<crate::sounds::Group>,
+    /// The parts of Settings that start folded and are open.
+    pub unfolded: std::collections::BTreeSet<settings::Fold>,
     /// Whether More Themes in Settings stands open. Until it is pressed, it does for whoever
     /// uses one of them.
     pub more_themes: Option<bool>,
     /// Statistics shows what the app itself spends its time and memory on.
     pub app_internals: bool,
-    /// The lists in Settings > Friends that show everyone, rather than the first few.
-    pub all_contacts: std::collections::BTreeSet<crate::contacts::Standing>,
     /// Where the current press started, in window points.
     pub press_point: (f32, f32),
     /// The window position of the member row or stream last under the pointer, to place drags.
@@ -681,10 +679,9 @@ impl Default for UiState {
             voice_meter: [rune::Live::new(0.0), rune::Live::new(0.0)],
             unseen: false,
             changelog_open: false,
-            sound_groups: std::collections::BTreeSet::new(),
+            unfolded: std::collections::BTreeSet::new(),
             more_themes: None,
             app_internals: false,
-            all_contacts: Default::default(),
             user_volume: None,
             press_point: (0.0, 0.0),
             row_origin: (0.0, 0.0),
@@ -1396,7 +1393,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     // TeamSpeak's sound packs are looked for at launch, and again as the page opens that lists
     // them, by when there may be another.
-    let listed = s.settings_page == Some(crate::SettingsPage::Sound);
+    let listed = s.settings_page == Some(crate::SettingsPage::Notifications);
     let before = s.ui.sounds_listed.replace(listed);
     if before.is_none_or(|before| listed && !before) && !headless() && !cfg!(test) {
         dispatch(s, tx, Message::FindSounds);
@@ -1824,8 +1821,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         layer.push(notices::over_settings());
     } else {
         layer.extend(notices);
-        settings::server_dialog(s, &t, k, &mut layer);
     }
+    settings::server_dialogs(s, &t, k, &mut layer);
     // Over everything but a dialog, which may be about closing: a picture from chat, full size.
     layer.extend(file_card::viewer(s, &t, k, reduced));
     modals::build(s, &t, k, &mut layer);

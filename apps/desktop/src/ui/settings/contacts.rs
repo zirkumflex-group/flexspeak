@@ -9,7 +9,7 @@ use super::super::widgets::{
     Variant, button, dialog_body, error_text, faint, form_row, icon_button, labelled, scroll_group,
 };
 use super::super::{dispatch, icons};
-use super::{Fold, Row, Section, item};
+use super::{Fold, Row, Section, item, unfolded};
 use crate::contacts::{Candidate, Contact, Standing};
 use crate::contacts_app::Msg;
 use crate::{App, Message};
@@ -58,7 +58,7 @@ fn list(s: &App, t: &Theme, standing: Standing, people: &[(&String, &Contact)]) 
         return None;
     }
     // One more person takes no more room than the button that would show them.
-    let folded = !s.ui.all_contacts.contains(&standing) && people.len() > SHOWN + 1;
+    let folded = !unfolded(s, Fold::Contacts(standing)) && people.len() > SHOWN + 1;
     let shown = if folded { SHOWN } else { people.len() };
     let mut rows: Vec<Row> = people
         .iter()
@@ -164,7 +164,7 @@ fn more_row(t: &Theme, standing: Standing, hidden: usize) -> El {
         .hover(t.wash(0.05))
         .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
         .on_press(move |s: &mut App| {
-            s.ui.all_contacts.insert(standing);
+            s.ui.unfolded.insert(Fold::Contacts(standing));
         })
         .child(
             icon(&icons::CHEVRON_DOWN, 14.0)

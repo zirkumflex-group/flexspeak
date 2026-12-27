@@ -71,11 +71,11 @@ fn nothing_is_counted_or_sent_before_the_ok() {
     assert!(!app.reports.under_way());
 
     // Opening Settings from the card isn't an OK.
-    let _ = app.update(Message::OpenSettings(SettingsPage::Account));
+    let _ = app.update(Message::OpenSettings(SettingsPage::Profile));
     assert_eq!(app.data_notice(), Some(both));
 
     // Not during setup, and never in a build without a server.
-    app.onboarding = Some(crate::onboarding::Step::Username);
+    app.onboarding = Some(crate::onboarding::Step::Start);
     assert_eq!(app.data_notice(), None);
     app.onboarding = None;
     app.monster.set_server(None);
@@ -483,7 +483,7 @@ fn signing_in_from_settings_takes_the_cans_on_this_computer_along() {
     app.monster.session_read = true;
     app.settings_path = Some(settings);
 
-    let _ = app.update(Message::OpenSettings(SettingsPage::Account));
+    let _ = app.update(Message::OpenSettings(SettingsPage::Profile));
     assert_eq!(app.monster.gate, Some(Gate::Email));
     assert_eq!(app.monster.local.len(), 1);
     let _ = app.update(Message::Monster(Action::SendCode("me@example.com".into())));
@@ -502,7 +502,7 @@ fn signing_in_from_settings_takes_the_cans_on_this_computer_along() {
     // Still in Settings, at the last step, and the collection is there when it is opened.
     assert!(matches!(app.monster.gate, Some(Gate::Identity(_))));
     let _ = app.update(Message::Monster(Action::Enter));
-    assert_eq!(app.settings_page, Some(SettingsPage::Account));
+    assert_eq!(app.settings_page, Some(SettingsPage::Profile));
     assert_eq!(app.monster.gate, None);
     drop(app);
     std::fs::remove_dir_all(root).unwrap();

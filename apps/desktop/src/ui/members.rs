@@ -236,6 +236,18 @@ fn groups_of(s: &App, member: &client::Member, all: bool) -> (Vec<String>, Optio
     (server, channel.and_then(named))
 }
 
+/// The groups you are in on the server on screen, but for those everybody is in.
+pub(super) fn own_groups(s: &App) -> Vec<String> {
+    let state = &s.server().state;
+    let mut members = state.channels.iter().flat_map(|channel| &channel.members);
+    let Some(me) = members.find(|member| member.is_self) else {
+        return Vec::new();
+    };
+    let (mut groups, channel) = groups_of(s, me, false);
+    groups.extend(channel);
+    groups
+}
+
 /// The member context menu, about one person or everyone picked. What you do every day stands in
 /// it by what it is for: talking to them, how you hear and see them, what they are to you while
 /// Settings has friends and blocked people marked, then who and where they are. Their groups,
@@ -295,8 +307,17 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                         close(s);
                         super::settings::change_nickname(s, tx);
                     }),
-            )
-            .separator();
+            );
+        // Who the server knows you as, for a saved one.
+        if let Some(index) = s.saved_index(&s.server().address) {
+            menu = menu.item(pick(
+                MenuItem::new("Change Identity…")
+                    .key("member-menu-identity")
+                    .lead(glyph(t, &icons::KEY_ROUND)),
+                Message::EditIdentity(index),
+            ));
+        }
+        menu = menu.separator();
     }
     let others: Vec<&client::Member> = (ids.iter())
         .filter_map(|id| s.find_member(*id))

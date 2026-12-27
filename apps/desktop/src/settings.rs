@@ -153,27 +153,28 @@ pub struct Settings {
     /// Settings > Chat. Saved straight away when changed.
     #[serde(skip_serializing_if = "Chat::is_default")]
     pub chat: Chat,
-    /// Settings > Chat: while the window is out of sight, a notification says who wrote to you.
+    /// Settings > Notifications: while the window is out of sight, a notification says who wrote
+    /// to you.
     /// Beside `chat` rather than in it, so a version of the app without it keeps the rest of
     /// what travels there.
     #[serde(skip_serializing_if = "is_true")]
     pub message_notices: bool,
-    /// Settings > Diagnostics: crashes and problems are reported. Asked on each computer, so it
+    /// Settings > Profile: crashes and problems are reported. Asked on each computer, so it
     /// doesn't travel; left out until it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem_reports: Option<bool>,
-    /// Settings > Microphone: whether the microphone comes on by itself on connecting.
+    /// Settings > Audio: whether the microphone comes on by itself on connecting.
     #[serde(skip_serializing_if = "MicStart::is_default")]
     pub mic_start: MicStart,
     /// How the microphone and the sound were left on each server, by its address, for
     /// `MicStart::AsLeft`. Noted only while that is chosen, and kept on this computer.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub mic_left: BTreeMap<String, MicLeft>,
-    /// Settings > Microphone: a notice says that you're muted when you talk all the same.
+    /// Settings > Notifications: a notice says that you're muted when you talk all the same.
     #[serde(skip_serializing_if = "is_true")]
     pub muted_notice: bool,
-    /// Settings > Microphone: a notice says that your microphone is on when a server connects with it
-    /// open.
+    /// Settings > Notifications: a notice says that your microphone is on when a server connects
+    /// with it open.
     #[serde(skip_serializing_if = "is_true")]
     pub mic_on_notice: bool,
     /// The switches under the Monster page's caffeine chart. Saved straight away when changed.
@@ -205,7 +206,7 @@ pub struct Settings {
     /// signing out, so the next account starts by comparing.
     #[serde(skip_serializing_if = "is_zero")]
     pub settings_sync_version: i64,
-    /// Settings > Diagnostics: the log file gets debug detail too (`crate::diagnostics`). Stays
+    /// Settings > General: the log file gets debug detail too (`crate::diagnostics`). Stays
     /// on this computer; saved straight away when changed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub debug_logging: bool,
@@ -251,7 +252,7 @@ impl CloseButton {
     }
 }
 
-/// How the microphone starts on a server you connect to (Settings > Microphone).
+/// How the microphone starts on a server you connect to (Settings > Audio).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum MicStart {
@@ -426,6 +427,11 @@ pub struct Server {
     /// Stays on this computer, as the identity does.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub identity: String,
+    /// You said that you haven't used TeamSpeak there, or went back to Flexspeak's own identity,
+    /// so it isn't asked again (`crate::identity_app`). Stays on this computer, as the identity
+    /// does.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub new_there: bool,
     /// What you are called there; empty for the nickname you have everywhere.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub nickname: String,
@@ -470,6 +476,7 @@ impl Server {
             password: String::new(),
             default_channel: None,
             identity: String::new(),
+            new_there: false,
             nickname: String::new(),
             own_name: String::new(),
             icon: String::new(),
@@ -966,6 +973,7 @@ impl Synced {
                 .map(|(server, (same, was))| {
                     let password = same.map(|n| here[n].password.clone()).unwrap_or_default();
                     let identity = was.map_or_else(|| usual.clone(), |n| here[n].identity.clone());
+                    let new_there = was.is_some_and(|n| here[n].new_there);
                     let icon = was.map(|n| here[n].icon.clone()).unwrap_or_default();
                     let nickname = server
                         .nickname
@@ -985,6 +993,7 @@ impl Synced {
                         auto_connect: server.auto_connect,
                         default_channel: server.default_channel,
                         identity,
+                        new_there,
                         nickname,
                         own_name,
                         icon,
@@ -1205,9 +1214,6 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.servers.is_empty() {
-            bail!("Add a server.");
-        }
         if self
             .servers
             .iter()
@@ -1791,22 +1797,14 @@ mod tests {
         assert!(minimal.server_address.is_empty());
         assert!(!serde_json::to_string(&minimal)?.contains("server_address"));
         minimal.validate()?;
-        assert!(
-            Settings {
-                servers: Vec::new(),
-                ..Settings::default()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            Settings {
-                servers: vec![Server::new(" ")],
-                ..Settings::default()
-            }
-            .validate()
-            .is_err()
-        );
+        // Somebody may not know a server yet, or have removed the last one.
+        let with = |servers| Settings {
+            servers,
+            nickname: "Alex".into(),
+            ..Settings::default()
+        };
+        with(Vec::new()).validate()?;
+        assert!(with(vec![Server::new(" ")]).validate().is_err());
         assert_eq!(minimal.playback_volume_percent, 100);
         assert_eq!(
             minimal.transmission,
@@ -1933,6 +1931,7 @@ mod tests {
                         name: "Raid night".into(),
                     }),
                     identity: "ab".repeat(20),
+                    new_there: true,
                     nickname: "Sammy".into(),
                     own_name: "The Friends' Place".into(),
                     icon: "ab12.png".into(),
@@ -2059,16 +2058,19 @@ mod tests {
         let text = serde_json::to_string(&Synced::from_settings(&from)).unwrap();
         assert!(!text.contains("password"), "{text}");
         assert!(!text.contains("sealed-secret"), "{text}");
-        // Neither does the identity chosen for a server: it is a file on this computer.
+        // Neither does the identity chosen for a server: it is a file on this computer. And so
+        // it is asked on each of them whether a server knows you by another.
         assert!(
             !text.contains("identity") && !text.contains("abab"),
             "{text}"
         );
+        assert!(!text.contains("new_there"), "{text}");
         // This computer remembers a password for voice.example; the fetched list keeps it.
         let mut here = Settings {
             servers: vec![Server {
                 password: "kept-here".into(),
                 identity: "cd".repeat(20),
+                new_there: true,
                 ..Server::new(" voice.example ")
             }],
             ..Settings::default()
@@ -2098,6 +2100,7 @@ mod tests {
             "as one added here"
         );
         assert_eq!(here.servers[0].name, "Renamed");
+        assert!(here.servers[0].new_there && !here.servers[1].new_there);
         assert_eq!(here.servers[1].password, "");
     }
 

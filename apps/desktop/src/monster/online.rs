@@ -234,6 +234,7 @@ impl Tracker {
         self.session = None;
         self.me = None;
         self.busy = false;
+        self.naming = false;
         self.gate_problem = None;
         self.linking_all = false;
         self.identities_asked = false;
@@ -379,21 +380,17 @@ impl Tracker {
                 self.gate = Some(Gate::Email);
                 Vec::new()
             }
-            Action::CheckCode(code) => {
-                let code = code.trim().to_owned();
-                let whole = code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit());
-                match &self.gate {
-                    Some(Gate::Code { email, .. }) if whole && !self.busy => {
-                        self.busy = true;
-                        self.gate_problem = None;
-                        vec![Effect::LoginFinish {
-                            email: email.clone(),
-                            code,
-                        }]
-                    }
-                    _ => Vec::new(),
+            Action::CheckCode(code) => match (&self.gate, super::whole_code(&code)) {
+                (Some(Gate::Code { email, .. }), Some(code)) if !self.busy => {
+                    self.busy = true;
+                    self.gate_problem = None;
+                    vec![Effect::LoginFinish {
+                        email: email.clone(),
+                        code,
+                    }]
                 }
-            }
+                _ => Vec::new(),
+            },
             Action::PasskeySignIn => {
                 if self.busy {
                     return Vec::new();
@@ -518,6 +515,12 @@ impl Tracker {
         self.refresh_identities();
     }
 
+    /// Whether the Identity step has nothing left to link.
+    fn all_linked(&self) -> bool {
+        matches!(&self.gate, Some(Gate::Identity(found))
+            if found.iter().all(|identity| identity.linked))
+    }
+
     fn leave_identities(&mut self) {
         self.gate = None;
         self.busy = false;
@@ -593,14 +596,24 @@ impl Tracker {
         ]
     }
 
-    /// Signed in: keep the session, offer the identity, and fetch the collection, sending the
-    /// cans kept on this computer first if they haven't been.
+    /// Signed in: keep the session, name the account if it has no username yet, offer the
+    /// identity, and fetch the collection, sending the cans kept on this computer first if they
+    /// haven't been.
     fn signed_in(&mut self, session: String, me: api::Me) -> Vec<Effect> {
         self.poll += 1;
         self.busy = false;
         self.gate_problem = None;
         self.session = Some(session.clone());
         self.hidden = me.hidden;
+        // The nickname is its username. The step only asks where that can't be one, or is
+        // somebody else's.
+        let name = if me.needs_name {
+            api::username(&self.nickname).ok().map(str::to_owned)
+        } else {
+            None
+        };
+        self.busy = name.is_some();
+        self.naming = name.is_some();
         self.gate = Some(if me.needs_name {
             Gate::Name { asked: false }
         } else {
@@ -614,6 +627,7 @@ impl Tracker {
         self.cans.clear();
         self.cans_known = false;
         let mut effects = vec![Effect::Keep(Some(session))];
+        effects.extend(name.map(Effect::Name));
         if self.found.is_empty() {
             effects.push(Effect::FindIdentity);
         }
@@ -926,11 +940,16 @@ impl Tracker {
                             self.me = Some(me);
                         }
                         self.refresh_identities();
-                        if waiting {
-                            self.link_next()
-                        } else {
-                            Vec::new()
+                        if !waiting {
+                            return Vec::new();
                         }
+                        let effects = self.link_next();
+                        // Signing in, that was the last of it.
+                        let done = !self.identities_asked && self.gate_problem.is_none();
+                        if done && effects.is_empty() && self.all_linked() {
+                            self.leave_identities();
+                        }
+                        effects
                     }
                     Err(problem) if signed_out(&problem) => self.ended(),
                     Err(_) if !waiting => Vec::new(),
@@ -1147,6 +1166,7 @@ impl Tracker {
                 let waiting = self.busy && matches!(self.gate, Some(Gate::Name { .. }));
                 if waiting {
                     self.busy = false;
+                    self.naming = false;
                 }
                 match result {
                     Ok(me) => {
@@ -1560,12 +1580,52 @@ mod tests {
             linked_at: 5,
         });
         t.answer(Answer::Linked(UID.into(), Ok(linked)));
-        let Some(Gate::Identity(found)) = &t.gate else {
-            panic!("{:?}", t.gate)
+        assert_eq!(t.gate, None, "that was the last of signing in");
+    }
+
+    /// A new account is called what you are on the servers, and only asks where it can't be.
+    #[test]
+    fn the_nickname_becomes_the_username_by_itself() {
+        let sign_in = |nickname: &str, needs_name: bool| {
+            let mut t = online();
+            t.nickname = nickname.into();
+            t.found(vec![own()]);
+            at_code(&mut t);
+            t.act(Action::CheckCode("123456".into()));
+            let me = api::Me { needs_name, ..me() };
+            let session = "s1".into();
+            let done = api::LoginFinished::SignedIn { session, me };
+            let effects = t.answer(Answer::LoginFinished(Ok(done)));
+            (t, effects)
         };
-        assert!(found[0].linked);
-        t.act(Action::Enter);
-        assert_eq!(t.gate, None);
+        let (mut t, effects) = sign_in(" Sam M ", true);
+        let keep = Effect::Keep(Some("s1".into()));
+        assert_eq!(effects[..2], [keep, Effect::Name("Sam M".into())]);
+        assert!(t.naming && t.busy, "there is nothing to answer meanwhile");
+        assert!(t.act(Action::SaveName("Other".into())).is_empty());
+        t.answer(Answer::Named(Ok(me())));
+        assert!(!t.naming && !t.busy);
+        assert_eq!(t.gate, Some(Gate::Identity(vec![own()])));
+
+        // Somebody else has that one, so now it asks, and says why.
+        let (mut t, _) = sign_in("Sam", true);
+        t.answer(Answer::Named(Err(problem(problem::TAKEN))));
+        assert!(!t.naming && !t.busy);
+        assert_eq!(t.gate, Some(Gate::Name { asked: false }));
+        assert_eq!(t.gate_problem.as_deref(), Some("taken happened"));
+        let another = t.act(Action::SaveName("Sam M".into()));
+        assert_eq!(another, [Effect::Name("Sam M".into())]);
+        assert!(!t.naming, "it stays on screen until it is taken");
+
+        let named = |effects: &[Effect]| effects.iter().any(|e| matches!(e, Effect::Name(_)));
+        for unfit in ["", "sam@example.com"] {
+            let (t, effects) = sign_in(unfit, true);
+            assert!(!named(&effects) && !t.naming && !t.busy, "{unfit}");
+            assert_eq!(t.gate, Some(Gate::Name { asked: false }));
+        }
+        let (t, effects) = sign_in("Sam M", false);
+        assert!(!named(&effects), "an account that has one keeps it");
+        assert_eq!(t.gate, Some(Gate::Identity(vec![own()])));
     }
 
     /// Signing in again with the identity linked before skips the step: nothing to do there.
@@ -1669,8 +1729,7 @@ mod tests {
         t.found(vec![own(), brought("b"), brought("c")]);
         assert_eq!(t.act(Action::LinkAll), [Effect::Link("c".into())]);
         assert!(t.answer(with(&["b", UID, "c"])).is_empty());
-        assert!(t.gate.is_some(), "stays until left, having been used");
-        t.act(Action::Enter);
+        assert_eq!(t.gate, None, "that was the last of signing in");
 
         assert!(!t.identities_asked);
         assert_eq!(t.act(Action::Identities), [Effect::FindIdentity]);

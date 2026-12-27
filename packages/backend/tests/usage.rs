@@ -16,7 +16,7 @@ const DESKTOP: &str = "fedcba9876543210fedcba9876543210";
 
 /// A server on the last day of January, so a month of days can be sent.
 fn server() -> Server {
-    let server = Server::new(false);
+    let server = Server::new();
     server.clock.advance(1_801_396_800 - START);
     server
 }
@@ -178,7 +178,7 @@ async fn a_day_is_kept_once_and_never_changes() {
 
 #[tokio::test]
 async fn only_days_that_are_over_and_add_up_are_kept() {
-    let server = Server::new(false);
+    let server = Server::new();
     // One second before the 26th is over in the last place on earth.
     server.clock.advance(1_798_243_200 + 41 * 3600 - 1 - START);
     let (sam, _) = server.sign_in("sam@example.com").await;

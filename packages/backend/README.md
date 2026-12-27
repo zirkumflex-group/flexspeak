@@ -1,6 +1,6 @@
 # Flexspeak backend
 
-The server behind Flexspeak's online features. It holds accounts and sign-in (codes by email, passkeys), linked TeamSpeak identities and synced settings, and for the Monster collection it rolls each can's card with a secret only it knows, stores collections and answers the leaderboard. It can also keep what is said in the channels of one TeamSpeak server, so someone who joins a channel later sees what was said there. It is one Rust process with one SQLite file.
+The server behind Flexspeak's online features. It holds accounts and sign-in (codes by email), linked TeamSpeak identities and synced settings, and for the Monster collection it rolls each can's card with a secret only it knows, stores collections and answers the leaderboard. It can also keep what is said in the channels of one TeamSpeak server, so someone who joins a channel later sees what was said there. It is one Rust process with one SQLite file.
 
 To host it, see [`DEPLOY.md`](DEPLOY.md): a step-by-step guide for a server owner, with the production setup in [`deploy/`](deploy/). This file is for working on the server.
 
@@ -10,10 +10,10 @@ Every call the app makes is specified in [`packages/api/src/lib.rs`](../api/src/
 
 ```sh
 cd packages/backend
-DEV_CODE=123456 PASSKEYS=off PUBLIC_URL=http://localhost:8787 DATA_DIR=./data cargo run
+DEV_CODE=123456 PUBLIC_URL=http://localhost:8787 DATA_DIR=./data cargo run
 ```
 
-With `DEV_CODE` every sign-in code is `123456` and no email is sent; with `PASSKEYS=off` the code alone signs in. Then, for example:
+With `DEV_CODE` every sign-in code is `123456` and no email is sent. Then, for example:
 
 ```sh
 curl -i -X POST localhost:8787/v1/login/start -H 'content-type: application/json' -d '{"email":"sam@example.com"}'
@@ -44,7 +44,7 @@ flexspeak-backend items monster remove ultra-teal  # refused once somebody has a
 | `PORT` | `8787` | Port to listen on, on all interfaces. |
 | `DATA_DIR` | `/data` | Folder for `flexspeak.sqlite`; created if missing. A `monster.sqlite` from before the rename is renamed to it on start. |
 | `PUBLIC_URL` | `http://localhost:$PORT` | The server's own origin as people's browsers reach it, such as `https://collection.example.com`. Passkeys are tied to its host name, so changing it later makes existing passkeys stop working. |
-| `PASSKEYS` | `required` | `required`: a sign-in code leads to creating a passkey, which then signs in. `off`: a code alone signs in, and passkey sign-in is turned off. |
+| `PASSKEYS` | `optional` | `optional`: a code alone signs in, and so does a passkey the account has already. `required`: a code leads to creating a passkey, which then signs in; whoever can read the email can make a new one, so this is an extra step and no extra protection. `off`: a code alone signs in, and passkey sign-in is turned off. |
 | `RESEND_API_KEY` | | Sends sign-in codes through [Resend](https://resend.com). Needs `MAIL_FROM`. |
 | `MAIL_FROM` | | The sender, such as `Flexspeak <flexspeak@example.com>`, on a domain verified with Resend. |
 | `DEV_CODE` | | Six digits that every sign-in code is, with no email sent. For local use only: anyone can sign in as anyone. |
@@ -88,7 +88,7 @@ The image is built from the repository root, since it needs the shared crate:
 ```sh
 docker build -f packages/backend/Dockerfile -t flexspeak-backend .
 docker run -p 8787:8787 -v backend-data:/data \
-  -e PUBLIC_URL=http://localhost:8787 -e DEV_CODE=123456 -e PASSKEYS=off \
+  -e PUBLIC_URL=http://localhost:8787 -e DEV_CODE=123456 \
   flexspeak-backend
 ```
 

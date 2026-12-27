@@ -44,14 +44,13 @@
 //!
 //! # Signing in
 //!
-//! 1. `login/start` emails a six-digit code. `login/finish` checks it.
-//! 2. If the server asks for passkeys, `login/finish` answers [`LoginFinished::Passkey`] with a
-//!    ticket. The app opens [`passkey_page`] in the browser, where the person creates a
-//!    passkey, and asks `login/poll` every second or two until it answers [`Polled::Done`].
-//! 3. If the server doesn't ask for passkeys, `login/finish` answers
-//!    [`LoginFinished::SignedIn`] straight away.
-//! 4. Later, `login/passkey` gives a ticket for the same page, which signs in with the
-//!    passkey alone: no email.
+//! 1. `login/start` emails a six-digit code. `login/finish` checks it, and answers
+//!    [`LoginFinished::SignedIn`].
+//! 2. A server that requires passkeys answers [`LoginFinished::Passkey`] with a ticket instead.
+//!    The app opens [`passkey_page`] in the browser, where the person creates a passkey, and
+//!    asks `login/poll` every second or two until it answers [`Polled::Done`].
+//! 3. An account that has a passkey can do without the email: `login/passkey` gives a ticket
+//!    for the same page, which signs in with the passkey alone.
 //!
 //! # Usernames
 //!

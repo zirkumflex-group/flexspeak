@@ -153,7 +153,7 @@ pub fn reading(s: &App, t: &Theme) -> El {
 
 /// The card under the reading.
 pub fn card(s: &App, t: &Theme, layer: &mut Vec<El>) {
-    if !open(s) {
+    if !open(s) || s.sessions.is_empty() {
         return;
     }
     let status = status(s);

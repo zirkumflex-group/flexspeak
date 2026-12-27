@@ -12,6 +12,7 @@ use super::theme::{Theme, radius, shadow, size, ty};
 use super::widgets::{Variant, button, icon_button, pulse};
 use super::{icons, streams};
 use crate::alerts::{Incident, Severity, Source};
+use crate::identity_app::{Card, Msg};
 use crate::shortcuts::Binding;
 use crate::{App, Message, ServerSession, SettingsPage, ShareEnd};
 
@@ -44,9 +45,11 @@ pub fn stack(s: &App, t: &Theme, k: &Kit) -> Option<El> {
     let message = super::chat::toast(s, t);
     let microphone = microphone_on(s, t).or_else(|| muted_talk(s, t));
     let caffeine = caffeine_low(s, t);
-    let data = data_notice(s, t);
-    // One question at a time: two cards would hide what a small window has beside them.
-    let sync = sync_choice(s, t).filter(|_| data.is_none());
+    // One question at a time: two cards would hide what a small window has beside them. First
+    // the one about the server in front of you.
+    let known = recognition(s, t);
+    let data = data_notice(s, t).filter(|_| known.is_none());
+    let sync = sync_choice(s, t).filter(|_| known.is_none() && data.is_none());
     let ended: Vec<El> = (s.sessions.iter())
         .filter_map(|session| ended_shares(s, t, session))
         .collect();
@@ -57,6 +60,7 @@ pub fn stack(s: &App, t: &Theme, k: &Kit) -> Option<El> {
         && message.is_none()
         && microphone.is_none()
         && caffeine.is_none()
+        && known.is_none()
         && data.is_none()
         && sync.is_none()
         && ended.is_empty()
@@ -74,6 +78,7 @@ pub fn stack(s: &App, t: &Theme, k: &Kit) -> Option<El> {
         .children(update)
         .children(message)
         .children(microphone)
+        .children(known)
         .children(caffeine)
         .children(data)
         .children(sync)
@@ -228,6 +233,148 @@ fn watch_request(s: &App, t: &Theme) -> Option<El> {
     )
 }
 
+/// Whether the server on screen knows you. As a guest there you may be somebody it knows under
+/// another identity, the one TeamSpeak uses: the card asks, brings that over and says what came
+/// of it (`crate::identity_app`). In Settings and setup it waits.
+fn recognition(s: &App, t: &Theme) -> Option<El> {
+    if s.settings_page.is_some() || s.onboarding.is_some() {
+        return None;
+    }
+    let session = s.active.and_then(|id| s.session(id))?;
+    let id = session.id;
+    let server = session.title();
+    let close = |key: &str| (key.to_owned(), Some(Message::Identity(Msg::Close(id))));
+    let choose = |label, variant| {
+        button(
+            t,
+            "notice-identity-choose",
+            label,
+            None,
+            variant,
+            Some(Message::Identity(Msg::Choose(id))),
+        )
+    };
+    let answers = |answers: Vec<El>| {
+        let row = row().w_full().gap(size::GAP).flex_wrap().justify_end();
+        row.children(answers)
+    };
+    let warned = |title: String, detail: String, offered| {
+        let (key, close) = close("notice-identity-close");
+        let top = top(
+            t,
+            &icons::KEY_ROUND,
+            t.fair,
+            title.clone(),
+            detail,
+            &key,
+            close,
+        );
+        card(t, "notice-identity", title)
+            .child(top)
+            .child(answers(offered))
+    };
+    Some(match &session.recognition.card {
+        Card::None | Card::Changing => return None,
+        Card::Guest | Card::Reading => {
+            let reading = session.recognition.card == Card::Reading;
+            // With one of TeamSpeak's in use already, which other it is only you can say.
+            let other = session.identity.is_some();
+            let title = if other {
+                "Known here under another identity?"
+            } else {
+                "Used TeamSpeak here before?"
+            };
+            let detail = if other {
+                format!(
+                    "{server} sees you as a guest with your TeamSpeak identity {}.",
+                    s.identity_on(session)
+                )
+            } else {
+                format!(
+                    "{server} sees you as a guest. Your TeamSpeak identity brings back your \
+                     groups and permissions."
+                )
+            };
+            let answer = if other || s.identities.teamspeak.is_empty() {
+                choose("Choose Identity…", Variant::Primary)
+            } else {
+                button(
+                    t,
+                    "notice-identity-use",
+                    if reading {
+                        "Reading TeamSpeak…"
+                    } else {
+                        "Use My Identity"
+                    },
+                    None,
+                    Variant::Primary,
+                    (!reading).then_some(Message::Identity(Msg::Use(id))),
+                )
+                .help("Reads it from TeamSpeak on this computer, which keeps its own")
+            };
+            let no = button(
+                t,
+                "notice-identity-no",
+                "No",
+                None,
+                Variant::Secondary,
+                (!reading).then_some(Message::Identity(Msg::NewThere(id))),
+            )
+            .help("Doesn't ask on this server again");
+            let (key, close) = close("notice-identity-close");
+            let top = top(t, &icons::KEY_ROUND, t.accent, title, detail, &key, close);
+            card(t, "notice-identity", title)
+                .child(top)
+                .child(answers(vec![no, answer]))
+        }
+        Card::Failed(why) => {
+            // Those that came over before can be chosen all the same.
+            let others = !s.identities.kept.is_empty();
+            let mut offered = Vec::new();
+            offered.extend(others.then(|| choose("Choose Identity…", Variant::Secondary)));
+            offered.push(button(
+                t,
+                "notice-identity-use",
+                "Try Again",
+                None,
+                Variant::Primary,
+                Some(Message::Identity(Msg::Use(id))),
+            ));
+            warned(
+                "Your identity couldn't be brought over".into(),
+                why.clone(),
+                offered,
+            )
+        }
+        Card::Known(_) => {
+            let title = format!("{server} knows you again");
+            let groups = super::members::own_groups(s);
+            let detail = match &groups[..] {
+                [] => "Your groups and permissions are back.".to_owned(),
+                [first, second, third, _, ..] => format!(
+                    "You're back in {first}, {second}, {third} and {} more.",
+                    groups.len() - 3
+                ),
+                few => {
+                    let few: Vec<&str> = few.iter().map(String::as_str).collect();
+                    format!("You're back in {}.", crate::listed(&few))
+                }
+            };
+            let (key, close) = close("notice-identity-close");
+            let top = top(t, &icons::CHECK, t.good, title.clone(), detail, &key, close);
+            card(t, "notice-identity", title).child(top)
+        }
+        Card::Stranger => warned(
+            format!("Still a guest on {server}"),
+            format!(
+                "It has no groups for your TeamSpeak identity {} either.",
+                s.identity_on(session)
+            ),
+            vec![choose("Choose Another…", Variant::Primary)],
+        ),
+    })
+}
+
 /// What you shared on a server ended without you stopping it, and can go on where you are now.
 /// The card stays until you answer it or share something there.
 fn ended_shares(s: &App, t: &Theme, session: &ServerSession) -> Option<El> {
@@ -295,7 +442,7 @@ fn ended_shares(s: &App, t: &Theme, session: &ServerSession) -> Option<El> {
 /// until OK, or until both have been switched in Settings: nothing starts without either. Over
 /// the page with those switches it would only be in their way.
 fn data_notice(s: &App, t: &Theme) -> Option<El> {
-    if s.settings_page == Some(SettingsPage::Account) {
+    if s.settings_page == Some(SettingsPage::Profile) {
         return None;
     }
     let open = s.data_notice()?;
@@ -328,7 +475,7 @@ fn data_notice(s: &App, t: &Theme) -> Option<El> {
                     "notice-data-settings",
                     "Settings",
                     Variant::Secondary,
-                    Message::OpenSettings(SettingsPage::Account),
+                    Message::OpenSettings(SettingsPage::Profile),
                 ))
                 .child(answer(
                     "notice-data-ok",
@@ -365,9 +512,9 @@ fn asking(t: &Theme, glyph: &'static Icon, title: &'static str, about: impl Into
 }
 
 /// The account has other settings than this computer, and nothing syncs until you say which to
-/// keep. Setup and the Account page ask it in place.
+/// keep. Setup and the Profile page ask it in place.
 fn sync_choice(s: &App, t: &Theme) -> Option<El> {
-    if s.onboarding.is_some() || s.settings_page == Some(SettingsPage::Account) {
+    if s.onboarding.is_some() || s.settings_page == Some(SettingsPage::Profile) {
         return None;
     }
     let about = super::monster::sync_question(s)?;
@@ -614,10 +761,10 @@ fn shortcuts_page(s: &App) -> SettingsPage {
 }
 
 /// Whether the page that is open says this itself, with what to do about it: a settings file that
-/// can't be read, on Diagnostics.
+/// can't be read, on General.
 fn said_on_the_page(s: &App, source: Source) -> bool {
     source == Source::SettingsLoad
-        && s.settings_page == Some(SettingsPage::Diagnostics)
+        && s.settings_page == Some(SettingsPage::General)
         && (s.settings_damaged.is_some() || s.settings_edit_problem.is_some())
 }
 
@@ -640,6 +787,14 @@ fn action(s: &App, incident: &Incident) -> Option<(&'static str, &'static Icon, 
                 .servers
                 .iter()
                 .position(|server| server.address.trim() == address)?;
+            // Trying again changes nothing while who you are there isn't on this computer.
+            if s.identities.name(&s.servers[index].identity).is_none() {
+                return Some((
+                    "Choose Identity…",
+                    &icons::KEY_ROUND,
+                    Message::EditIdentity(index),
+                ));
+            }
             Some((
                 if incident.source == Source::Dropped {
                     "Reconnect"
@@ -659,17 +814,17 @@ fn action(s: &App, incident: &Incident) -> Option<(&'static str, &'static Icon, 
         Source::Installed => Some(("Quit", &icons::DISCONNECT, Message::Installed(Ok(())))),
         // Setup has no Settings window to open.
         _ if s.onboarding.is_some() => None,
-        Source::Audio | Source::AudioFallback => settings("Choose Output", SettingsPage::Sound),
+        Source::Audio | Source::AudioFallback => settings("Choose Output", SettingsPage::Audio),
         Source::Microphone | Source::MicrophoneFallback => {
-            settings("Choose Microphone", SettingsPage::Microphone)
+            settings("Choose Microphone", SettingsPage::Audio)
         }
         Source::Shortcuts => settings("Change Shortcut", shortcuts_page(s)),
         Source::PushToTalk if crate::shortcuts::supported() => {
             settings("Choose Key", SettingsPage::Shortcuts)
         }
-        Source::PushToTalk => settings("Microphone Settings", SettingsPage::Microphone),
+        Source::PushToTalk => settings("Audio Settings", SettingsPage::Audio),
         Source::SettingsLoad | Source::SettingsSave => {
-            settings("Open Settings", SettingsPage::Diagnostics)
+            settings("Open Settings", SettingsPage::General)
         }
         _ => None,
     }

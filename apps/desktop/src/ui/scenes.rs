@@ -2,11 +2,13 @@
 //! They change only what the view shows; no session, device or file is touched.
 
 pub mod arrival;
+pub mod identity;
 pub mod lyl;
 
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::settings::Fold;
 use crate::permissions::{Kind, Status};
 use crate::{
     App, ServerSession, SettingsPage, Tab,
@@ -60,6 +62,9 @@ pub const SCENES: &[Scene] = &[
     ("servers-rail-menu-waiting", servers_rail_menu_waiting),
     ("servers-found-me", servers_found_me),
     ("setup-name", arrival::setup_name),
+    ("setup-name-missing", arrival::setup_name_missing),
+    ("setup-address-wrong", arrival::setup_address_wrong),
+    ("setup-invitation", arrival::setup_invitation),
     ("setup-ts6-offer", arrival::setup_ts6_offer),
     ("setup-ts3-offer", arrival::setup_ts3_offer),
     ("setup-teamspeak-offer", arrival::setup_teamspeak_offer),
@@ -71,16 +76,18 @@ pub const SCENES: &[Scene] = &[
     ("setup-teamspeak-nothing", arrival::setup_teamspeak_nothing),
     ("setup-ts3-done", arrival::setup_ts3_done),
     ("setup-ts3-problem", arrival::setup_ts3_problem),
-    ("setup-ts3-name", arrival::setup_ts3_name),
-    ("setup-ts6-server", arrival::setup_ts6_server),
-    ("setup-ts6-server-light", arrival::setup_ts6_server_light),
+    ("setup-ts6-done", arrival::setup_ts6_done),
+    ("setup-ts6-done-light", arrival::setup_ts6_done_light),
     ("setup-teamspeak-servers", arrival::setup_teamspeak_servers),
     ("setup-teamspeak-twelve", arrival::setup_teamspeak_twelve),
-    ("setup-identity", arrival::setup_identity),
-    ("setup-identity-import", arrival::setup_identity_import),
-    ("setup-ts6-devices", arrival::setup_ts6_devices),
-    ("setup-teamspeak-devices", arrival::setup_teamspeak_devices),
+    ("setup-ts6-audio", arrival::setup_ts6_audio),
     ("setup-again", arrival::setup_again),
+    ("setup-sign-in", arrival::setup_sign_in),
+    ("setup-sign-in-reading", arrival::setup_sign_in_reading),
+    ("setup-sign-in-done", arrival::setup_sign_in_done),
+    ("setup-sign-in-empty", arrival::setup_sign_in_empty),
+    ("setup-sign-in-failed", arrival::setup_sign_in_failed),
+    ("setup-from-account", arrival::setup_from_account),
     ("permissions-not-asked", permissions_not_asked),
     ("permissions-allowed", permissions_allowed),
     ("permissions-denied", permissions_denied),
@@ -220,6 +227,7 @@ pub const SCENES: &[Scene] = &[
         "account-sign-in-passkey-existing",
         account_sign_in_passkey_existing,
     ),
+    ("account-sign-in-naming", account_sign_in_naming),
     ("account-sign-in-username", account_sign_in_username),
     (
         "account-sign-in-username-taken",
@@ -312,6 +320,7 @@ pub const SCENES: &[Scene] = &[
     ("server-edit-nickname", server_edit_nickname),
     ("settings-server-nickname", settings_server_nickname),
     ("home-server-nickname", home_server_nickname),
+    ("home-identities", home_identities),
     ("home-many-servers", home_many_servers),
     ("server-add-import", server_add_import),
     ("settings-identities", settings_identities),
@@ -674,6 +683,17 @@ pub const SCENES: &[Scene] = &[
     ("alert-shortcut-taken", alert_shortcut_taken),
     ("alert-several", alert_several),
     ("alert-move", alert_move),
+    ("alert-identity-gone", identity::identity_gone),
+    ("identity-guest", identity::identity_guest),
+    ("identity-guest-light", identity::identity_guest_light),
+    ("identity-reading", identity::identity_reading),
+    ("identity-failed", identity::identity_failed),
+    ("identity-failed-others", identity::identity_failed_others),
+    ("identity-other", identity::identity_other),
+    ("identity-changing", identity::identity_changing),
+    ("identity-known", identity::identity_known),
+    ("identity-stranger", identity::identity_stranger),
+    ("identity-change", identity::identity_change),
     ("alert-details", alert_details),
     ("alert-settings", alert_settings),
     ("settings-file-damaged", settings_file_damaged),
@@ -815,8 +835,6 @@ pub const SCENES: &[Scene] = &[
     ("settings-chat-history", settings_chat_history),
     ("settings-chat", settings_chat),
     ("settings-chat-light", settings_chat_light),
-    ("setup-chat", setup_chat),
-    ("setup-shortcuts", setup_shortcuts),
     ("setup-account", setup_account),
     ("setup-account-code", setup_account_code),
     ("setup-account-passkey", setup_account_passkey),
@@ -828,7 +846,6 @@ pub const SCENES: &[Scene] = &[
     ),
     ("setup-account-signed-in", setup_account_signed_in),
     ("setup-account-choose", setup_account_choose),
-    ("setup-chat-feed", setup_chat_feed),
 ];
 
 /// Scenes keep a fixed scheme, so previews don't depend on the machine's appearance.
@@ -897,7 +914,7 @@ fn setup(s: &mut App) {
     s.taken_shortcuts.clear();
     s.shortcuts = None;
     s.nickname = "Jan".into();
-    s.onboarding = Some(onboarding::Step::Server);
+    s.onboarding = Some(onboarding::Step::Start);
     s.address = "ts.zirkumflex.io".into();
     s.alerts = Default::default();
     s.sync_fields();
@@ -1737,7 +1754,7 @@ fn chat_hidden_private(s: &mut App) {
 /// Settings covers the stage, so a message that arrives then is a notice card.
 fn chat_hidden_settings(s: &mut App) {
     chat_hidden_private(s);
-    s.settings_page = Some(SettingsPage::Sound);
+    s.settings_page = Some(SettingsPage::Notifications);
 }
 
 /// A file sent then is named on the card, not spelled out with its link.
@@ -1747,7 +1764,7 @@ fn chat_hidden_settings_file(s: &mut App) {
     if let Some(entry) = s.server().chat.entries().last().cloned() {
         chat_toast(s, entry);
     }
-    s.settings_page = Some(SettingsPage::Sound);
+    s.settings_page = Some(SettingsPage::Notifications);
 }
 
 /// The same over a full-screen picture.
@@ -3003,23 +3020,6 @@ fn settings_chat_light(s: &mut App) {
     s.appearance.scheme = settings::ColorScheme::Light;
 }
 
-fn setup_chat(s: &mut App) {
-    setup(s);
-    s.chat_options = Default::default();
-    s.onboarding = Some(onboarding::Step::Chat);
-}
-
-fn setup_chat_feed(s: &mut App) {
-    setup_chat(s);
-    s.chat_options.layout = chat::Layout::Feed;
-}
-
-/// The shortcuts step, which saves setup before the account step.
-fn setup_shortcuts(s: &mut App) {
-    setup(s);
-    s.onboarding = Some(onboarding::Step::Hotkeys);
-}
-
 /// Setup's last step: signing in, or skipping it.
 fn setup_account(s: &mut App) {
     setup(s);
@@ -3040,11 +3040,12 @@ fn setup_account_passkey(s: &mut App) {
     s.monster.gate = Some(passkey_step(crate::monster::PasskeyStep::Confirm, true));
 }
 
-/// Signed in there with a new account, which asks for a username next.
+/// Signed in there with a new account, whose username the nickname can't be.
 fn setup_account_username(s: &mut App) {
     setup_account_signed_in(s);
     unnamed(s);
     s.monster.gate = Some(crate::monster::Gate::Name { asked: false });
+    s.monster.gate_problem = Some("Someone else has that username. Try another.".into());
     s.ui.monster_name.text = "Jan".into();
 }
 
@@ -3074,7 +3075,7 @@ fn setup_account_choose(s: &mut App) {
 fn devices(s: &mut App) {
     setup(s);
     plugged_in(s);
-    s.onboarding = Some(onboarding::Step::Devices);
+    s.onboarding = Some(onboarding::Step::Audio);
 }
 
 /// The same microphones, headphones and speakers in every picture, with none of them chosen.
@@ -3420,11 +3421,11 @@ fn statistics_internals(s: &mut App) {
     s.ui.app_internals = true;
 }
 
-/// Signed in to the collection server on Settings' Account page, settings sync's first check
+/// Signed in to the collection server on Settings' Profile page, settings sync's first check
 /// out. The steps run on their own, so no request goes anywhere and nothing is saved.
 fn settings_sync_started(s: &mut App, seen: i64) -> crate::settings_sync::SettingsSync {
     signed_in(s);
-    s.open_settings(SettingsPage::Account);
+    s.open_settings(SettingsPage::Profile);
     let mut sync = crate::settings_sync::SettingsSync::new(seen);
     let _ = sync.signed_in(Instant::now(), settings_sync_context(s));
     sync
@@ -4265,7 +4266,7 @@ fn gated(s: &mut App, gate: crate::monster::Gate) {
     s.recap = crate::recap::Recap::in_memory();
     s.recap.answer(true);
     s.problem_reports = Some(true);
-    s.open_settings(SettingsPage::Account);
+    s.open_settings(SettingsPage::Profile);
 }
 
 /// The Monster page while signed out points to the account.
@@ -4274,7 +4275,7 @@ fn monster_signed_out(s: &mut App) {
     s.settings_page = None;
 }
 
-/// Settings > Account, signed in, with usage data counted and both kinds sent.
+/// Settings > Profile, signed in, with usage data counted and both kinds sent.
 fn account_signed_in(s: &mut App) {
     let sync = settings_sync_started(s, 3);
     let copy = s.saved.as_ref().map(|saved| settings_sync_copy(3, saved));
@@ -4283,7 +4284,12 @@ fn account_signed_in(s: &mut App) {
     s.recap.account(1);
     s.recap.answer(true);
     s.problem_reports = Some(true);
-    s.identities.kept = vec![crate::identities::Kept::default()];
+    s.identities.kept = vec![crate::identities::Kept {
+        name: "Default".into(),
+        uid: "q0Fz7mGQyV1oBk2sW8xTnLrHd4E=".into(),
+        level: 29,
+        id: "a".repeat(40),
+    }];
 }
 
 /// Both turned off, and the usage data deleted while the server couldn't be reached.
@@ -4424,7 +4430,13 @@ fn unnamed(s: &mut App) {
     }
 }
 
-/// A new account, with the nickname to start from.
+/// A new account, whose username the nickname is about to be.
+fn account_sign_in_naming(s: &mut App) {
+    account_sign_in_username(s);
+    (s.monster.busy, s.monster.naming) = (true, true);
+}
+
+/// A new account, where there is no nickname to take for it.
 fn account_sign_in_username(s: &mut App) {
     identity_step(s, false);
     unnamed(s);
@@ -4706,7 +4718,13 @@ fn settings_more_themes_open(s: &mut App) {
     s.ui.settings_target = Some(("row-more-themes-catppuccin".into(), 1));
 }
 
-/// Settings › Sound while connected: the output, one pack of sounds and a switch for each group.
+/// Opens a part of Settings that starts folded.
+fn unfold(s: &mut App, fold: Fold) {
+    s.ui.unfolded.insert(fold);
+}
+
+/// Settings › Notifications while connected: the sounds, messages and what is said of your
+/// microphone.
 fn settings_sounds(s: &mut App) {
     connected(s);
     plugged_in(s);
@@ -4715,7 +4733,7 @@ fn settings_sounds(s: &mut App) {
         ("Clean", "Clean sounds & Short TTS"),
         ("Polish", "Female Polish Soundpack - Marshmallow"),
     ]));
-    s.settings_page = Some(SettingsPage::Sound);
+    s.settings_page = Some(SettingsPage::Notifications);
 }
 
 /// Settings › General: the tray icon and running setup again.
@@ -4848,8 +4866,9 @@ fn settings_sounds_pack(s: &mut App) {
 fn settings_sounds_open(s: &mut App) {
     use crate::sounds::{Group, Sound};
     settings_sounds(s);
-    s.ui.sound_groups.insert(Group::Controls);
-    s.ui.sound_groups.insert(Group::Streams);
+    unfold(s, Fold::Events);
+    unfold(s, Fold::Sounds(Group::Controls));
+    unfold(s, Fold::Sounds(Group::Streams));
     s.sounds.set_sound(Sound::ViewerLeft, false);
     s.sounds.set_group(Group::Channel, false);
 }
@@ -4883,9 +4902,9 @@ fn settings_appearance(s: &mut App) {
     settings_at(s, SettingsPage::Appearance);
 }
 
-/// Settings › Microphone with nothing chosen: the system's default, named under its label.
+/// Settings › Audio with nothing chosen: the system's default, named under its label.
 fn settings_audio(s: &mut App) {
-    settings_at(s, SettingsPage::Microphone);
+    settings_at(s, SettingsPage::Audio);
     plugged_in(s);
 }
 
@@ -4908,7 +4927,7 @@ fn settings_audio_voice(s: &mut App) {
     plugged_in(s);
     s.server_mut().muted = true;
     s.transmission.mode = crate::transmission::Mode::VoiceActivation;
-    s.open_settings(SettingsPage::Microphone);
+    s.open_settings(SettingsPage::Audio);
     s.ui.voice_db = Some(-18.0);
 }
 
@@ -4923,9 +4942,9 @@ fn settings_audio_voice_quiet(s: &mut App) {
     s.ui.voice_db = Some(-52.0);
 }
 
-/// What you hear: the output, its volume, voices evened out and the notification sounds.
+/// What you hear: the output, its volume and voices evened out.
 fn settings_audio_even_out(s: &mut App) {
-    settings_at(s, SettingsPage::Sound);
+    settings_at(s, SettingsPage::Audio);
     plugged_in(s);
     s.even_out_voices = true;
 }
@@ -5109,6 +5128,14 @@ fn home_server_nickname(s: &mut App) {
     s.servers[1].nickname = "Jan Petersen".into();
 }
 
+/// Servers that know you by identities from TeamSpeak, one at an address too long for its row.
+fn home_identities(s: &mut App) {
+    home(s);
+    identities(s);
+    s.servers[1].identity = "b".repeat(40);
+    s.servers[1].address = "a-rather-long-host-name.community.example.org:9988".into();
+}
+
 /// More saved servers than the window has room for.
 fn home_many_servers(s: &mut App) {
     home(s);
@@ -5150,9 +5177,9 @@ fn server_add_import(s: &mut App) {
     s.sync_fields();
 }
 
-/// Settings > Servers right after importing.
+/// Settings > Profile right after importing.
 fn settings_identities(s: &mut App) {
-    settings_page(s);
+    settings_at(s, SettingsPage::Profile);
     identities(s);
     s.identities.note = Some(Ok("3 identities added.".into()));
 }
@@ -5164,7 +5191,7 @@ fn settings_identities_light(s: &mut App) {
 
 /// An import that found nothing.
 fn settings_identities_none(s: &mut App) {
-    settings_page(s);
+    settings_at(s, SettingsPage::Profile);
     s.identities.teamspeak = vec!["settings.db".into()];
     s.identities.note = Some(Err("TeamSpeak has no identity on this computer.".into()));
 }
@@ -5241,7 +5268,7 @@ fn home_microphone_test(s: &mut App) {
     s.loopback = true;
     let session = s.server_mut();
     session.connected = true;
-    session.status = "Local microphone test · only you hear this".into();
+    session.status = "Microphone test · only you hear this".into();
 }
 
 /// The microphone menu open inside the window: it draws above the panel.
@@ -5327,13 +5354,14 @@ fn settings_permissions(s: &mut App) {
 
 /// The settings file was edited by hand while the app runs, and taken over.
 fn settings_file(s: &mut App) {
-    settings_at(s, SettingsPage::Diagnostics);
+    settings_at(s, SettingsPage::General);
+    unfold(s, Fold::Advanced(SettingsPage::General));
     s.settings_message = Some("Settings reloaded".into());
 }
 
 /// An edit to it that can't be read: the card and the place it leads to.
 fn settings_file_unread(s: &mut App) {
-    settings_at(s, SettingsPage::Diagnostics);
+    settings_at(s, SettingsPage::General);
     let why = "The settings file can't be read: something is wrong in line 14.";
     s.settings_edit_problem = Some(why.into());
     s.alerts.raise_once(
@@ -5342,7 +5370,7 @@ fn settings_file_unread(s: &mut App) {
     );
 }
 
-/// A query that finds rows in several categories, listed in the categories' place.
+/// A query that finds rows on several pages, listed in the pages' place.
 fn settings_search(s: &mut App) {
     settings_at(s, SettingsPage::Servers);
     s.settings_query = "mic".into();
@@ -5362,10 +5390,10 @@ fn settings_empty_search(s: &mut App) {
     s.sync_fields();
 }
 
-/// A search result just opened: its category, with the row it names marked.
+/// A search result just opened: its page, with the row it names marked.
 fn settings_search_opened(s: &mut App) {
-    settings_at(s, SettingsPage::Microphone);
-    s.ui.settings_target = Some(("row-processing-noise-suppression".into(), 1));
+    settings_at(s, SettingsPage::Audio);
+    s.ui.settings_target = Some(("row-talking-noise-suppression".into(), 1));
 }
 
 /// The arrow keys have moved down the results.
@@ -5413,7 +5441,8 @@ fn settings_interface_size(s: &mut App) {
 
 /// Settings with every microphone effect on and voice activation chosen.
 fn audio_processing_page(s: &mut App) {
-    settings_at(s, SettingsPage::Microphone);
+    settings_at(s, SettingsPage::Audio);
+    unfold(s, Fold::Advanced(SettingsPage::Audio));
     s.audio_processing = audio_processing::Settings {
         noise_suppression: true,
         suppression_level: audio_processing::SuppressionLevel::High,
@@ -5436,7 +5465,7 @@ fn audio_processing_standard(s: &mut App) {
 
 /// Settings with push-to-talk chosen and its key set.
 fn push_to_talk_page(s: &mut App) {
-    settings_at(s, SettingsPage::Microphone);
+    settings_at(s, SettingsPage::Audio);
     s.transmission = transmission::Settings {
         mode: transmission::Mode::PushToTalk,
         ptt_release_ms: 200,
@@ -6000,7 +6029,8 @@ fn settings_contacts_import_light(s: &mut App) {
 fn settings_contacts_sounds(s: &mut App) {
     settings_sounds(s);
     s.contacts.on = true;
-    s.ui.sound_groups.insert(crate::sounds::Group::Contacts);
+    unfold(s, Fold::Events);
+    unfold(s, Fold::Sounds(crate::sounds::Group::Contacts));
 }
 
 fn member_menu_restricted(s: &mut App) {
@@ -7199,7 +7229,7 @@ fn sharing_request_fullscreen(s: &mut App) {
 /// The same with Settings over the server.
 fn sharing_request_settings(s: &mut App) {
     sharing(s);
-    s.settings_page = Some(SettingsPage::Sound);
+    s.settings_page = Some(SettingsPage::Notifications);
 }
 
 /// Two people ask on a server that isn't on screen: one after the other.
@@ -9055,19 +9085,20 @@ fn alert_details(s: &mut App) {
 
 /// The page it leads to, with the way out.
 fn settings_file_damaged(s: &mut App) {
-    settings_at(s, SettingsPage::Diagnostics);
+    settings_at(s, SettingsPage::General);
     alert_details(s);
     s.settings_damaged =
         Some("The settings file can't be read: something is wrong in line 14.".into());
 }
 
 fn settings_error_log_empty(s: &mut App) {
-    settings_at(s, SettingsPage::Diagnostics);
+    settings_at(s, SettingsPage::General);
 }
 
 /// Debug logging on, and a diagnostics bundle just saved for a bug report.
 fn settings_diagnostics_debug(s: &mut App) {
-    settings_at(s, SettingsPage::Diagnostics);
+    settings_at(s, SettingsPage::General);
+    unfold(s, Fold::Advanced(SettingsPage::General));
     s.debug_logging = true;
     s.diagnostics_path =
         Some("/Users/jan/Downloads/flexspeak-diagnostics-20261113-142210.zip".into());
@@ -9103,7 +9134,8 @@ fn settings_error_log(s: &mut App) {
     };
     s.settings_path = Some("/Users/jan/Library/Application Support/Flexspeak/settings.json".into());
     s.log_folder = Some("/Users/jan/Library/Application Support/Flexspeak/logs".into());
-    s.open_settings(SettingsPage::Diagnostics);
+    s.open_settings(SettingsPage::General);
+    unfold(s, Fold::ErrorLog);
 }
 
 /// Over Settings, the cards move to the bottom corner, clear of its header.
@@ -9228,7 +9260,8 @@ fn update_install_failed(s: &mut App) {
 /// Settings with a downloaded build waiting and the notice closed. What's New leads with the
 /// waiting build's notes.
 fn update_settings(s: &mut App) {
-    settings_at(s, SettingsPage::Updates);
+    settings_at(s, SettingsPage::General);
+    unfold(s, Fold::WhatsNew);
     with_update(s, Phase::Ready);
     s.updater.dismissed = true;
 }
@@ -9240,7 +9273,7 @@ fn update_settings_changelog(s: &mut App) {
 }
 
 fn update_settings_downloading(s: &mut App) {
-    settings_at(s, SettingsPage::Updates);
+    settings_at(s, SettingsPage::General);
     with_update(s, downloading());
     s.updater.auto_download = false;
     s.updater.dismissed = true;
@@ -9248,13 +9281,13 @@ fn update_settings_downloading(s: &mut App) {
 
 /// Just launched, before the first check.
 fn update_settings_first_check(s: &mut App) {
-    settings_at(s, SettingsPage::Updates);
+    settings_at(s, SettingsPage::General);
     s.updater = updater::Updater::new(Some(RUNNING), Ok(updater::Package::MacApp), true);
 }
 
 /// A failed check stays on the Settings page; nothing pops up.
 fn update_check_failed(s: &mut App) {
-    settings_at(s, SettingsPage::Updates);
+    settings_at(s, SettingsPage::General);
     s.updater = updater::Updater::new(Some(RUNNING), Ok(updater::Package::MacApp), false);
     s.updater.check_error =
         Some("The update server can't be reached. Check your internet connection.".into());
@@ -10156,25 +10189,25 @@ mod tests {
                 alert_no_audio as fn(&mut App),
                 "No sound",
                 "Choose Output",
-                SettingsPage::Sound,
+                SettingsPage::Audio,
             ),
             (
                 alert_audio_fallback,
                 "Output switched",
                 "Choose Output",
-                SettingsPage::Sound,
+                SettingsPage::Audio,
             ),
             (
                 alert_no_microphone,
                 "No microphone",
                 "Choose Microphone",
-                SettingsPage::Microphone,
+                SettingsPage::Audio,
             ),
             (
                 alert_microphone_fallback,
                 "Microphone switched",
                 "Choose Microphone",
-                SettingsPage::Microphone,
+                SettingsPage::Audio,
             ),
         ] {
             let mut rt = runtime(scene, (900.0, 790.0));
@@ -11108,7 +11141,7 @@ mod tests {
         click(&mut rt, "member-menu-nickname");
         settle(&mut rt);
         assert!(rt.state.ui.member_menu.is_none());
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Servers));
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Profile));
         typed(&mut rt, "Robin Hood");
         assert_eq!(rt.state.nickname, "Robin Hood");
 
@@ -12182,7 +12215,7 @@ mod tests {
         assert!(rt.find("monster-add").is_none());
         click(&mut rt, "monster-open-account");
         settle(&mut rt);
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Account));
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Profile));
         assert!(rt.find("monster-passkey").is_some());
 
         let mut rt = runtime(account_sign_in_identity, (1100.0, 720.0));
@@ -12206,7 +12239,7 @@ mod tests {
         settle(&mut rt);
         click(&mut rt, "notice-data-settings");
         settle(&mut rt);
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Account));
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Profile));
         assert!(rt.find("notice-data").is_none(), "not over the switches");
         assert!(rt.state.recap.asks() && rt.state.problem_reports.is_none());
         // Switched off there, the card goes on about the other one.
@@ -12228,7 +12261,7 @@ mod tests {
         click(&mut rt, "notice-data-settings");
         settle(&mut rt);
         for switch in ["recap-count", "problem-reports"] {
-            scroll_into_view(&mut rt, "settings-body-Account", switch);
+            scroll_into_view(&mut rt, "settings-body-Profile", switch);
             click(&mut rt, switch);
             settle(&mut rt);
         }
@@ -12298,13 +12331,14 @@ mod tests {
     fn an_identity_is_picked_in_the_server_dialog() {
         let mut rt = runtime(server_edit_identity, (1280.0, 800.0));
         settle(&mut rt);
-        click(&mut rt, "server-identity-trigger");
-        assert_eq!(rt.state.ui.open, Some("server-identity"));
+        let list = crate::ui::settings::IDENTITY_LIST;
+        click(&mut rt, &format!("{list}-trigger"));
+        assert_eq!(rt.state.ui.open, Some(list));
         key(&mut rt, rune::Key::Escape, false);
         assert_eq!(rt.state.ui.open, None);
         assert!(rt.state.server_editor.is_some(), "the dialog stays");
-        click(&mut rt, "server-identity-trigger");
-        click(&mut rt, "option2");
+        click(&mut rt, &format!("{list}-trigger"));
+        click(&mut rt, &format!("{list}-option-{}", "b".repeat(40)));
         assert_eq!(
             rt.state.server_editor.as_ref().unwrap().identity,
             "b".repeat(40)
@@ -12385,10 +12419,10 @@ mod tests {
             )),
         );
         settle(&mut rt);
-        assert!(rt.find("monster-linked-0").is_some());
-        click(&mut rt, "monster-enter");
-        settle(&mut rt);
+        // It was the only one, so that was the last of signing in.
         assert_eq!(rt.state.monster.gate, None);
+        assert!(rt.find("monster-sign-in").is_none());
+        assert!(rt.find("account-sign-out").is_some());
     }
 
     #[test]
@@ -12692,7 +12726,7 @@ mod tests {
         settle(&mut rt);
         click(&mut rt, "monster-choose-name");
         settle(&mut rt);
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Account));
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Profile));
         assert_eq!(rt.state.monster.gate, Some(Gate::Name { asked: true }));
         assert_eq!(
             rt.state.ui.monster_name.text, "Robin",
@@ -13437,19 +13471,14 @@ mod tests {
     }
 
     #[test]
-    fn setup_and_settings_choose_the_chat_layout() {
-        let mut rt = runtime(setup_chat, (900.0, 790.0));
-        settle(&mut rt);
-        click(&mut rt, "chat-layout-Feed");
-        assert_eq!(rt.state.chat_options.layout, chat::Layout::Feed);
-        assert_eq!(rt.state.onboarding, Some(onboarding::Step::Chat));
-
+    fn the_chats_layout_and_its_pop_ups_are_chosen_in_settings() {
         let mut rt = runtime(settings_chat, (1180.0, 790.0));
         let root = temp_settings(&mut rt, "chat-settings");
         settle(&mut rt);
         click(&mut rt, "chat-layout-Feed");
-        // The page is taller than the window on some platforms.
-        scroll_into_view(&mut rt, "settings-body-Chat", "chat-popups");
+        click(&mut rt, "nav-Notifications");
+        settle(&mut rt);
+        scroll_into_view(&mut rt, "settings-body-Notifications", "chat-popups");
         click(&mut rt, "chat-popups");
         let saved = crate::settings::load(&root.join("settings.json"))
             .unwrap()
@@ -13514,8 +13543,8 @@ mod tests {
         );
         settle(&mut rt);
         assert!(rt.find("notice-sync").is_some());
-        // The Account page asks it itself.
-        deliver(&mut rt, crate::Message::OpenSettings(SettingsPage::Account));
+        // Profile asks it itself.
+        deliver(&mut rt, crate::Message::OpenSettings(SettingsPage::Profile));
         settle(&mut rt);
         assert!(rt.find("notice-sync").is_none());
         assert!(rt.find("settings-sync-choice").is_some());
@@ -13950,7 +13979,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_push_to_talk_key_only_talks_and_does_not_press_the_button_used_last() {
-        let mut rt = runtime(settings_chat, (1100.0, 1900.0));
+        let mut rt = runtime(settings_sounds, (1100.0, 1900.0));
         rt.hooks.on_key_capture = Some(crate::ui::on_key_capture);
         // The server on screen may be on its way while another one hears you.
         let shown = add_session(&mut rt.state, "One", "one.example");
@@ -13960,7 +13989,7 @@ mod tests {
         rt.state.transmission.mode = crate::transmission::Mode::PushToTalk;
         rt.state.keybinds.push_to_talk = "Space".into();
         settle(&mut rt);
-        scroll_into_view(&mut rt, "settings-body-Chat", "message-notices");
+        scroll_into_view(&mut rt, "settings-body-Notifications", "message-notices");
         click(&mut rt, "message-notices");
         let chosen = rt.state.message_notices;
         let space = |rt: &mut Runtime<App>, mods| {
@@ -14208,10 +14237,7 @@ mod tests {
             ("the back button", |rt| click(rt, "back")),
             ("another tab", |rt| click(rt, "monster-tab-flavours")),
             ("Settings", |rt| {
-                deliver(
-                    rt,
-                    crate::Message::OpenSettings(crate::SettingsPage::Microphone),
-                );
+                deliver(rt, crate::Message::OpenSettings(crate::SettingsPage::Audio));
             }),
             ("the window put away", |rt| {
                 rt.state.ui.unseen = true;
@@ -14923,7 +14949,7 @@ mod tests {
         let _ = rt.state.update(crate::Message::CloseSettings);
         rt.invalidate();
         settle(&mut rt);
-        let account = crate::SettingsPage::Account;
+        let account = crate::SettingsPage::Profile;
         let _ = rt.state.update(crate::Message::OpenSettings(account));
         rt.invalidate();
         settle(&mut rt);
@@ -16547,17 +16573,17 @@ mod tests {
     fn settings_opens_over_home_switches_categories_and_closes() {
         let mut rt = runtime(home, (900.0, 790.0));
         press(&mut rt, "Settings");
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Servers));
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Profile));
         assert_eq!(rt.state.tab, Tab::Home, "Settings floats over the page");
         assert!(rt.find("settings-window").is_some());
-        press(&mut rt, "nav-Microphone");
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Microphone));
+        press(&mut rt, "nav-Audio");
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Audio));
         assert!(rt.find("input-device-trigger").is_some());
         press(&mut rt, "close-settings");
         assert_eq!(rt.state.settings_page, None);
         // It reopens on the category it was left on, from ⌘, too.
         key(&mut rt, rune::Key::Command(','), true);
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Microphone));
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Audio));
         key(&mut rt, rune::Key::Escape, false);
         assert_eq!(rt.state.settings_page, None);
         assert_eq!(rt.state.tab, Tab::Home);
@@ -16648,14 +16674,14 @@ mod tests {
         // Off the page, or with nothing running, there is nothing to measure or to draw.
         let _ = rt
             .state
-            .update(crate::Message::OpenSettings(SettingsPage::Sound));
+            .update(crate::Message::OpenSettings(SettingsPage::Chat));
         rt.invalidate();
         hear(&mut rt, -30.0);
         assert!(!hear(&mut rt, -30.0));
         assert_eq!(shown(&rt), (0.0, 0.0));
         let _ = rt
             .state
-            .update(crate::Message::OpenSettings(SettingsPage::Microphone));
+            .update(crate::Message::OpenSettings(SettingsPage::Audio));
         rt.state.sessions.clear();
         rt.state.active = None;
         rt.invalidate();
@@ -16727,11 +16753,17 @@ mod tests {
         assert!(rt.find("found-streaming-streaming").is_some());
         assert!(rt.find("found-streaming-fast-capture").is_none());
         search(&mut rt, "mic");
-        assert!(rt.find("found-microphone-microphone").is_some());
-        assert!(rt.find("found-microphone-echo-cancellation").is_none());
-        // Where the system asks about nothing else, the microphone's page answers for it.
+        assert!(rt.find("found-audio-microphone").is_some());
+        assert!(rt.find("found-audio-echo-cancellation").is_none());
+        // Where the system asks about nothing else, the microphone's page answers for it. On a
+        // server they come with who you are there.
         search(&mut rt, "permissions");
-        assert!(rt.find("found-microphone-microphone").is_some());
+        assert!(rt.find("found-audio-microphone").is_some());
+        assert!(rt.find("found-servers-zirkumflex").is_some());
+        assert!(rt.find("found-profile-teamspeak-identities").is_some());
+        search(&mut rt, "identity");
+        assert!(rt.find("found-servers-zirkumflex").is_some());
+        assert!(rt.find("found-profile-teamspeak-identities").is_some());
         search(&mut rt, "bluetooth");
         assert!(rt.find("no-results").is_some());
         // A saved server is found by what its row holds, and says which category it is in.
@@ -16741,24 +16773,28 @@ mod tests {
         assert!(rt.find("found-servers-zirkumflex").is_some());
         // The words may be spread over a row and its category.
         search(&mut rt, "audio output");
-        assert!(rt.find("found-sound-output").is_some());
-        assert!(rt.find("found-microphone-microphone").is_none());
+        assert!(rt.find("found-audio-headphones-or-speakers").is_some());
+        assert!(rt.find("found-audio-microphone").is_none());
         search(&mut rt, "muted");
-        assert!(rt.find("found-microphone-when-connecting").is_some());
+        assert!(rt.find("found-audio-when-you-connect").is_some());
         assert_eq!(
-            rt.find("found-microphone-tell-me-when-i-talk-while-muted")
+            rt.find("found-notifications-tell-me-when-i-talk-while-muted")
                 .is_some(),
             crate::audio_processing::AVAILABLE
         );
         for word in ["notification", "notifications"] {
             search(&mut rt, word);
-            assert!(rt.find("found-chat-notify-me-in-the-background").is_some());
+            assert!(
+                rt.find("found-notifications-notify-me-in-the-background")
+                    .is_some()
+            );
         }
         // The names TeamSpeak has for things, and what is chosen elsewhere.
         for (word, found) in [
-            ("sensitivity", "found-microphone-transmission"),
-            ("headset", "found-sound-output"),
-            ("bitrate", "found-streaming-stream-quality"),
+            ("sensitivity", "found-audio-how-you-talk"),
+            ("transmission", "found-audio-how-you-talk"),
+            ("headset", "found-audio-headphones-or-speakers"),
+            ("bitrate", "found-streaming-sharing"),
             ("autoconnect", "found-servers-zirkumflex"),
             ("push-to-talk", "found-shortcuts-push-to-talk"),
         ] {
@@ -16774,8 +16810,8 @@ mod tests {
         search(&mut rt, "history");
         assert!(rt.find("found-chat-keep-chat-history").is_some());
         assert!(
-            rt.find("found-updates-what-s-new").is_none()
-                && rt.find("found-diagnostics-error-log").is_none()
+            rt.find("found-general-what-s-new").is_none()
+                && rt.find("found-general-error-log").is_none()
         );
     }
 
@@ -16793,24 +16829,19 @@ mod tests {
         }
         // The best title leads: the microphone itself before what only mentions it.
         key(&mut rt, rune::Key::Text("mic".into()), false);
-        assert!(rt.find("found-microphone-microphone").is_some());
+        assert!(rt.find("found-audio-microphone").is_some());
         key(&mut rt, rune::Key::Enter, false);
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Microphone));
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Audio));
         assert_eq!(rt.state.settings_query, "");
-        assert_eq!(target(&rt).as_deref(), Some("row-microphone-microphone"));
-        // A row far down its page is brought into view.
+        assert_eq!(target(&rt).as_deref(), Some("row-talking-microphone"));
+        // A row folded away under Advanced is there too, and brought into view.
+        assert!(rt.find("echo-cancellation").is_none());
         key(&mut rt, rune::Key::Text("echo".into()), false);
         key(&mut rt, rune::Key::Enter, false);
         settle(&mut rt);
-        assert_eq!(
-            target(&rt).as_deref(),
-            Some("row-processing-echo-cancellation")
-        );
-        assert!(shown(
-            &rt,
-            "settings-body-Microphone",
-            "row-processing-echo-cancellation"
-        ));
+        let echo = "row-advanced-echo-cancellation";
+        assert_eq!(target(&rt).as_deref(), Some(echo));
+        assert!(shown(&rt, "settings-body-Audio", echo));
         // The mark goes when its own timer says so, not an earlier jump's.
         let (_, jump) = rt.state.ui.settings_target.clone().unwrap();
         let _ = rt
@@ -16820,7 +16851,7 @@ mod tests {
         let _ = rt.state.update(crate::Message::SettingsTargetSeen(jump));
         assert!(rt.state.ui.settings_target.is_none());
         // The arrow keys move through the results and come round at the ends.
-        key(&mut rt, rune::Key::Text("even out".into()), false);
+        key(&mut rt, rune::Key::Text("volume".into()), false);
         assert_eq!(rt.state.ui.settings_pick, 0);
         key(&mut rt, rune::Key::Down, false);
         assert_eq!(rt.state.ui.settings_pick, 1);
@@ -16837,10 +16868,10 @@ mod tests {
         key(&mut rt, rune::Key::Text("whispering to you".into()), false);
         click(&mut rt, "result-0");
         settle(&mut rt);
-        assert_eq!(rt.state.settings_page, Some(SettingsPage::Sound));
+        assert_eq!(rt.state.settings_page, Some(SettingsPage::Notifications));
         let key_of = target(&rt).unwrap();
-        assert_eq!(key_of, "row-sound-events-someone-is-whispering-to-you");
-        assert!(shown(&rt, "settings-body-Sound", &key_of));
+        assert_eq!(key_of, "row-sounds-someone-is-whispering-to-you");
+        assert!(shown(&rt, "settings-body-Notifications", &key_of));
     }
 
     #[test]
@@ -16868,11 +16899,11 @@ mod tests {
     fn settings_stays_closed_during_setup() {
         let mut app = App::with_devices(crate::audio::Devices::default(), None);
         setup(&mut app);
-        let _ = app.update(crate::Message::OpenSettings(SettingsPage::Microphone));
+        let _ = app.update(crate::Message::OpenSettings(SettingsPage::Audio));
         assert_eq!(app.settings_page, None);
         home(&mut app);
-        let _ = app.update(crate::Message::OpenSettings(SettingsPage::Microphone));
-        assert_eq!(app.settings_page, Some(SettingsPage::Microphone));
+        let _ = app.update(crate::Message::OpenSettings(SettingsPage::Audio));
+        assert_eq!(app.settings_page, Some(SettingsPage::Audio));
     }
 
     #[test]
@@ -16918,6 +16949,7 @@ mod tests {
         use crate::audio_processing::{AVAILABLE, Suppression};
         let mut rt = runtime(settings_audio, (900.0, 2000.0));
         settle(&mut rt);
+        click(&mut rt, "advanced-open");
         let offered: Vec<Suppression> = Suppression::ALL
             .into_iter()
             .filter(|choice| choice.available())
@@ -16941,9 +16973,10 @@ mod tests {
     #[test]
     fn processing_switches_apply_while_idle_and_during_a_session() {
         let mut rt = runtime(settings_audio, (900.0, 2000.0));
-        for _ in 0..10 {
-            rt.frame(1.0 / 30.0);
-        }
+        settle(&mut rt);
+        assert!(rt.find("echo-cancellation-switch").is_none());
+        click(&mut rt, "advanced-open");
+        settle(&mut rt);
         let (x, y) = rt
             .find("echo-cancellation-switch")
             .expect("echo cancellation switch");
