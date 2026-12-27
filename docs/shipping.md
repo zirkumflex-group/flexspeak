@@ -25,7 +25,7 @@ New: Search your messages. Press Ctrl+F, or the magnifier over the chat.
 Fixed: While reconnecting, the app no longer says the server is too old.
 ```
 
-- `New:`, `Fixed:` or `Changed:`, in plain words for people using the app, 200 characters at most. The app shows these lines under Settings → Updates, and the GitHub release has the same ones.
+- `New:`, `Fixed:` or `Changed:`, in plain words for people using the app, 200 characters at most. The app shows these lines in Settings → General, under What's new, and the GitHub release has the same ones.
 - When nobody using the app would notice, the description says `No app change.` on a line of its own instead.
 - Below them, under a heading: what changed and why, for the other developer, and what was checked and what wasn't. Lines below the first heading never reach the changelog.
 - For a UI change, a `## Screenshots` section. `python scripts/ship.py shots <file>.png …` uploads the pictures (to the `pr-screenshots` branch, so `main` stays free of them) and prints the section. One per changed state, named after its scene.

@@ -11,7 +11,11 @@ use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use flexspeak_backend::{
-    AppState, Clock, Config, Mail, config::ChatFiles, files::Files, router, teamspeak::TeamSpeak,
+    AppState, Clock, Config, Mail,
+    config::{ChatFiles, Passkeys},
+    files::Files,
+    router,
+    teamspeak::TeamSpeak,
 };
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use serde_json::{Value, json};
@@ -43,27 +47,45 @@ impl Answer {
 }
 
 impl Server {
-    pub fn new(passkeys: bool) -> Self {
-        Self::build(passkeys, None, None)
+    /// A server as it is unless its environment says otherwise.
+    pub fn new() -> Self {
+        Self::with_passkeys(Passkeys::default())
     }
 
-    /// A server, passkeys off, that keeps channel chat for the TeamSpeak server `teamspeak`.
+    pub fn with_passkeys(passkeys: Passkeys) -> Self {
+        Self::build(tempfile::tempdir().unwrap(), passkeys, None, None)
+    }
+
+    /// The server started again with other rules for passkeys, on the same data.
+    pub fn restarted(self, passkeys: Passkeys) -> Self {
+        let Self { app, _dir, .. } = self;
+        drop(app);
+        Self::build(_dir, passkeys, None, None)
+    }
+
+    /// A server that keeps channel chat for the TeamSpeak server `teamspeak`.
     pub fn with_teamspeak(teamspeak: Arc<dyn TeamSpeak>) -> Self {
-        Self::build(false, Some(teamspeak), None)
+        let dir = tempfile::tempdir().unwrap();
+        Self::build(dir, Passkeys::default(), Some(teamspeak), None)
     }
 
     /// The same, with room for chat files asked of `files`, `daily_gb` GB a day for each
     /// account.
     pub fn with_files(teamspeak: Arc<dyn TeamSpeak>, files: Arc<dyn Files>, daily_gb: u64) -> Self {
-        Self::build(false, Some(teamspeak), Some((files, daily_gb)))
+        Self::build(
+            tempfile::tempdir().unwrap(),
+            Passkeys::default(),
+            Some(teamspeak),
+            Some((files, daily_gb)),
+        )
     }
 
     fn build(
-        passkeys: bool,
+        dir: TempDir,
+        passkeys: Passkeys,
         teamspeak: Option<Arc<dyn TeamSpeak>>,
         files: Option<(Arc<dyn Files>, u64)>,
     ) -> Self {
-        let dir = tempfile::tempdir().unwrap();
         let config = Config {
             port: 8787,
             data_dir: dir.path().join("data"),
@@ -204,7 +226,7 @@ impl Server {
         .await
     }
 
-    /// Signs in on a server with passkeys off; the session and the account's id.
+    /// Signs in with a code alone; the session and the account's id.
     pub async fn sign_in(&self, email: &str) -> (String, i64) {
         let finished = self.code_sign_in(email).await;
         assert_eq!(finished.status, StatusCode::OK, "{:?}", finished.body);

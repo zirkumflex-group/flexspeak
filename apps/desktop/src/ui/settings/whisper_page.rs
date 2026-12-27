@@ -1,5 +1,6 @@
 //! Settings > Whisper: the lists and their keys, the reply key, and the dialogs that edit a list
-//! and import TeamSpeak's. What happens to whispers to you is on Settings > Sound.
+//! and import TeamSpeak's. What happens to whispers to you is on Settings > Audio, under
+//! Advanced.
 
 use rune::{Color, El, Icon, col, el, icon, row, text};
 use rune_kit::{Checkbox, Kit};
@@ -10,7 +11,8 @@ use super::super::widgets::{
     muted, picker, scroll_group,
 };
 use super::super::{dispatch, icons, take_buttons};
-use super::{Row, Section, badge, found_at, item, key_well, shortcut_row, switch_to, title_key};
+use super::shortcuts_page::{key_well, shortcut_row};
+use super::{Action, Row, Section, found_at, item, switch_to, title_key};
 use crate::whisper::{Entry, GroupKind, Key, List, MOST_TARGETS, Scope, Whom, readable_path};
 use crate::whisper_app::{Candidate, EDITOR, Msg, Offer, numbered_group};
 use crate::{App, Message, ServerSession, keyboard, shortcuts};
@@ -42,6 +44,11 @@ pub(in crate::ui) fn tile(t: &Theme, glyph: &'static Icon, side: f32) -> El {
         .fill(t.private.alpha(if t.dark { 0.22 } else { 0.12 }))
         .child(icon(glyph, side * 0.5).color(t.private).a11y_hidden())
         .a11y_hidden()
+}
+
+/// A word beside a list's name in the accent colour.
+fn badge(t: &Theme, label: &str) -> El {
+    text(label.to_owned()).font(ty::CAPTION).color(t.accent)
 }
 
 /// Whom a list whispers to, and on which server.
@@ -194,26 +201,25 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
     ));
     // Without a list, the row that says so has both as buttons.
     if !s.whisper.lists.is_empty() {
-        lists = lists.action(
-            row()
-                .gap(2.0)
-                .child(icon_button(
-                    t,
-                    "import-whisper",
-                    &icons::DOWNLOAD,
-                    import_label(IMPORT),
-                    Variant::Ghost,
-                    import,
-                ))
-                .child(icon_button(
-                    t,
-                    "new-whisper",
-                    &icons::PLUS,
-                    "New list",
-                    Variant::Ghost,
-                    Some(send(Msg::New)),
-                )),
-        );
+        let both = row()
+            .gap(2.0)
+            .child(icon_button(
+                t,
+                "import-whisper",
+                &icons::DOWNLOAD,
+                import_label(IMPORT),
+                Variant::Ghost,
+                import,
+            ))
+            .child(icon_button(
+                t,
+                "new-whisper",
+                &icons::PLUS,
+                "New list",
+                Variant::Ghost,
+                Some(send(Msg::New)),
+            ));
+        lists = lists.action(Action::Icons(both));
     }
     let reply = Section::boxed(
         "whisper-reply",
@@ -239,51 +245,46 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
     sections
 }
 
-/// Settings > Sound: what happens to whispers to you, whether you whisper yourself or not.
-pub(super) fn to_you(s: &App, t: &Theme, k: &Kit) -> Section {
+/// What happens to whispers to you, whether you whisper yourself or not, for Settings > Audio.
+pub(super) fn to_you(s: &App, t: &Theme, k: &Kit) -> [Row; 2] {
     let accept = s.whisper.accept;
     let duck = s.whisper.duck;
-    Section::boxed(
-        "whispers",
-        "Whispers to You",
-        "whisper receive incoming hear",
-        vec![
-            item(
+    [
+        item(
+            "Accept whispers",
+            "accept allow block incoming whispers to you receive hear",
+            form_row(
+                t,
                 "Accept whispers",
-                "accept allow block incoming whispers",
-                form_row(
-                    t,
+                Some("Off: whispers to you are dropped, with no sound."),
+                switch_to(
+                    "whisper-accept",
                     "Accept whispers",
-                    Some("Off: whispers to you are dropped, with no sound."),
-                    switch_to(
-                        "whisper-accept",
-                        "Accept whispers",
-                        accept,
-                        true,
-                        k,
-                        send(Msg::Accept(!accept)),
-                    ),
+                    accept,
+                    true,
+                    k,
+                    send(Msg::Accept(!accept)),
                 ),
             ),
-            item(
+        ),
+        item(
+            "Quieter channel while someone whispers",
+            "duck lower quieter volume whispers to you",
+            form_row(
+                t,
                 "Quieter channel while someone whispers",
-                "duck lower quieter volume whisper",
-                form_row(
-                    t,
+                Some("Everyone else plays at half volume until the whisper ends."),
+                switch_to(
+                    "whisper-duck",
                     "Quieter channel while someone whispers",
-                    Some("Everyone else plays at half volume until the whisper ends."),
-                    switch_to(
-                        "whisper-duck",
-                        "Quieter channel while someone whispers",
-                        duck,
-                        accept,
-                        k,
-                        send(Msg::Duck(!duck)),
-                    ),
+                    duck,
+                    accept,
+                    k,
+                    send(Msg::Duck(!duck)),
                 ),
             ),
-        ],
-    )
+        ),
+    ]
 }
 
 /// The page's own column takes dropped `.whisperlist` files.

@@ -1,11 +1,13 @@
 //! Setup as the whole app plays it through: what it brings over from TeamSpeak, what it saves and
 //! what Cancel puts back. And the servers Settings brings over from there.
 
-use super::tests::{on_disk, saved_fixture, setup_fixture};
+use super::tests::{connection, on_disk, saved_fixture, setup_fixture};
 use super::*;
+use client::Event;
 use contacts::tests::{record as person, uid};
 use identities::tests::{found, made, record_with, scrambled};
 use onboarding::Step;
+use onboarding_app::FromAccount;
 use shortcuts::{Binding, Recorded};
 use std::time::Duration;
 use teamspeak_app::Msg;
@@ -92,7 +94,7 @@ fn teamspeak_6(root: &Path) -> PathBuf {
 }
 
 /// Lets this app find these programs, and gives it a folder to keep identities in.
-fn install(app: &mut App, root: &Path, programs: &[Program]) {
+pub(super) fn install(app: &mut App, root: &Path, programs: &[Program]) {
     app.identities.folder = Some(root.join("identities"));
     app.identities.teamspeak = programs
         .iter()
@@ -103,16 +105,19 @@ fn install(app: &mut App, root: &Path, programs: &[Program]) {
         .collect();
 }
 
-/// Setup as it begins on a computer with these programs.
+/// Setup as it begins on a computer with these programs, where the system has nothing to ask.
 fn arriving(name: &str, programs: &[Program]) -> (App, PathBuf) {
+    use permissions::Status;
     let (mut app, root) = setup_fixture(name);
     install(&mut app, &root, programs);
+    app.permissions.status = [Status::NotRequired; 3];
+    app.setup.permissions = false;
     (app, root)
 }
 
 /// Does what a task has for the worker threads, and what that leads to. Only for what reads
 /// TeamSpeak's settings: other tasks would reach for a server.
-fn run(app: &mut App, task: Task) {
+pub(super) fn run(app: &mut App, task: Task) {
     match task {
         Task::Perform(work) => {
             let next = app.update(work());
@@ -147,7 +152,7 @@ fn go_on(app: &mut App, to: Option<Step>) -> Vec<Step> {
 
 fn go_back(app: &mut App, to: Step) {
     while app.onboarding != Some(to) {
-        assert_ne!(app.onboarding, Some(Step::Username), "{to:?} never came");
+        assert_ne!(app.onboarding, Some(Step::Start), "{to:?} never came");
         let _ = app.update(Message::SetupBack);
     }
 }
@@ -164,7 +169,7 @@ fn addresses(servers: &[settings::Server]) -> Vec<&str> {
 }
 
 /// The id of the identity kept under this name.
-fn kept(app: &App, name: &str) -> String {
+pub(super) fn kept(app: &App, name: &str) -> String {
     let mut kept = app.identities.kept.iter();
     kept.find(|kept| kept.name == name)
         .unwrap_or_else(|| panic!("no {name}"))
@@ -178,7 +183,7 @@ fn teamspeak_3_fills_in_setup_and_every_server_goes_on_knowing_you() {
     let task = app.update(Message::TeamSpeak(Msg::TakeOver));
     // The next steps show what came over, so they wait for it.
     let _ = app.update(Message::SetupNext);
-    assert_eq!(app.onboarding, Some(Step::Username));
+    assert_eq!(app.onboarding, Some(Step::Start));
     assert!(app.onboarding_error.is_none());
     let again = app.update(Message::TeamSpeak(Msg::TakeOver));
     assert!(matches!(again, Task::None), "it is asked once");
@@ -186,19 +191,19 @@ fn teamspeak_3_fills_in_setup_and_every_server_goes_on_knowing_you() {
     assert!(!app.taking_over() && app.takeover_problems().is_empty());
 
     assert_eq!(app.nickname, "Marlow");
-    assert_eq!(app.address, "raiders.example.org");
+    assert_eq!(app.address, "", "its servers are listed instead");
     assert_eq!(app.input.as_ref().unwrap().name, "Microphone B");
     assert_eq!(app.transmission.mode, Mode::PushToTalk);
     assert_eq!(app.transmission.ptt_release_ms, 300);
-    // The Server step shows the identity TeamSpeak uses on the server chosen there.
+    // One of them typed as well is still that one, with the identity TeamSpeak uses there.
     let (usual, clan) = (kept(&app, "Marlow"), kept(&app, "Clan"));
-    assert_eq!(app.identity_in_setup(), clan);
     let _ = app.update(Message::Address("racing.example.org:9988".into()));
     assert_eq!(app.identity_in_setup(), usual);
     let _ = app.update(Message::Address("Raiders.Example.ORG".into()));
     assert_eq!(app.identity_in_setup(), clan);
+    let _ = app.update(Message::Address(String::new()));
 
-    go_on(&mut app, None);
+    assert_eq!(go_on(&mut app, None), [Step::Start, Step::Audio]);
     let saved = on_disk(&app);
     let servers: Vec<_> = (saved.servers.iter())
         .map(|server| {
@@ -258,6 +263,11 @@ fn what_you_have_typed_comes_before_what_teamspeak_has() {
     teamspeak(&mut app, Msg::TakeOver);
     assert_eq!(app.nickname, "Jules");
     assert_eq!(app.address, "Mine.Example");
+    let taken = app.teamspeak.taken.as_ref().unwrap();
+    assert!(
+        taken.nickname.is_none() && !taken.bookmarks.is_empty(),
+        "it says what came over, and the name didn't"
+    );
     go_on(&mut app, None);
     assert_eq!(
         addresses(&on_disk(&app).servers),
@@ -297,6 +307,8 @@ fn what_couldnt_be_brought_over_is_named_and_the_rest_comes_anyway() {
         app.takeover_problems(),
         ["Your friends and blocked people couldn't be read."]
     );
+    let taken = app.teamspeak.taken.as_ref().unwrap();
+    assert!(taken.nickname.is_none(), "TeamSpeak 6's isn't the one here");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -314,7 +326,7 @@ fn a_teamspeak_that_cant_be_read_says_so_once_and_setup_goes_on_by_hand() {
         !all.contains("friends") && !all.contains("identities"),
         "{all}"
     );
-    assert_eq!(app.onboarding, Some(Step::Username));
+    assert_eq!(app.onboarding, Some(Step::Start));
     let _ = app.update(Message::Nickname("Jules".into()));
     let _ = app.update(Message::Address("mine.example".into()));
     go_on(&mut app, None);
@@ -400,6 +412,8 @@ fn cancel_puts_back_everything_setup_has_saved_since() {
     }));
     let _ = app.update(Message::RecordShortcut(Binding::Mute));
     let _ = app.update(Message::Recorded(Recorded::Shortcut("F9".into())));
+    assert_eq!(app.address, "", "the field is for one more");
+    let _ = app.update(Message::Address("one.example".into()));
     let _ = app.update(Message::Password("new".into()));
     // Setup is saved in front of its last step, and there is a way back from that.
     go_on(&mut app, Some(Step::Account));
@@ -502,7 +516,7 @@ fn cancel_leaves_settings_that_came_from_the_account() {
     let _ = app.update(Message::SettingsSyncAnswer(answer));
     let _ = app.update(Message::SettingsSyncChoice(Choice::Account));
     assert_eq!(on_disk(&app).nickname, "Sam");
-    go_back(&mut app, Step::Username);
+    go_back(&mut app, Step::Start);
     let _ = app.update(Message::Nickname("Jules".into()));
     let _ = app.update(Message::CancelSetup);
     let after = on_disk(&app);
@@ -551,7 +565,7 @@ fn cancel_takes_back_its_own_part_of_settings_joined_with_the_accounts() {
     );
     assert_eq!(joined.servers.len(), was.servers.len() + 2);
 
-    go_back(&mut app, Step::Username);
+    go_back(&mut app, Step::Start);
     let _ = app.update(Message::CancelSetup);
     let after = on_disk(&app);
     assert_eq!(after.nickname, was.nickname);
@@ -597,7 +611,7 @@ fn cancel_leaves_what_was_changed_beside_setup() {
     go_on(&mut app, Some(Step::Account));
     edit(&|file| file.muted_notice = false);
     app.take_edits();
-    go_back(&mut app, Step::Username);
+    go_back(&mut app, Step::Start);
     let _ = app.update(Message::CancelSetup);
     writer.finish(Duration::from_secs(30));
     let expected = settings::Settings {
@@ -623,7 +637,7 @@ fn going_back_from_the_last_step_changes_what_was_saved_on_the_way_there() {
     let saved = on_disk(&app).servers;
     assert_eq!(addresses(&saved)[0], "voice.exmaple");
     assert_eq!(addresses(&saved)[1..], imported);
-    go_back(&mut app, Step::Server);
+    go_back(&mut app, Step::Start);
     let _ = app.update(Message::Address("voice.example".into()));
     teamspeak(&mut app, Msg::LeaveOut(imported[1].into()));
     go_on(&mut app, None);
@@ -655,20 +669,30 @@ fn a_password_typed_in_setup_is_remembered_if_you_want_it_to_be() {
     let open = |app: &App| secret::unprotect(&on_disk(app).servers[0].password);
     assert_eq!(open(&app).as_deref(), Some("hunter2"));
 
-    // Run again it starts from what the server has, and leaves that alone.
+    // Run again, setup leaves the servers there are alone.
     let _ = app.update(Message::RedoSetup);
-    assert_eq!(app.password, "hunter2");
-    assert!(app.setup_remembers());
+    assert!(app.password.is_empty() && !app.setup_knows_password());
     go_on(&mut app, None);
     assert_eq!(on_disk(&app).servers[0].password, sealed);
-    // Another one takes its place, and lasts beyond this run too.
-    let _ = app.update(Message::RedoSetup);
+    assert_eq!(app.server_passwords["voice.example"], "hunter2");
+    // Typed again, one starts from what it has.
+    let again = |app: &mut App| {
+        let _ = app.update(Message::RedoSetup);
+        let _ = app.update(Message::Address("voice.example".into()));
+        assert!(app.setup_knows_password() && app.setup_remembers());
+    };
+    again(&mut app);
+    assert_eq!(app.password, "hunter2");
+    go_on(&mut app, None);
+    assert_eq!(on_disk(&app).servers[0].password, sealed);
+    // Another password takes its place, and lasts beyond this run too.
+    again(&mut app);
     let _ = app.update(Message::Password("changed".into()));
     go_on(&mut app, None);
     assert_eq!(open(&app).as_deref(), Some("changed"));
     assert_eq!(app.server_passwords["voice.example"], "changed");
     // Not to be remembered any more, it still works until you quit.
-    let _ = app.update(Message::RedoSetup);
+    again(&mut app);
     let _ = app.update(Message::SetupRemember(false));
     go_on(&mut app, None);
     assert!(on_disk(&app).servers[0].password.is_empty());
@@ -683,6 +707,7 @@ fn setup_keeps_a_password_that_cant_be_opened_here() {
     app.servers[0].password = "sealed elsewhere".into();
     app.saved.as_mut().unwrap().servers = app.servers.clone();
     let _ = app.update(Message::RedoSetup);
+    let _ = app.update(Message::Address("one.example".into()));
     assert!(app.setup_remembers() && app.password.is_empty());
     go_on(&mut app, None);
     assert_eq!(on_disk(&app).servers[0].password, "sealed elsewhere");
@@ -696,13 +721,7 @@ fn setup_counts_only_the_steps_it_has() {
     let fine = [Granted, NotRequired, NotRequired];
     app.permissions.status = fine;
     app.begin_setup();
-    let mut steps = vec![
-        Step::Username,
-        Step::Server,
-        Step::Devices,
-        Step::Chat,
-        Step::Hotkeys,
-    ];
+    let mut steps = vec![Step::Start, Step::Audio];
     assert_eq!(
         app.setup_steps(),
         steps,
@@ -713,20 +732,225 @@ fn setup_counts_only_the_steps_it_has() {
     assert_eq!(app.setup_steps(), steps);
     let _ = app.update(Message::Nickname("Alex".into()));
     let _ = app.update(Message::Address("voice.example".into()));
-    go_on(&mut app, Some(Step::Server));
     // The microphone was refused meanwhile, so that step comes up after all.
     app.permissions.status = [Denied, NotRequired, NotRequired];
     let _ = app.update(Message::SetupNext);
     assert_eq!(app.onboarding, Some(Step::Permissions));
-    steps.insert(2, Step::Permissions);
+    steps.insert(1, Step::Permissions);
     assert_eq!(app.setup_steps(), steps);
     // It has been seen, so it is there on the way back as well.
     app.permissions.status = fine;
     let _ = app.update(Message::SetupNext);
-    assert_eq!(app.onboarding, Some(Step::Devices));
+    assert_eq!(app.onboarding, Some(Step::Audio));
     assert_eq!(app.setup_steps(), steps);
     let _ = app.update(Message::SetupBack);
     assert_eq!(app.onboarding, Some(Step::Permissions));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Nobody hears you while the system refuses the microphone, and you may only find out once you
+/// are on a server. The way to its settings is open there too.
+#[test]
+fn a_refused_microphone_can_be_allowed_while_connected() {
+    use permissions::{Kind::Microphone, Status::Denied};
+    let (mut app, root) = saved_fixture("refused");
+    let (id, _commands) = connection(&mut app);
+    let _ = app.update(Message::Backend(id, Event::Connected("One".into())));
+    app.permissions.status[Microphone.index()] = Denied;
+    // The task that opens them isn't run here.
+    let _ = app.update(Message::OpenPermissionSettings(Microphone));
+    assert_eq!(app.permissions.pending, Some(Microphone));
+    let _ = app.update(Message::PermissionDone(Microphone, Ok("Opened.".into())));
+    assert_eq!(app.permissions.pending, None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A name is all setup can't do without. Return goes from that to the server, and on from there.
+#[test]
+fn a_name_is_enough_and_return_leads_through_the_first_page() {
+    let (mut app, root) = arriving("name-only", &[]);
+    let _ = app.update(Message::SetupNameEntered);
+    assert_eq!(app.onboarding, Some(Step::Start));
+    assert!(app.setup_name_refused() && app.ui.nickname.focused);
+    let _ = app.update(Message::Nickname("Alex".into()));
+    let _ = app.update(Message::SetupNameEntered);
+    assert_eq!(app.onboarding, Some(Step::Start));
+    assert!(app.ui.address.focused && !app.ui.nickname.focused);
+    // What is wrong with the address is said where it is, and the name isn't blamed for it.
+    let _ = app.update(Message::Address("two words".into()));
+    let _ = app.update(Message::SetupNext);
+    assert_eq!(app.onboarding, Some(Step::Start));
+    assert!(app.onboarding_error.is_some() && !app.setup_name_refused());
+    assert!(app.ui.address.focused);
+
+    let _ = app.update(Message::Address(String::new()));
+    go_on(&mut app, None);
+    let saved = on_disk(&app);
+    assert_eq!(saved.nickname, "Alex");
+    assert!(saved.servers.is_empty() && app.servers.is_empty());
+    // It is a settings file like any other to the next start.
+    let (mut next, other) = setup_fixture("name-only-again");
+    next.onboarding = None;
+    next.load_settings(root.join("settings.json"));
+    assert!(next.settings_damaged.is_none() && next.onboarding.is_none());
+    assert_eq!(next.nickname, "Alex");
+
+    // With a server there, Return in the name's field is the way on.
+    let _ = app.update(Message::RedoSetup);
+    let _ = app.update(Message::Address("voice.example".into()));
+    let _ = app.update(Message::SetupNameEntered);
+    assert_eq!(app.onboarding, Some(Step::Audio));
+    for root in [root, other] {
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// The account's copy of some settings, at this version.
+fn account_copy(settings: &settings::Settings) -> backend_api::SyncedSettings {
+    backend_api::SyncedSettings {
+        version: 6,
+        updated_at: 5,
+        data: serde_json::to_value(settings::Synced::from_settings(settings)).unwrap(),
+    }
+}
+
+/// Signs in to an account that has been named, as after its code.
+fn signed_in(app: &mut App) {
+    app.monster.gate = Some(monster::Gate::Code {
+        email: "sam@example.com".into(),
+        wrong: false,
+        tries_left: None,
+        resent: false,
+    });
+    app.monster.busy = true;
+    let me = backend_api::Me {
+        id: 1,
+        email: "sam@example.com".into(),
+        name: "Sam".into(),
+        hidden: false,
+        imported: true,
+        identities: Vec::new(),
+        needs_name: false,
+    };
+    let done = backend_api::LoginFinished::SignedIn {
+        session: "s1".into(),
+        me,
+    };
+    let answer = monster::Answer::LoginFinished(Ok(done));
+    let _ = app.update(Message::MonsterAnswer(answer));
+}
+
+/// Somebody with an account signs in before anything else, and setup goes on from what is in it.
+#[test]
+fn setup_starts_from_an_account_there_is_already() {
+    let (mut app, root) = arriving("account-first", &[Three]);
+    with_accounts(&mut app);
+    assert!(app.setup_offers_sign_in());
+    let usual = [Step::Start, Step::Audio, Step::Account];
+    assert_eq!(app.setup_steps(), usual);
+    let _ = app.update(Message::SetupSignIn);
+    assert_eq!(app.onboarding, Some(Step::Account));
+    assert_eq!(app.monster.gate, Some(monster::Gate::Email));
+    // Back is how it was.
+    let _ = app.update(Message::SetupBack);
+    assert_eq!(app.onboarding, Some(Step::Start));
+    assert_eq!(app.setup_steps(), usual);
+
+    let _ = app.update(Message::SetupSignIn);
+    assert_eq!(app.setup_steps(), [Step::Account, Step::Start, Step::Audio]);
+    signed_in(&mut app);
+    assert_eq!(app.setup.from_account, FromAccount::Reading);
+    let theirs = settings::Settings {
+        nickname: "Sam".into(),
+        servers: vec![
+            settings::Server::new("raiders.example.org"),
+            settings::Server::new("other.example"),
+        ],
+        sound_cues: false,
+        ..settings::Settings::default()
+    };
+    let answer = settings_sync::Answer::Fetched(
+        app.settings_sync.generation(),
+        Ok(Some(account_copy(&theirs))),
+    );
+    let _ = app.update(Message::SettingsSyncAnswer(answer));
+    assert_eq!(app.setup.from_account, FromAccount::Came(2));
+    assert_eq!((app.nickname.as_str(), app.sound_cues), ("Sam", false));
+    let saved = on_disk(&app);
+    assert_eq!(saved.settings_sync_version, 6);
+    assert_eq!(saved.backend_session.is_some(), secret::AVAILABLE);
+
+    // The servers are listed, and TeamSpeak's identities are theirs too: none of them can know
+    // the one Flexspeak has just made here.
+    let _ = app.update(Message::Monster(monster::Action::Enter));
+    let _ = app.update(Message::SetupNext);
+    assert_eq!(app.onboarding, Some(Step::Start));
+    teamspeak(&mut app, Msg::TakeOver);
+    assert_eq!(app.nickname, "Sam", "the account's");
+    teamspeak(&mut app, Msg::LeaveOut("racing.example.org:9988".into()));
+    assert_eq!(go_on(&mut app, None), [Step::Start, Step::Audio]);
+    let saved = on_disk(&app);
+    let servers: Vec<_> = (saved.servers.iter())
+        .map(|server| (server.address.as_str(), server.identity.clone()))
+        .collect();
+    let (usual, clan) = (kept(&app, "Marlow"), kept(&app, "Clan"));
+    assert_eq!(
+        servers,
+        [
+            ("raiders.example.org", clan),
+            ("other.example", usual.clone()),
+            ("127.0.0.1:19987", usual),
+        ]
+    );
+    assert_eq!(saved.settings_sync_version, 6);
+    assert_eq!(app.monster.session.as_deref(), Some("s1"));
+    assert!(!app.setup_offers_sign_in(), "setup is over");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The account has nothing to start from, or doesn't say: setup asks as it always does.
+#[test]
+fn an_account_without_settings_leaves_setup_to_ask() {
+    use settings_sync::Answer;
+    let (mut app, root) = setup_fixture("account-empty");
+    with_accounts(&mut app);
+    let _ = app.update(Message::SetupSignIn);
+    signed_in(&mut app);
+    let generation = app.settings_sync.generation();
+    let offline = backend_api::Problem {
+        error: backend_api::OFFLINE.into(),
+        message: "Can't reach the server.".into(),
+        tries_left: None,
+    };
+    let unnamed = settings::Settings {
+        nickname: String::new(),
+        ..settings::Settings::default()
+    };
+    for (copy, comes_to) in [
+        (Ok(None), FromAccount::Empty),
+        (Err(offline), FromAccount::Failed),
+        // Saved without a name.
+        (Ok(Some(account_copy(&unnamed))), FromAccount::Empty),
+    ] {
+        app.setup.from_account = FromAccount::Reading;
+        let answer = Answer::Fetched(generation, copy);
+        let _ = app.update(Message::SettingsSyncAnswer(answer));
+        assert_eq!(app.setup.from_account, comes_to);
+        assert!(app.saved.is_none() && app.nickname.is_empty());
+    }
+    let _ = app.update(Message::Monster(monster::Action::Enter));
+    let _ = app.update(Message::SetupNext);
+    assert_eq!(app.onboarding, Some(Step::Start));
+    let _ = app.update(Message::Nickname("Sam".into()));
+    let _ = app.update(Message::Address("voice.example".into()));
+    go_on(&mut app, None);
+    let saved = on_disk(&app);
+    assert_eq!(addresses(&saved.servers), ["voice.example"]);
+    assert_eq!(
+        saved.backend_session.is_some(),
+        secret::AVAILABLE,
+        "still signed in at the next start"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -736,7 +960,6 @@ const INVITATION: &str = "ts3server://Voice.Example?port=9988&password=p%40ss&ni
 #[test]
 fn an_invitation_pasted_in_setup_fills_in_what_is_still_empty() {
     let (mut app, root) = setup_fixture("invited");
-    app.onboarding = Some(Step::Server);
     let _ = app.update(Message::Address(INVITATION.into()));
     assert_eq!(app.address, "voice.example:9988");
     assert_eq!(app.password, "p@ss");
@@ -751,8 +974,6 @@ fn an_invitation_pasted_in_setup_fills_in_what_is_still_empty() {
     // Typed, it is left alone until it is whole. What is filled in already stays.
     let _ = app.update(Message::RedoSetup);
     let _ = app.update(Message::Nickname("Alex".into()));
-    let _ = app.update(Message::Address(String::new()));
-    app.onboarding = Some(Step::Server);
     for end in 1..=INVITATION.len() {
         let _ = app.update(Message::Address(INVITATION[..end].into()));
     }
@@ -760,7 +981,7 @@ fn an_invitation_pasted_in_setup_fills_in_what_is_still_empty() {
     assert_eq!(app.password, "p@ss", "known for this server");
     let _ = app.update(Message::Password("typed".into()));
     let _ = app.update(Message::SetupNext);
-    assert_ne!(app.onboarding, Some(Step::Server));
+    assert_ne!(app.onboarding, Some(Step::Start));
     assert_eq!(app.address, "voice.example:9988");
     assert_eq!(
         (app.password.as_str(), app.nickname.as_str()),
@@ -869,6 +1090,10 @@ fn settings_offers_the_servers_that_arent_saved_yet_with_the_identities_they_use
         app.teamspeak.note,
         Some(Ok("Nothing new. They are all saved here already.".into()))
     );
+    let _ = app.update(Message::Connect(0));
+    assert!(app.teamspeak.note.is_none(), "connecting is the next thing");
+    teamspeak(&mut app, Msg::Import);
+    assert!(app.teamspeak.note.is_some());
     app.close_settings();
     assert!(app.teamspeak.note.is_none());
     let _ = std::fs::remove_dir_all(root);

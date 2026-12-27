@@ -40,7 +40,7 @@ fn kept(server: &Server) -> Vec<Value> {
 
 #[tokio::test]
 async fn a_report_is_kept_once_and_only_what_belongs_in_it() {
-    let server = Server::new(false);
+    let server = Server::new();
     let mut told = run("00000000000000aa");
     told["window_title"] = json!("a letter to Mara");
     let first = send(&server, "1.1.1.1", DEVICE, vec![told.clone()]).await;
@@ -61,7 +61,7 @@ async fn a_report_is_kept_once_and_only_what_belongs_in_it() {
 
 #[tokio::test]
 async fn what_isnt_a_report_is_turned_away() {
-    let server = Server::new(false);
+    let server = Server::new();
     let mut long = run("00000000000000aa");
     long["os"] = json!("x".repeat(1000));
     let mut unknown = run("00000000000000aa");
@@ -92,7 +92,7 @@ async fn what_isnt_a_report_is_turned_away() {
 
 #[tokio::test]
 async fn one_address_cant_flood_it_and_others_still_get_through() {
-    let server = Server::new(false);
+    let server = Server::new();
     // Runs count, not calls: three full reports, or thirty small ones.
     for call in 0..3 {
         let runs = (0..10).map(|n| run(&format!("{:016x}", call * 10 + n)));
@@ -123,7 +123,7 @@ async fn one_address_cant_flood_it_and_others_still_get_through() {
 
 #[tokio::test]
 async fn a_run_too_big_to_keep_is_left_out_alone() {
-    let server = Server::new(false);
+    let server = Server::new();
     let mut big = run("00000000000000aa");
     let codes = vec!["x".repeat(240); 60];
     big["problems"] = json!(vec![
@@ -143,7 +143,7 @@ async fn a_run_too_big_to_keep_is_left_out_alone() {
 
 #[tokio::test]
 async fn reports_go_after_ninety_days() {
-    let server = Server::new(false);
+    let server = Server::new();
     send(&server, "1.1.1.1", DEVICE, vec![run("00000000000000aa")]).await;
     server.clock.advance(60 * 86_400);
     send(&server, "1.1.1.1", DEVICE, vec![run("00000000000000bb")]).await;

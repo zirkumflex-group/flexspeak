@@ -37,9 +37,6 @@ async fn main() {
              Anyone can sign in as anyone. Never run a public server like this."
         );
     }
-    if !config.passkeys {
-        tracing::warn!("PASSKEYS=off: a sign-in code alone signs people in.");
-    }
     let port = config.port;
     tracing::info!(
         "data in {}, public at {}",

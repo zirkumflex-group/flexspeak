@@ -10,7 +10,7 @@ use serde_json::json;
 
 #[tokio::test]
 async fn saving_and_fetching_settings() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (session, _) = server.sign_in("sam@example.com").await;
 
     let none = server.get("/v1/settings", &session).await;
@@ -64,7 +64,7 @@ async fn saving_and_fetching_settings() {
 
 #[tokio::test]
 async fn settings_come_back_as_the_text_they_were_saved_as() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (session, _) = server.sign_in("sam@example.com").await;
     // Keys out of order and an exact decimal, which a round trip through a JSON tree could change.
     let data = r#"{"zeta":1,"alpha":{"b":2,"a":1},"price":1.10}"#;
@@ -86,7 +86,7 @@ async fn settings_come_back_as_the_text_they_were_saved_as() {
 
 #[tokio::test]
 async fn a_stale_base_is_a_conflict_and_changes_nothing() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (session, _) = server.sign_in("sam@example.com").await;
     let kept = json!({ "theme": "dark" });
     server
@@ -126,7 +126,7 @@ async fn a_stale_base_is_a_conflict_and_changes_nothing() {
 
 #[tokio::test]
 async fn settings_must_be_an_object() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (session, _) = server.sign_in("sam@example.com").await;
     for data in [
         json!([1, 2]),
@@ -153,7 +153,7 @@ async fn settings_must_be_an_object() {
 
 #[tokio::test]
 async fn settings_have_a_size_limit() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (session, _) = server.sign_in("sam@example.com").await;
     // {"s":"…"} is 8 bytes around the string.
     let exactly = json!({ "s": "x".repeat(SETTINGS_BYTES - 8) });
@@ -187,7 +187,7 @@ async fn settings_have_a_size_limit() {
 
 #[tokio::test]
 async fn accounts_dont_see_each_others_settings() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (sam, _) = server.sign_in("sam@example.com").await;
     server.clock.advance(61);
     let (kim, _) = server.sign_in("kim@example.com").await;
@@ -223,7 +223,7 @@ async fn accounts_dont_see_each_others_settings() {
 
 #[tokio::test]
 async fn settings_need_a_session() {
-    let server = Server::new(false);
+    let server = Server::new();
     let get = server
         .send(axum::http::Method::GET, "/v1/settings", None, None, None)
         .await;
@@ -242,7 +242,7 @@ async fn settings_need_a_session() {
 
 #[tokio::test]
 async fn deleting_the_account_removes_its_settings() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (sam, _) = server.sign_in("sam@example.com").await;
     server
         .put(
@@ -270,7 +270,7 @@ async fn deleting_the_account_removes_its_settings() {
 
 #[tokio::test]
 async fn saving_is_rate_limited_per_account() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (sam, _) = server.sign_in("sam@example.com").await;
     server.clock.advance(61);
     let (kim, _) = server.sign_in("kim@example.com").await;
@@ -305,7 +305,7 @@ async fn saving_is_rate_limited_per_account() {
 
 #[tokio::test]
 async fn a_backup_is_a_whole_copy_that_opens() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (sam, _) = server.sign_in("sam@example.com").await;
     server.add_can(&sam, "original", "k1").await;
     server
@@ -346,7 +346,7 @@ async fn a_backup_is_a_whole_copy_that_opens() {
 
 #[tokio::test]
 async fn the_owner_can_delete_an_account_by_its_address() {
-    let server = Server::new(false);
+    let server = Server::new();
     let (sam, _) = server.sign_in("sam@example.com").await;
     server.clock.advance(61);
     let (kim, _) = server.sign_in("kim@example.com").await;

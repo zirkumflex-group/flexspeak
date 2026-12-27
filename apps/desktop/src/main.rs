@@ -26,6 +26,7 @@ mod hub;
 mod icon_downloads;
 mod icons;
 mod identities;
+mod identity_app;
 mod install;
 mod keyboard;
 mod lyl;
@@ -311,7 +312,7 @@ struct App {
     /// Saved straight to settings when changed.
     appearance: settings::Appearance,
     user_audio: BTreeMap<String, settings::UserAudio>,
-    /// Settings > Sound > Even out voices. Saved straight away when changed.
+    /// Settings > Audio > Even out voices. Saved straight away when changed.
     even_out_voices: bool,
     /// Settings > Streaming > Even out streams. Saved straight away when changed; the voice
     /// tick reads it from the stream surfaces.
@@ -579,6 +580,8 @@ struct ServerSession {
     log: server_log::Log,
     /// The public key of the identity you are here with; `None` for Flexspeak's own.
     identity: Option<tsproto_types::crypto::EccKeyPubP256>,
+    /// Whether the server knows you by it.
+    recognition: identity_app::Recognition,
     /// The connection dropped and is coming back.
     reconnecting: bool,
     /// Why it isn't back yet and when it is next tried, once the client has said.
@@ -898,6 +901,7 @@ impl ServerSession {
             kicked: false,
             log: server_log::Log::default(),
             identity: None,
+            recognition: identity_app::Recognition::default(),
             reconnecting: false,
             outage: None,
             refusal: None,
@@ -1654,6 +1658,10 @@ struct ServerEditor {
     identity: String,
     /// What you are called there; empty for your usual nickname.
     nickname: String,
+    /// Connects when Flexspeak opens.
+    auto_connect: bool,
+    /// Add Server shows more than the address.
+    more: bool,
     /// What the last invitation pasted as the address filled in.
     link: onboarding::Link,
     /// The picture it has, as saved; empty for the usual one.
@@ -1734,62 +1742,56 @@ enum SignInField {
     Username,
 }
 
-/// A category of the Settings window, in sidebar order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A page of the Settings window, in the order of its sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SettingsPage {
+    Profile,
     Servers,
-    Friends,
-    Appearance,
+    Audio,
+    Shortcuts,
+    Notifications,
     Chat,
     Streaming,
+    Appearance,
     Extras,
-    Microphone,
-    Sound,
-    Shortcuts,
     Whisper,
-    Account,
-    General,
-    Updates,
+    Friends,
     Permissions,
-    Diagnostics,
+    General,
 }
 
 impl SettingsPage {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 13] = [
+        Self::Profile,
         Self::Servers,
-        Self::Friends,
-        Self::Appearance,
+        Self::Audio,
+        Self::Shortcuts,
+        Self::Notifications,
         Self::Chat,
         Self::Streaming,
+        Self::Appearance,
         Self::Extras,
-        Self::Microphone,
-        Self::Sound,
-        Self::Shortcuts,
         Self::Whisper,
-        Self::Account,
-        Self::General,
-        Self::Updates,
+        Self::Friends,
         Self::Permissions,
-        Self::Diagnostics,
+        Self::General,
     ];
 
     fn title(self) -> &'static str {
         match self {
+            Self::Profile => "Profile",
             Self::Servers => "Servers",
-            Self::Friends => "Friends",
-            Self::Appearance => "Appearance",
+            Self::Audio => "Audio",
+            Self::Shortcuts => "Shortcuts",
+            Self::Notifications => "Notifications",
             Self::Chat => "Chat",
             Self::Streaming => "Streaming",
+            Self::Appearance => "Appearance",
             Self::Extras => "Extras",
-            Self::Microphone => "Microphone",
-            Self::Sound => "Sound",
-            Self::Shortcuts => "Shortcuts",
             Self::Whisper => "Whisper",
-            Self::Account => "Account",
-            Self::General => "General",
-            Self::Updates => "Updates",
+            Self::Friends => "Friends",
             Self::Permissions => "Permissions",
-            Self::Diagnostics => "Diagnostics",
+            Self::General => "General",
         }
     }
 }
@@ -2666,6 +2668,10 @@ impl KeyCapture {
 enum Message {
     SetupNext,
     SetupBack,
+    /// Return in the nickname's field on setup's first step.
+    SetupNameEntered,
+    /// Setup starts from an account there is already.
+    SetupSignIn,
     RequestPermission(permissions::Kind),
     PermissionDone(permissions::Kind, Result<String, String>),
     OpenPermissionSettings(permissions::Kind),
@@ -2674,7 +2680,9 @@ enum Message {
     Shortcut(shortcuts::Action),
     /// Brings settings over from the TeamSpeak on this computer.
     TeamSpeak(teamspeak_app::Msg),
-    /// Whether the password on setup's Server step is remembered.
+    /// Who you are to a server that takes you for a guest.
+    Identity(identity_app::Msg),
+    /// Whether the password on setup's first step is remembered.
     SetupRemember(bool),
     /// Starts listening for the next key press as this shortcut.
     RecordShortcut(shortcuts::Binding),
@@ -2717,7 +2725,12 @@ enum Message {
     StopServer(hub::SessionId),
     AddServer,
     EditServer(usize),
-    ServerAutoConnect(usize, bool),
+    /// Opens Edit Server with the list of identities open.
+    EditIdentity(usize),
+    /// Add/Edit Server's switch for connecting when Flexspeak opens.
+    ServerAutoConnect(bool),
+    /// Opens or folds what Add Server can do without.
+    ServerMore(bool),
     /// Connects to the servers set to connect at launch.
     AutoConnect,
     /// Sets the channel the server on screen joins on connecting, or clears it.
@@ -2934,13 +2947,13 @@ enum Message {
     DataNoticeOk,
     /// Show the list of what is counted and sent.
     WhatIsSent,
-    /// Settings > Account: count for the recap, or stop.
+    /// Settings > Profile: count for the recap, or stop.
     RecapCount(bool),
     /// Ask before deleting the usage data, or put that question away.
     RecapDeleteAsk(bool),
     RecapDelete,
     RecapAnswer(u64, recap::Answer),
-    /// Settings > Diagnostics: report crashes and problems.
+    /// Settings > Profile: report crashes and problems.
     ProblemReports(bool),
     ReportsSent(reports::Outcome),
     /// Ask before deleting the account, or put that question away.
@@ -3114,7 +3127,7 @@ enum Message {
     StopTrace,
     TraceSaved(Result<PathBuf, String>),
     CopyTracePath,
-    /// Settings > Diagnostics: debug detail in the log file.
+    /// Settings > General: debug detail in the log file.
     DebugLogging(bool),
     /// Settings > Appearance > Interface Size, in percent.
     InterfaceSize(u16),
@@ -3488,7 +3501,7 @@ impl App {
             unbox_sound: None,
             unbox_ticking: false,
             settings_page: None,
-            settings_recent: SettingsPage::Servers,
+            settings_recent: SettingsPage::Profile,
             settings_query: String::new(),
             heap_usage: memory::snapshot(),
             memory_log: memory_log::Watch::new(Instant::now()),
@@ -5885,7 +5898,7 @@ impl App {
             }
             Ok(None) => self.begin_setup(),
             Err(error) => {
-                self.open_settings(SettingsPage::Diagnostics);
+                self.open_settings(SettingsPage::General);
                 self.settings_unread(settings::unreadable(&error));
                 // Repaired, it is read again by itself.
                 if let Some(writer) = &self.settings_writer {
@@ -5934,11 +5947,16 @@ impl App {
         }
     }
 
-    /// Whether any permission still needs the user, read fresh. Tests use what they set.
+    /// Whether any permission still needs the user, read fresh.
     fn permissions_needed(&mut self) -> bool {
+        self.read_permissions();
+        self.permissions.needs_action()
+    }
+
+    /// Reads what the system allows by now. Tests use what they set.
+    fn read_permissions(&mut self) {
         #[cfg(not(test))]
         self.permissions.refresh();
-        self.permissions.needs_action()
     }
 
     /// Stops listening for a shortcut and gives the ones in use back to the system.
@@ -6049,12 +6067,20 @@ impl App {
             .collect();
     }
 
-    /// Whether the server at `index` is in use: then only its name, its icon and your nickname
-    /// there can be changed, and it can't be removed.
+    /// Whether the server at `index` is in use: then its address and password stay as they are,
+    /// and it can't be removed.
     fn server_in_use(&self, index: usize) -> bool {
         self.servers
             .get(index)
             .is_some_and(|server| self.session_at(&server.address).is_some())
+    }
+
+    /// Whether who you are on the server at `index` can be changed now: not while you are on
+    /// your way there for the first time, which isn't started over.
+    fn identity_changeable(&self, index: usize) -> bool {
+        let session = (self.servers.get(index)).and_then(|server| self.session_at(&server.address));
+        session
+            .is_none_or(|session| !session.stopping && (session.connected || session.reconnecting))
     }
 
     /// Adds or updates the dialog's server and saves the list. Returns the server to connect to
@@ -6067,7 +6093,7 @@ impl App {
         let address = normalized.clone().unwrap_or_default();
         let same = |server: &settings::Server| onboarding::address_key(&server.address) == address;
         let old = editor.index.and_then(|index| self.servers.get(index));
-        // While you are on it, only how it looks here and your nickname there can change.
+        // While you are on it, its address and password stay.
         let used = old.filter(|server| self.session_at(&server.address).is_some());
         let error = if let Err(error) = normalized {
             Some(error)
@@ -6107,12 +6133,24 @@ impl App {
         let name = editor.name.trim().to_owned();
         let nickname = editor.nickname.trim().to_owned();
         let in_use = used.is_some();
-        let called = used.map(|server| self.nickname_on(server).to_owned());
+        // What you are called and who you are there now, to tell the server what of it changes.
+        let you = used.map(|server| (self.nickname_on(server).to_owned(), server.identity.clone()));
         let server = if let Some(used) = used {
+            let known = editor
+                .index
+                .is_some_and(|index| self.identity_changeable(index));
+            let identity = if known {
+                editor.identity.clone()
+            } else {
+                used.identity.clone()
+            };
             settings::Server {
                 name,
                 icon,
                 nickname,
+                auto_connect: editor.auto_connect,
+                new_there: identity_app::new_there_as(used, &identity),
+                identity,
                 ..used.clone()
             }
         } else {
@@ -6127,7 +6165,7 @@ impl App {
             settings::Server {
                 name,
                 address: address.clone(),
-                auto_connect: old.is_some_and(|server| server.auto_connect),
+                auto_connect: editor.auto_connect,
                 password,
                 default_channel: there
                     .and_then(|server| server.default_channel.clone())
@@ -6135,6 +6173,8 @@ impl App {
                         let invited = editor.link.address == address;
                         editor.link.channel.clone().filter(|_| invited)
                     }),
+                new_there: there
+                    .is_some_and(|server| identity_app::new_there_as(server, &editor.identity)),
                 identity: editor.identity,
                 nickname,
                 own_name: there.map_or_else(String::new, |server| server.own_name.clone()),
@@ -6163,11 +6203,28 @@ impl App {
             self.server_passwords.insert(address, editor.password);
         }
         self.set_servers(servers);
-        if let Some(called) = called {
+        if let Some((called, identity)) = you {
             self.nickname_changed_on(index, &called);
+            self.identity_changed_on(index, &identity);
         }
         self.server_editor = None;
         editor.connect.then_some(index)
+    }
+
+    /// Goes back to the server at `index` as whom it has saved now, if you `were` somebody else
+    /// there before.
+    fn identity_changed_on(&mut self, index: usize, were: &str) {
+        let Some(server) = self
+            .servers
+            .get(index)
+            .filter(|server| server.identity != were)
+        else {
+            return;
+        };
+        let identity = server.identity.clone();
+        if let Some(id) = self.session_at(&server.address).map(|session| session.id) {
+            self.change_identity(id, &identity);
+        }
     }
 
     /// Goes by the nickname the server at `index` has for you now, if you were `called`
@@ -6264,11 +6321,15 @@ impl App {
         }
     }
 
-    /// The saved server with this address, however it is spelled.
-    fn saved_at(&self, address: &str) -> Option<&settings::Server> {
+    /// Where the saved server with this address is in the list, however it is spelled.
+    fn saved_index(&self, address: &str) -> Option<usize> {
         let address = onboarding::address_key(address);
         let mut servers = self.servers.iter();
-        servers.find(|server| onboarding::address_key(&server.address) == address)
+        servers.position(|server| onboarding::address_key(&server.address) == address)
+    }
+
+    fn saved_at(&self, address: &str) -> Option<&settings::Server> {
+        self.servers.get(self.saved_index(address)?)
     }
 
     /// The names of the saved servers that connect with this identity.
@@ -6292,12 +6353,21 @@ impl App {
         self.identities.note = None;
         self.identities.removing = None;
         let databases = self.identities.teamspeak.clone();
+        // Chosen for one server, it is to be the one TeamSpeak uses on that.
+        let server = self.server_editor.as_ref().filter(|_| files.is_none());
+        let address = server.map(|editor| onboarding::address_key(&editor.address));
         Task::Perform(Box::new(move || {
             let found = match &files {
                 Some(files) => identities::from_files(files),
                 None => identities::from_databases(&databases),
             };
             let result = found.and_then(|found| identities::keep(&folder, found));
+            let result = result.map(|mut imported| {
+                if let Some(address) = &address {
+                    imported.usual = identity_app::yours_at(&databases, &imported, address);
+                }
+                imported
+            });
             Message::IdentitiesImported(
                 result.map_err(|error| file_words::sentence(&error)),
                 identities::list(&folder),
@@ -6334,8 +6404,8 @@ impl App {
             }
             Err(error) => Err(error.clone()),
         });
-        // On setup's first step they come with everything else, whose card says how it went.
-        if self.onboarding == Some(onboarding::Step::Username) {
+        // In setup they come with everything else, whose card says how it went.
+        if self.onboarding.is_some() {
             self.teamspeak.identities = note;
         } else {
             self.identities.note = note;
@@ -6383,7 +6453,6 @@ impl App {
         let removed = identities::remove(&folder, id);
         self.identities.kept = identities::list(&folder);
         self.identities.items.retain(|_, kept| kept != id);
-        self.setup.identity.take_if(|(_, chosen)| chosen == id);
         self.setup.usual.take_if(|usual| usual == id);
         self.relink();
         removed
@@ -6400,7 +6469,7 @@ impl App {
     /// Opens the Add or Edit Server dialog, over Settings or over whatever else is open. A new
     /// server's address can be typed at once.
     fn open_server_editor(&mut self, editor: ServerEditor) {
-        self.identities.note = None;
+        (self.identities.note, self.teamspeak.note) = (None, None);
         self.ui.open = None;
         // One saved with Return would ask for the cursor again, as it had it to the last.
         for field in [
@@ -6414,12 +6483,12 @@ impl App {
         self.server_editor = Some(editor);
     }
 
-    /// Removes the dialog's server, unless it is the last one or in use.
+    /// Removes the dialog's server, unless it is in use.
     fn remove_server(&mut self) {
         let Some(index) = self.server_editor.as_ref().and_then(|editor| editor.index) else {
             return;
         };
-        if self.servers.len() <= 1 || self.server_in_use(index) {
+        if self.server_in_use(index) {
             return;
         }
         // The first press only asks, as Clear History does.
@@ -6486,10 +6555,9 @@ impl App {
     fn set_servers(&mut self, servers: Vec<settings::Server>) {
         self.servers = servers.clone();
         self.name_sessions();
-        if self.idle()
-            && let Some(first) = servers.first()
-        {
-            self.address = first.address.clone();
+        if self.idle() {
+            let first = servers.first().map(|server| server.address.clone());
+            self.address = first.unwrap_or_default();
         }
         self.save_preference(
             |saved| saved.servers = servers,
@@ -6497,18 +6565,19 @@ impl App {
         );
     }
 
-    /// Settings and the setup step show live status; re-read it while either is open, so a
+    /// Settings and setup show live status; re-read it while a page with it is open, so a
     /// change made in the OS's privacy settings appears on return without a restart.
     fn refresh_visible_permissions(&mut self) {
+        use onboarding::Step;
         let showing = match self.onboarding {
-            Some(step) => step == onboarding::Step::Permissions,
+            Some(step) => matches!(step, Step::Permissions | Step::Audio),
             None => matches!(
                 self.settings_page,
-                Some(SettingsPage::Permissions | SettingsPage::Microphone)
+                Some(SettingsPage::Permissions | SettingsPage::Audio)
             ),
         };
         if showing {
-            self.permissions.refresh();
+            self.read_permissions();
         }
     }
 
@@ -7179,7 +7248,7 @@ impl App {
     fn sign_in_field(&self) -> Option<SignInField> {
         let shown = match self.onboarding {
             Some(step) => step == onboarding::Step::Account,
-            None => self.settings_page == Some(SettingsPage::Account),
+            None => self.settings_page == Some(SettingsPage::Profile),
         };
         match &self.monster.gate {
             _ if !shown => None,
@@ -7774,8 +7843,10 @@ impl App {
             resume::Page::Monster => Tab::Monster,
             resume::Page::Home | resume::Page::Settings => Tab::Home,
         }))];
+        // After an update what it brought is what there is to see.
         if resume.page == resume::Page::Settings {
-            self.open_settings(SettingsPage::Updates);
+            self.open_settings(SettingsPage::General);
+            self.ui.unfolded.insert(ui::settings::Fold::WhatsNew);
         }
         let restarted = resume.restarted();
         let active = resume.active.as_deref().map(str::trim).map(str::to_owned);
@@ -8087,9 +8158,9 @@ impl App {
             self.alerts.raise(
                 Source::Shortcuts,
                 if shortcuts::supported() {
-                    "The microphone test needs a push-to-talk key that works. Set one, or choose another transmission mode."
+                    "The microphone test needs a push-to-talk key that works. Set one, or choose another way to talk."
                 } else {
-                    "Push-to-talk needs a global shortcut, which native Wayland doesn't allow. Choose another transmission mode."
+                    "Push-to-talk needs a global shortcut, which native Wayland doesn't allow. Choose another way to talk."
                 },
             );
             return Task::none();
@@ -8097,7 +8168,10 @@ impl App {
         if self.transmission.mode == transmission::Mode::VoiceActivation
             && !audio_processing::AVAILABLE
         {
-            self.alerts.raise(Source::Connection, "Speech detection is available on Mac and Windows. Choose continuous transmission or push-to-talk.");
+            self.alerts.raise(
+                Source::Connection,
+                "Voice Activation needs Mac or Windows. Choose Push to Talk or Always On.",
+            );
             return Task::none();
         }
         let address = self.address.trim().to_owned();
@@ -8126,8 +8200,7 @@ impl App {
                     &address,
                     chosen.map(|server| server.title().to_owned()),
                     Source::Connection,
-                    "The identity chosen for this server isn't on this computer. Choose another \
-                     in the server's settings.",
+                    "The identity chosen for this server isn't on this computer.",
                     &format!("{error:#}"),
                     false,
                 );
@@ -8192,7 +8265,7 @@ impl App {
                 session.identity = key;
                 session.controls_pending = !loopback;
                 session.status = if loopback {
-                    "Opening local microphone test…"
+                    "Starting the microphone test…"
                 } else {
                     "Connecting…"
                 }
@@ -8269,7 +8342,9 @@ impl App {
             for session in &mut self.sessions {
                 session.share.set(false, 0, now);
             }
-            let sync = if self.monster.session.is_some() {
+            let sync = if self.monster.session.is_some() && self.setup_starts_from_account() {
+                self.read_account_settings()
+            } else if self.monster.session.is_some() {
                 self.with_settings_sync(|sync, ctx| sync.signed_in(now, ctx))
             } else {
                 self.with_settings_sync(|sync, _| sync.signed_out())
@@ -8284,7 +8359,10 @@ impl App {
         match message {
             Message::SetupNext => return self.setup_next(),
             Message::SetupBack => self.setup_back(),
+            Message::SetupNameEntered => return self.setup_name_entered(),
+            Message::SetupSignIn => return self.setup_sign_in(),
             Message::TeamSpeak(msg) => return self.update_teamspeak(msg),
+            Message::Identity(msg) => return self.update_identity(msg),
             Message::SetupRemember(on) => self.setup.remember = Some(on),
             Message::RequestPermission(kind) => {
                 if self.idle() && self.permissions.pending.is_none() {
@@ -8313,7 +8391,7 @@ impl App {
                 }
             }
             Message::OpenPermissionSettings(kind) => {
-                if self.permissions.pending.is_none() && self.idle() {
+                if self.permissions.pending.is_none() {
                     self.permissions.pending = Some(kind);
                     return Task::perform(
                         async move {
@@ -8321,7 +8399,7 @@ impl App {
                                 .await
                                 .map_err(|error| error.to_string())?
                                 .map(|_| {
-                                    "Privacy settings opened. Return here after reviewing access."
+                                    "Allow it in the settings that opened, then come back here."
                                         .to_string()
                                 })
                                 .map_err(|error| error.to_string())
@@ -8473,7 +8551,7 @@ impl App {
             Message::OpenSettings(page) => {
                 if self.onboarding.is_none() {
                     self.open_settings(page);
-                    if page == SettingsPage::Account {
+                    if page == SettingsPage::Profile {
                         return self.connect_backend();
                     }
                 }
@@ -8569,14 +8647,15 @@ impl App {
                 if renaming {
                     self.offer_username();
                     // The step is in Settings, wherever it was asked for.
-                    if self.settings_page != Some(SettingsPage::Account) {
-                        self.open_settings(SettingsPage::Account);
+                    if self.settings_page != Some(SettingsPage::Profile) {
+                        self.open_settings(SettingsPage::Profile);
                     }
                 }
                 return self.monster_effects(effects);
             }
             Message::MonsterAnswer(answer) => {
                 let naming = matches!(self.monster.gate, Some(monster::Gate::Name { .. }));
+                self.monster.nickname = self.usual_nickname().to_owned();
                 let effects = self.monster.answer(answer);
                 self.note_monster_use();
                 if !naming {
@@ -8716,6 +8795,11 @@ impl App {
                 if let Some(monster::Gate::Code { wrong, resent, .. }) = &mut self.monster.gate {
                     *wrong = false;
                     *resent = false;
+                    // A whole code needs no button.
+                    if let Some(code) = monster::whole_code(&self.ui.monster_login_code.text) {
+                        let effects = self.monster.act(monster::Action::CheckCode(code));
+                        return self.monster_effects(effects);
+                    }
                 }
             }
             Message::SettingsSyncChoice(choice) => {
@@ -8725,6 +8809,9 @@ impl App {
                 }
                 let now = Instant::now();
                 return self.with_settings_sync(|sync, ctx| sync.choose(choice, now, ctx));
+            }
+            Message::SettingsSyncAnswer(answer) if self.setup_starts_from_account() => {
+                self.account_settings_read(answer);
             }
             Message::SettingsSyncAnswer(answer) => {
                 // What was changed here a moment ago, in the file as well, is joined with it.
@@ -9601,6 +9688,7 @@ impl App {
                     self.send_to(id, client::Command::WatchStream(stream));
                 }
                 self.tell_of_departures(now);
+                self.recognize(now);
                 self.cpu_history
                     .push(now, self.process_usage.cpu_percent.map(f64::from));
                 self.ram_history.push(
@@ -9687,6 +9775,8 @@ impl App {
                     .take()
                     .or_else(|| default_channel.map(|channel| (channel, String::new())));
                 self.ui.servers_menu = None;
+                // How many came over isn't news any more.
+                self.teamspeak.note = None;
                 self.password = self
                     .server_passwords
                     .get(&address)
@@ -9742,9 +9832,22 @@ impl App {
                         remember: !server.password.is_empty(),
                         identity: server.identity.clone(),
                         nickname: server.nickname.clone(),
+                        auto_connect: server.auto_connect,
                         icon: server.icon.clone(),
                         ..ServerEditor::default()
                     });
+                }
+            }
+            Message::EditIdentity(index) => {
+                let task = self.update(Message::EditServer(index));
+                if self.server_editor.is_some() && self.identity_changeable(index) {
+                    self.ui.open = Some(ui::settings::IDENTITY_LIST);
+                }
+                return task;
+            }
+            Message::ServerMore(open) => {
+                if let Some(editor) = &mut self.server_editor {
+                    editor.more = open;
                 }
             }
             Message::ServerName(value) => {
@@ -9777,8 +9880,6 @@ impl App {
             Message::ServerIdentity(id) => {
                 if let Some(editor) = &mut self.server_editor {
                     editor.identity = id;
-                } else if self.onboarding.is_some() {
-                    self.choose_identity_in_setup(id);
                 }
             }
             Message::PickServerIcon => {
@@ -9835,11 +9936,9 @@ impl App {
             Message::IdentityFiles(files) => return self.import_identities(Some(files)),
             Message::IdentitiesImported(result, kept) => self.identities_imported(result, kept),
             Message::RemoveIdentity(id) => self.remove_identity(id),
-            Message::ServerAutoConnect(index, on) => {
-                let mut servers = self.servers.clone();
-                if let Some(server) = servers.get_mut(index) {
-                    server.auto_connect = on;
-                    self.set_servers(servers);
+            Message::ServerAutoConnect(on) => {
+                if let Some(editor) = &mut self.server_editor {
+                    editor.auto_connect = on;
                 }
             }
             Message::AutoConnect => return self.auto_connect(),
@@ -10801,7 +10900,16 @@ impl App {
                 }
             }
             client::Event::Status(status) => {
-                if status == client::CONNECTION_LOST && !session.reconnecting {
+                if status == client::CONNECTION_LOST
+                    && !session.reconnecting
+                    && session.recognition.changing()
+                {
+                    // Nothing was lost: you go back in as somebody else.
+                    session.reconnecting = true;
+                    session
+                        .log
+                        .add(server_log::Tone::Left, "", "Changing identity");
+                } else if status == client::CONNECTION_LOST && !session.reconnecting {
                     session.reconnecting = true;
                     session
                         .log
@@ -10860,6 +10968,7 @@ impl App {
                 let back = std::mem::take(&mut session.reconnecting);
                 let notice_due = session.mic_notice_due;
                 session.role_icons.reconnected();
+                session.recognition.arrived(back, Instant::now());
                 if !loopback {
                     let (sound, words) = if back {
                         (sounds::Sound::Reconnected, "Reconnected")
@@ -10927,7 +11036,7 @@ impl App {
                 let mode = self.transmission.mode;
                 if let Some(session) = self.session_mut(id) {
                     session.status = if loopback {
-                        "Local microphone test · only you hear this"
+                        "Microphone test · only you hear this"
                     } else if session.muted || session.deafened {
                         "Connected · microphone starts muted"
                     } else if mode == transmission::Mode::PushToTalk {
@@ -11079,6 +11188,7 @@ impl App {
             client::Event::Whispers { from, last } => self.whispered(id, from, last),
             client::Event::PermissionDenied => {
                 sounds_due.push(sounds::Sound::InsufficientPermissions.into());
+                self.denied(id);
             }
             client::Event::Chat(message) => {
                 if Self::counts_as_message(&message) {
@@ -13323,7 +13433,7 @@ impl App {
         } else {
             let session = self.server();
             let label = if self.loopback && session.connected && !session.stopping {
-                "Local test"
+                "Microphone test"
             } else if self.idle() && !session.stopping {
                 "Offline"
             } else {
@@ -13334,12 +13444,12 @@ impl App {
     }
     fn microphone_status(&self) -> &'static str {
         if !self.server().connected || self.server().stopping {
-            "Inactive"
+            "Not in use"
         } else if self.loopback {
             match (self.transmission.mode, self.server().transmitting) {
-                (transmission::Mode::PushToTalk, false) => "Local test: hold push-to-talk",
-                (transmission::Mode::VoiceActivation, false) => "Local test: waiting for speech",
-                _ => "Local test only",
+                (transmission::Mode::PushToTalk, false) => "Hold your push-to-talk key",
+                (transmission::Mode::VoiceActivation, false) => "Say something",
+                _ => "Only you hear yourself",
             }
         } else if self.server().voiceless().is_some() {
             "Nobody hears you"
@@ -13348,13 +13458,13 @@ impl App {
         } else if self.server().muted {
             "Muted"
         } else if self.server().state.silenced {
-            "Blocked by server"
+            "Your channel doesn't let you talk"
         } else {
             match (self.transmission.mode, self.server().transmitting) {
                 (transmission::Mode::PushToTalk, false) => "Waiting for push-to-talk",
                 (transmission::Mode::VoiceActivation, false) => "Waiting for speech",
                 (transmission::Mode::Continuous, _) => "Unmuted",
-                _ => "Transmitting",
+                _ => "Sending your voice",
             }
         }
     }
@@ -13775,11 +13885,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(saved.servers[1].identity, *work);
-        // It outlives another edit of the server, and what else saves the list.
+        // It outlives another edit of the server.
         let _ = app.update(Message::EditServer(1));
         let _ = app.update(Message::ServerName("Renamed".into()));
+        let _ = app.update(Message::ServerAutoConnect(true));
         let _ = app.update(Message::SubmitServer);
-        let _ = app.update(Message::ServerAutoConnect(1, true));
         assert_eq!(app.servers[1].identity, *work);
         // Importing them again finds nothing new.
         import(&mut app, &files);
@@ -13844,7 +13954,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_run_again_shows_and_changes_the_identity_of_the_server_it_is_about() {
+    fn setup_run_again_leaves_who_you_are_on_every_server_as_it_is() {
         let (mut app, root, files) = with_exports("identity-again", &[("Work", 1), ("Fun", 2)]);
         import(&mut app, &files);
         let [fun, work] = [0, 1].map(|n: usize| app.identities.kept[n].id.clone());
@@ -13854,33 +13964,22 @@ mod tests {
             ..settings::Server::new("two.example")
         });
         let _ = app.update(Message::RedoSetup);
-        app.onboarding = Some(onboarding::Step::Server);
-        assert_eq!(app.identity_in_setup(), work);
-        // An import offers its own only to a server that is new.
-        import(&mut app, &files[..1]);
+        assert_eq!(app.address, "", "the field is for one more server");
+        // One there is already stays that one, however it is spelled.
+        let first = app.servers[0].address.clone();
+        let _ = app.update(Message::Address(first));
         assert_eq!(app.identity_in_setup(), work);
         let _ = app.update(Message::Address("TWO.example".into()));
         assert_eq!(app.identity_in_setup(), fun);
-        let first = app.servers[0].address.clone();
-        let _ = app.update(Message::Address(first));
-        let _ = app.update(Message::ServerIdentity(String::new()));
-        assert!(app.save_setup());
-        assert!(app.servers[0].identity.is_empty());
-        assert_eq!(app.servers[1].identity, fun, "the other keeps its own");
-        // Back on the step after saving, it is still what is shown.
-        assert!(app.identity_in_setup().is_empty());
-
-        // About the second server after all, it changes no other one, also when it saves again.
-        let _ = app.update(Message::Address("TWO.example".into()));
-        let _ = app.update(Message::ServerIdentity(String::new()));
         let _ = app.update(Message::Password("secret".into()));
-        // What TeamSpeak brings along starts with the one TeamSpeak uses.
-        app.setup.usual = Some(fun.clone());
+        // What TeamSpeak brings along starts with the one TeamSpeak uses, and changes no other,
+        // also when setup saves again.
+        app.setup.usual = Some("ab".repeat(20));
         app.teamspeak.taken = Some(bookmarked(&["three.example", "two.example"]));
         for _ in 0..2 {
             assert!(app.save_setup());
             let identities: Vec<_> = app.servers.iter().map(|s| s.identity.as_str()).collect();
-            assert_eq!(identities, [&work, "", &fun]);
+            assert_eq!(identities, [&work, &fun, &"ab".repeat(20)]);
         }
         assert_eq!(app.server_passwords["two.example"], "secret");
         std::fs::remove_dir_all(root).unwrap();
@@ -13926,8 +14025,14 @@ mod tests {
         assert!(app.sessions.is_empty(), "no connection starts");
         let alert = app.alerts.current().unwrap();
         assert_eq!(alert.source, Source::Connection);
-        assert!(alert.detail.contains("Choose another"), "{}", alert.detail);
-        // Choosing Flexspeak's own again clears the way, and the next try clears the alert.
+        let why = "The identity chosen for this server isn't on this computer.";
+        assert_eq!(alert.detail, why);
+        // The card leads to where another is chosen.
+        let _ = app.update(Message::EditIdentity(0));
+        assert_eq!(app.server_editor.as_ref().unwrap().index, Some(0));
+        let _ = app.update(Message::ServerIdentity(String::new()));
+        let _ = app.update(Message::SubmitServer);
+        assert!(app.servers[0].identity.is_empty());
         assert_eq!(app.identities.name(&work).as_deref(), Some("Work"));
         app.identities.kept.clear();
         assert_eq!(app.identities.name(&work), None);
@@ -13935,11 +14040,11 @@ mod tests {
     }
 
     #[test]
-    fn setup_gives_the_servers_it_adds_the_identity_chosen_there() {
+    fn setup_gives_the_servers_it_adds_the_identity_teamspeak_uses() {
         let (mut app, root) = setup_fixture("identity");
         app.nickname = "Alex".into();
         app.address = "one.example".into();
-        app.setup.identity = Some((None, "ab".repeat(20)));
+        app.setup.usual = Some("ab".repeat(20));
         app.teamspeak.taken = Some(bookmarked(&["two.example"]));
         assert!(app.save_setup());
         assert_eq!(app.servers.len(), 2);
@@ -13952,7 +14057,8 @@ mod tests {
         app.close_setup();
         let _ = app.update(Message::RedoSetup);
         let _ = app.update(Message::Address("three.example".into()));
-        let _ = app.update(Message::ServerIdentity("cd".repeat(20)));
+        assert_eq!(app.identity_in_setup(), "ab".repeat(20), "as on the others");
+        app.setup.usual = Some("cd".repeat(20));
         assert!(app.save_setup());
         let chosen: Vec<_> = app
             .servers
@@ -13978,7 +14084,7 @@ mod tests {
         let mut app = App::with_devices(audio::Devices::default(), None);
         app.load_settings(path.clone());
         assert!(app.onboarding.is_none() && app.saved.is_none());
-        assert_eq!(app.settings_page, Some(SettingsPage::Diagnostics));
+        assert_eq!(app.settings_page, Some(SettingsPage::General));
         let shown = app.alerts.current().unwrap();
         assert_eq!(shown.source, Source::SettingsLoad);
         assert!(shown.detail.contains("line 2"), "{}", shown.detail);
@@ -13991,7 +14097,7 @@ mod tests {
         assert_eq!(app.alerts.current().unwrap().source, Source::SettingsSave);
         assert!(path.exists(), "nothing touches the file by itself");
         let _ = app.update(Message::StartOver);
-        assert_eq!(app.onboarding, Some(onboarding::Step::Username));
+        assert_eq!(app.onboarding, Some(onboarding::Step::Start));
         assert!(app.settings_damaged.is_none() && app.alerts.current().is_none());
         assert!(!path.exists());
         let kept = std::fs::read_to_string(root.join("settings.damaged.json")).unwrap();
@@ -14260,7 +14366,10 @@ mod tests {
         let (mut app, _root) = saved_fixture("auto-connect");
         add_server(&mut app, "", "two.example", "");
         assert!(app.auto_connect_servers().is_empty());
-        let _ = app.update(Message::ServerAutoConnect(1, true));
+        let _ = app.update(Message::EditServer(1));
+        let _ = app.update(Message::ServerAutoConnect(true));
+        assert!(app.auto_connect_servers().is_empty(), "it isn't saved yet");
+        let _ = app.update(Message::SubmitServer);
         assert_eq!(app.auto_connect_servers(), [1]);
         let saved = settings::load(app.settings_path.as_deref().unwrap())
             .unwrap()
@@ -14277,7 +14386,9 @@ mod tests {
         let _ = app.update(Message::AutoConnect);
         assert_eq!(app.address, "two.example");
 
-        let _ = app.update(Message::ServerAutoConnect(1, false));
+        let _ = app.update(Message::EditServer(1));
+        let _ = app.update(Message::ServerAutoConnect(false));
+        let _ = app.update(Message::SubmitServer);
         assert!(app.auto_connect_servers().is_empty());
     }
 
@@ -16037,22 +16148,25 @@ mod tests {
         ];
         let _ = app.update(Message::SetupNext);
         assert_eq!(app.onboarding_error.as_deref(), Some("Enter a nickname."));
+        assert!(app.ui.nickname.focused, "where it is missing");
         let _ = app.update(Message::Nickname("Al".into()));
         assert!(app.onboarding_error.is_none(), "typing clears it");
         let _ = app.update(Message::SetupNext);
         assert!(app.onboarding_error.is_some(), "too short");
         let _ = app.update(Message::Nickname("Alex".into()));
+        let _ = app.update(Message::Address("voice example".into()));
         let _ = app.update(Message::SetupNext);
-        assert_eq!(app.onboarding, Some(onboarding::Step::Server));
+        assert!(app.onboarding_error.is_some(), "no address has a space");
         assert!(app.ui.address.focused && !app.ui.nickname.focused);
+        assert_eq!(app.onboarding, Some(onboarding::Step::Start));
         let _ = app.update(Message::Address(
             "ts3server://Voice.Example?port=9987".into(),
         ));
         let _ = app.update(Message::SetupNext);
-        assert_eq!(app.onboarding, Some(onboarding::Step::Devices));
+        assert_eq!(app.onboarding, Some(onboarding::Step::Audio));
         assert_eq!(app.address, "voice.example");
         let _ = app.update(Message::SetupBack);
-        assert_eq!(app.onboarding, Some(onboarding::Step::Server));
+        assert_eq!(app.onboarding, Some(onboarding::Step::Start));
         assert!(!path.exists(), "nothing is saved before setup ends");
         assert!(
             app.edited_settings().skip_install_prompt,
@@ -16062,10 +16176,10 @@ mod tests {
     }
 
     #[test]
-    fn first_run_only_saves_after_six_steps_and_restores_devices_without_connecting() {
+    fn first_run_only_saves_at_its_end_and_restores_devices_without_connecting() {
         let (mut app, root) = setup_fixture("complete");
         let path = root.join("settings.json");
-        assert_eq!(app.onboarding, Some(onboarding::Step::Username));
+        assert_eq!(app.onboarding, Some(onboarding::Step::Start));
         assert!(app.nickname.is_empty() && app.address.is_empty() && !path.exists());
         // Someone new sounds good to others, and hears everyone at one level.
         let first = audio_processing::Settings::first_run();
@@ -16077,13 +16191,9 @@ mod tests {
         );
         assert!(app.even_out_voices && app.listening.even_out.load(Ordering::Relaxed));
         let _ = app.update(Message::SetupNext);
-        assert_eq!(app.onboarding, Some(onboarding::Step::Username));
+        assert_eq!(app.onboarding, Some(onboarding::Step::Start));
         assert!(app.onboarding_error.is_some());
         let _ = app.update(Message::Nickname("Alex".into()));
-        let _ = app.update(Message::SetupNext);
-        assert_eq!(app.onboarding, Some(onboarding::Step::Server));
-        let _ = app.update(Message::SetupNext);
-        assert_eq!(app.onboarding, Some(onboarding::Step::Server));
         let _ = app.update(Message::Address(" voice.example:9987 ".into()));
         let _ = app.update(Message::Password("temporary-test-password".into()));
         let _ = app.update(Message::SetupNext);
@@ -16097,9 +16207,8 @@ mod tests {
             Ok("Access denied".into()),
         ));
         let _ = app.update(Message::SetupNext);
-        assert_eq!(app.onboarding, Some(onboarding::Step::Devices));
+        assert_eq!(app.onboarding, Some(onboarding::Step::Audio));
         let _ = app.update(Message::Input(Some(app.devices.inputs[1].clone())));
-        // The device step shows the same choices, and what is picked there is what is saved.
         let _ = app.update(Message::AudioProcessing(
             first.with_suppression(audio_processing::Suppression::Off),
         ));
@@ -16107,16 +16216,10 @@ mod tests {
         live(&mut app, sender);
         app.loopback = true;
         let _ = app.update(Message::SetupNext);
-        assert_eq!(app.onboarding, Some(onboarding::Step::Devices));
+        assert_eq!(app.onboarding, Some(onboarding::Step::Audio));
         app.sessions.clear();
         app.active = None;
         app.loopback = false;
-        let _ = app.update(Message::SetupNext);
-        assert_eq!(app.onboarding, Some(onboarding::Step::Chat));
-        // The layout picked here is kept for setup's own save.
-        let _ = app.update(Message::Chat(chat::Action::Layout(chat::Layout::Feed)));
-        let _ = app.update(Message::SetupNext);
-        assert_eq!(app.onboarding, Some(onboarding::Step::Hotkeys));
         assert!(!path.exists());
         app.keybind_draft.toggle_mute = "F8".into();
         app.keybind_draft.toggle_deafen = "F9".into();
@@ -16126,7 +16229,6 @@ mod tests {
         let saved = settings::load(&path).unwrap().unwrap();
         assert_eq!(saved.nickname, "Alex");
         assert_eq!(saved.servers, [settings::Server::new("voice.example")]);
-        assert_eq!(saved.chat.layout, chat::Layout::Feed);
         assert_eq!(
             app.server_passwords
                 .get("voice.example")
@@ -16170,7 +16272,7 @@ mod tests {
             .set_server(Some("https://collection.example".into()));
         app.nickname = "Alex".into();
         app.address = "voice.example".into();
-        app.onboarding = Some(onboarding::Step::Hotkeys);
+        app.onboarding = Some(onboarding::Step::Audio);
         app.keybind_draft = shortcuts::Keybinds {
             toggle_mute: "F8".into(),
             toggle_deafen: "F9".into(),
@@ -16185,7 +16287,7 @@ mod tests {
         assert_eq!(app.monster.gate, Some(monster::Gate::Email));
         // Back and forth keeps it working.
         let _ = app.update(Message::SetupBack);
-        assert_eq!(app.onboarding, Some(onboarding::Step::Hotkeys));
+        assert_eq!(app.onboarding, Some(onboarding::Step::Audio));
         let _ = app.update(Message::SetupNext);
         assert_eq!(app.onboarding, Some(onboarding::Step::Account));
         // Skip.
@@ -16203,7 +16305,7 @@ mod tests {
             .set_server(Some("https://collection.example".into()));
         app.nickname = "Alex".into();
         app.address = "voice.example".into();
-        app.onboarding = Some(onboarding::Step::Hotkeys);
+        app.onboarding = Some(onboarding::Step::Audio);
         app.keybind_draft = shortcuts::Keybinds {
             toggle_mute: "F8".into(),
             toggle_deafen: "F9".into(),
@@ -16230,7 +16332,7 @@ mod tests {
         app.nickname = "Alex".into();
         app.address = "voice.example".into();
         app.teamspeak.taken = Some(bookmarked(&["three.example"]));
-        app.onboarding = Some(onboarding::Step::Hotkeys);
+        app.onboarding = Some(onboarding::Step::Audio);
         app.keybind_draft = shortcuts::Keybinds {
             toggle_mute: "F8".into(),
             toggle_deafen: "F9".into(),
@@ -16288,10 +16390,10 @@ mod tests {
         assert!(!root.exists());
         let mut restarted = App::with_devices(app.devices.clone(), None);
         restarted.load_settings(root.join("settings.json"));
-        assert_eq!(restarted.onboarding, Some(onboarding::Step::Username));
+        assert_eq!(restarted.onboarding, Some(onboarding::Step::Start));
         assert!(restarted.nickname.is_empty());
         app.address = "voice.example".into();
-        app.onboarding = Some(onboarding::Step::Hotkeys);
+        app.onboarding = Some(onboarding::Step::Audio);
         app.keybind_draft.toggle_deafen = app.keybind_draft.toggle_mute.clone();
         let _ = app.update(Message::SetupNext);
         assert!(app.onboarding.is_some() && !root.exists());
@@ -16319,7 +16421,7 @@ mod tests {
         app.onboarding = None;
         app.load_settings(path.clone());
         assert!(app.onboarding.is_none());
-        assert_eq!(app.settings_page, Some(SettingsPage::Diagnostics));
+        assert_eq!(app.settings_page, Some(SettingsPage::General));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
         app.apply_settings(settings::Settings {
             input_device_id: Some("unplugged-microphone".into()),
@@ -16614,7 +16716,7 @@ mod tests {
         ));
         // Without devices the reconnect can't start, so the resume ends there, on its page.
         let _ = app.update(Message::Resume);
-        assert_eq!(app.settings_page, Some(SettingsPage::Updates));
+        assert_eq!(app.settings_page, Some(SettingsPage::General));
         assert_eq!(app.password, "server secret");
         assert!(app.resume.is_none());
 
@@ -18681,7 +18783,7 @@ mod tests {
         let (second, _more) = connection(&mut app);
         app.server_mut().connected = true;
         let _ = app.update(Message::ShowTab(Tab::Statistics));
-        app.open_settings(SettingsPage::Microphone);
+        app.open_settings(SettingsPage::Audio);
         for made_up in ["flexspeak-notice://open/0/1", "nonsense"] {
             let _ = app.update(Message::OpenNotice(made_up.into()));
             assert_eq!(app.active, Some(second));
@@ -18733,7 +18835,7 @@ mod tests {
         app.caffeine_low = true;
         click(&mut app, notify::About::Caffeine);
         assert!(app.tab == Tab::Monster && !app.caffeine_low);
-        app.open_settings(SettingsPage::Microphone);
+        app.open_settings(SettingsPage::Audio);
         click(&mut app, notify::About::Watch(id));
         assert!(app.tab == Tab::Home && app.settings_page.is_none());
     }
@@ -20888,18 +20990,18 @@ mod tests {
     fn setup_runs_again_over_saved_settings_and_cancel_restores_them() {
         let (mut app, root) = saved_fixture("redo");
         let _ = app.update(Message::RedoSetup);
-        assert_eq!(app.onboarding, Some(onboarding::Step::Username));
+        assert_eq!(app.onboarding, Some(onboarding::Step::Start));
         assert_eq!(app.nickname, "Alex", "Setup starts from what was saved");
-        assert_eq!(app.address, "one.example");
+        assert_eq!(app.address, "", "The field is for one more server");
+        assert_eq!(app.setup_servers(), app.servers);
         let _ = app.update(Message::Nickname("Blake".into()));
         let _ = app.update(Message::CancelSetup);
         assert!(app.onboarding.is_none());
         assert_eq!(app.nickname, "Alex");
         let _ = app.update(Message::RedoSetup);
         let _ = app.update(Message::Nickname("Blake".into()));
-        let _ = app.update(Message::SetupNext);
         let _ = app.update(Message::Address("two.example".into()));
-        for _ in 0..5 {
+        for _ in 0..3 {
             let _ = app.update(Message::SetupNext);
         }
         assert!(app.onboarding.is_none() && !app.redoing_setup);
@@ -20997,7 +21099,7 @@ mod tests {
         assert!(app.server().streaming.visible.load(Ordering::Relaxed));
         assert!(app.channel_health_visible.load(Ordering::Relaxed));
         // Settings floats over the page, so it leaves what that page shows running.
-        let _ = app.update(Message::OpenSettings(SettingsPage::Microphone));
+        let _ = app.update(Message::OpenSettings(SettingsPage::Audio));
         assert!(app.channel_health_visible.load(Ordering::Relaxed));
         let _ = app.update(Message::CloseSettings);
         assert_eq!(app.settings_page, None);
@@ -21247,7 +21349,7 @@ mod tests {
         assert_eq!(label, "Poor");
         assert_eq!(details, "Incoming packet loss: 6.0%");
         app.loopback = true;
-        assert_eq!(app.connection_status().1, "Local test");
+        assert_eq!(app.connection_status().1, "Microphone test");
         app.server_mut().stopping = true;
         assert_eq!(app.connection_status().1, "Disconnecting");
     }
@@ -21770,7 +21872,7 @@ mod tests {
         app.server_mut().muted = false;
         assert_eq!(app.microphone_status(), "Waiting for push-to-talk");
         app.server_mut().transmitting = true;
-        assert_eq!(app.microphone_status(), "Transmitting");
+        assert_eq!(app.microphone_status(), "Sending your voice");
         let _ = app.update(Message::Backend(id, client::Event::Transmitting(false)));
         assert_eq!(app.microphone_status(), "Waiting for push-to-talk");
         app.server_mut().muted = true;
@@ -21786,7 +21888,7 @@ mod tests {
         let (id, _commands) = connection(&mut app);
         let meter = |app: &App| app.microphone_meter_level(app.microphone_open_anywhere());
         app.level = 0.25; // A queued meter event must not show activity after capture stops.
-        assert_eq!(app.microphone_status(), "Inactive");
+        assert_eq!(app.microphone_status(), "Not in use");
         assert_eq!(app.microphone_icon(), Icon::MicOff);
         assert_eq!(meter(&app), 0.0);
         assert_eq!(app.playback_icon(), Icon::Headphones);
@@ -21796,7 +21898,7 @@ mod tests {
         assert_eq!(meter(&app), 0.0);
         app.server_mut().muted = false;
         app.server_mut().state.silenced = true;
-        assert_eq!(app.microphone_status(), "Blocked by server");
+        assert_eq!(app.microphone_status(), "Your channel doesn't let you talk");
         assert_eq!(app.microphone_icon(), Icon::MicOff);
         assert_eq!(meter(&app), 0.0);
         app.server_mut().state.silenced = false;
@@ -21809,15 +21911,15 @@ mod tests {
         assert_eq!(meter(&app), 0.0);
         assert_eq!(app.playback_icon(), Icon::HeadphoneOff);
         app.loopback = true;
-        assert_eq!(app.microphone_status(), "Local test only");
+        assert_eq!(app.microphone_status(), "Only you hear yourself");
         assert_eq!(app.microphone_icon(), Icon::Mic);
         assert_eq!(meter(&app), 0.5);
         app.server_mut().stopping = true;
-        assert_eq!(app.microphone_status(), "Inactive");
+        assert_eq!(app.microphone_status(), "Not in use");
         assert_eq!(app.microphone_icon(), Icon::MicOff);
         assert_eq!(meter(&app), 0.0);
         let _ = app.update(Message::Backend(id, client::Event::Stopped(None)));
-        assert_eq!(app.microphone_status(), "Inactive");
+        assert_eq!(app.microphone_status(), "Not in use");
         assert_eq!(meter(&app), 0.0);
     }
 
@@ -21926,7 +22028,7 @@ mod tests {
                 let _ = app.update(Message::MonsterShow(monster::Section::Flavour(5)));
             }),
             ("Settings", |app| {
-                let _ = app.update(Message::OpenSettings(SettingsPage::Microphone));
+                let _ = app.update(Message::OpenSettings(SettingsPage::Audio));
             }),
             ("the window put away", |app| {
                 app.ui.unseen = true;
@@ -23272,6 +23374,9 @@ mod tests {
 
 #[cfg(test)]
 mod arrival_tests;
+
+#[cfg(test)]
+mod identity_tests;
 
 #[cfg(test)]
 mod server_tests;

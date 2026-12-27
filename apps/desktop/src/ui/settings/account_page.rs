@@ -1,5 +1,5 @@
-//! Settings > Account: signing in, what is in the account, and what Flexspeak sends about how
-//! you use it.
+//! The account's part of Settings > Profile: signing in, what is in the account, and what
+//! Flexspeak sends about how you use it.
 
 use rune::El;
 use rune_kit::Kit;
@@ -11,35 +11,28 @@ use super::{Row, Section, item, switch};
 use crate::monster::{Action, Gate};
 use crate::{App, Message};
 
-pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
-    let mut sections = Vec::new();
-    if let Some(choice) = monster::sync_choice(s, t) {
-        sections.push(
-            Section::open(
-                "account-sync",
-                "Settings Sync",
-                "sync settings account other computer keep choose",
-                vec![item("", "", choice)],
-            )
-            .untitled(),
-        );
-    }
-    sections.push(account(s, t, k));
-    sections.push(privacy(s, t, k));
-    sections
+/// Which settings to keep, where the account has others than this computer.
+pub(super) fn sync(s: &App, t: &Theme) -> Option<Section> {
+    let choice = monster::sync_choice(s, t)?;
+    let section = Section::open(
+        "account-sync",
+        "Settings Sync",
+        "sync settings account other computer keep choose",
+        vec![item("", "", choice)],
+    );
+    Some(section.untitled())
 }
 
 /// Who is signed in and the way out, or the way in.
-fn account(s: &App, t: &Theme, k: &Kit) -> Section {
+pub(super) fn account(s: &App, t: &Theme, k: &Kit) -> Section {
     let section = |boxed: bool, rows| {
         let new = if boxed { Section::boxed } else { Section::open };
         new(
             "account",
-            "Account",
-            "account sign in log in login register email passkey",
+            "Flexspeak Account",
+            "account sign in sign up log in login register create email passkey",
             rows,
         )
-        .untitled()
     };
     let form = match &s.monster.gate {
         // Signed out, before the page has asked for it.
@@ -137,7 +130,7 @@ fn does(t: &Theme, key: &str, says: &str, label: &str, message: Option<Message>)
 }
 
 /// The usage data and the problem reports, each with its own switch.
-fn privacy(s: &App, t: &Theme, k: &Kit) -> Section {
+pub(super) fn privacy(s: &App, t: &Theme, k: &Kit) -> Section {
     let mut rows = vec![
         item(
             "Usage data",

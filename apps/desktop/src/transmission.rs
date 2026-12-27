@@ -15,9 +15,6 @@ pub enum Mode {
     PushToTalk,
     VoiceActivation,
 }
-impl Mode {
-    pub const ALL: [Self; 3] = [Self::Continuous, Self::PushToTalk, Self::VoiceActivation];
-}
 impl fmt::Display for Mode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -169,8 +166,7 @@ impl VoiceGate {
         ensure!(
             settings.mode != Mode::VoiceActivation || crate::audio_processing::AVAILABLE,
             crate::audio::Advice(
-                "Speech detection is available on Mac and Windows. Choose continuous transmission \
-                 or push-to-talk."
+                "Voice Activation needs Mac or Windows. Choose Push to Talk or Always On."
             )
         );
         Ok(Self {

@@ -260,8 +260,8 @@ pub fn group(t: &Theme, rows: impl IntoIterator<Item = El>) -> El {
     g
 }
 
-/// A line that opens and folds what stands under it: `words` say what that is, `trailing` how
-/// much of it there is or whom it is for.
+/// A line in a box of its own that opens and folds what stands under it: `words` say what that
+/// is, `trailing` how much of it there is or whom it is for.
 pub fn fold_row(
     t: &Theme,
     key: &str,
@@ -270,45 +270,71 @@ pub fn fold_row(
     open: bool,
     toggle: impl Fn(&mut App) + 'static,
 ) -> El {
-    group(
-        t,
-        [row()
-            .key(key.to_owned())
-            .role("button")
-            .label(words.clone())
-            .expanded(open)
-            .w_full()
-            .min_h(44.0)
-            .px(size::CARD_PAD)
-            .gap(10.0)
-            .center_y()
-            .focusable(true)
-            .cursor(rune::Cursor::Pointer)
-            .hover(t.wash(0.04))
-            .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
-            .on_press(toggle)
-            .child(
-                icon(&icons::CHEVRON_RIGHT, 14.0)
-                    .color(t.faint)
-                    .rotate(if open {
-                        std::f32::consts::FRAC_PI_2
-                    } else {
-                        0.0
-                    })
-                    .motion(motion::QUICK)
-                    .a11y_hidden(),
-            )
-            .child(
-                text(words)
-                    .font(ty::BODY)
-                    .color(t.text)
-                    .truncate_fade()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .a11y_hidden(),
-            )
-            .child(faint(t, trailing).a11y_hidden())],
-    )
+    let trailing = Some(faint(t, trailing));
+    group(t, [fold_line(t, key, words, None, trailing, open, toggle)])
+}
+
+/// The same line without the box, as one of a group's rows. `inside` says under its words what it
+/// opens to, for as long as it is folded.
+pub fn fold_line(
+    t: &Theme,
+    key: &str,
+    words: String,
+    inside: Option<String>,
+    trailing: Option<El>,
+    open: bool,
+    toggle: impl Fn(&mut App) + 'static,
+) -> El {
+    // As tall open as it is folded, so what is under it comes out from under it.
+    let height = if inside.is_some() { 52.0 } else { 44.0 };
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(words.clone())
+        .expanded(open)
+        .w_full()
+        .min_h(height)
+        .px(size::CARD_PAD)
+        .gap(10.0)
+        .center_y()
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.wash(0.04))
+        .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
+        .on_press(toggle)
+        .child(
+            icon(&icons::CHEVRON_RIGHT, 14.0)
+                .color(t.faint)
+                .rotate(if open {
+                    std::f32::consts::FRAC_PI_2
+                } else {
+                    0.0
+                })
+                .motion(motion::QUICK)
+                .a11y_hidden(),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .a11y_hidden()
+                .child(
+                    text(words)
+                        .font(ty::BODY)
+                        .color(t.text)
+                        .truncate_fade()
+                        .w_full(),
+                )
+                .children(inside.filter(|_| !open).map(|inside| {
+                    text(inside)
+                        .font(ty::CAPTION)
+                        .color(t.faint)
+                        .truncate_fade()
+                        .w_full()
+                })),
+        )
+        .children(trailing.map(El::a11y_hidden))
 }
 
 /// [`group`] for a list in a dialog: as tall as its rows while the window has room for them, and

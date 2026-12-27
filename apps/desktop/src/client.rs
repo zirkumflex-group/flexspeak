@@ -79,7 +79,7 @@ fn is_true(value: &bool) -> bool {
 pub struct Listening {
     /// What you've set for people, by identity. Anyone absent plays as the default.
     pub people: Mutex<HashMap<String, UserAudio>>,
-    /// Settings > Sound > Even out voices.
+    /// Settings > Audio > Even out voices.
     pub even_out: AtomicBool,
 }
 
@@ -192,10 +192,21 @@ pub enum Command {
     ChannelDescription(u64),
     /// Drops the connection and connects again now, instead of waiting for it to time out.
     Reconnect,
+    /// Be somebody else there from now on, which takes a new connection.
+    Identity(NewIdentity),
     /// Sends the tree again, after a setting that shapes it changed.
     Refresh,
     /// Fetches these icons from the server, the first one first. Each comes as [`Event::Icon`].
     Icons(Vec<u32>),
+}
+
+/// An identity on its way to a connection. It is a private key, which `Debug` leaves out.
+pub struct NewIdentity(pub Identity);
+
+impl std::fmt::Debug for NewIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NewIdentity")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2666,7 +2677,10 @@ async fn run_connection(
                 Step::Command(Some(Command::Rename(name))) => nickname.choose(name),
                 Step::Command(Some(Command::Away(message))) => away.set(message, Instant::now()),
                 // Connected, a new connection; waiting for the next attempt, that attempt now.
-                Step::Command(Some(Command::Reconnect)) => {
+                Step::Command(Some(command @ (Command::Reconnect | Command::Identity(_)))) => {
+                    if let Command::Identity(NewIdentity(identity)) = command {
+                        connection.set_identity(identity);
+                    }
                     connection.reconnect();
                     if connected && connection.get_state().is_err() {
                         lose!(Cause::Requested);
@@ -2683,7 +2697,7 @@ async fn run_connection(
                     };
                     match command {
                         // Handled above, whether connected or not.
-                        Command::Mute(_) | Command::Deafen(_) | Command::Rename(_) | Command::Away(_) | Command::Reconnect => {},
+                        Command::Mute(_) | Command::Deafen(_) | Command::Rename(_) | Command::Away(_) | Command::Reconnect | Command::Identity(_) => {},
                         Command::Join(id, password) => {
                             let now = Instant::now();
                             if flow.borrow().cooling_down(now) {

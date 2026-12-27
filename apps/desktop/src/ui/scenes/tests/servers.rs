@@ -342,6 +342,31 @@ fn a_row_on_home_has_room_for_why_its_server_isnt_there() {
     assert_eq!(tip(&mut rt).as_deref(), Some(status));
 }
 
+/// Who you are on a server can be read whole, and what a long address loses to it is in its
+/// tooltip.
+#[test]
+fn a_long_address_on_home_leaves_room_for_who_you_are_there() {
+    let mut rt = runtime(home_identities, crate::MIN_SIZE);
+    settle(&mut rt);
+    let mut tip = |key: &str| {
+        hover(&mut rt, key);
+        rt.frame(rt.help_delay + 0.2);
+        rt.help_tooltip().map(|(tip, _)| tip.to_owned())
+    };
+    assert_eq!(tip("server-place-0"), None);
+    assert_eq!(tip("server-you-1"), None, "it is cut short");
+    let address = tip("server-place-1");
+    assert_eq!(
+        address.as_deref(),
+        Some("a-rather-long-host-name.community.example.org:9988")
+    );
+    let you = element(&rt, "server-you-1");
+    assert_eq!(
+        you.text.as_deref(),
+        Some("· TeamSpeak identity: Raid Night")
+    );
+}
+
 /// The page, the server and the page of Settings that are open.
 fn place(rt: &Runtime<App>) -> (Tab, Option<hub::SessionId>, Option<SettingsPage>) {
     (rt.state.tab, rt.state.active, rt.state.settings_page)
@@ -418,6 +443,10 @@ fn editing_a_server_starts_in_no_field() {
         rt.invalidate();
         settle(&mut rt);
         typed(&mut rt, "new.example");
+        // Its name is one of the things a new server can do without.
+        key(&mut rt, Key::Tab, false);
+        key(&mut rt, Key::Text(" ".into()), false);
+        assert!(rt.state.server_editor.as_ref().unwrap().more, "{way}");
         key(&mut rt, Key::Tab, false);
         typed(&mut rt, "n");
         assert_eq!(rt.state.server_editor.as_ref().unwrap().name, "n");
@@ -720,9 +749,12 @@ fn a_question_before_quitting_shows_over_a_picture_open_full_size() {
 /// A screen reader gets the word for the connection with its figure, and no word twice.
 #[test]
 fn the_connection_is_read_out_once() {
+    assert!(
+        runtime(home, WIDE).find("connection").is_none(),
+        "there is none to speak of"
+    );
     for (scene, said) in [
-        (home as fn(&mut App), "Connection: Offline"),
-        (home_connecting, "Connection: Connecting"),
+        (home_connecting as fn(&mut App), "Connection: Connecting"),
         (connected, "Connection Good, 31 ms"),
         (channel_tree_large, "Connection: no reading yet"),
         (watching_trouble_yours, "Connection Poor, 6% loss"),

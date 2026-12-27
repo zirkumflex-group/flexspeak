@@ -19,7 +19,7 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Extra {
-    /// Whispering to others. Whispers to you play either way, unless Settings > Sound says not.
+    /// Whispering to others. Whispers to you play either way, unless Settings > Audio says not.
     Whisper,
     /// Friends and blocked people. The switch itself is `contacts::Settings::on`, from before
     /// there was a page for all of them.

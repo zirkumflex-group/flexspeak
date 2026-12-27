@@ -3,8 +3,24 @@
 
 use std::collections::HashMap;
 
-use crate::onboarding::{self, Step, address_key};
+use crate::onboarding::{self, Step, address_key, nickname_problem};
+use crate::settings::Synced;
+use crate::settings_sync::{Answer, Effect, SettingsSync};
 use crate::{App, Tab, Task, audio_processing, secret, settings, transmission};
+
+/// What signing in before the rest of setup brought.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum FromAccount {
+    #[default]
+    NotAsked,
+    Reading,
+    /// The account's settings are this computer's now, with this many servers.
+    Came(usize),
+    /// Nothing was ever saved in it.
+    Empty,
+    /// The server didn't say. The two compare notes once it does.
+    Failed,
+}
 
 /// What setup holds until it is over.
 #[derive(Debug, Default)]
@@ -20,11 +36,11 @@ pub struct Setup {
     pub permissions: bool,
     /// That step has been on screen, so going back shows it again.
     permissions_seen: bool,
-    /// The identity chosen on the Server step: for which server whose own was known, or `None`
-    /// for any other, and which one.
-    pub identity: Option<(Option<String>, String)>,
-    /// The one TeamSpeak uses where no other is chosen, after an import: for the servers setup
-    /// adds.
+    /// The account comes before the rest: somebody who has one starts from what is in it.
+    account_first: bool,
+    pub from_account: FromAccount,
+    /// The identity TeamSpeak uses where no other is chosen, after an import: for the servers
+    /// setup adds.
     pub usual: Option<String>,
     /// The identities brought over since it began, by id.
     pub brought: Vec<String>,
@@ -71,16 +87,15 @@ impl App {
             signed_in: self.monster.session.is_some(),
             ..Setup::default()
         });
-        if let Some(first) = self.servers.first() {
-            self.address = first.address.clone();
-            self.password = self.known_password();
-        }
+        // The servers there are stay as they are, and the field is for one more.
+        self.address.clear();
+        self.password.clear();
     }
 
     fn open_setup(&mut self, setup: Setup) {
         self.setup = setup;
         self.setup.permissions = self.permissions_needed();
-        self.onboarding = Some(Step::Username);
+        self.onboarding = Some(Step::Start);
         self.ui.nickname.focused = true;
         self.onboarding_error = None;
         self.find_teamspeak();
@@ -98,16 +113,107 @@ impl App {
             Step::Account => self.monster.online(),
             _ => true,
         };
-        Step::ALL.into_iter().filter(has).collect()
+        let mut steps: Vec<Step> = Step::ALL.into_iter().filter(has).collect();
+        if self.setup.account_first && steps.last() == Some(&Step::Account) {
+            steps.rotate_right(1);
+        }
+        steps
+    }
+
+    /// Whether the account came before the rest of this setup.
+    pub(crate) fn setup_account_first(&self) -> bool {
+        self.setup.account_first
+    }
+
+    /// Whether signing in is on screen in front of the rest of setup, and hasn't happened yet.
+    /// Going back is going on without it.
+    pub(crate) fn setup_signing_in_first(&self) -> bool {
+        self.setup.account_first
+            && self.onboarding == Some(Step::Account)
+            && self.monster.session.is_none()
+    }
+
+    /// Whether setup can start from an account: on a first run that hasn't gone past its first
+    /// step.
+    pub(crate) fn setup_offers_sign_in(&self) -> bool {
+        self.onboarding == Some(Step::Start)
+            && !self.redoing_setup
+            && self.saved.is_none()
+            && self.monster.online()
+            && self.monster.session.is_none()
+    }
+
+    /// Signs in before anything else, for somebody who has an account already.
+    pub(crate) fn setup_sign_in(&mut self) -> Task {
+        if !self.setup_offers_sign_in() || self.taking_over() {
+            return Task::none();
+        }
+        self.onboarding_error = None;
+        self.setup.account_first = true;
+        self.show_setup_step(Step::Account);
+        self.connect_backend()
+    }
+
+    /// Whether this computer has no settings yet, so that those of the account signed in to are
+    /// taken as they are.
+    pub(crate) fn setup_starts_from_account(&self) -> bool {
+        self.setup.account_first && self.saved.is_none()
+    }
+
+    /// Asks the account signed in to for its settings, which are to be this computer's: it has
+    /// none of its own yet.
+    pub(crate) fn read_account_settings(&mut self) -> Task {
+        self.setup.from_account = FromAccount::Reading;
+        self.settings_sync_request(Effect::Fetch)
+    }
+
+    /// The account's settings came, before setup has saved any here: they are this computer's
+    /// from now on. The rest of setup goes on from them.
+    pub(crate) fn account_settings_read(&mut self, answer: Answer) {
+        let Answer::Fetched(generation, copy) = answer else {
+            return;
+        };
+        let asked = self.setup.from_account == FromAccount::Reading;
+        if !asked || generation != self.settings_sync.generation() {
+            return;
+        }
+        self.setup.from_account = match copy {
+            Ok(Some(copy)) => self.take_account_settings(&copy),
+            Ok(None) => FromAccount::Empty,
+            Err(problem) => {
+                tracing::warn!("The account's settings can't be read: {}", problem.message);
+                FromAccount::Failed
+            }
+        };
+    }
+
+    fn take_account_settings(&mut self, copy: &crate::backend_api::SyncedSettings) -> FromAccount {
+        let mut settings = self.edited_settings();
+        Synced::read(&copy.data).apply(&mut settings);
+        settings.settings_sync_version = copy.version;
+        // Saved by a version that knew less, or for somebody without a name: setup asks for it.
+        if settings.validate().is_err() {
+            return FromAccount::Empty;
+        }
+        if let Err(error) = self.write_settings_now(&settings) {
+            tracing::warn!("The account's settings can't be saved: {error:#}");
+            return FromAccount::Failed;
+        }
+        let servers = settings.servers.len();
+        tracing::info!(servers, "setup goes on from the account's settings");
+        self.apply_settings(settings);
+        self.settings_sync = SettingsSync::new(copy.version);
+        self.keep_backend_session(self.monster.session.clone());
+        self.setup.servers.clone_from(&self.servers);
+        self.setup.passwords.clone_from(&self.server_passwords);
+        self.address.clear();
+        FromAccount::Came(servers)
     }
 
     /// The step after or before this one. Permissions is looked at again where it would come up,
     /// as what the system allows may have changed since setup began.
     fn step_beside(&mut self, step: Step, forward: bool) -> Option<Step> {
-        if matches!(
-            (step, forward),
-            (Step::Server, true) | (Step::Devices, false)
-        ) {
+        if matches!((step, forward), (Step::Start, true) | (Step::Audio, false)) {
             self.setup.permissions = self.permissions_needed() || self.setup.permissions_seen;
         }
         let steps = self.setup_steps();
@@ -123,8 +229,24 @@ impl App {
         self.onboarding = Some(step);
         self.setup.permissions_seen |= step == Step::Permissions;
         self.refresh_visible_permissions();
-        self.ui.nickname.focused = step == Step::Username;
-        self.ui.address.focused = step == Step::Server;
+        self.ui.nickname.focused = step == Step::Start && self.nickname.trim().is_empty();
+        self.ui.address.focused = false;
+    }
+
+    /// Return in the nickname's field: on to the server's, unless there is one already.
+    pub(crate) fn setup_name_entered(&mut self) -> Task {
+        let named = nickname_problem(&self.nickname).is_none();
+        if named && self.address.trim().is_empty() && self.setup_servers().is_empty() {
+            self.ui.nickname.focused = false;
+            self.ui.address.focused = true;
+            return Task::none();
+        }
+        self.setup_next()
+    }
+
+    /// Whether the problem on setup's first step is with the nickname, and not with the server.
+    pub(crate) fn setup_name_refused(&self) -> bool {
+        self.onboarding_error.is_some() && nickname_problem(&self.nickname).is_some()
     }
 
     pub(crate) fn setup_next(&mut self) -> Task {
@@ -135,15 +257,18 @@ impl App {
         let Some(step) = self.onboarding else {
             return Task::none();
         };
-        if step == Step::Server {
+        if step == Step::Start {
             self.take_setup_link();
         }
         if let Err(error) = step.validate(&self.nickname, &self.address) {
             self.onboarding_error = Some(error.into());
+            let name = self.setup_name_refused();
+            self.ui.nickname.focused = name;
+            self.ui.address.focused = !name;
             return Task::none();
         }
         self.onboarding_error = None;
-        if step == Step::Server
+        if step == Step::Start
             && let Ok(address) = onboarding::normalize_address(&self.address)
         {
             self.address = address;
@@ -169,11 +294,19 @@ impl App {
 
     pub(crate) fn setup_back(&mut self) {
         self.end_recording();
-        if self.idle()
-            && self.permissions.pending.is_none()
-            && let Some(step) = self.onboarding
-            && let Some(previous) = self.step_beside(step, false)
-        {
+        if !self.idle() || self.permissions.pending.is_some() {
+            return;
+        }
+        let Some(step) = self.onboarding else {
+            return;
+        };
+        let previous = if self.setup_signing_in_first() {
+            self.setup.account_first = false;
+            Some(Step::Start)
+        } else {
+            self.step_beside(step, false)
+        };
+        if let Some(previous) = previous {
             self.onboarding_error = None;
             self.show_setup_step(previous);
         }
@@ -197,6 +330,13 @@ impl App {
             }
         }
         (self.address, self.password) = (address, password);
+        // Nothing could be kept when somebody signed in before this was the first to be saved.
+        #[cfg(windows)]
+        if self.monster.session.is_some()
+            && (self.saved.as_ref()).is_some_and(|saved| saved.backend_session.is_none())
+        {
+            self.keep_backend_session(self.monster.session.clone());
+        }
         true
     }
 
@@ -292,8 +432,8 @@ impl App {
         }
     }
 
-    /// Takes the address typed, pasted or picked on the Server step. A password belongs to one
-    /// server, so another address starts with its own, if it has one that is known.
+    /// Takes the address typed or pasted on the first step. A password belongs to one server, so
+    /// another address starts with its own, if it has one that is known.
     pub(crate) fn enter_setup_address(&mut self, address: String) {
         let pasted = onboarding::pasted(&self.address, &address);
         if self.address != address {
@@ -321,7 +461,15 @@ impl App {
         self.setup.link = link;
     }
 
-    /// The password known for the address on the Server step, from before setup.
+    /// Whether the first step has a password to show: one that came with an invitation, or is
+    /// known for the server typed there. Any other server asks for its own.
+    pub(crate) fn setup_knows_password(&self) -> bool {
+        let link = &self.setup.link;
+        !self.password.is_empty()
+            || !link.password.is_empty() && link.address == address_key(&self.address)
+    }
+
+    /// The password known for the address on the first step, from before setup.
     fn known_password(&self) -> String {
         self.server_before(&self.address)
             .and_then(|server| self.setup.passwords.get(server.address.trim()))
@@ -336,7 +484,7 @@ impl App {
         servers.find(|server| address_key(&server.address) == address)
     }
 
-    /// Whether the password on the Server step is going to be remembered.
+    /// Whether the password on the first step is going to be remembered.
     pub(crate) fn setup_remembers(&self) -> bool {
         self.setup.remember.unwrap_or_else(|| {
             self.server_before(&self.address)
@@ -344,7 +492,7 @@ impl App {
         })
     }
 
-    /// The Server step's password as it is saved with that server: sealed, if it is remembered.
+    /// The first step's password as it is saved with that server: sealed, if it is remembered.
     fn sealed_in_setup(&self, server: &settings::Server) -> String {
         if !self.setup_remembers() {
             return String::new();
@@ -370,31 +518,14 @@ impl App {
         self.identities.of_bookmark(&bookmark.identity)
     }
 
-    /// Which server the Server step is about, if it is known how that one knows you: it was
-    /// saved before, or bookmarked in TeamSpeak.
-    fn setup_about(&self) -> Option<String> {
-        let known = self.server_before(&self.address).is_some()
-            || self.identity_of_bookmark(&self.address).is_some();
-        known.then(|| address_key(&self.address))
-    }
-
-    /// The identity setup's Server step shows: the one chosen there, else the one the server is
-    /// saved with, as when setup runs again, else the one TeamSpeak uses there.
+    /// Who you are on the server typed on the first step: as it is saved, as when setup runs
+    /// again, else as TeamSpeak has you there, else as on any other that is added.
     pub(crate) fn identity_in_setup(&self) -> String {
-        let about = self.setup_about();
-        let chosen = self.setup.identity.as_ref();
-        if let Some((_, identity)) = chosen.filter(|(server, _)| *server == about) {
-            return identity.clone();
-        }
         if let Some(server) = self.server_before(&self.address) {
             return server.identity.clone();
         }
         let own = self.identity_of_bookmark(&self.address).cloned();
         own.unwrap_or_else(|| self.identity_of_added())
-    }
-
-    pub(crate) fn choose_identity_in_setup(&mut self, id: String) {
-        self.setup.identity = Some((self.setup_about(), id));
     }
 
     /// The identity a server setup adds starts with.
@@ -409,23 +540,13 @@ impl App {
     pub(crate) fn setup_servers(&self) -> Vec<settings::Server> {
         let address = self.address.trim();
         if self.onboarding.is_none() {
-            return if self.servers.is_empty() {
-                vec![settings::Server::new(address)]
-            } else {
-                self.servers.clone()
-            };
+            return self.servers.clone();
         }
         let mut servers = self.setup.servers.clone();
         if !address.is_empty() && self.server_before(address).is_none() {
             servers.insert(0, settings::Server::new(address));
         }
-        let shown = self.identity_in_setup();
-        // An identity chosen for a new server is also for the others that are added with it,
-        // where TeamSpeak doesn't say which one it uses.
-        let added = match self.setup_about() {
-            Some(_) => self.identity_of_added(),
-            None => shown.clone(),
-        };
+        let (typed, added) = (self.identity_in_setup(), self.identity_of_added());
         let at = |servers: &[settings::Server], address: &str| {
             (servers.iter()).position(|server| address_key(&server.address) == address)
         };
@@ -451,9 +572,20 @@ impl App {
         if let Some(index) = at(&servers, &about) {
             let server = &mut servers[index];
             server.password = self.sealed_in_setup(server);
-            server.identity = shown;
+            server.identity = typed;
             if server.default_channel.is_none() && self.setup.link.address == about {
                 server.default_channel.clone_from(&self.setup.link.channel);
+            }
+        }
+        // The account's servers came without who you are there, and none of them can know the
+        // identity Flexspeak has just made on this computer.
+        if matches!(self.setup.from_account, FromAccount::Came(_)) {
+            for server in servers
+                .iter_mut()
+                .filter(|server| server.identity.is_empty())
+            {
+                let own = self.identity_of_bookmark(&server.address);
+                server.identity = own.unwrap_or(&added).clone();
             }
         }
         servers

@@ -36,7 +36,7 @@ You need:
    | --- | --- | --- |
    | `A` | `collection` | the IP address from step 1 |
 
-   The name `collection` makes `collection.example.com`. You can choose another name, but choose carefully: **it must never change later**, because every passkey people create is tied to it (see [Troubleshooting](#passkeys-stop-working-after-the-address-changed)).
+   The name `collection` makes `collection.example.com`. You can choose another name, but choose carefully: **it must never change later**, because the app is built with it, and passkeys are tied to it (see [Troubleshooting](#passkeys-stop-working-after-the-address-changed)).
 
 3. Wait until the name answers with your IP address. This can take from a few minutes to a few hours. Check it with:
 
@@ -397,7 +397,7 @@ The server sends at most one code per address per minute, and a few per hour, so
 
 ### Passkeys stop working after the address changed
 
-Every passkey is tied to the server's name (`DOMAIN`). If the name changes, all existing passkeys stop working, and people can't sign in with them. There is no way to move passkeys to a new name. So keep the name. If it has to change anyway, everyone signs in with an emailed code again and creates a new passkey; their accounts and collections are kept.
+Every passkey is tied to the server's name (`DOMAIN`). If the name changes, all existing passkeys stop working, and people can't sign in with them. There is no way to move passkeys to a new name. So keep the name. If it has to change anyway, everyone signs in with an emailed code; their accounts and collections are kept.
 
 ### "permission denied" or "unable to open database file" in the server's log
 

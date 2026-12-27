@@ -33,7 +33,7 @@ fn labelled(rt: &Runtime<App>, label: &str) -> bool {
 #[test]
 fn signing_in_fits_setup_in_the_smallest_window_with_the_way_on_in_sight() {
     let ask = "Do you want an account?";
-    let yours = "Your account";
+    let yours = "Your Account";
     for (scene, asks, on, says_on) in [
         (setup_account as fn(&mut App), ask, "skip-account", "Skip"),
         (setup_account_code, ask, "skip-account", "Skip"),
@@ -52,70 +52,107 @@ fn signing_in_fits_setup_in_the_smallest_window_with_the_way_on_in_sight() {
         let page = rect(&rt, "setup-scroll");
         assert!(within(&rt, "step-Account", page), "{on}: it has to scroll");
         assert!(within(&rt, on, SMALLEST));
-        // The row of steps is setup's.
-        assert!(labelled(&rt, "Step 6 of 6: Account"));
-        assert!(!rt.elements().iter().any(|e| {
-            let label = e.label.as_deref().unwrap_or_default();
-            label.starts_with("Step") && !label.contains(" of 6")
-        }));
+        assert!(labelled(&rt, "Step 3 of 3: Account"));
     }
     let rt = runtime(setup_account, WIDE);
     let later = "You can add an account later in Settings";
     assert_eq!(hint(&rt, "skip-account").as_deref(), Some(later));
 }
 
+/// Somebody who has an account signs in first. Back leads out of that, and nothing else does
+/// before it is done.
 #[test]
-fn a_bookmark_has_its_name_and_address_and_one_is_first() {
-    let mut rt = runtime(setup_ts6_server, WIDE);
+fn signing_in_first_is_left_by_going_back_or_by_doing_it() {
+    let mut rt = runtime(setup_name, crate::MIN_SIZE);
+    rt.state.monster.session_read = true;
     settle(&mut rt);
-    assert!(says(&rt, "From TeamSpeak 6 · all of these are added"));
-    assert!(says(&rt, "Friday Squad") && says(&rt, "voice.friday.gg:9988"));
-    assert!(
-        rt.find("first-ts.zirkumflex.io").is_none(),
-        "it is the first"
+    click(&mut rt, "setup-sign-in");
+    assert_eq!(rt.state.onboarding, Some(Step::Account));
+    settle(&mut rt);
+    assert!(labelled(&rt, "Step 1 of 3: Account"));
+    assert!(rt.find("skip-account").is_none() && rt.find("continue").is_none());
+    click(&mut rt, "back");
+    assert_eq!(rt.state.onboarding, Some(Step::Start));
+    settle(&mut rt);
+    assert!(labelled(&rt, "Step 1 of 3: Name and Server"));
+    assert!(says(&rt, "Welcome to Flexspeak"));
+
+    let mut rt = runtime(setup_sign_in_reading, crate::MIN_SIZE);
+    settle(&mut rt);
+    click(&mut rt, "continue");
+    assert_eq!(
+        rt.state.onboarding,
+        Some(Step::Account),
+        "the settings are on their way"
     );
+    let mut rt = runtime(setup_sign_in_done, crate::MIN_SIZE);
+    settle(&mut rt);
+    assert!(rt.find("back").is_none(), "it is the first step");
+    click(&mut rt, "continue");
+    assert_eq!(rt.state.onboarding, Some(Step::Start));
+    let rt = runtime(setup_from_account, crate::MIN_SIZE);
+    assert!(says(&rt, "Your Name and Servers") && !says(&rt, "Welcome to Flexspeak"));
+    assert!(rt.find("server-ts.zirkumflex.io").is_some());
+    // Signed in already, or set up before, there is nobody to ask.
+    assert!(rt.find("setup-sign-in").is_none());
+    assert!(
+        runtime(setup_again, WIDE).find("setup-sign-in").is_none(),
+        "the account is a step of its own there"
+    );
+}
+
+#[test]
+fn the_servers_there_will_be_are_listed_and_a_new_one_can_be_left_out() {
+    let rt = runtime(setup_name, WIDE);
+    assert!(rt.find("setup-servers").is_none());
+    assert!(says(&rt, "Your server") && !says(&rt, "Your servers"));
+    let mut rt = runtime(setup_ts6_done, WIDE);
+    settle(&mut rt);
+    assert!(says(&rt, "Your servers"));
+    assert!(says(&rt, "Friday Squad") && says(&rt, "voice.friday.gg:9988"));
     // Read out, a button says whose it is.
-    assert!(labelled(&rt, "Put Friday Squad first"));
     assert!(labelled(&rt, "Don't add 198.51.100.7:9103"));
     let leave_out = "leave-out-voice.friday.gg:9988";
     let keeps = "Don't add this server";
     assert_eq!(hint(&rt, leave_out).as_deref(), Some(keeps));
-    click(&mut rt, "first-voice.friday.gg:9988");
-    assert_eq!(rt.state.address, "voice.friday.gg:9988");
-    assert!(rt.find("first-ts.zirkumflex.io").is_some());
-    assert!(
-        rt.find(leave_out).is_none(),
-        "the one the page is about stays"
-    );
-    click(&mut rt, "leave-out-ts.zirkumflex.io");
-    assert!(rt.find("bookmark-ts.zirkumflex.io").is_none());
-    // The names of both programs, each over its own.
-    let rt = runtime(setup_teamspeak_servers, WIDE);
-    assert!(says(&rt, "From TeamSpeak 6 ·") && says(&rt, "From TeamSpeak 3 ·"));
-    // Run again, those saved already aren't offered once more.
-    let rt = runtime(setup_again, WIDE);
+    click(&mut rt, leave_out);
+    settle(&mut rt);
     assert!(rt.find("bookmark-voice.friday.gg:9988").is_none());
-    assert!(says(&rt, "2 more are saved here already."));
-    assert!(says(&rt, "From TeamSpeak 6 · this one is added"));
+    assert!(rt.find("bookmark-ts.zirkumflex.io").is_some());
+    // Run again, those saved already are there to be seen, and stay.
+    let rt = runtime(setup_again, WIDE);
+    assert!(rt.find("server-voice.friday.gg:9988").is_some());
+    assert!(rt.find(leave_out).is_none());
+    assert!(rt.find("leave-out-198.51.100.7:9103").is_some());
 }
 
 #[test]
-fn setup_says_how_importing_identities_went_only_where_it_was_asked_for() {
-    // On the first step they come with everything else.
-    let mut rt = runtime(setup_ts6_server, WIDE);
-    settle(&mut rt);
-    assert!(rt.find("server-identity-trigger").is_some());
-    assert!(rt.find("identities-note").is_none());
-    let mut rt = runtime(setup_identity_import, WIDE);
-    settle(&mut rt);
-    assert!(rt.find("dialog-import-identities").is_some());
-    let none = crate::identities::Imported::default();
-    deliver(
-        &mut rt,
-        crate::Message::IdentitiesImported(Ok(none), Vec::new()),
-    );
-    settle(&mut rt);
-    assert!(says(&rt, "TeamSpeak has no identity on this computer."));
+fn a_problem_on_the_first_page_is_said_at_its_field() {
+    for (scene, field, says_so) in [
+        (
+            setup_name_missing as fn(&mut App),
+            "Your nickname",
+            "Enter a nickname.",
+        ),
+        (setup_address_wrong, "Your server", "can't contain spaces."),
+    ] {
+        let mut rt = runtime(scene, crate::MIN_SIZE);
+        settle(&mut rt);
+        assert!(says(&rt, says_so), "{says_so}");
+        let [_, problem, ..] = rect(&rt, "setup-error");
+        let other = if field == "Your server" {
+            "Your nickname"
+        } else {
+            "Your server"
+        };
+        let at = |text: &str| {
+            let mut elements = rt.elements().into_iter();
+            let element = elements.find(|e| e.text.as_deref() == Some(text));
+            element.unwrap_or_else(|| panic!("no {text}")).rect[1]
+        };
+        assert!(at(field) < problem);
+        assert!(at(other) > problem || at(other) < at(field), "{other}");
+    }
 }
 
 #[test]
@@ -126,19 +163,19 @@ fn with_twelve_bookmarks_the_page_scrolls_and_continue_stays() {
     assert!(within(&rt, "continue", SMALLEST));
     scroll_into_view(&mut rt, "setup-scroll", "bookmark-clan-12.example.org");
     assert_eq!(rect(&rt, "continue"), there);
-    click(&mut rt, "first-clan-12.example.org");
-    assert_eq!(rt.state.address, "clan-12.example.org");
+    click(&mut rt, "leave-out-clan-12.example.org");
+    assert!(rt.find("bookmark-clan-12.example.org").is_none());
 }
 
 #[test]
-fn the_audio_step_names_only_what_isnt_as_in_teamspeak() {
-    let mut rt = runtime(setup_ts6_devices, WIDE);
+fn the_audio_step_says_that_teamspeaks_key_couldnt_come_over() {
+    let missing = "Your TeamSpeak key can't come over. Choose it here.";
+    let mut rt = runtime(setup_ts6_audio, WIDE);
     settle(&mut rt);
-    assert!(rt.find("carried-input").is_none() && rt.find("carried-output").is_none());
-    // Its key is the one thing that couldn't come over, so it says which one it has here.
     let key = crate::keyboard::in_words(&rt.state.keybind_draft.push_to_talk);
-    assert!(says(&rt, &format!("Its key here is {key}.")));
-    click(&mut rt, "change-carried-key");
+    assert!(says(&rt, missing));
+    assert!(says(&rt, &format!("People hear you while you hold {key}.")));
+    click(&mut rt, "change-PushToTalk");
     let recording = rt.state.key_capture.as_ref().map(|capture| capture.binding);
     assert_eq!(recording, Some(Binding::PushToTalk));
     deliver(
@@ -146,72 +183,71 @@ fn the_audio_step_names_only_what_isnt_as_in_teamspeak() {
         crate::Message::Recorded(Recorded::Shortcut("F9".into())),
     );
     settle(&mut rt);
-    assert!(rt.find("carried-talk").is_none());
-    assert!(says(&rt, "Hold F9 to talk."), "the key just chosen");
-
-    let mut rt = runtime(setup_teamspeak_devices, WIDE);
+    assert!(!says(&rt, missing));
+    assert!(says(&rt, "People hear you while you hold F9."));
+    // Somebody who doesn't come from there has no other key to miss.
+    let mut rt = runtime(devices, WIDE);
+    rt.state.transmission.mode = Mode::PushToTalk;
+    rt.invalidate();
     settle(&mut rt);
-    assert!(says(&rt, "Microphone (Blue Snowball)") && says(&rt, "Not connected"));
-    assert!(rt.find("use-carried-input").is_none());
-    let headphones = rt.state.devices.outputs[0].clone();
-    assert_ne!(rt.state.output.as_ref(), Some(&headphones));
-    click(&mut rt, "use-carried-output");
-    assert_eq!(rt.state.output.as_ref(), Some(&headphones));
-    assert!(rt.find("carried-output").is_none());
-    click(&mut rt, "use-carried-talk");
-    assert_eq!(rt.state.transmission.mode, Mode::PushToTalk);
-    assert_eq!(rt.state.transmission.ptt_release_ms, 200);
-    assert!(says(&rt, "Its key here is "));
+    assert!(rt.find("transmission-ptt-key").is_some() && !says(&rt, missing));
 }
 
 #[test]
 fn the_first_step_says_how_bringing_teamspeak_over_goes() {
     let rt = runtime(setup_name, crate::MIN_SIZE);
     assert!(rt.find("teamspeak-offer").is_none());
+    // Friends and blocked people come from TeamSpeak 3 only.
+    let friends = "friends and blocked people come along.";
     let rt = runtime(setup_teamspeak_offer, crate::MIN_SIZE);
-    assert!(says(&rt, "but no passwords or shortcuts."));
+    assert!(says(&rt, "TeamSpeak is on this computer") && says(&rt, friends));
+    let rt = runtime(setup_ts6_offer, crate::MIN_SIZE);
+    assert!(says(&rt, "TeamSpeak 6 is on this computer") && !says(&rt, friends));
     let mut rt = runtime(setup_teamspeak_importing, crate::MIN_SIZE);
-    assert!(says(&rt, "Importing…"));
+    assert!(says(&rt, "Reading TeamSpeak…"));
     rt.state.nickname = "Jan".into();
     click(&mut rt, "continue");
-    assert_eq!(rt.state.onboarding, Some(Step::Username), "not yet");
+    assert_eq!(rt.state.onboarding, Some(Step::Start), "not yet");
     let rt = runtime(setup_teamspeak_unread, crate::MIN_SIZE);
     assert!(says(&rt, "TeamSpeak 3's settings couldn't be read."));
-    assert!(says(&rt, "Try Again") && !says(&rt, "carried over"));
+    assert!(says(&rt, "Try Again") && !says(&rt, "settings are here"));
+    let rt = runtime(setup_teamspeak_nothing, crate::MIN_SIZE);
+    assert!(says(&rt, "TeamSpeak 6 has nothing to bring over"));
+    assert!(rt.find("use-teamspeak").is_none());
     let rt = runtime(setup_ts3_problem, crate::MIN_SIZE);
-    assert!(says(&rt, "TeamSpeak 3 settings carried over"));
+    assert!(says(&rt, "Your TeamSpeak 3 settings are here"));
     assert!(says(
         &rt,
         "Your friends and blocked people couldn't be read."
     ));
     assert!(says(&rt, "Try Again"));
-    let rt = runtime(setup_ts3_done, crate::MIN_SIZE);
-    assert!(says(&rt, "2 friends added."));
+    let mut rt = runtime(setup_ts3_done, crate::MIN_SIZE);
+    assert!(says(
+        &rt,
+        "Your name, 3 servers, 1 identity, your audio devices, push to talk, 2 friends"
+    ));
     assert!(rt.find("use-teamspeak").is_none());
+    // Devices that aren't connected can't be used here, and aren't said to be.
+    rt.state.devices.inputs.clear();
+    rt.state.devices.outputs.clear();
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(says(
+        &rt,
+        "Your name, 3 servers, 1 identity, push to talk, 2 friends"
+    ));
+}
+
+#[test]
+fn a_password_that_came_with_an_invitation_can_be_remembered() {
+    let rt = runtime(setup, crate::MIN_SIZE);
     assert!(
-        rt.find("carried-name").is_none(),
-        "that is the name in the field"
+        rt.find("setup-password").is_none(),
+        "a server that has one asks for it"
     );
-    let mut rt = runtime(setup_ts3_name, crate::MIN_SIZE);
-    click(&mut rt, "use-carried-name");
-    assert_eq!(rt.state.nickname, "Jan");
-}
-
-#[test]
-fn setup_asks_for_the_push_to_talk_key_only_beside_the_way_of_talking() {
-    let mut rt = runtime(setup_shortcuts, WIDE);
+    let mut rt = runtime(setup_invitation, crate::MIN_SIZE);
     settle(&mut rt);
-    assert!(says(&rt, "Mute microphone") && says(&rt, "Deafen"));
-    assert!(!says(&rt, "Push to talk"));
-    let mut rt = runtime(settings_shortcuts, WIDE);
-    settle(&mut rt);
-    assert!(says(&rt, "Push to talk"));
-}
-
-#[test]
-fn setups_password_can_be_remembered() {
-    let mut rt = runtime(setup, crate::MIN_SIZE);
-    settle(&mut rt);
+    assert!(says(&rt, "Server password"));
     assert_eq!(
         rt.find("setup-remember").is_some(),
         crate::secret::AVAILABLE
@@ -227,9 +263,8 @@ fn setups_password_can_be_remembered() {
 fn settings_brings_servers_over_where_there_is_a_teamspeak() {
     let rt = runtime(settings_page, WIDE);
     assert!(rt.find("import-servers").is_none());
-    let rt = runtime(settings_identities, WIDE);
-    let what = "Import servers from TeamSpeak";
-    assert_eq!(hint(&rt, "import-servers").as_deref(), Some(what));
+    let rt = runtime(settings_servers_import, WIDE);
+    assert!(rt.find("import-servers").is_some());
 
     let mut rt = runtime(settings_servers_import, crate::MIN_SIZE);
     settle(&mut rt);

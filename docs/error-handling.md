@@ -12,7 +12,7 @@ Problems show as notice cards stacked under the title bar, and under the strip a
 - Recovery clears only the corresponding source. An unrelated successful command cannot clear a flood error. A poke, move, kick or group change that worked clears no card either, since a card that shows by then is about another one; asking for the next does. A failed server update cannot be presented as acknowledged.
 - A kick or a ban says by whom, why and for how long, as far as the server says. What somebody typed, such as that reason or a nickname a server refused, is on the card and in the Error Log but never in the log file.
 - Incorrect channel passwords stay inside the existing password prompt.
-- While Settings is open the cards sit in the bottom corner, clear of its header. A settings file that can't be read has no card while **Diagnostics** is open, which says the same with what to do about it (`notices::said_on_the_page`).
+- While Settings is open the cards sit in the bottom corner, clear of its header. A settings file that can't be read has no card while **Settings → General** is open, which says the same with what to do about it (`notices::said_on_the_page`).
 - Missing/stale peer telemetry and unsupported-platform capabilities remain status and tooltip information, not notices.
 
 ## Lost connections
