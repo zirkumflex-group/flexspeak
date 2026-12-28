@@ -16,7 +16,9 @@ use super::{MemberDrag, dispatch, icons};
 use crate::contacts::Standing;
 use crate::contacts_app::Msg;
 use crate::monster::facts::thousands;
-use crate::{App, Message, client, lyl};
+use crate::whisper::{Entry, Whom};
+use crate::whisper_app::{Msg as Whisper, person};
+use crate::{App, Message, client, keyboard, lyl};
 
 /// How far the pointer travels before a press on a member becomes a drag.
 const DRAG_START: f32 = 4.0;
@@ -329,6 +331,12 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     if others.iter().any(|member| member.can_poke == Some(false)) {
         poke = poke.disabled(true).description(DENIED);
     }
+    // Without their identity there is nothing to find them by.
+    let who: Vec<Entry> = others.iter().filter_map(|one| person(one)).collect();
+    let whisper = (!who.is_empty() && s.extra_on(crate::extras::Extra::Whisper)).then(|| {
+        let now = Whisper::To(others.iter().map(|one| one.id).collect());
+        whisper_item(s, t, "member-menu-whisper", who, now, None)
+    });
     let mute = |muted| {
         MenuItem::new(if muted { "Unmute" } else { "Mute" })
             .key("member-menu-mute")
@@ -337,6 +345,9 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     };
     if ids.len() > 1 {
         menu = menu.item(pick(poke, Message::PokePeople(ids.clone())));
+        if let Some(whisper) = whisper {
+            menu = menu.item(whisper);
+        }
         // Without their identity there is nothing to remember it by.
         let mut known = others.iter().filter(|member| !member.uid.is_empty());
         if known.clone().next().is_some() {
@@ -361,8 +372,8 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             if audio.volume_percent != 100 {
                 volume = volume.shortcut(format!("{}%", audio.volume_percent));
             }
-            if s.extra_on(crate::extras::Extra::Whisper) {
-                menu = menu.item(whisper_item(s, t, member));
+            if let Some(whisper) = whisper {
+                menu = menu.item(whisper);
             }
             menu = menu
                 .separator()
@@ -828,72 +839,72 @@ fn span(time: Duration) -> String {
     }
 }
 
-/// Whispering to someone: now, until stopped, or as part of a saved list.
-fn whisper_item(s: &App, t: &Theme, member: &client::Member) -> MenuItem {
-    use crate::whisper_app::Msg;
-    let (id, uid, name) = (member.id, member.uid.clone(), member.name.clone());
-    let mut entries = vec![MenuEntry::item(
+/// Whispering to `who`, people or a channel: right away with `now`, until it is stopped, or with
+/// the saved lists. A tick puts them on one or takes them off, and the menu stays for the next.
+/// `heard` says why it can't be right away: they hear you as it is.
+pub(super) fn whisper_item(
+    s: &App,
+    t: &Theme,
+    key: &str,
+    who: Vec<Entry>,
+    now: Whisper,
+    heard: Option<&str>,
+) -> MenuItem {
+    // It is in the menu of a person and in that of a channel.
+    let pick = |item: MenuItem, message: Whisper| {
+        item.on_select_tx(move |s: &mut App, tx: &mut Tx| {
+            s.ui.close_member_menu();
+            s.ui.close_channel_menu();
+            dispatch(s, tx, Message::Whisper(message.clone()));
+        })
+    };
+    let mut entries = vec![MenuEntry::item(pick(
         MenuItem::new("Whisper Now")
+            .key("whisper-now")
             .lead(glyph(t, &icons::WHISPER))
-            .description("Until you press Stop")
-            .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                close(s);
-                dispatch(s, tx, Message::Whisper(Msg::To(id)));
-            }),
-    )];
-    let address = s.server().address.clone();
-    let mut heading = false;
-    for (index, list) in s.whisper.lists.iter().enumerate() {
-        if !list.for_server(&address) || !matches!(list.to, crate::whisper::Whom::Listed(_)) {
-            continue;
-        }
-        let known = matches!(&list.to, crate::whisper::Whom::Listed(entries)
-            if entries.iter().any(|entry| matches!(entry, crate::whisper::Entry::Client { uid: known, .. } if *known == uid)));
-        let (uid, name) = (uid.clone(), name.clone());
-        if !std::mem::replace(&mut heading, true) {
+            .description(heard.unwrap_or("Until you press Stop"))
+            .disabled(heard.is_some()),
+        now,
+    ))];
+    let address = &s.server().address;
+    let lists = s.whisper.lists.iter().enumerate();
+    let lists: Vec<_> = lists
+        .filter(|(_, list)| matches!(list.to, Whom::Listed(_)) && list.for_server(address))
+        .collect();
+    if !who.is_empty() {
+        if !lists.is_empty() {
             entries.push(MenuEntry::Separator);
-            entries.push(MenuEntry::Label("Add to list".into()));
+            entries.push(MenuEntry::Label("Whisper Lists".into()));
         }
-        entries.push(MenuEntry::item(
-            MenuItem::new(list.name.clone())
-                .lead(glyph(t, &icons::USERS))
-                .checked(known)
-                .disabled(known)
-                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                    close(s);
-                    dispatch(
-                        s,
-                        tx,
-                        Message::Whisper(Msg::AddTo {
-                            list: index,
-                            uid: uid.clone(),
-                            name: name.clone(),
-                        }),
-                    );
-                }),
-        ));
+        for (index, list) in lists {
+            let known = |one: &Entry| list.to.entries().iter().any(|known| known.same(one));
+            let on = who.iter().all(known);
+            let mut item = MenuItem::new(list.name.clone())
+                .key(format!("whisper-put-{index}"))
+                .checked(on);
+            if !list.key.trim().is_empty() {
+                item = item.shortcut(keyboard::label(&list.key));
+            }
+            let who = who.clone();
+            entries.push(MenuEntry::item(item.on_select_tx(
+                move |s: &mut App, tx: &mut Tx| {
+                    let (list, who) = (index, who.clone());
+                    dispatch(s, tx, Message::Whisper(Whisper::Put { list, who, on: !on }));
+                },
+            )));
+        }
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::item(pick(
+            MenuItem::new("New List…")
+                .key("whisper-new")
+                .lead(glyph(t, &icons::PLUS)),
+            Whisper::NewWith(who),
+        )));
     }
-    entries.push(MenuEntry::Separator);
-    entries.push(MenuEntry::item(
-        MenuItem::new("New List…")
-            .lead(glyph(t, &icons::PLUS))
-            .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                close(s);
-                dispatch(
-                    s,
-                    tx,
-                    Message::Whisper(Msg::NewWith {
-                        uid: uid.clone(),
-                        name: name.clone(),
-                    }),
-                );
-            }),
-    ));
-    let live = s.live();
     MenuItem::new("Whisper")
-        .key("member-menu-whisper")
+        .key(key)
         .lead(glyph(t, &icons::EAR))
-        .disabled(!live)
+        .disabled(!s.live())
         .submenu(entries, s.ui.whisper_menu)
         .on_submenu(|s: &mut App, open| s.ui.whisper_menu = open)
 }

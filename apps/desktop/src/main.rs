@@ -1827,6 +1827,7 @@ fn trace_message(message: &Message) {
             | Message::AwayText(_)
             | Message::ModerationReason(_)
             | Message::GroupQuery(_)
+            | Message::Whisper(whisper_app::Msg::Name(_) | whisper_app::Msg::Query(_))
             | Message::LogQuery(_)
             | Message::MonsterSearch(_)
             | Message::MonsterAlbumSearch(_)
@@ -6182,11 +6183,13 @@ impl App {
             }
         };
         let mut servers = self.servers.clone();
+        let mut moved = None;
         let index = match editor.index {
             Some(index) if index < servers.len() => {
                 let old = std::mem::replace(&mut servers[index], server);
                 if !in_use && old.address.trim() != address {
                     self.server_passwords.remove(old.address.trim());
+                    moved = Some((old.address, address.clone()));
                 }
                 index
             }
@@ -6203,6 +6206,9 @@ impl App {
             self.server_passwords.insert(address, editor.password);
         }
         self.set_servers(servers);
+        if let Some((from, to)) = moved {
+            self.whisper_server_moved(&from, &to);
+        }
         if let Some((called, identity)) = you {
             self.nickname_changed_on(index, &called);
             self.identity_changed_on(index, &identity);
@@ -8485,8 +8491,8 @@ impl App {
                     shortcuts::Recorded::Clear => String::new(),
                     shortcuts::Recorded::Shortcut(shortcut) => shortcut,
                 };
-                if matches!(binding, shortcuts::Binding::Whisper(_)) {
-                    self.whisper_recorded(binding, shortcut);
+                if let shortcuts::Binding::Whisper(key) = binding {
+                    self.whisper_recorded(key, shortcut);
                     return Task::none();
                 }
                 let next = self.keybind_draft.with(binding, shortcut);
@@ -18394,39 +18400,38 @@ mod tests {
         whisper_key(&mut app, Key::Reply, false);
 
         // Letting go of a key you didn't start it with doesn't end what you started by hand.
-        let _ = app.update(Message::Whisper(whisper_app::Msg::To(3)));
+        let _ = app.update(Message::Whisper(whisper_app::Msg::To(vec![3])));
         whisper_key(&mut app, Key::Reply, false);
         assert_eq!(whisper_target(&app), to(first, "mara"));
     }
 
     #[test]
     fn going_to_a_group_and_back_keeps_the_people_on_the_list() {
-        use whisper::{Entry, GroupKind, Whom};
+        use whisper::{Entry, Whom};
+        use whisper_app::Msg;
         let mut app = App::with_devices(audio::Devices::default(), None);
-        let kind = |app: &mut App, kind| {
-            let _ = app.update(Message::Whisper(whisper_app::Msg::GroupKind(kind)));
+        let tell = |app: &mut App, msg| {
+            let _ = app.update(Message::Whisper(msg));
         };
-        let _ = app.update(Message::Whisper(whisper_app::Msg::NewWith {
+        let mara = Entry::Client {
             uid: "mara".into(),
             name: "Mara".into(),
-        }));
+        };
+        tell(&mut app, Msg::NewWith(vec![mara.clone()]));
         let to = |app: &App| app.whisper_editor.as_ref().unwrap().list.to.clone();
-        let people = to(&app);
-        assert!(matches!(&people, Whom::Listed(all) if matches!(all[..], [Entry::Client { .. }])));
-        for next in [
-            Some(GroupKind::ChannelCommanders),
-            Some(GroupKind::ServerGroup),
-        ] {
-            kind(&mut app, next);
-            assert!(matches!(to(&app), Whom::Group(group) if Some(group.kind) == next));
+        let people = Whom::Listed(vec![mara]);
+        assert_eq!(to(&app), people);
+        for _ in 0..2 {
+            tell(&mut app, Msg::ToGroup(true));
+            assert!(matches!(to(&app), Whom::Group(_)));
         }
         // No group is chosen, as no server is connected to choose one from.
-        let _ = app.update(Message::Whisper(whisper_app::Msg::Save));
+        tell(&mut app, Msg::Save);
         assert!(app.whisper_editor.as_ref().unwrap().error.is_some());
-        kind(&mut app, None);
-        assert_eq!(to(&app), people);
-        kind(&mut app, None);
-        assert_eq!(to(&app), people);
+        for _ in 0..2 {
+            tell(&mut app, Msg::ToGroup(false));
+            assert_eq!(to(&app), people);
+        }
     }
 
     #[test]
@@ -23391,6 +23396,8 @@ mod sharing_tests;
 mod extras_tests;
 #[cfg(test)]
 mod shortcut_tests;
+#[cfg(test)]
+mod whisper_tests;
 
 #[cfg(test)]
 mod shared_history_tests {

@@ -376,11 +376,21 @@ pub const SCENES: &[Scene] = &[
     ("settings-whisper", settings_whisper),
     ("settings-whisper-taken", settings_whisper_taken),
     ("settings-whisper-taken-light", settings_whisper_taken_light),
+    ("settings-whisper-recording", settings_whisper_recording),
     ("settings-whisper-edit", settings_whisper_edit),
+    ("settings-whisper-edit-light", settings_whisper_edit_light),
     ("settings-whisper-edit-many", settings_whisper_edit_many),
     ("settings-whisper-edit-away", settings_whisper_edit_away),
+    (
+        "settings-whisper-edit-servers",
+        settings_whisper_edit_servers,
+    ),
     ("settings-whisper-new", settings_whisper_new),
+    ("settings-whisper-new-picked", settings_whisper_new_picked),
+    ("settings-whisper-search", settings_whisper_search),
+    ("settings-whisper-search-none", settings_whisper_search_none),
     ("settings-whisper-group", settings_whisper_group),
+    ("settings-whisper-group-new", settings_whisper_group_new),
     ("settings-whisper-group-away", settings_whisper_group_away),
     ("settings-whisper-import", settings_whisper_import),
     ("settings-whisper-import-many", settings_whisper_import_many),
@@ -396,6 +406,9 @@ pub const SCENES: &[Scene] = &[
     ("connected-whisper-deleted", connected_whisper_deleted),
     ("whispered", whispered),
     ("member-menu-whisper", member_menu_whisper),
+    ("member-menu-whisper-several", member_menu_whisper_several),
+    ("channel-menu-whisper", channel_menu_whisper),
+    ("whisper-new-from-menu", whisper_new_from_menu),
     ("member-menu", member_menu),
     ("member-menu-auto-join", member_menu_auto_join),
     ("member-menu-restricted", member_menu_restricted),
@@ -5638,12 +5651,38 @@ fn connected_altis(s: &mut App) {
     }
 }
 
+/// The page about whispering, as these left it.
+fn whisper_page(s: &mut App, done: impl IntoIterator<Item = crate::whisper_app::Msg>) {
+    // A preview takes no keys from the system.
+    s.shortcuts = None;
+    s.open_settings(SettingsPage::Whisper);
+    for msg in done {
+        let _ = s.update(crate::Message::Whisper(msg));
+    }
+    s.sync_fields();
+}
+
+/// The second list goes by who is on it, and the third one's shortcut is being recorded: the one
+/// that was pressed is the first one's.
+fn settings_whisper_recording(s: &mut App) {
+    connected_altis(s);
+    s.whisper.lists[1].name = "Mara, Theo and Ines".into();
+    whisper_page(s, []);
+    let third = WhisperKey::List(2);
+    let record = crate::shortcuts::Binding::Whisper(third);
+    let _ = s.update(crate::Message::RecordShortcut(record));
+    s.whisper_recorded(third, "Ctrl+Shift+1".into());
+}
+
 /// Editing the imported list on the server it is for: both channels are found.
 fn settings_whisper_edit(s: &mut App) {
     connected_altis(s);
-    s.open_settings(SettingsPage::Whisper);
-    let _ = s.update(crate::Message::Whisper(crate::whisper_app::Msg::Edit(0)));
-    s.sync_fields();
+    whisper_page(s, [crate::whisper_app::Msg::Edit(0)]);
+}
+
+fn settings_whisper_edit_light(s: &mut App) {
+    settings_whisper_edit(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// Twelve people on the list: they scroll, and the buttons stay.
@@ -5655,41 +5694,95 @@ fn settings_whisper_edit_many(s: &mut App) {
             name: format!("Squad member {n}"),
         }));
     }
-    s.open_settings(SettingsPage::Whisper);
-    let _ = s.update(crate::Message::Whisper(crate::whisper_app::Msg::Edit(1)));
-    s.sync_fields();
+    whisper_page(s, [crate::whisper_app::Msg::Edit(1)]);
 }
 
 /// Editing a list for another server than the one you are on: nobody can be added.
 fn settings_whisper_edit_away(s: &mut App) {
     connected_altis(s);
     s.whisper.lists[1].server = "voice.friday.gg:9988".into();
-    s.open_settings(SettingsPage::Whisper);
-    let _ = s.update(crate::Message::Whisper(crate::whisper_app::Msg::Edit(1)));
-    s.sync_fields();
+    whisper_page(s, [crate::whisper_app::Msg::Edit(1)]);
+}
+
+/// On several servers. Theo is on the other one, and Ines is nowhere.
+fn settings_whisper_edit_servers(s: &mut App) {
+    connected_altis(s);
+    let raid = another_server(s, "Raid Night", "raid.example");
+    let theo = member(13, "Theo", false, false);
+    s.session_mut(raid).expect("raid").state.channels = vec![client::Channel {
+        id: 1,
+        name: "Raid night".into(),
+        members: vec![theo],
+        ..client::Channel::default()
+    }];
+    for channel in &mut s.server_mut().state.channels {
+        channel
+            .members
+            .retain(|member| !matches!(member.id, 13 | 14));
+    }
+    s.whisper.lists[1].server.clear();
+    whisper_page(s, [crate::whisper_app::Msg::Edit(1)]);
 }
 
 fn settings_whisper_new(s: &mut App) {
     connected_altis(s);
-    s.open_settings(SettingsPage::Whisper);
-    let _ = s.update(crate::Message::Whisper(crate::whisper_app::Msg::Edit(1)));
-    s.sync_fields();
+    whisper_page(s, [crate::whisper_app::Msg::New]);
+}
+
+/// Somebody and a channel with what is under it were ticked, and nobody gave it a name.
+fn settings_whisper_new_picked(s: &mut App) {
+    use crate::whisper::Entry;
+    use crate::whisper_app::Msg;
+    channel_tree(s);
+    let channels = &mut s.server_mut().state.channels;
+    channels.retain(|channel| matches!(channel.id, 1..=4));
+    channels[3].parent = 3;
+    let night = "Raid night";
+    let done = [
+        Msg::New,
+        Msg::Tick(Entry::Client {
+            uid: "uid-3".into(),
+            name: "Theo".into(),
+        }),
+        Msg::Tick(Entry::Channel {
+            path: night.into(),
+            subchannels: false,
+        }),
+        Msg::Subchannels(night.into(), true),
+    ];
+    whisper_page(s, done);
+}
+
+/// Looking for a channel among a hundred.
+fn settings_whisper_search(s: &mut App) {
+    use crate::whisper_app::Msg;
+    channel_tree_large(s);
+    whisper_page(s, [Msg::New, Msg::Query("lounge".into())]);
+}
+
+fn settings_whisper_search_none(s: &mut App) {
+    use crate::whisper_app::Msg;
+    channel_tree_large(s);
+    whisper_page(s, [Msg::New, Msg::Query("nobody".into())]);
 }
 
 fn settings_whisper_group(s: &mut App) {
     connected_altis(s);
-    s.open_settings(SettingsPage::Whisper);
-    let _ = s.update(crate::Message::Whisper(crate::whisper_app::Msg::Edit(2)));
-    s.sync_fields();
+    whisper_page(s, [crate::whisper_app::Msg::Edit(2)]);
+}
+
+/// A new list turned to a group, and saved before one was chosen.
+fn settings_whisper_group_new(s: &mut App) {
+    use crate::whisper_app::Msg;
+    connected_altis(s);
+    whisper_page(s, [Msg::New, Msg::ToGroup(true), Msg::Save]);
 }
 
 /// The same for a group: its name is only known there. The server isn't saved here.
 fn settings_whisper_group_away(s: &mut App) {
     connected_altis(s);
     s.whisper.lists[2].server = "ts.altis-life.example:9988".into();
-    s.open_settings(SettingsPage::Whisper);
-    let _ = s.update(crate::Message::Whisper(crate::whisper_app::Msg::Edit(2)));
-    s.sync_fields();
+    whisper_page(s, [crate::whisper_app::Msg::Edit(2)]);
 }
 
 /// The exported list, and lists TeamSpeak's settings had, one for a server that isn't saved here.
@@ -5838,6 +5931,32 @@ fn member_menu_whisper(s: &mut App) {
     connected_altis(s);
     s.ui.member_menu = Some((15, rune::PointerPress { x: 150.0, y: 120.0 }));
     s.ui.whisper_menu = true;
+}
+
+/// For two people at once, both on the second list.
+fn member_menu_whisper_several(s: &mut App) {
+    connected_altis(s);
+    s.server_mut().selected_members = [12, 13].into();
+    s.ui.member_menu = Some((13, rune::PointerPress { x: 150.0, y: 220.0 }));
+    s.ui.whisper_menu = true;
+}
+
+fn channel_menu_whisper(s: &mut App) {
+    connected_altis(s);
+    s.ui.channel_menu = Some((21, rune::PointerPress { x: 150.0, y: 180.0 }));
+    s.ui.whisper_menu = true;
+}
+
+/// New List… was picked in Lena's menu: who hears it is settled, and it waits for its shortcut.
+fn whisper_new_from_menu(s: &mut App) {
+    connected_altis(s);
+    s.shortcuts = None;
+    let mut members = s.server().state.channels.iter().flat_map(|c| &c.members);
+    let lena = members.find(|member| member.id == 15);
+    let lena = lena.and_then(crate::whisper_app::person);
+    let new = crate::whisper_app::Msg::NewWith(lena.into_iter().collect());
+    let _ = s.update(crate::Message::Whisper(new));
+    s.sync_fields();
 }
 
 fn member_menu(s: &mut App) {

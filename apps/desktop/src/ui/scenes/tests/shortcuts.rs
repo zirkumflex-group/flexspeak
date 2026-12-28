@@ -176,3 +176,151 @@ fn the_list_editor_shows_and_keeps_a_server_it_doesnt_know() {
     assert!(rt.state.whisper_editor.is_none());
     assert_eq!(rt.state.whisper.lists[2].server, SERVER);
 }
+
+/// The key of the field that takes a list's shortcut, or of the button that starts it.
+fn change(list: usize) -> String {
+    format!("change-{:?}", Binding::Whisper(WhisperKey::List(list)))
+}
+
+#[track_caller]
+fn editor(rt: &Runtime<App>) -> &crate::whisper_app::Editor {
+    rt.state.whisper_editor.as_ref().expect("the dialog")
+}
+
+/// The key of what the keyboard is on.
+fn focused(rt: &Runtime<App>) -> Option<String> {
+    let on = rt.elements().into_iter().find(|e| e.focused && !e.exiting);
+    on.and_then(|e| e.key)
+}
+
+/// Who hears it is known from the menu, so a key and Return are all it takes.
+#[test]
+fn a_list_from_somebodys_menu_waits_for_its_key_and_is_saved_with_return() {
+    let mut rt = runtime(member_menu_whisper, LARGE);
+    rt.state.settings_path = None;
+    settle(&mut rt);
+    click(&mut rt, "whisper-new");
+    assert!(rt.state.ui.member_menu.is_none());
+    assert_eq!(rt.state.settings_page, None, "over the channels");
+    assert!(rt.state.ui.key_capture.focused);
+    key(&mut rt, rune::Key::Text("j".into()), false);
+    assert_eq!(editor(&rt).list.key, "J");
+    // Not the Close button, where Space would throw the list away.
+    let shortcut = change(crate::whisper_app::EDITOR);
+    assert_eq!(focused(&rt), Some(shortcut));
+    key(&mut rt, rune::Key::Enter, false);
+    assert!(rt.state.whisper_editor.is_none());
+    let saved = rt.state.whisper.lists.last().unwrap();
+    assert_eq!((&*saved.name, &*saved.key), ("Lena", "J"));
+
+    // It can do without one: Return is the answer, not the shortcut.
+    let mut rt = runtime(whisper_new_from_menu, LARGE);
+    rt.state.settings_path = None;
+    settle(&mut rt);
+    key(&mut rt, rune::Key::Enter, false);
+    let saved = rt.state.whisper.lists.last().unwrap();
+    assert_eq!((&*saved.name, &*saved.key), ("Lena", ""));
+
+    // Escape leaves the shortcut first and the dialog next.
+    let mut rt = runtime(whisper_new_from_menu, LARGE);
+    settle(&mut rt);
+    let lists = rt.state.whisper.lists.len();
+    key(&mut rt, rune::Key::Escape, false);
+    assert!(rt.state.key_capture.is_none() && rt.state.whisper_editor.is_some());
+    key(&mut rt, rune::Key::Escape, false);
+    assert!(rt.state.whisper_editor.is_none());
+    assert_eq!(rt.state.whisper.lists.len(), lists);
+}
+
+#[test]
+fn a_menu_puts_people_on_one_list_after_another() {
+    let mut rt = runtime(member_menu_whisper_several, LARGE);
+    rt.state.settings_path = None;
+    settle(&mut rt);
+    let on = |rt: &Runtime<App>, list: usize| rt.state.whisper.lists[list].to.entries().len();
+    let before = [on(&rt, 0), on(&rt, 1)];
+    click(&mut rt, "whisper-put-1");
+    assert_eq!(on(&rt, 1), before[1] - 2, "both were on it");
+    click(&mut rt, "whisper-put-1");
+    click(&mut rt, "whisper-put-0");
+    assert_eq!([on(&rt, 0), on(&rt, 1)], [before[0] + 2, before[1]]);
+    // A list for a group has nobody to put on it.
+    assert!(rt.find("whisper-put-2").is_none());
+    click(&mut rt, "whisper-now");
+    assert!(rt.state.ui.member_menu.is_none());
+    let whispering = rt.state.whispering.as_ref().expect("a whisper");
+    assert_eq!(whispering.name, "Mara and Theo");
+}
+
+#[test]
+fn a_search_in_the_list_editor_picks_with_return() {
+    fn new(s: &mut App) {
+        settings_whisper_search(s);
+        let clear = crate::whisper_app::Msg::Query(String::new());
+        let _ = s.update(crate::Message::Whisper(clear));
+        s.sync_fields();
+    }
+    let mut rt = runtime(new, LARGE);
+    rt.state.settings_path = None;
+    settle(&mut rt);
+    let on = |rt: &Runtime<App>| editor(rt).list.to.entries().len();
+    // Its cursor is there already. Several go by this, so Return picks none of them.
+    typed(&mut rt, "a");
+    key(&mut rt, rune::Key::Enter, false);
+    assert_eq!((on(&rt), &*editor(&rt).query), (0, "a"));
+    // Escape takes the words back, not the dialog.
+    key(&mut rt, rune::Key::Escape, false);
+    assert_eq!(editor(&rt).query, "");
+    let name = {
+        let channels = rt.state.server().state.channels.iter();
+        let mut people = channels.flat_map(|channel| &channel.members);
+        let other = people.find(|member| !member.is_self);
+        other.expect("somebody").name.clone()
+    };
+    typed(&mut rt, &name);
+    key(&mut rt, rune::Key::Enter, false);
+    assert_eq!((on(&rt), &*editor(&rt).query), (1, ""));
+    assert_eq!(rt.state.ui.whisper_search.text, "");
+    // With nothing left to look for it means what it does in every dialog.
+    key(&mut rt, rune::Key::Enter, false);
+    assert!(rt.state.whisper_editor.is_none());
+    assert_eq!(rt.state.whisper.lists.last().unwrap().name, name);
+}
+
+#[test]
+fn a_lists_shortcut_is_set_on_its_row() {
+    let mut rt = runtime(settings_whisper, LARGE);
+    rt.state.settings_path = None;
+    settle(&mut rt);
+    let press = |rt: &mut Runtime<App>, letter: &str| {
+        key(rt, rune::Key::Text(letter.into()), false);
+    };
+    click(&mut rt, &change(2));
+    press(&mut rt, "j");
+    assert_eq!(rt.state.whisper.lists[2].key, "J");
+    assert!(rt.state.whisper_editor.is_none(), "without its dialog");
+    assert_eq!(focused(&rt), Some(change(2)));
+    // The next one can't have the same, and is told whose it is.
+    click(&mut rt, &change(1));
+    press(&mut rt, "j");
+    assert!(says(&rt, "Officers"), "and it still waits");
+    press(&mut rt, "k");
+    assert_eq!(rt.state.whisper.lists[1].key, "K");
+    // Here Return is a key like others.
+    click(&mut rt, &change(1));
+    key(&mut rt, rune::Key::Enter, false);
+    assert_eq!(rt.state.whisper.lists[1].key, "Enter");
+}
+
+#[test]
+fn the_list_editor_asks_for_a_server_only_on_several() {
+    for (scene, asks) in [
+        (settings_whisper_edit_servers as fn(&mut App), true),
+        (settings_whisper_new, false),
+        (settings_whisper_edit, false),
+    ] {
+        let mut rt = runtime(scene, LARGE);
+        settle(&mut rt);
+        assert_eq!(rt.find("whisper-server-trigger").is_some(), asks);
+    }
+}

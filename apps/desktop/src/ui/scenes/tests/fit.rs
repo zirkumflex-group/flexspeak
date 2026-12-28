@@ -2,6 +2,7 @@
 //! with the longest names they can give things.
 
 use super::*;
+use crate::whisper::{Entry, Whom};
 use rune::{OverflowKind, OverflowWarning};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -118,9 +119,26 @@ fn longest_names(app: &mut App) {
             server.nickname = PERSON.into();
         }
     }
+    let entry = |entry: &mut Entry| match entry {
+        Entry::Client { name, .. } => *name = PERSON.into(),
+        // Every channel has the same name here, so what it is in tells them apart no more.
+        Entry::Channel { path, .. } => *path = format!("{CHANNEL}/{CHANNEL}"),
+    };
+    let to = |to: &mut Whom| {
+        if let Whom::Listed(entries) = to {
+            entries.iter_mut().for_each(entry);
+        }
+    };
     for list in &mut app.whisper.lists {
         address(&mut list.server);
         list.name = SERVER.into();
+        to(&mut list.to);
+    }
+    if let Some(editor) = &mut app.whisper_editor {
+        address(&mut editor.list.server);
+        editor.list.name = SERVER.into();
+        to(&mut editor.list.to);
+        to(&mut editor.before);
     }
     let channel = |channel: &mut client::Channel| {
         let tag = channel

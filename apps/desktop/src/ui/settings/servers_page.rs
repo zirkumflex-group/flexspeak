@@ -10,7 +10,8 @@ use rune_kit::{Kit, Select, SelectOption, Switch};
 
 use super::super::theme::{Theme, radius, size, ty};
 use super::super::widgets::{
-    Variant, button, divider, error_text, faint, field, icon_button, select_field,
+    LINE_GAP, LINE_LABEL, Variant, button, divider, error_text, faint, field, icon_button, line,
+    select_field,
 };
 use super::super::{dispatch, home, icons, modals, rail};
 use super::profile_page::identity_note;
@@ -244,28 +245,8 @@ fn identity_list(
 
 const DIALOG: f32 = 460.0;
 const PAD: f32 = 16.0;
-/// Where the fields start: past the longest of their names.
-const LABEL: f32 = 100.0;
-const LABEL_GAP: f32 = 12.0;
 /// How wide the fields are.
-const FIELD: f32 = DIALOG - 2.0 * PAD - LABEL - LABEL_GAP;
-
-/// A field with its name before it.
-fn line(t: &Theme, label: &str, control: El) -> El {
-    row()
-        .w_full()
-        .gap(LABEL_GAP)
-        .items_start()
-        .child(
-            row().w(LABEL).h(size::CONTROL).center_y().child(
-                text(label.to_owned())
-                    .font(ty::BODY)
-                    .color(t.muted)
-                    .truncate(),
-            ),
-        )
-        .child(col().grow(1.0).min_w(0.0).gap(6.0).child(control))
-}
+const FIELD: f32 = DIALOG - 2.0 * PAD - LINE_LABEL - LINE_GAP;
 
 /// The Add or Edit Server dialog, while it is open: over the Settings window, or over whatever
 /// else it was opened from.
@@ -573,7 +554,7 @@ fn auto_connect_line(t: &Theme, k: &Kit, editor: &ServerEditor) -> El {
             row()
                 .w_full()
                 .min_h(size::CONTROL)
-                .gap(LABEL_GAP)
+                .gap(LINE_GAP)
                 .center_y()
                 .child(
                     text(AUTO_CONNECT)
