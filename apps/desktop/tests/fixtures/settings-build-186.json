@@ -1,0 +1,577 @@
+{
+  "servers": [
+    {
+      "address": "first.example",
+      "own_name": "First"
+    },
+    {
+      "address": "second.example"
+    }
+  ],
+  "nickname": "Alex",
+  "playback_volume_percent": 100,
+  "audio_processing": {
+    "noise_suppression": false,
+    "suppression_level": "moderate",
+    "automatic_gain": false,
+    "echo_cancellation": false,
+    "typing_suppression": false
+  },
+  "transmission": {
+    "mode": "continuous",
+    "ptt_release_ms": 150,
+    "voice_threshold_db": -40
+  },
+  "keybinds": {
+    "toggle_mute": "Ctrl+Shift+M",
+    "toggle_deafen": "Ctrl+Shift+D",
+    "push_to_talk": "Ctrl+Shift+Space"
+  },
+  "whisper": {
+    "lists": [
+      {
+        "id": "3f0a",
+        "name": "Raid leads",
+        "server": "first.example",
+        "key": "Ctrl+Shift+F13",
+        "to": {
+          "listed": [
+            {
+              "kind": "client",
+              "uid": "mara",
+              "name": "Mara"
+            },
+            {
+              "kind": "client",
+              "uid": "ines",
+              "name": "Ines"
+            }
+          ]
+        }
+      },
+      {
+        "id": "3f0b",
+        "name": "MARA",
+        "server": "first.example",
+        "to": {
+          "listed": [
+            {
+              "kind": "client",
+              "uid": "mara",
+              "name": "MARA"
+            }
+          ]
+        }
+      },
+      {
+        "id": "3f0c",
+        "name": "New list",
+        "key": "F14",
+        "to": {
+          "listed": []
+        }
+      },
+      {
+        "id": "{0a1b2c3d-0000-4444-8888-0123456789ab}",
+        "name": "New Whisperlist",
+        "key": "F15",
+        "toggle": true,
+        "to": {
+          "listed": [
+            {
+              "kind": "client",
+              "uid": "mara",
+              "name": "Mara | THW"
+            },
+            {
+              "kind": "channel",
+              "path": "[cspacer42]Polizeistreifen - ALTIS/Leitstelle - Altis"
+            },
+            {
+              "kind": "channel",
+              "path": "[cspacer42]Polizeistreifen - ALTIS"
+            },
+            {
+              "kind": "channel",
+              "path": "gone/for good",
+              "subchannels": true
+            }
+          ]
+        }
+      },
+      {
+        "id": "3f0d",
+        "name": "Lobby and below",
+        "key": "Mouse4",
+        "to": {
+          "listed": [
+            {
+              "kind": "channel",
+              "path": "Room of First",
+              "subchannels": true
+            }
+          ]
+        }
+      },
+      {
+        "id": "3f0e",
+        "name": "Officers",
+        "server": "second.example",
+        "key": "Shift+F16",
+        "toggle": true,
+        "to": {
+          "group": {
+            "kind": "server_group",
+            "id": 12,
+            "scope": "everywhere"
+          }
+        }
+      },
+      {
+        "id": "3f0f",
+        "name": "Leads here",
+        "server": "first.example",
+        "to": {
+          "group": {
+            "kind": "channel_group",
+            "id": 5,
+            "scope": "my_channel"
+          }
+        }
+      },
+      {
+        "id": "3f10",
+        "name": "Commanders",
+        "to": {
+          "group": {
+            "kind": "channel_commanders",
+            "id": 0,
+            "scope": "everywhere"
+          }
+        }
+      },
+      {
+        "id": "3f11",
+        "name": "All of us",
+        "to": {
+          "group": {
+            "kind": "everyone",
+            "id": 0,
+            "scope": "whole_family"
+          }
+        }
+      },
+      {
+        "id": "3f12",
+        "name": "From before groups had a server",
+        "to": {
+          "group": {
+            "kind": "server_group",
+            "id": 12,
+            "scope": "subchannels"
+          }
+        }
+      },
+      {
+        "id": "3f13",
+        "name": "Waits for its server",
+        "server": "Clan",
+        "server_uid": "uid of Clan",
+        "to": {
+          "group": {
+            "kind": "server_group",
+            "id": 12,
+            "scope": "everywhere"
+          }
+        }
+      },
+      {
+        "id": "3f14",
+        "name": "No group is known",
+        "to": {
+          "group": {
+            "kind": "server_group",
+            "id": 0,
+            "scope": "everywhere"
+          }
+        }
+      },
+      {
+        "id": "3f15",
+        "name": "More than one whisper names",
+        "to": {
+          "listed": [
+            {
+              "kind": "client",
+              "uid": "uid-1",
+              "name": "Squad 1"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-2",
+              "name": "Squad 2"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-3",
+              "name": "Squad 3"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-4",
+              "name": "Squad 4"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-5",
+              "name": "Squad 5"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-6",
+              "name": "Squad 6"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-7",
+              "name": "Squad 7"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-8",
+              "name": "Squad 8"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-9",
+              "name": "Squad 9"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-10",
+              "name": "Squad 10"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-11",
+              "name": "Squad 11"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-12",
+              "name": "Squad 12"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-13",
+              "name": "Squad 13"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-14",
+              "name": "Squad 14"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-15",
+              "name": "Squad 15"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-16",
+              "name": "Squad 16"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-17",
+              "name": "Squad 17"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-18",
+              "name": "Squad 18"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-19",
+              "name": "Squad 19"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-20",
+              "name": "Squad 20"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-21",
+              "name": "Squad 21"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-22",
+              "name": "Squad 22"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-23",
+              "name": "Squad 23"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-24",
+              "name": "Squad 24"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-25",
+              "name": "Squad 25"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-26",
+              "name": "Squad 26"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-27",
+              "name": "Squad 27"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-28",
+              "name": "Squad 28"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-29",
+              "name": "Squad 29"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-30",
+              "name": "Squad 30"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-31",
+              "name": "Squad 31"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-32",
+              "name": "Squad 32"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-33",
+              "name": "Squad 33"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-34",
+              "name": "Squad 34"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-35",
+              "name": "Squad 35"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-36",
+              "name": "Squad 36"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-37",
+              "name": "Squad 37"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-38",
+              "name": "Squad 38"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-39",
+              "name": "Squad 39"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-40",
+              "name": "Squad 40"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-41",
+              "name": "Squad 41"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-42",
+              "name": "Squad 42"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-43",
+              "name": "Squad 43"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-44",
+              "name": "Squad 44"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-45",
+              "name": "Squad 45"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-46",
+              "name": "Squad 46"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-47",
+              "name": "Squad 47"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-48",
+              "name": "Squad 48"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-49",
+              "name": "Squad 49"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-50",
+              "name": "Squad 50"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-51",
+              "name": "Squad 51"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-52",
+              "name": "Squad 52"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-53",
+              "name": "Squad 53"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-54",
+              "name": "Squad 54"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-55",
+              "name": "Squad 55"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-56",
+              "name": "Squad 56"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-57",
+              "name": "Squad 57"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-58",
+              "name": "Squad 58"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-59",
+              "name": "Squad 59"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-60",
+              "name": "Squad 60"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-61",
+              "name": "Squad 61"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-62",
+              "name": "Squad 62"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-63",
+              "name": "Squad 63"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-64",
+              "name": "Squad 64"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-65",
+              "name": "Squad 65"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-66",
+              "name": "Squad 66"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-67",
+              "name": "Squad 67"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-68",
+              "name": "Squad 68"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-69",
+              "name": "Squad 69"
+            },
+            {
+              "kind": "client",
+              "uid": "uid-70",
+              "name": "Squad 70"
+            }
+          ]
+        }
+      },
+      {
+        "id": "3f16",
+        "name": "A name from TeamSpeak that is longer than the 64 letters there is room to type here",
+        "server": "third.example:9988",
+        "key": "F17",
+        "to": {
+          "listed": [
+            {
+              "kind": "client",
+              "uid": "theo",
+              "name": "Theo"
+            }
+          ]
+        }
+      }
+    ],
+    "reply_key": "Ctrl+Shift+F18",
+    "accept": false,
+    "duck": true
+  }
+}

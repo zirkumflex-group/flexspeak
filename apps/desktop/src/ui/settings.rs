@@ -22,6 +22,7 @@ mod profile_page;
 mod servers_page;
 mod shortcuts_page;
 mod streaming_page;
+mod whisper_editor;
 mod whisper_page;
 
 use std::rc::Rc;
@@ -42,6 +43,7 @@ pub(super) use bookmarks::{import_button, note as servers_note};
 pub use permissions_page::permissions;
 pub use servers_page::IDENTITY_LIST;
 pub(super) use servers_page::{add_button, edit_button, identity_fact, identity_gone};
+pub(crate) use whisper_editor::{ROWS as WHISPER_ROWS, whisper_match};
 
 /// How wide a row's trailing control is. In a small window it leaves more of the row to the words
 /// beside it.
@@ -696,15 +698,16 @@ pub fn window(s: &App, t: &Theme, k: &Kit, notices: Option<El>, layer: &mut Vec<
             .child(panel),
     );
     layer.extend(menus);
-    whisper_page::dialogs(s, t, k, layer);
+    whisper_page::import_dialog(s, t, k, layer);
     contacts::dialog(s, t, k, layer);
 }
 
-/// Add or Edit Server, or TeamSpeak's servers to pick from: over Settings, or over the page they
-/// were asked for on.
-pub fn server_dialogs(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+/// Add or Edit Server, TeamSpeak's servers to pick from, or a whisper list: over Settings, or
+/// over the page they were asked for on.
+pub fn page_dialogs(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     servers_page::dialog(s, t, k, layer);
     bookmarks::dialog(s, t, k, layer);
+    whisper_editor::dialog(s, t, k, layer);
 }
 
 /// Below the default width, the panel keeps a smaller margin and a narrower sidebar.

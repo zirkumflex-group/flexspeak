@@ -10,10 +10,10 @@ use whisper_app::{EDITOR, Msg, numbered_group};
 
 /// On two servers, First on screen. Each has a room with someone in it, and a server group 12
 /// of its own.
-struct Desk {
-    app: App,
-    first: hub::SessionId,
-    second: hub::SessionId,
+pub(super) struct Desk {
+    pub app: App,
+    pub first: hub::SessionId,
+    pub second: hub::SessionId,
     _commands: [mpsc::Receiver<client::Command>; 2],
 }
 
@@ -49,7 +49,7 @@ fn server(
     connected
 }
 
-fn desk() -> Desk {
+pub(super) fn desk() -> Desk {
     let mut app = App::with_devices(audio::Devices::default(), None);
     let (first, of_first) = server(&mut app, "First", "mara");
     let (second, of_second) = server(&mut app, "Second", "theo");
@@ -63,7 +63,7 @@ fn desk() -> Desk {
 }
 
 /// A list for one person, whom Second has.
-fn list(name: &str, server: &str) -> List {
+pub(super) fn list(name: &str, server: &str) -> List {
     let person = Entry::Client {
         uid: "theo".into(),
         name: "Theo".into(),
@@ -76,7 +76,7 @@ fn list(name: &str, server: &str) -> List {
 }
 
 /// A list for a server's group 12.
-fn officers(name: &str, server: &str) -> List {
+pub(super) fn officers(name: &str, server: &str) -> List {
     List {
         to: Whom::Group(Group {
             kind: GroupKind::ServerGroup,
@@ -98,42 +98,56 @@ fn found(list: List, server_uid: &str, server_name: &str) -> Found {
 }
 
 impl Desk {
-    fn tell(&mut self, msg: Msg) -> Task {
+    pub fn tell(&mut self, msg: Msg) -> Task {
         self.app.update(Message::Whisper(msg))
     }
 
-    fn key(&mut self, key: Key, pressed: bool) {
+    pub fn key(&mut self, key: Key, pressed: bool) {
         let action = shortcuts::Action::Whisper(key, pressed);
         let _ = self.app.update(Message::Shortcut(action));
     }
 
-    fn gone(&mut self, server: hub::SessionId) {
+    pub fn gone(&mut self, server: hub::SessionId) {
         let stopped = client::Event::Stopped(None);
         let _ = self.app.update(Message::Backend(server, stopped));
     }
 
     /// The server what you say goes to instead of the channel, and to whom there.
-    fn going(&self) -> Option<(u64, Target)> {
+    pub fn going(&self) -> Option<(u64, Target)> {
         let going = self.app.whisper_shared.going()?;
         Some((going.server, (*going.target).clone()))
     }
 
     /// That it goes on to one of the saved lists, as that is now.
-    fn goes_to(&self, server: hub::SessionId, list: usize) -> bool {
+    pub fn goes_to(&self, server: hub::SessionId, list: usize) -> bool {
         let list = self.app.whisper.lists[list].clone();
         self.going() == Some((server.0, Target::List(list)))
     }
 
-    fn detail(&self) -> String {
+    pub fn detail(&self) -> String {
         self.app.whisper_status().expect("a whisper").detail
     }
 
-    fn edited(&self) -> &List {
+    pub fn edited(&self) -> &List {
         &self.app.whisper_editor.as_ref().expect("the editor").list
     }
 
     fn servers(&self) -> Vec<String> {
         self.app.whisper_servers(self.edited())
+    }
+
+    /// The server whose people, channels and groups the editor offers.
+    pub fn source(&self) -> Option<hub::SessionId> {
+        self.app.whisper_source().map(|server| server.id)
+    }
+}
+
+/// Group 12 as the editor offers it from a server.
+pub(super) fn group_12(server: &str) -> Msg {
+    Msg::Group {
+        server: server.into(),
+        kind: GroupKind::ServerGroup,
+        id: 12,
     }
 }
 
@@ -143,20 +157,19 @@ fn a_whisper_list_is_offered_what_its_own_server_has() {
     assert_eq!(desk.app.active, Some(desk.first), "the other one is shown");
     desk.app.whisper.lists = vec![list("raid", "second.example")];
     desk.tell(Msg::Edit(0));
-    let offer = desk.app.whisper_offer(desk.edited()).expect("you're there");
-    assert_eq!(offer.people, [("theo".to_owned(), "THEO".to_owned())]);
-    assert_eq!(offer.channels, ["Room of Second"]);
+    assert_eq!(desk.source(), Some(desk.second));
 
     // Both servers have a group 12.
-    desk.tell(Msg::GroupKind(Some(GroupKind::ServerGroup)));
-    assert_eq!(numbered_group(desk.edited()), Some(12));
+    desk.tell(Msg::ToGroup(true));
+    assert_eq!(numbered_group(desk.edited()), Some(0), "none is chosen yet");
+    desk.tell(group_12("second.example"));
     assert_eq!(desk.edited().server, "second.example");
     let summary = desk.app.whisper_summary(desk.edited());
     assert!(summary.contains("Officers of Second"), "{summary}");
 
     // Nobody says what a server has that you aren't on.
     desk.tell(Msg::Server("third.example".into()));
-    assert!(desk.app.whisper_offer(desk.edited()).is_none());
+    assert_eq!(desk.source(), None);
 }
 
 /// Its number means another group on every server.
@@ -165,7 +178,8 @@ fn a_whisper_list_for_a_group_is_for_one_server() {
     let mut desk = desk();
     desk.tell(Msg::New);
     assert!(desk.servers().contains(&String::new()), "any server");
-    desk.tell(Msg::GroupKind(Some(GroupKind::ServerGroup)));
+    desk.tell(Msg::ToGroup(true));
+    desk.tell(group_12("first.example"));
     assert_eq!(numbered_group(desk.edited()), Some(12));
     assert_eq!(desk.edited().server, "first.example", "as it's offered");
     assert_eq!(desk.servers(), ["first.example", "second.example"]);
@@ -176,12 +190,9 @@ fn a_whisper_list_for_a_group_is_for_one_server() {
     desk.tell(Msg::Save);
     let error = desk.app.whisper_editor.as_ref().unwrap().error.clone();
     assert_eq!(error.as_deref(), Some("Choose a group."));
-    desk.tell(Msg::GroupId {
-        server: "second.example".into(),
-        id: 12,
-    });
-    // Choosing the kind it has already changes nothing.
-    desk.tell(Msg::GroupKind(Some(GroupKind::ServerGroup)));
+    desk.tell(group_12("second.example"));
+    // Choosing the tab it is on already changes nothing.
+    desk.tell(Msg::ToGroup(true));
     assert_eq!(numbered_group(desk.edited()), Some(12));
     desk.tell(Msg::Save);
     let saved = &desk.app.whisper.lists[0];
@@ -189,8 +200,9 @@ fn a_whisper_list_for_a_group_is_for_one_server() {
 
     // Back at people and channels, it is for any server again.
     desk.tell(Msg::New);
-    desk.tell(Msg::GroupKind(Some(GroupKind::ServerGroup)));
-    desk.tell(Msg::GroupKind(None));
+    desk.tell(Msg::ToGroup(true));
+    desk.tell(group_12("first.example"));
+    desk.tell(Msg::ToGroup(false));
     assert_eq!(desk.edited().server, "");
 
     // One saved without a server goes where it did, until another is chosen.
@@ -270,11 +282,10 @@ fn an_imported_whisper_list_stays_with_its_server() {
     // Once you are on the one that is meant, the list is for its address, also where it is being
     // edited.
     desk.tell(Msg::Edit(2));
-    assert!(desk.app.whisper_offer(&desk.app.whisper.lists[2]).is_none());
+    assert_eq!(desk.source(), None);
     called(&mut desk, "uid of nobody");
-    let edited = desk.app.whisper_editor.as_ref().unwrap();
-    assert_eq!(edited.list, desk.app.whisper.lists[2]);
-    assert!(desk.app.whisper_offer(&edited.list).is_some());
+    assert_eq!(desk.edited(), &desk.app.whisper.lists[2]);
+    assert_eq!(desk.source(), Some(second));
     desk.tell(Msg::Save);
     let placed = &desk.app.whisper.lists[2];
     assert_eq!(
@@ -356,10 +367,14 @@ fn a_whisper_goes_on_while_the_whisper_settings_change() {
     let second = desk.second;
     assert!(desk.goes_to(second, 1));
 
-    let add = |list| Msg::AddTo {
-        list,
+    let mara = Entry::Client {
         uid: "mara".into(),
         name: "Mara".into(),
+    };
+    let add = |list| Msg::Put {
+        list,
+        who: vec![mara.clone()],
+        on: true,
     };
     for msg in [Msg::Duck(true), Msg::Accept(false), add(0)] {
         desk.tell(msg);

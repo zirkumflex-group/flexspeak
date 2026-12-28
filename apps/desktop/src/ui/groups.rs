@@ -2,15 +2,15 @@
 //! two hundred of them, so those they are in stand first, the rest under the headings the server
 //! files them by, and a search finds any of them. A tick applies straight away.
 
-use rune::{El, col, el, icon, row, text};
+use rune::{El, col, row, text};
 use rune_kit::{Dialog, Kit};
 
-use super::theme::{Theme, motion, size, ty};
+use super::theme::{Theme, size, ty};
 use super::widgets::{
     Variant, button, choice_of_words, dialog_body, error_text, faint, field, muted, scroll_group,
-    title_with,
+    tick, title_with,
 };
-use super::{GroupsTab, icons, send, settings};
+use super::{GroupsTab, send, settings};
 use crate::client::{Group, Snapshot};
 use crate::{App, GroupEditDraft, GroupMark, Message, lyl};
 
@@ -99,27 +99,6 @@ pub fn only(state: &Snapshot, draft: &GroupEditDraft) -> Option<u64> {
     exact.next().is_none().then_some(first.id)
 }
 
-/// The box before a group's name, or the ring where only one can be picked.
-fn tick(t: &Theme, mark: GroupMark, one: bool) -> El {
-    const SIDE: f32 = 16.0;
-    let on = mark != GroupMark::Off;
-    let inside = match (mark, one) {
-        (GroupMark::Off, _) => None,
-        (GroupMark::On, true) => Some(el().size(6.0, 6.0).radius(3.0).fill(t.on_accent)),
-        (GroupMark::On, false) => Some(icon(&icons::CHECK, 12.0).color(t.on_accent)),
-        (GroupMark::Mixed, _) => Some(el().size(8.0, 2.0).radius(1.0).fill(t.on_accent)),
-    };
-    el().size(SIDE, SIDE)
-        .shrink_by(0.0)
-        .center()
-        .radius(if one { SIDE / 2.0 } else { 4.0 })
-        .fill(if on { t.accent } else { t.recess })
-        .border(1.0, if on { t.accent } else { t.faint.alpha(0.6) })
-        .motion(motion::PRESS)
-        .a11y_hidden()
-        .children(inside)
-}
-
 fn group_row(s: &App, t: &Theme, draft: &GroupEditDraft, ids: &[u16], group: &Group) -> El {
     let id = group.id;
     let one = draft.tab == GroupsTab::Channel;
@@ -136,6 +115,7 @@ fn group_row(s: &App, t: &Theme, draft: &GroupEditDraft, ids: &[u16], group: &Gr
         GroupMark::of(draft.wanted.get(&id).copied(), s.server_group_mark(ids, id))
     };
     let some = mark == GroupMark::Mixed;
+    let on = (!some).then_some(mark == GroupMark::On);
     let line = row()
         .key(format!("group-{id}"))
         .role(if one { "radio" } else { "checkbox" })
@@ -150,7 +130,7 @@ fn group_row(s: &App, t: &Theme, draft: &GroupEditDraft, ids: &[u16], group: &Gr
         .px(size::CARD_PAD)
         .gap(10.0)
         .center_y()
-        .child(tick(t, mark, one))
+        .child(tick(t, on, one))
         .child(
             text(group.name.clone())
                 .font(ty::BODY)

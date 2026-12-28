@@ -268,6 +268,8 @@ pub enum Task {
     Events(crate::hub::SessionId, mpsc::Receiver<client::Event>),
     /// The system's open dialog, for TeamSpeak whisper lists to import.
     ChooseWhisperLists,
+    /// Brings a row into view in the list that scrolls, both by their keys.
+    ScrollTo(&'static str, String),
 }
 
 impl Task {
@@ -400,6 +402,8 @@ pub struct UiState {
     pub server_name: TextEdit,
     pub server_nickname: TextEdit,
     pub whisper_name: TextEdit,
+    /// The search for people, channels and groups to whisper to.
+    pub whisper_search: TextEdit,
     pub server_address: TextEdit,
     pub server_password: TextEdit,
     /// The password prompt a server's refusal opens.
@@ -423,7 +427,7 @@ pub struct UiState {
     pub channel_about: bool,
     /// The context menu's Move submenu is open.
     pub move_menu: bool,
-    /// The member menu's Whisper submenu is open.
+    /// The Whisper submenu of a person's or channel's menu is open.
     pub whisper_menu: bool,
     /// The member menu's Manage submenu is open.
     pub manage_menu: bool,
@@ -601,6 +605,7 @@ impl Default for UiState {
             server_name: TextEdit::new(""),
             server_nickname: TextEdit::new(""),
             whisper_name: TextEdit::new(""),
+            whisper_search: TextEdit::new(""),
             server_address: TextEdit::new(""),
             server_password: TextEdit::new("").secure(),
             prompt_password: TextEdit::new("").secure(),
@@ -789,11 +794,13 @@ impl App {
         mirror(&mut self.ui.server_nickname, &editor.nickname);
         mirror(&mut self.ui.server_address, &editor.address);
         mirror(&mut self.ui.server_password, &editor.password);
-        let whisper_name = self
-            .whisper_editor
-            .as_ref()
-            .map_or(String::new(), |editor| editor.list.name.clone());
-        mirror(&mut self.ui.whisper_name, &whisper_name);
+        let whisper = self.whisper_editor.as_ref();
+        let typed = |editor: &'_ crate::whisper_app::Editor| {
+            (editor.list.name.clone(), editor.query.clone())
+        };
+        let (name, query) = whisper.map(typed).unwrap_or_default();
+        mirror(&mut self.ui.whisper_name, &name);
+        mirror(&mut self.ui.whisper_search, &query);
         let prompt = self
             .server_password_prompts
             .front()
@@ -843,6 +850,7 @@ impl UiState {
     pub fn close_channel_menu(&mut self) {
         self.channel_menu = None;
         self.channel_about = false;
+        self.whisper_menu = false;
     }
 
     /// Closes what is about somebody or a channel that is no longer in the tree. Left open, it
@@ -1059,6 +1067,7 @@ fn execute(s: &mut App, tx: &mut Tx, task: Task) {
             });
         }
         Task::Copy(text) => tx.copy(text),
+        Task::ScrollTo(list, row) => tx.scroll_into_view_in(list, row),
         Task::PickFiles => {
             let options = rune::FileDialogOptions {
                 title: "Add Files".into(),
@@ -1534,9 +1543,9 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         dispatch(s, tx, Message::InterfaceSize(size));
         return true;
     }
-    // Every other key means something to what is under the dialog for a server, which takes its
-    // own.
-    if s.server_editor.is_some() && s.settings_page.is_none() {
+    // Every other key means something to what is under the dialog for a server or a whisper list,
+    // which takes its own.
+    if (s.server_editor.is_some() || s.whisper_editor.is_some()) && s.settings_page.is_none() {
         return false;
     }
     // Ctrl and a number shows the server on that place of the rail, in full screen too.
@@ -1822,7 +1831,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     } else {
         layer.extend(notices);
     }
-    settings::server_dialogs(s, &t, k, &mut layer);
+    settings::page_dialogs(s, &t, k, &mut layer);
     // Over everything but a dialog, which may be about closing: a picture from chat, full size.
     layer.extend(file_card::viewer(s, &t, k, reduced));
     modals::build(s, &t, k, &mut layer);

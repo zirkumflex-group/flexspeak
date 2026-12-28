@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 /// with more, so that nobody at all hears it; 6.0.0-beta14 takes more.
 pub const MOST_TARGETS: usize = 64;
 
+/// How many letters a list's name can have as it is typed here.
+pub const LONGEST_NAME: usize = 64;
+
 /// Settings > Whisper.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -106,35 +109,41 @@ impl List {
         self.server.is_empty() || known && self.server.trim().eq_ignore_ascii_case(address.trim())
     }
 
-    /// What the list whispers to, in a few words: "Mara, Theo and 1 channel".
+    /// What the list whispers to, in a few words.
     pub fn summary(&self) -> String {
         match &self.to {
             Whom::Listed(entries) if entries.is_empty() => "Nobody yet".into(),
-            Whom::Listed(entries) => {
-                let names: Vec<&str> = entries
-                    .iter()
-                    .filter_map(|entry| match entry {
-                        Entry::Client { name, .. } => Some(name.as_str()),
-                        Entry::Channel { .. } => None,
-                    })
-                    .collect();
-                let channels = entries.len() - names.len();
-                let mut parts = Vec::new();
-                match names.len() {
-                    0 => {}
-                    1..=3 => parts.push(names.join(", ")),
-                    n => parts.push(format!("{n} people")),
-                }
-                match channels {
-                    0 => {}
-                    1 => parts.push("1 channel".into()),
-                    n => parts.push(format!("{n} channels")),
-                }
-                parts.join(" and ")
-            }
+            Whom::Listed(entries) => called(entries),
             Whom::Group(group) => group.title(),
         }
     }
+}
+
+/// People and channels in a few words, short enough to be a list's name: "Mara", "Mara and
+/// Theo", "Mara, Theo and 3 more". Empty for nobody.
+pub fn called(entries: &[Entry]) -> String {
+    let named = |count: usize| {
+        let names: Vec<String> = entries[..count].iter().map(Entry::name).collect();
+        match (names.as_slice(), entries.len() - count) {
+            ([rest @ .., last], 0) if !rest.is_empty() => {
+                format!("{} and {last}", rest.join(", "))
+            }
+            (names, 0) => names.concat(),
+            (names, more) => format!("{} and {more} more", names.join(", ")),
+        }
+    };
+    let most = match entries.len() {
+        0 => return String::new(),
+        few @ 1..=3 => few,
+        _ => 2,
+    };
+    let fits = |name: &String| name.chars().count() <= LONGEST_NAME;
+    let shorter = || named(1).chars().take(LONGEST_NAME).collect();
+    (1..=most)
+        .rev()
+        .map(named)
+        .find(fits)
+        .unwrap_or_else(shorter)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -144,13 +153,24 @@ pub enum Whom {
     Group(Group),
 }
 
+impl Whom {
+    /// The people and channels; none for a group.
+    pub fn entries(&self) -> &[Entry] {
+        match self {
+            Self::Listed(entries) => entries,
+            Self::Group(_) => &[],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Entry {
     /// `uid` is the identity as the app keys it (`client::uid_key`); `name` was their name
     /// when added, shown while they are away.
     Client { uid: String, name: String },
-    /// The channel's names from the top, separated by `/`.
+    /// The channel's names from the top, separated by `/`. One in a name is written `\/`, though
+    /// lists from before have it as it is.
     Channel {
         path: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -159,29 +179,61 @@ pub enum Entry {
 }
 
 impl Entry {
-    pub fn title(&self) -> &str {
+    /// What people call it: their name, or the channel's own without where it is.
+    pub fn name(&self) -> String {
         match self {
-            Self::Client { name, .. } => name,
-            Self::Channel { path, .. } => path.rsplit('/').next().unwrap_or(path),
+            Self::Client { name, .. } => name.trim().to_owned(),
+            Self::Channel { path, .. } => {
+                let names = names(path);
+                names.last().map(|name| readable(name)).unwrap_or_default()
+            }
+        }
+    }
+
+    /// The name of what a channel is in, unless that is the server itself.
+    pub fn inside(&self) -> Option<String> {
+        let Self::Channel { path, .. } = self else {
+            return None;
+        };
+        let names = names(path);
+        names.iter().rev().nth(1).map(|name| readable(name))
+    }
+
+    /// Whether both are the same person or channel, whatever else is kept of them.
+    pub fn same(&self, other: &Self) -> bool {
+        let plain = |path: &str| path.replace(SLASH, "/");
+        match (self, other) {
+            (Self::Client { uid: a, .. }, Self::Client { uid: b, .. }) => a == b,
+            (Self::Channel { path: a, .. }, Self::Channel { path: b, .. }) => {
+                a == b || a.contains(SLASH) != b.contains(SLASH) && plain(a) == plain(b)
+            }
+            _ => false,
         }
     }
 }
 
-/// A channel path as people read it: `›` between names, and a spacer by its text alone
-/// (`[cspacer42]Police` reads `Police`).
-pub fn readable_path(path: &str) -> String {
-    path.split('/')
-        .map(|name| {
-            name.strip_prefix('[')
-                .and_then(|rest| rest.split_once(']'))
-                .filter(|(tag, text)| {
-                    tag.to_ascii_lowercase().contains("spacer") && !text.trim().is_empty()
-                })
-                .map_or(name, |(_, text)| text)
-                .trim()
+/// How a channel's path has a `/` that is part of a name.
+const SLASH: &str = "\\/";
+
+/// The names in a channel's path, from the top.
+fn names(path: &str) -> Vec<String> {
+    // Nobody can type this one in a name.
+    let path = path.replace(SLASH, "\0");
+    let names = path.split('/');
+    names.map(|name| name.replace('\0', "/")).collect()
+}
+
+/// A channel's name as people read it: a spacer by its text alone (`[cspacer42]Police` reads
+/// `Police`).
+fn readable(name: &str) -> String {
+    name.strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .filter(|(tag, text)| {
+            tag.to_ascii_lowercase().contains("spacer") && !text.trim().is_empty()
         })
-        .collect::<Vec<_>>()
-        .join(" › ")
+        .map_or(name, |(_, text)| text)
+        .trim()
+        .to_owned()
 }
 
 /// A whisper to a group of people, as the server works it out.
@@ -373,7 +425,7 @@ impl Resolved {
     }
 }
 
-/// A channel's names from the top, separated by `/`.
+/// The path a list keeps a channel by.
 pub fn channel_path(channels: &[ChannelNode], id: u64) -> Option<String> {
     let mut names = Vec::new();
     let mut at = id;
@@ -384,7 +436,7 @@ pub fn channel_path(channels: &[ChannelNode], id: u64) -> Option<String> {
             return Some(names.join("/"));
         }
         let channel = channels.iter().find(|channel| channel.id == at)?;
-        names.push(channel.name.as_str());
+        names.push(channel.name.replace('/', SLASH));
         at = channel.parent;
     }
     None
@@ -392,24 +444,32 @@ pub fn channel_path(channels: &[ChannelNode], id: u64) -> Option<String> {
 
 /// The channel at `path`. Names are compared as written; if none matches, ignoring case.
 pub fn find_channel(channels: &[ChannelNode], path: &str) -> Option<u64> {
-    let find = |exact: bool| {
-        let mut parent = 0;
-        for name in path.split('/') {
-            parent = channels
-                .iter()
-                .find(|channel| {
-                    channel.parent == parent
-                        && if exact {
-                            channel.name == name
-                        } else {
-                            channel.name.trim().eq_ignore_ascii_case(name.trim())
-                        }
-                })?
-                .id;
+    let exact = |a: &str, b: &str| a == b;
+    let alike = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+    find_below(channels, 0, path, exact).or_else(|| find_below(channels, 0, path, alike))
+}
+
+/// The channel at the end of `path`, which starts in `parent`. Lists from before don't tell the
+/// `/` in a name from the one after it, so what comes before each of them may be a name.
+fn find_below(
+    channels: &[ChannelNode],
+    parent: u64,
+    path: &str,
+    same: fn(&str, &str) -> bool,
+) -> Option<u64> {
+    /// More letters than a channel's name can have.
+    const LONGEST: usize = 512;
+    let ends = path.match_indices('/').map(|(at, _)| at);
+    let mut ends = (ends.chain([path.len()])).take_while(|end| *end <= LONGEST);
+    ends.find_map(|end| {
+        let name = path[..end].replace(SLASH, "/");
+        let mut below = channels.iter().filter(|channel| channel.parent == parent);
+        let channel = below.find(|channel| same(&channel.name, &name))?;
+        match path.get(end + 1..) {
+            Some(rest) => find_below(channels, channel.id, rest, same),
+            None => Some(channel.id),
         }
-        (parent != 0).then_some(parent)
-    };
-    find(true).or_else(|| find(false))
+    })
 }
 
 fn descendants(channels: &[ChannelNode], id: u64, out: &mut Vec<u64>) {
@@ -683,12 +743,15 @@ pub fn new_id(taken: &[List]) -> String {
 mod tests {
     use super::*;
 
-    fn tree() -> Vec<ChannelNode> {
-        let node = |id, parent, name: &str| ChannelNode {
+    fn node(id: u64, parent: u64, name: &str) -> ChannelNode {
+        ChannelNode {
             id,
             parent,
             name: name.into(),
-        };
+        }
+    }
+
+    fn tree() -> Vec<ChannelNode> {
         vec![
             node(1, 0, "Lobby"),
             node(2, 0, "[cspacer42]Polizeistreifen - ALTIS"),
@@ -732,11 +795,54 @@ mod tests {
         assert_eq!(find_channel(&channels, "lobby"), Some(1));
         assert_eq!(find_channel(&channels, "Leitstelle - Altis"), None);
         assert_eq!(find_channel(&channels, "Lobby/Missing"), None);
+        let read = |path: &str| {
+            let entry = Entry::Channel {
+                path: path.into(),
+                subchannels: false,
+            };
+            (entry.inside().unwrap_or_default(), entry.name())
+        };
+        let of = |inside: &str, name: &str| (inside.to_owned(), name.to_owned());
         assert_eq!(
-            readable_path("[cspacer42]Polizeistreifen - ALTIS/Leitstelle - Altis"),
-            "Polizeistreifen - ALTIS › Leitstelle - Altis"
+            read("[cspacer42]Polizeistreifen - ALTIS/Leitstelle - Altis"),
+            of("Polizeistreifen - ALTIS", "Leitstelle - Altis")
         );
-        assert_eq!(readable_path("[spacer0]/A"), "[spacer0] › A");
+        assert_eq!(read("[spacer0]/A"), of("[spacer0]", "A"));
+        assert_eq!(read("Talk 1\\/2/Gate"), of("Talk 1/2", "Gate"));
+        assert_eq!(read("Talk 1\\/2"), of("", "Talk 1/2"));
+    }
+
+    /// Lists from before kept such a name as it is, and never found it.
+    #[test]
+    fn a_channel_with_a_slash_in_its_name_is_found() {
+        let mut channels = tree();
+        channels.extend([
+            node(7, 2, "957 Golf (Staatsbankchannel/Asservatenk.)"),
+            node(8, 7, "Gate 1/2"),
+            node(9, 0, "957 Golf (Staatsbankchannel"),
+        ]);
+        for id in 1..=9 {
+            let path = channel_path(&channels, id).unwrap();
+            assert_eq!(find_channel(&channels, &path), Some(id), "{path}");
+        }
+        let from_before =
+            "[cspacer42]Polizeistreifen - ALTIS/957 Golf (Staatsbankchannel/Asservatenk.)";
+        assert_eq!(find_channel(&channels, from_before), Some(7));
+        let entry = |path: &str| Entry::Channel {
+            path: path.into(),
+            subchannels: false,
+        };
+        let now = channel_path(&channels, 7).unwrap();
+        assert!(entry(from_before).same(&entry(&now)), "it is ticked");
+        assert!(!entry(&now).same(&entry("957 Golf")));
+        let deeper = format!("{from_before}/gate 1/2");
+        assert_eq!(find_channel(&channels, &deeper), Some(8));
+        assert_eq!(
+            find_channel(&channels, &format!("{from_before}/Gate 1")),
+            None
+        );
+        assert_eq!(find_channel(&channels, "Lobby/"), None);
+        assert_eq!(find_channel(&channels, ""), None);
     }
 
     #[test]
@@ -985,27 +1091,32 @@ mod tests {
     }
 
     #[test]
-    fn summaries_name_a_few_people_and_count_the_rest() {
+    fn a_few_people_and_channels_are_named_and_the_rest_counted() {
         let client = |name: &str| Entry::Client {
             uid: name.into(),
             name: name.into(),
         };
-        let channel = Entry::Channel {
-            path: "A".into(),
+        let channel = |path: &str| Entry::Channel {
+            path: path.into(),
             subchannels: false,
         };
         assert_eq!(listed(vec![]).summary(), "Nobody yet");
+        assert_eq!(called(&[]), "");
+        assert_eq!(called(&[client(" Mara ")]), "Mara");
+        assert_eq!(called(&[client("Mara"), client("Theo")]), "Mara and Theo");
+        let leads = channel("[cspacer42]Police - ALTIS/Dispatch");
         assert_eq!(
-            listed(vec![client("Mara"), client("Theo"), channel.clone()]).summary(),
-            "Mara, Theo and 1 channel"
+            called(&[client("Mara"), leads.clone(), channel("[cspacer1]Red Clan")]),
+            "Mara, Dispatch and Red Clan"
         );
-        assert_eq!(
-            listed(vec![client("A"), client("B"), client("C"), client("D")]).summary(),
-            "4 people"
-        );
-        assert_eq!(
-            listed(vec![channel.clone(), channel]).summary(),
-            "2 channels"
-        );
+        let many = [client("A"), client("B"), client("C"), leads, client("D")];
+        assert_eq!(called(&many), "A, B and 3 more");
+        // As a list's name it fits where names are typed, whatever they are called.
+        let long = |letter: &str| client(&letter.repeat(30));
+        let three = [long("a"), long("b"), long("c")];
+        let first = "a".repeat(30);
+        assert_eq!(called(&three[..2]), format!("{first} and 1 more"));
+        assert_eq!(called(&three), format!("{first} and 2 more"));
+        assert_eq!(called(&[client(&"x".repeat(90))]).len(), LONGEST_NAME);
     }
 }

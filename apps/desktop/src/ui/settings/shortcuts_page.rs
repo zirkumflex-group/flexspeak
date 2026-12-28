@@ -5,10 +5,14 @@ use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
 
 use super::super::theme::{Theme, radius, size, ty};
-use super::super::widgets::{Variant, button, error_text, faint, form_row, form_row_with};
-use super::super::{alt_gr, dispatch};
+use super::super::widgets::{
+    Variant, button, error_text, faint, form_row, form_row_with, icon_button,
+};
+use super::super::{alt_gr, dispatch, icons, send};
 use super::{Row, Section, control_width, item, switch, trailing};
-use crate::{App, Message, keyboard, shortcuts, transmission};
+use crate::whisper::Key as WhisperKey;
+use crate::whisper_app::EDITOR;
+use crate::{App, KeyCapture, Message, keyboard, shortcuts, transmission};
 
 pub(super) fn section(s: &App, t: &Theme, k: &Kit) -> Section {
     let section = Section::boxed(
@@ -73,10 +77,15 @@ pub(super) fn shortcut_row(
         } else {
             detail.map(|detail| faint(t, detail))
         };
+        // Pressing it is what its button does.
         let shown = key_well(t, current)
             .key("shortcut-value")
             .grow(1.0)
-            .min_w(0.0);
+            .min_w(0.0)
+            .cursor(rune::Cursor::Pointer)
+            .hover(t.wash(0.05))
+            .press(t.wash(0.09))
+            .on_press(send(Message::RecordShortcut(binding)));
         let change = button(
             t,
             &format!("change-{binding:?}"),
@@ -106,39 +115,7 @@ pub(super) fn shortcut_row(
         true => "Press a key or mouse button…",
         false => "Press a shortcut…",
     };
-    // Without the focus nothing says when a held one is let go.
-    let held = capture
-        .held
-        .shown()
-        .filter(|_| s.ui.key_capture.focused)
-        .unwrap_or_else(|| waiting.to_owned());
-    let recorder = TextInput::new(&s.ui.key_capture)
-        .placeholder(held)
-        .label(format!("Press the new shortcut for {label}"))
-        .width(None)
-        .height(size::CONTROL)
-        .on_edit(|s: &mut App| &mut s.ui.key_capture)
-        // Taking Return here keeps it from pressing the window's default button.
-        .on_submit(|_: &mut App, _: &mut Tx| {})
-        .on_physical_input(|s: &mut App, input: &rune::PhysicalInput, tx: &mut Tx| {
-            let alt_gr = alt_gr(tx);
-            let recorded = shortcuts::record_physical(input, alt_gr);
-            if recorded.is_some() {
-                keyboard::forget_accent();
-            }
-            let held = || s.key_capture.as_mut()?.follow(input, alt_gr);
-            let Some(recorded) = recorded.or_else(held) else {
-                return false;
-            };
-            dispatch(s, tx, Message::Recorded(recorded));
-            true
-        })
-        .on_key(|s: &mut App, key: &rune::KeyEvent, tx: &mut Tx| {
-            let recorded = shortcuts::record(key, tx.physical_key(), alt_gr(tx));
-            dispatch(s, tx, Message::Recorded(recorded));
-            true
-        })
-        .build(k);
+    let recorder = recorder(s, capture, label, waiting).build(k);
     let mut control = col().w_full().gap(4.0).child(
         row()
             .w_full()
@@ -168,8 +145,112 @@ pub(super) fn shortcut_row(
     )
 }
 
+/// The field that takes the new shortcut for `label`, as it says while it waits.
+fn recorder(s: &App, capture: &KeyCapture, label: &str, waiting: &str) -> TextInput {
+    // Without the focus nothing says when a held one is let go.
+    let held = capture
+        .held
+        .shown()
+        .filter(|_| s.ui.key_capture.focused)
+        .unwrap_or_else(|| waiting.to_owned());
+    TextInput::new(&s.ui.key_capture)
+        .placeholder(held)
+        .label(format!("Press the new shortcut for {label}"))
+        .width(None)
+        .height(size::CONTROL)
+        .on_edit(|s: &mut App| &mut s.ui.key_capture)
+        // Taking Return here keeps it from pressing the window's default button.
+        .on_submit(|_: &mut App, _: &mut Tx| {})
+        .on_physical_input(|s: &mut App, input: &rune::PhysicalInput, tx: &mut Tx| {
+            let alt_gr = alt_gr(tx);
+            let recorded = shortcuts::record_physical(input, alt_gr);
+            if recorded.is_some() {
+                keyboard::forget_accent();
+            }
+            let held = || s.key_capture.as_mut()?.follow(input, alt_gr);
+            let Some(recorded) = recorded.or_else(held) else {
+                return false;
+            };
+            dispatch(s, tx, Message::Recorded(recorded));
+            true
+        })
+        .on_key(|s: &mut App, key: &rune::KeyEvent, tx: &mut Tx| {
+            // A dialog that asks for one by itself is still answered with Return.
+            let asked = s.key_capture.as_ref().is_some_and(|capture| {
+                capture.binding == shortcuts::Binding::Whisper(WhisperKey::List(EDITOR))
+            });
+            if asked && key.key == rune::Key::Enter && key.mods == rune::Mods::default() {
+                dispatch(s, tx, Message::Whisper(crate::whisper_app::Msg::Save));
+                return true;
+            }
+            let recorded = shortcuts::record(key, tx.physical_key(), alt_gr(tx));
+            dispatch(s, tx, Message::Recorded(recorded));
+            true
+        })
+}
+
+/// A shortcut that is pressed to set or change it. Then it is the field that takes the new one,
+/// with the way out at its end. `wide`, it has room to say what else than a key it takes.
+pub(super) fn shortcut_field(
+    s: &App,
+    t: &Theme,
+    k: &Kit,
+    binding: shortcuts::Binding,
+    label: &str,
+    wide: bool,
+) -> El {
+    let key = format!("change-{binding:?}");
+    if let Some(capture) = s.key_capture.as_ref().filter(|c| c.binding == binding) {
+        let cancel = icon_button(
+            t,
+            "cancel-recording",
+            &icons::X,
+            "Cancel",
+            Variant::Ghost,
+            Some(Message::CancelRecording),
+        );
+        let waiting = if wide && cfg!(windows) {
+            "Press a key or mouse button…"
+        } else {
+            "Press a key…"
+        };
+        // The keys stay here afterwards. A dialog would give them to its Close button, where
+        // Space throws away what was done in it.
+        return row().w_full().focus_return(key).child(
+            recorder(s, capture, label, waiting)
+                .autofocus()
+                .trailing(cancel)
+                .build(k),
+        );
+    }
+    let record = Message::RecordShortcut(binding);
+    let current = s.whisper_key(binding);
+    let current = current.trim();
+    if current.is_empty() {
+        let set = "Set Shortcut";
+        return button(t, &key, set, None, Variant::Secondary, Some(record))
+            .w_full()
+            .label(format!("Set the shortcut for {label}"));
+    }
+    key_well(t, current)
+        .key(key)
+        .w_full()
+        .role("button")
+        .label(format!(
+            "Shortcut for {label}: {}",
+            keyboard::in_words(current)
+        ))
+        .help("Change the shortcut")
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.wash(0.05))
+        .press(t.wash(0.09))
+        .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
+        .on_press(send(record))
+}
+
 /// A shortcut as the rows show it, set or not.
-pub(super) fn key_well(t: &Theme, shortcut: &str) -> El {
+fn key_well(t: &Theme, shortcut: &str) -> El {
     let shortcut = shortcut.trim();
     let (words, ink) = if shortcut.is_empty() {
         ("Not set".to_owned(), t.faint)

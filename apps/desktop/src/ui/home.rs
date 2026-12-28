@@ -17,7 +17,7 @@ use super::{
 };
 use crate::extras::Extra;
 use crate::whisper_app::Msg;
-use crate::{App, Message, Tab, client, usage};
+use crate::{App, Message, Tab, client, usage, whisper_app};
 
 pub fn normal(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
     // Full screen, the streams are all there is: no title bar and no sidebar.
@@ -2316,7 +2316,7 @@ fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .lead(menus::glyph(t, &icons::CONNECT))
         .disabled(current || !s.server().can_request_join_channel(s.loopback, channel))
         .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-            s.ui.channel_menu = None;
+            s.ui.close_channel_menu();
             dispatch(s, tx, Message::Join(id));
         });
     if current {
@@ -2327,7 +2327,7 @@ fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let mut menu = menus::at_pointer(s, "channel-menu", point, layer)
         .label(title.clone())
         .min_width(200.0)
-        .on_close(|s: &mut App| s.ui.channel_menu = None)
+        .on_close(|s: &mut App| s.ui.close_channel_menu())
         .custom(menus::heading(t, "channel-menu-title", title))
         .separator()
         .item(join)
@@ -2344,23 +2344,23 @@ fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 ))
                 .disabled(!foldable)
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                    s.ui.channel_menu = None;
+                    s.ui.close_channel_menu();
                     dispatch(s, tx, Message::ToggleChannel(id));
                 }),
         );
-    // Your own channel hears you anyway.
-    if !current && s.extra_on(Extra::Whisper) {
-        menu = menu.item(
-            MenuItem::new("Whisper to Channel")
-                .key("channel-whisper")
-                .lead(menus::glyph(t, &icons::EAR))
-                .help("Only the people in it hear you, until you stop")
-                .disabled(!s.live())
-                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                    s.ui.channel_menu = None;
-                    dispatch(s, tx, Message::Whisper(Msg::ToChannel(id)));
-                }),
-        );
+    if s.extra_on(Extra::Whisper) {
+        let who = whisper_app::channel_entry(&whisper_app::channel_nodes(channels), id);
+        let who = who.into_iter().collect();
+        let heard = current.then_some("Your own channel hears you anyway");
+        let key = "channel-whisper";
+        menu = menu.item(members::whisper_item(
+            s,
+            t,
+            key,
+            who,
+            Msg::ToChannel(id),
+            heard,
+        ));
     }
     // Streams are announced by themselves; this is for the rare one that went unnoticed.
     if current {
@@ -2369,7 +2369,7 @@ fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 .key("channel-streams")
                 .lead(menus::glyph(t, &icons::REFRESH))
                 .on_select_tx(|s: &mut App, tx: &mut Tx| {
-                    s.ui.channel_menu = None;
+                    s.ui.close_channel_menu();
                     dispatch(s, tx, Message::RefreshStreams);
                 }),
         );
@@ -2391,7 +2391,7 @@ fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 .checked(default)
                 .disabled(!s.server_saved())
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                    s.ui.channel_menu = None;
+                    s.ui.close_channel_menu();
                     dispatch(s, tx, Message::DefaultChannel((!default).then_some(id)));
                 }),
         );

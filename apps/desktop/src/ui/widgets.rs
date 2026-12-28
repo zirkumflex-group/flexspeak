@@ -477,6 +477,50 @@ pub fn form_row_with(t: &Theme, label: impl Into<String>, detail: Option<El>, co
         .child(control)
 }
 
+/// Where the fields of a dialog start: past the longest of the names before them.
+pub const LINE_LABEL: f32 = 100.0;
+pub const LINE_GAP: f32 = 12.0;
+
+/// A field of a dialog with its name before it.
+pub fn line(t: &Theme, label: &str, control: El) -> El {
+    row()
+        .w_full()
+        .shrink_by(0.0)
+        .gap(LINE_GAP)
+        .items_start()
+        .child(
+            row().w(LINE_LABEL).h(size::CONTROL).center_y().child(
+                text(label.to_owned())
+                    .font(ty::BODY)
+                    .color(t.muted)
+                    .truncate(),
+            ),
+        )
+        .child(col().grow(1.0).min_w(0.0).gap(6.0).child(control))
+}
+
+/// The box before a row that can be ticked, or the ring where only one of them can be picked.
+pub fn tick(t: &Theme, on: Option<bool>, one: bool) -> El {
+    const SIDE: f32 = 16.0;
+    let filled = on != Some(false);
+    let inside = match (on, one) {
+        (Some(false), _) => None,
+        (Some(true), true) => Some(el().size(6.0, 6.0).radius(3.0).fill(t.on_accent)),
+        (Some(true), false) => Some(icon(&icons::CHECK, 12.0).color(t.on_accent)),
+        // Some of what it stands for is, and some isn't.
+        (None, _) => Some(el().size(8.0, 2.0).radius(1.0).fill(t.on_accent)),
+    };
+    el().size(SIDE, SIDE)
+        .shrink_by(0.0)
+        .center()
+        .radius(if one { SIDE / 2.0 } else { 4.0 })
+        .fill(if filled { t.accent } else { t.recess })
+        .border(1.0, if filled { t.accent } else { t.faint.alpha(0.6) })
+        .motion(motion::PRESS)
+        .a11y_hidden()
+        .children(inside)
+}
+
 /// A recessed well: charts, readings and code-like details sit in one.
 pub fn well(t: &Theme) -> El {
     col()

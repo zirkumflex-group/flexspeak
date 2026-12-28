@@ -1,21 +1,21 @@
-//! Settings > Whisper: the lists and their keys, the reply key, and the dialogs that edit a list
-//! and import TeamSpeak's. What happens to whispers to you is on Settings > Audio, under
-//! Advanced.
+//! Settings > Whisper: the lists and their keys, the reply key, and the dialog that imports
+//! TeamSpeak's. A list itself is edited in `whisper_editor`. What happens to whispers to you is
+//! on Settings > Audio, under Advanced.
 
 use rune::{Color, El, Icon, col, el, icon, row, text};
 use rune_kit::{Checkbox, Kit};
 
 use super::super::theme::{Theme, radius, size, ty};
 use super::super::widgets::{
-    Variant, button, dialog_body, error_text, faint, field, form_row, group_note, icon_button,
-    muted, picker, scroll_group,
+    Variant, button, dialog_body, error_text, faint, form_row, group_note, icon_button, muted,
+    scroll_group,
 };
-use super::super::{dispatch, icons, take_buttons};
-use super::shortcuts_page::{key_well, shortcut_row};
+use super::super::{dispatch, icons};
+use super::shortcuts_page::{shortcut_field, shortcut_row};
 use super::{Action, Row, Section, found_at, item, switch_to, title_key};
-use crate::whisper::{Entry, GroupKind, Key, List, MOST_TARGETS, Scope, Whom, readable_path};
-use crate::whisper_app::{Candidate, EDITOR, Msg, Offer, numbered_group};
-use crate::{App, Message, ServerSession, keyboard, shortcuts};
+use crate::whisper::{Entry, Key, List, Whom};
+use crate::whisper_app::{Candidate, Msg, numbered_group};
+use crate::{App, Message, keyboard, shortcuts};
 
 fn send(msg: Msg) -> Message {
     Message::Whisper(msg)
@@ -46,30 +46,53 @@ pub(in crate::ui) fn tile(t: &Theme, glyph: &'static Icon, side: f32) -> El {
         .a11y_hidden()
 }
 
+/// How wide a list's shortcut is in its row.
+const KEY: f32 = 150.0;
+
 /// A word beside a list's name in the accent colour.
 fn badge(t: &Theme, label: &str) -> El {
     text(label.to_owned()).font(ty::CAPTION).color(t.accent)
 }
 
-/// Whom a list whispers to, and on which server.
-fn reach(s: &App, list: &List) -> String {
-    let whom = s.whisper_summary(list);
-    // Without a group it isn't for any server either.
-    if numbered_group(list) == Some(0) {
-        return whom;
+/// Whom a list whispers to, but for what its name says already, and on which server if it is for
+/// one of several.
+fn reach(s: &App, list: &List) -> Option<String> {
+    let mut parts = Vec::new();
+    let named = s.whisper_unnamed(list);
+    match &list.to {
+        Whom::Group(group) if named && !group.unchosen() => {
+            parts.push(group.kind.title().to_owned());
+        }
+        Whom::Listed(entries) if named && !entries.is_empty() => {}
+        _ => parts.push(s.whisper_summary(list)),
     }
-    format!("{whom} · {}", s.whisper_server_name(&list.server))
+    // Without a group it isn't for any server either.
+    let placed = !list.server.trim().is_empty() && numbered_group(list) != Some(0);
+    if placed && s.whisper_servers_differ(list) {
+        parts.push(s.whisper_server_name(&list.server));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-fn list_row(s: &App, t: &Theme, index: usize, list: &List) -> Row {
-    let detail = reach(s, list);
-    let taken = s
-        .shortcut_taken(shortcuts::Binding::Whisper(Key::List(index)))
+fn list_row(s: &App, t: &Theme, k: &Kit, index: usize, list: &List) -> Row {
+    let binding = shortcuts::Binding::Whisper(Key::List(index));
+    let recording = s.key_capture.as_ref().filter(|c| c.binding == binding);
+    let detail = match recording {
+        // The row is too short to say it beside the field.
+        Some(capture) => Some(match &capture.error {
+            Some(error) => error_text(t, error.clone()),
+            None => faint(t, "Esc cancels · Backspace clears"),
+        }),
+        None => {
+            reach(s, list).map(|reach| text(reach).font(ty::CAPTION).color(t.faint).truncate_fade())
+        }
+    };
+    let taken = (recording.is_none() && s.shortcut_taken(binding))
         .then(|| faint(t, "In use by another app").color(t.fair).px(2.0));
     let shortcut = col()
-        .w(150.0)
+        .w(KEY)
         .gap(2.0)
-        .child(key_well(t, &list.key))
+        .child(shortcut_field(s, t, k, binding, &list.name, false))
         .children(taken);
     let e = row()
         .key(format!("whisper-list-{index}"))
@@ -98,12 +121,7 @@ fn list_row(s: &App, t: &Theme, index: usize, list: &List) -> Row {
                         )
                         .children(list.toggle.then(|| badge(t, "Toggle"))),
                 )
-                .child(
-                    text(detail)
-                        .font(ty::CAPTION)
-                        .color(t.faint)
-                        .truncate_fade(),
-                ),
+                .children(detail),
         )
         .children(shortcuts::supported().then_some(shortcut))
         .child(icon_button(
@@ -138,7 +156,7 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
         .lists
         .iter()
         .enumerate()
-        .map(|(index, list)| list_row(s, t, index, list))
+        .map(|(index, list)| list_row(s, t, k, index, list))
         .collect();
     if rows.is_empty() {
         rows.push(item(
@@ -157,10 +175,7 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
                         .grow(1.0)
                         .gap(2.0)
                         .child(text("No whisper lists yet").font(ty::BODY).color(t.text))
-                        .child(faint(
-                            t,
-                            "Talk to chosen people and channels, wherever they are.",
-                        )),
+                        .child(faint(t, "Talk to chosen people, wherever they are.")),
                 )
                 .child(
                     button(
@@ -176,7 +191,7 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
                 .child(button(
                     t,
                     "new-whisper-first",
-                    "New List",
+                    "New List…",
                     None,
                     Variant::Primary,
                     Some(send(Msg::New)),
@@ -194,9 +209,9 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
     .note(group_note(
         t,
         if shortcuts::supported() {
-            "Hold a list's shortcut to talk only to the people and channels on it. While you whisper, nobody else hears you, on any server."
+            "Hold a list's shortcut to talk only to the people and channels on it. Nobody else hears you meanwhile, on any server. Without a list, right-click a person or a channel and pick Whisper."
         } else {
-            "Lists need global shortcuts, which don't work here. You can still whisper from the menu on a person or a channel."
+            "Lists need global shortcuts, which don't work here. You can still right-click a person or a channel and pick Whisper."
         },
     ));
     // Without a list, the row that says so has both as buttons.
@@ -215,7 +230,7 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
                 t,
                 "new-whisper",
                 &icons::PLUS,
-                "New list",
+                "New list…",
                 Variant::Ghost,
                 Some(send(Msg::New)),
             ));
@@ -234,7 +249,7 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
                 k,
                 shortcuts::Binding::Whisper(Key::Reply),
                 "Whisper back",
-                Some("Held. Talks to whoever whispered to you last."),
+                Some("Hold it to talk to whoever whispered to you last."),
             ),
         )],
     );
@@ -295,416 +310,7 @@ pub(super) fn drop_zone(page: El) -> El {
         })
 }
 
-fn labelled_field(t: &Theme, label: &str, field: El) -> El {
-    col()
-        .w_full()
-        .gap(6.0)
-        .child(text(label.to_owned()).font(ty::BODY).color(t.text))
-        .child(field)
-}
-
-/// What a picker calls these servers. It goes by the names, so no two are the same.
-fn server_names(s: &App, servers: &[String]) -> Vec<String> {
-    let names: Vec<String> = servers
-        .iter()
-        .map(|address| s.whisper_server_name(address))
-        .collect();
-    let same = |name: &String| names.iter().filter(|other| *other == name).count();
-    let called = |(name, address): (&String, &String)| match same(name) {
-        1 => name.clone(),
-        _ => format!("{name} ({address})"),
-    };
-    names.iter().zip(servers).map(called).collect()
-}
-
-/// One person or channel on the list being edited, as its server has them; `server` is `None`
-/// while you aren't connected to it.
-fn entry_row(
-    t: &Theme,
-    k: &Kit,
-    server: Option<(&ServerSession, &Offer)>,
-    index: usize,
-    entry: &Entry,
-) -> El {
-    let (glyph, detail, here) = match entry {
-        Entry::Client { uid, .. } => {
-            let place = server.map(|(server, _)| {
-                let mut channels = server.state.channels.iter();
-                let place = channels.find(|channel| channel.members.iter().any(|m| m.uid == *uid));
-                place.map(|channel| channel.title())
-            });
-            let detail = match (place, server) {
-                (Some(Some(channel)), _) => format!("In {channel}"),
-                (_, Some((server, _))) => format!("Not on {} right now", server.title()),
-                (_, None) => "Person".into(),
-            };
-            (&icons::USER, detail, place.map(|place| place.is_some()))
-        }
-        Entry::Channel { path, .. } => {
-            let here = server.map(|(_, offer)| offer.channels.contains(path));
-            let parent = path
-                .rsplit_once('/')
-                .map(|(parent, _)| readable_path(parent));
-            let detail = match (server, parent) {
-                (Some((server, _)), _) if here == Some(false) => {
-                    format!("Not on {}", server.title())
-                }
-                (_, Some(parent)) => format!("Channel in {parent}"),
-                (_, None) => "Channel".to_owned(),
-            };
-            (&icons::HASH, detail, here)
-        }
-    };
-    let mut e = row()
-        .key(format!("whisper-entry-{index}"))
-        .w_full()
-        .min_h(44.0)
-        .px(12.0)
-        .py(4.0)
-        .gap(10.0)
-        .center_y()
-        .child(icon(glyph, 16.0).color(t.muted).a11y_hidden())
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(entry.title().to_owned())
-                        .font(ty::BODY)
-                        .color(if here == Some(false) { t.muted } else { t.text })
-                        .truncate_fade(),
-                )
-                .child(
-                    text(detail)
-                        .font(ty::CAPTION)
-                        .color(t.faint)
-                        .truncate_fade(),
-                ),
-        );
-    if let Entry::Channel { subchannels, .. } = entry {
-        let on = *subchannels;
-        e = e.child(
-            Checkbox::new(on)
-                .label("Subchannels")
-                .on_toggle_tx(move |s: &mut App, tx| {
-                    dispatch(s, tx, send(Msg::Subchannels(index, !on)));
-                })
-                .build(k)
-                .key(format!("whisper-subchannels-{index}")),
-        );
-    }
-    e.child(icon_button(
-        t,
-        &format!("whisper-remove-{index}"),
-        &icons::X,
-        format!("Remove {}", entry.title()),
-        Variant::Ghost,
-        Some(send(Msg::Remove(index))),
-    ))
-}
-
-/// The list editor's width, and that of two pickers side by side in it.
-const DIALOG: f32 = 600.0;
-const HALF: f32 = (DIALOG - 2.0 * 16.0 - 8.0) / 2.0;
-
-fn editor_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
-    let Some(editor) = &s.whisper_editor else {
-        return;
-    };
-    let list = &editor.list;
-    let session = s.whisper_server(list).and_then(|id| s.session(id));
-    let offer = s.whisper_offer(list);
-    let servers = s.whisper_servers(list);
-    let names = server_names(s, &servers);
-    let own = list.server.trim();
-    let server = servers.iter().position(|at| at.eq_ignore_ascii_case(own));
-    let server = server.map(|at| names[at].clone());
-    // To add to the list, or to choose a group, its server has to say what it has.
-    let connect = |why: &str| {
-        let server = match own {
-            "" => "a server".to_owned(),
-            address => s.whisper_server_name(address),
-        };
-        faint(t, format!("Connect to {server} to {why}."))
-    };
-    let mut menus = Vec::new();
-    let top = row()
-        .w_full()
-        .gap(12.0)
-        .child(el().grow(1.0).min_w(0.0).child(labelled_field(
-            t,
-            "Name",
-            field(
-                k,
-                &s.ui.whisper_name,
-                |s| &mut s.ui.whisper_name,
-                "Raid leads, Officers…",
-                Some(|value| Message::Whisper(Msg::Name(value))),
-                Some(send(Msg::Save)),
-            ),
-        )))
-        .child(el().w(200.0).child(labelled_field(
-            t,
-            "Server",
-            picker(
-                k,
-                s,
-                "whisper-server",
-                names,
-                server.as_deref(),
-                "Choose a server…",
-                true,
-                200.0,
-                move |index| send(Msg::Server(servers[index].clone())),
-                &mut menus,
-            ),
-        )));
-    let mut body = dialog_body().child(top);
-    if shortcuts::supported() {
-        let toggle = list.toggle;
-        body = body.child(
-            col()
-                .w_full()
-                .pb(8.0)
-                .radius(radius::CARD)
-                .border(1.0, t.hairline)
-                .child(shortcut_row(
-                    s,
-                    t,
-                    k,
-                    shortcuts::Binding::Whisper(Key::List(EDITOR)),
-                    "Shortcut",
-                    None,
-                ))
-                .child(
-                    row().w_full().px(size::CARD_PAD).child(
-                        Checkbox::new(toggle)
-                            .label("Press once to start, again to stop")
-                            .on_toggle_tx(move |s: &mut App, tx| {
-                                dispatch(s, tx, send(Msg::Toggle(!toggle)));
-                            })
-                            .build(k)
-                            .key("whisper-toggle"),
-                    ),
-                ),
-        );
-    }
-    let group = match &list.to {
-        Whom::Group(group) => Some(*group),
-        Whom::Listed(_) => None,
-    };
-    let mut kinds = vec!["People and channels".to_owned()];
-    kinds.extend(GroupKind::ALL.iter().map(|kind| kind.title().to_owned()));
-    let kind_name = group.map_or("People and channels", |group| group.kind.title());
-    let to = labelled_field(
-        t,
-        "Whisper to",
-        picker(
-            k,
-            s,
-            "whisper-kind",
-            kinds,
-            Some(kind_name),
-            "People and channels",
-            true,
-            HALF,
-            |index| {
-                send(Msg::GroupKind(
-                    index
-                        .checked_sub(1)
-                        .and_then(|at| GroupKind::ALL.get(at).copied()),
-                ))
-            },
-            &mut menus,
-        ),
-    );
-    body = body.child(to.help(if group.is_some() {
-        "The server works out who is in it while you speak"
-    } else {
-        "People are kept by identity, so they're found again after they reconnect"
-    }));
-    match (&list.to, group) {
-        (Whom::Listed(entries), _) => {
-            let server = session.zip(offer.as_ref());
-            let rows = entries.iter().enumerate();
-            let rows = rows.map(|(index, entry)| entry_row(t, k, server, index, entry));
-            let empty = entries.is_empty().then(|| {
-                el().w_full()
-                    .px(size::CARD_PAD)
-                    .py(14.0)
-                    .child(muted(t, "Nobody yet. Add people and channels below."))
-            });
-            let rows = empty.into_iter().chain(rows);
-            body = body.child(scroll_group(t, k, "whisper-entries", rows));
-            if entries.len() > MOST_TARGETS {
-                body = body.child(
-                    faint(
-                        t,
-                        format!("A whisper reaches {MOST_TARGETS} people and channels at most, so the last ones here are left out."),
-                    )
-                    .color(t.fair),
-                );
-            }
-            match offer {
-                Some(offer) => {
-                    let Offer {
-                        people, channels, ..
-                    } = offer;
-                    body = body.child(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .child(el().grow(1.0).child(picker(
-                                k,
-                                s,
-                                "whisper-add-person",
-                                people.iter().map(|(_, name)| name.clone()).collect(),
-                                None,
-                                "Add a person…",
-                                true,
-                                HALF,
-                                move |index| {
-                                    let (uid, name) = people[index].clone();
-                                    send(Msg::AddPerson { uid, name })
-                                },
-                                &mut menus,
-                            )))
-                            .child(el().grow(1.0).child(picker(
-                                k,
-                                s,
-                                "whisper-add-channel",
-                                channels.iter().map(|path| readable_path(path)).collect(),
-                                None,
-                                "Add a channel…",
-                                true,
-                                HALF,
-                                move |index| send(Msg::AddChannel(channels[index].clone())),
-                                &mut menus,
-                            ))),
-                    );
-                }
-                None => {
-                    body = body.child(connect("add its people and channels"));
-                }
-            }
-        }
-        (Whom::Group(_), Some(group)) => {
-            let mut controls = row().w_full().gap(8.0);
-            if group.kind.has_id() {
-                let groups = offer.as_ref().map_or(&[][..], |o| o.groups(group.kind));
-                let named = groups.iter().find(|(id, _)| *id == group.id);
-                let current = match (named, group.id) {
-                    (Some((_, name)), _) => Some(name.clone()),
-                    (None, 0) => None,
-                    (None, id) => Some(format!("Group {id}")),
-                };
-                let ids: Vec<u64> = groups.iter().map(|(id, _)| *id).collect();
-                let from = offer.as_ref().map(|offer| offer.server.clone());
-                let from = from.unwrap_or_default();
-                controls = controls.child(el().grow(1.0).child(picker(
-                    k,
-                    s,
-                    "whisper-group",
-                    groups.iter().map(|(_, name)| name.clone()).collect(),
-                    current.as_deref(),
-                    "Choose a group…",
-                    true,
-                    HALF,
-                    move |index| {
-                        send(Msg::GroupId {
-                            server: from.clone(),
-                            id: ids[index],
-                        })
-                    },
-                    &mut menus,
-                )));
-            }
-            controls = controls.child(
-                el().grow(1.0).child(picker(
-                    k,
-                    s,
-                    "whisper-scope",
-                    Scope::ALL
-                        .iter()
-                        .map(|scope| scope.title().to_owned())
-                        .collect(),
-                    Some(group.scope.title()),
-                    "Everywhere",
-                    true,
-                    HALF,
-                    |index| send(Msg::Scope(index)),
-                    &mut menus,
-                )),
-            );
-            body = body.child(controls);
-            if group.kind.has_id() && offer.is_none() {
-                body = body.child(connect("choose one of its groups"));
-            }
-        }
-        _ => {}
-    }
-    if let Some(error) = &editor.error {
-        body = body.child(error_text(t, error.clone()));
-    }
-    let mut buttons = row().w_full().gap(size::GAP).center_y().pt(4.0);
-    if editor.index.is_some() {
-        buttons = buttons.child(button(
-            t,
-            "delete-whisper",
-            if editor.remove_armed {
-                "Press Again to Delete"
-            } else {
-                "Delete List"
-            },
-            Some(&icons::TRASH),
-            Variant::Danger,
-            Some(send(Msg::Delete)),
-        ));
-    }
-    buttons = buttons
-        .child(el().grow(1.0))
-        .child(button(
-            t,
-            "cancel-whisper",
-            "Cancel",
-            None,
-            Variant::Secondary,
-            Some(send(Msg::Cancel)),
-        ))
-        .child(
-            button(
-                t,
-                "save-whisper",
-                "Save",
-                None,
-                Variant::Primary,
-                Some(send(Msg::Save)),
-            )
-            .default_button(),
-        );
-    rune_kit::Dialog::new(
-        "whisper-editor",
-        if editor.index.is_some() {
-            "Edit Whisper List"
-        } else {
-            "New Whisper List"
-        },
-    )
-    .open(true)
-    .fit()
-    .layer_margin(size::HEADER)
-    .width(DIALOG)
-    .on_close(|s: &mut App| {
-        let _ = s.update(Message::Whisper(Msg::Cancel));
-        s.sync_fields();
-    })
-    .child(take_buttons(s, body.child(buttons)))
-    .build(k, layer);
-    layer.extend(menus);
-}
-
-fn import_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+pub(super) fn import_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let Some(import) = &s.whisper_import else {
         return;
     };
@@ -795,10 +401,16 @@ fn import_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
 fn candidate_row(s: &App, t: &Theme, k: &Kit, all: &[Candidate], index: usize) -> El {
     let candidate = &all[index];
     let list = &s.imported(&candidate.found);
-    let mut detail = vec![reach(s, list)];
+    let mut detail: Vec<String> = reach(s, list).into_iter().collect();
     if !list.key.is_empty() {
         detail.push(keyboard::label(&list.key));
     }
+    let detail = (!detail.is_empty()).then(|| {
+        text(detail.join(" · "))
+            .font(ty::CAPTION)
+            .color(t.faint)
+            .truncate_fade()
+    });
     let note = import_note(s, all, index);
     let picked = candidate.picked;
     row()
@@ -831,12 +443,7 @@ fn candidate_row(s: &App, t: &Theme, k: &Kit, all: &[Candidate], index: usize) -
                         .color(if picked { t.text } else { t.muted })
                         .truncate_fade(),
                 )
-                .child(
-                    text(detail.join(" · "))
-                        .font(ty::CAPTION)
-                        .color(t.faint)
-                        .truncate_fade(),
-                ),
+                .children(detail),
         )
         .children(note.map(|note| pill(t, &note, t.fair)))
 }
@@ -875,9 +482,4 @@ fn pill(t: &Theme, label: &str, color: Color) -> El {
         .radius(radius::PILL)
         .fill(color.alpha(if t.dark { 0.16 } else { 0.12 }))
         .child(text(label.to_owned()).font(ty::CAPTION).color(color))
-}
-
-pub(super) fn dialogs(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
-    editor_dialog(s, t, k, layer);
-    import_dialog(s, t, k, layer);
 }
