@@ -13368,8 +13368,9 @@ mod tests {
     }
 
     #[test]
-    fn the_all_tab_shows_every_conversation_and_a_tag_leads_back_to_one() {
-        let mut rt = runtime(chat_tabs, (1180.0, 790.0));
+    fn the_all_tab_shows_every_conversation_and_a_heading_leads_back_to_one() {
+        // Tall enough that every heading is in view.
+        let mut rt = runtime(chat_tabs, (1400.0, 1100.0));
         settle(&mut rt);
         assert_eq!(rt.state.server().chat.shown(chat::Layout::Tabs).len(), 4);
         click(&mut rt, "chat-tab-all");
@@ -13385,8 +13386,8 @@ mod tests {
         click(&mut rt, "chat-to-row1");
         assert_eq!(rt.state.server().chat.target, chat::Scope::Server);
         assert!(rt.state.server().chat.everything);
-        // A line's tag opens its conversation.
-        click(&mut rt, "chat-tag-3");
+        // A place's heading opens its conversation.
+        click(&mut rt, "chat-place-3");
         assert_eq!(rt.state.server().chat.target, mara());
         assert!(!rt.state.server().chat.everything);
         // Grouped has the same tab.
@@ -13502,15 +13503,15 @@ mod tests {
     }
 
     #[test]
-    fn one_feed_narrows_and_its_tags_point_the_message_box() {
+    fn one_feed_narrows_and_its_headings_point_the_message_box() {
         let mut rt = runtime(chat_feed, (1180.0, 790.0));
         settle(&mut rt);
         assert_eq!(rt.state.server().chat.shown(chat::Layout::Feed).len(), 7);
         click(&mut rt, "chat-filter-Private");
         assert_eq!(rt.state.server().chat.filter, chat::Filter::Private);
         assert_eq!(rt.state.server().chat.shown(chat::Layout::Feed).len(), 2);
-        // Pressing a line's tag answers there; Escape goes back to the channel.
-        click(&mut rt, "chat-tag-3");
+        // Pressing a heading answers there; Escape goes back to the channel.
+        click(&mut rt, "chat-place-3");
         assert_eq!(rt.state.server().chat.target, mara());
         rt.key(rune::KeyEvent {
             key: rune::Key::Escape,

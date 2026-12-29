@@ -75,6 +75,11 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// The ink of what people write in chat: a step below `text`, which their names have.
+    pub fn said(&self) -> Color {
+        self.text.mix(self.muted, 0.45)
+    }
+
     /// The ink of somebody's name: a friend's and a blocked person's say which they are, and
     /// anyone else's is `usual`. The same green and red in every theme, never its `good` and
     /// `poor`: Hackerman's are both green. Light palettes take a darker pair, to read on tints.
@@ -255,7 +260,9 @@ pub mod ty {
     pub const CHAT: TextStyle = TextStyle::new(14.0, 400.0);
     /// What somebody poked you with: the one thing on its card to read at a glance.
     pub const POKE: TextStyle = TextStyle::new(15.0, 500.0);
-    pub const CHAT_STRONG: TextStyle = TextStyle::new(14.0, 600.0);
+    pub const CHAT_STRONG: TextStyle = TextStyle::new(14.0, 680.0);
+    /// Where chat was said, over the names of who said it.
+    pub const CHAT_PLACE: TextStyle = TextStyle::new(12.0, 600.0);
     /// Names in the channel tree, a step above body text so the tree reads at a glance: people
     /// and empty channels, a channel with people in it, and your own channel.
     pub const TREE: TextStyle = TextStyle::new(14.0, 420.0);
