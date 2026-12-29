@@ -5,6 +5,7 @@ mod channels;
 mod connecting;
 mod headings;
 mod member_rows;
+mod passing_name;
 mod saved_servers;
 mod sidebar;
 mod voice_controls;
@@ -21,10 +22,10 @@ use crate::{App, Message, Tab};
 pub(super) use channels::FOLD;
 #[cfg(test)]
 pub(super) use channels::ROW_EDGE;
-pub use channels::Sight;
 pub(super) use channels::Watched;
 #[cfg(test)]
 pub(super) use channels::tree_rows;
+pub use channels::{Sight, people_shown};
 pub(super) use connecting::{connect_status, reconnect_detail, strip_height, unstable};
 use connecting::{connecting_pane, needs_connection, reconnecting_strip, unstable_strip};
 pub(super) use headings::{indent, plain};

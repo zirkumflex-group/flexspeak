@@ -1,5 +1,5 @@
-//! What you can do with the people in the channel tree: pick them (⌘/Ctrl-click adds to the
-//! selection), open their context menu to poke, move, kick, ban or regroup them, and drag them
+//! What you can do with the people in the channel tree: pick them (as files in a
+//! list, `Pick`), open their context menu to poke, move, kick, ban or regroup them, and drag them
 //! onto a channel. The menu greys out poking and moving, and leaves out kicking and banning,
 //! when the server's permission hints rule them out; the server has the last word.
 
@@ -8,7 +8,7 @@ use std::time::Duration;
 use rune::{Drag, El, Phase, PointerPress, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, MenuEntry, MenuItem};
 
-use super::dispatch::dispatch;
+use super::dispatch::{dispatch, send};
 use super::icons;
 use super::menus::{self, INSET, glyph, heading};
 use super::monster::words::{local_date, moment, short_date};
@@ -21,7 +21,7 @@ use crate::contacts_app::Msg;
 use crate::monster::facts::thousands;
 use crate::whisper::{Entry, Whom};
 use crate::whisper_app::{Msg as Whisper, person};
-use crate::{App, Message, client, keyboard, lyl};
+use crate::{App, Message, Pick, client, keyboard, lyl};
 
 /// How far the pointer travels before a press on a member becomes a drag.
 const DRAG_START: f32 = 4.0;
@@ -58,6 +58,13 @@ pub fn interactive(s: &App, t: &Theme, member: &client::Member, row: El) -> El {
     if !live {
         return row;
     }
+    // A double-click opens the private chat with them; on yourself, the field for another name.
+    let open = if member.is_self {
+        Message::OpenPassingName
+    } else {
+        Message::Chat(crate::chat::Action::Message(id))
+    };
+    let opened = open.clone();
     row.focusable(true)
         .cursor(rune::Cursor::Pointer)
         .on_pointer_move_local(|s: &mut App, p, tx: &mut Tx| {
@@ -120,17 +127,25 @@ pub fn interactive(s: &App, t: &Theme, member: &client::Member, row: El) -> El {
                             ..
                         }) => dispatch(s, tx, Message::MoveMembers(ids, channel)),
                         Some(_) => {}
-                        None => dispatch(s, tx, Message::SelectMember(id, tx.mods().cmd)),
+                        None => {
+                            let pick = Pick::with(tx.mods());
+                            dispatch(s, tx, Message::SelectMember(id, pick));
+                        }
                     }
                 }
             }
         })
-        // With the focus on them, Space picks them as a click does, and Return opens the chat.
+        // With the focus on them, Space picks them as a click does, and Return is a double-click.
         .on_key(move |s: &mut App, key: &rune::KeyEvent, tx: &mut Tx| {
             let message = match &key.key {
-                rune::Key::Enter => Message::Chat(crate::chat::Action::Message(id)),
-                rune::Key::Text(typed) if typed == " " => Message::SelectMember(id, key.mods.cmd),
-                rune::Key::Command(' ') => Message::SelectMember(id, true),
+                rune::Key::Enter => opened.clone(),
+                rune::Key::Text(typed) if typed == " " => {
+                    Message::SelectMember(id, Pick::with(key.mods))
+                }
+                rune::Key::Command(' ') if key.mods.shift => {
+                    Message::SelectMember(id, Pick::AddRange)
+                }
+                rune::Key::Command(' ') => Message::SelectMember(id, Pick::Toggle),
                 _ => return false,
             };
             // Held down, it is still one press.
@@ -139,10 +154,8 @@ pub fn interactive(s: &App, t: &Theme, member: &client::Member, row: El) -> El {
             }
             true
         })
-        // A double-click opens the private chat with them; the first click has selected them.
-        .on_double_press(move |s: &mut App, tx: &mut Tx| {
-            dispatch(s, tx, Message::Chat(crate::chat::Action::Message(id)));
-        })
+        // The first click has selected them.
+        .on_double_press(send(open))
 }
 
 /// That someone is away, with what they left to say: "Away", or "Away: back at 8".
@@ -181,7 +194,7 @@ fn help(s: &App, member: &client::Member) -> String {
         help.push_str(&format!("\nChannel group: {here}"));
     }
     if member.is_self {
-        help.push_str("\nRight-click for options");
+        help.push_str("\nDouble-click for another name for now · right-click for options");
         return help;
     }
     match s.contacts.standing(&member.uid) {

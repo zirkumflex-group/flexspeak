@@ -191,6 +191,13 @@ pub(super) fn execute(s: &mut App, tx: &mut Tx, task: Task) {
         Task::Focus(Field::PokeMessage) => s.ui.poke_message.focused = true,
         Task::Focus(Field::AwayMessage) => s.ui.away_message.focused = true,
         Task::Focus(Field::ModerationReason) => s.ui.moderation_reason.focused = true,
+        // Selected, so that what is typed takes the old one's place.
+        Task::Focus(Field::PassingName) => {
+            s.sync_fields();
+            let field = &mut s.ui.passing_name;
+            (field.anchor, field.focus) = (0, field.text.len());
+            field.focused = true;
+        }
         Task::Focus(Field::GroupSearch) => s.ui.group_search.focused = true,
         Task::Perform(job) => {
             let handle = s.handle.clone();

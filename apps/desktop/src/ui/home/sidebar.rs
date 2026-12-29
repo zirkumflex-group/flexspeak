@@ -131,7 +131,13 @@ fn selection_bar(s: &App, t: &Theme) -> Option<El> {
             .radius(radius::ROW)
             .fill(t.accent.alpha(0.10))
             .transition(Transition::opacity())
-            .help("Drag them onto a channel, or right-click for options")
+            .help(if cfg!(target_os = "macos") {
+                "Drag them onto a channel, or right-click for options\n\
+                 ⌘-click adds or leaves out one, Shift-click takes all up to there"
+            } else {
+                "Drag them onto a channel, or right-click for options\n\
+                 Ctrl-click adds or leaves out one, Shift-click takes all up to there"
+            })
             .child(
                 text(format!("{picked} selected"))
                     .font(ty::BODY)

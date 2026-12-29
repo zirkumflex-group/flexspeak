@@ -8,6 +8,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 use super::microphone::MicBack;
+use super::passing_name::PassingName;
 use super::resharing::{EndedShares, SHARE_ENDED_WITH};
 use crate::alerts::Source;
 use crate::connection_charts::ConnectionHistory;
@@ -98,8 +99,12 @@ pub struct ServerSession {
     pub lyl_off: bool,
     /// What the server called itself last time, until it says so again.
     pub known_as: String,
-    /// Members picked with ⌘/Ctrl-click, to move several at once.
+    /// Members picked in the tree (`Pick`), to move several at once.
     pub selected_members: BTreeSet<u16>,
+    /// Whom the last click without Shift was on, where a range starts while anybody is picked.
+    pub picked_last: Option<u16>,
+    /// The name being typed on your own row.
+    pub passing_name: Option<PassingName>,
     /// The poke being written.
     pub poke: Option<PokeDraft>,
     /// The last one sent, until the server has taken it.
@@ -255,6 +260,8 @@ impl ServerSession {
             lyl_off: false,
             known_as: String::new(),
             selected_members: BTreeSet::new(),
+            picked_last: None,
+            passing_name: None,
             poke: None,
             poke_sent: None,
             pokes_unanswered: 0,
@@ -579,6 +586,19 @@ impl ServerSession {
             .filter(|wait| !wait.is_zero())
     }
 
+    /// Everybody between the one clicked last and this one as the tree shows them, both with
+    /// them. `None` where there is nothing to start from: nobody is picked, or one of the two is
+    /// folded away or gone.
+    pub(super) fn range_to(&self, id: u16) -> Option<Vec<u16>> {
+        let from = self
+            .picked_last
+            .filter(|_| !self.selected_members.is_empty())?;
+        let shown = ui::people_shown(self);
+        let at = |id: u16| shown.iter().position(|other| *other == id);
+        let (one, other) = (at(from)?, at(id)?);
+        Some(shown[one.min(other)..=one.max(other)].to_vec())
+    }
+
     /// Lets go of the people who aren't in the tree any more: picked, or what an open dialog is
     /// about. A dialog left with nobody closes.
     pub(super) fn drop_absent(&mut self) {
@@ -637,6 +657,7 @@ impl ServerSession {
     /// gives its client numbers out afresh.
     pub(super) fn drop_people(&mut self) {
         self.selected_members.clear();
+        self.passing_name = None;
         self.poke = None;
         self.poke_sent = None;
         self.pokes_unanswered = 0;

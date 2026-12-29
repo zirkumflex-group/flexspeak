@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::alerts::Source;
 use crate::{
-    SettingsPage, Shareable, Tab, audio, audio_processing, autostart, backend_api, chat,
+    Pick, SettingsPage, Shareable, Tab, audio, audio_processing, autostart, backend_api, chat,
     chat_files, chat_preview, chat_share, client, contacts_app, extras, folder_zip, hub,
     identities, identity_app, monster, permissions, recap, reports, server_icons, settings,
     settings_sync, settings_writer, shortcuts, sounds, streaming, teamspeak_app, transmission, ui,
@@ -507,11 +507,20 @@ pub enum Message {
     Updater(updater::Event),
     /// Returns to where the app was before an update's restart.
     Resume,
-    /// A plain click on a member selects it alone; with ⌘/Ctrl it joins or leaves the selection.
-    SelectMember(u16, bool),
+    /// A click on a member, with what the keys held make of it.
+    SelectMember(u16, Pick),
     ClearSelection,
     /// Moves clients into a channel; your own client joins it instead.
     MoveMembers(Vec<u16>, u64),
+    /// Moves everybody in your channel to this one, you included.
+    MoveYourChannel(u64),
+    /// Opens the field on your own row for a name to go by until you leave the server.
+    OpenPassingName,
+    PassingName(String),
+    SubmitPassingName,
+    /// The field lost the keyboard: a name that can be used is taken all the same.
+    LeavePassingName,
+    CancelPassingName,
     OpenPoke(u16),
     /// Opens the poke dialog for everybody picked.
     PokePeople(Vec<u16>),

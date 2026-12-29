@@ -131,6 +131,30 @@ pub fn tree_rows(server: &crate::ServerSession, tree: &sections::Tree) -> usize 
     rows.sum()
 }
 
+/// Everybody whose row the tree shows, in its order.
+pub fn people_shown(server: &crate::ServerSession) -> Vec<u16> {
+    let channels = &server.state.channels;
+    let tree = server.tree(server.sees_everyone());
+    let mut shown = Vec::new();
+    for line in &tree.lines {
+        let place = match line {
+            // Whoever is in a heading there follows in a line of their own.
+            Line::Channel {
+                look: Look::Heading(_),
+                ..
+            } if tree.steady => continue,
+            Line::Channel { place, .. } | Line::People { place, .. } => *place,
+            Line::Run { .. } | Line::Rule { .. } => continue,
+        };
+        let channel = &channels[place];
+        let folded = server.collapsed_channels.contains(&channel.id);
+        if !folded || channel.spacer().is_some() {
+            shown.extend(channel.members.iter().map(|member| member.id));
+        }
+    }
+    shown
+}
+
 pub(super) fn channel_tree(s: &App, t: &Theme) -> El {
     let server = s.server();
     let channels = &server.state.channels;
@@ -197,7 +221,8 @@ pub(super) fn channel_tree(s: &App, t: &Theme) -> El {
         .focus_group_wrap(false)
         .focus_group_memory(true)
         .on_key_preview(|s: &mut App, key: &rune::KeyEvent, tx: &mut Tx| {
-            streams::sound_key(s, key, tx)
+            // A name being typed on your row has its letters to itself.
+            s.server().passing_name.is_none() && streams::sound_key(s, key, tx)
         })
 }
 
@@ -294,6 +319,13 @@ fn channel_rows(s: &App, t: &Theme, drawing: &Drawing, line: &Line) -> El {
             )
         })
         .collect();
+    // The field on your row is drawn anew each time: its caret is no part of what is compared.
+    let typing = current && s.server().passing_name.is_some();
+    let typing = typing.then(|| {
+        s.ui.tree
+            .typed
+            .replace(s.ui.tree.typed.get().wrapping_add(1))
+    });
     let can_join = s.server().can_request_join_channel(s.loopback, channel);
     let unseen_here = drawing.says_unseen && !channel.members_visible;
     let shown = drawing.tree.names.get(&channel.id);
@@ -311,7 +343,7 @@ fn channel_rows(s: &App, t: &Theme, drawing: &Drawing, line: &Line) -> El {
             channel,
             (collapsed, foldable, look, level, gap, (shown, note), count),
             (current, inside, drawing.groups, steady, number, unseen_here),
-            member_versions,
+            (member_versions, typing),
             t,
             can_join,
             s.server().stopping,
@@ -388,7 +420,11 @@ fn channel_rows(s: &App, t: &Theme, drawing: &Drawing, line: &Line) -> El {
                         apart: steady && !current,
                     };
                     let row = member_row(s, t, member, current, &place, &whisper);
-                    let mut row = members::interactive(s, t, member, row);
+                    let mut row = if member.is_self && s.server().passing_name.is_some() {
+                        row
+                    } else {
+                        members::interactive(s, t, member, row)
+                    };
                     if member.is_self {
                         let id = channel.id;
                         let seen = move |s: &mut App, on, tx: &mut Tx| {
@@ -617,6 +653,8 @@ pub struct Sight {
     held: std::cell::Cell<Option<Watched>>,
     /// How many rows it had when it was last drawn.
     rows: std::cell::Cell<usize>,
+    /// How often your row was drawn with a name being typed on it.
+    typed: std::cell::Cell<u64>,
 }
 
 impl Sight {

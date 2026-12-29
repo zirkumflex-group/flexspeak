@@ -12,6 +12,7 @@ mod message;
 mod microphone;
 mod monster_page;
 mod notices;
+mod passing_name;
 mod people;
 mod preferences;
 mod resharing;
@@ -54,7 +55,7 @@ pub use keybinds::KeyCapture;
 pub use message::Message;
 use notices::Missed;
 pub use people::{
-    AWAY_LENGTH, GroupEditDraft, GroupMark, ModerationDraft, Person, PokeDraft, listed,
+    AWAY_LENGTH, GroupEditDraft, GroupMark, ModerationDraft, Person, Pick, PokeDraft, listed,
 };
 pub use preferences::{SettingsPage, Tab};
 pub use resharing::{LiveAgain, Reshare, ShareEnd, Shareable};

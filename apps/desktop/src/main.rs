@@ -90,9 +90,9 @@ mod window_place;
 
 use app::{
     AWAY_LENGTH, App, BACK_SOON, CutOff, GroupEditDraft, GroupMark, KeyCapture, Message,
-    ModerationDraft, NO_SYSTEM_AUDIO_DEVICE, Outage, Person, PokeDraft, Reshare, ServerEditor,
-    ServerPasswordPrompt, ServerSession, SettingsPage, ShareEnd, Shareable, Tab, listed,
-    trace_message,
+    ModerationDraft, NO_SYSTEM_AUDIO_DEVICE, Outage, Person, Pick, PokeDraft, Reshare,
+    ServerEditor, ServerPasswordPrompt, ServerSession, SettingsPage, ShareEnd, Shareable, Tab,
+    listed, trace_message,
 };
 use ui::Task;
 

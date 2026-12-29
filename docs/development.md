@@ -61,7 +61,7 @@ Tests of a module are in its `tests.rs`, or in a folder `tests/` by topic. Those
 - `main.rs`: the command line and the list of modules.
 - `app.rs`, `app/`: the app as a whole. `App` is all it holds, `app/message.rs` has everything that can happen as one `Message` each, and `app/update.rs` what is done about it: a short answer stands there, a longer one is a method of `App` in the file of its topic.
   - Servers: `connecting.rs`, `servers.rs` (which one is on screen), `session.rs` (what is kept for each), `server_events.rs` (what a connection reports), `saved_servers.rs`.
-  - People and chat: `people.rs`, `chat_panel.rs`, `chat_transfers.rs` (files), `chat_history.rs`.
+  - People and chat: `people.rs`, `passing_name.rs` (another name until you leave a server), `chat_panel.rs`, `chat_transfers.rs` (files), `chat_history.rs`.
   - Sound and streams: `microphone.rs`, `keybinds.rs`, `watching.rs`, `sharing.rs`, `resharing.rs` (shares that go on by themselves).
   - Account and extras: `account.rs`, `monster_page.rs`, `caffeine.rs`.
   - The window and the rest: `window.rs`, `sidebar.rs`, `notices.rs`, `preferences.rs`, `settings_file.rs`, `restart.rs`, `upkeep.rs` (every second), `trace.rs` (what the log says).
