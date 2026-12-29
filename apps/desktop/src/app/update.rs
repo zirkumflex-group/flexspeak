@@ -669,9 +669,18 @@ impl App {
             Message::Resume => return self.resume(),
             // They may have left between the press and its release.
             Message::SelectMember(id, _) if self.find_member(id).is_none() => {}
-            Message::SelectMember(id, toggle) => self.select_member(id, toggle),
+            Message::SelectMember(id, pick) => self.select_member(id, pick),
             Message::ClearSelection => self.server_mut().selected_members.clear(),
             Message::MoveMembers(ids, channel) => return self.move_members(ids, channel),
+            Message::MoveYourChannel(channel) => {
+                let (ids, _) = self.your_channel_moves();
+                return self.move_members(ids, channel);
+            }
+            Message::OpenPassingName => return self.open_passing_name(),
+            Message::PassingName(typed) => self.type_passing_name(&typed),
+            Message::SubmitPassingName => return self.submit_passing_name(false),
+            Message::LeavePassingName => return self.submit_passing_name(true),
+            Message::CancelPassingName => self.server_mut().passing_name = None,
             Message::MemberStats(id) => self.open_member_stats(id),
             Message::OpenPoke(id) => return self.update(Message::PokePeople(vec![id])),
             Message::PokePeople(ids) => return self.poke_people(ids),

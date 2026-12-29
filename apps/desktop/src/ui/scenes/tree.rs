@@ -573,3 +573,44 @@ pub fn server_log_none(s: &mut App) {
     s.server_mut().log.set_query("zzz".into());
     s.sync_fields();
 }
+
+/// Right-clicking a channel while you may move everybody in yours.
+pub fn channel_menu_everyone(s: &mut App) {
+    channel_menu(s);
+    for member in &mut s.server_mut().state.channels[0].members {
+        member.can_move = (!member.is_self).then_some(true);
+    }
+    s.server_mut().state.current = Some(s.server().state.channels[0].clone());
+}
+
+/// A Shift-click on Noor after one on Theo: everybody between them, across channels.
+pub fn channel_tree_range(s: &mut App) {
+    channel_tree(s);
+    let _ = s.update(crate::Message::SelectMember(3, crate::Pick::Only));
+    let _ = s.update(crate::Message::SelectMember(5, crate::Pick::Range));
+}
+
+/// Another name being typed on your own row.
+pub fn passing_name(s: &mut App) {
+    channel_tree(s);
+    let _ = s.update(crate::Message::OpenPassingName);
+    let _ = s.update(crate::Message::PassingName("Jan (eating)".into()));
+    s.ui.passing_name.focused = true;
+    s.sync_fields();
+}
+
+/// One too short to be used.
+pub fn passing_name_short(s: &mut App) {
+    passing_name(s);
+    let _ = s.update(crate::Message::PassingName("Jo".into()));
+    let _ = s.update(crate::Message::SubmitPassingName);
+    s.sync_fields();
+}
+
+/// The same on a server whose tree is a dense one.
+pub fn passing_name_lyl(s: &mut App) {
+    super::lyl::lyl(s);
+    let _ = s.update(crate::Message::OpenPassingName);
+    s.ui.passing_name.focused = true;
+    s.sync_fields();
+}

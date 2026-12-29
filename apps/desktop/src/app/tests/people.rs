@@ -479,7 +479,7 @@ fn someone_leaving_drops_them_from_open_dialogs() {
 /// Mara (2) and Theo (3), a poke for Mara, her groups, her menu and that of Games (2).
 fn open_about_people(app: &mut App) {
     let point = rune::PointerPress { x: 0.0, y: 0.0 };
-    let _ = app.update(Message::SelectMember(3, false));
+    let _ = app.update(Message::SelectMember(3, Pick::Only));
     let kick = client::Moderation::KickServer;
     for message in [
         Message::OpenGroups(vec![2]),
@@ -642,18 +642,18 @@ fn a_server_may_keep_its_groups_to_itself() {
 fn clicks_select_one_member_and_command_clicks_add_to_the_selection() {
     let (mut app, _commands) = session_fixture();
     let id = app.active.unwrap();
-    let _ = app.update(Message::SelectMember(2, false));
+    let _ = app.update(Message::SelectMember(2, Pick::Only));
     assert_eq!(app.server().selected_members, BTreeSet::from([2]));
-    let _ = app.update(Message::SelectMember(3, true));
+    let _ = app.update(Message::SelectMember(3, Pick::Toggle));
     assert_eq!(app.server().selected_members, BTreeSet::from([2, 3]));
-    let _ = app.update(Message::SelectMember(3, false));
+    let _ = app.update(Message::SelectMember(3, Pick::Only));
     assert_eq!(app.server().selected_members, BTreeSet::from([3]));
-    let _ = app.update(Message::SelectMember(3, false));
+    let _ = app.update(Message::SelectMember(3, Pick::Only));
     assert!(
         app.server().selected_members.is_empty(),
         "A second click unselects"
     );
-    let _ = app.update(Message::SelectMember(2, true));
+    let _ = app.update(Message::SelectMember(2, Pick::Toggle));
     let mut state = app.server().state.clone();
     state.channels[0].members.retain(|member| member.id != 2);
     let _ = app.update(Message::Backend(id, client::Event::State(state)));
@@ -907,4 +907,41 @@ fn a_refused_return_leaves_you_away() {
         },
     ));
     assert_eq!(app.server().away.as_deref(), Some("lunch"));
+}
+
+/// A name for now is asked of this server alone and kept nowhere. Leaving the field empty is the
+/// saved one again, and so is a new saved one.
+#[test]
+fn a_name_for_now_ends_with_the_connection() {
+    let (mut app, mut commands) = session_fixture();
+    app.nickname = "Me".into();
+    let rename = |app: &mut App, name: &str| {
+        let _ = app.update(Message::OpenPassingName);
+        let _ = app.update(Message::PassingName(name.into()));
+        let _ = app.update(Message::SubmitPassingName);
+    };
+    rename(&mut app, "  Me, eating ");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(client::Command::Rename(name)) if name == "Me, eating"
+    ));
+    assert_eq!(app.server().nickname, "Me, eating");
+    assert_eq!(
+        app.name_for(app.server()),
+        "Me",
+        "what the next connection has"
+    );
+    app.server_mut().state.channels[0].members[0].name = "Me, eating".into();
+    app.nickname = "Myself".into();
+    rename(&mut app, " ");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(client::Command::Rename(name)) if name == "Myself"
+    ));
+    let _ = app.update(Message::OpenPassingName);
+    let _ = app.update(Message::PassingName("x".repeat(60)));
+    let typed = &app.server().passing_name.as_ref().unwrap().name;
+    assert_eq!(typed.len(), 30);
+    app.server_mut().drop_people();
+    assert!(app.server().passing_name.is_none());
 }

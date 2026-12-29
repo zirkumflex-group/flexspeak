@@ -79,6 +79,7 @@ impl App {
         let before = self.ui.fullscreen.take();
         let others_hidden = {
             let old = self.server_mut();
+            old.passing_name = None;
             // Full screen hides the others only for as long as it lasts.
             if let Some(before) = before {
                 old.streaming.arrange(before);
@@ -333,18 +334,22 @@ impl App {
         }
     }
 
-    /// Has every server you are on call you what is saved for it: your nickname, or the one of
-    /// its own.
+    /// Has every server you are on call you by your nickname, but for those with one of their own.
     pub(super) fn rename_on_servers(&mut self) {
         let named = |session: &ServerSession| (session.id, self.name_for(session).to_owned());
-        let names: Vec<_> = self.sessions.iter().map(named).collect();
+        // Nothing changed there, and it may call you something else for now.
+        let usual = |session: &&ServerSession| {
+            let saved = self.saved_at(&session.address);
+            saved.is_none_or(|server| server.own_nickname().is_none())
+        };
+        let names: Vec<_> = self.sessions.iter().filter(usual).map(named).collect();
         for (id, name) in names {
             self.rename_on(id, &name);
         }
     }
 
     /// What is saved as your name on the server this connection is to.
-    pub(super) fn name_for(&self, session: &ServerSession) -> &str {
+    pub(crate) fn name_for(&self, session: &ServerSession) -> &str {
         match self.saved_at(&session.address) {
             Some(server) => self.nickname_on(server),
             None => self.usual_nickname(),

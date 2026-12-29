@@ -20,7 +20,9 @@ mod leaderboard;
 mod notices;
 mod offers;
 mod openings;
+mod passing_name;
 mod people;
+mod picking;
 mod recording_keys;
 mod redraws;
 mod requests;
@@ -173,6 +175,19 @@ fn click(rt: &mut Runtime<App>, key: &str) {
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     settle(rt);
+}
+
+/// A click with these keys held.
+fn click_with(rt: &mut Runtime<App>, key: &str, shift: bool, cmd: bool) {
+    let mods = rune::Mods {
+        shift,
+        cmd,
+        ctrl: cmd,
+        ..Default::default()
+    };
+    rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+    click(rt, key);
+    rt.physical_input(rune::PhysicalInput::Modifiers(Default::default()));
 }
 
 fn drag(rt: &mut Runtime<App>, from: &str, to: &str) {

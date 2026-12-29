@@ -46,6 +46,7 @@ mod widgets;
 #[cfg(windows)]
 mod window_controls;
 
+pub(crate) use home::people_shown;
 pub(crate) use rail::width as rail_width;
 pub(crate) use theme::rgb;
 pub(crate) use theme::size::SIDEBAR;

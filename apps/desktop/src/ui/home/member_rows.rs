@@ -8,6 +8,7 @@ use super::super::theme::{Theme, motion, radius, ty};
 use super::super::widgets::{blocked_microphone, struck};
 use super::super::{chat, icons, members, monster, streams};
 use super::channels::{ROW_END, TREE_GLYPH, TREE_GLYPH_GAP};
+use super::passing_name::{self, name_field};
 use crate::{App, client, usage};
 
 /// What stands beside or under a person's name and changes while nothing about them does: their
@@ -99,7 +100,10 @@ pub(super) fn member_row(
     let away = members::away(member);
     // Who is away steps back behind the people who are there.
     let ink = if away.is_some() { t.muted } else { t.text };
-    entry = entry.child(
+    let typing = member.is_self && server.passing_name.is_some();
+    let name = if typing {
+        name_field(s, place.height)
+    } else {
         text(member.name.clone())
             // Someone talking reads in a heavier weight as well as by the ring.
             .font(if talking { ty::TREE_MEDIUM } else { ty::TREE })
@@ -109,8 +113,9 @@ pub(super) fn member_row(
             // Asks for the room it needs, which the long names of roles make for it.
             .flex_basis(streams::text_width(&member.name, ty::TREE.size))
             // Gives way to the marks after it when the name is long.
-            .min_w(0.0),
-    );
+            .min_w(0.0)
+    };
+    entry = entry.child(name);
     // The caffeine estimate is a note about the person too, quieter still, in whole milligrams.
     // It gets a line of its own under the name, so a long name gives up no room for it. The row
     // grows by that line, and what stands beside the name stays level with the name.
@@ -209,6 +214,10 @@ pub(super) fn member_row(
                 )),
         );
     }
+    let problem = typing.then(|| {
+        let name = place.glyph + TREE_GLYPH + TREE_GLYPH_GAP;
+        passing_name::problem(s, t, name)
+    });
     let mut line = col()
         .key(format!("member-{}", member.id))
         .w_full()
@@ -222,6 +231,7 @@ pub(super) fn member_row(
     line.transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)))
         .children(glow)
         .child(entry)
+        .children(problem.flatten())
         .children(level)
 }
 

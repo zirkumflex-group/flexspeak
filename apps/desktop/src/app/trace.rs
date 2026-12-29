@@ -32,6 +32,7 @@ pub fn trace_message(message: &Message) {
             | Message::PokeText(_)
             | Message::PokeReply(_)
             | Message::AwayText(_)
+            | Message::PassingName(_)
             | Message::ModerationReason(_)
             | Message::GroupQuery(_)
             | Message::Whisper(whisper_app::Msg::Name(_) | whisper_app::Msg::Query(_))

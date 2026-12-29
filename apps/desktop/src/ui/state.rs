@@ -65,6 +65,7 @@ pub enum Field {
     AwayMessage,
     ModerationReason,
     GroupSearch,
+    PassingName,
 }
 
 /// Members being dragged onto a channel.
@@ -167,6 +168,7 @@ pub struct UiState {
     /// The search in the dialog with somebody's groups.
     pub group_search: TextEdit,
     pub away_message: TextEdit,
+    pub passing_name: TextEdit,
     pub moderation_reason: TextEdit,
     /// The device or source picker whose list is open.
     pub open: Option<&'static str>,
@@ -380,6 +382,7 @@ impl Default for UiState {
             poke_reply: TextEdit::new(""),
             group_search: TextEdit::new(""),
             away_message: TextEdit::new(""),
+            passing_name: TextEdit::new(""),
             moderation_reason: TextEdit::new(""),
             open: None,
             member_menu: None,
@@ -634,6 +637,9 @@ impl App {
         mirror(&mut self.ui.group_search, &group_query);
         let away = self.server().away_draft.clone().unwrap_or_default();
         mirror(&mut self.ui.away_message, &away);
+        let passing = self.server().passing_name.as_ref();
+        let passing = passing.map_or(String::new(), |draft| draft.name.clone());
+        mirror(&mut self.ui.passing_name, &passing);
         let reason = self
             .server()
             .moderation

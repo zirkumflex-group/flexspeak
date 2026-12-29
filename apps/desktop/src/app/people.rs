@@ -53,6 +53,30 @@ pub fn listed(names: &[&str]) -> String {
     }
 }
 
+/// What a click on somebody in the tree does to who is picked, as in a list of files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    /// Them alone, or nobody if they were that already.
+    Only,
+    /// ⌘/Ctrl: them too, or no longer them.
+    Toggle,
+    /// Shift: everybody from the one clicked last to them, and nobody else.
+    Range,
+    /// Both: the same, beside those picked already.
+    AddRange,
+}
+
+impl Pick {
+    pub(crate) fn with(mods: rune::Mods) -> Self {
+        match (mods.shift, mods.cmd) {
+            (false, false) => Self::Only,
+            (false, true) => Self::Toggle,
+            (true, false) => Self::Range,
+            (true, true) => Self::AddRange,
+        }
+    }
+}
+
 /// How long a message to be away with can be: what TeamSpeak's servers take.
 pub const AWAY_LENGTH: usize = 80;
 
@@ -173,18 +197,28 @@ impl App {
         Some(ids)
     }
 
-    pub(super) fn select_member(&mut self, id: u16, toggle: bool) {
-        if toggle {
-            if !self.server_mut().selected_members.remove(&id) {
-                self.server_mut().selected_members.insert(id);
-            }
-        } else if self.server().selected_members.len() == 1
-            && self.server().selected_members.contains(&id)
+    pub(super) fn select_member(&mut self, id: u16, pick: Pick) {
+        let server = self.server_mut();
+        if matches!(pick, Pick::Range | Pick::AddRange)
+            && let Some(range) = server.range_to(id)
         {
-            self.server_mut().selected_members.clear();
-        } else {
-            self.server_mut().selected_members = BTreeSet::from([id]);
+            // It still starts where it did, so the next Shift-click makes it longer or shorter.
+            if pick == Pick::Range {
+                server.selected_members.clear();
+            }
+            server.selected_members.extend(range);
+            return;
         }
+        let picked = &mut server.selected_members;
+        match pick {
+            Pick::Toggle if picked.remove(&id) => {}
+            Pick::Toggle | Pick::AddRange => {
+                picked.insert(id);
+            }
+            Pick::Only if picked.len() == 1 && picked.contains(&id) => picked.clear(),
+            Pick::Only | Pick::Range => *picked = BTreeSet::from([id]),
+        }
+        server.picked_last = Some(id);
     }
 
     pub(super) fn select_client(&mut self, id: Option<u16>) {
@@ -252,6 +286,15 @@ impl App {
             return self.update(Message::Join(channel));
         }
         Task::none()
+    }
+
+    /// Whom Move Everyone Here takes along: those in your channel and yourself, but for the ones
+    /// the server has said you may not move, who come second.
+    pub(crate) fn your_channel_moves(&self) -> (Vec<u16>, Vec<&client::Member>) {
+        let members = self.server().state.current_members();
+        let (go, stay): (Vec<_>, Vec<_>) =
+            (members.iter()).partition(|member| member.is_self || member.can_move != Some(false));
+        (go.iter().map(|member| member.id).collect(), stay)
     }
 
     pub(super) fn poke_people(&mut self, ids: Vec<u16>) -> Task {

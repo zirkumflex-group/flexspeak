@@ -20,7 +20,7 @@ fn double_clicking_someone_opens_their_private_chat() {
     );
     assert!(rt.state.ui.chat_input.focused, "ready to write");
     assert!(rt.find("chat-tab-uid-2").is_some());
-    // Your own row does nothing.
+    // Your own row has no chat to open.
     let (x, y) = rt.find("member-1").unwrap();
     rt.pointer_move(x, y);
     rt.frame(1.0 / 60.0);
