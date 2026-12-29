@@ -18,7 +18,7 @@ use crate::client::{Channel, SpacerAlign};
 /// glance as it is.
 pub const LARGE: usize = 40;
 /// From how many empty channels a numbered run takes one row: two are as short by themselves.
-const RUN: usize = 3;
+pub(super) const RUN: usize = 3;
 
 /// What a label says of the section under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,8 +30,6 @@ pub struct Head {
     pub joinable: bool,
     /// Open unless closed by hand.
     pub starts_open: bool,
-    /// It heads sections, which have headings of their own and may be closed themselves.
-    pub sections: bool,
 }
 
 /// How a channel is drawn.
@@ -67,7 +65,8 @@ pub enum Line {
         step: usize,
         gap: Gap,
     },
-    /// Empty channels that differ in a number alone.
+    /// Empty channels that differ in a number alone. In a steady tree the others of them too, whose
+    /// people are in the [`Line::People`] after it.
     Run {
         /// What they share.
         name: String,
@@ -76,12 +75,18 @@ pub enum Line {
         step: usize,
         gap: Gap,
     },
-    /// A heading over several sections, on a server whose tree Flexspeak knows (`lyl`).
-    Area {
-        /// Not a channel's. Its name is in [`Tree::names`].
-        id: u64,
-        head: Option<Head>,
-        gap: Gap,
+    /// The people of a channel that has its row elsewhere in a steady tree: its number in a run, or
+    /// the label over a section.
+    People {
+        place: usize,
+        /// The number that says which of the run it is, or nothing under a label.
+        number: String,
+        step: usize,
+    },
+    /// The server's own line across a steady tree.
+    Rule {
+        /// What it says of the sections after it, if anything.
+        words: String,
     },
 }
 
@@ -89,15 +94,28 @@ pub enum Line {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Shown {
     pub name: String,
-    /// A few quiet words beside a heading.
+    /// A few quiet words beside it.
     pub note: String,
+    /// How far into the name it only says what part of the server a section belongs to.
+    pub lead: usize,
 }
 
 impl From<&str> for Shown {
     fn from(name: &str) -> Self {
         Self {
             name: name.to_owned(),
-            note: String::new(),
+            ..Self::default()
+        }
+    }
+}
+
+impl Shown {
+    /// The name with its note, where nothing beside it tells it from another one.
+    pub fn in_full(self) -> String {
+        if self.note.is_empty() {
+            self.name
+        } else {
+            format!("{} · {}", self.name, self.note)
         }
     }
 }
@@ -121,6 +139,9 @@ pub struct Tree {
     pub labels: Vec<u64>,
     /// The lines that say something else than their channel's name, by its id.
     pub names: HashMap<u64, Shown>,
+    /// Every channel keeps a row of its own whoever is in it (`lyl`): people alone make rows come
+    /// and go.
+    pub steady: bool,
 }
 
 /// Lays a tree out in its order: `current` is the channel you are in. Without `everyone` you see
@@ -146,7 +167,6 @@ pub fn of(channels: &[Channel], current: Option<u64>, set: Set, everyone: bool) 
                 quiet: 0,
                 joinable: false,
                 starts_open: false,
-                sections: false,
             });
             head.quiet += 1;
             head.joinable |= channel.join_access.open_to_you();
@@ -206,7 +226,7 @@ pub fn of(channels: &[Channel], current: Option<u64>, set: Set, everyone: bool) 
             gap,
         });
     });
-    tree.lines = runs(channels, lines, |place| &channels[place].name);
+    tree.lines = runs(channels, lines);
     tree
 }
 
@@ -248,7 +268,7 @@ pub fn within(channels: &[Channel], place: usize) -> &[Channel] {
 }
 
 /// Whether someone is in each channel or in one below it, or you are.
-fn used(channels: &[Channel], current: Option<u64>) -> Vec<bool> {
+pub(super) fn used(channels: &[Channel], current: Option<u64>) -> Vec<bool> {
     let mut used = vec![false; channels.len()];
     // From the end, each channel hands that to the ones above it.
     let mut below = Vec::<(usize, bool)>::new();
@@ -295,10 +315,10 @@ fn walk(
 }
 
 /// A name cut at one of its numbers: what is before it, the number, what is after it.
-type Cut<'a> = (&'a str, &'a str, &'a str);
+pub(super) type Cut<'a> = (&'a str, &'a str, &'a str);
 
 /// Every way to cut a name at a number, the last first: that is the one that counts most often.
-fn cuts(name: &str) -> Vec<Cut<'_>> {
+pub(super) fn cuts(name: &str) -> Vec<Cut<'_>> {
     let mut found = Vec::new();
     let mut end = name.len();
     while let Some(last) = name[..end].rfind(|c: char| c.is_ascii_digit()) {
@@ -315,7 +335,7 @@ fn cuts(name: &str) -> Vec<Cut<'_>> {
 
 /// What a run is called: the name without its number and what only held that in place. Nothing
 /// where no word is left.
-fn called((before, _, after): Cut) -> Option<String> {
+pub(super) fn called((before, _, after): Cut) -> Option<String> {
     let before = before.trim_end_matches(|c: char| !c.is_alphanumeric() && !")]}".contains(c));
     let after = if after.chars().any(char::is_alphanumeric) {
         after.trim()
@@ -332,12 +352,8 @@ fn called((before, _, after): Cut) -> Option<String> {
 }
 
 /// Gives each run of empty channels one line, after those of the run that have people in them.
-/// `name` is what a channel goes by there.
-pub(super) fn runs<'a>(
-    channels: &[Channel],
-    lines: Vec<Line>,
-    name: impl Fn(usize) -> &'a str,
-) -> Vec<Line> {
+fn runs(channels: &[Channel], lines: Vec<Line>) -> Vec<Line> {
+    let name = |place: usize| channels[place].name.as_str();
     // Alike but for the name: what a line of numbers says of one, it says of all.
     let kind = |place: usize| {
         let channel = &channels[place];
@@ -548,7 +564,9 @@ mod tests {
                     let numbers: Vec<_> = numbers.iter().map(|(_, n)| n.as_str()).collect();
                     (*step, *gap, format!("{name}: {}", numbers.join(" ")))
                 }
-                Line::Area { .. } => unreachable!("only a tree Flexspeak knows has those"),
+                Line::People { .. } | Line::Rule { .. } => {
+                    unreachable!("only a steady tree has those")
+                }
             };
             if gap == Gap::Section {
                 read.push(String::new());
@@ -639,8 +657,7 @@ mod tests {
                 open: false,
                 quiet: 2,
                 joinable: true,
-                starts_open: true,
-                sections: false
+                starts_open: true
             }
         );
     }

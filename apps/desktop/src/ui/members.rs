@@ -11,6 +11,7 @@ use rune_kit::{Kit, MenuEntry, MenuItem};
 use super::menus::{self, INSET, glyph, heading};
 use super::monster::words::{local_date, moment, short_date};
 use super::places::{self, Row};
+use super::sections::Shown;
 use super::theme::{Theme, radius, size, ty};
 use super::{MemberDrag, dispatch, icons};
 use crate::contacts::Standing;
@@ -924,7 +925,7 @@ pub fn ghost(s: &App, t: &Theme, layer: &mut Vec<El>) {
         let mut channels = s.server().state.channels.iter();
         let channel = channels.find(|channel| channel.id == id)?;
         let shown = s.server().whole_tree().names.remove(&id);
-        Some(shown.map_or_else(|| channel.name.clone(), |shown| shown.name))
+        Some(shown.map_or_else(|| channel.name.clone(), Shown::in_full))
     });
     let label = match target {
         Some(channel) => format!("{who} → {channel}"),

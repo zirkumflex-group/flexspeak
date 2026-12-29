@@ -259,8 +259,9 @@ pub mod ty {
     pub const TREE: TextStyle = TextStyle::new(14.0, 420.0);
     pub const TREE_MEDIUM: TextStyle = TextStyle::new(14.0, 540.0);
     pub const TREE_STRONG: TextStyle = TextStyle::new(14.0, 640.0);
-    /// A channel known by its number alone, in a run of empty ones.
+    /// A channel known by its number alone, in a run of them, and one of those with people in it.
     pub const RUN_NUMBER: TextStyle = TextStyle::new(13.0, 400.0).features("'tnum' 1");
+    pub const RUN_NUMBER_STRONG: TextStyle = TextStyle::new(13.0, 680.0).features("'tnum' 1");
     pub const SMALL: TextStyle = TextStyle::new(11.5, 400.0);
     pub const SMALL_STRONG: TextStyle = TextStyle::new(11.5, 600.0);
     pub const CAPTION: TextStyle = TextStyle::new(11.0, 400.0);

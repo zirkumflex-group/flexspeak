@@ -51,20 +51,6 @@ pub struct Role {
     pub icon: u32,
 }
 
-/// Which parts of the server somebody belongs to, by their roles.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Standing {
-    pub staff: bool,
-    pub police: bool,
-    pub rescue: bool,
-    pub taxi: bool,
-    pub news: bool,
-    /// Looks after the clans, for the community.
-    pub clans: bool,
-    pub media: bool,
-    pub vip: bool,
-}
-
 /// The roles that say who somebody is, by their ids on the server.
 #[derive(Debug, Default)]
 pub struct Roles {
@@ -251,26 +237,6 @@ impl Roles {
         }
         roles.sort_by_key(|role| role.kind);
         roles
-    }
-
-    pub fn standing(&self, member: &Member) -> Standing {
-        let mut standing = Standing::default();
-        for (_, _, role) in member
-            .server_groups
-            .iter()
-            .filter_map(|id| self.server.get(id))
-        {
-            let looks_after = |word: &str| role.kind == Kind::Community && role.name.contains(word);
-            standing.staff |= role.kind == Kind::Staff || role.name == IN_TEAM;
-            standing.police |= role.kind == Kind::Police || looks_after("Polizei");
-            standing.rescue |= role.kind == Kind::Rescue || looks_after("THW");
-            standing.taxi |= role.kind == Kind::Taxi || looks_after("Taxi");
-            standing.news |= looks_after("ANN");
-            standing.clans |= looks_after("Gang");
-            standing.media |= role.kind == Kind::Media;
-            standing.vip |= role.kind == Kind::Vip;
-        }
-        standing
     }
 }
 
@@ -463,31 +429,5 @@ mod tests {
         assert_eq!(names(&[7001, 254]), ["THW-Präsident"]);
         assert!(names(&[7002]).is_empty());
         assert_eq!(names(&[7003, 262]), ["Polizeiinspektor"]);
-    }
-
-    #[test]
-    fn your_roles_say_which_parts_are_yours() {
-        let roles = Roles::read(&state(&[]));
-        let of = |held: &[u64]| roles.standing(&member(held, 0));
-        let nobody = Standing::default();
-        assert_eq!(of(&[220, 285, 215, 447]), nobody);
-        assert_eq!(
-            of(&[261, 240]),
-            Standing {
-                police: true,
-                vip: true,
-                ..nobody
-            }
-        );
-        // Who looks after the police for the community belongs there as well.
-        assert!(of(&[423]).police && !of(&[423]).staff);
-        assert!(of(&[422]).rescue && of(&[244]).rescue);
-        assert!(of(&[281]).taxi && of(&[280]).taxi);
-        assert!(of(&[208]).staff && of(&[217]).media);
-        assert!(of(&[281]).news && !of(&[280]).news && of(&[456]).clans);
-        // Also without a picture: a team lead, everyone in the team, an old VIP role.
-        assert!(of(&[421]).staff && of(&[233]).staff && of(&[299]).vip);
-        // A medal and a ban make nobody an officer.
-        assert_eq!(of(&[328, 357, 376]), nobody);
     }
 }

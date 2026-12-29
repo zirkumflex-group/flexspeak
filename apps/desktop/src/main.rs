@@ -1035,8 +1035,7 @@ impl ServerSession {
         let channels = &self.state.channels;
         let current = self.state.current.as_ref().map(|channel| channel.id);
         if self.as_lyl() {
-            let standing = self.role_icons.standing;
-            return ui::lyl::tree(channels, current, set, everyone, standing);
+            return ui::lyl::tree(channels, current, set.folded);
         }
         ui::sections::of(channels, current, set, everyone)
     }
@@ -6980,12 +6979,10 @@ impl App {
         }
         let server = self.server();
         let address = server.address.trim().to_owned();
-        // Channels deleted since are dropped as the sets are saved. Not every heading is one.
-        let labels = server.tree(true).labels;
+        // Channels deleted since are dropped as the sets are saved.
         let still = |ids: &HashSet<u64>| -> BTreeSet<u64> {
             let channels = server.state.channels.iter().map(|channel| channel.id);
-            let known = channels.chain(labels.iter().copied());
-            known.filter(|id| ids.contains(id)).collect()
+            channels.filter(|id| ids.contains(id)).collect()
         };
         let folded = still(&server.collapsed_channels);
         let open = still(&server.open_sections);

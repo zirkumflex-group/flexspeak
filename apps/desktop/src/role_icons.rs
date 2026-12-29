@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::client::{Member, Snapshot};
-use crate::lyl::{self, Role, Roles, Standing};
+use crate::lyl::{self, Role, Roles};
 
 /// The longest side a picture is kept at: a row's 16 points at three times the size.
 const SIZE: u32 = 48;
@@ -16,8 +16,6 @@ const SIZE: u32 = 48;
 pub struct RoleIcons {
     /// By client number, for those with a role to show.
     people: HashMap<u16, Vec<Role>>,
-    /// What your own roles say of you.
-    pub standing: Standing,
     pictures: HashMap<u32, rune::Pixels>,
     /// The pictures asked for on this connection.
     asked: HashSet<u32>,
@@ -38,10 +36,6 @@ impl RoleIcons {
             .map(|member| (member.id, roles.of(member)))
             .filter(|(_, held)| !held.is_empty())
             .collect();
-        self.standing = everyone()
-            .find(|member| member.is_self)
-            .map(|me| roles.standing(me))
-            .unwrap_or_default();
         let mut due = Vec::new();
         for member in state.current_members().iter().chain(everyone()) {
             for role in self.shown(member) {
