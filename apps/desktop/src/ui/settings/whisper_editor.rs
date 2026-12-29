@@ -9,13 +9,14 @@
 use rune::{El, Key as Pressed, Tx, col, el, icon, row, text};
 use rune_kit::{Checkbox, Kit, TextInput};
 
+use super::super::dispatch::dispatch;
 use super::super::places::{self, Row as Place};
 use super::super::theme::{Theme, size, ty};
 use super::super::widgets::{
     LINE_GAP, LINE_LABEL, Variant, button, choice_of_words, dialog_body, error_text, faint, field,
     line, muted, picker, scroll_group, tick,
 };
-use super::super::{dispatch, home, icons, take_buttons};
+use super::super::{home, icons, take_buttons};
 use super::shortcuts_page::shortcut_field;
 use super::{matches, plain};
 use crate::whisper::{Entry, Group, GroupKind, Key, MOST_TARGETS, Scope, Whom, find_channel};

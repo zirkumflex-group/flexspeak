@@ -7,7 +7,7 @@
 //! is on. Private and server messages and pokes never leave this computer.
 //!
 //! As in `settings_sync`, nothing here touches the network or the clock: each call takes the time
-//! and returns what `main` should send. Tests feed in made-up answers.
+//! and returns what `app` should send. Tests feed in made-up answers.
 
 use std::time::{Duration, Instant};
 
@@ -281,7 +281,7 @@ impl Line {
     }
 }
 
-/// Something for `main` to send, under the identity you're connected with.
+/// Something for `app` to send, under the identity you're connected with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     /// Read what the backend keeps of this channel.

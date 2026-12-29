@@ -1,8 +1,9 @@
 //! LiveYourLife's channel list while people come and go: on none of the frames until it is at
 //! rest again does anything move that needn't.
 
+use super::super::super::dispatch::dispatch;
 use super::*;
-use crate::ui::{dispatch, home};
+use crate::ui::home;
 use client::Event;
 
 type Scene = fn(&mut App);
@@ -343,7 +344,7 @@ fn the_channel_you_join_stays_under_the_pointer() {
     let ways = [(899, 1144), (899, 890), (899, 876), (949, 960), (960, 943)];
     for ((from, to), down) in ways.into_iter().flat_map(|way| [(way, 0.6), (way, 0.97)]) {
         let mut rt = runtime(lyl::lyl, WINDOW);
-        rt.poll = Some(crate::ui::poll);
+        rt.poll = Some(crate::ui::polling::poll);
         settle(&mut rt);
         go(&mut rt, from);
         settle(&mut rt);
@@ -443,7 +444,7 @@ fn nothing_drops_at_the_end_of_the_list() {
         .flat_map(|scene| [0.0, 10.0, 60.0].map(|away| (scene, away)))
     {
         let mut rt = runtime(scene, WINDOW);
-        rt.poll = Some(crate::ui::poll);
+        rt.poll = Some(crate::ui::polling::poll);
         settle(&mut rt);
         for (at, room) in (0..).zip(rooms) {
             arrive(&mut rt, room, 500 + 10 * at..508 + 10 * at);
@@ -538,7 +539,7 @@ fn who_leaves_at_the_end_moves_what_is_above_once() {
 fn coming_back_finds_the_list_as_you_left_it() {
     for (minimized, moved) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut rt = runtime(lyl::lyl_police, WINDOW);
-        rt.poll = Some(crate::ui::poll);
+        rt.poll = Some(crate::ui::polling::poll);
         settle(&mut rt);
         let (channel, me) = rt.state.server().own_place().expect("you");
         let you = format!("member-{me}");

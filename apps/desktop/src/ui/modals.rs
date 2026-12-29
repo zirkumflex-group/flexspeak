@@ -5,8 +5,8 @@
 use rune::{El, col, el, icon, row, text};
 use rune_kit::{Checkbox, Dialog, Kit};
 
-use super::UserVolumeTarget;
 use super::icons;
+use super::state::UserVolumeTarget;
 use super::theme::{Theme, size, ty};
 use super::widgets::{
     Range, Variant, button, choice_of_words, error_text, faint, field, muted, slider_with_home,

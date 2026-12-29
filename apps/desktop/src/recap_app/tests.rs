@@ -5,11 +5,11 @@ use flexspeak_api::usage::{Metric, UsageAgreement};
 
 use super::*;
 use crate::alerts::Source;
+use crate::app::tests::{chat_event, collecting};
 use crate::client::Event;
 use crate::hub::Talked;
 use crate::monster::{Action, Gate};
 use crate::recap::{Answer, Effect, Recap};
-use crate::tests::{chat_event, collecting};
 use crate::{Message, SettingsPage, reports, settings, settings_sync};
 
 /// Connected as "Me" with Mara (2) and Theo (3) in the Lobby, signed in to account 1, with the

@@ -7,9 +7,10 @@ use chrono::NaiveDate;
 use rune::{Color, El, TextStyle, col, el, row, text};
 use rune_kit::Kit;
 
+use super::super::dispatch::send;
+use super::super::icons;
 use super::super::theme::{Theme, motion, radius, rgb, ty};
 use super::super::widgets::{Variant, button, choice, field, muted};
-use super::super::{icons, send};
 use super::add::aliases_info;
 use super::cards::{CARD_RATIO, CORNER, SMALL_CARD, cabinet, dot, flavour_can, hovering};
 use super::collection::{Stack, Viewing, grid, more, tile};

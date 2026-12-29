@@ -1,3 +1,5 @@
+//! TeamSpeak's commands and signals about streams, written and read.
+
 use super::{MAX_SDP_BYTES, StreamInfo};
 use anyhow::{Result, bail, ensure};
 use serde_json::Value;
@@ -170,7 +172,7 @@ pub fn offer(sdp: &str) -> Result<Input> {
 }
 
 /// Whether an SDP's video section offers RTX, so resends and padding travel on a stream of their
-/// own (see `video_codecs` in `publish_media.rs`).
+/// own (see `video_codecs` in `publish_media/native/viewers.rs`).
 pub fn video_rtx(sdp: &str) -> bool {
     let mut lines = sdp.lines().skip_while(|line| !line.starts_with("m=video "));
     let Some(media) = lines.next() else {

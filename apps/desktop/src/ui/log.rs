@@ -6,11 +6,12 @@ use std::borrow::Cow;
 use rune::{Cx, Drag, El, GrowthSpec, Phase, ScrollSpec, Span, Tx, col, el, icon, rich, row, text};
 use rune_kit::{Kit, Menu, MenuItem, Placement, TextInput};
 
+use super::dispatch::{dispatch, send};
 use super::home::WORDS;
+use super::icons;
 use super::menus;
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{Variant, button, faint, icon_button, icon_button_with, muted};
-use super::{dispatch, icons, send};
 use crate::{App, Message};
 
 /// Dragged shorter than this, the log folds to its line.

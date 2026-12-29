@@ -4,6 +4,7 @@
 
 use super::chat_panel::element;
 use super::*;
+use crate::hub;
 use client::Command;
 use rune::{ElementInfo, Key};
 use tokio::sync::mpsc;
@@ -655,7 +656,7 @@ fn a_loss_told_while_the_window_was_minimized_is_taken_back_as_it_returns() {
     told(&mut rt, stopped);
     assert_eq!(rt.state.shown_toasts, ["Disconnected from Zirkumflex"]);
     assert_eq!(rt.state.toast_links.len(), 1);
-    rt.poll = Some(crate::ui::poll);
+    rt.poll = Some(crate::ui::polling::poll);
     settle(&mut rt);
     assert!(rt.state.toast_links.is_empty());
 }

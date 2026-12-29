@@ -4,7 +4,7 @@
 use rune::{El, Tx, col, el, row};
 use rune_kit::{Kit, Select, SelectOption};
 
-use super::super::dispatch;
+use super::super::dispatch::dispatch;
 use super::super::theme::{Theme, size};
 use super::super::widgets::{
     Range, Variant, button, choice_of_words, form_row, live_meter, percent_slider, picker,

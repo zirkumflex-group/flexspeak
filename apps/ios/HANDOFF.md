@@ -187,8 +187,9 @@ through screen mirroring, and a viewer can't ask for a lower quality: the publis
 The page is the desktop's, underneath: `rust/src/collection.rs` compiles the desktop's
 `monster.rs` (the rules, the sign-in state machine in `monster/online.rs`) and `backend_api.rs`
 (the collection server's client) into the library and runs what the tracker asks for, as
-`main.rs` does on desktop. Swift sends it JSON commands (`flexspeak_collection_command`) and
-draws the JSON state it answers with (`Monster.swift`, `MonsterView.swift`, `SignInView.swift`).
+`app/monster_page.rs` does on desktop. Swift sends it JSON commands
+(`flexspeak_collection_command`) and draws the JSON state it answers with (`Monster.swift`,
+`MonsterView.swift`, `SignInView.swift`).
 Flavours, rarities, the caffeine curve and the board's figures all come from Rust, so the phone
 never works one out differently.
 
@@ -248,6 +249,11 @@ uses to `rust/Cargo.toml` (same version as `apps/desktop/Cargo.toml`). The sessi
 must not reach into app-only ones (`settings`, `chat_store`, `ui`, …); move the type they need
 into the session's module and re-export it from the old place.
 
+The library names those files by path (`#[path = "…/client.rs"] mod client;`), and Rust then looks
+for their own modules beside them rather than in a folder of their name. So a file named there says
+where each of its modules is: `#[path = "client/tree.rs"] mod tree;` in `client.rs`, for its tests
+too. Only the ones named by path need that; what is under `streaming/mod.rs` doesn't.
+
 Signing from an SSH session needs the login keychain unlocked in that same session
 (`security unlock-keychain` and `xcodebuild` in one `ssh` call): unlocked in another session,
 `codesign` still fails with `errSecInternalComponent`.
@@ -274,8 +280,8 @@ All in `apps/desktop/src`, gated so desktop behaviour stays the same:
   has the playback opened again with it: a phone's are one device.
 - `usage.rs`: no `ProcessMonitor` on iOS.
 - `streaming/*`: watching and publishing enabled on iOS; `broadcast.rs` hands pictures
-  from the extension to the running share; `publish_media.rs` converts them from NV12 and turns
-  the size limit with the phone.
+  from the extension to the running share; `publish_media/native/pictures.rs` converts them from
+  NV12 and turns the size limit with the phone.
 - `audio_processing.rs`: WebRTC's echo cancellation, noise suppression and voice activation
   (`native_audio.rs`, `native/audio.cpp`) are built for Mac and Windows only, so on iOS they are
   off, as on Linux.
@@ -290,9 +296,10 @@ the normal publishing path. Video only: no sound, no camera.
 ### Earlier fix: share stopped when a second viewer joined
 
 > **Not carried over.** `main` has since fixed this its own way: a viewer who can't be offered a
-> connection leaves alone (`leave` in `publish_media.rs`), and connection details go out one a
-> viewer at a time (`publishing.rs`, tests `viewers_who_join_the_moment_a_share_starts_cannot_end_it`
-> and `a_full_command_queue_costs_a_viewer_their_turn_and_not_the_share`). `CandidateFilter`
+> connection leaves alone (`leave` in `publish_media/native/viewers.rs`), and connection details go
+> out one a viewer at a time (`publishing/share.rs`, tests
+> `viewers_who_join_the_moment_a_share_starts_cannot_end_it` and
+> `a_full_command_queue_costs_a_viewer_their_turn_and_not_the_share`). `CandidateFilter`
 > and `Output::Rejected` below exist only on `feature/ios-app`. If a phone's many addresses
 > still crowd the queue with real viewers, the filter is the thing to bring back.
 

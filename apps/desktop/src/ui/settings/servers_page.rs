@@ -8,12 +8,13 @@
 use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, Select, SelectOption, Switch};
 
+use super::super::dispatch::dispatch;
 use super::super::theme::{Theme, radius, size, ty};
 use super::super::widgets::{
     LINE_GAP, LINE_LABEL, Variant, button, divider, error_text, faint, field, icon_button, line,
     select_field,
 };
-use super::super::{dispatch, home, icons, modals, rail};
+use super::super::{home, icons, modals, rail};
 use super::profile_page::identity_note;
 use super::{Action, Row, Section, bookmarks, found_at, item, title_key};
 use crate::onboarding::address_key;

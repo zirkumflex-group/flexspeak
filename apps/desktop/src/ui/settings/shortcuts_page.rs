@@ -4,11 +4,13 @@
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
 
+use super::super::dispatch::{dispatch, send};
+use super::super::icons;
+use super::super::keys::alt_gr;
 use super::super::theme::{Theme, radius, size, ty};
 use super::super::widgets::{
     Variant, button, error_text, faint, form_row, form_row_with, icon_button,
 };
-use super::super::{alt_gr, dispatch, icons, send};
 use super::{Row, Section, control_width, item, switch, trailing};
 use crate::whisper::Key as WhisperKey;
 use crate::whisper_app::EDITOR;

@@ -4,8 +4,8 @@
 //! each day goes to your account once it is over ([`sending`]): what is in one is decided in
 //! `flexspeak_api::usage`.
 //!
-//! `main` says once a second what is going on ([`Moment`]) and mentions what happens in between
-//! ([`Recap::note`]). No sound, no text and no window title comes near this.
+//! `recap_app` says once a second what is going on ([`Moment`]) and mentions what happens in
+//! between ([`Recap::note`]). No sound, no text and no window title comes near this.
 
 mod sending;
 mod store;

@@ -1,4 +1,9 @@
-use super::{Stats, Surface, protocol::Input};
+//! Receives one watched stream: its WebRTC connection, with picture and sound put on a
+//! [`Surface`].
+
+use super::Stats;
+use super::protocol::Input;
+use super::surface::Surface;
 use anyhow::Result;
 use serde_json::Value;
 use std::sync::Arc;
@@ -530,7 +535,7 @@ mod native {
                 let (sy, su, sv) = source.strides();
                 for row in 0..h as usize {
                     for x in 0..w as usize {
-                        let actual = crate::streaming::i601_pixel(
+                        let actual = crate::streaming::surface::i601_pixel(
                             y[row * sy as usize + x],
                             u[(row / 2) * su as usize + x / 2],
                             v[(row / 2) * sv as usize + x / 2],

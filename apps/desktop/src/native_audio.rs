@@ -1,3 +1,6 @@
+//! WebRTC's audio processing and voice detection, by way of the C interface in
+//! `native/audio.cpp`.
+
 use anyhow::{Result, anyhow, ensure};
 use std::{ffi::c_void, ptr::NonNull};
 

@@ -1,3 +1,5 @@
+//! The steps of setup, and what a nickname and a server's address may be.
+
 use crate::settings::DefaultChannel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

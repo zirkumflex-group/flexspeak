@@ -6,9 +6,11 @@ use std::time::Instant;
 
 use rune::{El, Transition, Tx, col, el, icon, row, text};
 
+use super::dispatch::dispatch;
+use super::hover_list::HoverList;
 use super::theme::{Theme, motion, radius, shadow, size, ty};
 use super::widgets::divider;
-use super::{HoverList, charts, dispatch, icons};
+use super::{charts, icons};
 use crate::{App, Message, Tab, usage};
 
 /// The card's key's anchor: the readings in the title bar.

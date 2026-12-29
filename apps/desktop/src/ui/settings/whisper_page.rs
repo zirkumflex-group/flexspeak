@@ -5,12 +5,13 @@
 use rune::{Color, El, Icon, col, el, icon, row, text};
 use rune_kit::{Checkbox, Kit};
 
+use super::super::dispatch::dispatch;
+use super::super::icons;
 use super::super::theme::{Theme, radius, size, ty};
 use super::super::widgets::{
     Variant, button, dialog_body, error_text, faint, form_row, group_note, icon_button, muted,
     scroll_group,
 };
-use super::super::{dispatch, icons};
 use super::shortcuts_page::{shortcut_field, shortcut_row};
 use super::{Action, Row, Section, found_at, item, switch_to, title_key};
 use crate::whisper::{Entry, Key, List, Whom};

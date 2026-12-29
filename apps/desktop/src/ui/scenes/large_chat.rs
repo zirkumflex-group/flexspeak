@@ -1,10 +1,12 @@
 //! The large chat (`crate::large_chat`): a server without streams, where the conversation has the
 //! stage's place and the channels' edge can be dragged.
 
-use super::{
-    MARA, chat_file_cards, chat_grouped, chat_history_tabs, chat_search, chat_talk, connected, lyl,
-    poke_line, say, settings_at,
-};
+use super::chat::{MARA, chat_search, chat_talk, poke_line, say};
+use super::chat_files::chat_file_cards;
+use super::chat_history::{chat_grouped, chat_history_tabs};
+use super::connected::connected;
+use super::lyl;
+use super::settings_pages::settings_at;
 use crate::chat::{Layout, Scope, TabBar};
 use crate::settings::ColorScheme;
 use crate::{App, SettingsPage, settings};
@@ -22,7 +24,7 @@ fn on(s: &mut App) {
     if !s.server().streaming.active() {
         s.server_mut().streaming.reset();
     }
-    super::server_log_lines(s);
+    super::tree::server_log_lines(s);
     // Folding the chat of the other servers away does nothing to this one.
     s.chat_options.hidden = true;
 }
@@ -108,7 +110,7 @@ pub fn large_chat_files(s: &mut App) {
 
 /// Files on their way, over the message box.
 pub fn large_chat_sending(s: &mut App) {
-    super::chat_files(s);
+    super::chat_files::chat_files(s);
     on(s);
 }
 
@@ -168,7 +170,7 @@ fn share(s: &mut App, people: &[(u16, &str)]) {
 
 /// One of them watched: the stage as it is on any server, with the chat over its corner.
 pub fn large_chat_watching(s: &mut App) {
-    super::watching_solo(s);
+    super::watching::watching_solo(s);
     chat_talk(s);
     on(s);
     s.chat_options.hidden = false;
@@ -176,7 +178,7 @@ pub fn large_chat_watching(s: &mut App) {
 
 /// Settings > Extras with the servers' switches, one of them on.
 pub fn settings_large_chat(s: &mut App) {
-    super::settings_extras(s);
+    super::people::settings_extras(s);
     let last = s.servers.len() - 1;
     s.servers[last].large_chat = true;
 }

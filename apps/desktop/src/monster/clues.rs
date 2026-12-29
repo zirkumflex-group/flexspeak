@@ -9,7 +9,8 @@
 //! No clue ever lies, and until one is due, openings that differ only in it are the same to the
 //! last drop. docs/design-system.md has it as a table.
 
-use super::{Beat, Rarity, Reveal, flavours};
+use super::reveal::{Beat, Reveal};
+use super::{Rarity, flavours};
 
 /// How the liquid moves, one way for each line of flavours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -36,7 +36,7 @@ so the app doesn't have to keep asking.
 
 - The app gets the release, `SHA256SUMS.txt` and GitHub's per-file digest from GitHub, and only the
   bytes from here. A file that doesn't match is discarded and downloaded from GitHub instead
-  (`apps/desktop/src/updater.rs`, `download_into`). The worst a broken or compromised mirror can do is be slow.
+  (`download_into` in `apps/desktop/src/updater/download.rs`). The worst a broken or compromised mirror can do is be slow.
 - The sync publishes a release only after every file matches both `SHA256SUMS.txt` and GitHub's
   digest, and only with one rename of a complete directory, so a half-copied release is never served.
 - A release named on `/flexspeak/live` only makes the app check GitHub sooner. It installs what

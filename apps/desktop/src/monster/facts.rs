@@ -2,10 +2,8 @@
 //! add up to in other things, how lucky its cards are, and which flavours are likely to be next.
 //! All of it is worked out from the cans; none of it is kept or sent.
 
-use super::{
-    CAFFEINE_MG_PER_CAN, COMMON, Can, DRINKING_MINUTES, LITRES_PER_CAN, OTHER, Rarity, flavours,
-    offered,
-};
+use super::caffeine::{CAFFEINE_MG_PER_CAN, DRINKING_MINUTES};
+use super::{COMMON, Can, LITRES_PER_CAN, OTHER, Rarity, flavours, offered};
 
 /// The height of a half-litre can, in metres.
 const CAN_HEIGHT_M: f32 = 0.168;

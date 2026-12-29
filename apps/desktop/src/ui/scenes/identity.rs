@@ -3,7 +3,9 @@
 
 use std::time::{Duration, Instant};
 
-use super::{connected, drop_connection, identities, server_edit_connected};
+use super::connected::connected;
+use super::server_list::{identities, server_edit_connected};
+use super::servers::drop_connection;
 use crate::client::{Cause, Group};
 use crate::identity_app::Card;
 use crate::{App, settings};
@@ -109,7 +111,7 @@ pub fn identity_change(s: &mut App) {
 
 /// The identity a server connects with isn't on this computer.
 pub fn identity_gone(s: &mut App) {
-    super::home(s);
+    super::connected::home(s);
     s.servers[0].identity = "f".repeat(40);
     s.alerts.raise_at(
         "ts.zirkumflex.io",

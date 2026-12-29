@@ -5,12 +5,14 @@
 use rune::{El, col, row, text};
 use rune_kit::{Dialog, Kit};
 
+use super::dispatch::send;
+use super::settings;
+use super::state::GroupsTab;
 use super::theme::{Theme, size, ty};
 use super::widgets::{
     Variant, button, choice_of_words, dialog_body, error_text, faint, field, muted, scroll_group,
     tick, title_with,
 };
-use super::{GroupsTab, send, settings};
 use crate::client::{Group, Snapshot};
 use crate::{App, GroupEditDraft, GroupMark, Message, lyl};
 

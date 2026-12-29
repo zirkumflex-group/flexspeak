@@ -1,5 +1,5 @@
 //! When usage data goes to the server, and what each answer means. Nothing here touches the
-//! network: [`Sending::next`] says what to ask, and `main` asks it.
+//! network: [`Sending::next`] says what to ask, and `recap_app` asks it.
 
 use std::time::{Duration, Instant};
 

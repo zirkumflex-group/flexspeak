@@ -1,7 +1,6 @@
 //! Setup from its first page on, with and without TeamSpeak on the computer, and the servers
 //! brought over from it in Settings.
 
-use super::{settings_page, setup};
 use crate::audio::DeviceChoice;
 use crate::identities::Kept;
 use crate::monster::{FoundIdentity, Gate, TEAMSPEAK_SOURCE};
@@ -12,6 +11,8 @@ use crate::transmission::Mode;
 use crate::ts6_import::{Bookmark, Device, Imported, Program, Talk};
 use crate::{App, Message, settings};
 
+use super::settings_pages::settings_page;
+use super::setup::setup;
 use Program::{Six, Three};
 
 /// Bookmarks as TeamSpeak has them: a name, which may be empty, and an address.
@@ -253,7 +254,7 @@ fn signed_in_first(s: &mut App, from_account: FromAccount) {
     setup_sign_in(s);
     s.monster.gate = None;
     s.monster.session = Some("scene".into());
-    s.monster.me = Some(super::scene_me());
+    s.monster.me = Some(super::account::scene_me());
     s.setup.from_account = from_account;
 }
 
@@ -292,7 +293,7 @@ pub fn setup_from_account(s: &mut App) {
 /// Setup run again with a server saved. Two of TeamSpeak's servers are new here.
 pub fn setup_again(s: &mut App) {
     super::saved(s);
-    super::use_scene_server(s);
+    super::account::use_scene_server(s);
     s.shortcuts = None;
     plug_in(s);
     s.redo_setup();
@@ -307,7 +308,7 @@ pub fn setup_again(s: &mut App) {
 
 /// Signed in there, with the identity that came over from TeamSpeak to link as well.
 pub fn setup_account_identities(s: &mut App) {
-    super::setup_account_signed_in(s);
+    super::setup::setup_account_signed_in(s);
     let teamspeaks = FoundIdentity {
         source: TEAMSPEAK_SOURCE,
         name: "Default".into(),
@@ -315,7 +316,10 @@ pub fn setup_account_identities(s: &mut App) {
         linked: false,
         here: true,
     };
-    s.monster.gate = Some(Gate::Identity(vec![super::own_identity(false), teamspeaks]));
+    s.monster.gate = Some(Gate::Identity(vec![
+        super::account::own_identity(false),
+        teamspeaks,
+    ]));
 }
 
 /// Settings > Servers, asking TeamSpeak for the servers that aren't saved yet.

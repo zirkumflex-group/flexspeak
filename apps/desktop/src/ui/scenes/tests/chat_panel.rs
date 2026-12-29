@@ -532,7 +532,7 @@ fn poked_beside_many(s: &mut App) {
         chat.open(Scope::Private(key.into()), name, true);
         chat.open(Scope::Channel, "", true);
     }
-    s.server_mut().pokes.push(crate::Poke {
+    s.server_mut().pokes.push(crate::pokes::Poke {
         from: THEO.1.into(),
         key: THEO.0.into(),
         message: String::new(),

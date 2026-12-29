@@ -4,9 +4,10 @@ use chrono::NaiveDate;
 use rune::{Color, El, col, el, icon, row, text};
 use rune_kit::Kit;
 
+use super::super::dispatch::send;
+use super::super::icons;
 use super::super::theme::{Theme, radius, rgb, size, ty};
 use super::super::widgets::{Variant, button, choice, error_text, flush_end, muted, well};
-use super::super::{icons, send};
 use super::cards::hovering;
 use super::collection;
 use super::figures::{ByDay, figures, share_bar};
