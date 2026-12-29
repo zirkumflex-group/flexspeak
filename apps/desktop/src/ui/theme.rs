@@ -253,6 +253,8 @@ pub mod ty {
     /// What people write to each other, and who wrote it: a step above body text, since it is
     /// read at a glance, often from the other monitor.
     pub const CHAT: TextStyle = TextStyle::new(14.0, 400.0);
+    /// What somebody poked you with: the one thing on its card to read at a glance.
+    pub const POKE: TextStyle = TextStyle::new(15.0, 500.0);
     pub const CHAT_STRONG: TextStyle = TextStyle::new(14.0, 600.0);
     /// Names in the channel tree, a step above body text so the tree reads at a glance: people
     /// and empty channels, a channel with people in it, and your own channel.

@@ -717,6 +717,19 @@ impl Chat {
         self.note_sent(number, scope, text, draft, None, now);
     }
 
+    /// As [`Chat::sent`], for a message written elsewhere than in the box, whose draft stays:
+    /// `written` is what was typed, for the box should the server refuse it.
+    pub fn sent_beside(
+        &mut self,
+        number: u64,
+        scope: Scope,
+        text: &str,
+        written: &str,
+        now: Instant,
+    ) {
+        self.note_sent(number, scope, text, written.trim().to_owned(), None, now);
+    }
+
     /// As [`Chat::sent`], for line `id`, which the server turned away before: it goes, and
     /// comes back like any other.
     pub fn sent_again(&mut self, number: u64, id: u64, text: &str, now: Instant) {
@@ -1714,6 +1727,11 @@ pub fn plain_up_to(text: &str, limit: usize) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+/// As much of `text` as a message can hold.
+pub fn fitting(text: &str) -> &str {
+    &text[..text.floor_char_boundary(MAX_BYTES)]
 }
 
 /// `text` with each tab as four spaces: a chat line has no tab stops, and without them the

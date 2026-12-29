@@ -15,7 +15,7 @@ use super::widgets::{
 use crate::client::Moderation;
 use crate::hub::SessionId;
 use crate::monster::{Flavour, flavours};
-use crate::{App, CutOff, Message, ModerationDraft, Poke, PokeDraft, ServerPasswordPrompt};
+use crate::{App, CutOff, Message, ModerationDraft, PokeDraft, ServerPasswordPrompt};
 
 /// Offers to copy a release that runs from Downloads or a disk image to where apps live.
 fn install(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, offer: &crate::install::Offer) {
@@ -838,89 +838,6 @@ fn moderation(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, draft: &Moderati
         .build(k, layer);
 }
 
-/// A poke someone sent you, until you close it; later ones queue behind it.
-fn poked(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, poke: &Poke) {
-    let mut body = col().w_full().px(16.0).pb(16.0).gap(12.0);
-    body = body.child(
-        row()
-            .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(
-                el().size(36.0, 36.0)
-                    .radius(18.0)
-                    .center()
-                    .fill(t.accent.alpha(0.16))
-                    .child(rune::icon(&icons::POKE, 18.0).color(t.accent)),
-            )
-            .child(if poke.message.is_empty() {
-                text("No message")
-                    .font(ty::BODY_STRONG)
-                    .color(t.muted)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .wrap()
-            } else {
-                // Its web addresses are links, as they are in chat.
-                let found = crate::chat::links(&poke.message);
-                super::chat::linked(t, poke.message.clone(), found, Vec::new())
-                    .font(ty::BODY_STRONG)
-                    .color(t.text)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .wrap()
-                    .wrap_anywhere()
-                    .selectable(true)
-            }),
-    );
-    match s.server().pokes.len().saturating_sub(1) {
-        0 => {}
-        1 => body = body.child(faint(t, "1 more poke waiting")),
-        more => body = body.child(faint(t, format!("{more} more pokes waiting"))),
-    }
-    // Reply opens the private chat with them, as a double-click on their row does: also with
-    // someone the tree leaves out, such as a server query client.
-    let reachable = s.live() && s.private_target(&poke.key).is_some();
-    body = body.child(
-        row()
-            .w_full()
-            .gap(size::GAP)
-            .child(el().grow(1.0))
-            .child(button(
-                t,
-                "dismiss-poke",
-                if s.server().pokes.len() > 1 {
-                    "Next"
-                } else {
-                    "Close"
-                },
-                None,
-                Variant::Secondary,
-                Some(Message::DismissPoke),
-            ))
-            .child(
-                button(
-                    t,
-                    "reply-poke",
-                    "Reply",
-                    None,
-                    Variant::Primary,
-                    reachable.then_some(Message::ReplyPoke),
-                )
-                .default_button(),
-            ),
-    );
-    Dialog::new("poked", title_with(&format!("{} poked you", poke.from)))
-        .open(true)
-        .fit()
-        .width(420.0)
-        .on_close(|s: &mut App| {
-            let _ = s.update(Message::DismissPoke);
-        })
-        .child(body)
-        .build(k, layer);
-}
-
 /// Before something is deleted for good: what goes, and why it didn't work the last time.
 #[allow(clippy::too_many_arguments)]
 fn delete_prompt(
@@ -1060,8 +977,6 @@ pub fn build(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         super::groups::dialog(s, t, k, layer, draft);
     } else if let Some(message) = &s.server().away_draft {
         away(s, t, k, layer, message);
-    } else if let Some(poke) = s.server().pokes.first() {
-        poked(s, t, k, layer, poke);
     } else if let Some(channel) = s.server().password_channel.and_then(|id| {
         s.server()
             .state

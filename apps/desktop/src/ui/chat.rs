@@ -3550,8 +3550,8 @@ pub fn toast(s: &App, t: &Theme) -> Option<El> {
         t,
         "chat-toast-reply",
         "Reply",
-        Some(&icons::REPLY),
-        Variant::Primary,
+        None,
+        Variant::Secondary,
         Some(open.clone()),
     ));
     let mut card = notices::card(t, "chat-toast", announced(entry))

@@ -1,6 +1,6 @@
 # Errors and server command pacing
 
-Problems show as notice cards stacked under the title bar, and under the strip about the connection while there is one (`apps/desktop/src/ui/notices.rs`, fed by `apps/desktop/src/alerts.rs`), one per source: connection and audio failures, server command rejection, join failures, settings load and save, shortcut registration, trace recording and export, and streaming failures. A card has a title, a sentence or two and at most one action. Notices never cover the window or take the keyboard; everything behind them keeps working. Over Settings, which takes every press while it is open, they are handed to it (`notices::OVER_SETTINGS`), so their buttons work there too.
+Problems show as notice cards stacked under the title bar, and under the strip about the connection while there is one (`apps/desktop/src/ui/notices.rs`, fed by `apps/desktop/src/alerts.rs`), one per source: connection and audio failures, server command rejection, join failures, settings load and save, shortcut registration, trace recording and export, and streaming failures. A card has a title, a sentence or two and at most one action. Pokes, updates and questions use the same cards. Notices never cover the window or take the keyboard; everything behind them keeps working. Over Settings, which takes every press while it is open, they are handed to it (`notices::OVER_SETTINGS`), so their buttons work there too.
 
 ## Error lifetime
 

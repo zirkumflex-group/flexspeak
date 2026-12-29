@@ -479,6 +479,12 @@ pub const SCENES: &[Scene] = &[
     ("poked", poked),
     ("poked-twice", poked_twice),
     ("poked-bbcode", poked_bbcode),
+    ("poked-watching", poked_watching),
+    ("poked-watching-light", poked_watching_light),
+    ("poked-reply", poked_reply),
+    ("poked-many", poked_many),
+    ("poked-left", poked_left),
+    ("poked-settings", poked_settings),
     ("away", away),
     ("share", share),
     ("share-opened", share_opened),
@@ -6528,6 +6534,67 @@ fn poked_twice(s: &mut App) {
         key: "uid-2".into(),
         message: String::new(),
     });
+}
+
+/// Pokes from several people while you watch a stream: Mara's share a card.
+fn poked_watching(s: &mut App) {
+    evening_watching(s);
+    for (from, key, message) in [
+        ("Mara", "uid-2", "Can you hear me?"),
+        (
+            "Mara",
+            "uid-2",
+            "Raid starts in 5, we still need a healer. Are you coming?",
+        ),
+        ("Ines", "uid-4", ""),
+    ] {
+        s.server_mut().pokes.push(crate::Poke {
+            from: from.into(),
+            key: key.into(),
+            message: message.into(),
+        });
+    }
+}
+
+fn poked_watching_light(s: &mut App) {
+    poked_watching(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// Writing back to the second of them.
+fn poked_reply(s: &mut App) {
+    poked_twice(s);
+    let _ = s.update(crate::Message::PokeReplyTo("uid-2".into()));
+    let _ = s.update(crate::Message::PokeReply("two minutes".into()));
+    s.sync_fields();
+}
+
+/// More people than there is room for cards.
+fn poked_many(s: &mut App) {
+    poked_twice(s);
+    for (from, key) in [("Ines", "uid-4"), ("Noor", "uid-5"), ("Jukebox", "uid-6")] {
+        s.server_mut().pokes.push(crate::Poke {
+            from: from.into(),
+            key: key.into(),
+            message: "Are you there?".into(),
+        });
+    }
+}
+
+/// Whoever poked you has left since, so there is nobody to answer.
+fn poked_left(s: &mut App) {
+    connected(s);
+    s.server_mut().pokes.push(crate::Poke {
+        from: "Kai".into(),
+        key: "uid-77".into(),
+        message: "Can you hear me?".into(),
+    });
+}
+
+/// A poke over Settings, in the bottom corner with the other notices.
+fn poked_settings(s: &mut App) {
+    poked(s);
+    s.settings_page = Some(SettingsPage::Notifications);
 }
 
 /// A poke whose message has BBCode in it, kept as the chat shows it: its words, with the
