@@ -3,6 +3,7 @@
 
 pub mod arrival;
 pub mod identity;
+pub mod large_chat;
 pub mod lyl;
 
 use std::sync::{LazyLock, OnceLock};
@@ -422,6 +423,11 @@ pub const SCENES: &[Scene] = &[
     ("settings-extras-light", settings_extras_light),
     ("settings-extras-new", settings_extras_new),
     ("settings-extras-search", settings_extras_search),
+    ("settings-large-chat", large_chat::settings_large_chat),
+    (
+        "settings-large-chat-none",
+        large_chat::settings_large_chat_none,
+    ),
     ("connected-no-extras", connected_no_extras),
     ("settings-contacts", settings_contacts),
     ("settings-contacts-nobody", settings_contacts_nobody),
@@ -766,6 +772,20 @@ pub const SCENES: &[Scene] = &[
     ("chat-streams", chat_streams),
     ("chat-fullscreen-streams", chat_fullscreen_streams),
     ("chat-stage-empty", chat_stage_empty),
+    ("large-chat", large_chat::large_chat),
+    ("large-chat-light", large_chat::large_chat_light),
+    ("large-chat-feed", large_chat::large_chat_feed),
+    ("large-chat-tabs", large_chat::large_chat_tabs),
+    ("large-chat-search", large_chat::large_chat_search),
+    ("large-chat-files", large_chat::large_chat_files),
+    ("large-chat-sending", large_chat::large_chat_sending),
+    ("large-chat-empty", large_chat::large_chat_empty),
+    ("large-chat-lyl", large_chat::large_chat_lyl),
+    ("large-chat-wide-side", large_chat::large_chat_wide_side),
+    ("large-chat-dragging", large_chat::large_chat_dragging),
+    ("large-chat-live", large_chat::large_chat_live),
+    ("large-chat-live-two", large_chat::large_chat_live_two),
+    ("large-chat-watching", large_chat::large_chat_watching),
     ("chat-collection", chat_collection),
     ("chat-collection-waiting", chat_collection_waiting),
     ("evening-chat-hidden", evening_chat_hidden),
@@ -9421,6 +9441,7 @@ mod tests {
     mod chat_panel;
     mod extras;
     mod fit;
+    mod large_chat;
     mod servers;
     mod shortcuts;
     mod steady;

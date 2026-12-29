@@ -33,7 +33,9 @@ mod statistics;
 mod streams;
 mod theme;
 mod video;
+pub(crate) use rail::width as rail_width;
 pub(crate) use theme::rgb;
+pub(crate) use theme::size::SIDEBAR;
 mod updates;
 mod widgets;
 
@@ -450,6 +452,8 @@ pub struct UiState {
     pub chat_opened: Option<Instant>,
     /// While the chat's top edge is dragged: the height it had before, as settings keep it.
     pub chat_before: Option<Option<u16>>,
+    /// The same for the line beside the sidebar, where the large chat lets it be dragged.
+    pub side_before: Option<Option<u16>>,
     pub chat_toast: Option<ChatToast>,
     /// The pointer is over the new message, which keeps it up.
     pub chat_toast_hover: bool,
@@ -633,6 +637,7 @@ impl Default for UiState {
             chat_opened: None,
             streams_unfolded: None,
             chat_before: None,
+            side_before: None,
             chat_toast: None,
             chat_toast_hover: false,
             mic_open: None,
@@ -922,7 +927,7 @@ fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
         let chat = &s.server().chat;
         let tab = (!chat.everything).then(|| chat.target.clone());
         let around = (
-            s.chat_options.hidden,
+            (s.chat_folded(), s.chat_fills()),
             chat.searching,
             s.tab,
             s.ui.fullscreen.is_some(),
@@ -930,6 +935,7 @@ fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
         (s.active, tab, around)
     };
     let open = conversation(s);
+    let fills = s.chat_fills();
     // Nobody who comes or goes moves what you are looking at.
     let people = matches!(&message, Message::Backend(_, client::Event::State(_)));
     let watched = (people && !s.ui.unseen).then(|| home::Watched::now(s, tx));
@@ -937,6 +943,10 @@ fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
     let place = (s.active, s.server().own_place());
     let finds = s.ui.finds;
     let task = s.update(message);
+    // The large chat gives its place to a stream and takes it back: what it shows is read.
+    if s.chat_fills() != fills {
+        s.chat_seen();
+    }
     // Arriving on a server, or being moved, brings your own row into view in a long tree, and so
     // does looking for yourself.
     let now = (s.active, s.server().own_place());
@@ -1603,7 +1613,7 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         && s.live()
         && s.tab != Tab::Statistics
     {
-        if s.chat_options.hidden {
+        if s.chat_folded() {
             dispatch(s, tx, Message::ChatOpen(true));
         }
         dispatch(s, tx, Message::Chat(crate::chat::Action::Search(true)));
@@ -1611,7 +1621,7 @@ fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
     if key.key == rune::Key::Escape
         && s.server().chat.searching
-        && !s.chat_options.hidden
+        && !s.chat_folded()
         && s.settings_page.is_none()
     {
         dispatch(s, tx, Message::Chat(crate::chat::Action::Search(false)));

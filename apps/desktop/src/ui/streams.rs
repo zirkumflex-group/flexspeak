@@ -40,6 +40,10 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) 
     drag_ghost(s, t, layer);
     open_menu(s, k, layer);
     let mut pane = col().key("streams").w_full().h_full();
+    if s.chat_fills() {
+        let live = live_now(s, t, supported);
+        return pane.child(chat::page(s, cx, t, k, layer, live));
+    }
     if on_stage(s) {
         let floating = fullscreen(s);
         let header = !floating && !solo(s);
@@ -76,7 +80,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) 
     } else {
         let width = cx
             .layout_size("streams")
-            .map_or(s.window_size.0 - size::SIDEBAR, |[width, _]| width);
+            .map_or(s.window_size.0 - s.side_width(), |[width, _]| width);
         pane = pane
             .child(no_streams(s, t, supported, width))
             .children(chat::corner_button(s, t, true));
@@ -84,9 +88,55 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) 
     pane
 }
 
-/// Whether streams fill the pane: one you watch, or one in the channel you could.
+/// Whether streams fill the pane: one you watch, or one in the channel you could. The large chat
+/// leaves it to those you watch.
 pub fn on_stage(s: &App) -> bool {
-    s.server().streaming.active() || !offered(s).is_empty()
+    !s.chat_fills() && (s.server().streaming.active() || !offered(s).is_empty())
+}
+
+/// In the large chat's bar while somebody in your channel shares their screen all the same: the
+/// way to watch each, which gives the stage back its place.
+fn live_now(s: &App, t: &Theme, supported: bool) -> Option<El> {
+    let live = unwatched(s);
+    if live.is_empty() {
+        return None;
+    }
+    let chips = live.into_iter().map(|stream| {
+        let blocked = watch_blocked(s, supported, stream);
+        let who = publisher_name(s, stream.publisher);
+        let words = match &blocked {
+            Some(blocked) => blocked.words.clone(),
+            None => format!("Watch {who}"),
+        };
+        let open = blocked.is_none();
+        let what = in_one_line(names(s, stream));
+        let help = match watch_help(s, blocked) {
+            Some(help) => format!("{what}\n{help}"),
+            None => what,
+        };
+        button(
+            t,
+            &format!("watch-{}", stream.id),
+            words,
+            None,
+            Variant::Secondary,
+            open.then(|| Message::WatchStream(stream.id.clone())),
+        )
+        .h(24.0)
+        .max_w(200.0)
+        .help(help)
+    });
+    Some(
+        row()
+            .key("live-now")
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .scroll_x()
+            .scroll_edge_fade(12.0)
+            .child(lit_dot(t.live))
+            .children(chips),
+    )
 }
 
 /// Whether this server can carry streams at all: connected, and on TeamSpeak 6.
@@ -1714,11 +1764,13 @@ pub fn share_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         })
     };
     let sharing = &s.server().streaming.sharing;
+    // As wide as the bar it stands on, whatever width that has.
+    let bar = s.side_width() - 2.0 * size::EDGE;
     let mut menu = Menu::new(share_menu_key(of))
         .open(true)
         .placement(Placement::TopStart)
-        .min_width(size::SIDEBAR - 2.0 * size::EDGE)
-        .max_width(300.0)
+        .min_width(bar)
+        .max_width(bar.max(300.0))
         .on_close(|s: &mut App| s.ui.share_menu = None);
     match of {
         ShareMenu::Share(key) => {
@@ -2555,7 +2607,7 @@ fn pane_size(s: &App, cx: &mut Cx<App>) -> (f32, f32) {
         || {
             let (width, height) = s.window_size;
             (
-                width - size::SIDEBAR - 2.0 * STAGE_PAD,
+                width - s.side_width() - 2.0 * STAGE_PAD,
                 height - CHROME_HEIGHT,
             )
         },
