@@ -130,8 +130,8 @@ pub struct Settings {
     /// unfolded. Kept as read, as `footer_hidden` is.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub share_viewers_open: bool,
-    /// The sidebar's width, in the versions where it could be dragged. Kept as read, as
-    /// `footer_hidden` is.
+    /// The sidebar's width, in points, once dragged. It counts on servers with the large chat
+    /// only (`crate::large_chat`); versions before that had it for all of them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidebar_width: Option<u16>,
     /// How tall the chat stands over the stage's corner, in points, once dragged.
@@ -442,6 +442,9 @@ pub struct Server {
     /// for the one Flexspeak knows it by, or its initials.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub icon: String,
+    /// Settings > Extras: the chat takes the place of the stage there (`crate::large_chat`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub large_chat: bool,
 }
 
 /// A saved server's channel to join on connecting: the server's ID for it, and the name it
@@ -480,6 +483,7 @@ impl Server {
             nickname: String::new(),
             own_name: String::new(),
             icon: String::new(),
+            large_chat: false,
         }
     }
 
@@ -848,6 +852,9 @@ pub struct SyncedServer {
     /// know of it, which says nothing about the one a computer has.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nickname: Option<String>,
+    /// Whether it has the large chat; `None` from a version that doesn't know of it, as above.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub large_chat: Option<bool>,
 }
 
 /// Reads a value that may be from another version of the app: one that doesn't fit is
@@ -877,6 +884,7 @@ impl Synced {
                         auto_connect: server.auto_connect,
                         default_channel: server.default_channel.clone(),
                         nickname: Some(server.nickname.clone()),
+                        large_chat: Some(server.large_chat),
                     })
                     .collect(),
             ),
@@ -986,6 +994,8 @@ impl Synced {
                         .unwrap_or_default();
                     // What another address calls itself isn't known yet.
                     let own_name = same.map(|n| here[n].own_name.clone()).unwrap_or_default();
+                    let large_chat = (server.large_chat)
+                        .unwrap_or_else(|| was.is_some_and(|n| here[n].large_chat));
                     Server {
                         password,
                         name: server.name,
@@ -997,6 +1007,7 @@ impl Synced {
                         nickname,
                         own_name,
                         icon,
+                        large_chat,
                     }
                 })
                 .collect();
@@ -1935,6 +1946,7 @@ mod tests {
                     nickname: "Sammy".into(),
                     own_name: "The Friends' Place".into(),
                     icon: "ab12.png".into(),
+                    large_chat: true,
                 },
                 Server::new("other.example:9988"),
             ],
@@ -2083,6 +2095,7 @@ mod tests {
                     auto_connect: false,
                     default_channel: None,
                     nickname: None,
+                    large_chat: None,
                 },
                 SyncedServer {
                     address: "new.example".into(),
@@ -2130,6 +2143,34 @@ mod tests {
         assert_eq!(nickname_after(Some("")), "", "back to the usual one");
         assert_eq!(nickname_after(None), "Sammy");
         assert_eq!(nickname_after(Some("x")), "Sammy", "no server takes it");
+    }
+
+    #[test]
+    fn a_servers_large_chat_travels_and_an_older_version_doesnt_switch_it() {
+        for (here, sent, after) in [
+            (false, Some(true), true),
+            (true, Some(false), false),
+            (true, None, true),
+            (false, None, false),
+        ] {
+            let mut settings = Settings {
+                servers: vec![Server {
+                    large_chat: here,
+                    ..Server::new("voice.example")
+                }],
+                ..Settings::default()
+            };
+            let fetched = Synced {
+                servers: Some(vec![SyncedServer {
+                    address: "voice.example".into(),
+                    large_chat: sent,
+                    ..SyncedServer::default()
+                }]),
+                ..Synced::default()
+            };
+            fetched.apply(&mut settings);
+            assert_eq!(settings.servers[0].large_chat, after, "{here} and {sent:?}");
+        }
     }
 
     #[test]

@@ -29,6 +29,7 @@ mod identities;
 mod identity_app;
 mod install;
 mod keyboard;
+mod large_chat;
 mod lyl;
 mod memory;
 mod memory_log;
@@ -309,6 +310,9 @@ struct App {
     /// How tall the chat stands over the stage's corner, in points, once dragged; saved when
     /// a resize ends.
     chat_height: Option<u16>,
+    /// How wide the sidebar stands on servers with the large chat, once dragged
+    /// (`App::side_width`); saved when a resize ends.
+    sidebar_width: Option<u16>,
     /// Saved straight to settings when changed.
     appearance: settings::Appearance,
     user_audio: BTreeMap<String, settings::UserAudio>,
@@ -2830,6 +2834,10 @@ enum Message {
     ChatOpen(bool),
     /// A resize of the chat ended: keep its height.
     SaveChatHeight,
+    /// Settings > Extras: the large chat on the server at this address, on or off.
+    LargeChat(String, bool),
+    /// A resize of the sidebar beside it ended: keep its width.
+    SaveSideWidth,
     SharePreview(
         streaming::publishing::ShareSource,
         Option<streaming::publishing::Still>,
@@ -3365,6 +3373,7 @@ impl App {
             hide_system_clients: Arc::new(AtomicBool::new(true)),
             log_pane: settings::LogPane::default(),
             chat_height: None,
+            sidebar_width: None,
             appearance: settings::Appearance::default(),
             user_audio: BTreeMap::new(),
             even_out_voices: false,
@@ -6179,6 +6188,7 @@ impl App {
                 nickname,
                 own_name: there.map_or_else(String::new, |server| server.own_name.clone()),
                 icon,
+                large_chat: old.is_some_and(|server| server.large_chat),
             }
         };
         let mut servers = self.servers.clone();
@@ -6797,6 +6807,7 @@ impl App {
         self.monster_used = saved.monster_used;
         self.log_pane = saved.log_pane;
         self.chat_height = saved.chat_height;
+        self.sidebar_width = saved.sidebar_width;
         self.updater.auto_download = saved.auto_download_updates;
         self.appearance = saved.appearance;
         self.user_audio = saved.user_audio;
@@ -6875,7 +6886,7 @@ impl App {
                 .saved
                 .as_ref()
                 .is_some_and(|saved| saved.share_viewers_open),
-            sidebar_width: self.saved.as_ref().and_then(|saved| saved.sidebar_width),
+            sidebar_width: self.sidebar_width,
             chat_height: self.chat_height,
             collapsed_channels: self
                 .saved
@@ -10590,6 +10601,10 @@ impl App {
             Message::LogClear => self.server_mut().log.clear_filter(),
             Message::LogOpen(open) => self.set_log_open(open),
             Message::SaveLog => self.save_log(),
+            // The large chat is always open: its keys go to the message box and leave it again.
+            Message::ChatOpen(open) if self.chat_fills() => {
+                self.ui.chat_input.focused = open && self.live();
+            }
             Message::ChatOpen(open) => {
                 // Opened to write in, or to see what waits: it goes there before anything counts
                 // as read, and the caret is ready either way.
@@ -10609,6 +10624,8 @@ impl App {
                     "The chat's height applies for now but was not saved",
                 );
             }
+            Message::LargeChat(address, on) => self.switch_large_chat(&address, on),
+            Message::SaveSideWidth => self.save_side_width(),
             Message::PreviewSound(sound) => self.preview_sound(sound),
             Message::SoundCues(on) => {
                 self.sound_cues = on;
@@ -12879,7 +12896,7 @@ impl App {
     }
 
     // ---- text chat ----
-    /// Whether the chat is on screen right now, over the stage's corner.
+    /// Whether the chat is on screen right now, over the stage's corner or in its place.
     fn chat_showing(&self) -> bool {
         self.live()
             // In the background, a message waits as unread for you to come back.
@@ -12890,12 +12907,12 @@ impl App {
             && self.onboarding.is_none()
             // Settings covers it.
             && self.settings_page.is_none()
-            && !self.chat_options.hidden
+            && !self.chat_folded()
     }
 
     /// Whether the chat shows what a search found, not a conversation.
     fn chat_finding(&self) -> bool {
-        !self.chat_options.hidden && self.server().chat.finding()
+        !self.chat_folded() && self.server().chat.finding()
     }
 
     /// Another conversation, or another server's, is shown from its newest line, whatever was
@@ -13058,7 +13075,9 @@ impl App {
 
     /// Puts the caret in the message box, opening the chat if it is folded away.
     fn chat_focus(&mut self) {
-        self.set_chat_open(true);
+        if !self.chat_fills() {
+            self.set_chat_open(true);
+        }
         self.ui.chat_input.focused = true;
     }
 
@@ -13381,7 +13400,12 @@ impl App {
                 if !self.live() {
                     return Task::none();
                 }
-                return self.update(Message::ChatOpen(self.chat_options.hidden));
+                let open = if self.chat_fills() {
+                    !self.ui.chat_input.focused
+                } else {
+                    self.chat_options.hidden
+                };
+                return self.update(Message::ChatOpen(open));
             }
             Action::Open(scope) => {
                 self.chat_come_back();

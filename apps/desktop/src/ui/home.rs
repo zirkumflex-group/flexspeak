@@ -2,7 +2,9 @@
 
 use std::time::Instant;
 
-use rune::{Cx, El, PointerPress, Span, Transition, Tx, col, el, icon, rich, row, text};
+use rune::{
+    Cx, Drag, El, Phase, PointerPress, Span, Transition, Tx, col, el, icon, rich, row, text,
+};
 use rune_kit::{Kit, Menu, MenuItem, Placement};
 
 use super::sections::{self, Gap, Head, Line, Look, Shown};
@@ -246,7 +248,8 @@ fn home(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> E
                 .children(
                     chat::corner(s, cx, t, k, layer).map(|corner| needs_connection(s, corner)),
                 ),
-            );
+            )
+            .children(s.large_chat().then(|| side_handle(s, t)));
         let strip = if lost {
             Some(reconnecting_strip(s, t))
         } else {
@@ -1075,8 +1078,57 @@ fn connecting_pane(s: &App, t: &Theme) -> El {
         )
 }
 
-/// The sidebar, always `size::SIDEBAR` wide: the channels and who is in them, then the log, then
-/// what is yours: your share and your voice.
+/// How far the line beside the sidebar can be taken hold of, most of it on the stage's side: the
+/// channels' scroll bar runs along the other.
+const HANDLE: f32 = 7.0;
+
+/// The line between the sidebar and the large chat, which drags to make the sidebar wider or
+/// narrower; a double-click gives it its usual width again.
+fn side_handle(s: &App, t: &Theme) -> El {
+    let wide = s.side_width();
+    let resizing = s.ui.side_before.is_some();
+    el().key("sidebar-handle")
+        .role("separator")
+        .label("Resize the channel list")
+        .help("Drag to resize · double-click for its usual width")
+        .pin(Some(wide - 1.0), Some(0.0), None, Some(0.0))
+        .w(HANDLE)
+        .hover(t.wash(0.06))
+        .cursor(rune::Cursor::ResizeColumn)
+        .on_drag(
+            move |s: &mut App, d: &mut Drag, tx: &mut Tx| match d.phase {
+                Phase::Down => {
+                    d.data = wide;
+                    if d.clicks == 2 {
+                        s.sidebar_width = None;
+                        dispatch(s, tx, Message::SaveSideWidth);
+                    } else {
+                        s.ui.side_before = Some(s.sidebar_width);
+                    }
+                }
+                // The hand's last tremble after a double-click moves nothing.
+                Phase::Move if s.ui.side_before.is_none() => {}
+                Phase::Move => {
+                    tx.instant();
+                    s.sidebar_width = Some(s.side_within(d.data + d.dx) as u16);
+                }
+                Phase::Up => {
+                    let Some(before) = s.ui.side_before.take() else {
+                        return;
+                    };
+                    if d.cancelled() {
+                        s.sidebar_width = before;
+                    } else if s.sidebar_width != before {
+                        dispatch(s, tx, Message::SaveSideWidth);
+                    }
+                }
+            },
+        )
+        .children(resizing.then(|| el().w(2.0).h_full().fill(t.accent).a11y_hidden()))
+}
+
+/// The sidebar, `size::SIDEBAR` wide but where the large chat lets it be dragged: the channels and
+/// who is in them, then the log, then what is yours: your share and your voice.
 fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {
     members::menu(s, t, k, layer);
     channel_menu(s, t, k, layer);
@@ -1086,7 +1138,7 @@ fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -
     let log = log::view(s, cx, t, k);
     pane(t)
         .key("sidebar")
-        .w(size::SIDEBAR)
+        .w(s.side_width())
         // The channel list takes the free height, so the voice controls sit at the bottom. Its
         // scroll bar runs along the sidebar's edge, past whatever a row ends in.
         .child(needs_connection(
@@ -1816,6 +1868,9 @@ fn channel_rows(s: &App, t: &Theme, drawing: &Drawing, line: &Line) -> El {
     let unseen_here = drawing.says_unseen && !channel.members_visible;
     let shown = drawing.tree.names.get(&channel.id);
     let title = shown.map_or(channel.title(), |shown| &shown.name);
+    let note = shown.filter(|_| steady).map_or("", |shown| {
+        note_beside(title, &shown.note, room_at(s, level))
+    });
     // Its people have a place of their own where they stand apart from its name or number.
     let apart = look.is_none().then(|| format!("people-{}", channel.id));
     let key = format!("channel-{}", channel.id);
@@ -1824,7 +1879,7 @@ fn channel_rows(s: &App, t: &Theme, drawing: &Drawing, line: &Line) -> El {
         apart.clone().unwrap_or_else(|| key.clone()),
         (
             channel,
-            (collapsed, foldable, look, level, gap, shown, count),
+            (collapsed, foldable, look, level, gap, (shown, note), count),
             (current, inside, drawing.groups, steady, number, unseen_here),
             member_versions,
             t,
@@ -2031,7 +2086,6 @@ fn channel_rows(s: &App, t: &Theme, drawing: &Drawing, line: &Line) -> El {
                     .a11y_hidden(),
             );
             if steady {
-                let note = shown.map_or("", |shown| note_beside(title, &shown.note, level));
                 name = name
                     .children((!note.is_empty()).then(|| {
                         text(note.to_owned())
@@ -2324,11 +2378,11 @@ const LOCK: f32 = 12.0;
 
 /// What of a room's note has a place on its row in a steady tree: all of it where the name needs
 /// no less room for it, and otherwise a floor or a day. The tooltip has the rest.
-fn note_beside<'a>(name: &str, note: &'a str, level: usize) -> &'a str {
+fn note_beside<'a>(name: &str, note: &'a str, room: f32) -> &'a str {
     // As wide as the name gets while people are in there, or the note would come and go with them.
     let name = streams::text_width(name, ty::TREE_STRONG.size);
     let width = streams::text_width(note, ty::CAPTION.size);
-    if note.chars().count() <= 5 || name + TREE_GLYPH_GAP + width <= room_at(level) {
+    if note.chars().count() <= 5 || name + TREE_GLYPH_GAP + width <= room {
         return note;
     }
     let first = note.split(' ').next().unwrap_or_default();
@@ -2337,8 +2391,8 @@ fn note_beside<'a>(name: &str, note: &'a str, level: usize) -> &'a str {
 }
 
 /// The width a row of a steady tree has for what it holds.
-fn room_at(level: usize) -> f32 {
-    size::SIDEBAR - 2.0 * ROW_EDGE - DENSE.at(level) - ROW_END
+fn room_at(s: &App, level: usize) -> f32 {
+    s.side_width() - 2.0 * ROW_EDGE - DENSE.at(level) - ROW_END
 }
 
 /// The space above a section of a steady tree, on top of the tree's own gap.
@@ -2475,7 +2529,7 @@ fn numbered_rooms(s: &App, t: &Theme, drawing: &Drawing, line: &Line) -> El {
         row.children(locked.then(lock))
             .children(hidden.then(|| unseen(t)))
     };
-    let (start, room) = (DENSE.at(*level), room_at(*level));
+    let (start, room) = (DENSE.at(*level), room_at(s, *level));
     // A digit is narrower than its cell: the first stands under the first letter of a name, the
     // last where a row ends.
     let hang = (width - DIGIT) / 2.0;

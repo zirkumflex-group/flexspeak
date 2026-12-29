@@ -466,6 +466,11 @@ pub fn stands(s: &App) -> bool {
     s.rail_sessions().count() > 1 || s.ui.rail_kept
 }
 
+/// What the rail takes of the window's width.
+pub fn width(s: &App) -> f32 {
+    if stands(s) { RAIL } else { 0.0 }
+}
+
 /// Right-clicking a server in the rail, or its name in the title bar: where you are on it, how
 /// you are heard there, and leaving it.
 pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {

@@ -1,5 +1,5 @@
 //! Settings > Extras: a switch for each part of Flexspeak not everyone wants
-//! (`crate::extras`), and the way to those that are on.
+//! (`crate::extras`), and the way to those that are on; and the servers with the large chat.
 
 use rune::{El, Icon, col, el, icon, row, text};
 use rune_kit::Kit;
@@ -7,7 +7,7 @@ use rune_kit::Kit;
 use super::super::theme::{Theme, radius, size, ty};
 use super::super::widgets::{Variant, button, faint, group_note};
 use super::super::{icons, rail};
-use super::{Row, Section, item, switch_to};
+use super::{Row, Section, item, servers_page, switch_to};
 use crate::extras::Extra;
 use crate::{App, Message};
 
@@ -83,15 +83,15 @@ fn extra_row(t: &Theme, k: &Kit, extra: Extra, on: bool, mark: El) -> Row {
     item(
         name,
         terms(extra),
-        line(t, mark, name, detail(extra), open, flip),
+        line(t, mark, name, Some(detail(extra).to_owned()), open, flip),
     )
 }
 
 /// A row: its mark, what it is, and its switch, after the button to it where there is one.
-fn line(t: &Theme, mark: El, name: &str, detail: &str, open: Option<El>, flip: El) -> El {
+fn line(t: &Theme, mark: El, name: &str, detail: Option<String>, open: Option<El>, flip: El) -> El {
     row()
         .w_full()
-        .min_h(56.0)
+        .min_h(if detail.is_some() { 56.0 } else { 44.0 })
         .px(size::CARD_PAD)
         .py(8.0)
         .gap(12.0)
@@ -102,8 +102,14 @@ fn line(t: &Theme, mark: El, name: &str, detail: &str, open: Option<El>, flip: E
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(name.to_owned()).font(ty::BODY).color(t.text).wrap())
-                .child(faint(t, detail)),
+                .child(
+                    text(name.to_owned())
+                        .font(ty::BODY)
+                        .color(t.text)
+                        .wrap()
+                        .wrap_anywhere(),
+                )
+                .children(detail.map(|detail| faint(t, detail))),
         )
         .children(open)
         .child(flip)
@@ -123,7 +129,71 @@ fn sharing(s: &App, t: &Theme, k: &Kit) -> Option<Row> {
     Some(item(
         name,
         "share hide me show visible private others leaderboard board caffeine beside name privacy",
-        line(t, mark(t, &icons::EYE), name, detail, None, flip),
+        line(
+            t,
+            mark(t, &icons::EYE),
+            name,
+            Some(detail.to_owned()),
+            None,
+            flip,
+        ),
+    ))
+}
+
+/// The saved servers, each with its switch for the large chat (`crate::large_chat`). It has a
+/// section of its own: every other extra is on or off once, for the whole app.
+fn large_chat(s: &App, t: &Theme, k: &Kit) -> Section {
+    let servers = s.servers.iter().enumerate();
+    let mut rows: Vec<Row> = servers
+        .map(|(index, server)| {
+            let (name, on) = (server.title(), server.large_chat);
+            let picture = rail::face(s, name, &server.address, 28.0, ty::CAPTION)
+                .radius(radius::CONTROL)
+                .a11y_hidden();
+            let flip = switch_to(
+                &format!("large-chat-{index}"),
+                &format!("Large chat on {name}"),
+                on,
+                true,
+                k,
+                Message::LargeChat(server.address.clone(), !on),
+            );
+            Row {
+                // Two servers can call themselves the same.
+                id: Some(server.address.clone()),
+                ..item(
+                    name,
+                    format!("{} {}", server.own_name, server.address),
+                    line(t, picture, name, server.subtitle(), None, flip),
+                )
+            }
+        })
+        .collect();
+    if rows.is_empty() {
+        rows.push(item(
+            "",
+            "",
+            line(
+                t,
+                mark(t, &icons::SERVER),
+                "No saved servers yet",
+                None,
+                None,
+                servers_page::add_button(t, "add-server-extras"),
+            ),
+        ));
+    }
+    Section::boxed(
+        "large-chat",
+        "Large Chat",
+        "big wide full text messages no streams screen share teamspeak layout channel list tree \
+         sidebar left side width resize drag",
+        rows,
+    )
+    .note(group_note(
+        t,
+        "For servers where nobody shares a screen: the chat fills the window beside the channels, \
+         and you can drag the line between the two.",
     ))
 }
 
@@ -143,6 +213,7 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
     tracked.extend(sharing(s, t, k));
     let mut sections = vec![
         voice,
+        large_chat(s, t, k),
         Section::boxed("trackers", "Trackers", "track tracker tracking", tracked),
     ];
     if s.lyl_known() {
