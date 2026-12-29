@@ -444,6 +444,8 @@ pub struct UiState {
     pub chat_reveal: Option<u64>,
     /// A message line's menu is open: the line's id, and where it was right-clicked.
     pub chat_line_menu: Option<(u64, rune::PointerPress)>,
+    /// The web address in the chat the pointer is on, and the line it is in.
+    pub chat_link: Option<(u64, String)>,
     /// The history is scrolled back from its newest line, so new lines stay unread.
     pub chat_back: bool,
     /// What the chat showed when that was last known (`chat::view`).
@@ -634,6 +636,7 @@ impl Default for UiState {
             manage_menu: false,
             chat_input: TextEdit::new(""),
             chat_line_menu: None,
+            chat_link: None,
             chat_back: false,
             chat_view: String::new(),
             chat_strip: ChatStrip::default(),

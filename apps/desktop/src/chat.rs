@@ -1,7 +1,7 @@
 //! Text chat on one server: channel, server and private messages, and pokes, as one history.
 //!
 //! TeamSpeak sends text to one of three places. Both layouts read the same history: Tabs shows
-//! one conversation at a time, One Feed shows them all with each line tagged by where it went.
+//! one conversation at a time, One Feed shows them all under the places they were said in.
 //! A TeamSpeak server keeps no history: `chat_store` keeps it on this computer, and on the
 //! server the backend names, `chat_share` brings back what was said in a channel before you
 //! came in.
@@ -69,7 +69,7 @@ impl Layout {
     pub fn detail(self) -> &'static str {
         match self {
             Self::Tabs => "A tab for each conversation.",
-            Self::Feed => "Everything together, tagged by where it was sent.",
+            Self::Feed => "Everything together, grouped by where it was sent.",
         }
     }
 }
@@ -573,7 +573,7 @@ impl Chat {
         }
     }
 
-    /// Whether lines are drawn as the feed draws them: tagged by where they went.
+    /// Whether lines are drawn as the feed draws them: under the places they were said in.
     pub fn tagged(&self, layout: Layout) -> bool {
         layout == Layout::Feed || self.everything
     }

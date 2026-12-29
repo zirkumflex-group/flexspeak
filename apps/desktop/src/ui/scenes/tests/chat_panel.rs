@@ -339,13 +339,13 @@ fn a_name_is_pressed_only_where_it_opens_a_chat() {
 }
 
 #[test]
-fn a_tag_says_where_a_press_on_it_leads() {
+fn a_heading_says_where_a_press_on_it_leads() {
     let hints = |rt: &Runtime<App>| {
         ["Raid night", "", "Mara"].map(|place| {
-            // The first there: one that carries on from the line above wears no tag.
+            // The first there: its heading stands over the others.
             let mut lines = rt.state.server().chat.entries();
             let line = lines.find(|line| line.place == place).expect("said there");
-            hint(rt, &format!("chat-tag-{}", line.id))
+            hint(rt, &format!("chat-place-{}", line.id))
         })
     };
     let mut rt = runtime(chat_tabs_all, (1400.0, 1100.0));
@@ -675,4 +675,51 @@ fn the_open_tab_is_in_view_again_after_a_search_or_another_page() {
     // All tabs in one is a tab too.
     send(&mut rt, Message::Chat(Action::Everything));
     assert!(!rt.state.ui.chat_strip.hides("chat-tab-all"));
+}
+
+#[test]
+fn a_web_address_stays_pointed_at_while_the_pointer_rests_on_it() {
+    let mut rt = runtime(chat_feed, WIDE);
+    settle(&mut rt);
+    let said = rt.state.server().chat.entries();
+    let address = said
+        .filter_map(|line| {
+            let found = chat::links(&line.text).into_iter().next()?;
+            Some(chat::address(&line.text[found]).to_string())
+        })
+        .next()
+        .expect("an address was said");
+    let (x, y) = rt.find(&address).expect("it is drawn");
+    rt.pointer_move(x, y);
+    // Underlining it draws the line anew, which must not count as the pointer having left.
+    for _ in 0..4 {
+        settle(&mut rt);
+        let pointed = rt.state.ui.chat_link.as_ref();
+        assert_eq!(pointed.map(|(_, to)| to), Some(&address));
+    }
+    rt.pointer_leave();
+    settle(&mut rt);
+    assert!(rt.state.ui.chat_link.is_none());
+}
+
+#[test]
+fn places_head_the_lines_only_once_something_was_said_elsewhere() {
+    let headings = |rt: &Runtime<App>| {
+        let lines = rt.state.server().chat.entries();
+        lines
+            .filter(|line| rt.find(&format!("chat-place-{}", line.id)).is_some())
+            .map(|line| line.place.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut rt = runtime(chat_feed, (1400.0, 1100.0));
+    settle(&mut rt);
+    let all = headings(&rt);
+    assert!(all.len() > 1);
+    assert!(all.windows(2).all(|two| two[0] != two[1]), "{all:?}");
+    // Your channel alone needs no heading.
+    let server = rt.state.server_mut();
+    server.chat.filter = chat::Filter::Channel;
+    rt.invalidate();
+    settle(&mut rt);
+    assert_eq!(headings(&rt), Vec::<String>::new());
 }

@@ -111,7 +111,7 @@ pub fn badge(t: &Theme, count: u32, color: Color) -> El {
         )
 }
 
-/// A small tinted tag: where a line went.
+/// A small tinted tag: where an arriving line went.
 fn tag(label: String, glyph: Option<&'static Icon>, color: Color) -> El {
     row()
         .h(18.0)
@@ -129,7 +129,7 @@ fn tag(label: String, glyph: Option<&'static Icon>, color: Color) -> El {
         )
 }
 
-/// What the channel is called in a tab, a tag or the message box.
+/// What the channel is called in a tab or the message box.
 fn channel_label(name: &str) -> String {
     if name.is_empty() {
         "#Channel".to_owned()
@@ -139,8 +139,9 @@ fn channel_label(name: &str) -> String {
 }
 
 /// A line's text, with its web addresses as links that open in the browser, and `me`, the
-/// places that name you, in strong `accent`.
-fn body(t: &Theme, content: &str, color: Color, me: &str) -> El {
+/// places that name you, in strong `accent`. An address is underlined while the pointer is on it,
+/// which is the one `pointed` at.
+fn body(t: &Theme, id: u64, content: &str, color: Color, me: &str, pointed: Option<&str>) -> El {
     let found = chat::links(content);
     let named: Vec<Span> = if me.is_empty() {
         Vec::new()
@@ -160,7 +161,14 @@ fn body(t: &Theme, content: &str, color: Color, me: &str) -> El {
             })
             .collect()
     };
-    linked(t, content.to_owned(), found, named)
+    let ink = |address: &str| {
+        let under = if pointed == Some(address) { 0.8 } else { 0.0 };
+        t.accent.alpha(under)
+    };
+    linked_with(t, content.to_owned(), found, named, ink)
+        .on_link_hover(move |s: &mut App, address, _, _| {
+            s.ui.chat_link = address.map(|address| (id, address.to_owned()));
+        })
         .font(ty::CHAT)
         .color(color)
         .wrap()
@@ -171,16 +179,22 @@ fn body(t: &Theme, content: &str, color: Color, me: &str) -> El {
 
 /// `content` with the web addresses at `found` drawn as links that open in the browser: in
 /// `accent`, underlined. `spans` style the rest.
-pub(super) fn linked(
+pub(super) fn linked(t: &Theme, content: String, found: Vec<Range<usize>>, spans: Vec<Span>) -> El {
+    linked_with(t, content, found, spans, |_| t.accent.alpha(0.45))
+}
+
+/// The same, with the line under each address in the ink `under` gives it.
+fn linked_with(
     t: &Theme,
     content: String,
     found: Vec<Range<usize>>,
     mut spans: Vec<Span>,
+    under: impl Fn(&str) -> Color,
 ) -> El {
     spans.extend(found.iter().map(|range| {
         Span::new(range.start, range.end)
             .color(t.accent)
-            .underline(t.accent.alpha(0.45))
+            .underline(under(&chat::address(&content[range.clone()])))
     }));
     spans.sort_by_key(|span| span.start);
     let links: Vec<Link> = found
@@ -252,15 +266,27 @@ impl Reach {
     }
 }
 
-/// The tag a line wears where conversations are mixed, saying where it went. Pressing it opens
-/// that conversation: in Tabs its own tab, in One Feed by pointing the message box there.
-fn place_tag(t: &Theme, lines: &Lines, entry: &Entry, reach: Option<Reach>) -> El {
-    let color = tint(t, &entry.scope);
+/// The ink of the heading over what was said where `entry` was, and of the line beside it. Only
+/// the channel you are in has the channel's `accent`, so it is found at a glance.
+fn place_ink(t: &Theme, lines: &Lines, entry: &Entry) -> Color {
+    match entry.scope {
+        Scope::Channel if entry.room != lines.here => t.muted,
+        Scope::Past(_) => t.muted,
+        _ => tint(t, &entry.scope),
+    }
+}
+
+/// Heads the lines said in one place, where conversations are mixed. Pressing it opens that
+/// conversation: in Tabs its own tab, in One Feed by pointing the message box there.
+fn place_heading(t: &Theme, lines: &Lines, entry: &Entry, reach: Option<Reach>) -> El {
+    let ink = place_ink(t, lines, entry);
     let (label, glyph) = match &entry.scope {
-        Scope::Channel | Scope::Past(_) => (channel_label(&entry.place), None),
-        Scope::Server => ("Server".to_owned(), Some(&icons::GLOBE)),
-        Scope::Private(_) if entry.own => (format!("to {}", entry.place), Some(&icons::USER)),
-        Scope::Private(_) => ("to you".to_owned(), Some(&icons::USER)),
+        Scope::Channel | Scope::Past(_) if entry.place.is_empty() => {
+            ("Channel".to_owned(), &icons::HASH)
+        }
+        Scope::Channel | Scope::Past(_) => (entry.place.clone(), &icons::HASH),
+        Scope::Server => ("Server".to_owned(), &icons::GLOBE),
+        Scope::Private(_) => (format!("Private with {}", entry.place), &icons::USER),
     };
     let target = if entry.scope == Scope::Channel && entry.room != lines.here {
         Scope::Past(entry.room)
@@ -268,22 +294,117 @@ fn place_tag(t: &Theme, lines: &Lines, entry: &Entry, reach: Option<Reach>) -> E
         entry.scope.clone()
     };
     let help = match &entry.scope {
-        Scope::Channel | Scope::Past(_) => format!("Open {label}"),
+        Scope::Channel | Scope::Past(_) => format!("Open {}", channel_label(&entry.place)),
         Scope::Server if lines.tabs => "Open the server's messages".to_owned(),
         Scope::Server => "Message the whole server".to_owned(),
         Scope::Private(_) if lines.tabs => Reach::Read.help(&entry.place),
         Scope::Private(_) => reach.unwrap_or(Reach::Read).help(&entry.place),
     };
-    // Beside somebody's long name a long one is cut as well, to no less than what tells it apart.
-    let long = label.chars().count() > 8;
-    let tag = tag(label, glyph, color);
-    let tag = if long { tag.shrink().min_w(64.0) } else { tag };
-    tag.key(format!("chat-tag-{}", entry.id))
+    let heading = row()
+        .key(format!("chat-place-{}", entry.id))
         .role("button")
+        .label(help.clone())
         .help(help)
+        .shrink()
+        .min_w(0.0)
+        .h(20.0)
+        .gap(5.0)
+        .center_y()
         .cursor(rune::Cursor::Pointer)
-        .hover(color.alpha(0.10))
         .on_press(send(Message::Chat(Action::Target(target))))
+        .child(icon(glyph, 12.0).color(ink).a11y_hidden())
+        .child(
+            text(label)
+                .font(ty::CHAT_PLACE)
+                .color(ink)
+                .truncate_fade()
+                .min_w(0.0),
+        );
+    let line = row().w_full().mt(PLACE_GAP);
+    let line = if lines.large { line.px(LINE_PAD) } else { line };
+    line.child(heading)
+}
+
+/// Whether both were said in the same place.
+fn same_place(one: &Entry, other: &Entry) -> bool {
+    one.scope == other.scope && one.room == other.room
+}
+
+/// Puts a history's lines under the places they were said in: a heading where the place changes
+/// and a thin line down the side of all that was said there. With nothing said outside your
+/// channel there is nothing to tell apart, and the lines stand as they are.
+struct Places<'a> {
+    on: bool,
+    /// The line whose heading the next one may stand under.
+    under: Option<&'a Entry>,
+}
+
+impl<'a> Places<'a> {
+    fn of(lines: &Lines, shown: &[&Entry]) -> Self {
+        let elsewhere = |entry: &&Entry| {
+            entry.kind != Kind::Poke && !(entry.scope == Scope::Channel && entry.room == lines.here)
+        };
+        Self {
+            on: lines.tagged && shown.iter().any(elsewhere),
+            under: None,
+        }
+    }
+
+    fn add(
+        &mut self,
+        t: &Theme,
+        lines: &Lines,
+        entry: &'a Entry,
+        reach: Option<Reach>,
+        line: El,
+        out: &mut Vec<El>,
+    ) {
+        if !self.on {
+            out.push(line);
+            return;
+        }
+        // A poke is history rather than talk: it stands wherever the talk was, but never in a
+        // private conversation with somebody else.
+        let private = |under: &Entry| under.scope.is_private() && under.scope != entry.scope;
+        if entry.kind == Kind::Poke && self.under.is_some_and(private) {
+            self.under = None;
+        }
+        let starts =
+            entry.kind != Kind::Poke && !self.under.is_some_and(|under| same_place(under, entry));
+        if starts {
+            out.push(place_heading(t, lines, entry, reach));
+            self.under = Some(entry);
+        }
+        let line = if starts { line.mt(FIRST_GAP) } else { line };
+        // In the panel only tinted lines have that room of their own; here all do, so their
+        // words stand on one edge.
+        let line = line.px(LINE_PAD);
+        let rail = self.under.map(|under| {
+            let ink = place_ink(t, lines, under);
+            let ink = if ink == t.muted {
+                t.wash(0.14)
+            } else {
+                ink.alpha(0.45)
+            };
+            el().absolute(if lines.large { LINE_PAD + RAIL } else { RAIL }, 0.0)
+                .w(2.0)
+                .h_full()
+                .fill(ink)
+                .a11y_hidden()
+        });
+        out.push(
+            col()
+                .key(format!("chat-under-{}", entry.id))
+                .w_full()
+                .pl(if lines.large {
+                    LINE_PAD + INDENT
+                } else {
+                    INDENT
+                })
+                .children(rail)
+                .child(line),
+        );
+    }
 }
 
 /// `name` as a control that opens the private chat with whoever is at the other end of the line,
@@ -414,6 +535,13 @@ fn minutes(time: &str) -> Option<i32> {
 /// The space over a line: between two people's, and between lines of one.
 const LINE_GAP: f32 = 10.0;
 const MORE_GAP: f32 = 2.0;
+/// The space over a place's heading, and between it and the first line under it.
+const PLACE_GAP: f32 = 14.0;
+const FIRST_GAP: f32 = 2.0;
+/// Under a heading, where the line down the side stands (below the middle of the heading's
+/// glyph) and how far in the ground of what was said starts.
+const RAIL: f32 = 5.0;
+const INDENT: f32 = 10.0;
 /// What a line of the large chat has over and under it, tinted or not.
 const LARGE_PY: f32 = 1.5;
 
@@ -427,9 +555,9 @@ const CARD: f32 = 420.0;
 struct Lines<'a> {
     /// They are the large chat's: a line's time follows the name, as its end is far away.
     large: bool,
-    /// Conversations are mixed: each line is tagged by where it went.
+    /// Conversations are mixed: the lines stand under the places they were said in (`Places`).
     tagged: bool,
-    /// The layout is Tabs, where a tag opens the conversation's own tab.
+    /// The layout is Tabs, where a heading opens the conversation's own tab.
     tabs: bool,
     /// The channel you are in.
     here: u64,
@@ -439,6 +567,8 @@ struct Lines<'a> {
     previews: Option<&'a Previews>,
     /// Somebody's opened card draws as one, with the Monster page on, and else as its words.
     cards: bool,
+    /// The web address under the pointer, and the line it is in.
+    pointed: Option<&'a (u64, String)>,
     /// A search found them, and each offers to show it where it was said.
     found: bool,
 }
@@ -487,9 +617,6 @@ fn line(
         .children(
             (entry.own && !lines.large).then(|| text("you").font(ty::CAPTION).color(t.faint)),
         );
-    // The channel you are in is where talk is: only what went elsewhere says so.
-    let elsewhere = lines.tagged && !(entry.scope == Scope::Channel && entry.room == lines.here);
-    let tag = (elsewhere && !on).then(|| place_tag(t, lines, entry, reach));
     let label = if unsent {
         format!("{}, {}, not sent: {}", entry.from, entry.time, entry.text)
     } else {
@@ -510,9 +637,13 @@ fn line(
         (Some(unboxed), _) => as_card(super::monster::unboxed_card(t, &unboxed)),
         (None, Some((previews, shared))) => as_card(file_card::card(t, k, previews, &shared)),
         (None, None) => {
-            let ink = if unsent { t.muted } else { t.text };
+            let ink = if unsent { t.muted } else { t.said() };
             let me = if entry.mention { lines.me } else { "" };
-            let words = body(t, &entry.text, ink, me);
+            let pointed = lines
+                .pointed
+                .filter(|(id, _)| *id == entry.id)
+                .map(|(_, address)| address.as_str());
+            let words = body(t, entry.id, &entry.text, ink, me, pointed);
             if lines.large {
                 words.max_w(WORDS)
             } else {
@@ -521,7 +652,7 @@ fn line(
         }
     };
     let unsent = unsent.then(|| not_sent(t, entry.id, reach == Some(Reach::Write)));
-    let meta = who.w_full().children(tag);
+    let meta = who.w_full();
     let meta = if lines.large {
         meta.child(time(t, entry))
     } else {
@@ -2749,19 +2880,20 @@ fn panel(
             finding.then_some(&chat.query),
             chat.earlier,
             s.live(),
-            &s.contacts,
+            (&s.contacts, &s.ui.chat_link),
         ),
         || {
             let style = Lines {
                 large: head.large,
-                // Tabs' All tab draws lines as the feed does, each tagged with where it went.
-                // What a search found comes from everywhere, so it is tagged as well.
+                // Tabs' All tab draws lines as the feed does, under the places they were said in.
+                // So is what a search found, since it comes from everywhere.
                 tagged: head.feed || finding,
                 tabs: layout == Layout::Tabs,
                 here: chat.here,
                 me: &chat.me,
                 previews: Some(&s.previews),
                 cards: s.monster_on(),
+                pointed: s.ui.chat_link.as_ref(),
                 found: finding,
             };
             // A line names the day wherever the day changes, and above the first line when the
@@ -2780,23 +2912,20 @@ fn panel(
             }
             let mut before = None;
             let mut known = HashMap::new();
+            let mut places = Places::of(&style, &shown[skip..]);
             for entry in &shown[skip..] {
                 if entry.day != day {
                     day = entry.day;
                     lines.push(day_line(t, day, today));
+                    places.under = None;
                 }
                 // What a search found stands on its own, each with its way back.
                 let on = !finding && carries_on(before, entry);
                 before = Some(entry);
-                lines.push(line(
-                    t,
-                    k,
-                    &style,
-                    entry,
-                    on,
-                    s.contacts.standing(&entry.who),
-                    Reach::on_line(s, &mut known, entry),
-                ));
+                let reach = Reach::on_line(s, &mut known, entry);
+                let standing = s.contacts.standing(&entry.who);
+                let line = line(t, k, &style, entry, on, standing, reach);
+                places.add(t, &style, entry, reach, line, &mut lines);
             }
             history(
                 t,
@@ -3603,18 +3732,24 @@ fn sample(t: &Theme, k: &Kit, layout: Layout, tab_bar: TabBar) -> El {
         me: "",
         previews: None,
         cards: true,
+        pointed: None,
         found: false,
         large: false,
     };
-    let lines = entries
+    let shown: Vec<&Entry> = entries
         .iter()
         .filter(|entry| match layout {
             Layout::Tabs => entry.scope == target,
-            // Enough to show one of each kind of tag.
+            // Enough to show your channel and a private conversation.
             Layout::Feed => matches!(entry.id, 1 | 3 | 4),
         })
-        .map(|entry| line(t, k, &style, entry, false, None, None))
         .collect();
+    let mut places = Places::of(&style, &shown);
+    let mut lines = Vec::new();
+    for entry in shown {
+        let line = line(t, k, &style, entry, false, None, None);
+        places.add(t, &style, entry, None, line, &mut lines);
+    }
     let field = row()
         .w_full()
         .h(34.0)
