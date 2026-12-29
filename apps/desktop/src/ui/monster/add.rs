@@ -5,9 +5,10 @@
 use rune::{Cursor, El, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
+use super::super::dispatch::{dispatch, send};
+use super::super::icons;
 use super::super::theme::{Theme, motion, radius, rgb, ty};
 use super::super::widgets::{error_text, faint, field, muted};
-use super::super::{dispatch, icons, send};
 use super::cards::{dot, flavour_can};
 use super::{Page, chip, search_box, set};
 use crate::monster::facts::{self, Pick, Why};

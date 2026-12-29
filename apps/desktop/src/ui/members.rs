@@ -8,12 +8,14 @@ use std::time::Duration;
 use rune::{Drag, El, Phase, PointerPress, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, MenuEntry, MenuItem};
 
+use super::dispatch::dispatch;
+use super::icons;
 use super::menus::{self, INSET, glyph, heading};
 use super::monster::words::{local_date, moment, short_date};
 use super::places::{self, Row};
 use super::sections::Shown;
+use super::state::MemberDrag;
 use super::theme::{Theme, radius, size, ty};
-use super::{MemberDrag, dispatch, icons};
 use crate::contacts::Standing;
 use crate::contacts_app::Msg;
 use crate::monster::facts::thousands;
@@ -71,7 +73,7 @@ pub fn interactive(s: &App, t: &Theme, member: &client::Member, row: El) -> El {
             s.ui.member_menu = Some((id, point));
         })
         .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| {
-            let at = super::drag_point(s, d);
+            let at = super::polling::drag_point(s, d);
             match d.phase {
                 Phase::Down => s.ui.drag = None,
                 Phase::Move => {

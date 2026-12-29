@@ -1,3 +1,5 @@
+//! When your voice goes out: always, on a key, or while you speak.
+
 use crate::audio::{FRAME, Spoken};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};

@@ -2,7 +2,7 @@
 //! whose names are made up as the people are. The roles' pictures are the server's, so plain
 //! plates stand in for them here.
 
-use super::{add_session, connected, member};
+use super::connected::{add_session, connected, member};
 use crate::client::{Channel, Group, JoinAccess, Snapshot, Typed};
 use crate::{App, settings};
 

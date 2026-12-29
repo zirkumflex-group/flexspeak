@@ -7,7 +7,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::{Heard, Sound, read_start, read_wav, recorded_as};
+use super::recordings::{read_start, read_wav};
+use super::{Heard, Sound, recorded_as};
 
 /// The folder of the pack TeamSpeak plays unless told otherwise, `Pack::TeamSpeak` here.
 const OWN: &str = "default";
@@ -385,7 +386,7 @@ mod tests {
         let male = samples(&listed("default_male"), Sound::MicOff, &bank);
         assert_eq!(
             male,
-            super::super::leveled(vec![2000.0 / 32768.0]),
+            crate::sounds::recordings::leveled(vec![2000.0 / 32768.0]),
             "its own file, not the profile's"
         );
     }

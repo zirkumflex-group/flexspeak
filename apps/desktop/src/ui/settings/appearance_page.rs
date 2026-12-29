@@ -3,11 +3,13 @@
 use rune::{Color, El, col, el, icon, row, text};
 use rune_kit::Kit;
 
+use super::super::dispatch::send;
+use super::super::icons;
+use super::super::style::interface_zoom;
 use super::super::theme::{Theme, motion, radius, size, ty};
 use super::super::widgets::{
     Variant, button, choice_of_words, error_text, faint, fold_row, form_row,
 };
-use super::super::{icons, interface_zoom, send};
 use super::{
     Fold, Row, Section, advanced, content_width, found_at, item, row_key, switch, title_key,
 };

@@ -10,10 +10,12 @@ use std::time::Instant;
 use rune::{El, PointerPress, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, Menu, MenuItem};
 
+use super::dispatch::{dispatch, send};
 use super::home::{INSET, SERVERS_RAIL, initials, reconnect_detail};
+use super::state::ServersMenu;
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{blocked_microphone, lit_dot, pulse, scroll_page, struck};
-use super::{ServersMenu, chat, dispatch, icons, menus, send};
+use super::{chat, icons, menus};
 use crate::{App, Message, ServerSession, hub::SessionId};
 
 const TILE: f32 = 40.0;

@@ -10,6 +10,13 @@
 
 `python scripts/ship.py check` runs CI's checks for the parts you changed.
 
+## The desktop app's files
+
+- One topic a file, about 1,000 lines at most. A module that outgrows its file gets a folder of the same name (`hub.rs` with `hub/`), and its tests go into `hub/tests.rs`. A new topic gets a file of its own instead of a place at the end of a large one.
+- The first line of every file but a `tests.rs` (`//!`) says what is in it. `grep -m2 '^//!' apps/desktop/src/ui/*.rs` is the map of a folder: read that, then only the files you need. Keep the line true when you change what is in a file.
+- What the app does about a `Message` starts in `app/update.rs`. More than a few lines of it are a method of `App` in the file of their topic under `app/`.
+- A file the iPhone library compiles by path (they are listed in `apps/ios/rust/src/lib.rs`) needs `#[path = "hub/lines.rs"]` on each of its modules, its tests too, or that library no longer finds them. Nothing on Windows or in CI notices.
+
 ## Shipping
 
 "Ship", "ship it" or "merge it to main", anywhere in a request, means: take the change all the way to a published release as [`docs/shipping.md`](docs/shipping.md) describes. It is the go-ahead to push, open the PR and merge it; no command has to be typed. Asking about shipping, or how it works, is not. Without that word, stop at a finished local change and say so.

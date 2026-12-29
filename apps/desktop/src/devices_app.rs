@@ -144,9 +144,9 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::tests::{connection, saved_fixture};
     use crate::client::Event;
     use crate::hub::{Ends, Trouble};
-    use crate::tests::{connection, saved_fixture};
     use crate::{audio_processing, settings, transmission};
     use tokio::sync::mpsc;
 

@@ -4,11 +4,12 @@
 use rune::{El, col, el, row, text};
 use rune_kit::{Checkbox, Kit};
 
+use super::super::dispatch::dispatch;
+use super::super::icons;
 use super::super::theme::{Theme, size, ty};
 use super::super::widgets::{
     Variant, button, dialog_body, error_text, faint, labelled, scroll_group,
 };
-use super::super::{dispatch, icons};
 use crate::teamspeak_app::{Candidate, Msg, servers, unread_problem};
 use crate::{App, Message};
 

@@ -4,11 +4,12 @@
 use rune::{Color, Cx, El, Transition, col, el, icon, row, text};
 use rune_kit::Kit;
 
+use super::dispatch::send;
 use super::theme::{Theme, motion, radius, size, ty};
 use super::widgets::{
     Variant, button, divider, faint, fold_row, heading, health_dot, muted, scroll_page, well,
 };
-use super::{charts, icons, send};
+use super::{charts, icons};
 use crate::monster::facts::thousands;
 use crate::{
     App, Message,

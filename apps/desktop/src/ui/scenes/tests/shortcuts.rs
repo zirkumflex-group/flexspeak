@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::shortcuts::Binding;
+use crate::whisper::Key as WhisperKey;
 
 const LARGE: (f32, f32) = (1100.0, 900.0);
 

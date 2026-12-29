@@ -1,3 +1,5 @@
+//! A connection's figures over the last minute, and the lines Statistics draws of them.
+
 // Globally unique versions also distinguish histories belonging to different sessions.
 pub(crate) fn next_revision() -> u64 {
     static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

@@ -30,14 +30,15 @@ use std::rc::Rc;
 use rune::{Color, El, Icon, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, Switch, TextInput};
 
+use super::icons;
 use super::theme::{Theme, motion, radius, shadow, size, ty};
 use super::widgets::{
     Variant, divider, fold_line, group, group_title, icon_button, labelled, scroll_page,
 };
-use super::{dispatch, icons, send};
 use crate::extras::Extra;
 use crate::{App, Message, SettingsPage, permissions};
 
+use super::dispatch::{dispatch, send};
 pub use audio_page::{audio, follow_voice};
 pub(super) use bookmarks::{import_button, note as servers_note};
 pub use permissions_page::permissions;
@@ -522,7 +523,7 @@ fn open_hit(s: &mut App, tx: &mut Tx, hit: &Hit) {
     let jump = s.ui.settings_jumps;
     s.ui.settings_target = Some((hit.key.clone(), jump));
     tx.scroll_center_in("settings-scroll", hit.key.clone());
-    super::execute(
+    super::tasks::execute(
         s,
         tx,
         super::Task::Perform(Box::new(move || {

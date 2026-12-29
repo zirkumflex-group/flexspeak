@@ -668,9 +668,9 @@ class InAppUpdaterContractTests(unittest.TestCase):
             self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", condition)
 
     def test_the_app_reads_the_tags_and_the_latest_release(self):
-        source = (release.APP / "src/updater.rs").read_text(encoding="utf-8")
-        self.assertIn('split_once("-build.")', source)
-        self.assertIn("releases/latest", source)
+        updater = release.APP / "src/updater"
+        self.assertIn('split_once("-build.")', (updater / "releases.rs").read_text(encoding="utf-8"))
+        self.assertIn("releases/latest", (updater / "checking.rs").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

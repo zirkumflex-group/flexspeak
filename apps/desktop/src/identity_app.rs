@@ -15,7 +15,8 @@ use tsclientlib::Identity;
 use crate::hub::SessionId;
 use crate::onboarding::address_key;
 use crate::{
-    App, Message, ServerSession, Source, Task, client, file_words, identities, settings, ts6_import,
+    App, Message, ServerSession, Task, alerts::Source, client, file_words, identities, settings,
+    ts6_import,
 };
 
 /// How long after arriving a server has told which groups you are in, all of them.

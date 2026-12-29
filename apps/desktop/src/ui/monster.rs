@@ -12,12 +12,13 @@ use chrono::{Local, NaiveDate};
 use rune::{Color, Cursor, Cx, El, KeyEvent, Transition, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
+use super::dispatch::dispatch;
+use super::icons;
 use super::theme::{Theme, motion, radius, rgb, size, ty};
 use super::widgets::{
     Variant, button, error_text, faint, field, flush_end, flush_start, muted, scroll_page, title,
     well,
 };
-use super::{dispatch, icons};
 use crate::monster::{self, Action, Board, Gate, PasskeyStep, Rarity, Section, flavours};
 use crate::{App, Message, SettingsPage};
 pub(super) use caffeine::this_minute;

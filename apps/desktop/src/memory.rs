@@ -1,3 +1,6 @@
+//! The app's own memory, counted as it is taken and given back, and how much the computer has
+//! left to give.
+
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicU64, Ordering},

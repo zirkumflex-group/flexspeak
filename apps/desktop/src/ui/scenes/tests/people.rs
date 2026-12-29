@@ -1,0 +1,429 @@
+//! People: what their rows show, their menus, groups and stats.
+
+use super::*;
+
+/// Someone away has a moon on their row, with what they left to say.
+#[test]
+fn someone_away_is_marked_on_their_row_and_in_their_stats() {
+    let mut rt = runtime(channel_tree_away, (900.0, 790.0));
+    settle(&mut rt);
+    assert_eq!(
+        label_in(&rt, "away-3", &["8"]).as_deref(),
+        Some("Away: back at 8")
+    );
+    assert_eq!(label_in(&rt, "away-4", &["Away"]).as_deref(), Some("Away"));
+    assert!(rt.find("away-1").is_some(), "you, too");
+    assert!(rt.find("away-2").is_none());
+    let tip = tooltip(&mut rt, "member-3");
+    assert!(tip.starts_with("Theo\nAway: back at 8\n"), "{tip}");
+    // It goes as they come back.
+    rt.state.server_mut().state.channels[0].members[2].away = None;
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find("away-3").is_none());
+
+    let mut rt = runtime(member_stats_away, (900.0, 790.0));
+    settle(&mut rt);
+    assert!(rt.find("fact-Away").is_some());
+    assert!(says(&rt, "Dinner, then the gym"));
+    let mut rt = runtime(member_stats, (900.0, 790.0));
+    settle(&mut rt);
+    assert!(rt.find("fact-Away").is_none());
+}
+
+/// Your own menu has you go away and come back, and nobody else's does.
+#[test]
+fn your_own_menu_sets_you_away_and_brings_you_back() {
+    let mut rt = runtime(member_menu_self, (900.0, 790.0));
+    let mut commands = commands(&mut rt);
+    settle(&mut rt);
+    assert!(says(&rt, "Away…") && !says(&rt, "I'm Back"));
+    click(&mut rt, "member-menu-away");
+    assert!(rt.state.ui.member_menu.is_none());
+    assert!(rt.state.ui.away_message.focused, "ready to be typed in");
+    typed(&mut rt, "back at 8");
+    assert!(says(&rt, "9 / 80"));
+    key(&mut rt, rune::Key::Enter, false);
+    settle(&mut rt);
+    assert!(rt.find("set-away").is_none(), "the dialog is closed");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(client::Command::Away(Some(message))) if message == "back at 8"
+    ));
+
+    rt.state.ui.member_menu = Some((1, rune::PointerPress { x: 150.0, y: 90.0 }));
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(says(&rt, "I'm Back") && !says(&rt, "Away…"));
+    click(&mut rt, "member-menu-away");
+    assert!(rt.state.ui.member_menu.is_none() && rt.state.server().away_draft.is_none());
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(client::Command::Away(None))
+    ));
+
+    let mut rt = runtime(member_menu, (900.0, 790.0));
+    settle(&mut rt);
+    assert!(rt.find("member-menu-away").is_none());
+}
+
+/// Your own menu leads to the field your name is in, ready to type another: the one all
+/// servers share, or this server's where it has one of its own.
+#[test]
+fn your_own_menu_leads_to_your_nickname() {
+    let mut rt = runtime(member_menu_self, (900.0, 790.0));
+    settle(&mut rt);
+    click(&mut rt, "member-menu-nickname");
+    settle(&mut rt);
+    assert!(rt.state.ui.member_menu.is_none());
+    assert_eq!(rt.state.settings_page, Some(SettingsPage::Profile));
+    typed(&mut rt, "Robin Hood");
+    assert_eq!(rt.state.nickname, "Robin Hood");
+
+    let mut rt = runtime(member_menu_self, (900.0, 790.0));
+    let address = rt.state.server().address.trim().to_owned();
+    let mut servers = rt.state.servers.iter_mut();
+    let server = servers.find(|server| server.address.trim() == address);
+    server.expect("it is saved").nickname = "Captain".into();
+    rt.invalidate();
+    settle(&mut rt);
+    click(&mut rt, "member-menu-nickname");
+    settle(&mut rt);
+    assert_eq!(rt.state.settings_page, None);
+    typed(&mut rt, "Major");
+    assert_eq!(rt.state.server_editor.as_ref().unwrap().nickname, "Major");
+}
+
+/// Who someone is stands on their row there as pictures, and in words when pointed at.
+#[test]
+fn a_persons_roles_are_on_their_row() {
+    let mut rt = runtime(lyl::lyl, (900.0, 2300.0));
+    settle(&mut rt);
+    let ida = rt.state.server().state.channels.iter();
+    let ida = ida.flat_map(|channel| &channel.members);
+    let ida = ida
+        .clone()
+        .find(|member| member.name.starts_with("Ida"))
+        .unwrap()
+        .id;
+    let row = format!("member-{ida}");
+    let (x, _) = rt.find(&row).expect("the row");
+    let (roles, _) = rt.find(&format!("{row}/roles")).expect("the pictures");
+    assert!(roles > x, "at its end");
+    let mika = rt.state.server().state.current_members()[1].id;
+    assert!(
+        rt.find(&format!("member-{mika}/roles")).is_none(),
+        "no rank"
+    );
+}
+
+/// Roles the server has no picture of stand there by name, but never in place of the
+/// person's own. Pointing at somebody tells all they are in.
+#[test]
+fn roles_without_a_picture_are_named() {
+    let mut rt = runtime(lyl::lyl_names, (1100.0, 2600.0));
+    settle(&mut rt);
+    let members = rt.state.server().state.current_members().to_vec();
+    let id = |name: &str| members.iter().find(|m| m.name == name).expect(name).id;
+    let said = |rt: &Runtime<App>, name: &str| -> Vec<String> {
+        let row = format!("member-{}/roles", id(name));
+        let ([x, y, w, h], _) = rt.presented(&row).expect("their roles");
+        let inside = |one: &[f32; 4]| {
+            one[0] >= x - 0.5
+                && one[0] + one[2] <= x + w + 0.5
+                && one[1] >= y - 0.5
+                && one[1] + one[3] <= y + h + 0.5
+        };
+        let marks = rt.elements().into_iter().filter(|one| inside(&one.rect));
+        marks.filter_map(|one| one.help).collect()
+    };
+    assert_eq!(said(&rt, "Ole").last().map(String::as_str), Some("BKA"));
+    assert!(said(&rt, "Greta").contains(&"Teamleitung".to_owned()));
+    let greta = id("Greta");
+    let wide = |rt: &Runtime<App>| {
+        let roles = format!("member-{greta}/roles");
+        rt.presented(&roles).expect("their roles").0[2]
+    };
+    let whole = wide(&rt);
+    for channel in &mut rt.state.server_mut().state.channels {
+        let mut people = channel.members.iter_mut();
+        if let Some(member) = people.find(|member| member.id == greta) {
+            member.name.push_str(" Sommerfeld-Brandt");
+        }
+    }
+    rt.invalidate();
+    settle(&mut rt);
+    let short = wide(&rt);
+    assert!(short < whole - 20.0, "{short} of {whole}, for a long name");
+
+    let row = format!("member-{}", id("Finn"));
+    hover(&mut rt, &row);
+    rt.frame(rt.help_delay + 0.2);
+    let tip = rt
+        .help_tooltip()
+        .map(|(tip, _)| tip.to_owned())
+        .expect("a tooltip");
+    for group in ["Silber", "FSK 18", "Besonderes Verdienstabzeichen"] {
+        assert!(tip.contains(group), "{tip}");
+    }
+    assert_eq!(tip.matches("SEK").count(), 1, "said once: {tip}");
+}
+
+/// The Stats page has every group somebody is in, but no heading, and says a name once.
+#[test]
+fn stats_list_every_group() {
+    for scene in [lyl::lyl_stats, lyl::lyl_stats_many] {
+        let mut rt = runtime(scene, (760.0, 560.0));
+        settle(&mut rt);
+        let state = &rt.state.server().state;
+        let mut members = state.current_members().iter();
+        let finn = members.find(|member| member.name == "Finn").expect("Finn");
+        let mut held: Vec<String> = Vec::new();
+        for group in &state.server_groups {
+            let name = crate::lyl::plain(&group.name);
+            if finn.server_groups.contains(&group.id)
+                && crate::lyl::title(&group.name).is_none()
+                && !held.contains(&name)
+            {
+                held.push(name);
+            }
+        }
+        assert!(held.len() >= 7);
+        let shown = |words: &str| {
+            let mut all = rt.elements().into_iter();
+            all.any(|one| one.text.as_deref() == Some(words))
+        };
+        assert!(shown(&held.join(", ")), "{held:?}");
+        assert!(shown("Ausbilder"), "their group in the channel");
+    }
+}
+
+/// Ticking groups keeps the dialog open, so several can be picked in a row, and no row moves
+/// from under the pointer.
+#[test]
+fn group_ticks_leave_the_dialog_open() {
+    let open = |s: &mut App| groups(s, &[2]);
+    let mut rt = runtime(open, (900.0, 790.0));
+    settle(&mut rt);
+    let row = rt.presented("group-9").expect("a row").0;
+    for group in ["group-6", "group-9"] {
+        click(&mut rt, group);
+        settle(&mut rt);
+    }
+    let draft = rt.state.server().group_edit.as_ref().expect("still open");
+    assert_eq!(draft.wanted, [(6, true), (9, true)].into());
+    assert_eq!(rt.presented("group-9").expect("a row").0, row);
+    click(&mut rt, "group-12");
+    settle(&mut rt);
+    let draft = rt.state.server().group_edit.as_ref().unwrap();
+    assert_eq!(draft.wanted.len(), 2, "everybody has the default group");
+    click(&mut rt, "groups-done");
+    settle(&mut rt);
+    assert!(rt.state.server().group_edit.is_none());
+}
+
+/// Escape closes a dialog about several people before it lets go of them.
+#[test]
+fn escape_closes_a_dialog_before_the_selection() {
+    type Open = fn(&App) -> bool;
+    let dialogs: [(crate::Message, Open); 2] = [
+        (crate::Message::OpenGroups(vec![2, 4]), |s| {
+            s.server().group_edit.is_some()
+        }),
+        (crate::Message::PokePeople(vec![2, 4]), |s| {
+            s.server().poke.is_some()
+        }),
+    ];
+    for (message, open) in dialogs {
+        let mut rt = runtime(connected, (900.0, 790.0));
+        rt.state.server_mut().selected_members = [2, 4].into();
+        let _ = rt.state.update(message);
+        rt.state.sync_fields();
+        rt.invalidate();
+        settle(&mut rt);
+        assert!(open(&rt.state));
+        key(&mut rt, rune::Key::Escape, false);
+        assert!(!open(&rt.state));
+        assert_eq!(rt.state.server().selected_members.len(), 2);
+        key(&mut rt, rune::Key::Escape, false);
+        assert!(rt.state.server().selected_members.is_empty());
+    }
+}
+
+/// With as many groups as LiveYourLife has: you type, Enter gives the one that is left, and
+/// the headings the server files them by are no groups to give.
+#[test]
+fn a_group_among_two_hundred_is_found_by_typing() {
+    let mut rt = runtime(lyl::lyl, (1100.0, 720.0));
+    settle(&mut rt);
+    let id = rt.state.server().state.current_members()[1].id;
+    rt.state.ui.member_menu = Some((id, rune::PointerPress { x: 150.0, y: 250.0 }));
+    rt.state.ui.manage_menu = true;
+    rt.invalidate();
+    settle(&mut rt);
+    click(&mut rt, "member-menu-groups");
+    settle(&mut rt);
+    assert!(rt.state.ui.member_menu.is_none(), "the dialog takes over");
+    let ([_, top, _, tall], _) = rt.presented("groups-list").expect("the list");
+    assert!(rt.presented("groups-done").expect("the button").0[1] >= top + tall);
+    assert!(rt.state.ui.group_search.focused, "ready to type");
+    typed(&mut rt, "bka");
+    settle(&mut rt);
+    let rows: Vec<_> = (rt.elements().iter())
+        .filter_map(|one| {
+            one.key
+                .as_ref()?
+                .strip_prefix("group-")?
+                .parse::<u64>()
+                .ok()
+        })
+        .collect();
+    let state = &rt.state.server().state;
+    let named = |id: &u64| state.server_groups.iter().find(|group| group.id == *id);
+    let names: Vec<_> = (rows.iter().filter_map(named))
+        .map(|group| group.name.as_str())
+        .collect();
+    assert_eq!(names, ["BKA Veteran", "BKA"]);
+    let bka = rows[1];
+    key(&mut rt, rune::Key::Enter, false);
+    settle(&mut rt);
+    let draft = rt.state.server().group_edit.as_ref().expect("still open");
+    assert_eq!(draft.wanted, [(bka, true)].into());
+}
+
+/// Kicking is two presses from the menu, and one that opened shuts the others.
+#[test]
+fn a_kick_is_reached_through_manage() {
+    let mut rt = runtime(member_menu, (900.0, 790.0));
+    settle(&mut rt);
+    assert!(rt.find("member-menu-kick-channel").is_none());
+    click(&mut rt, "member-menu-move");
+    settle(&mut rt);
+    assert!(rt.state.ui.move_menu);
+    click(&mut rt, "member-menu-manage");
+    settle(&mut rt);
+    assert!(rt.state.ui.manage_menu && !rt.state.ui.move_menu);
+    click(&mut rt, "member-menu-kick-channel");
+    settle(&mut rt);
+    let draft = rt.state.server().moderation.as_ref().expect("the dialog");
+    assert!(matches!(&draft.people[..], [mara] if mara.id == 2));
+    let ui = &rt.state.ui;
+    assert!(ui.member_menu.is_none() && !ui.manage_menu);
+}
+
+/// The name stays where it is between the menu and its Stats page, and Back leads back.
+#[test]
+fn stats_open_in_the_menus_place() {
+    let mut rt = runtime(member_menu, (900.0, 790.0));
+    settle(&mut rt);
+    let (_, title) = rt.find("member-menu-title").expect("the name");
+    click(&mut rt, "member-menu-stats");
+    settle(&mut rt);
+    assert!(rt.state.ui.member_stats && rt.find("member-menu-mute").is_none());
+    let (_, back) = rt.find("member-menu-back").expect("the name, with Back");
+    assert_eq!(title, back);
+    click(&mut rt, "member-menu-back");
+    settle(&mut rt);
+    assert!(!rt.state.ui.member_stats && rt.find("member-menu-mute").is_some());
+}
+
+/// Also at the window's edges, and where the window has got smaller since.
+#[test]
+fn a_menu_at_the_pointer_moves_until_all_of_it_shows() {
+    type Scene = fn(&mut App);
+    let (wide, tall) = crate::MIN_SIZE;
+    let scenes: [(Scene, &str); 6] = [
+        (member_menu_friend, "member-menu"),
+        (member_menu_blocked, "member-menu"),
+        (member_menu_elsewhere_denied, "member-menu"),
+        (channel_menu, "channel-menu"),
+        (servers_rail_menu, "rail-menu"),
+        (chat_line_menu, "chat-line-menu"),
+    ];
+    for (scene, menu) in scenes {
+        for (x, y) in [
+            (4.0, 4.0),
+            (wide - 4.0, 4.0),
+            (4.0, tall - 4.0),
+            (wide - 4.0, tall - 4.0),
+            (wide / 2.0, tall / 2.0),
+            (wide + 200.0, tall + 200.0),
+        ] {
+            let mut rt = runtime(scene, crate::MIN_SIZE);
+            let point = rune::PointerPress { x, y };
+            let ui = &mut rt.state.ui;
+            let member = ui.member_menu.as_mut().map(|(_, at)| at);
+            let channel = ui.channel_menu.as_mut().map(|(_, at)| at);
+            let server = ui.rail_menu.as_mut().map(|(_, at)| at);
+            let line = ui.chat_line_menu.as_mut().map(|(_, at)| at);
+            let opened = member.or(channel).or(server).or(line);
+            *opened.expect("a menu") = point;
+            rt.invalidate();
+            settle(&mut rt);
+            let within = |[x, y, w, h]: [f32; 4], [left, top, width, height]: [f32; 4]| {
+                x >= left - 0.5
+                    && y >= top - 0.5
+                    && x + w <= left + width + 0.5
+                    && y + h <= top + height + 0.5
+            };
+            let surface = rect(&rt, &format!("{menu}-menu"));
+            let window = [0.0, 0.0, wide, tall];
+            assert!(within(surface, window), "{menu} at {x}, {y}: {surface:?}");
+            let own = ["menu", "trigger", "scrim"].map(|part| format!("{menu}-{part}"));
+            let entries: Vec<_> = (rt.elements().into_iter())
+                .filter(|e| {
+                    let key = e.key.as_deref().unwrap_or_default();
+                    key.starts_with(&format!("{menu}-")) && !own.iter().any(|own| own == key)
+                })
+                .map(|e| (e.key, e.target))
+                .collect();
+            assert!(entries.len() > 1, "{menu}: {entries:?}");
+            for (key, entry) in entries {
+                assert!(within(entry, surface), "{key:?} at {x}, {y}: {entry:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_menu_on_several_people_is_about_all_of_them() {
+    let picked = |entry: &str| {
+        let mut rt = runtime(member_menu_several, (900.0, 790.0));
+        settle(&mut rt);
+        click(&mut rt, entry);
+        settle(&mut rt);
+        assert!(rt.state.ui.member_menu.is_none(), "{entry}");
+        rt
+    };
+    let rt = picked("member-menu-mute");
+    for uid in ["uid-2", "uid-4"] {
+        assert!(rt.state.user_audio(uid).muted, "{uid}");
+    }
+    let mut rt = picked("member-menu-poke");
+    let draft = rt.state.server().poke.as_ref().expect("the dialog");
+    assert_eq!(draft.names(), "Mara and Ines");
+    // Escape closes that first, and only then lets go of them.
+    key(&mut rt, rune::Key::Escape, false);
+    assert!(rt.state.server().poke.is_none());
+    assert_eq!(rt.state.server().selected_members.len(), 2);
+    key(&mut rt, rune::Key::Escape, false);
+    assert!(rt.state.server().selected_members.is_empty());
+}
+
+#[test]
+fn bringing_somebody_over_is_one_press_unless_you_may_not() {
+    for (scene, may) in [
+        (member_menu_elsewhere as fn(&mut App), true),
+        (member_menu_elsewhere_denied, false),
+    ] {
+        let mut rt = runtime(scene, (900.0, 790.0));
+        settle(&mut rt);
+        click(&mut rt, "member-menu-bring");
+        settle(&mut rt);
+        assert_eq!(rt.state.ui.member_menu.is_none(), may);
+    }
+    // Nobody has to be brought to where they are.
+    let mut rt = runtime(member_menu, (900.0, 790.0));
+    settle(&mut rt);
+    assert!(rt.find("member-menu-bring").is_none());
+}

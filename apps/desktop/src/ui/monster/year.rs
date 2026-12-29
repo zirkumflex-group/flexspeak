@@ -7,7 +7,8 @@ use chrono::{Datelike, Duration, NaiveDate};
 use rune::{Color, Cursor, El, TextStyle, Tx, col, el, row, text};
 
 use super::super::icons;
-use super::super::send;
+
+use super::super::dispatch::send;
 use super::super::theme::{Theme, motion, radius, rgb, size, ty};
 use super::super::widgets::choice_with_help;
 use super::cards::{dot, flavour_can, flavour_ink};

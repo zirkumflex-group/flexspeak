@@ -1,3 +1,5 @@
+//! What the system has to allow first: the microphone, the screen, and the computer's sound.
+
 use anyhow::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -4,11 +4,12 @@
 use rune::{Color, El, col, el, icon, row, text};
 use rune_kit::{Checkbox, Kit};
 
+use super::super::dispatch::dispatch;
+use super::super::icons;
 use super::super::theme::{Theme, size, ty};
 use super::super::widgets::{
     Variant, button, dialog_body, error_text, faint, form_row, icon_button, labelled, scroll_group,
 };
-use super::super::{dispatch, icons};
 use super::{Fold, Row, Section, item, unfolded};
 use crate::contacts::{Candidate, Contact, Standing};
 use crate::contacts_app::Msg;

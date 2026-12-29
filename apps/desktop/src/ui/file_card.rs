@@ -11,10 +11,11 @@
 use rune::{El, Span, TextStyle, Tx, col, el, icon, rich, row, text};
 use rune_kit::{Kit, Markdown, MarkdownStyle};
 
+use super::dispatch::{dispatch, send};
 use super::file_lists::{self, Files, Look};
+use super::icons;
 use super::theme::{Theme, ty};
 use super::widgets::{Variant, button, divider, icon_button, meter, well};
-use super::{dispatch, icons, send};
 use crate::chat_files::size_text;
 use crate::chat_preview::{Download, Kind, Preview, Previews, Ready, Saving, Shared, Shown};
 use crate::{App, Message};
@@ -283,7 +284,7 @@ fn text_preview(
                 // Someone else's file: web addresses only, never mail or anything local.
                 let lower = url.trim_start().to_ascii_lowercase();
                 if lower.starts_with("https://") || lower.starts_with("http://") {
-                    super::open_link(s, url, tx);
+                    super::tasks::open_link(s, url, tx);
                 }
             })
             .build(k)

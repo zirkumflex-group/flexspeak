@@ -1,3 +1,6 @@
+//! Performance traces: where the app's time goes, recorded for up to half a minute and written to
+//! a file.
+
 use std::{
     cell::Cell,
     collections::BTreeMap,
