@@ -63,7 +63,7 @@ fn tabs_show_one_conversation_and_the_feed_shows_what_its_filter_allows() {
     assert_eq!(chat.shown(Layout::Feed)[0].from, "Mara");
     // A private message opens that person's tab.
     assert_eq!(chat.peers.len(), 1);
-    chat.open(Scope::Private("m".into()), "Mara", true);
+    chat.open(Scope::Private("m".into()), "Mara");
     assert_eq!(chat.shown(Layout::Tabs)[0].text, "psst");
 }
 
@@ -101,11 +101,11 @@ fn pokes_join_the_private_conversation_both_ways() {
 fn closing_a_tab_returns_to_the_channel_and_keeps_the_lines() {
     let mut chat = Chat::default();
     chat.receive(incoming(Scope::Private("m".into()), "Mara", "hi"), "");
-    chat.open(Scope::Private("m".into()), "Mara", true);
+    chat.open(Scope::Private("m".into()), "Mara");
     chat.close_peer("m");
     assert_eq!(chat.target, Scope::Channel);
     assert!(chat.peers.is_empty());
-    chat.open(Scope::Private("m".into()), "Mara", true);
+    chat.open(Scope::Private("m".into()), "Mara");
     assert_eq!(chat.shown(Layout::Tabs).len(), 1);
 }
 
@@ -228,7 +228,7 @@ fn a_refused_message_stays_with_the_channel_or_person_it_was_for() {
     let mara = Scope::Private("m".into());
     let mut chat = Chat::default();
     chat.enter(1, "Lobby");
-    chat.open(mara.clone(), "Mara", true);
+    chat.open(mara.clone(), "Mara");
     let say = |chat: &mut Chat, scope: &Scope, text: &str| {
         chat.draft = text.into();
         let number = send(chat, scope.clone(), text, base);
@@ -352,7 +352,7 @@ fn a_channel_you_leave_keeps_its_lines_as_history() {
     assert_eq!(places, ["Lobby", "Raid night"]);
     assert!(Filter::Channel.shows(&Scope::Past(1)));
 
-    chat.open(Scope::Past(1), "", true);
+    chat.open(Scope::Past(1), "");
     assert_eq!(chat.shown(Layout::Tabs)[0].text, "in the lobby");
     // Going back makes it the channel tab again, with what was said before.
     chat.enter(1, "Lobby");
@@ -373,32 +373,32 @@ fn each_tab_keeps_what_was_being_written_to_it() {
     let mara = Scope::Private("m".into());
     chat.enter(1, "Lobby");
     chat.draft = "half a thought".into();
-    chat.open(mara.clone(), "Mara", true);
+    chat.open(mara.clone(), "Mara");
     assert!(chat.draft.is_empty());
     assert_eq!(chat.parked().collect::<Vec<_>>(), [&Scope::Channel]);
     chat.draft = "psst".into();
-    chat.open(Scope::Channel, "", true);
+    chat.open(Scope::Channel, "");
     assert_eq!(chat.draft, "half a thought");
     assert_eq!(chat.parked().collect::<Vec<_>>(), [&mara]);
     // Closing her tab keeps her text for when it opens again.
-    chat.open(mara.clone(), "Mara", true);
+    chat.open(mara.clone(), "Mara");
     chat.close_peer("m");
     assert_eq!(
         (&chat.target, chat.draft.as_str()),
         (&Scope::Channel, "half a thought")
     );
-    chat.open(mara.clone(), "Mara", true);
+    chat.open(mara.clone(), "Mara");
     assert_eq!(chat.draft, "psst");
-    // One Feed has one box: what is being written stays while you choose where it goes.
+    // Chosen for whom, what is being written goes along.
     chat.draft = "psst, all".into();
-    chat.open(Scope::Server, "", false);
+    chat.aim(Scope::Server, "");
     assert_eq!(
         (&chat.target, chat.draft.as_str()),
         (&Scope::Server, "psst, all")
     );
     // Blank text isn't kept.
     chat.draft = "  ".into();
-    chat.open(Scope::Channel, "", true);
+    chat.open(Scope::Channel, "");
     assert_eq!(chat.draft, "half a thought");
     assert!(!chat.parked().any(|scope| *scope == Scope::Server));
 }
@@ -409,44 +409,238 @@ fn one_feed_brings_back_what_was_started_for_someone_and_leaves_it_with_them() {
     let (mara, theo) = (Scope::Private("m".into()), Scope::Private("t".into()));
     chat.enter(1, "Lobby");
     // Started in Tabs, before the layout changed.
-    chat.open(mara.clone(), "Mara", true);
+    chat.open(mara.clone(), "Mara");
     chat.draft = "half a thought".into();
     chat.attached = vec![7];
-    chat.open(Scope::Channel, "", true);
+    chat.open(Scope::Channel, "");
     let held = |chat: &Chat| (chat.draft.clone(), chat.attached.clone());
     let nothing = (String::new(), vec![]);
     let hers = ("half a thought".to_owned(), vec![7]);
 
-    chat.open(mara.clone(), "Mara", false);
+    chat.aim(mara.clone(), "Mara");
     assert_eq!(held(&chat), hers);
-    // Only looked at, it stays hers whoever the box goes to next.
-    chat.open(theo.clone(), "Theo", false);
-    assert_eq!(held(&chat), nothing);
+    // Only looked at, it stays hers whatever the feed shows next.
+    chat.narrow(theo.clone());
+    assert_eq!((&chat.target, held(&chat)), (&theo, nothing.clone()));
     assert_eq!(chat.parked().collect::<Vec<_>>(), [&mara]);
     chat.aim(mara.clone(), "Mara");
     assert_eq!(held(&chat), hers);
-    chat.narrow(theo.clone());
-    assert_eq!((&chat.target, held(&chat)), (&theo, nothing.clone()));
+    // Picking who gets it takes it along, though it had been put aside.
+    chat.aim(theo.clone(), "Theo");
+    assert_eq!((&chat.target, held(&chat)), (&theo, hers.clone()));
+    assert_eq!(chat.parked().count(), 0);
+    chat.aim(mara.clone(), "Mara");
+    assert_eq!(held(&chat), hers);
+    chat.open(theo.clone(), "Theo");
+    assert_eq!(held(&chat), nothing);
 
-    // Words written now go along: that is how One Feed's box is pointed. What waits for
-    // Mara is kept beside them.
+    // Words written now go along where whom they are for is chosen. What waits for Mara is
+    // kept beside them.
     chat.draft = "who's coming?".into();
-    chat.open(mara.clone(), "Mara", false);
+    chat.aim(mara.clone(), "Mara");
     assert_eq!(chat.draft, "who's coming?");
     assert_eq!(chat.parked().count(), 1);
     // Back in Tabs neither is lost.
-    chat.open(theo.clone(), "Theo", true);
+    chat.open(theo.clone(), "Theo");
     assert_eq!(chat.parked().count(), 2);
-    chat.open(mara.clone(), "Mara", true);
+    chat.open(mara.clone(), "Mara");
     assert_eq!(held(&chat), hers, "The earlier one first");
 
     // The history of a channel you left takes no words: they wait for whom they were for.
-    chat.open(theo.clone(), "Theo", true);
+    chat.open(theo.clone(), "Theo");
     chat.draft = "on my way".into();
-    chat.open(Scope::Past(9), "", false);
+    chat.open(Scope::Past(9), "");
     assert_eq!(held(&chat), nothing);
-    chat.open(theo, "Theo", false);
+    chat.open(theo.clone(), "Theo");
     assert_eq!(chat.draft, "on my way");
+
+    // So they do when somebody else's conversation is opened, or the box goes back to the
+    // channel: what was meant for one person is never sent to all.
+    chat.open(Scope::Channel, "");
+    assert_eq!(chat.draft, "");
+    chat.open(theo.clone(), "Theo");
+    chat.back_to_channel();
+    assert_eq!((&chat.target, held(&chat)), (&Scope::Channel, nothing));
+    chat.open(theo, "Theo");
+    assert_eq!(chat.draft, "on my way");
+}
+
+#[test]
+fn a_message_begun_in_another_channel_says_so_until_it_is_sent() {
+    let mut chat = Chat::default();
+    chat.enter(1, "Lobby");
+    assert!(!chat.moved());
+    // Nothing waits: whoever joins you hears nothing by mistake.
+    chat.enter(2, "Raid night");
+    chat.begin();
+    chat.draft = "somebody bring the".into();
+    assert!(!chat.moved());
+    chat.enter(3, "AFK");
+    assert!(chat.moved());
+    // Two channels on it is still from the first, and back there it is where it belongs.
+    chat.enter(1, "Lobby");
+    assert!(chat.moved());
+    chat.enter(2, "Raid night");
+    assert!(!chat.moved());
+    chat.enter(1, "Lobby");
+    // Put aside for the channel, it is as before when it comes back.
+    chat.open(Scope::Server, "");
+    assert!(!chat.moved());
+    chat.open(Scope::Channel, "");
+    assert!(chat.moved());
+    // Emptied, the next one is for the channel you are in.
+    chat.draft.clear();
+    assert!(!chat.moved());
+    chat.begin();
+    chat.draft = "hi all".into();
+    assert!(!chat.moved());
+    // Files alone count too.
+    chat.draft.clear();
+    chat.attached = vec![3];
+    chat.enter(2, "Raid night");
+    assert!(chat.moved());
+}
+
+#[test]
+fn a_message_refused_after_you_moved_on_says_that_it_was_for_the_other_channel() {
+    let mut chat = Chat::default();
+    chat.enter(1, "Lobby");
+    chat.draft = "on my way".into();
+    let number = send(&mut chat, Scope::Channel, "on my way", Instant::now());
+    chat.draft.clear();
+    chat.enter(2, "Raid night");
+    chat.refused(Some(number), true);
+    assert_eq!(chat.draft, "on my way");
+    assert!(chat.moved());
+}
+
+#[test]
+fn what_is_new_starts_at_the_first_line_you_had_not_read() {
+    let mut chat = Chat::default();
+    let mara = Scope::Private("m".into());
+    chat.enter(1, "Lobby");
+    let come = |chat: &mut Chat, scope: &Scope, text: &str, read: bool| {
+        let line = incoming(scope.clone(), "Mara", text);
+        let id = chat.receive(line, "Lobby").unwrap().id;
+        if !read {
+            chat.mark_unread(scope);
+        }
+        id
+    };
+    come(&mut chat, &Scope::Channel, "gg", true);
+    assert_eq!(chat.new_line(Layout::Tabs), None);
+    let first = come(&mut chat, &Scope::Channel, "next pull?", false);
+    come(&mut chat, &Scope::Channel, "anyone?", false);
+    let private = come(&mut chat, &mara, "psst", false);
+    assert_eq!(chat.new_line(Layout::Tabs), Some(first));
+    assert_eq!(chat.first_private(Layout::Tabs), None, "not in this tab");
+    assert_eq!(chat.first_private(Layout::Feed), Some(private));
+    // Read, it still shows where it started, until something of yours or another conversation.
+    assert!(chat.mark_seen(Layout::Tabs));
+    assert_eq!(chat.new_line(Layout::Tabs), Some(first));
+    assert!(!chat.mark_seen(Layout::Tabs));
+    assert_eq!(chat.new_line(Layout::Tabs), Some(first));
+    // The history that comes back ahead of it gives the lines other numbers.
+    chat.restore(Loaded::default());
+    let now = chat.new_line(Layout::Tabs).expect("still there");
+    let line = chat.entries().find(|entry| entry.id == now).unwrap();
+    assert_eq!(line.text, "next pull?");
+    let private = chat.first_private(Layout::Feed);
+    let line = chat.entries().find(|entry| Some(entry.id) == private);
+    assert_eq!(line.unwrap().text, "psst");
+    chat.all_known();
+    assert_eq!(chat.new_line(Layout::Tabs), None);
+}
+
+#[test]
+fn the_search_brings_in_the_older_lines_once_and_none_twice() {
+    let line = |room: u64, text: &str, at: i64| Stored {
+        scope: Scope::Channel,
+        kind: Kind::Message,
+        own: false,
+        from: "Mara".into(),
+        who: "m".into(),
+        place: "Lobby".into(),
+        room,
+        text: text.into(),
+        at,
+    };
+    let mut chat = Chat::default();
+    chat.enter(1, "Lobby");
+    assert!(!chat.wants_older(), "What is kept isn't back yet");
+    chat.restore(Loaded {
+        lines: vec![line(1, "gg", 500), line(1, "again?", 600)],
+        ..Loaded::default()
+    });
+    chat.unsaved();
+    let said = chat.receive(incoming(Scope::Channel, "Mara", "now"), "Lobby");
+    let now = said.unwrap().id;
+    assert!(chat.wants_older() && !chat.wants_older(), "asked once");
+    assert_eq!(chat.older(), Older::Reading);
+    // Said twice in a second, one of them was too old to come back.
+    let whole = vec![
+        line(2, "elsewhere", 50),
+        line(1, "the vault code is 4711", 100),
+        line(1, "gg", 500),
+        line(1, "gg", 500),
+        line(1, "again?", 600),
+    ];
+    chat.bring_older(Some(whole.clone()));
+    assert_eq!(chat.older(), Older::Here);
+    let all = [
+        "elsewhere",
+        "the vault code is 4711",
+        "gg",
+        "gg",
+        "again?",
+        "now",
+    ];
+    assert_eq!(texts(&chat), all);
+    chat.query = "code vault".into();
+    assert_eq!(chat.found().len(), 1);
+    // They are in the file already, and the newest lines keep their numbers.
+    let unsaved: Vec<_> = chat.unsaved().into_iter().map(|entry| entry.id).collect();
+    assert_eq!(unsaved, [now]);
+    let mut ids: Vec<_> = chat.entries().map(|entry| entry.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), all.len());
+    chat.bring_older(Some(whole));
+    assert_eq!(texts(&chat).len(), all.len());
+
+    // Cleared while they were read, none of them comes back.
+    let mut chat = Chat::default();
+    chat.restore(Loaded::default());
+    assert!(chat.wants_older());
+    chat.clear();
+    chat.bring_older(Some(vec![line(1, "gone", 100)]));
+    assert_eq!(chat.entries().count(), 0);
+    // One that couldn't be read is asked for again with the next search.
+    let mut chat = Chat::default();
+    chat.restore(Loaded::default());
+    assert!(chat.wants_older());
+    chat.bring_older(None);
+    assert_eq!(chat.older(), Older::Failed);
+    assert!(chat.wants_older());
+}
+
+#[test]
+fn a_message_begun_on_an_earlier_connection_comes_back_to_an_empty_box() {
+    let mara = Scope::Private("m".into());
+    let mut chat = Chat::default();
+    chat.bring_back(mara.clone(), "Mara", "half a".into(), 1);
+    chat.enter(1, "Lobby");
+    assert_eq!((&chat.target, chat.draft.as_str()), (&mara, "half a"));
+    assert_eq!(chat.peer("m").unwrap().name, "Mara");
+    chat.bring_back(Scope::Channel, "", "too late".into(), 1);
+    assert_eq!(chat.draft, "half a");
+    // You are put in another channel this time, which the box says.
+    for (room, moved) in [(1, false), (2, true)] {
+        let mut chat = Chat::default();
+        chat.bring_back(Scope::Channel, "", "half a".into(), 1);
+        chat.enter(room, "Somewhere");
+        assert_eq!(chat.moved(), moved);
+    }
 }
 
 #[test]
@@ -492,7 +686,7 @@ fn clearing_the_history_keeps_what_is_still_being_written() {
     chat.receive(incoming(mara.clone(), "Mara", "psst"), "Lobby");
     chat.receive(incoming(Scope::Private("t".into()), "Theo", "hi"), "Lobby");
     chat.draft = "for all".into();
-    chat.open(mara.clone(), "Mara", true);
+    chat.open(mara.clone(), "Mara");
     chat.draft = "for you".into();
     chat.attached = vec![4];
     chat.clear();
@@ -501,7 +695,7 @@ fn clearing_the_history_keeps_what_is_still_being_written() {
     assert_eq!(chat.staged().collect::<Vec<_>>(), [4]);
     let names: Vec<_> = chat.peers.iter().map(|peer| peer.name.as_str()).collect();
     assert_eq!(names, ["Mara"], "Nothing waits for Theo");
-    chat.open(Scope::Channel, "", true);
+    chat.open(Scope::Channel, "");
     assert_eq!(chat.draft, "for all");
 
     // A message on its way still shows once, and in the channel it was sent in.
@@ -518,7 +712,7 @@ fn clearing_the_history_keeps_what_is_still_being_written() {
         draft: "later".into(),
         ..Chat::default()
     };
-    chat.open(mara, "Mara", true);
+    chat.open(mara, "Mara");
     chat.clear();
     assert_eq!(
         (&chat.target, chat.draft.as_str(), chat.peers.len()),
@@ -531,16 +725,16 @@ fn a_refused_message_goes_back_to_the_tab_it_was_written_in() {
     let base = Instant::now();
     let mara = Scope::Private("m".into());
     let mut chat = Chat::default();
-    chat.open(mara.clone(), "Mara", true);
+    chat.open(mara.clone(), "Mara");
     chat.draft = "psst".into();
     let number = send(&mut chat, mara.clone(), "psst", base);
     chat.draft.clear();
     // By the time the server says no, the box is on the channel and has new text.
-    chat.open(Scope::Channel, "", true);
+    chat.open(Scope::Channel, "");
     chat.draft = "hello all".into();
     chat.refused(Some(number), true);
     assert_eq!(chat.draft, "hello all");
-    chat.open(mara, "Mara", true);
+    chat.open(mara, "Mara");
     assert_eq!(chat.draft, "psst");
 }
 
@@ -548,7 +742,7 @@ fn a_refused_message_goes_back_to_the_tab_it_was_written_in() {
 fn one_feed_puts_a_refused_message_back_in_its_box_pointed_where_it_went() {
     let base = Instant::now();
     let mut chat = Chat::default();
-    chat.open(Scope::Server, "", false);
+    chat.open(Scope::Server, "");
     chat.draft = "restart at 5?".into();
     let number = send(&mut chat, Scope::Server, "restart at 5?", base);
     chat.draft.clear();
@@ -582,16 +776,16 @@ fn files_in_the_box_wait_with_their_tab_and_go_nowhere_else() {
     chat.enter(1, "Lobby");
     // Files alone, with no text, are kept too.
     chat.attached = vec![1, 2];
-    chat.open(mara.clone(), "Mara", true);
+    chat.open(mara.clone(), "Mara");
     assert!(chat.attached.is_empty(), "not sent to Mara");
     assert_eq!(chat.parked().collect::<Vec<_>>(), [&Scope::Channel]);
     chat.draft = "for you".into();
     chat.attached = vec![3];
     assert_eq!(chat.staged().collect::<Vec<_>>(), [3, 1, 2]);
-    chat.open(Scope::Channel, "", true);
+    chat.open(Scope::Channel, "");
     assert_eq!(chat.attached, [1, 2]);
     assert!(chat.draft.is_empty());
-    chat.open(mara.clone(), "Mara", true);
+    chat.open(mara.clone(), "Mara");
     assert_eq!(
         (chat.draft.as_str(), &chat.attached[..]),
         ("for you", &[3][..])
@@ -599,11 +793,11 @@ fn files_in_the_box_wait_with_their_tab_and_go_nowhere_else() {
     // Closing her tab keeps them for when it opens again.
     chat.close_peer("m");
     assert_eq!(chat.attached, [1, 2]);
-    chat.open(mara, "Mara", true);
+    chat.open(mara, "Mara");
     assert_eq!(chat.attached, [3]);
-    // One Feed has one box: its files stay while you choose where they go, as its text does.
+    // They go along where whom they are for is chosen, as the text does.
     chat.attached.push(4);
-    chat.open(Scope::Server, "", false);
+    chat.aim(Scope::Server, "");
     assert_eq!(
         (&chat.target, &chat.attached[..]),
         (&Scope::Server, &[3, 4][..])
@@ -691,10 +885,10 @@ fn your_last_message_comes_back_for_the_conversation_it_was_said_in() {
     chat.receive(own(Scope::Server, "restart at 4"), "Lobby");
     chat.receive(incoming(Scope::Channel, "Theo", "k"), "Lobby");
     assert_eq!(chat.last_own(), Some("brb 5"));
-    chat.open(Scope::Server, "", true);
+    chat.open(Scope::Server, "");
     assert_eq!(chat.last_own(), Some("restart at 4"));
     // Another channel starts without one.
-    chat.open(Scope::Channel, "", true);
+    chat.open(Scope::Channel, "");
     chat.enter(2, "Games");
     assert_eq!(chat.last_own(), None);
 }
@@ -741,7 +935,7 @@ fn the_feed_narrows_to_one_conversation_and_tabs_can_show_everything() {
     // The message box can be pointed elsewhere without leaving it.
     chat.aim(Scope::Server, "");
     assert!(chat.everything);
-    chat.open(Scope::Server, "", true);
+    chat.open(Scope::Server, "");
     assert!(!chat.everything && !chat.tagged(Layout::Tabs));
 }
 
@@ -1113,7 +1307,7 @@ fn your_answer_to_someone_the_server_doesnt_list_joins_their_conversation() {
 
     // Someone who left before it came back never wrote here: their words say who it was.
     let theo = Scope::Private("theo-uid".into());
-    chat.open(theo.clone(), "Theo", true);
+    chat.open(theo.clone(), "Theo");
     send(&mut chat, theo.clone(), "you there?", base);
     let line = chat.receive(echo(4, "you there?"), "Lobby").unwrap();
     assert_eq!((&line.scope, line.place.as_str()), (&theo, "Theo"));
@@ -1243,7 +1437,7 @@ fn a_restart_reopens_the_tabs_that_were_open_and_the_channel_you_are_in() {
     assert_eq!(chat.tabs(), Some(vec![2, 3, 4]));
     assert_eq!(chat.tabs(), None);
     // Going there from one of its lines in the feed brings the Lobby's tab back.
-    chat.open(Scope::Past(1), "", false);
+    chat.open(Scope::Past(1), "");
     assert_eq!(chat.past().count(), 3);
     assert_eq!(chat.tabs(), Some(vec![2, 3, 4, 1]));
 

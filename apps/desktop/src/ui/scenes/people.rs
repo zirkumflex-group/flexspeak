@@ -102,6 +102,13 @@ pub fn settings_extras_light(s: &mut App) {
     s.appearance.scheme = settings::ColorScheme::Light;
 }
 
+/// The switch for sharing went back, as the server didn't take it.
+pub fn settings_extras_share_failed(s: &mut App) {
+    settings_extras(s);
+    s.monster.hiding_problem =
+        Some("Can't reach the Flexspeak server. Check your connection.".into());
+}
+
 /// The same page as somebody new finds it.
 pub fn settings_extras_new(s: &mut App) {
     settings_at(s, SettingsPage::Extras);
@@ -149,6 +156,15 @@ pub fn settings_contacts_many(s: &mut App) {
             crate::contacts::Standing::Friend,
         );
     }
+}
+
+/// The long list opened, with one person's X pressed once: the second press removes them.
+pub fn settings_contacts_removing(s: &mut App) {
+    settings_contacts_many(s);
+    unfold(s, Fold::Contacts(crate::contacts::Standing::Friend));
+    let _ = s.update(crate::Message::Contacts(crate::contacts_app::Msg::Forget(
+        "uid-2".into(),
+    )));
 }
 
 pub fn settings_contacts_import(s: &mut App) {
@@ -308,6 +324,7 @@ pub fn member_stats(s: &mut App) {
                 month_down: Some(5_153_960_755),
                 month_up: Some(1_288_490_188),
                 complete: true,
+                unanswered: false,
             },
         ),
     );
@@ -331,6 +348,14 @@ pub fn member_stats_refused(s: &mut App) {
     s.server_mut()
         .member_stats
         .insert(2, (Instant::now(), stats));
+}
+
+/// The Stats page where no answer came, which says nothing about the server.
+pub fn member_stats_failed(s: &mut App) {
+    member_stats_refused(s);
+    if let Some((_, stats)) = s.server_mut().member_stats.get_mut(&2) {
+        stats.unanswered = true;
+    }
 }
 
 /// The Stats page of someone away, whose message takes more than a line.
@@ -614,6 +639,13 @@ pub fn poked_left(s: &mut App) {
         key: "uid-77".into(),
         message: "Can you hear me?".into(),
     });
+}
+
+/// They left while you were writing back: your words are still there to copy.
+pub fn poked_left_writing(s: &mut App) {
+    poked_left(s);
+    let _ = s.update(crate::Message::PokeReply("Yes, give me two minutes".into()));
+    s.sync_fields();
 }
 
 /// A poke over Settings, in the bottom corner with the other notices.

@@ -161,6 +161,11 @@ fn servers_that_refuse_their_passwords_are_asked_about_one_after_the_other() {
     assert_eq!(asked(&app), prompts);
     assert!(app.alerts.current().is_none(), "the question says it all");
 
+    // Without a password it would only be refused again.
+    app.server_password_prompts.rotate_left(1);
+    let _ = app.update(Message::SubmitPromptPassword);
+    app.server_password_prompts.rotate_right(1);
+    assert_eq!(asked(&app), prompts);
     // Connect goes on to the next one. It is being tried already here, so nothing new starts.
     let (_id, _commands) = tried(&mut app, "one.example", "");
     let _ = app.update(Message::SubmitPromptPassword);
@@ -335,4 +340,216 @@ fn leaving_a_server_counts_what_it_cuts_off() {
     assert_eq!(count(&app, None), 2, "quitting leaves both");
     app.session_mut(work).unwrap().stopping = true;
     assert_eq!(count(&app, None), 1, "you left that one already");
+}
+
+/// A saved app whose connections start, with the address, password and channel each was given.
+fn connecting(name: &str) -> (App, PathBuf) {
+    let (mut app, root) = saved_fixture(name);
+    app.start_client = |_, _| {
+        let (sender, _) = mpsc::channel(4);
+        let (_, events) = mpsc::channel(4);
+        Ok((sender, events))
+    };
+    (app, root)
+}
+
+/// The connection there is: its address, its password, and the channel it goes to.
+fn going(app: &App) -> (&str, &str, Option<u64>) {
+    let [session] = &app.sessions[..] else {
+        panic!("{} connections", app.sessions.len())
+    };
+    let channel = session.resume.as_ref().and_then(|back| back.channel);
+    (&session.address, &session.password, channel)
+}
+
+#[test]
+fn connecting_ends_the_microphone_test_first() {
+    let (mut app, root) = connecting("connect-after-test");
+    app.servers.push(settings::Server::new("two.example"));
+    let test = |app: &mut App| {
+        let (id, commands) = connection(app);
+        (app.loopback, app.server_mut().connected) = (true, true);
+        (id, commands)
+    };
+    let (id, mut commands) = test(&mut app);
+    let _ = app.update(Message::Connect(0));
+    assert!(matches!(commands.try_recv(), Ok(client::Command::Stop)));
+    assert!(app.server().stopping && app.sessions.len() == 1);
+    assert_eq!(app.server().status, "Stopping the microphone test…");
+    // Every one asked for counts, once each, and the test is stopped once.
+    for index in [1, 0] {
+        let _ = app.update(Message::Connect(index));
+    }
+    assert!(commands.try_recv().is_err());
+    told(&mut app, id, client::Event::Stopped(None));
+    assert!(!app.loopback && app.after_test.is_empty());
+    let there: Vec<_> = (app.sessions.iter())
+        .map(|session| session.address.as_str())
+        .collect();
+    assert_eq!(there, ["one.example", "two.example"]);
+
+    // Add Server connects to the new one the same way, with what its invitation says.
+    app.sessions.clear();
+    app.active = None;
+    let (id, _commands) = test(&mut app);
+    let _ = app.update(Message::AddServer);
+    let link = "ts3server://new.example?password=sesame&cid=7";
+    let _ = app.update(Message::ServerAddress(link.into()));
+    let _ = app.update(Message::SubmitServer);
+    assert!(app.server_editor.is_none());
+    told(&mut app, id, client::Event::Stopped(None));
+    assert_eq!(going(&app), ("new.example", "sesame", Some(7)));
+
+    // A test that is only stopped leads nowhere.
+    app.sessions.clear();
+    app.active = None;
+    let (id, _commands) = test(&mut app);
+    let _ = app.update(Message::Stop);
+    told(&mut app, id, client::Event::Stopped(None));
+    assert!(app.idle() && !app.loopback);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_connection_that_cant_be_told_to_end_can_be_ended_later() {
+    let (mut app, root) = connecting("stop-undelivered");
+    let (id, mut commands) = connection(&mut app);
+    (app.loopback, app.server_mut().connected) = (true, true);
+    while app.send_to(id, client::Command::Refresh) {}
+    app.alerts.recover(Source::Worker);
+    let _ = app.update(Message::Connect(0));
+    assert!(!app.server().stopping && app.after_test.is_empty());
+    let alerts = app.alerts.visible();
+    let alert = (alerts.iter())
+        .find(|alert| alert.source == Source::Worker)
+        .unwrap();
+    assert!(alert.detail.contains("you weren't connected"), "{alert:?}");
+    // With room again, the same press works.
+    while commands.try_recv().is_ok() {}
+    let _ = app.update(Message::Connect(0));
+    assert!(app.server().stopping);
+    assert!(matches!(commands.try_recv(), Ok(client::Command::Stop)));
+    told(&mut app, id, client::Event::Stopped(None));
+    assert_eq!(going(&app), ("one.example", "", None));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_invitation_counts_for_a_server_that_isnt_reached_yet() {
+    for dropped in [false, true] {
+        let (mut app, root) = connecting(&format!("invited-on-the-way-{dropped}"));
+        let known = ("one.example".to_owned(), "known".to_owned());
+        app.server_passwords.extend([known]);
+        let _ = app.update(Message::Connect(0));
+        let id = app.active.unwrap();
+        if dropped {
+            told(&mut app, id, client::Event::Connected(String::new()));
+            drops(&mut app, id);
+        }
+        let _ = app.update(Message::AddServer);
+        let link = "ts3server://one.example?password=sesame&cid=7";
+        let _ = app.update(Message::ServerAddress(link.into()));
+        let _ = app.update(Message::SubmitServer);
+        assert_eq!(going(&app), ("one.example", "known", Some(7)));
+        // The password it was tried with is refused, so the invitation's is next.
+        ends(&mut app, id, client::Refusal::Password);
+        assert!(app.server_password_prompts.is_empty());
+        assert_eq!(going(&app), ("one.example", "sesame", Some(7)));
+        // That one refused as well, it asks.
+        let id = app.active.unwrap();
+        ends(&mut app, id, client::Refusal::Password);
+        assert_eq!(app.server_password_prompts.len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn what_was_set_by_hand_for_a_saved_server_isnt_thrown_away() {
+    let (mut app, root) = connecting("saved-with-changes");
+    let changes = [
+        Message::ServerName("Raid Night".into()),
+        Message::ServerNickname("Janine".into()),
+        Message::ServerIdentity("a".repeat(40)),
+        Message::ServerAutoConnect(true),
+    ];
+    for change in changes {
+        let _ = app.update(Message::AddServer);
+        let link = "ts3server://one.example?nickname=Guest";
+        let _ = app.update(Message::ServerAddress(link.into()));
+        let _ = app.update(change);
+        let _ = app.update(Message::SubmitServer);
+        let error = app.server_editor.as_ref().unwrap().error.as_deref();
+        assert!(error.unwrap().contains("saved already"));
+        assert!(app.idle());
+        let _ = app.update(Message::CancelServer);
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_invitation_to_a_saved_server_connects_there() {
+    const LINK: &str = "ts3server://one.example?password=sesame&cid=7";
+    let (mut app, root) = connecting("invited-again");
+    let invited = |app: &mut App| {
+        let _ = app.update(Message::AddServer);
+        let _ = app.update(Message::ServerAddress(LINK.into()));
+        let _ = app.update(Message::SubmitServer);
+    };
+    // The password known for it stays: the invitation's may be an old one.
+    let known = ("one.example".to_owned(), "known".to_owned());
+    app.server_passwords.extend([known]);
+    invited(&mut app);
+    assert!(app.server_editor.is_none());
+    assert_eq!(app.servers.len(), 1);
+    assert_eq!(going(&app), ("one.example", "sesame", Some(7)));
+    assert_eq!(app.server_passwords["one.example"], "known");
+    assert!(app.servers[0].default_channel.is_none());
+
+    // On its way there already, it only goes to that channel instead.
+    app.server_mut().resume = None;
+    invited(&mut app);
+    assert_eq!(going(&app).2, Some(7));
+
+    // On it, it is shown and the channel joined.
+    app.sessions.clear();
+    app.active = None;
+    let (one, mut commands) = on(&mut app, "one.example", "One");
+    let channel = client::Channel {
+        id: 7,
+        name: "Raid night".into(),
+        join_access: client::JoinAccess::Allowed,
+        ..Default::default()
+    };
+    app.server_mut().state.channels = vec![channel];
+    let (_two, _commands) = on(&mut app, "two.example", "Two");
+    invited(&mut app);
+    assert_eq!((app.active, app.sessions.len()), (Some(one), 2));
+    let join = |command| matches!(command, client::Command::Join(7, _));
+    assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(join));
+
+    // Leaving it, the dialog says so. From Settings it only adds to the list, where it is.
+    app.session_mut(one).unwrap().stopping = true;
+    invited(&mut app);
+    let refused = |app: &App| app.server_editor.as_ref().unwrap().error.clone().unwrap();
+    assert!(refused(&app).starts_with("Still disconnecting"));
+    let _ = app.update(Message::CancelServer);
+    app.open_settings(SettingsPage::Servers);
+    invited(&mut app);
+    assert_eq!(refused(&app), "This server is already in the list.");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_connection_that_never_was_is_cancelled_and_not_disconnected() {
+    let mut app = app();
+    let (raid, _raid) = tried(&mut app, "raid.example", "Raid Night");
+    app.stop_session(raid);
+    assert_eq!(app.session(raid).unwrap().status, "Cancelling…");
+    for reconnecting in [false, true] {
+        let (work, _work) = on(&mut app, "work.example", "Work");
+        let session = app.session_mut(work).unwrap();
+        (session.connected, session.reconnecting) = (!reconnecting, reconnecting);
+        app.stop_session(work);
+        assert_eq!(app.session(work).unwrap().status, "Disconnecting…");
+    }
 }

@@ -57,6 +57,8 @@ pub(super) struct Head<'a> {
     /// Conversations with unsent text put aside, whose tabs and rows say so.
     pub(super) drafts: Vec<&'a Scope>,
     pub(super) tab_bar: TabBar,
+    /// What waits in the box was begun in another channel than the one it goes to now.
+    pub(super) moved: bool,
     /// The panel is wide enough for a kind's name beside its glyph.
     pub(super) roomy: bool,
     /// It is the large chat's: every tab has its words, and is as wide as those are.
@@ -106,6 +108,7 @@ impl<'a> Head<'a> {
             unread_server: chat.unread(&Scope::Server),
             server_talk: chat.server_talk(),
             drafts: chat.parked().collect(),
+            moved: chat.moved(),
             tab_bar: s.chat_options.tab_bar,
             roomy: s.chat_fills() || width(stage_width(s)) >= ROOMY,
             large: s.chat_fills(),
@@ -169,16 +172,6 @@ impl<'a> Head<'a> {
     /// Whether a conversation's tab is the open one.
     pub(super) fn on(&self, scope: &Scope) -> bool {
         !self.everything && self.target == scope
-    }
-
-    /// What pointing the message box somewhere asks for: on Tabs' All tab that leaves the view
-    /// alone, elsewhere it opens the conversation.
-    pub(super) fn aim(&self, scope: Scope) -> Action {
-        if self.everything {
-            Action::SendTo(scope)
-        } else {
-            Action::Target(scope)
-        }
     }
 
     pub(super) fn channel_name(&self) -> &'a str {

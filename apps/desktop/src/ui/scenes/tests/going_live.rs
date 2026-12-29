@@ -432,3 +432,181 @@ fn share_quality_controls_are_independent_validate_and_change_live() {
     assert_eq!(s.server().streaming.sharing.access, Access::Public);
     assert_eq!(s.server().streaming.sharing.selected, Some(camera));
 }
+
+// Sharing only exists on Mac and Windows.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn what_one_press_puts_on_air_says_who_can_watch_it() {
+    let sees = [
+        (share_quick as fn(&mut App), "Public: anyone"),
+        (share_private, "Private: people ask"),
+    ];
+    let mut places = Vec::new();
+    for (scene, who) in sees {
+        let mut rt = runtime(scene, (900.0, 790.0));
+        settle(&mut rt);
+        for button in ["share-screen", "share-1", "go-live-0", "go-live-1"] {
+            let help = tooltip(&mut rt, button);
+            assert!(help.contains(who), "{button}: {help}");
+        }
+        assert_eq!(rt.find("private").is_some(), who.starts_with("Private"));
+        places.push(["share-screen", "share-1", "share-sound"].map(|key| rect(&rt, key)));
+    }
+    assert_eq!(places[0], places[1], "the lock moves nothing");
+}
+
+// Sharing only exists on Mac and Windows.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn a_share_on_its_way_back_can_be_called_off() {
+    for size in [crate::MIN_SIZE, (1180.0, 790.0)] {
+        let mut rt = runtime(sharing_drops, size);
+        settle(&mut rt);
+        assert!(says(&rt, "Live again when connected"));
+        assert!(rt.find("share-screen").is_none());
+        let line = rect(&rt, "live-again");
+        let mute = rect(&rt, "mute");
+        click(&mut rt, "stop-live-again");
+        assert!(rt.state.server().reshare.is_none());
+        assert!(rt.find("live-again").is_none());
+        // Share is back in its place, for once the connection is.
+        assert_eq!(rect(&rt, "share-bar"), line);
+        assert_eq!(rect(&rt, "mute"), mute);
+    }
+}
+
+#[test]
+fn a_share_that_broke_off_offers_to_go_on() {
+    let mut rt = runtime(sharing_broke_off, crate::MIN_SIZE);
+    settle(&mut rt);
+    assert!(says(&rt, "Your share stopped") && says(&rt, "Share Again"));
+    assert!(rt.find("notice-ended-1").is_none());
+    // Once it can't be, as when you shared something else, only the words are left.
+    rt.state.server_mut().ended_shares = None;
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(says(&rt, "Your share stopped") && !says(&rt, "Share Again"));
+}
+
+#[test]
+fn sound_that_is_lost_can_be_switched_off_from_the_bar() {
+    let mut rt = runtime(sharing_sound_lost, (1180.0, 790.0));
+    let mut commands = commands(&mut rt);
+    settle(&mut rt);
+    let help = tooltip(&mut rt, "share-audio-toggle");
+    assert!(help.contains("follows as soon as it can"), "{help}");
+    click(&mut rt, "share-audio-toggle");
+    let asked = asked(&mut commands);
+    assert!(
+        asked.iter().any(|command| matches!(
+            command,
+            client::Command::ConfigureSharing(_, live) if live.audio.is_none()
+        )),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn the_share_dialog_is_named_for_what_it_does() {
+    for (scene, title) in [
+        (share_opened as fn(&mut App), "Share"),
+        (sharing_stream_options, "Share Options"),
+    ] {
+        let mut rt = runtime(scene, (1180.0, 790.0));
+        settle(&mut rt);
+        let elements = rt.elements();
+        let titles: Vec<_> = elements
+            .iter()
+            .filter(|e| e.text.as_deref().is_some_and(|text| text == title))
+            .map(|e| e.path.clone())
+            .collect();
+        assert!(
+            titles.iter().any(|path| path.contains("dialog")),
+            "{titles:?}"
+        );
+    }
+}
+
+/// The dialog starts on Private, so a press on it is a choice though nothing changes in the dialog.
+#[test]
+fn pressing_private_while_it_is_lit_picks_it() {
+    use crate::streaming::publishing::Access;
+    let mut rt = runtime(share_opened, (1180.0, 790.0));
+    let root = temp_settings(&mut rt, "private-lit");
+    settle(&mut rt);
+    let lit = Access::ALL.iter().position(|a| *a == Access::Private);
+    let private = format!("share-privacy-{}", lit.unwrap());
+    let access = rt.state.server().streaming.sharing.access;
+    assert_eq!(access, Access::Private, "as it starts");
+    assert_eq!(rt.state.share_private, None);
+    click(&mut rt, &private);
+    assert_eq!(rt.state.share_private, Some(true));
+    assert_eq!(rt.state.quick_access(), Access::Private);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Return picks the screen the keyboard is on, and only then goes live, with that one.
+#[test]
+fn return_on_another_screen_picks_it_before_it_goes_live() {
+    let mut rt = runtime(share_opened, (1180.0, 790.0));
+    let mut sent = commands(&mut rt);
+    settle(&mut rt);
+    let before = rt.state.server().streaming.sharing.selected.clone();
+    rt.update(|_, tx| tx.focus("share-screen-1", true));
+    settle(&mut rt);
+    key(&mut rt, rune::Key::Enter, false);
+    settle(&mut rt);
+    let picked = rt.state.server().streaming.sharing.selected.clone();
+    assert!(picked != before && rt.state.server().streaming.share_open);
+    let mut shares = move || {
+        std::iter::from_fn(|| sent.try_recv().ok()).find_map(|command| match command {
+            client::Command::StartSharing(options) => Some(options.source),
+            _ => None,
+        })
+    };
+    assert_eq!(shares(), None);
+    key(&mut rt, rune::Key::Enter, false);
+    settle(&mut rt);
+    assert_eq!(shares(), picked);
+}
+
+/// The keyboard stays on the button while it looks, and Return doesn't close the dialog.
+#[test]
+fn looking_for_sources_again_keeps_the_keyboard_on_its_button() {
+    let mut rt = runtime(share_opened, (1180.0, 790.0));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("find-sources", true));
+    settle(&mut rt);
+    for _ in 0..2 {
+        key(&mut rt, rune::Key::Enter, false);
+        settle(&mut rt);
+        assert!(rt.state.server().streaming.sharing.loading);
+        assert_eq!(rt.presented_focus_key(), Some("find-sources"));
+        assert!(rt.state.server().streaming.share_open);
+    }
+}
+
+// Sharing only exists on Mac and Windows.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn what_a_share_waits_for_shows_until_it_is_called_off() {
+    let waits = [
+        (
+            sharing_waits_for_window as fn(&mut App),
+            "Live again when the window is back",
+        ),
+        (
+            sharing_waits_for_channel,
+            "Live again when you're back in Lobby",
+        ),
+    ];
+    for (scene, words) in waits {
+        let mut rt = runtime(scene, crate::MIN_SIZE);
+        settle(&mut rt);
+        assert!(says(&rt, words), "{words}");
+        assert!(rt.find("share-screen").is_none());
+        click(&mut rt, "stop-live-again");
+        assert!(rt.state.server().reshare.is_none() && rt.find("live-again").is_none());
+        assert!(rt.state.alerts.visible().is_empty(), "{words}");
+    }
+}

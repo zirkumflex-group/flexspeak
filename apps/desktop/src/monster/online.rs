@@ -236,6 +236,7 @@ impl Tracker {
         self.people.clear();
         self.people_loading = false;
         self.people_problem = None;
+        self.hiding_problem = None;
         self.visit = None;
         self.hidden = false;
         self.notice = None;
@@ -494,13 +495,14 @@ impl Tracker {
         vec![Effect::Leaderboard(ranking)]
     }
 
-    /// Hide Me or Show Me. It shows at once, and goes back if the server refuses.
+    /// Share what you track, off or on. It shows at once, and goes back if the server refuses.
     pub fn hide(&mut self, hidden: bool) -> Vec<Effect> {
         if self.session.is_none() {
             return Vec::new();
         }
         self.hidden = hidden;
         self.people_problem = None;
+        self.hiding_problem = None;
         vec![Effect::Hide(hidden)]
     }
 

@@ -16,6 +16,8 @@ pub enum ShareEnd {
     Moved,
     Kicked,
     ByServer,
+    /// Its capture stopped working, which the notice about that says.
+    Failed,
 }
 
 /// Shares that ended without you stopping them. You are told on a card, which offers to share
@@ -95,6 +97,40 @@ impl Reshare {
     }
 }
 
+/// What a share that a lost connection ended waits for before it goes live again by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveAgain {
+    /// The connection, or the moment it takes to find what was shared.
+    Connected,
+    /// Its window, which is minimized or hidden.
+    Window,
+    /// You, back in the channel it ran in: that one's name, while there is such a channel.
+    Channel(Option<String>),
+}
+
+impl ServerSession {
+    /// What the shares the lost connection ended wait for, as long as any of them may still go
+    /// live again.
+    pub(crate) fn live_again(&self) -> Option<LiveAgain> {
+        let reshare = self.reshare.as_ref().filter(|reshare| {
+            reshare.after == Interruption::LostConnection && !reshare.shares.is_empty()
+        })?;
+        if self.stopping {
+            return None;
+        }
+        let here = self.state.current.as_ref().filter(|_| self.connected);
+        Some(match here {
+            Some(here) if here.id != reshare.channel => {
+                let mut channels = self.state.channels.iter();
+                let before = channels.find(|channel| channel.id == reshare.channel);
+                LiveAgain::Channel(before.map(|channel| channel.name.clone()))
+            }
+            Some(_) if !reshare.said.is_empty() => LiveAgain::Window,
+            _ => LiveAgain::Connected,
+        })
+    }
+}
+
 /// What one look for the sources to share again found.
 #[derive(Debug, Clone)]
 pub struct Shareable {
@@ -122,7 +158,8 @@ fn what_can_be_shared(sound: bool) -> Result<Shareable, String> {
 }
 
 impl App {
-    /// One of your shares ended on its own accord: you left its channel, or the server ended it.
+    /// One of your shares ended on its own accord: you left its channel, the server ended it, or
+    /// its capture stopped working.
     /// Kept as it ran, for the card that offers to share it again.
     pub(crate) fn share_ended(
         &mut self,
@@ -148,6 +185,7 @@ impl App {
         };
         let changed = session.changed_channel.filter(|(_, at)| recent(*at));
         let by = match (ending, changed) {
+            (Ending::Failed, _) => ShareEnd::Failed,
             (_, Some((how, _))) => how,
             (Ending::LeftChannel, None) => ShareEnd::ChangedChannels,
             (Ending::ByServer, None) => ShareEnd::ByServer,
@@ -184,6 +222,7 @@ impl App {
             session.reshare = Some(reshare);
             session.changed_channel = None;
             self.alerts.begin_in(id.0, Source::StreamResume);
+            self.alerts.begin_in(id.0, Source::StreamPublish);
             tasks.extend(self.look_for_shares(id, Instant::now()));
         }
         if asks {
@@ -490,6 +529,19 @@ impl App {
         {
             self.alerts.begin_in(id.0, Source::StreamResume);
         }
+    }
+
+    /// Closes a notice. The one about a share that is waited for says that it goes live again, so
+    /// closing it is a no to that.
+    pub(super) fn dismiss_alert(&mut self, incident: u64) {
+        let visible = self.alerts.visible();
+        let about = visible.iter().find(|alert| alert.id == incident);
+        if about.is_some_and(|alert| alert.source == Source::StreamResume)
+            && let Some(id) = self.alerts.session_of(incident)
+        {
+            self.end_reshare(hub::SessionId(id));
+        }
+        self.alerts.dismiss(incident);
     }
 
     /// [`Self::end_reshare`] on every server.

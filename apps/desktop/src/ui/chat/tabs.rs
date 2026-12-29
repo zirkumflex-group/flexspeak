@@ -132,12 +132,22 @@ fn closing(scope: &Scope) -> Option<Action> {
     }
 }
 
-/// `tab`, whose conversation a middle click closes, as it closes a browser's.
-fn middle_closes(tab: El, close: Option<Action>) -> El {
-    match close {
-        Some(close) => tab.on_middle_press(send(Message::Chat(close))),
-        None => tab,
-    }
+/// `tab`, whose conversation a middle click closes, as it closes a browser's, and Delete while
+/// it, or the X on it, has the keyboard.
+fn closes(tab: El, close: Option<Action>) -> El {
+    let Some(close) = close else {
+        return tab;
+    };
+    let key = Message::Chat(close.clone());
+    tab.on_middle_press(send(Message::Chat(close))).on_key(
+        move |s: &mut App, pressed: &rune::KeyEvent, tx: &mut Tx| {
+            let deletes = pressed.key == rune::Key::Delete;
+            if deletes {
+                dispatch(s, tx, key.clone());
+            }
+            deletes
+        },
+    )
 }
 
 /// The X that closes a conversation, on its open tab or its row of a list.
@@ -149,8 +159,10 @@ fn close_mark(t: &Theme, key: &str, side: f32, close: Action) -> El {
         .size(side, side)
         .center()
         .radius(4.0)
+        .focusable(true)
         .cursor(rune::Cursor::Pointer)
         .hover(t.wash(0.10))
+        .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
         .child(icon(&icons::X, 11.0).color(t.muted).a11y_hidden())
         .on_press(send(Message::Chat(close)))
 }
@@ -210,7 +222,7 @@ pub(super) fn tab(t: &Theme, head: &Head, lead: El, label: &str, scope: Scope, u
     if unread > 0 {
         tab = tab.child(badge(t, unread, color));
     }
-    tab = middle_closes(tab, close.clone());
+    tab = closes(tab, close.clone());
     if selected {
         tab.children(close.map(|close| close_mark(t, &key, 16.0, close)))
             .child(underline(open_ink(t, &scope)))
@@ -274,11 +286,11 @@ fn all_tab(t: &Theme, head: &Head) -> El {
         .center_y()
         .radius(radius::CONTROL)
         .motion(motion::QUICK)
-        .child(icon(&icons::LAYOUT_GRID, 14.0).color(ink).a11y_hidden())
-        .children(head.large.then(|| {
-            let font = if selected { ty::BODY_STRONG } else { ty::BODY };
-            text("All").font(font).color(ink)
-        }));
+        .child(
+            text("All")
+                .font(if selected { ty::BODY_STRONG } else { ty::BODY })
+                .color(ink),
+        );
     if selected {
         tab = tab.child(underline(t.text));
     } else {
@@ -360,7 +372,7 @@ pub(super) fn tabs(t: &Theme, head: &Head) -> El {
     side_by_side(t, head, strip, &keys)
 }
 
-/// How much of the bar a tab or a chip gets with these words: about as much as they take, so that
+/// How much of the bar a chip gets with these words: about as much as they take, so that
 /// none is cut while another has room to spare.
 pub(super) fn share(label: &str) -> f32 {
     42.0 + 6.5 * label.chars().count() as f32
@@ -390,20 +402,16 @@ fn group_tab(
     } else {
         t.muted
     };
-    // Where names don't fit, the kind that isn't open is its glyph, as wide as that is, and the
-    // open one's name gets the rest. A name shortens where the bar is full; the word for a kind
-    // always fits.
+    // Each is as wide as its words. Where names don't fit, the kind that isn't open is its glyph
+    // alone, and a name shortens where the bar is full; the word for a kind always fits.
     let bare = !roomy && !selected;
     let mut tab = row();
     if head.large {
         tab = tab.max_w(LARGE_TAB + 60.0);
-    } else if !bare {
-        tab = tab.grow(share(label));
-        if selected || list == List::Channels {
-            tab = tab.min_w(0.0);
-        }
+    } else if !bare && (selected || list == List::Channels) {
+        tab = tab.shrink().min_w(0.0);
     }
-    let mut tab = middle_closes(tab, close)
+    let mut tab = closes(tab, close)
         .key(list.key())
         .role("tab")
         .label(label.to_owned())
@@ -580,7 +588,7 @@ fn list_row(
                 ),
         ),
     };
-    middle_closes(row(), close)
+    closes(row(), close)
         .key(key)
         .hover_group()
         .role("menuitemradio")
@@ -640,7 +648,7 @@ fn list_rows(t: &Theme, head: &Head, list: List, narrow: bool) -> Vec<El> {
         if narrow {
             Action::Narrow(scope.clone())
         } else if list == List::SendTo {
-            head.aim(scope.clone())
+            Action::SendTo(scope.clone())
         } else {
             Action::Target(scope.clone())
         }

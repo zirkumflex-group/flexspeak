@@ -2,13 +2,13 @@
 
 use crate::alerts::Source;
 use crate::{
-    App, Message, ServerSession, Tab, Task, audio, client, hub, permissions, settings, streaming,
-    ui,
+    App, Message, ServerSession, ShareEnd, Tab, Task, audio, client, hub, permissions, settings,
+    streaming, ui,
 };
 
 /// Why a share goes without system audio.
 pub const NO_SYSTEM_AUDIO_DEVICE: &str =
-    "There's no sound output to take it from. Your share goes on without sound.";
+    "There are no headphones or speakers to take it from. Your share goes on without sound.";
 
 /// Whether the system lets the screen be recorded; only macOS asks for leave.
 pub fn screen_allowed() -> bool {
@@ -92,6 +92,11 @@ impl App {
         }
         if let Some(ending) = status.ending {
             self.share_ended(id, status.key, ending);
+        } else if !status.lost && !self.stopped_by_you(id, status.key) {
+            // The notice is about this one now, and must not offer an earlier one that broke off.
+            if let Some(session) = self.session_mut(id) {
+                (session.ended_shares).take_if(|ended| ended.by == ShareEnd::Failed);
+            }
         }
         // Its dialog goes with it: without a share it would offer to start another one.
         let shown = |session: &&ServerSession| {
@@ -102,6 +107,14 @@ impl App {
             self.remember_share();
             self.close_share();
         }
+    }
+
+    /// Whether you ended this share of yours, which it says before it is over.
+    fn stopped_by_you(&self, id: hub::SessionId, key: u64) -> bool {
+        self.session(id)
+            .and_then(|session| session.streaming.sharing.share(key))
+            .and_then(|share| share.stop.as_ref())
+            .is_some_and(|stop| stop.stopped())
     }
 
     pub(super) fn refresh_share_sources(&mut self) -> Task {
@@ -135,8 +148,7 @@ impl App {
         let asked = std::mem::take(&mut self.server_mut().streaming.sharing.loading);
         match result {
             Ok(sources) => {
-                // Opened to choose a window, the dialog waits for you to pick one.
-                let waits = self.ui.share_group == Some(streaming::publishing::SourceGroup::Window);
+                let group = self.ui.share_group;
                 let likely =
                     streaming::publishing::default_source(&sources, &self.ui.quick_sources);
                 let sound = self.share_defaults.audio;
@@ -146,10 +158,25 @@ impl App {
                 if sharing.editing_share().is_some() {
                     return Task::none();
                 }
-                if sharing.selected.is_none() && !waits {
-                    sharing.select(likely, sound);
+                let selected = sharing.selected.as_ref();
+                match group {
+                    // The kind you switched to stays. Opened to choose a window, the dialog
+                    // waits for you to pick one.
+                    Some(group) => {
+                        if selected.is_none_or(|source| sharing.in_use(source)) {
+                            let next = (group != streaming::publishing::SourceGroup::Window)
+                                .then(|| self.likely_source(group))
+                                .flatten();
+                            self.server_mut().streaming.sharing.select(next, sound);
+                        }
+                    }
+                    None => {
+                        if selected.is_none() {
+                            sharing.select(likely, sound);
+                        }
+                        sharing.pick_free(sound);
+                    }
                 }
-                sharing.pick_free(sound);
                 self.follow_share_source();
                 return self.take_share_preview();
             }
@@ -169,35 +196,16 @@ impl App {
     /// Switching to Screen, Window or Camera picks the likely one of that kind: the main
     /// screen, the game being played, the camera. Windows without a game wait for a pick.
     pub(super) fn pick_share_group(&mut self, group: streaming::publishing::SourceGroup) -> Task {
-        use streaming::publishing::{SourceGroup, default_source};
+        use streaming::publishing::SourceGroup;
         if self.server().streaming.sharing.editing_share().is_some() {
             return Task::none();
         }
         self.ui.share_group = Some(group);
-        let sharing = &self.server().streaming.sharing;
-        let kind = |source: &streaming::publishing::ShareSource| SourceGroup::of(&source.kind);
-        if sharing.selected.as_ref().map(kind) == Some(group) {
+        let selected = self.server().streaming.sharing.selected.as_ref();
+        if selected.map(|source| SourceGroup::of(&source.kind)) == Some(group) {
             return Task::none();
         }
-        let next = match group {
-            SourceGroup::Screen => default_source(&sharing.sources, &self.ui.quick_sources),
-            SourceGroup::Window => sharing
-                .sources
-                .iter()
-                .find(|source| {
-                    kind(source) == SourceGroup::Window
-                        && self.ui.quick_sources.iter().any(|q| q.kind == source.kind)
-                })
-                .cloned(),
-            SourceGroup::Camera => sharing
-                .sources
-                .iter()
-                .find(|source| kind(source) == SourceGroup::Camera && !sharing.in_use(source))
-                .cloned(),
-        }
-        // What you share already can't go live twice.
-        .filter(|source| !sharing.in_use(source));
-        match next {
+        match self.likely_source(group) {
             Some(source) => return self.update(Message::ShareSource(source)),
             None => {
                 let sound = self.share_defaults.audio;
@@ -206,6 +214,30 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    /// The likely source of a kind among those that aren't live already.
+    fn likely_source(
+        &self,
+        group: streaming::publishing::SourceGroup,
+    ) -> Option<streaming::publishing::ShareSource> {
+        use streaming::publishing::{ShareSource, SourceGroup, default_source};
+        let sharing = &self.server().streaming.sharing;
+        let quick = &self.ui.quick_sources;
+        let free = |source: &ShareSource| {
+            SourceGroup::of(&source.kind) == group && !sharing.in_use(source)
+        };
+        let main = (group == SourceGroup::Screen)
+            .then(|| default_source(&sharing.sources, quick))
+            .flatten()
+            .filter(free);
+        main.or_else(|| {
+            let mut sources = sharing.sources.iter();
+            let game = |source: &ShareSource| quick.iter().any(|q| q.kind == source.kind);
+            sources
+                .find(|source| free(source) && (group != SourceGroup::Window || game(source)))
+                .cloned()
+        })
     }
 
     pub(super) fn pick_share_source(&mut self, source: streaming::publishing::ShareSource) -> Task {
@@ -316,8 +348,7 @@ impl App {
         Task::none()
     }
 
-    /// Public unless a share that runs is private, and it leaves the dialog's choices as
-    /// they were.
+    /// Goes live with one press, and leaves the dialog's choices as they were.
     pub(super) fn quick_share(&mut self, source: streaming::publishing::ShareSource) -> Task {
         self.leave_collection();
         // The dialog may have left the sound off for a camera, so the choice you made
@@ -328,12 +359,14 @@ impl App {
         self.start_share(source, self.quick_access(), false)
     }
 
-    /// Who may watch a share started with one press: anyone in the channel, unless a share that
-    /// runs already asks first. A second one is never more open than the first.
+    /// Who may watch a share started with one press: anyone in the channel, unless you picked
+    /// Private yourself in the share dialog, or a share that runs already asks first. A second
+    /// one is never more open than the first.
     pub(crate) fn quick_access(&self) -> streaming::publishing::Access {
         use streaming::publishing::Access;
         let shares = &self.server().streaming.sharing.shares;
-        if shares.iter().any(|share| share.access == Access::Private) {
+        let private = shares.iter().any(|share| share.access == Access::Private);
+        if private || self.share_private == Some(true) {
             Access::Private
         } else {
             Access::Public
@@ -381,6 +414,8 @@ impl App {
             server.ended_shares = None;
             server.changed_channel = None;
             if dialog {
+                // You saw who may watch and went live with it, which is picking it as well.
+                self.set_share_access(access);
                 self.remember_share();
             }
             self.close_share();
@@ -472,9 +507,35 @@ impl App {
         );
     }
 
+    /// Picks who may watch in the share dialog. Private counts for the shares started with one
+    /// press as well from then on, until you pick Public. The dialog starts on Private, which
+    /// alone doesn't count: you have to have pressed it, or gone live with it. Saved at once and on
+    /// every server, so that nothing that happens while the dialog is open brings the last one back.
+    pub(super) fn set_share_access(&mut self, access: streaming::publishing::Access) {
+        if self.server().streaming.sharing.editing_share().is_some() {
+            return;
+        }
+        for session in &mut self.sessions {
+            // The dialog open on a running share shows that share's own.
+            if session.streaming.sharing.editing_share().is_none() {
+                session.streaming.sharing.access = access;
+            }
+        }
+        let private = Some(access == streaming::publishing::Access::Private);
+        if (self.share_defaults.access, self.share_private) == (access, private) {
+            return;
+        }
+        self.share_defaults.access = access;
+        self.share_private = private;
+        self.save_preference(
+            |saved| (saved.share.access, saved.share_private) = (access, private),
+            "Who may watch your shares applies for now but was not saved",
+        );
+    }
+
     /// Keeps what you chose in the share dialog for the next share. Of a running one that is
     /// only a quality picked while it ran: the rest is how that share started, which with one
-    /// press is public whatever the dialog says. The sound isn't read from the dialog at all,
+    /// press isn't always what the dialog says. The sound isn't read from the dialog at all,
     /// which switches it off by itself for a camera: it is kept as you switch it.
     pub(super) fn remember_share(&mut self) {
         let sharing = &self.server().streaming.sharing;
@@ -603,7 +664,7 @@ impl App {
         self.share_output = picked.clone();
         self.save_preference(
             |saved| saved.share_output = picked,
-            "The output for your shares' sound applies for now but was not saved",
+            "What your shares take their sound from applies for now but was not saved",
         );
     }
 

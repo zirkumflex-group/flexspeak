@@ -96,7 +96,8 @@ pub enum State {
     },
     /// Stopped short; why, in words fit to show.
     Failed(String),
-    /// On Files, but its line couldn't be posted; why. Its link can be copied instead.
+    /// On Files, but its line couldn't be posted; why. It can be posted again, or its link
+    /// copied.
     Held(String),
 }
 
@@ -377,13 +378,7 @@ impl Queue {
             Ok(()) => {
                 // It isn't read again, so a pasted picture or a zip needn't be kept.
                 file.source = Source::Bytes(Arc::default());
-                let room = file.room.as_ref()?;
-                Some(Effect::Post {
-                    id,
-                    to: file.to.clone(),
-                    channel: file.channel,
-                    text: message(&file.name, file.size, &room.link, room.expires_at),
-                })
+                post(file)
             }
             Err(Failure::Stopped) => {
                 self.files.remove(at);
@@ -442,13 +437,18 @@ impl Queue {
         }
     }
 
-    /// Puts a failed file back in line, to carry on where it stopped.
-    pub fn retry(&mut self, id: u64) {
-        if let Some(file) = self.files.iter_mut().find(|file| file.id == id)
-            && matches!(file.state, State::Failed(_))
-        {
-            file.state = State::Waiting;
-            file.cancel = Arc::default();
+    /// Puts a failed file back in line, to carry on where it stopped. For one that lacks only
+    /// its line, the line is to be posted.
+    pub fn retry(&mut self, id: u64) -> Option<Effect> {
+        let file = self.files.iter_mut().find(|file| file.id == id)?;
+        match file.state {
+            State::Failed(_) => {
+                file.state = State::Waiting;
+                file.cancel = Arc::default();
+                None
+            }
+            State::Held(_) => post(file),
+            _ => None,
         }
     }
 
@@ -458,6 +458,17 @@ impl Queue {
             file.cancel.store(true, Ordering::SeqCst);
         }
     }
+}
+
+/// What posts the line of a file that is on Files.
+fn post(file: &Outgoing) -> Option<Effect> {
+    let room = file.room.as_ref()?;
+    Some(Effect::Post {
+        id: file.id,
+        to: file.to.clone(),
+        channel: file.channel,
+        text: message(&file.name, file.size, &room.link, room.expires_at),
+    })
 }
 
 /// Whether Files would take a file this size, or why not, in words fit to show.

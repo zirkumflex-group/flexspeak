@@ -86,6 +86,11 @@ impl Pokes {
         draft.map_or("", String::as_str)
     }
 
+    /// What you have written on somebody's card.
+    pub fn written(&self, key: &str) -> &str {
+        self.drafts.get(key).map_or("", String::as_str)
+    }
+
     /// Changes what stands in the field, which stays on that card from now on.
     pub fn write(&mut self, text: String) {
         if let Some(key) = self.to().map(str::to_owned) {

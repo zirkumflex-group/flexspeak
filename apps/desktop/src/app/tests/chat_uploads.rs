@@ -84,7 +84,7 @@ fn pasted(app: &mut App, id: hub::SessionId) -> u64 {
     else {
         panic!("room is asked for");
     };
-    assert!(name.starts_with("Pasted image ") && name.ends_with(".png"));
+    assert!(name.starts_with("Image ") && name.ends_with(".png"));
     assert_eq!(*size, 2048);
     let file = *file;
     let _ = app.update(Message::ChatFileRoom(id, file, Ok(room())));
@@ -116,7 +116,7 @@ fn a_pasted_picture_goes_to_files_and_its_link_to_the_channel() {
     let [line] = lines.as_slice() else {
         panic!("one line: {lines:?}");
     };
-    assert!(line.starts_with("Pasted image "), "{line}");
+    assert!(line.starts_with("Image "), "{line}");
     assert!(
         line.ends_with("[URL]https://files.example/share#secret[/URL]"),
         "{line}"
@@ -253,7 +253,7 @@ fn a_folder_that_cant_go_leaves_the_box() {
 
     let _ = app.update(Message::ChatFiles(vec![folder.clone()]));
     let locked = app.server().chat.attached[0];
-    app.server_mut().chat.open(chat::Scope::Server, "", true);
+    app.server_mut().chat.open(chat::Scope::Server, "");
     assert!(app.server().chat.attached.is_empty(), "put aside");
     let failure = folder_zip::Failure::Broke(
         "secret can't be read: this computer doesn't allow it.".into(),
@@ -337,7 +337,9 @@ fn a_message_whose_files_cant_go_stays_in_the_box() {
     assert_eq!(app.server().chat.attached.len(), 1);
     assert_eq!(
         app.alerts.current().map(|alert| alert.detail.as_str()),
-        Some("Sign in to your account in Settings to send files.")
+        Some(
+            "Files go only on your account's own server. Sign in to your account in Settings to send them."
+        )
     );
 }
 
@@ -410,7 +412,7 @@ fn a_backend_that_takes_no_files_is_sent_none() {
     assert!(app.server().files.files().is_empty());
     assert_eq!(
         app.alerts.current().map(|alert| alert.detail.as_str()),
-        Some("Files can't be sent just now; try again in a moment.")
+        Some("This server takes no files.")
     );
 }
 
@@ -510,6 +512,149 @@ fn leaving_the_channel_first_keeps_the_link_to_copy() {
     ));
     let _ = app.update(Message::ChatFileCancel(file));
     assert!(app.server().files.files().is_empty());
+}
+
+#[test]
+fn a_file_that_lacks_only_its_line_is_posted_once_you_are_back() {
+    let (mut app, id, mut commands) = ready();
+    let file = pasted(&mut app, id);
+    let there = app.server().state.clone();
+    let mut moved = there.clone();
+    moved.current = Some(moved.channels[1].clone());
+    let _ = app.update(Message::Backend(id, client::Event::State(moved)));
+    let _ = app.update(Message::ChatFileSent(id, file, Ok(())));
+    assert!(!app.chat_file_reaches(&app.server().files.files()[0]));
+    let _ = app.update(Message::ChatFileRetry(file));
+    assert!(posted(&mut commands).is_empty(), "still elsewhere");
+    let _ = app.update(Message::Backend(id, client::Event::State(there)));
+    assert!(app.chat_file_reaches(&app.server().files.files()[0]));
+    let _ = app.update(Message::ChatFileRetry(file));
+    assert_eq!(posted(&mut commands).len(), 1);
+    assert!(app.server().files.files().is_empty());
+}
+
+#[test]
+fn a_file_that_stops_out_of_sight_says_so() {
+    let broke = || chat_files::Failure::Broke("The connection broke.".into());
+    let told = |app: &App| app.alerts.current().map(|alert| alert.detail.clone());
+    // With its row on screen, that says it.
+    let (mut app, id, _commands) = ready();
+    app.window_focused = true;
+    app.chat_options.hidden = false;
+    let file = pasted(&mut app, id);
+    let _ = app.update(Message::ChatFileSent(id, file, Err(broke())));
+    assert_eq!(told(&app), None);
+    // With the chat folded, a notice does.
+    let _ = app.update(Message::ChatOpen(false));
+    let _ = app.update(Message::ChatFileRetry(file));
+    let _ = app.update(Message::ChatFileSent(id, file, Err(broke())));
+    let said = told(&app).expect("a notice");
+    assert!(
+        said.starts_with("Image ") && said.ends_with(" wasn't sent. The connection broke."),
+        "{said}"
+    );
+    // In the background it waits until you are back, as it fades after a while.
+    let _ = app.update(Message::ChatFileRetry(file));
+    assert_eq!(told(&app), None);
+    let _ = app.update(Message::WindowFocus(false));
+    let _ = app.update(Message::ChatFileSent(id, file, Err(broke())));
+    assert_eq!(told(&app), None);
+    let _ = app.update(Message::WindowFocus(true));
+    assert_eq!(told(&app), Some(said));
+}
+
+#[test]
+fn files_that_stop_one_after_another_are_counted_on_one_card() {
+    let broke = || chat_files::Failure::Broke("The connection broke.".into());
+    let (mut app, id, _commands) = ready();
+    app.window_focused = true;
+    app.chat_options.hidden = true;
+    for _ in 0..4 {
+        let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
+    }
+    let _ = app.update(Message::Chat(chat::Action::Send));
+    app.raise_for(id, Source::Chat, "Flood");
+    let files: Vec<u64> = (app.server().files.files().iter())
+        .map(|out| out.id)
+        .collect();
+    let told = |app: &App| {
+        let shown = app.alerts.visible();
+        let card = shown.iter().find(|card| card.source == Source::ChatUpload);
+        card.map(|card| (card.id, card.detail.clone()))
+    };
+    let stop = |app: &mut App, file: u64| {
+        let _ = app.update(Message::ChatFileRoom(id, file, Ok(room())));
+        let _ = app.update(Message::ChatFileSent(id, file, Err(broke())));
+    };
+    stop(&mut app, files[0]);
+    let (card, one) = told(&app).expect("a card");
+    stop(&mut app, files[1]);
+    stop(&mut app, files[2]);
+    assert_eq!(
+        told(&app),
+        Some((card, format!("3 files weren't sent. {one}")))
+    );
+    assert!(app.alerts.shows(Source::Chat), "about something else");
+    // Closed, that is known: the next is told alone.
+    app.alerts.dismiss(card);
+    stop(&mut app, files[3]);
+    let (_, last) = told(&app).expect("a new card");
+    assert!(last.starts_with("Image "), "{last}");
+}
+
+#[test]
+fn downloads_that_stop_one_after_another_are_counted_on_one_card() {
+    let (mut app, _id, _commands) = ready();
+    app.window_focused = true;
+    app.chat_options.hidden = true;
+    let shared = |n: char| {
+        let token = n.to_string().repeat(43);
+        let line = format!("{n}.zip (2 KB) {}/share#{token}", chat_preview::ORIGIN);
+        chat_preview::Shared::parse(&line).unwrap()
+    };
+    let files = ['a', 'b'].map(shared);
+    app.previews.offline = true;
+    for file in &files {
+        let _ = app.update(Message::ChatDownload(file.clone()));
+    }
+    for file in &files {
+        let broke = chat_preview::Failure::Broken("The download broke off.".into());
+        let _ = app.update(Message::ChatDownloadOpened(file.token.clone(), Err(broke)));
+    }
+    assert_eq!(
+        app.alerts.current().unwrap().detail,
+        "2 files weren't downloaded. a.zip wasn't downloaded. The download broke off."
+    );
+}
+
+#[test]
+fn several_dropped_files_that_cant_go_are_counted_in_one_notice() {
+    let (mut app, _id, _commands) = ready();
+    let gone = |n: u32| {
+        std::env::temp_dir().join(format!("flexspeak-never-{n}-{}.txt", std::process::id()))
+    };
+    let _ = app.update(Message::ChatFiles(vec![gone(1)]));
+    let one = app.alerts.current().unwrap().detail.clone();
+    assert!(!one.contains("weren't added"), "{one}");
+    let _ = app.update(Message::ChatFiles(vec![gone(1), gone(2), gone(3)]));
+    let several = app.alerts.current().unwrap().detail.clone();
+    assert_eq!(several, format!("3 files weren't added. {one}"));
+}
+
+#[test]
+fn a_kick_says_that_the_files_on_their_way_stopped() {
+    let (mut app, id, _commands) = ready();
+    let _ = pasted(&mut app, id);
+    let _ = app.update(Message::Backend(
+        id,
+        client::Event::Stopped(Some((Source::Connection, "Kicked: Take a break".into()))),
+    ));
+    let alert = app.alerts.current().unwrap();
+    assert!(
+        alert.detail.ends_with(". The file on its way stopped."),
+        "{}",
+        alert.detail
+    );
 }
 
 #[test]

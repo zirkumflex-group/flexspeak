@@ -324,11 +324,14 @@ pub enum Action {
     People,
     /// Tabs: shows every conversation together, as the feed does.
     Everything,
-    /// Points the message box somewhere without changing what is shown.
+    /// Chooses who gets what is in the message box: its words go along.
     SendTo(Scope),
+    /// Points the message box back at your channel. What was being written waits with whom it
+    /// was for.
+    BackToChannel,
     /// One Feed: narrows the stream to one conversation.
     Narrow(Scope),
-    /// Forgets every server's saved conversations. Asked twice before it happens.
+    /// Forgets every server's saved conversations. A dialog asks first.
     ClearHistory,
     /// Folds the chat, or opens it again.
     Toggle,
@@ -370,6 +373,15 @@ pub struct Chat {
     pub searching: bool,
     /// What is searched for, as typed.
     pub query: String,
+    /// What the last search that led to a line was for, offered again by the next one.
+    pub last_query: String,
+    /// How far reading the saved lines from before the ones brought back has come, for the
+    /// search.
+    older: Older,
+    /// Lines the search brought in beyond `LIMIT`.
+    extra: usize,
+    /// The lowest number a line brought back has: those the search brings in go below it.
+    lowest: u64,
     /// Lines asked for beyond the newest ones the column draws at first.
     pub earlier: usize,
     /// What the message box holds, for `target`.
@@ -386,9 +398,14 @@ pub struct Chat {
     /// What the box was given back of it for `target`. While the box still holds just that, it
     /// goes back there when the box is pointed elsewhere.
     returned: Option<Parked>,
+    /// The channel the text waiting for your channel was begun in, once you have moved on from
+    /// it: the box then says who gets it now.
+    written_in: Option<u64>,
     /// Your own name on this server, for the lines that mention you.
     pub me: String,
-    unread: Vec<(Scope, u32)>,
+    unread: Vec<Unread>,
+    /// The first line that was new when what is on screen was last read.
+    fresh: Option<u64>,
     /// Sent and not yet seen coming back, oldest first.
     sent: Vec<Sent>,
     /// Shown without waiting any longer; their late copies are dropped.
@@ -418,6 +435,29 @@ pub struct Chat {
     seen: HashSet<String>,
     /// Those of them it shows now.
     there: HashSet<String>,
+}
+
+/// What waits unread in a conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unread {
+    scope: Scope,
+    count: u32,
+    /// The first line of it.
+    first: u64,
+}
+
+/// Where the search stands with the lines saved before the ones brought back on connecting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Older {
+    /// Not asked for, or nothing is saved.
+    #[default]
+    Left,
+    /// Being read.
+    Reading,
+    /// All of them are here.
+    Here,
+    /// They couldn't be read.
+    Failed,
 }
 
 /// What the message box held for a conversation it moved away from.

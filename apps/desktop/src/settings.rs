@@ -109,6 +109,12 @@ pub struct Settings {
     /// The quality, access and sound screen sharing last used.
     #[serde(skip_serializing_if = "crate::streaming::publishing::ShareDefaults::is_default")]
     pub share: crate::streaming::publishing::ShareDefaults,
+    /// Whether you picked Private in the share dialog yourself, or Public since: then a share
+    /// started with one press is private, too. `None` until you pick either. The `access` in
+    /// `share` can't tell, as it starts on private. Beside `share` rather than in it: builds up to
+    /// 192 can't read a `share` with something new in it.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub share_private: Option<bool>,
     /// The output picked last in the share dialog to take the sound from, unless that is the
     /// system's default. Beside `share` rather than in it: that travels with the account, and an
     /// output belongs to one computer.
@@ -464,6 +470,7 @@ impl Default for Settings {
             hide_system_clients: true,
             sounds: crate::sounds::Settings::default(),
             share: Default::default(),
+            share_private: None,
             share_output: None,
             streaming: Streaming::default(),
             stream_view: StreamView::default(),

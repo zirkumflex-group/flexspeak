@@ -274,4 +274,16 @@ fn a_card_opened_again_hides_nothing_and_adds_nothing() {
     assert_eq!(beat(&rt), None);
     assert!(rt.find(&format!("showcase-{shown}")).is_some());
     assert_eq!(rt.state.monster.cans.len(), cans);
+
+    // Another one seen again gives the cabinet back to the card that was put in it.
+    let other = rt.state.monster.cans[0].identity();
+    assert_ne!(other, shown);
+    deliver(&mut rt, crate::Message::MonsterSelect(shown.clone()));
+    deliver(&mut rt, crate::Message::MonsterReplay(other.clone()));
+    settle(&mut rt);
+    assert_eq!(rt.state.monster.featured().unwrap().identity(), other);
+    click(&mut rt, "monster-stage");
+    click(&mut rt, "monster-stage");
+    assert_eq!(beat(&rt), None);
+    assert!(rt.find(&format!("showcase-{shown}")).is_some());
 }

@@ -10,13 +10,13 @@ use rune_kit::Kit;
 use super::super::dispatch::send;
 use super::super::icons;
 use super::super::theme::{Theme, motion, radius, rgb, ty};
-use super::super::widgets::{Variant, button, choice, field, muted};
-use super::add::aliases_info;
+use super::super::widgets::{Variant, button, choice, error_text, muted, search_field};
+use super::add::{aliases_info, failure};
 use super::cards::{CARD_RATIO, CORNER, SMALL_CARD, cabinet, dot, flavour_can, hovering};
 use super::collection::{Stack, Viewing, grid, more, tile};
 use super::figures::{ByDay, UNKNOWN, share_bar};
 use super::words::{cans as cans_text, days, local_date, percent, short_date};
-use super::{Look, fact, search_box, stage, year};
+use super::{Look, fact, stage, year};
 use crate::monster::{self, Board, Can, Flavour, Rarity, Section, facts, flavours};
 use crate::{App, Message};
 
@@ -100,17 +100,15 @@ pub fn album(s: &App, t: &Theme, k: &Kit, room: f32, reduced: bool) -> Vec<El> {
         )
         .child(el().grow(1.0))
         .child(
-            search_box(
-                "monster-album-search",
-                field(
-                    k,
-                    &s.ui.monster_album_search,
-                    |s: &mut App| &mut s.ui.monster_album_search,
-                    "Search flavours",
-                    Some(Message::MonsterAlbumSearch),
-                    None,
-                ),
+            search_field(
+                k,
+                &s.ui.monster_album_search,
+                |s: &mut App| &mut s.ui.monster_album_search,
+                "Search flavours",
+                Message::MonsterAlbumSearch,
+                None,
             )
+            .key("monster-album-search")
             .w(220.0),
         )
         .child(choice(
@@ -186,7 +184,18 @@ pub fn album(s: &App, t: &Theme, k: &Kit, room: f32, reduced: bool) -> Vec<El> {
                     )),
             )
     };
-    vec![head, cooler]
+    // Without the collection the figures are unknown, and this is why.
+    let why = unread
+        .then(|| failure(s, t))
+        .flatten()
+        .or_else(|| closed(s, t));
+    std::iter::once(head).chain(why).chain([cooler]).collect()
+}
+
+/// Why the collection kept on this computer can't be read, so that no can can be added.
+fn closed(s: &App, t: &Theme) -> Option<El> {
+    let error = s.monster.load_error.as_ref()?;
+    Some(error_text(t, error.clone()).key("monster-closed"))
 }
 
 /// How long the edge under each line's cans is. Lines stand next to each other while there is
@@ -403,6 +412,7 @@ pub fn page(
         .key("flavour-facts")
         .gap(22.0)
         .child(heading(s, t, index, flavour))
+        .children(failure(s, t).or_else(|| closed(s, t)))
         .child(figures(t, s, flavour, &cans, &board, today))
         .children(pulled.take_if(|_| within));
     let mut parts = vec![stage::top(
@@ -550,8 +560,8 @@ fn figures(
         .child(fact(t, "Drunk", format!("{:.1} litres", board.litres)))
 }
 
-/// The width in which the five rarities stand side by side at the size cards have in a grid.
-const RARITIES: f32 = (SMALL_CARD + 6.0) * 5.0 + 10.0 * 4.0;
+/// The width from which the five rarities stand beside the cabinet, on cards of 126 pt at least.
+const RARITIES: f32 = 700.0;
 
 /// A place for the flavour's card at each rarity: the newest you pulled with how many there
 /// are, or the odds of the one still missing. All five in one row, `w` points wide.

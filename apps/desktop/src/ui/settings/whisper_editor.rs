@@ -14,7 +14,7 @@ use super::super::places::{self, Row as Place};
 use super::super::theme::{Theme, size, ty};
 use super::super::widgets::{
     LINE_GAP, LINE_LABEL, Variant, button, choice_of_words, dialog_body, error_text, faint, field,
-    line, muted, picker, scroll_group, tick,
+    keeps_return, line, muted, picker, scroll_group, tick,
 };
 use super::super::{home, icons, take_buttons};
 use super::shortcuts_page::shortcut_field;
@@ -542,6 +542,8 @@ fn line_row(t: &Theme, k: &Kit, editor: &Editor, line: &Line, first: bool) -> El
                 .max_w(150.0)
                 .a11y_hidden()
         }));
+    // Return is for Save, whichever of them was ticked last.
+    press = press.no_press_on_return();
     if first {
         press = press.autofocus();
     }
@@ -569,7 +571,8 @@ fn line_row(t: &Theme, k: &Kit, editor: &Editor, line: &Line, first: bool) -> El
                         dispatch(s, tx, send(Msg::Subchannels(path.clone(), !under)));
                     })
                     .build(k)
-                    .key(format!("{}-under", line.key)),
+                    .key(format!("{}-under", line.key))
+                    .no_press_on_return(),
             )
         }))
 }
@@ -714,7 +717,7 @@ fn shortcut_line(s: &App, t: &Theme, k: &Kit, editor: &Editor) -> El {
             Some(error) => error_text(t, error.clone()),
             None => faint(t, "Esc cancels · Backspace clears"),
         },
-        None if s.shortcut_taken(binding) => faint(t, "In use by another app").color(t.fair),
+
         None if editor.list.key.trim().is_empty() && !toggle => {
             faint(t, "Hold it to talk only to them.")
         }
@@ -724,32 +727,38 @@ fn shortcut_line(s: &App, t: &Theme, k: &Kit, editor: &Editor) -> El {
                 dispatch(s, tx, send(Msg::Toggle(!toggle)));
             })
             .build(k)
-            .key("whisper-toggle"),
+            .key("whisper-toggle")
+            .no_press_on_return(),
     };
+    let taken = (recording.is_none() && s.shortcut_taken(binding))
+        .then(|| faint(t, "In use by another app").color(t.fair));
     line(
         t,
         "Shortcut",
         col()
             .w_full()
             .gap(6.0)
-            .child(shortcut_field(s, t, k, binding, "this list", true))
+            // It has the keyboard once a key was pressed, and Return then saves the list.
+            .child(shortcut_field(s, t, k, binding, "this list", true).no_press_on_return())
+            .children(taken)
             .child(row().w_full().min_h(TICK).center_y().child(under)),
     )
 }
 
-/// The dialog's last line: what deletes the list, then the way out and the answer.
-fn buttons(t: &Theme, editor: &Editor) -> El {
+/// The dialog's last line: what deletes the list, then the way out and the answer, where
+/// the keyboard is as the dialog `opens_here`.
+fn buttons(t: &Theme, editor: &Editor, opens_here: bool) -> El {
     let delete = editor.index.map(|_| {
         button(
             t,
             "delete-whisper",
-            if editor.remove_armed {
+            if editor.remove_armed.on() {
                 "Press Again to Delete"
             } else {
                 "Delete"
             },
             Some(&icons::TRASH),
-            if editor.remove_armed {
+            if editor.remove_armed.on() {
                 Variant::Danger
             } else {
                 Variant::Ghost
@@ -757,7 +766,17 @@ fn buttons(t: &Theme, editor: &Editor) -> El {
             Some(send(Msg::Delete)),
         )
         .help("Delete this list")
+        .on_key(keeps_return(editor.remove_armed.on()))
     });
+    let save = button(
+        t,
+        "save-whisper",
+        "Save",
+        None,
+        Variant::Primary,
+        Some(send(Msg::Save)),
+    )
+    .default_button();
     row()
         .w_full()
         .shrink_by(0.0)
@@ -774,17 +793,7 @@ fn buttons(t: &Theme, editor: &Editor) -> El {
             Variant::Secondary,
             Some(send(Msg::Cancel)),
         ))
-        .child(
-            button(
-                t,
-                "save-whisper",
-                "Save",
-                None,
-                Variant::Primary,
-                Some(send(Msg::Save)),
-            )
-            .default_button(),
-        )
+        .child(if opens_here { save.autofocus() } else { save })
 }
 
 pub(super) fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
@@ -857,6 +866,8 @@ pub(super) fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     if let Some(error) = &editor.error {
         body = body.child(error_text(t, error.clone()).shrink_by(0.0));
     }
+    // Otherwise it starts in the search or on the first that can be ticked.
+    let opens_here = all.is_empty() && s.key_capture.is_none();
     let title = if editor.index.is_some() {
         "Edit Whisper List"
     } else {
@@ -871,7 +882,7 @@ pub(super) fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             let _ = s.update(send(Msg::Cancel));
             s.sync_fields();
         })
-        .child(take_buttons(s, body.child(buttons(t, editor))))
+        .child(take_buttons(s, body.child(buttons(t, editor, opens_here))))
         .build(k, layer);
     layer.extend(menus);
 }

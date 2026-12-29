@@ -39,16 +39,18 @@ pub(super) use controls::text_width;
 use empty::no_streams;
 #[cfg(test)]
 pub(super) use live_bar::other_sources;
-pub(super) use live_bar::{full_words, live_bar_showing, request_answers, share_name};
-pub use live_bar::{live_bar, share_in_words, share_menu, watches_you};
+pub(super) use live_bar::{full_words, live_bar_showing, more_asking, request_answers, share_name};
+pub use live_bar::{live_again, live_bar, share_in_words, share_menu, watches_you};
 pub(super) use moving::DOUBLE_CLICK;
 use moving::drag_ghost;
 pub use moving::step_back;
 use names::{in_one_line, names, offered, publisher_name, unwatched, watch_blocked};
+use overlays::{follows_keyboard, lone_bar_up, overlays, pointer_moved, show_overlays};
 pub(super) use overlays::{frosted, holds_overlays};
 pub use overlays::{fullscreen, fullscreen_allowed, tick};
-use overlays::{lone_bar_up, overlays, pointer_moved, show_overlays};
-pub use quick_share::{offers_share, quick_icon, quick_share_help, quick_sources};
+pub use quick_share::{
+    SHARE_OPTIONS, offers_share, private_mark, quick_icon, quick_share_help, quick_sources,
+};
 pub(super) use share_dialog::SHARE_DIALOG;
 use share_dialog::share_dialog;
 pub use stage::{chat_top, others};
@@ -74,7 +76,12 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) 
         // button to be in the way of.
         let corner = solo(s).then(|| {
             let main = s.server().streaming.stage();
-            chat::corner_button(s, t, main.is_none_or(|watch| lone_bar_up(s, watch)))
+            let button = chat::corner_button(s, t, main.is_none_or(|watch| lone_bar_up(s, watch)));
+            // It comes and goes with the bar, so Tab on it keeps both.
+            match main {
+                Some(watch) => button.map(|button| follows_keyboard(button, &watch.stream.id)),
+                None => button,
+            }
         });
         pane = pane.child(
             col()
@@ -168,7 +175,7 @@ fn supported(s: &App) -> bool {
 
 /// Whether the server has said it is something older than TeamSpeak 6. Not the opposite of
 /// [`supported`]: while a connection is being made or has dropped, nothing is known to be missing.
-fn too_old(s: &App) -> bool {
+pub(super) fn too_old(s: &App) -> bool {
     let version = &s.server().state.server_version;
     !version.is_empty() && !version.starts_with("6.")
 }

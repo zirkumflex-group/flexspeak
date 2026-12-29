@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::editor::{group_title, nodes};
 use super::{EDITOR, Status, Whisperer, Whispering, numbered_group};
+use crate::armed::Armed;
 use crate::whisper::{self, Entry, Going, Key, List, Target, Whom};
 use crate::{App, hub, shortcuts};
 
@@ -220,7 +221,9 @@ impl App {
         {
             // Deleted meanwhile, it is a new list if you save it.
             editor.index = (self.whisper.lists.iter()).position(|list| list.id == old.id);
-            editor.remove_armed &= editor.index.is_some();
+            if editor.index.is_none() {
+                editor.remove_armed = Armed::default();
+            }
         }
         let Some(whispering) = self.whispering.clone() else {
             return;

@@ -380,3 +380,28 @@ fn a_card_line_lights_its_writer_until_it_is_over() {
     assert!(app.server().unboxed.is_empty());
     assert!(!app.unbox_ticking);
 }
+
+/// Somebody else's card chimes with the app's sounds: as loud as they are, and not at all
+/// without them.
+#[test]
+fn a_card_somebody_opened_chimes_only_with_the_sounds() {
+    let heard = |change: fn(&mut App)| {
+        let (mut app, _commands) = session_fixture();
+        app.extras.monster = Some(true);
+        app.server_mut().connected = true;
+        change(&mut app);
+        let id = app.active.unwrap();
+        let card = monster::Unboxed {
+            rarity: monster::Rarity::Legendary,
+            flavour: "Ultra Gold".into(),
+            number: 487,
+        };
+        let line = chat_event(chat::Scope::Channel, "Mara", &card.announcement(), false);
+        let _ = app.update(Message::Backend(id, line));
+        assert!(!app.server().unboxed.is_empty(), "their row lights up");
+        app.unbox_sound.is_some()
+    };
+    assert!(heard(|_| {}));
+    assert!(!heard(|app| app.sound_cues = false));
+    assert!(!heard(|app| app.sounds.volume = 0));
+}

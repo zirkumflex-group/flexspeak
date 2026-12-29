@@ -447,7 +447,13 @@ impl App {
 
     pub(super) fn set_stream_volume(&mut self, stream: String, percent: u16) {
         let percent = percent.min(streaming::MAX_VOLUME);
-        self.server_mut().streaming.set_volume(&stream, percent);
+        let streaming = &mut self.server_mut().streaming;
+        streaming.turn(&stream, percent, Instant::now());
+        // Silent is kept as muted, with the volume it comes back at.
+        let percent = match percent {
+            0 => streaming.back_at(&stream),
+            percent => percent,
+        };
         // Kept for this streamer by identity, so their streams start there next time.
         if let Some(uid) = self.stream_streamer(&stream) {
             if percent == 100 {

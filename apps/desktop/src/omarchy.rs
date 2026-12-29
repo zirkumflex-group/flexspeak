@@ -88,9 +88,23 @@ pub(crate) fn contrast(a: Color, b: Color) -> f32 {
 
 /// Moves `color` toward `toward` just far enough to read against `background`.
 fn readable(color: Color, toward: Color, background: Color, minimum: f32) -> Color {
+    readable_on(color, toward, &[background], minimum)
+}
+
+/// [`readable`] against every one of `backgrounds`.
+pub(crate) fn readable_on(
+    color: Color,
+    toward: Color,
+    backgrounds: &[Color],
+    minimum: f32,
+) -> Color {
+    let reads = |candidate: &Color| {
+        let mut on = backgrounds.iter();
+        on.all(|background| contrast(*candidate, *background) >= minimum)
+    };
     (0..=20)
         .map(|step| color.mix(toward, step as f32 / 20.0))
-        .find(|candidate| contrast(*candidate, background) >= minimum)
+        .find(reads)
         .unwrap_or(toward)
 }
 
@@ -167,7 +181,8 @@ fn parse(text: &str) -> Option<(bool, Colors)> {
             error: status("red"),
             warning: status("yellow"),
             success: status("green"),
-        },
+        }
+        .legible(),
     ))
 }
 

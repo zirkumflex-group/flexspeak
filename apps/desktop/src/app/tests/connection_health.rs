@@ -26,7 +26,7 @@ fn footer_health_only_reports_live_channel_metrics_and_marks_paused_sampling() {
     let (health, label, details) = app.connection_status();
     assert_eq!(health, usage::Health::Poor);
     assert_eq!(label, "Poor");
-    assert_eq!(details, "Incoming packet loss: 6.0%");
+    assert_eq!(details, "Packet loss in: 6.0%");
     app.loopback = true;
     assert_eq!(app.connection_status().1, "Microphone test");
     app.server_mut().stopping = true;
@@ -82,7 +82,7 @@ fn member_indicators_share_own_health_and_do_not_invent_remote_health() {
         .insert(member.id, Ok(peer_sample(0.02, now)));
     let (health, detail) = app.member_health(&member, true);
     assert_eq!(health, usage::Health::Fair);
-    assert_eq!(detail, "Incoming packet loss: 2.0%");
+    assert_eq!(detail, "Packet loss in: 2.0%");
     let (health, detail) = app.member_health(&member, false);
     assert_eq!(health, usage::Health::Unknown);
     assert!(detail.contains("current channel"));

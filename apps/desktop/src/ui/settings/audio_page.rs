@@ -503,7 +503,7 @@ fn mode_rows(s: &App, t: &Theme, k: &Kit) -> Vec<Row> {
             form_row(
                 t,
                 "Sensitivity",
-                Some("People hear you while the bar is green."),
+                Some("The bar turns green when you're loud enough to be heard."),
                 trailing(
                     s,
                     with_figure(

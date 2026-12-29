@@ -503,7 +503,7 @@ fn both_layouts_are_named_beside_each_other_in_the_smallest_window() {
 
 #[test]
 fn clearing_the_history_says_what_goes_and_what_stays_on_the_server() {
-    let shared = "Shared channels stay on the server.";
+    let shared = "Shared channels stay on the Flexspeak server.";
     let mut rt = runtime(settings_chat_history, WIDE);
     rt.state.monster.session = None;
     rt.invalidate();
@@ -529,8 +529,8 @@ fn poked_beside_many(s: &mut App) {
     chat_tabs(s);
     for (key, name) in [("uid-21", "Nightjar"), ("uid-22", "Wanderer")] {
         let chat = &mut s.server_mut().chat;
-        chat.open(Scope::Private(key.into()), name, true);
-        chat.open(Scope::Channel, "", true);
+        chat.open(Scope::Private(key.into()), name);
+        chat.open(Scope::Channel, "");
     }
     s.server_mut().pokes.push(crate::pokes::Poke {
         from: THEO.1.into(),

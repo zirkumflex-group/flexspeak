@@ -4,7 +4,9 @@ use std::time::Instant;
 
 #[cfg(windows)]
 use crate::window_icon;
-use crate::{App, Message, ServerSession, Task, client, hub, listed, settings, tray, window_place};
+use crate::{
+    App, Message, ServerSession, Task, client, hub, listed, settings, tray, updater, window_place,
+};
 
 /// How long a closed window's servers get to acknowledge the goodbye before the app quits
 /// regardless: each session waits up to 2 s for its server, after stopping its streams.
@@ -30,6 +32,7 @@ impl App {
             self.window_hidden = false;
             self.missed.clear();
             self.losses_told.clear();
+            self.tell_file_troubles();
             self.chat_seen();
         } else {
             // The next key pressed is for the other window, where the shortcuts have to
@@ -106,10 +109,6 @@ pub struct CutOff {
 }
 
 impl CutOff {
-    pub(crate) fn any(self) -> bool {
-        self.streams > 0 || self.files()
-    }
-
     /// Whether files wouldn't get through.
     pub(crate) fn files(self) -> bool {
         self.sending + self.saving > 0
@@ -170,13 +169,25 @@ impl App {
     /// Asks whether to hide or quit.
     pub(super) fn ask_to_close(&mut self) {
         self.close_prompt = true;
+        self.close_restarts = false;
         self.close_remember = false;
         self.come_forward();
     }
 
-    /// Takes the question back once there is nothing left to stay for.
+    /// Takes the question back once there is nothing left to stay for. One about a restart is
+    /// answered then, by [`Self::restart_unasked`].
     pub(super) fn settle_close_prompt(&mut self) {
-        self.close_prompt &= self.any_server() || self.cut_off(None).files();
+        self.close_prompt &= self.close_restarts || self.something_to_stay_for();
+    }
+
+    fn something_to_stay_for(&self) -> bool {
+        self.any_server() || self.cut_off(None).files()
+    }
+
+    /// Restarts into the update that was asked for, once nothing the question was about is left.
+    pub(super) fn restart_unasked(&mut self) -> Option<Task> {
+        let over = self.close_prompt && self.close_restarts && !self.something_to_stay_for();
+        over.then(|| self.restart_to_update())
     }
 
     /// Quits, but asks first while files are on their way. You can come back to a server and to a
@@ -187,6 +198,21 @@ impl App {
             return Task::none();
         }
         self.update(Message::Quit)
+    }
+
+    /// Restarts into an update, but asks first while files are on their way, as quitting does.
+    pub(super) fn restart_or_ask(&mut self) -> Task {
+        if self.cut_off(None).files() {
+            self.ask_to_close();
+            self.close_restarts = true;
+            return Task::none();
+        }
+        self.restart_to_update()
+    }
+
+    pub(super) fn restart_to_update(&mut self) -> Task {
+        self.close_prompt = false;
+        self.update_software(updater::Event::Restart)
     }
 
     pub(super) fn quit(&mut self) -> Task {
@@ -291,13 +317,9 @@ impl App {
 
     pub(super) fn tray_disconnect(&mut self) {
         if let Some(id) = self.active {
-            // Picked from a menu, it isn't pressed by mistake: a stream alone is no
-            // reason to ask.
-            if self.cut_off(Some(id)).files() {
-                self.disconnect_prompt = Some(id);
+            self.leave_server(id);
+            if self.disconnect_prompt.is_some() {
                 self.come_forward();
-            } else {
-                self.stop_session(id);
             }
         }
     }

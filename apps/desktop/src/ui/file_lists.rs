@@ -124,16 +124,21 @@ impl Files {
 
     /// About how tall each of its rows is, in a panel `wide` wide: why a file stopped wraps.
     fn rows(self, s: &App, wide: f32) -> Vec<f32> {
-        let told = |why: &str| {
-            let lines = (why.chars().count() as f32 * 5.6 / (wide - 114.0).max(50.0)).ceil();
+        let beside = |why: &str, width: f32| {
+            let lines = (why.chars().count() as f32 * 5.6 / width.max(50.0)).ceil();
             ROW + MORE * (lines - 1.0).max(0.0)
         };
+        let told = |why: &str| beside(why, wide - 114.0);
         match self {
             Self::Waiting => vec![WAITING_ROW; self.count(s)],
             Self::Sending => (s.server().files.files().iter())
                 .map(|file| match &file.state {
                     State::Failed(why) => told(why),
-                    State::Held(why) => told(&held(why)),
+                    // One more button stands beside it, to post it again.
+                    State::Held(why) if s.chat_file_reaches(file) => {
+                        beside(&held(why, true), wide - 144.0)
+                    }
+                    State::Held(why) => told(&held(why, false)),
                     State::Waiting => ROW,
                     State::Zipping(_) | State::Asking | State::Sending { .. } => ROW + METER,
                 })
@@ -238,9 +243,14 @@ fn share(room: f32, rows: [Vec<f32>; 3], around: [f32; 3], picked: Picked) -> [L
     looks
 }
 
-/// Why the line of a file that did get to Files wasn't posted, and what to do about it.
-pub fn held(why: &str) -> String {
-    format!("{why} Copy its link to share it.")
+/// Why the line of a file that did get to Files wasn't posted, and what to do about it: `again`
+/// where it could be posted now.
+pub fn held(why: &str, again: bool) -> String {
+    if again {
+        format!("{why} Try again, or copy its link.")
+    } else {
+        format!("{why} Copy its link to share it.")
+    }
 }
 
 fn counted(files: usize) -> String {
@@ -609,6 +619,7 @@ mod tests {
     #[test]
     fn saved_files_count_once_nothing_is_on_its_way() {
         let download = |got: u64, state: Saving| Download {
+            shared: None,
             name: "notes.pdf".into(),
             path: None,
             got,

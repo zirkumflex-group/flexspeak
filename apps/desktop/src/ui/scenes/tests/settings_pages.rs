@@ -402,14 +402,14 @@ fn a_search_finds_every_category_by_name_and_says_when_nothing_matches() {
         ("headset", "found-audio-headphones-or-speakers"),
         ("bitrate", "found-streaming-sharing"),
         ("autoconnect", "found-servers-zirkumflex"),
-        ("push-to-talk", "found-shortcuts-push-to-talk"),
+        ("push-to-talk", "found-shortcuts-push-to-talk-key"),
     ] {
         search(&mut rt, word);
         assert!(rt.find(found).is_some(), "{word}");
     }
     search(&mut rt, "mouse button");
     assert_eq!(
-        rt.find("found-shortcuts-push-to-talk").is_some(),
+        rt.find("found-shortcuts-push-to-talk-key").is_some(),
         cfg!(windows)
     );
     // History is the chat's, not the changelog's or the error log's.
@@ -525,6 +525,12 @@ fn theme_swatches_choose_a_theme_for_one_mode_and_scheme_cards_switch_modes() {
     press(&mut rt, "scheme-Light");
     assert_eq!(rt.state.appearance.scheme, settings::ColorScheme::Light);
     assert!(!crate::ui::theme(&rt.state).dark);
+    // On a fixed scheme the swatch's own mode shows at once; System goes on as it was.
+    press(&mut rt, "Ocean-dark");
+    assert_eq!(rt.state.appearance.scheme, settings::ColorScheme::Dark);
+    press(&mut rt, "scheme-System");
+    press(&mut rt, "Ember-light");
+    assert_eq!(rt.state.appearance.scheme, settings::ColorScheme::System);
 }
 
 #[test]
@@ -676,4 +682,38 @@ fn long_pages_scroll_under_the_wheel() {
             "{name}: {probe} stayed at y {before} → {after}"
         );
     }
+}
+
+#[test]
+fn a_press_anywhere_on_somebody_to_bring_over_ticks_them() {
+    let mut rt = runtime(settings_contacts_import_many, crate::MIN_SIZE);
+    settle(&mut rt);
+    let picked = |rt: &Runtime<App>| rt.state.contacts_import.as_ref().unwrap().picked();
+    let all = rt.state.contacts_import.as_ref().unwrap().found.len();
+    let before = picked(&rt);
+    let [left, top, wide, tall] = rect(&rt, "contacts-import-pick-0");
+    click_at(&mut rt, left + wide - 40.0, top + tall / 2.0);
+    assert_eq!(picked(&rt), before - 1);
+    // One marked differently here isn't picked at first, so the first press picks them all.
+    for wanted in [all, 0, all] {
+        click(&mut rt, "contacts-import-all");
+        assert_eq!(picked(&rt), wanted);
+    }
+}
+
+#[test]
+fn a_long_list_of_friends_opens_and_folds_again() {
+    let mut rt = runtime(settings_contacts_removing, (1000.0, 2000.0));
+    settle(&mut rt);
+    assert!(says(&rt, "Press Again to Remove"));
+    let people = |rt: &Runtime<App>| rt.find("contact-uid-more-19").is_some();
+    assert!(people(&rt) && says(&rt, "Show Fewer"));
+    scroll_into_view(&mut rt, "settings-body-Friends", "contacts-more-Friend");
+    click(&mut rt, "contacts-more-Friend");
+    settle(&mut rt);
+    assert!(!people(&rt) && says(&rt, "Show 13 More"));
+    scroll_into_view(&mut rt, "settings-body-Friends", "contacts-more-Friend");
+    click(&mut rt, "contacts-more-Friend");
+    settle(&mut rt);
+    assert!(people(&rt));
 }

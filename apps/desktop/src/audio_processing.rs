@@ -24,6 +24,9 @@ pub const AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "windows")
 pub const SAMPLES: usize = 480;
 const _: () = assert!(SAMPLES == DenoiseState::FRAME_SIZE);
 const RATE: u32 = 48_000;
+/// What plays the sound doesn't say when, which finding an echo takes.
+pub const NO_ECHO_CANCELLATION: &str = "Echo cancellation doesn't work with these headphones or \
+                                        speakers. Turn it off or choose others.";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -526,10 +529,7 @@ impl Processor {
         if !self.echo_enabled() {
             return Ok(());
         }
-        ensure!(
-            at.is_some(),
-            "Echo cancellation cannot read playback timing. Disable it or choose another playback device."
-        );
+        ensure!(at.is_some(), crate::audio::Advice(NO_ECHO_CANCELLATION));
         for (i, (&left, &right)) in channels[0].iter().zip(&channels[1]).take(count).enumerate() {
             if self.render_len == 0 {
                 self.rendered_at = sample_time(at, i, RATE);

@@ -188,6 +188,12 @@ pub fn multiview_hidden_grid(s: &mut App) {
     s.ui.stream_hover = Some("s1".into());
 }
 
+/// The ⋯ menu of a stream in the grid, which has the way to full screen its bar has no room for.
+pub fn multiview_grid_menu(s: &mut App) {
+    multiview_hidden_grid(s);
+    s.ui.stream_menu = Some(super::super::StreamMenu::Stream("s1".into()));
+}
+
 /// The same button in full screen, on the toolbar that floats over the streams.
 pub fn multiview_hidden_fullscreen(s: &mut App) {
     multiview_hidden_one(s);

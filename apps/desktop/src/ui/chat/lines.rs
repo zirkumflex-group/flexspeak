@@ -106,20 +106,31 @@ fn body(t: &Theme, id: u64, content: &str, color: Color, me: &str, pointed: Opti
             })
             .collect()
     };
-    let ink = |address: &str| {
-        let under = if pointed == Some(address) { 0.8 } else { 0.0 };
-        t.accent.alpha(under)
-    };
-    linked_with(t, content.to_owned(), found, named, ink)
-        .on_link_hover(move |s: &mut App, address, _, _| {
-            s.ui.chat_link = address.map(|address| (id, address.to_owned()));
-        })
+    said(t, id, content.to_owned(), found, named, pointed)
         .font(ty::CHAT)
         .color(color)
         .wrap()
         .wrap_anywhere()
         .w_full()
         .selectable(true)
+}
+
+/// `content` of line `id` with its links, each underlined only while it is the one `pointed` at.
+fn said(
+    t: &Theme,
+    id: u64,
+    content: String,
+    found: Vec<Range<usize>>,
+    spans: Vec<Span>,
+    pointed: Option<&str>,
+) -> El {
+    let ink = |address: &str| {
+        let under = if pointed == Some(address) { 0.8 } else { 0.0 };
+        t.accent.alpha(under)
+    };
+    linked_with(t, content, found, spans, ink).on_link_hover(move |s: &mut App, address, _, _| {
+        s.ui.chat_link = address.map(|address| (id, address.to_owned()));
+    })
 }
 
 /// `content` with the web addresses at `found` drawn as links that open in the browser: in
@@ -187,7 +198,13 @@ fn with_menu(line: El, id: u64) -> El {
 
 /// A poke, kept as history: a bell where the avatar would be, faint text, the note in italics
 /// with its web addresses as links, as a line's are.
-fn poke_line(t: &Theme, entry: &Entry, reach: Option<Reach>, large: bool) -> El {
+fn poke_line(
+    t: &Theme,
+    entry: &Entry,
+    reach: Option<Reach>,
+    large: bool,
+    pointed: Option<&str>,
+) -> El {
     let words = |words: &str| text(words.to_owned()).font(ty::SMALL).color(t.faint);
     let other = text(entry.other_name().to_owned())
         .font(ty::SMALL_STRONG)
@@ -216,7 +233,7 @@ fn poke_line(t: &Theme, entry: &Entry, reach: Option<Reach>, large: bool) -> El 
             .collect();
         let whole = Span::new(0, note.len()).italic();
         lines = lines.child(
-            linked(t, note, found, vec![whole])
+            said(t, entry.id, note, found, vec![whole], pointed)
                 .font(ty::SMALL)
                 .color(t.muted)
                 .wrap()
@@ -241,18 +258,22 @@ fn poke_line(t: &Theme, entry: &Entry, reach: Option<Reach>, large: bool) -> El 
     line.gap(6.0).child(bell).child(lines)
 }
 
-/// The line between two days of a conversation: Today, Yesterday, or the date.
-pub(super) fn day_line(t: &Theme, day: chrono::NaiveDate, today: chrono::NaiveDate) -> El {
+/// What the line between two days of a conversation says: Today, Yesterday, or the date.
+pub(super) fn day_words(day: chrono::NaiveDate, today: chrono::NaiveDate) -> String {
     use chrono::Datelike;
-    let label = match (today - day).num_days() {
+    match (today - day).num_days() {
         0 => "Today".to_owned(),
         1 => "Yesterday".to_owned(),
         _ if day.year() == today.year() => day.format("%a, %-d %b").to_string(),
         _ => day.format("%-d %b %Y").to_string(),
-    };
+    }
+}
+
+/// A line across a conversation with a few words on it: where a day starts, or what is new.
+pub(super) fn day_line(t: &Theme, key: String, label: String) -> El {
     let rule = || el().grow(1.0).h(1.0).fill(t.hairline).a11y_hidden();
     row()
-        .key(format!("chat-day-{day}"))
+        .key(key)
         .role("separator")
         .label(label.clone())
         .w_full()
@@ -335,6 +356,8 @@ pub(super) struct Lines<'a> {
     pub(super) pointed: Option<&'a (u64, String)>,
     /// A search found them, and each offers to show it where it was said.
     pub(super) found: bool,
+    /// You are on the server, so why a line can't be sent again is known.
+    pub(super) live: bool,
 }
 
 /// One line of the history: who and when, and under it what they said. There are no portraits:
@@ -358,8 +381,12 @@ pub(super) fn line(
             Message::Chat(Action::Show(entry.id)),
         )
     });
+    let pointed = lines
+        .pointed
+        .filter(|(id, _)| *id == entry.id)
+        .map(|(_, address)| address.as_str());
     if entry.kind == Kind::Poke {
-        return poke_line(t, entry, reach, lines.large)
+        return poke_line(t, entry, reach, lines.large, pointed)
             .children(show)
             .mt(LINE_GAP);
     }
@@ -403,10 +430,6 @@ pub(super) fn line(
         (None, None) => {
             let ink = if unsent { t.muted } else { t.said() };
             let me = if entry.mention { lines.me } else { "" };
-            let pointed = lines
-                .pointed
-                .filter(|(id, _)| *id == entry.id)
-                .map(|(_, address)| address.as_str());
             let words = body(t, entry.id, &entry.text, ink, me, pointed);
             if lines.large {
                 words.max_w(WORDS)
@@ -415,7 +438,7 @@ pub(super) fn line(
             }
         }
     };
-    let unsent = unsent.then(|| not_sent(t, entry.id, reach == Some(Reach::Write)));
+    let not_sent = unsent.then(|| not_sent(t, lines, entry, reach == Some(Reach::Write)));
     let meta = who.w_full();
     let meta = if lines.large {
         meta.child(time(t, entry))
@@ -432,7 +455,7 @@ pub(super) fn line(
         .gap(1.0)
         .children((!on).then(|| meta.children(show)))
         .child(said)
-        .children(unsent);
+        .children(not_sent);
     let mut line = line
         .key(format!("chat-{}", entry.id))
         .role("listitem")
@@ -456,18 +479,59 @@ pub(super) fn line(
     if let Some(fill) = card {
         line = line.radius(radius::ROW).fill(fill);
     }
+    if unsent {
+        // For the keyboard: the Menu key opens what can be done about it.
+        line = line
+            .radius(radius::ROW)
+            .focusable(true)
+            .focus_ring(2.0, 0.0, t.accent.alpha(0.7));
+    }
     line
 }
 
+/// `line`, which a search led to, on the ground of one that names you for a moment. It reaches
+/// past the words like that ground does, where the line has no room of its own (`padded`), so
+/// nothing moves for it.
+pub(super) fn marked(t: &Theme, line: El, padded: bool) -> El {
+    let (x, y) = if padded {
+        (0.0, 0.0)
+    } else {
+        (-LINE_PAD, -3.0)
+    };
+    line.child(
+        el().key("found")
+            .pin(Some(y), Some(x), Some(y), Some(x))
+            .radius(radius::ROW)
+            .fill(t.accent.alpha(if t.dark { 0.16 } else { 0.12 }))
+            .a11y_hidden(),
+    )
+}
+
 /// Under a line the server turned away: that nobody got it, and while it can go now, the way to
-/// send it again.
-fn not_sent(t: &Theme, id: u64, again: bool) -> El {
+/// send it again. Otherwise why it can't.
+fn not_sent(t: &Theme, lines: &Lines, entry: &Entry, again: bool) -> El {
+    let id = entry.id;
+    let why = match &entry.scope {
+        _ if again || !lines.live => None,
+        Scope::Private(_) => Some(format!("· {} isn't on the server", entry.place)),
+        Scope::Channel | Scope::Past(_) => Some("· you left this channel".to_owned()),
+        Scope::Server => None,
+    };
     row()
         .w_full()
         .pt(2.0)
-        .gap(8.0)
+        .gap(if why.is_some() { 4.0 } else { 8.0 })
         .center_y()
         .child(text("Not sent").font(ty::SMALL_STRONG).color(t.fair))
+        .children(why.map(|why| {
+            text(why.clone())
+                .font(ty::SMALL)
+                .color(t.muted)
+                .truncate_fade()
+                .shrink()
+                .min_w(0.0)
+                .help_when_truncated(why)
+        }))
         .children(again.then(|| {
             inline_button(
                 t,

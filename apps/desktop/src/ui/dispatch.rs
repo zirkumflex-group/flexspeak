@@ -73,6 +73,7 @@ pub(super) fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bo
     };
     let open = conversation(s);
     let fills = s.chat_fills();
+    let (active, tab) = (s.active, s.tab);
     // Nobody who comes or goes moves what you are looking at.
     let people = matches!(&message, Message::Backend(_, client::Event::State(_)));
     let watched = (people && !s.ui.unseen).then(|| home::Watched::now(s, tx));
@@ -81,6 +82,12 @@ pub(super) fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bo
     let finds = s.ui.finds;
     let task = s.update(message);
     // The large chat gives its place to a stream and takes it back: what it shows is read.
+    // While you write there, the small chat stands in for it.
+    if s.active != active || s.chat_fills() {
+        s.return_small_chat();
+    } else if fills && s.tab == tab {
+        s.lend_small_chat();
+    }
     if s.chat_fills() != fills {
         s.chat_seen();
     }

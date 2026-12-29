@@ -397,3 +397,109 @@ fn the_wheel_over_the_picture_turns_the_stream_up_and_down() {
     }
     assert_eq!(volume(&rt), loud - 2);
 }
+
+#[test]
+fn a_small_stream_still_connecting_says_so_and_can_be_stopped() {
+    let mut rt = runtime(watching_second, crate::MIN_SIZE);
+    let mut commands = commands(&mut rt);
+    settle(&mut rt);
+    let small = rt.state.server().streaming.watching[1].clone();
+    assert!(says(&rt, small.label()), "{}", small.label());
+    let [x, y, width, height] = rect(&rt, &format!("tile-{}", small.stream.id));
+    let [left, top, wide, tall] = rect(&rt, "waiting");
+    assert!(left >= x && left + wide <= x + width && top >= y);
+    assert!(top + tall <= rect(&rt, "tile-bar")[1] && y + height <= 790.0);
+    click(&mut rt, "stop-watching");
+    assert_eq!(rt.state.server().streaming.watching.len(), 1);
+    drop(asked(&mut commands));
+}
+
+#[test]
+fn a_stream_in_the_grid_goes_full_screen_from_its_menu() {
+    let mut rt = runtime(multiview_grid_menu, (1180.0, 790.0));
+    settle(&mut rt);
+    click(&mut rt, "stream-fullscreen");
+    assert!(rt.state.ui.fullscreen.is_some() && rt.state.server().streaming.others_hidden);
+    assert_eq!(
+        rt.state.server().streaming.focused.as_deref(),
+        Some("s1"),
+        "that one alone"
+    );
+
+    // With the whole grid on the screen, too; alone, it is the way back.
+    let mut rt = runtime(multiview_fullscreen, (1180.0, 790.0));
+    settle(&mut rt);
+    let id = rt.state.server().streaming.watching[1].stream.id.clone();
+    right_click(&mut rt, &format!("tile-{id}"));
+    assert!(says(&rt, "This Stream Alone"));
+    click(&mut rt, "stream-fullscreen");
+    assert!(rt.state.ui.fullscreen.is_some() && rt.state.server().streaming.others_hidden);
+    right_click(&mut rt, "video");
+    assert!(says(&rt, "Leave Full Screen"));
+}
+
+#[test]
+fn a_stream_in_trouble_says_so_beside_a_chat_as_tall_as_it_goes() {
+    for size in [crate::MIN_SIZE, (1180.0, 790.0)] {
+        let mut rt = runtime(watching_trouble_yours, size);
+        settle(&mut rt);
+        let video = rect(&rt, "video");
+        let mut rt = runtime(watching_trouble_chat, size);
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "video"), video, "the picture stays");
+        let sign = rect(&rt, "trouble");
+        assert!(clear_of_the_chat(&rt, sign), "{size:?}: {sign:?}");
+        assert!(sign[2] > 24.0, "{size:?}: {sign:?}");
+        // Where it stands otherwise, the chat covers it.
+        let mut rt = runtime(watching_trouble_yours, size);
+        settle(&mut rt);
+        assert!(rect(&rt, "trouble")[0] > sign[0]);
+    }
+}
+
+#[test]
+fn tab_brings_up_a_streams_bar_and_a_click_does_not_pin_it() {
+    let mut rt = runtime(watching_solo, (900.0, 790.0));
+    settle(&mut rt);
+    let id = rt.state.server().streaming.watching[0].stream.id.clone();
+    let tile = format!("tile-{id}");
+    let within = |rt: &Runtime<App>, part: &str| {
+        let elements = rt.elements();
+        let focused = elements.iter().find(|e| e.focused);
+        focused.is_some_and(|e| e.path.split('/').any(|other| other == part))
+    };
+    let tab_to = |rt: &mut Runtime<App>, wanted: &str| {
+        for _ in 0..80 {
+            key(rt, rune::Key::Tab, false);
+            settle(rt);
+            let elements = rt.elements();
+            let focused = elements.iter().find(|e| e.focused);
+            if focused.is_some_and(|e| e.key.as_deref() == Some(wanted)) {
+                return;
+            }
+        }
+        panic!("Tab never came to {wanted}");
+    };
+    tab_to(&mut rt, &tile);
+    assert!(rt.find("solo-bar").is_some());
+    key(&mut rt, rune::Key::Down, false);
+    assert_eq!(volume(&rt, &id), 95, "the keys turn it");
+    pass(&mut rt, std::time::Duration::from_secs(2));
+    tab_to(&mut rt, "stop-watching");
+    assert!(within(&rt, &tile) && rt.find("solo-bar").is_some());
+    // The chat's button comes and goes with the bar, so it keeps both. After it the bar goes.
+    tab_to(&mut rt, "chat-button");
+    pass(&mut rt, std::time::Duration::from_secs(1));
+    settle(&mut rt);
+    assert!(rt.find("solo-bar").is_some() && !within(&rt, &tile));
+    key(&mut rt, rune::Key::Tab, false);
+    settle(&mut rt);
+    assert!(rt.find("solo-bar").is_none() && rt.find("chat-button").is_none());
+    assert!(!within(&rt, "streams"), "nothing holds the keyboard there");
+
+    click(&mut rt, "video");
+    rt.pointer_leave();
+    pass(&mut rt, std::time::Duration::from_secs(4));
+    settle(&mut rt);
+    assert!(rt.state.ui.stream_focus.is_none() && rt.find("solo-bar").is_none());
+}

@@ -2,16 +2,17 @@
 //! TeamSpeak's. A list itself is edited in `whisper_editor`. What happens to whispers to you is
 //! on Settings > Audio, under Advanced.
 
-use rune::{Color, El, Icon, col, el, icon, row, text};
-use rune_kit::{Checkbox, Kit};
+use rune::{El, Icon, col, el, icon, row, text};
+use rune_kit::Kit;
 
 use super::super::dispatch::dispatch;
 use super::super::icons;
 use super::super::theme::{Theme, radius, size, ty};
 use super::super::widgets::{
-    Variant, button, dialog_body, error_text, faint, form_row, group_note, icon_button, muted,
-    scroll_group,
+    Variant, button, dialog_body, error_text, faint, form_row, group_note, icon_button, labelled,
+    muted, pressed_whole, scroll_group, tick_row,
 };
+use super::bookmarks::{READING, from_teamspeak};
 use super::shortcuts_page::{shortcut_field, shortcut_row};
 use super::{Action, Row, Section, found_at, item, switch_to, title_key};
 use crate::whisper::{Entry, Key, List, Whom};
@@ -140,18 +141,11 @@ fn list_row(s: &App, t: &Theme, k: &Kit, index: usize, list: &List) -> Row {
     )
 }
 
-/// What the icon is called, also by search.
-const IMPORT: &str = "Import from TeamSpeak";
+/// What search calls bringing over TeamSpeak's.
+const IMPORT: &str = "Import whisper lists from TeamSpeak";
 
 pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
-    let import = (!s.whisper_reading).then(|| send(Msg::ImportOpen));
-    let import_label = |idle| {
-        if s.whisper_reading {
-            "Reading…"
-        } else {
-            idle
-        }
-    };
+    let reading = s.whisper_reading;
     let mut rows: Vec<Row> = s
         .whisper
         .lists
@@ -170,24 +164,29 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
                 .py(14.0)
                 .gap(12.0)
                 .center_y()
-                .child(tile(t, &icons::WHISPER, 28.0))
+                // As in a row of a form, the buttons go under the words where there is no room.
+                .flex_wrap()
                 .child(
-                    col()
+                    row()
                         .grow(1.0)
-                        .gap(2.0)
-                        .child(text("No whisper lists yet").font(ty::BODY).color(t.text))
-                        .child(faint(t, "Talk to chosen people, wherever they are.")),
+                        .min_w(240.0)
+                        .gap(12.0)
+                        .center_y()
+                        .child(tile(t, &icons::EAR, 28.0))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(text("No whisper lists yet").font(ty::BODY).color(t.text))
+                                .child(faint(t, "Talk to chosen people, wherever they are.")),
+                        ),
                 )
                 .child(
-                    button(
-                        t,
-                        "import-whisper-first",
-                        import_label("Import From TeamSpeak…"),
-                        None,
-                        Variant::Secondary,
-                        import.clone(),
-                    )
-                    .help("The lists in its settings here, or a .whisperlist file TeamSpeak 3 exported"),
+                    from_teamspeak(t, "import-whisper-first", reading, send(Msg::ImportOpen)).help(
+                        "The lists in its settings here, or a .whisperlist file TeamSpeak 3 \
+                             exported",
+                    ),
                 )
                 .child(button(
                     t,
@@ -207,7 +206,8 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
         "whisper lists push to whisper talk to people channels groups new add import teamspeak ts3 whisperlist",
         rows,
     )
-    .note(group_note(
+    .note(lists_note(
+        s,
         t,
         if shortcuts::supported() {
             "Hold a list's shortcut to talk only to the people and channels on it. Nobody else hears you meanwhile, on any server. Without a list, right-click a person or a channel and pick Whisper."
@@ -223,9 +223,13 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
                 t,
                 "import-whisper",
                 &icons::DOWNLOAD,
-                import_label(IMPORT),
+                if reading {
+                    READING
+                } else {
+                    "Import from TeamSpeak…"
+                },
                 Variant::Ghost,
-                import,
+                (!reading).then(|| send(Msg::ImportOpen)),
             ))
             .child(icon_button(
                 t,
@@ -259,6 +263,20 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
         sections.push(reply);
     }
     sections
+}
+
+/// How the last import went, and under it what the lists are for.
+fn lists_note(s: &App, t: &Theme, about: &str) -> El {
+    let came = s.whisper_note.as_ref().map(|came| {
+        labelled(&icons::CHECK, came.clone(), t.good)
+            .key("whisper-note")
+            .px(2.0)
+    });
+    col()
+        .w_full()
+        .gap(8.0)
+        .children(came)
+        .child(group_note(t, about))
 }
 
 /// What happens to whispers to you, whether you whisper yourself or not, for Settings > Audio.
@@ -317,17 +335,20 @@ pub(super) fn import_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     };
     let mut body = dialog_body();
     if import.found.is_empty() {
-        body = body.child(muted(
-            t,
-            "No lists found. Choose a .whisperlist file TeamSpeak 3 exported (Tools › Whisper Lists › Export), or drop one on this window.",
-        ));
+        const FILE: &str = "Choose a .whisperlist file TeamSpeak 3 exported (Tools › Whisper Lists › Export), or drop one on this window.";
+        // What couldn't be read may still hold some.
+        body = match &import.error {
+            Some(error) => body
+                .child(error_text(t, error.clone()))
+                .child(muted(t, FILE)),
+            None => body.child(muted(t, format!("No lists found. {FILE}"))),
+        };
     } else {
         let rows = 0..import.found.len();
-        let rows = rows.map(|index| candidate_row(s, t, k, &import.found, index));
-        body = body.child(scroll_group(t, k, "whisper-import-list", rows));
-    }
-    if let Some(error) = &import.error {
-        body = body.child(error_text(t, error.clone()));
+        let rows = rows.map(|index| candidate_row(s, t, &import.found, index));
+        body = body
+            .child(scroll_group(t, k, "whisper-import-list", rows))
+            .children(import.error.clone().map(|error| error_text(t, error)));
     }
     let picked = import
         .found
@@ -353,12 +374,12 @@ pub(super) fn import_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         Some(send(Msg::ImportCancel)),
     );
     let mut buttons = row().w_full().gap(size::GAP).center_y().pt(4.0);
-    let mut dialog = rune_kit::Dialog::new("whisper-import", "Import Whisper Lists");
+    let mut dialog = rune_kit::Dialog::new("whisper-import", "Import Whisper Lists From TeamSpeak");
     if import.found.is_empty() {
         buttons = buttons
             .child(el().grow(1.0))
             .child(cancel)
-            .child(choose(Variant::Primary).default_button());
+            .child(choose(Variant::Primary).default_button().autofocus());
     } else {
         let import = button(
             t,
@@ -376,7 +397,7 @@ pub(super) fn import_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             .child(choose(Variant::Secondary))
             .child(el().grow(1.0))
             .child(cancel)
-            .child(import.default_button());
+            .child(import.default_button().autofocus());
         dialog =
             dialog.description("Nothing in TeamSpeak is changed. Pick the lists to bring over.");
     }
@@ -399,7 +420,7 @@ pub(super) fn import_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
 }
 
 /// One of the lists found, as it will be here.
-fn candidate_row(s: &App, t: &Theme, k: &Kit, all: &[Candidate], index: usize) -> El {
+fn candidate_row(s: &App, t: &Theme, all: &[Candidate], index: usize) -> El {
     let candidate = &all[index];
     let list = &s.imported(&candidate.found);
     let mut detail: Vec<String> = reach(s, list).into_iter().collect();
@@ -411,27 +432,20 @@ fn candidate_row(s: &App, t: &Theme, k: &Kit, all: &[Candidate], index: usize) -
             .font(ty::CAPTION)
             .color(t.faint)
             .truncate_fade()
+            .a11y_hidden()
     });
     let note = import_note(s, all, index);
     let picked = candidate.picked;
-    row()
-        .key(format!("whisper-import-{index}"))
-        .w_full()
+    let label = match &note {
+        Some(note) => format!("Import {}, {note}", list.name),
+        None => format!("Import {}", list.name),
+    };
+    let key = format!("whisper-import-pick-{index}");
+    let line = tick_row(t, key, label, Some(picked), false);
+    pressed_whole(t, line, send(Msg::ImportPick(index, !picked)))
         .min_h(52.0)
-        .px(size::CARD_PAD)
         .py(8.0)
         .gap(12.0)
-        .center_y()
-        .child(
-            Checkbox::new(picked)
-                .label(format!("Import {}", list.name))
-                .hide_label()
-                .on_toggle_tx(move |s: &mut App, tx| {
-                    dispatch(s, tx, send(Msg::ImportPick(index, !picked)));
-                })
-                .build(k)
-                .key(format!("whisper-import-pick-{index}")),
-        )
         .child(tile(t, list_icon(list), 28.0))
         .child(
             col()
@@ -442,11 +456,12 @@ fn candidate_row(s: &App, t: &Theme, k: &Kit, all: &[Candidate], index: usize) -
                     text(list.name.clone())
                         .font(ty::BODY)
                         .color(if picked { t.text } else { t.muted })
-                        .truncate_fade(),
+                        .truncate_fade()
+                        .a11y_hidden(),
                 )
                 .children(detail),
         )
-        .children(note.map(|note| pill(t, &note, t.fair)))
+        .children(note.map(|note| text(note).font(ty::CAPTION).color(t.fair).a11y_hidden()))
 }
 
 /// What importing one list will do beyond copying it, if anything.
@@ -475,12 +490,4 @@ fn import_note(s: &App, found: &[Candidate], index: usize) -> Option<String> {
         }
     }
     None
-}
-
-fn pill(t: &Theme, label: &str, color: Color) -> El {
-    el().px(8.0)
-        .py(2.0)
-        .radius(radius::PILL)
-        .fill(color.alpha(if t.dark { 0.16 } else { 0.12 }))
-        .child(text(label.to_owned()).font(ty::CAPTION).color(color))
 }

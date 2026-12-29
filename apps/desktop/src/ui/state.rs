@@ -197,6 +197,11 @@ pub struct UiState {
     pub chat_link: Option<(u64, String)>,
     /// The history is scrolled back from its newest line, so new lines stay unread.
     pub chat_back: bool,
+    /// The line a search led to, marked for a moment.
+    pub chat_found: Option<u64>,
+    /// The small chat is open for now though it is kept folded: a stream took the large chat's
+    /// place while you were writing.
+    pub chat_lent: bool,
     /// What the chat showed when that was last known (`chat::view`).
     pub chat_view: String,
     /// Where the side-by-side bar and its tabs lie, to find tabs scrolled out of sight.
@@ -223,9 +228,9 @@ pub struct UiState {
     /// The lists that open under the pointer in the chat: the channel group, the people
     /// group, and the message box's choice of where to send (`chat::List`).
     pub chat_lists: [HoverList; 3],
-    /// Clear History was pressed once and waits for the press that confirms it.
-    pub chat_clear_armed: bool,
-    /// It couldn't clear the history the last time, which its row says.
+    /// The dialog asks whether to clear the chat history.
+    pub chat_clear_asked: bool,
+    /// It couldn't be cleared just now, which the dialog says.
     pub chat_clear_failed: bool,
     /// Files are being dragged over the chat, to send there.
     pub chat_drop: bool,
@@ -271,6 +276,8 @@ pub struct UiState {
     pub bar_hold: Option<BarHold>,
     /// The stream tile under the pointer, which shows its bar over its picture.
     pub stream_hover: Option<String>,
+    /// The stream whose box or bar Tab went to, which shows its bar as the pointer would.
+    pub stream_focus: Option<String>,
     /// The last click on a stream, which the next one may make a double-click.
     pub tile_click: Option<TileClick>,
     /// When the handle brought the small streams back, and where on the stage it was pressed,
@@ -393,6 +400,8 @@ impl Default for UiState {
             streams_unfolded: None,
             chat_before: None,
             side_before: None,
+            chat_found: None,
+            chat_lent: false,
             chat_toast: None,
             chat_toast_hover: false,
             mic_open: None,
@@ -402,7 +411,7 @@ impl Default for UiState {
             connection_card: HoverList::at_once(),
             // The message box's list opens over what is being read, on the way into the field.
             chat_lists: [HoverList::quick(), HoverList::quick(), HoverList::default()],
-            chat_clear_armed: false,
+            chat_clear_asked: false,
             chat_clear_failed: false,
             chat_drop: false,
             chat_files: file_lists::Picked::default(),
@@ -426,6 +435,7 @@ impl Default for UiState {
             stream_menu_at: None,
             bar_hold: None,
             stream_hover: None,
+            stream_focus: None,
             tile_click: None,
             fullscreen: None,
             window_fullscreen: false,

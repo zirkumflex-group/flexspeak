@@ -80,7 +80,11 @@ pub fn theme(s: &App) -> Theme {
     {
         return Theme::extra(&current.colors, current.dark);
     }
-    let dark = s.appearance.is_dark(s.system_dark);
+    chosen_theme(s, s.appearance.is_dark(s.system_dark))
+}
+
+/// The palette chosen for light or for dark, built in or from More Themes.
+fn chosen_theme(s: &App, dark: bool) -> Theme {
     s.appearance
         .extra_theme(dark)
         .and_then(|id| s.theme_library.find(id)?.colors(dark))
@@ -95,6 +99,11 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     // Left off, the system's own Reduce Motion setting still applies.
     let reduced = s.appearance.disable_animations || cx.system_reduced_motion();
     cx.reduced_motion(reduced);
+    // Return presses the control that has the keyboard, as everywhere on Windows, and only
+    // without one the dialog's default button. On a Mac it is always the default button's.
+    if !cfg!(target_os = "macos") {
+        cx.press_on_return();
+    }
     let zoom = interface_zoom(s);
     cx.zoom(zoom);
     let style = style(s);
@@ -160,6 +169,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     if s.ui.warm_blur {
         layer.push(blur_warm_up(&t));
     }
+    widgets::close_leaves_return(&mut layer);
     take_buttons(s, rune_kit::root(base, layer))
         .hover_motion_within(rune::Spring::new(0.12, 0.0), rune::Spring::new(0.28, 0.0))
         // Messages that arrive while another app is in front wait as unread.

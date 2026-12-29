@@ -258,6 +258,16 @@ fn a_stats_request_is_done_once_both_questions_are_settled() {
 }
 
 #[test]
+fn a_question_without_an_answer_is_no_refusal() {
+    let mut asked = StatsRequest::default();
+    asked.mark(StatsPart::Connection);
+    asked.lose(StatsPart::Connection);
+    assert!(!asked.lost, "the server had answered that one");
+    asked.lose(StatsPart::Variables);
+    assert!(asked.lost && asked.complete());
+}
+
+#[test]
 fn a_client_version_loses_its_build() {
     assert_eq!(
         version_name("6.0.0-beta3 [Build: 1749556733]"),

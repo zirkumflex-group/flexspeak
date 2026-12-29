@@ -164,8 +164,25 @@ fn blocking_mutes_and_the_mute_can_be_taken_back_by_itself() {
     assert_eq!(app.contacts.standing("uid-3"), Some(Friend));
     assert!(!app.user_audio("uid-3").muted);
     mark(&mut app, 3, Some(Blocked));
-    let _ = app.update(Message::Contacts(Msg::Forget("uid-3".into())));
+    // From the list in Settings only a second press does it, and going elsewhere takes back the
+    // first.
+    let forget = |app: &mut App, uid: &str| {
+        let _ = app.update(Message::Contacts(Msg::Forget(uid.into())));
+    };
+    forget(&mut app, "uid-3");
+    app.open_settings(SettingsPage::Friends);
+    forget(&mut app, "uid-3");
+    forget(&mut app, "uid-2");
+    forget(&mut app, "uid-3");
+    assert_eq!(app.contacts.standing("uid-3"), Some(Blocked));
+    assert!(app.user_audio("uid-3").muted);
+    // The second half of a double-click is no answer either.
+    forget(&mut app, "uid-3");
+    assert_eq!(app.contacts.standing("uid-3"), Some(Blocked));
+    app.contacts_removing = Some(("uid-3".into(), crate::armed::Armed::asked()));
+    forget(&mut app, "uid-3");
     assert_eq!(app.contacts.standing("uid-3"), None);
+    assert!(app.contacts_removing.is_none());
     assert!(app.user_audio.is_empty());
 
     // A friend you muted stays muted when they stop being one.
@@ -212,6 +229,10 @@ fn teamspeak_contacts_are_picked_from_and_turn_marks_on() {
     assert!(app.contacts_import.is_none() && app.contacts.people.is_empty());
 
     read(&mut app, &found);
+    for (all, picked) in [(false, 0), (true, 4)] {
+        let _ = app.update(Message::Contacts(Msg::PickAll(all)));
+        assert_eq!(app.contacts_import.as_ref().unwrap().picked(), picked);
+    }
     let _ = app.update(Message::Contacts(Msg::Pick(3, false)));
     let _ = app.update(Message::Contacts(Msg::Confirm));
     assert!(app.contacts.on);
@@ -361,9 +382,22 @@ fn a_refused_group_change_stops_showing_as_ticked() {
         Some("Denied"),
         "said where you look"
     );
+    assert!(app.alerts.visible().is_empty(), "and only there");
+    let logged = app.alerts.history().next().expect("in the Error Log");
+    assert_eq!(logged.detail, "Denied");
     let _ = app.update(Message::ToggleServerGroup(9));
     let draft = app.server().group_edit.as_ref().unwrap();
     assert_eq!(draft.problem, None, "the next one may go through");
+    // Closed by the time the answer comes, a card says it.
+    let _ = app.update(Message::CloseGroups);
+    let _ = app.update(Message::Backend(
+        id,
+        client::Event::Warning {
+            source: Source::Groups,
+            detail: "Denied".into(),
+        },
+    ));
+    assert_eq!(app.alerts.visible().len(), 1);
 }
 
 /// Once the server has made a change, the tick is the group's own again.
@@ -715,4 +749,162 @@ fn stats_ask_the_server_and_show_what_comes_back() {
     assert_eq!(app.server().member_stats[&2].1, stats);
     let _ = app.update(Message::Backend(id, client::Event::Stopped(None)));
     assert!(app.server().member_stats.is_empty());
+}
+
+#[test]
+fn what_you_wrote_for_a_refused_poke_or_ban_comes_back() {
+    let (mut app, _commands) = session_fixture();
+    let id = app.active.unwrap();
+    let warn = |app: &mut App, source| {
+        let detail = "Mara couldn't be reached: the server didn't answer.".into();
+        let event = client::Event::Warning { source, detail };
+        let _ = app.update(Message::Backend(id, event));
+    };
+    let poked = |app: &App| app.server().poke.as_ref().unwrap().message.clone();
+    let _ = app.update(Message::OpenPoke(2));
+    let _ = app.update(Message::PokeText("raid?".into()));
+    let _ = app.update(Message::SubmitPoke);
+    assert!(app.server().poke.is_none());
+    warn(&mut app, Source::Poke);
+    let _ = app.update(Message::OpenPoke(3));
+    assert_eq!(poked(&app), "", "that was for Mara");
+    let _ = app.update(Message::CancelPoke);
+    let _ = app.update(Message::OpenPoke(2));
+    assert_eq!(poked(&app), "raid?");
+    // Once the server has taken it, it is gone.
+    let _ = app.update(Message::SubmitPoke);
+    let _ = app.update(Message::Backend(id, client::Event::Done(Source::Poke)));
+    let _ = app.update(Message::OpenPoke(2));
+    assert_eq!(poked(&app), "");
+    let _ = app.update(Message::CancelPoke);
+
+    // A ban has its length back too, and a kick doesn't take a ban's reason.
+    let ban = client::Moderation::Ban(Some(3600));
+    app.server_mut().selected_members = [2].into();
+    let _ = app.update(Message::OpenModeration(vec![2], ban));
+    app.server_mut().moderation.as_mut().unwrap().action = client::Moderation::Ban(None);
+    let _ = app.update(Message::ModerationReason("spam".into()));
+    let _ = app.update(Message::SubmitModeration);
+    assert!(app.server().selected_members.is_empty());
+    warn(&mut app, Source::Moderate);
+    let kick = client::Moderation::KickServer;
+    let _ = app.update(Message::OpenModeration(vec![2], kick));
+    assert_eq!(app.server().moderation.as_ref().unwrap().reason, "");
+    let _ = app.update(Message::CancelModeration);
+    let _ = app.update(Message::OpenModeration(vec![2], ban));
+    let draft = app.server().moderation.as_ref().unwrap();
+    assert_eq!(draft.reason, "spam");
+    assert_eq!(draft.action, client::Moderation::Ban(None));
+}
+
+/// Refused for one of several, it comes back for that one: the others need nothing more.
+#[test]
+fn what_was_refused_for_one_of_several_comes_back_for_that_one() {
+    let (mut app, _commands) = session_fixture();
+    let id = app.active.unwrap();
+    let refuse = |app: &mut App, source| {
+        let detail = "Theo couldn't be reached.".into();
+        let event = client::Event::Warning { source, detail };
+        let _ = app.update(Message::Backend(id, event));
+    };
+    let _ = app.poke_people(vec![2, 3]);
+    let _ = app.update(Message::PokeText("raid?".into()));
+    let _ = app.update(Message::SubmitPoke);
+    refuse(&mut app, Source::Poke);
+    let _ = app.poke_people(vec![3]);
+    assert_eq!(app.server().poke.as_ref().unwrap().message, "raid?");
+
+    let kick = client::Moderation::KickServer;
+    let _ = app.update(Message::OpenModeration(vec![2], kick));
+    let _ = app.update(Message::ModerationReason("spam".into()));
+    let _ = app.update(Message::SubmitModeration);
+    refuse(&mut app, Source::Moderate);
+    // Somebody it wasn't for doesn't get it.
+    let reason = |app: &App| app.server().moderation.as_ref().unwrap().reason.clone();
+    let _ = app.update(Message::OpenModeration(vec![2, 3], kick));
+    assert_eq!(reason(&app), "");
+}
+
+#[test]
+fn an_earlier_answer_leaves_what_was_sent_after_it() {
+    let (mut app, _commands) = session_fixture();
+    let id = app.active.unwrap();
+    let poke = |app: &mut App, who: u16, text: &str| {
+        let _ = app.update(Message::OpenPoke(who));
+        let _ = app.update(Message::PokeText(text.into()));
+        let _ = app.update(Message::SubmitPoke);
+    };
+    let refused = |source| client::Event::Warning {
+        source,
+        detail: "No answer.".into(),
+    };
+    let kick = client::Moderation::KickServer;
+    let kicked = |app: &mut App, who: u16, why: &str| {
+        let _ = app.update(Message::OpenModeration(vec![who], kick));
+        let _ = app.update(Message::ModerationReason(why.into()));
+        let _ = app.update(Message::SubmitModeration);
+    };
+    poke(&mut app, 2, "one");
+    poke(&mut app, 3, "two");
+    kicked(&mut app, 2, "spam");
+    kicked(&mut app, 3, "noise");
+    for source in [Source::Poke, Source::Moderate] {
+        let _ = app.update(Message::Backend(id, client::Event::Done(source)));
+        let _ = app.update(Message::Backend(id, refused(source)));
+    }
+    assert_eq!(app.server().pokes_unanswered, 0);
+    assert_eq!(app.server().poke_sent.as_ref().unwrap().message, "two");
+    let sent = app.server().moderation_sent.as_ref().unwrap();
+    assert_eq!(sent.reason, "noise");
+    // With all of them done, it is gone, and a lost connection forgets what it was owed.
+    poke(&mut app, 2, "three");
+    let _ = app.update(Message::Backend(id, client::Event::Done(Source::Poke)));
+    assert!(app.server().poke_sent.is_none());
+    poke(&mut app, 2, "four");
+    app.server_mut().drop_people();
+    assert_eq!(app.server().pokes_unanswered, 0);
+    // The later one refused first: the earlier one's success leaves its words alone.
+    poke(&mut app, 2, "five");
+    poke(&mut app, 3, "six");
+    let _ = app.update(Message::Backend(id, refused(Source::Poke)));
+    let _ = app.update(Message::Backend(id, client::Event::Done(Source::Poke)));
+    assert_eq!(app.server().poke_sent.as_ref().unwrap().message, "six");
+}
+
+/// With nobody left to reach, the dialog and whoever is picked stay as they are.
+#[test]
+fn a_dialog_nobody_can_be_reached_from_stays_open() {
+    let (mut app, mut commands) = session_fixture();
+    app.server_mut().selected_members = [2].into();
+    let kick = client::Moderation::KickServer;
+    let _ = app.update(Message::OpenModeration(vec![2], kick));
+    let _ = app.update(Message::ModerationReason("spam".into()));
+    app.server_mut().state.channels[0].members[1].uid = "uid-9".into();
+    let _ = app.update(Message::SubmitModeration);
+    assert!(commands.try_recv().is_err());
+    assert_eq!(app.server().moderation.as_ref().unwrap().reason, "spam");
+    assert_eq!(app.server().selected_members, [2].into());
+}
+
+/// Refused, coming back leaves you away, as everyone still sees you.
+#[test]
+fn a_refused_return_leaves_you_away() {
+    let (mut app, _commands) = session_fixture();
+    let id = app.active.unwrap();
+    app.server_mut().away = Some("lunch".into());
+    let mut state = app.server().state.clone();
+    let mut members = state.channels.iter_mut().flat_map(|c| &mut c.members);
+    let me = members.find(|member| member.is_self).unwrap();
+    me.away = Some(client::Typed("lunch".into()));
+    let _ = app.update(Message::Backend(id, client::Event::State(state)));
+    let _ = app.update(Message::ComeBack);
+    assert_eq!(app.server().away, None);
+    let _ = app.update(Message::Backend(
+        id,
+        client::Event::Warning {
+            source: Source::Away,
+            detail: "No.".into(),
+        },
+    ));
+    assert_eq!(app.server().away.as_deref(), Some("lunch"));
 }

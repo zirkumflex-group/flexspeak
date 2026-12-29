@@ -75,7 +75,10 @@ pub fn interactive(s: &App, t: &Theme, member: &client::Member, row: El) -> El {
         .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| {
             let at = super::polling::drag_point(s, d);
             match d.phase {
-                Phase::Down => s.ui.drag = None,
+                Phase::Down => {
+                    s.ui.drag = None;
+                    tx.set_cursor(None);
+                }
                 Phase::Move => {
                     let travelled = d.dx.hypot(d.dy) >= DRAG_START;
                     if s.ui.drag.is_none() && travelled {
@@ -86,6 +89,8 @@ pub fn interactive(s: &App, t: &Theme, member: &client::Member, row: El) -> El {
                                 at,
                                 target: None,
                             });
+                        } else {
+                            tx.set_cursor(Some(rune::Cursor::NotAllowed));
                         }
                     }
                     if let Some(drag) = &mut s.ui.drag {
@@ -104,6 +109,7 @@ pub fn interactive(s: &App, t: &Theme, member: &client::Member, row: El) -> El {
                 }
                 Phase::Up => {
                     let drag = s.ui.drag.take();
+                    tx.set_cursor(None);
                     if d.cancelled() {
                         return;
                     }
@@ -118,6 +124,20 @@ pub fn interactive(s: &App, t: &Theme, member: &client::Member, row: El) -> El {
                     }
                 }
             }
+        })
+        // With the focus on them, Space picks them as a click does, and Return opens the chat.
+        .on_key(move |s: &mut App, key: &rune::KeyEvent, tx: &mut Tx| {
+            let message = match &key.key {
+                rune::Key::Enter => Message::Chat(crate::chat::Action::Message(id)),
+                rune::Key::Text(typed) if typed == " " => Message::SelectMember(id, key.mods.cmd),
+                rune::Key::Command(' ') => Message::SelectMember(id, true),
+                _ => return false,
+            };
+            // Held down, it is still one press.
+            if !tx.key_repeat() {
+                dispatch(s, tx, message);
+            }
+            true
         })
         // A double-click opens the private chat with them; the first click has selected them.
         .on_double_press(move |s: &mut App, tx: &mut Tx| {
@@ -381,14 +401,18 @@ pub fn menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             menu = menu
                 .separator()
                 .item(pick(mute(audio.muted), Message::ToggleUserMute(id)))
-                .item(pick(volume, Message::OpenUserVolume(id)))
-                .item(pick(
+                .item(pick(volume, Message::OpenUserVolume(id)));
+            // Where there are no streams it is only there to be turned off.
+            let always = s.auto_watch.contains(&member.uid);
+            if always || !super::streams::too_old(s) {
+                menu = menu.item(pick(
                     MenuItem::new("Always Watch")
                         .key("member-menu-always")
                         .lead(glyph(t, &icons::EYE))
-                        .checked(s.auto_watch.contains(&member.uid)),
+                        .checked(always),
                     Message::ToggleAutoWatch(id),
                 ));
+            }
             if s.contacts.on {
                 let standing = s.contacts.standing(&member.uid);
                 let mark = |to: Standing| {
@@ -530,24 +554,25 @@ fn move_item(s: &App, t: &Theme, member: &client::Member, ids: &[u16]) -> MenuIt
 }
 
 /// What the people who run a server do with someone: their groups (`ui::groups`), kicking and
-/// banning.
+/// banning. Their groups alone, where there is nobody you may kick or ban.
 fn manage_item(s: &App, t: &Theme, ids: &[u16]) -> MenuItem {
     let people = ids.to_vec();
-    let mut entries = vec![MenuEntry::item(
-        MenuItem::new("Groups…")
-            .key("member-menu-groups")
-            .lead(glyph(t, &icons::USERS))
-            .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                close(s);
-                dispatch(s, tx, Message::OpenGroups(people.clone()));
-            }),
-    )];
-    // Permission hints are per target, so everyone picked has to allow it.
+    let groups = MenuItem::new("Groups…")
+        .key("member-menu-groups")
+        .lead(glyph(t, &icons::USERS))
+        .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+            close(s);
+            dispatch(s, tx, Message::OpenGroups(people.clone()));
+        });
+    // Permission hints are per target, so everyone picked has to allow it, but for yourself,
+    // whom it leaves out.
+    let others = |id: &&u16| s.own_id() != Some(**id);
     let allowed = |hint: fn(&client::Member) -> Option<bool>| {
-        ids.iter().all(|id| {
-            s.find_member(*id)
-                .is_some_and(|member| !member.is_self && hint(member) != Some(false))
-        })
+        ids.iter().any(|id| others(&id))
+            && ids.iter().filter(others).all(|id| {
+                s.find_member(*id)
+                    .is_some_and(|member| hint(member) != Some(false))
+            })
     };
     let actions = [
         (
@@ -572,9 +597,10 @@ fn manage_item(s: &App, t: &Theme, ids: &[u16]) -> MenuItem {
             allowed(|member| member.can_ban),
         ),
     ];
-    if actions.iter().any(|action| action.4) {
-        entries.push(MenuEntry::Separator);
+    if !actions.iter().any(|action| action.4) {
+        return groups;
     }
+    let mut entries = vec![MenuEntry::item(groups), MenuEntry::Separator];
     for (label, key, of, action, _) in actions.into_iter().filter(|action| action.4) {
         let ids = ids.to_vec();
         entries.push(MenuEntry::item(
@@ -668,9 +694,13 @@ fn stats(
     if empty {
         table = table.child(
             row().h(FACT_ROW).px(INSET).center_y().child(
-                text("The server doesn't show their stats")
-                    .font(ty::BODY)
-                    .color(t.muted),
+                text(if stats.unanswered {
+                    "Their stats couldn't be loaded"
+                } else {
+                    "The server doesn't show their stats"
+                })
+                .font(ty::BODY)
+                .color(t.muted),
             ),
         );
     }
@@ -864,7 +894,7 @@ pub(super) fn whisper_item(
     let mut entries = vec![MenuEntry::item(pick(
         MenuItem::new("Whisper Now")
             .key("whisper-now")
-            .lead(glyph(t, &icons::WHISPER))
+            .lead(glyph(t, &icons::EAR))
             .description(heard.unwrap_or("Until you press Stop"))
             .disabled(heard.is_some()),
         now,

@@ -41,6 +41,7 @@ pub fn trace_message(message: &Message) {
             | Message::SettingsSearch(_)
             | Message::SharePreview(..)
             | Message::Chat(_)
+            | Message::ChatOlder(..)
             | Message::ChatServerAnswer(..)
             | Message::ChatShareAnswer(..)
             // What the server said to these is logged where it is taken in.
@@ -61,6 +62,7 @@ pub fn trace_message(message: &Message) {
             // Links, file names, paths and contents, of files sent to you.
             | Message::ChatPreviewSeen(_)
             | Message::ChatPreviewFetched(..)
+            | Message::ChatPreviewAgain(_)
             | Message::ChatPreviewOpen(_)
             | Message::ChatPreviewFull(..)
             | Message::ChatPreviewExpand(_)

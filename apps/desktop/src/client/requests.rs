@@ -131,6 +131,10 @@ pub const GONE: &str = "they're no longer on the server";
 
 pub const NO_CHANNEL: &str = "the channel no longer exists";
 
+/// What it means to be in a channel with one of TeamSpeak's older codecs.
+pub const NO_CODEC: &str = "This channel uses an audio codec Flexspeak doesn't support, so you \
+                            can't talk or hear anyone here.";
+
 pub const NO_ANSWER: &str = "the server didn't answer";
 
 pub const TOO_MANY: &str = "too many requests at once. Try again in a moment";

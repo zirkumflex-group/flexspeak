@@ -112,7 +112,7 @@ impl App {
             saved.output_device_id.as_deref(),
             saved.output_device_name.as_deref(),
             None,
-            "Your saved playback device",
+            "Your saved headphones or speakers",
         );
         self.saved = Some(saved.clone());
         // A running session keeps the address it connected to.
@@ -196,6 +196,7 @@ impl App {
         } else {
             Default::default()
         };
+        self.share_private = saved.share_private;
         self.share_output = saved.share_output;
         let defaults = self.share_defaults;
         for session in &mut self.sessions {
@@ -491,6 +492,7 @@ impl App {
             lower_streams: self.home.streaming.surfaces.lower(),
             sounds: self.sounds.clone(),
             share: self.share_defaults,
+            share_private: self.share_private,
             share_output: self.share_output.clone(),
             streaming: self.stream_options,
             stream_view: self.stream_view,

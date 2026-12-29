@@ -822,6 +822,7 @@ fn signed_in(app: &mut App) {
         wrong: false,
         tries_left: None,
         resent: false,
+        spent: false,
     });
     app.monster.busy = true;
     let me = backend_api::Me {
@@ -938,6 +939,12 @@ fn an_account_without_settings_leaves_setup_to_ask() {
         let _ = app.update(Message::SettingsSyncAnswer(answer));
         assert_eq!(app.setup.from_account, comes_to);
         assert!(app.saved.is_none() && app.nickname.is_empty());
+        // What couldn't be read can be asked for again, and nothing else.
+        let asked = app.settings_sync_sent.len();
+        let _ = app.update(Message::SetupReadAccount);
+        let again = usize::from(comes_to == FromAccount::Failed);
+        assert_eq!(app.settings_sync_sent.len(), asked + again);
+        assert_eq!(app.setup.from_account == FromAccount::Reading, again == 1);
     }
     let _ = app.update(Message::Monster(monster::Action::Enter));
     let _ = app.update(Message::SetupNext);
@@ -1119,8 +1126,17 @@ fn settings_says_why_there_are_no_servers_to_bring_over() {
         note.starts_with("TeamSpeak 3's settings couldn't be read."),
         "{note}"
     );
-    // Closed before the answer came, Settings doesn't open a dialog over the next page.
+    // The start page without a server says it too, as its button is the same.
+    app.close_settings();
+    let servers = std::mem::take(&mut app.servers);
+    teamspeak(&mut app, Msg::Import);
+    assert!(app.teamspeak.note.as_ref().unwrap().is_err());
     install(&mut app, &root, &[Three]);
+    teamspeak(&mut app, Msg::Import);
+    assert_eq!(app.teamspeak.import.take().unwrap().found.len(), 3);
+    app.servers = servers;
+    app.open_settings(SettingsPage::Servers);
+    // Closed before the answer came, Settings doesn't open a dialog over the next page.
     let task = app.update(Message::TeamSpeak(Msg::Import));
     app.close_settings();
     run(&mut app, task);

@@ -1,13 +1,13 @@
 //! Going live in one press, from the empty pane and from above the voice buttons.
 
-use rune::{El, col, el, row};
+use rune::{Color, El, col, el, icon, row};
 
 use super::super::icons;
 use super::super::theme::{Theme, size};
 use super::super::widgets::{Variant, button, icon_button_with, lit_dot, switch_line};
 use super::names::short;
 use super::supported;
-use crate::streaming::publishing::{ShareSource, SourceKind};
+use crate::streaming::publishing::{Access, ShareSource, SourceKind};
 use crate::{App, Message, streaming};
 
 /// Your microphone and your sound, for full screen: the sidebar that has them is away.
@@ -70,17 +70,39 @@ pub fn quick_sources(s: &App) -> &[ShareSource] {
 }
 
 /// What one click on a quick source does, with its full name, which the button may cut short.
-/// A quick share is always public, and takes system audio along when the dialog has it on.
+/// It takes system audio along when the dialog has it on.
 pub fn quick_share_help(s: &App, source: &ShareSource) -> String {
     let mut help = format!(
-        "Go live with {}. Public: anyone in the channel can watch.",
-        source.name
+        "Go live with {}. {}",
+        source.name,
+        who_watches(s.quick_access())
     );
     if s.share_defaults.audio {
         help.push_str(" With sound: everything your PC plays, except Flexspeak.");
     }
     help
 }
+
+/// Who may watch what one press puts on air.
+pub(super) fn who_watches(access: Access) -> &'static str {
+    match access {
+        Access::Public => "Public: anyone in the channel can watch.",
+        Access::Private => "Private: people ask to watch, and you let each one in.",
+    }
+}
+
+/// The small lock on a button that goes live, in `ink`, while who watches has to ask.
+pub fn private_mark(s: &App, ink: Color) -> Option<El> {
+    (s.quick_access() == Access::Private).then(|| {
+        icon(&icons::LOCK, 12.0)
+            .key("private")
+            .color(ink)
+            .a11y_hidden()
+    })
+}
+
+/// What the way to the share dialog says, wherever it stands.
+pub const SHARE_OPTIONS: &str = "Choose a window or camera, its quality and who may watch";
 
 /// The switch for your PC's sound, on the stage and in the share dialog.
 pub(super) const INCLUDE_SOUND: &str = "Include your PC's sound";
@@ -98,8 +120,8 @@ pub fn quick_icon(source: &ShareSource) -> &'static rune::Icon {
     }
 }
 
-/// The ways to start sharing, on the empty stage: your main screen with one click, always
-/// public, a game you are playing, the dialog with every option, and under them the switch for
+/// The ways to start sharing, on the empty stage: your main screen with one click,
+/// a game you are playing, the dialog with every option, and under them the switch for
 /// whether your PC's sound goes along. `lead` is whether sharing is the main thing to do here; it isn't while someone's stream
 /// waits to be watched.
 pub(super) fn go_live(s: &App, t: &Theme, lead: bool) -> El {
@@ -130,6 +152,14 @@ pub(super) fn go_live(s: &App, t: &Theme, lead: bool) -> El {
             )
             .h(34.0)
             .px(16.0)
+            .children(private_mark(
+                s,
+                if index == 0 && lead {
+                    t.on_accent
+                } else {
+                    t.muted
+                },
+            ))
             .help(quick_share_help(s, source)),
         );
     }
@@ -149,7 +179,7 @@ pub(super) fn go_live(s: &App, t: &Theme, lead: bool) -> El {
     } else {
         options("Share Options…", Variant::Quiet, &icons::SLIDERS)
             .px(14.0)
-            .help("Choose a window or camera, its quality and who may watch")
+            .help(SHARE_OPTIONS)
     });
     let sound = s.share_defaults.audio;
     col()

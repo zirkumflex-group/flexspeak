@@ -39,7 +39,7 @@ const BESIDE: f32 = 640.0;
 /// The width the figures have there.
 const FACTS: f32 = 188.0;
 /// From this width on, the line under the chart also says what a click on it does.
-const HINT: f32 = 600.0;
+const HINT: f32 = 560.0;
 
 /// The levels over the chart's span.
 fn samples(caffeine: &Caffeine, now: i64) -> Vec<(i64, f32)> {
@@ -69,8 +69,11 @@ pub fn this_minute() -> i64 {
     chrono::Utc::now().timestamp() / 60 * 60
 }
 
-/// The panel, `w` points wide.
-pub fn panel(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, w: f32) -> El {
+/// The panel, `w` points wide. While the cans aren't known there is none, but for its options.
+pub fn panel(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, w: f32) -> Option<El> {
+    if s.monster.unread() && !s.ui.caffeine_options {
+        return None;
+    }
     let now = this_minute();
     let own = s.own_caffeine(now);
     let about = format!(
@@ -107,7 +110,7 @@ pub fn panel(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, w: f32) -> El {
             icon_button(
                 t,
                 "monster-caffeine-options-toggle",
-                &icons::SETTINGS,
+                &icons::SLIDERS,
                 if open {
                     "Hide caffeine options"
                 } else {
@@ -122,19 +125,23 @@ pub fn panel(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, w: f32) -> El {
             )
             .expanded(open),
         );
-    let panel = col().key("monster-caffeine").w_full().gap(10.0).child(head);
-    let options = open.then(|| options(s, t, k));
+    // Right under what opened them: below the chart they could be out of sight.
+    let panel = col()
+        .key("monster-caffeine")
+        .w_full()
+        .gap(10.0)
+        .child(head)
+        .children(open.then(|| options(s, t, k)));
     if s.monster.cans.is_empty() {
         if s.monster.unread() {
-            return panel.children(options);
+            return Some(panel);
         }
-        return panel
-            .label("Caffeine in your system: none from your cans right now")
-            .child(faint(
-                t,
-                "Add a can and this shows how long it stays with you.",
-            ))
-            .children(options);
+        let none = faint(t, "Add a can and this shows how long it stays with you.");
+        return Some(
+            panel
+                .label("Caffeine in your system: none from your cans right now")
+                .child(none),
+        );
     }
 
     // A can tried on the chart, or one now while a flavour is pointed at or about to be added.
@@ -171,12 +178,8 @@ pub fn panel(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, w: f32) -> El {
             .child(chart)
             .child(line)
     };
-    panel
-        .label(format!(
-            "Caffeine in your system: about {level:.0} milligrams now"
-        ))
-        .child(body)
-        .children(options)
+    let label = format!("Caffeine in your system: about {level:.0} milligrams now");
+    Some(panel.label(label).child(body))
 }
 
 /// Where the level is heading, as the line under it says.
@@ -409,10 +412,11 @@ fn story(
         ));
     } else if with.is_none() && w >= HINT {
         line = line.child(el().grow(1.0)).child(
-            text("Click the chart to try a can at that time")
+            text("Click to try a can")
                 .key("monster-caffeine-hint")
                 .font(ty::SMALL)
-                .color(t.faint),
+                .color(t.faint)
+                .shrink_by(0.0),
         );
     }
     line
@@ -835,8 +839,8 @@ fn hours(
     times
 }
 
-/// The rows the gear opens under the chart: your weight, and what the estimate does outside this
-/// page. They live here, not in Settings, which doesn't know the page.
+/// The rows the sliders open over the chart: your weight, and what the estimate does outside this
+/// page.
 fn options(s: &App, t: &Theme, k: &Kit) -> El {
     let options = s.caffeine;
     let signed_in = s.monster.online() && s.monster.session.is_some();
@@ -954,7 +958,6 @@ fn options(s: &App, t: &Theme, k: &Kit) -> El {
                 },
             ),
         ))
-        .children(s.monster.online().then(|| tell_channel(s, t, k)))
         .child(el().h(1.0).w_full().px(size::CARD_PAD).child(divider(t)))
         .child(form_row(
             t,
@@ -964,30 +967,6 @@ fn options(s: &App, t: &Theme, k: &Kit) -> El {
         ))
         .child(el().h(1.0).w_full().px(size::CARD_PAD).child(divider(t)))
         .child(form_row(t, "Use my weight", Some(&weighing), weigh))
-}
-
-/// Whether the cards you open are told in your channel, which only happens with an identity
-/// linked.
-fn tell_channel(s: &App, t: &Theme, k: &Kit) -> El {
-    const LABEL: &str = "Tell my channel about new cards";
-    let linked = (s.monster.me.as_ref()).is_some_and(|me| !me.identities.is_empty());
-    let on = s.announce_cards;
-    col()
-        .w_full()
-        .child(el().h(1.0).w_full().px(size::CARD_PAD).child(divider(t)))
-        .child(form_row(
-            t,
-            LABEL,
-            (!linked).then_some("Works once you link an identity in Settings."),
-            Switch::new(on)
-                .label(LABEL)
-                .hide_label()
-                .on_toggle_tx(move |s: &mut App, tx| {
-                    super::super::dispatch(s, tx, Message::AnnounceCards(!on));
-                })
-                .build(k)
-                .key("monster-announce-cards"),
-        ))
 }
 
 #[cfg(test)]

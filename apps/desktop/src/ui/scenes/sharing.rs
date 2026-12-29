@@ -7,7 +7,7 @@ use super::evening::{evening, evening_fullscreen};
 use super::servers::servers;
 use super::watching::{Drawn, publish_once, watch};
 use crate::alerts::Source;
-use crate::{App, SettingsPage, hub, settings};
+use crate::{App, SettingsPage, client, hub, settings};
 
 pub fn share_sources(s: &mut App) {
     use crate::streaming::publishing::{ShareSource, SourceKind};
@@ -482,13 +482,86 @@ pub fn sharing_options_starting(s: &mut App) {
     share.requests.clear();
 }
 
-/// Fast capture gave up during the share, which goes on without it: a notice says so.
-pub fn sharing_fast_capture_fallback(s: &mut App) {
-    sharing_stream_options(s);
-    first_share(s).detail = "Public · Standard capture".into();
-    s.alerts.raise(
-        Source::StreamCapture,
-        "Fast capture stopped working. Your share goes on without it.",
+/// Three people ask to watch at once: the first is asked about, and the others are counted.
+pub fn sharing_requests(s: &mut App) {
+    sharing(s);
+    first_share(s).requests = vec![(4, "Ines".into()), (3, "Theo".into()), (5, "Noor".into())];
+}
+
+/// You picked Private in the share dialog, so what goes live with one press is private as well.
+pub fn share_private(s: &mut App) {
+    share_quick(s);
+    s.share_private = Some(true);
+}
+
+/// The connection dropped while you were live. Your share goes on air again by itself, and until
+/// then a line says so and calls it off.
+pub fn sharing_drops(s: &mut App) {
+    sharing(s);
+    let id = s.active.expect("connected");
+    let share = crate::streaming::publishing::Status {
+        active: false,
+        live: false,
+        lost: true,
+        ..first_share(s).clone()
+    };
+    let event = client::Event::Streaming(crate::streaming::Event::Publishing(share));
+    let _ = s.update(crate::Message::Backend(id, event));
+    let session = s.server_mut();
+    session.connected = false;
+    session.reconnecting = true;
+    session.outage = Some(crate::Outage {
+        cause: client::Cause::NoAnswer,
+        next_try: Instant::now() + std::time::Duration::from_millis(11_500),
+    });
+}
+
+/// The connection is back, but the window you shared was minimized meanwhile. Its notice is closed.
+pub fn sharing_waits_for_window(s: &mut App) {
+    sharing_drops(s);
+    back_after_a_drop(s);
+    s.window_state = |_| crate::streaming::WindowState::Hidden;
+    let id = s.active.expect("connected");
+    let nothing = crate::Shareable {
+        sources: Vec::new(),
+        outputs: Vec::new(),
+    };
+    let _ = s.update(crate::Message::ShareAgain(id, Ok(nothing)));
+}
+
+/// The connection is back, but the server put you in another channel than the one you shared in.
+pub fn sharing_waits_for_channel(s: &mut App) {
+    sharing_drops(s);
+    back_after_a_drop(s);
+    let state = &mut s.server_mut().state;
+    let raid = |channel: &&client::Channel| channel.name == "Raid night";
+    state.current = state.channels.iter().find(raid).cloned();
+    s.server_mut().streaming.catalog.clear();
+}
+
+fn back_after_a_drop(s: &mut App) {
+    let session = s.server_mut();
+    (session.connected, session.reconnecting) = (true, false);
+    session.outage = None;
+}
+
+/// The capture of what you shared broke off, and the notice offers it again.
+pub fn sharing_broke_off(s: &mut App) {
+    sharing(s);
+    let id = s.active.expect("connected");
+    let share = crate::streaming::publishing::Status {
+        active: false,
+        live: false,
+        ending: Some(crate::streaming::publishing::Ending::Failed),
+        ..first_share(s).clone()
+    };
+    let event = client::Event::Streaming(crate::streaming::Event::Publishing(share));
+    let _ = s.update(crate::Message::Backend(id, event));
+    s.alerts.raise_in(
+        id.0,
+        None,
+        Source::StreamPublish,
+        "The capture stopped working. You can share it again.",
     );
 }
 

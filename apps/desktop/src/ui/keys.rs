@@ -30,6 +30,24 @@ pub(super) fn on_key_capture(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> 
     talks
 }
 
+/// Whether a dialog is open that keeps this key from what is under it. Escape gets past the
+/// small ones, which have had it before the window does.
+fn any_dialog_open(s: &App, key: &rune::KeyEvent) -> bool {
+    let server = s.server();
+    let small = s.close_prompt
+        || s.disconnect_prompt.is_some()
+        || !s.server_password_prompts.is_empty()
+        || s.ui.user_volume.is_some()
+        || server.poke.is_some()
+        || server.away_draft.is_some()
+        || server.moderation.is_some()
+        || server.group_edit.is_some()
+        || server.password_channel.is_some();
+    s.server_editor.is_some()
+        || s.whisper_editor.is_some()
+        || (small && key.key != rune::Key::Escape)
+}
+
 pub(super) fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     // Focus left the recorder, as a click elsewhere does: it's still listening.
     if s.key_capture.is_some() {
@@ -54,9 +72,8 @@ pub(super) fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         dispatch(s, tx, Message::InterfaceSize(size));
         return true;
     }
-    // Every other key means something to what is under the dialog for a server or a whisper list,
-    // which takes its own.
-    if (s.server_editor.is_some() || s.whisper_editor.is_some()) && s.settings_page.is_none() {
+    // Every other key means something to what is under an open dialog, which takes its own.
+    if any_dialog_open(s, key) && s.settings_page.is_none() {
         return false;
     }
     // Ctrl and a number shows the server on that place of the rail, in full screen too.

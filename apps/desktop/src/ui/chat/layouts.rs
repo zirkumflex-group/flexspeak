@@ -39,6 +39,7 @@ fn sample(t: &Theme, k: &Kit, layout: Layout, tab_bar: TabBar) -> El {
         unread_server: 0,
         server_talk: false,
         drafts: Vec::new(),
+        moved: false,
         tab_bar,
         roomy: false,
         large: false,
@@ -55,6 +56,7 @@ fn sample(t: &Theme, k: &Kit, layout: Layout, tab_bar: TabBar) -> El {
         cards: true,
         pointed: None,
         found: false,
+        live: false,
         large: false,
     };
     let shown: Vec<&Entry> = entries

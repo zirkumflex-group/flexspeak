@@ -261,18 +261,15 @@ fn health_tooltip_only_lists_problems_and_separates_missing_measurements() {
     quality.ping_deviation_ms = Some(55.0);
     assert_eq!(
         quality.health_tooltip(),
-        "Outgoing packet loss: 2.0%\nPing variation: 55.0 ms"
+        "Packet loss out: 2.0%\nPing: 23 ± 55.0 ms"
     );
     assert_eq!(quality.health(), Health::Poor);
     quality.packet_loss_out = None;
     quality.ping_deviation_ms = Some(0.0);
-    assert_eq!(
-        quality.health_tooltip(),
-        "Unavailable: Outgoing packet loss"
-    );
+    assert_eq!(quality.health_tooltip(), "Unavailable: Packet loss out");
     assert_eq!(quality.health(), Health::Unknown);
     quality.ping_ms = Some(220.0);
-    assert_eq!(quality.health_tooltip(), "Ping: 220 ms");
+    assert_eq!(quality.health_tooltip(), "Ping: 220 ± 0.0 ms");
 }
 
 #[test]

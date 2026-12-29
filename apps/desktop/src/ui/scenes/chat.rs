@@ -136,8 +136,8 @@ pub fn chat_talk(s: &mut App) {
         "21:07",
     );
     let chat = &mut s.server_mut().chat;
-    chat.open(Scope::Private(INES.0.into()), INES.1, true);
-    chat.open(Scope::Channel, "", true);
+    chat.open(Scope::Private(INES.0.into()), INES.1);
+    chat.open(Scope::Channel, "");
     chat.mark_unread(&mara());
     chat.mark_unread(&mara());
 }
@@ -159,7 +159,7 @@ pub fn chat_tabs_private(s: &mut App) {
         "haha ok, I'll grab it before we start",
         "21:08",
     );
-    s.server_mut().chat.open(mara(), MARA.1, true);
+    s.server_mut().chat.open(mara(), MARA.1);
     s.server_mut().chat.mark_seen(chat::Layout::Tabs);
     s.server_mut().chat.draft = "on my way".into();
     s.sync_fields();
@@ -366,9 +366,9 @@ pub fn chat_grouped_drafts(s: &mut App) {
 /// Writes `text` to a conversation and goes back to the channel without sending it.
 pub fn leave_draft(s: &mut App, scope: chat::Scope, name: &str, text: &str) {
     let chat = &mut s.server_mut().chat;
-    chat.open(scope, name, true);
+    chat.open(scope, name);
     chat.draft = text.into();
-    chat.open(chat::Scope::Channel, "", true);
+    chat.open(chat::Scope::Channel, "");
     s.sync_fields();
 }
 
@@ -381,7 +381,7 @@ pub fn chat_feed_private(s: &mut App) {
 /// The feed's message box pointed at Mara, with the list of places open.
 pub fn chat_feed_target(s: &mut App) {
     chat_feed(s);
-    s.server_mut().chat.open(mara(), MARA.1, true);
+    s.server_mut().chat.open(mara(), MARA.1);
     s.ui.chat_lists[2].pinned = true;
 }
 
@@ -404,7 +404,7 @@ pub fn chat_offline(s: &mut App) {
         "gotta go, see you tomorrow",
         "20:31",
     );
-    s.server_mut().chat.open(nora, "Nora", true);
+    s.server_mut().chat.open(nora, "Nora");
 }
 
 pub fn chat_tabs_stream(s: &mut App) {
@@ -622,7 +622,7 @@ pub fn chat_pokes(s: &mut App) {
 /// Pokes sit in the private tab with that person, both ways, faded.
 pub fn chat_pokes_tabs(s: &mut App) {
     chat_pokes(s);
-    s.server_mut().chat.open(mara(), MARA.1, true);
+    s.server_mut().chat.open(mara(), MARA.1);
 }
 
 /// In the feed they sit where they happened.
@@ -643,6 +643,49 @@ pub fn chat_poke_menu(s: &mut App) {
     // As far down as the smallest window goes.
     let at = rune::PointerPress { x: 900.0, y: 548.0 };
     s.ui.chat_line_menu = poke.map(|id| (id, at));
+}
+
+/// Back at the window: a line says where what came meanwhile starts.
+pub fn chat_new_line(s: &mut App) {
+    chat_tabs(s);
+    for (from, text, time) in [
+        ("Theo", "pulling in five", "21:31"),
+        ("Theo", "anyone got spare flasks?", "21:32"),
+        ("Mara", "two, on my way", "21:34"),
+    ] {
+        say(s, chat::Scope::Channel, false, from, "Lobby", text, time);
+        s.server_mut().chat.mark_unread(&chat::Scope::Channel);
+    }
+    s.server_mut().chat.mark_seen(chat::Layout::Tabs);
+}
+
+/// Show in the search led to a line, which is marked for a moment.
+pub fn chat_found(s: &mut App) {
+    chat_tabs(s);
+    let shown = s.server().chat.shown(chat::Layout::Tabs);
+    s.ui.chat_found = shown.iter().rev().nth(1).map(|entry| entry.id);
+}
+
+pub fn chat_found_light(s: &mut App) {
+    chat_found(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
+}
+
+/// Half written in the Lobby, and moved to another channel since: the box says who gets it now.
+pub fn chat_moved(s: &mut App) {
+    chat_tabs(s);
+    s.server_mut().chat.enter(1, "Lobby");
+    s.server_mut().chat.begin();
+    s.server_mut().chat.draft = "somebody bring the".into();
+    let mut state = s.server().state.clone();
+    state.current = state
+        .channels
+        .iter()
+        .find(|channel| channel.id == 2)
+        .cloned();
+    s.server_mut().state = state;
+    s.server_mut().chat.enter(2, "Raid night");
+    s.sync_fields();
 }
 
 /// Private messages waiting on a server that isn't on screen mark its tile on the rail.

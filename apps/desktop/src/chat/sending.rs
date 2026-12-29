@@ -102,6 +102,8 @@ impl Chat {
         if lost.file.is_some() {
             return lost.file;
         }
+        // Put back, it is still for the channel you were in then.
+        let begun = (lost.scope == Scope::Channel && lost.room != 0).then_some(lost.room);
         // A conversation closed meanwhile opens again: the text would wait there unseen.
         if let Scope::Private(key) = &lost.scope
             && self.peer(key).is_none()
@@ -115,6 +117,7 @@ impl Chat {
             {
                 self.draft = lost.draft;
                 self.target = lost.scope;
+                self.written_in = begun.or(self.written_in);
                 return None;
             }
         } else {
@@ -122,6 +125,7 @@ impl Chat {
                 Some(kept) if !kept.text.trim().is_empty() => {}
                 Some(kept) => {
                     kept.text = lost.draft;
+                    self.written_in = begun.or(self.written_in);
                     return None;
                 }
                 None => {
@@ -130,6 +134,7 @@ impl Chat {
                         text: lost.draft,
                         files: Vec::new(),
                     });
+                    self.written_in = begun.or(self.written_in);
                     return None;
                 }
             }
@@ -237,7 +242,8 @@ impl Chat {
             .map(|entry| entry.text.as_str())
     }
 
-    /// Points the message box at a conversation, leaving what is shown as it is.
+    /// Points the message box at a conversation chosen for what is in it, which goes along.
+    /// What is shown stays as it is.
     pub fn aim(&mut self, scope: Scope, name: &str) {
         if let Scope::Private(key) = &scope {
             self.remember(key, name);

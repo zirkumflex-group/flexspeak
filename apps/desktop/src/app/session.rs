@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 
 use super::microphone::MicBack;
 use super::resharing::{EndedShares, SHARE_ENDED_WITH};
+use crate::alerts::Source;
 use crate::connection_charts::ConnectionHistory;
 use crate::pokes::Pokes;
 use crate::{
@@ -64,6 +65,8 @@ pub struct ServerSession {
     pub away: Option<String>,
     pub address: String,
     pub password: String,
+    /// One an invitation brought while it was connecting, tried should the server refuse the other.
+    pub invited_password: Option<String>,
     pub session: Option<mpsc::Sender<client::Command>>,
     pub connected: bool,
     pub stopping: bool,
@@ -99,10 +102,18 @@ pub struct ServerSession {
     pub selected_members: BTreeSet<u16>,
     /// The poke being written.
     pub poke: Option<PokeDraft>,
+    /// The last one sent, until the server has taken it.
+    pub poke_sent: Option<PokeDraft>,
+    /// How many sent ones the server hasn't answered yet.
+    pub pokes_unanswered: u32,
     /// The message to go away with, being written.
     pub away_draft: Option<String>,
     /// The kick or ban awaiting confirmation.
     pub moderation: Option<ModerationDraft>,
+    /// The last one confirmed, until the server has done it.
+    pub moderation_sent: Option<ModerationDraft>,
+    /// How many confirmed ones the server hasn't answered yet.
+    pub moderations_unanswered: u32,
     /// The dialog with somebody's groups, and its ticks until the server confirms them.
     pub group_edit: Option<GroupEditDraft>,
     /// The server was asked for its groups and doesn't show them all.
@@ -221,6 +232,7 @@ impl ServerSession {
             away: None,
             address,
             password,
+            invited_password: None,
             session: None,
             connected: false,
             stopping: false,
@@ -244,8 +256,12 @@ impl ServerSession {
             known_as: String::new(),
             selected_members: BTreeSet::new(),
             poke: None,
+            poke_sent: None,
+            pokes_unanswered: 0,
             away_draft: None,
             moderation: None,
+            moderation_sent: None,
+            moderations_unanswered: 0,
             group_edit: None,
             groups_hidden: false,
             pokes: Pokes::default(),
@@ -596,12 +612,37 @@ impl ServerSession {
         draft.channel_group.take_if(picked);
     }
 
+    /// The server answered a poke, or a kick or ban, and did it unless `refused`. What was
+    /// written is kept until every one sent is answered: the last could be the one refused.
+    pub(super) fn answered(&mut self, source: Source, refused: bool) {
+        let (left, sent_gone): (&mut u32, fn(&mut Self)) = match source {
+            Source::Poke => (&mut self.pokes_unanswered, |s| s.poke_sent = None),
+            Source::Moderate => (&mut self.moderations_unanswered, |s| {
+                s.moderation_sent = None;
+            }),
+            _ => return,
+        };
+        // Once one was refused, what is kept stays: the answers of earlier ones say nothing of it.
+        if refused {
+            *left = 0;
+        } else if *left > 0 {
+            *left -= 1;
+            if *left == 0 {
+                sent_gone(self);
+            }
+        }
+    }
+
     /// Closes whatever is about people and channels of a connection that is gone. The next one
     /// gives its client numbers out afresh.
     pub(super) fn drop_people(&mut self) {
         self.selected_members.clear();
         self.poke = None;
+        self.poke_sent = None;
+        self.pokes_unanswered = 0;
         self.moderation = None;
+        self.moderation_sent = None;
+        self.moderations_unanswered = 0;
         self.group_edit = None;
         self.expected_channel = None;
         self.password_error = None;
@@ -613,6 +654,19 @@ impl ServerSession {
             channel: Some(channel),
             ..resume::Server::default()
         });
+    }
+
+    /// Goes to `channel` once connected, in place of where it was going. What else it takes up
+    /// there stays.
+    pub(super) fn go_to_on_connect(&mut self, channel: u64) {
+        match &mut self.resume {
+            Some(back) if back.channel == Some(channel) => {}
+            Some(back) => {
+                back.channel = Some(channel);
+                back.channel_password.clear();
+            }
+            None => self.join_on_connect(channel),
+        }
     }
 
     pub(super) fn clear_client_details(&mut self) {
@@ -776,6 +830,16 @@ impl ServerSession {
         members
             .find(|member| member.is_self)
             .map(|member| member.id)
+    }
+
+    /// Your message while you are away, as the server shows you to everyone.
+    pub(super) fn own_away(&self) -> Option<String> {
+        let mut members = self.state.channels.iter().flat_map(|c| &c.members);
+        members
+            .find(|member| member.is_self)?
+            .away
+            .clone()
+            .map(|away| away.0)
     }
 
     /// The channel you are in and your own id there, once the server has said.

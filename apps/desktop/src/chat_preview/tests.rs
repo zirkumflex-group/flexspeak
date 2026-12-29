@@ -219,6 +219,26 @@ fn a_broken_preview_on_screen_tries_again_by_itself() {
 }
 
 #[test]
+fn a_preview_given_up_on_loads_again_once_you_ask() {
+    let mut previews = Previews::default();
+    let now = Instant::now();
+    let shared = file(0, "notes.txt");
+    let broken = || Err(Failure::Broken("x".into()));
+    assert_eq!(previews.seen(&shared, now).len(), 1);
+    let _ = previews.fetched(&shared.token, broken(), now);
+    assert!(!previews.given_up(&shared.token), "it tries again itself");
+    assert!(previews.again(&shared, now).is_empty());
+    for n in 1..u32::from(ATTEMPTS) {
+        assert_eq!(previews.due(now + RETRY * n).len(), 1);
+        let _ = previews.fetched(&shared.token, broken(), now + RETRY * (n - 1));
+    }
+    assert!(previews.given_up(&shared.token));
+    let later = now + RETRY * 10;
+    assert_eq!(previews.again(&shared, later).len(), 1);
+    assert!(!previews.given_up(&shared.token));
+}
+
+#[test]
 fn previews_leave_claims_for_downloads() {
     let mut previews = Previews::default();
     let now = Instant::now();

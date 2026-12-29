@@ -70,7 +70,8 @@ fn place_ink(t: &Theme, lines: &Lines, entry: &Entry) -> Color {
 }
 
 /// Heads the lines said in one place, where conversations are mixed. Pressing it opens that
-/// conversation: in Tabs its own tab, in One Feed by pointing the message box there.
+/// conversation: in Tabs its own tab, in One Feed by pointing the message box there, or for a
+/// channel you have left by showing it alone.
 fn place_heading(t: &Theme, lines: &Lines, entry: &Entry, reach: Option<Reach>) -> El {
     let ink = place_ink(t, lines, entry);
     let (label, glyph) = match &entry.scope {
@@ -87,6 +88,9 @@ fn place_heading(t: &Theme, lines: &Lines, entry: &Entry, reach: Option<Reach>) 
         entry.scope.clone()
     };
     let help = match &entry.scope {
+        Scope::Channel if !lines.tabs && entry.room == lines.here => {
+            format!("Message {}", channel_label(&entry.place))
+        }
         Scope::Channel | Scope::Past(_) => format!("Open {}", channel_label(&entry.place)),
         Scope::Server if lines.tabs => "Open the server's messages".to_owned(),
         Scope::Server => "Message the whole server".to_owned(),
@@ -103,7 +107,10 @@ fn place_heading(t: &Theme, lines: &Lines, entry: &Entry, reach: Option<Reach>) 
         .h(20.0)
         .gap(5.0)
         .center_y()
+        .radius(4.0)
+        .focusable(true)
         .cursor(rune::Cursor::Pointer)
+        .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
         .on_press(send(Message::Chat(Action::Target(target))))
         .child(icon(glyph, 12.0).color(ink).a11y_hidden())
         .child(
@@ -141,6 +148,11 @@ impl<'a> Places<'a> {
             on: lines.tagged && shown.iter().any(elsewhere),
             under: None,
         }
+    }
+
+    /// Whether the lines stand under places, each with room of its own beside its words.
+    pub(super) fn on(&self) -> bool {
+        self.on
     }
 
     pub(super) fn add(

@@ -205,8 +205,8 @@ impl App {
 
     pub(crate) fn usage_data_not_deleted(&mut self) {
         self.alerts.raise(
-            Source::SettingsSave,
-            "The usage data couldn't be deleted from this computer. Try again.",
+            Source::UsageData,
+            "It couldn't be deleted from this computer. Try again.",
         );
     }
 

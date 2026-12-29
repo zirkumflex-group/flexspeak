@@ -2,7 +2,7 @@
 
 use rune::{El, PointerPress, Transition, Tx, col, el, icon, row, text};
 
-use super::super::dispatch::{dispatch, send};
+use super::super::dispatch::send;
 use super::super::sections::{self, Gap, Line, Look, Shown};
 use super::super::theme::{Theme, motion, radius, size, ty};
 use super::super::{channel_info, icons, members, streams};
@@ -189,7 +189,16 @@ pub(super) fn channel_tree(s: &App, t: &Theme) -> El {
             None => rows = rows.child(row),
         }
     }
+    // One stop for Tab, with the arrow keys from row to row in it: the log and your voice come
+    // right after it. A stream you point at still has Up and Down for its sound first.
     rows.children(section)
+        .focus_group()
+        .focus_group_axis(rune::FocusGroupAxis::Vertical)
+        .focus_group_wrap(false)
+        .focus_group_memory(true)
+        .on_key_preview(|s: &mut App, key: &rune::KeyEvent, tx: &mut Tx| {
+            streams::sound_key(s, key, tx)
+        })
 }
 
 /// Rows of a steady tree. They glide to a new place without swinging past it, as Rune's own
@@ -772,13 +781,7 @@ pub(super) fn channel_presses(
             .hover(t.wash(wash))
             .press(t.wash(wash + 0.04))
             .on_press(send(Message::Join(id)))
-            .on_key(move |s: &mut App, key: &rune::KeyEvent, tx: &mut Tx| {
-                if key.key != rune::Key::Enter {
-                    return false;
-                }
-                dispatch(s, tx, Message::Join(id));
-                true
-            });
+            .press_on_return();
     }
     if s.server().connected && !s.loopback && !s.server().stopping {
         row = row.on_secondary_press(move |s: &mut App, point: PointerPress, _: &mut Tx| {

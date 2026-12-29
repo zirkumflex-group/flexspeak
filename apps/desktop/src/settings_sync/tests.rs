@@ -912,3 +912,40 @@ fn the_status_line_says_how_long_ago_in_words() {
     assert_eq!(ago(Duration::from_secs(3_700)), "1 hour ago");
     assert_eq!(ago(Duration::from_secs(3 * 3_600)), "3 hours ago");
 }
+
+/// Picking Private is its own setting beside `share`: a build that doesn't know it can still read
+/// `share`, and leaves the choice in the account as it is.
+#[test]
+fn a_private_choice_survives_older_builds_and_other_share_changes() {
+    let now = Instant::now();
+    let was = Settings::default();
+    let mut private = was.clone();
+    private.share_private = Some(true);
+    let data = copy(4, &private).data;
+    assert_eq!(data["share_private"], true);
+    let known = ["quality", "access", "audio", "camera", "game"];
+    let share = data["share"].as_object().unwrap();
+    assert!(share.keys().all(|key| known.contains(&key.as_str())));
+    // Nobody picked anything here, so nothing is said of it.
+    assert!(copy(4, &was).data.get("share_private").is_none());
+
+    // Each computer changed another part of sharing.
+    let mut other = was.clone();
+    other.share.audio = false;
+    for (here, there) in [(&private, &other), (&other, &private)] {
+        let both = joined(&was, here, there);
+        assert_eq!((both.share_private, both.share.audio), (Some(true), false));
+    }
+
+    // Picked just before the app closed, it never went out.
+    let mut sync = started(3, now, &private);
+    let effects = fetched(&mut sync, now, Some(copy(3, &was)), &private);
+    let [Effect::Save { data, .. }] = &effects[..] else {
+        panic!("{effects:?}")
+    };
+    assert_eq!(data["share_private"], true);
+    // An account from before it is no difference to ask about.
+    let mut sync = started(0, now, &private);
+    fetched(&mut sync, now, Some(copy(3, &was)), &private);
+    assert!(sync.choice.is_none());
+}

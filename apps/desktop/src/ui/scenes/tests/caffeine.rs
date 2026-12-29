@@ -52,7 +52,7 @@ fn the_pointer_reads_a_level_off_the_caffeine_chart_and_leaving_puts_it_away() {
 fn a_can_tried_on_the_caffeine_chart_can_be_moved_and_taken_away_again() {
     let mut rt = runtime(monster_caffeine, (1400.0, 1500.0));
     settle(&mut rt);
-    let hint = "Click the chart to try a can at that time";
+    let hint = "Click to try a can";
     assert!(says(&rt, hint));
     let cans = rt.state.monster.cans.len();
     let (x, y) = rt.find("monster-caffeine-chart").unwrap();
@@ -174,4 +174,61 @@ fn caffeine_shows_beside_names_until_it_is_turned_off() {
     settle(&mut rt);
     assert!(rt.find("member-caffeine-1").is_none());
     assert!(rt.find("member-caffeine-2").is_none());
+}
+
+/// The options open where they were asked for, not under the chart and out of the window.
+#[test]
+fn the_caffeine_options_open_over_the_chart_in_sight() {
+    let mut rt = runtime(monster_caffeine, (1180.0, 790.0));
+    settle(&mut rt);
+    let toggle = "monster-caffeine-options-toggle";
+    scroll_into_view(&mut rt, "monster-scroll-overview", toggle);
+    click(&mut rt, toggle);
+    let head = rect(&rt, toggle);
+    let options = rect(&rt, "monster-caffeine-options");
+    let chart = rect(&rt, "monster-caffeine-chart");
+    assert!(options[1] >= head[1] + head[3] && options[1] < head[1] + head[3] + 30.0);
+    assert!(options[1] + options[3] <= chart[1]);
+
+    // In the smallest window too, where the sliders can be on its last line.
+    let mut rt = runtime(monster_caffeine, crate::MIN_SIZE);
+    settle(&mut rt);
+    click(&mut rt, toggle);
+    let ([_, top, _, height], _) = rt.presented("monster-caffeine-options").unwrap();
+    assert!(top >= 0.0 && top + height <= crate::MIN_SIZE.1, "{top}");
+}
+
+/// The hint shows in a window of the usual size, and leaves the longest line whole.
+#[test]
+fn the_chart_says_that_a_click_tries_a_can() {
+    let mut rt = runtime(monster_caffeine, (1180.0, 790.0));
+    settle(&mut rt);
+    assert!(says(&rt, "Click to try a can"));
+    let line = |e: &rune::ElementInfo| {
+        let text = e.text.as_deref().unwrap_or_default();
+        text.contains("dangerously low from")
+    };
+    let all = rt.elements();
+    let line = all.iter().find(|e| line(e)).expect("both parts of it");
+    assert!(!line.text_cut, "{:?}", line.text);
+}
+
+/// Without the cans there is no level to head, and the page offers another try.
+#[test]
+fn an_unknown_collection_has_no_caffeine_panel_and_can_be_asked_for_again() {
+    use crate::monster::{Answer, Effect, api};
+    let mut rt = runtime(monster_unreachable, (1180.0, 790.0));
+    settle(&mut rt);
+    assert!(rt.find("monster-caffeine").is_none());
+    click(&mut rt, "monster-try-again");
+    assert!(rt.state.monster.sent.contains(&Effect::Cans));
+    assert!(rt.find("monster-try-again").is_none(), "it is under way");
+    let cans = api::Cans { cans: Vec::new() };
+    deliver(
+        &mut rt,
+        crate::Message::MonsterAnswer(Answer::Cans(Ok(cans))),
+    );
+    settle(&mut rt);
+    assert!(rt.find("monster-notice").is_none());
+    assert!(rt.find("monster-caffeine").is_some());
 }

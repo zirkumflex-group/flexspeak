@@ -427,3 +427,185 @@ fn bringing_somebody_over_is_one_press_unless_you_may_not() {
     settle(&mut rt);
     assert!(rt.find("member-menu-bring").is_none());
 }
+
+/// Puts the focus on somebody's row.
+fn focus(rt: &mut Runtime<App>, id: u16) {
+    let name = rt.state.find_member(id).expect("a person").name.clone();
+    rt.focus_by_role_in("channels", "button", &name);
+    settle(rt);
+}
+
+/// What has the focus, by its key.
+fn focused(rt: &Runtime<App>) -> String {
+    let key = rt.presented_focus_key();
+    key.unwrap_or_default().to_owned()
+}
+
+#[test]
+fn the_keyboard_picks_people_and_opens_their_chat() {
+    let mut rt = runtime(connected, (900.0, 790.0));
+    settle(&mut rt);
+    let picked = |rt: &Runtime<App>| rt.state.server().selected_members.clone();
+    let space = || rune::Key::Text(" ".into());
+    focus(&mut rt, 2);
+    key(&mut rt, space(), false);
+    assert_eq!(picked(&rt), [2].into());
+    key(&mut rt, rune::Key::Down, false);
+    assert_eq!(focused(&rt), "member-3");
+    key(&mut rt, space(), true);
+    assert_eq!(picked(&rt), [2, 3].into(), "Ctrl adds to them");
+    assert_eq!(rt.state.server().chat.target, chat::Scope::Channel);
+    key(&mut rt, rune::Key::Enter, false);
+    let theo = chat::Scope::Private("uid-3".into());
+    assert_eq!(rt.state.server().chat.target, theo);
+    assert!(rt.state.ui.chat_input.focused, "ready to type");
+}
+
+/// Tab goes past the channels and people in one step, the arrow keys through them.
+#[test]
+fn the_channel_tree_is_one_stop_for_tab() {
+    for scene in [connected as fn(&mut App), lyl::lyl] {
+        let mut rt = runtime(scene, (1100.0, 720.0));
+        settle(&mut rt);
+        let in_tree = |rt: &Runtime<App>| {
+            let elements = rt.elements();
+            let one = elements.iter().find(|e| e.focused && !e.exiting);
+            one.is_some_and(|one| one.path.split('/').any(|part| part == "channels"))
+        };
+        // From whatever Tab reaches first, round the window once.
+        let mut stops = Vec::new();
+        for _ in 0..60 {
+            key(&mut rt, rune::Key::Tab, false);
+            stops.push(in_tree(&rt));
+        }
+        let mut visits = stops.split(|inside| !inside).filter(|run| !run.is_empty());
+        assert!(visits.clone().next().is_some(), "Tab reaches it");
+        assert!(visits.all(|run| run.len() == 1), "{stops:?}");
+    }
+    // Up at the first row it stays there, and End brings the last one into view.
+    let row = |rt: &Runtime<App>| {
+        let mut elements = rt.elements().into_iter();
+        elements.find(|e| e.focused && !e.exiting).expect("a row")
+    };
+    let mut rt = runtime(lyl::lyl, (1100.0, 720.0));
+    settle(&mut rt);
+    let you = rt.state.server().own_place().expect("a channel").1;
+    focus(&mut rt, you);
+    key(&mut rt, rune::Key::Home, false);
+    let first = row(&rt).path;
+    key(&mut rt, rune::Key::Up, false);
+    assert_eq!(row(&rt).path, first);
+    key(&mut rt, rune::Key::End, false);
+    settle(&mut rt);
+    let last = row(&rt);
+    assert_ne!(last.path, first);
+    let [_, y, _, tall] = last.rect;
+    let ([_, top, _, height], _) = rt.presented("channel-scroll").expect("the list");
+    assert!(y >= top && y + tall <= top + height, "in view");
+}
+
+#[test]
+fn manage_is_there_only_where_it_holds_more_than_groups() {
+    for scene in [member_menu_self as fn(&mut App), member_menu_restricted] {
+        let mut rt = runtime(scene, (900.0, 790.0));
+        settle(&mut rt);
+        assert!(rt.find("member-menu-manage").is_none());
+        click(&mut rt, "member-menu-groups");
+        assert!(rt.state.server().group_edit.is_some());
+    }
+    // Yourself among those picked, the others can still be kicked.
+    let mut rt = runtime(connected, (900.0, 790.0));
+    rt.state.server_mut().selected_members = [1, 2].into();
+    rt.state.ui.member_menu = Some((2, rune::PointerPress { x: 150.0, y: 240.0 }));
+    rt.state.ui.manage_menu = true;
+    rt.invalidate();
+    settle(&mut rt);
+    click(&mut rt, "member-menu-kick-channel");
+    let draft = rt.state.server().moderation.as_ref().expect("the dialog");
+    assert!(matches!(&draft.people[..], [mara] if mara.id == 2));
+}
+
+/// An older server has no streams, so nothing offers to watch or look for them there.
+#[test]
+fn a_server_without_streams_offers_none() {
+    let shows = |scene: fn(&mut App), change: fn(&mut App), key: &str| {
+        let mut rt = runtime(scene, (900.0, 790.0));
+        change(&mut rt.state);
+        rt.invalidate();
+        settle(&mut rt);
+        rt.find(key).is_some()
+    };
+    let old = |s: &mut App| s.server_mut().state.server_version = "3.13.7".into();
+    assert!(shows(member_menu, |_| {}, "member-menu-always"));
+    assert!(!shows(member_menu, old, "member-menu-always"));
+    let watched = |s: &mut App| {
+        s.server_mut().state.server_version = "3.13.7".into();
+        s.auto_watch.insert("uid-2".into());
+    };
+    assert!(
+        shows(member_menu, watched, "member-menu-always"),
+        "to turn off"
+    );
+    let own = |s: &mut App| {
+        connected(s);
+        let (channel, _) = s.server().own_place().expect("a channel");
+        s.ui.channel_menu = Some((channel, rune::PointerPress { x: 150.0, y: 170.0 }));
+    };
+    assert!(shows(own, |_| {}, "channel-streams"));
+    assert!(!shows(own, old, "channel-streams"));
+}
+
+#[test]
+fn stats_without_an_answer_dont_blame_the_server() {
+    let refused = "The server doesn't show their stats";
+    let failed = "Their stats couldn't be loaded";
+    for (scene, says_it, not) in [
+        (member_stats_refused as fn(&mut App), refused, failed),
+        (member_stats_failed, failed, refused),
+    ] {
+        let mut rt = runtime(scene, (900.0, 790.0));
+        settle(&mut rt);
+        assert!(says(&rt, says_it) && !says(&rt, not));
+    }
+}
+
+#[test]
+fn return_closes_the_groups_dialog() {
+    let open = |s: &mut App| groups(s, &[2]);
+    let mut rt = runtime(open, (900.0, 790.0));
+    settle(&mut rt);
+    key(&mut rt, rune::Key::Enter, false);
+    assert!(rt.state.server().group_edit.is_none());
+}
+
+/// What is under a dialog doesn't take the keys meant for the dialog.
+#[test]
+fn keys_do_nothing_behind_a_dialog() {
+    let full = |rt: &mut Runtime<App>| {
+        key(rt, rune::Key::Text("f".into()), false);
+        rt.state.ui.fullscreen.is_some()
+    };
+    let mut rt = runtime(watching_five_below, (1400.0, 900.0));
+    settle(&mut rt);
+    let _ = (rt.state).update(crate::Message::OpenUserVolume(2));
+    assert!(rt.state.ui.user_volume.is_some());
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(!full(&mut rt));
+    key(&mut rt, rune::Key::Escape, false);
+    assert!(rt.state.ui.user_volume.is_none());
+    assert!(full(&mut rt));
+}
+
+#[test]
+fn a_reply_begun_stays_when_they_leave() {
+    let mut rt = runtime(poked_left, (900.0, 790.0));
+    settle(&mut rt);
+    assert!(!says(&rt, "They have left"), "nothing was begun");
+    let mut rt = runtime(poked_left_writing, (900.0, 790.0));
+    settle(&mut rt);
+    assert!(says(&rt, "They have left"));
+    let mut rt = runtime(poked_reply, (900.0, 790.0));
+    settle(&mut rt);
+    assert!(!says(&rt, "They have left"));
+}

@@ -3,10 +3,11 @@
 use rune::{El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
+use super::super::dispatch::send;
 use super::super::icons;
 use super::super::theme::{Theme, motion, radius, size, ty};
 use super::words::faint;
-use crate::App;
+use crate::{App, Message};
 
 /// A grouped box for one task: flat, with a hairline edge. Shadows belong to things that float
 /// above the window (menus, dialogs), not to content.
@@ -79,17 +80,7 @@ pub fn fold_line(
         .hover(t.wash(0.04))
         .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
         .on_press(toggle)
-        .child(
-            icon(&icons::CHEVRON_RIGHT, 14.0)
-                .color(t.faint)
-                .rotate(if open {
-                    std::f32::consts::FRAC_PI_2
-                } else {
-                    0.0
-                })
-                .motion(motion::QUICK)
-                .a11y_hidden(),
-        )
+        .child(chevron(t, open))
         .child(
             col()
                 .grow(1.0)
@@ -112,6 +103,53 @@ pub fn fold_line(
                 })),
         )
         .children(trailing.map(El::a11y_hidden))
+}
+
+/// The same as a small button, for what a form folds away: no row of its own to fill, and as
+/// quiet as the words beside it.
+pub fn fold_button(
+    t: &Theme,
+    key: &str,
+    words: &str,
+    open: bool,
+    toggle: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(words.to_owned())
+        .expanded(open)
+        .h(size::CONTROL)
+        .px(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(radius::CONTROL)
+        .focusable(true)
+        .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.wash(0.05))
+        .press(t.wash(0.09))
+        .on_press(toggle)
+        .child(chevron(t, open))
+        .child(
+            text(words.to_owned())
+                .font(ty::BODY)
+                .color(t.muted)
+                .a11y_hidden(),
+        )
+}
+
+/// Leads what opens and folds, and turns down while it is open.
+fn chevron(t: &Theme, open: bool) -> El {
+    icon(&icons::CHEVRON_RIGHT, 14.0)
+        .color(t.faint)
+        .rotate(if open {
+            std::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        })
+        .motion(motion::QUICK)
+        .a11y_hidden()
 }
 
 /// [`group`] for a list in a dialog: as tall as its rows while the window has room for them, and
@@ -299,6 +337,32 @@ pub fn tick(t: &Theme, on: Option<bool>, one: bool) -> El {
         .children(inside)
 }
 
+/// A row of a list to tick from, its box or ring first. What follows it is hidden from screen
+/// readers, as `label` says it all.
+pub fn tick_row(t: &Theme, key: String, label: String, on: Option<bool>, one: bool) -> El {
+    row()
+        .key(key)
+        .role(if one { "radio" } else { "checkbox" })
+        .label(label)
+        .checked(on == Some(true))
+        .w_full()
+        .px(size::CARD_PAD)
+        .gap(10.0)
+        .center_y()
+        .child(tick(t, on, one))
+}
+
+/// Has a press anywhere on a row of a list do this. Return is for the dialog's own button.
+pub fn pressed_whole(t: &Theme, row: El, message: Message) -> El {
+    row.focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.wash(0.05))
+        .press(t.wash(0.09))
+        .focus_ring(2.0, -2.0, t.accent.alpha(0.7))
+        .on_press(send(message))
+        .no_press_on_return()
+}
+
 /// A recessed well: charts, readings and code-like details sit in one.
 pub fn well(t: &Theme) -> El {
     col()
@@ -327,9 +391,19 @@ pub fn scroll_page(k: &Kit, key: &str, content: El) -> El {
 
 /// A [`scroll_page`] whose rows come and go by themselves: what you have scrolled to stays where
 /// it is while they do above it. A row brought into view is clear of the faded edge, and of a
-/// heading that stays there. `scrolled` hears of every frame in which somebody scrolls it.
-pub fn scroll_list(k: &Kit, key: &str, content: El, scrolled: fn(&mut App, &Tx)) -> El {
-    let list = page(key, content).scroll_anchor().scroll_margin(30.0);
+/// heading that stays there. While something is `dragged` over it, it scrolls at its edges.
+/// `scrolled` hears of every frame in which somebody scrolls it.
+pub fn scroll_list(
+    k: &Kit,
+    key: &str,
+    content: El,
+    dragged: bool,
+    scrolled: fn(&mut App, &Tx),
+) -> El {
+    let mut list = page(key, content).scroll_anchor().scroll_margin(30.0);
+    if dragged {
+        list = list.scroll_drag_auto_scroll(rune::DragAutoScroll::default().on_pointer_drag(true));
+    }
     k.scroll_bar(
         list.on_scroll_offset_state(move |s: &mut App, at, tx: &mut Tx| {
             use rune::ScrollSource::{Direct, EdgeReturn, Momentum};

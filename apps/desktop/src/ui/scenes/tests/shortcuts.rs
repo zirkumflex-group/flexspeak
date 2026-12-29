@@ -134,7 +134,7 @@ fn long_lists_in_the_whisper_dialogs_scroll_and_leave_the_buttons_in_reach() {
         (
             settings_whisper_import_many,
             "whisper-import-list",
-            "whisper-import-15",
+            "whisper-import-pick-15",
             "whisper-import-confirm",
         ),
     ];
@@ -163,6 +163,21 @@ fn an_import_that_found_nothing_only_asks_for_a_file() {
     assert!(!says(&rt, "Pick the lists"));
     assert!(rt.find("whisper-import-confirm").is_none());
     assert!(rt.find("whisper-import-file").is_some());
+    assert!(says(&rt, "No lists found."));
+    // What couldn't be read may hold some.
+    let mut rt = runtime(settings_whisper_import_unread, LARGE);
+    settle(&mut rt);
+    assert!(!says(&rt, "No lists found."));
+    assert!(says(&rt, "TeamSpeak 3's settings couldn't be read."));
+}
+
+#[test]
+fn a_taken_shortcut_leaves_the_choice_to_press_it_once() {
+    let mut rt = runtime(settings_whisper_edit_taken, LARGE);
+    settle(&mut rt);
+    assert!(says(&rt, "In use by another app"));
+    click(&mut rt, "whisper-toggle");
+    assert!(editor(&rt).list.toggle);
 }
 
 /// A list for a server that isn't saved here, which an import brings.

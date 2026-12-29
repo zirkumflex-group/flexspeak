@@ -1,9 +1,12 @@
 //! Lines as they are kept: on this computer, and come back from the server's shared history.
 
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+
 use chrono::{Local, TimeZone};
 
 use super::text::plain;
-use super::{Chat, Entry, Kind, LIMIT, MERGED, Room, SAME_LINE_SECONDS, Scope};
+use super::{Chat, Entry, Kind, LIMIT, MERGED, Older, Room, SAME_LINE_SECONDS, Scope};
 
 /// Where a channel line stands with the channel history the backend keeps (`chat_share`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -72,6 +75,9 @@ pub struct Loaded {
     /// them. Their lines get their tabs back; any other channel's wait in the history.
     pub tabs: Vec<u64>,
 }
+
+/// Numbers left free below the lines brought back, for the older ones the search brings in.
+const OLDER: u64 = 1 << 20;
 
 impl Chat {
     pub fn has_unsaved(&self) -> bool {
@@ -197,7 +203,7 @@ impl Chat {
             self.next += 1;
             self.entries.push_back(line);
         }
-        while self.entries.len() > LIMIT {
+        while self.entries.len() > LIMIT + self.extra {
             self.entries.pop_front();
         }
         self.version += 1;
@@ -224,6 +230,8 @@ impl Chat {
             .iter()
             .position(|entry| entry.id >= self.visit && !matches!(entry.kept, Kept::Read(_)))
             .unwrap_or(fresh.len());
+        self.next += OLDER;
+        self.lowest = self.next;
         for line in history.lines {
             let tab = match &line.scope {
                 Scope::Channel => Scope::Past(line.room),
@@ -244,27 +252,8 @@ impl Chat {
                     _ => {}
                 }
             }
-            let when = Local
-                .timestamp_opt(line.at, 0)
-                .single()
-                .unwrap_or_else(Local::now);
-            let mention = self.names_me(&line.scope, line.kind, line.own, &line.text);
-            self.entries.push_back(Entry {
-                id: self.next,
-                scope: line.scope,
-                kind: line.kind,
-                own: line.own,
-                from: line.from,
-                who: line.who,
-                place: line.place,
-                room: line.room,
-                text: line.text,
-                time: when.format("%H:%M").to_string(),
-                day: when.date_naive(),
-                at: line.at,
-                mention,
-                kept: Kept::No,
-            });
+            let line = self.stored(line, self.next);
+            self.entries.push_back(line);
             self.next += 1;
         }
         // What was said since connecting keeps its place after the history, still unsaved.
@@ -278,13 +267,128 @@ impl Chat {
                     sent.shown = Some(self.next);
                 }
             }
+            for unread in &mut self.unread {
+                if unread.first == entry.id {
+                    unread.first = self.next;
+                }
+            }
+            if self.fresh == Some(entry.id) {
+                self.fresh = Some(self.next);
+            }
             entry.id = self.next;
             self.next += 1;
             self.entries.push_back(entry);
         }
-        while self.entries.len() > LIMIT {
+        while self.entries.len() > LIMIT + self.extra {
             self.entries.pop_front();
         }
+        self.version += 1;
+    }
+
+    /// A line of the history on disk as one of the chat's, numbered `id`.
+    fn stored(&self, line: Stored, id: u64) -> Entry {
+        let when = Local
+            .timestamp_opt(line.at, 0)
+            .single()
+            .unwrap_or_else(Local::now);
+        let mention = self.names_me(&line.scope, line.kind, line.own, &line.text);
+        Entry {
+            id,
+            scope: line.scope,
+            kind: line.kind,
+            own: line.own,
+            from: line.from,
+            who: line.who,
+            place: line.place,
+            room: line.room,
+            text: line.text,
+            time: when.format("%H:%M").to_string(),
+            day: when.date_naive(),
+            at: line.at,
+            mention,
+            kept: Kept::No,
+        }
+    }
+
+    /// Where the search stands with the lines saved before the ones brought back.
+    pub fn older(&self) -> Older {
+        self.older
+    }
+
+    /// Whether the search still has to read them. True once, until they come or can't be read.
+    pub fn wants_older(&mut self) -> bool {
+        let wants = self.restored && matches!(self.older, Older::Left | Older::Failed);
+        if wants {
+            self.older = Older::Reading;
+        }
+        wants
+    }
+
+    /// Brings in the server's whole history on disk, oldest first, for the search: the lines
+    /// not here yet, placed by when they were said. None if it couldn't be read. Nothing comes
+    /// in where the history was cleared meanwhile.
+    pub fn bring_older(&mut self, lines: Option<Vec<Stored>>) {
+        if self.older != Older::Reading {
+            return;
+        }
+        let Some(lines) = lines else {
+            self.older = Older::Failed;
+            return;
+        };
+        self.older = Older::Here;
+        // Those here are the newest of the same words at the same time, so they are taken off
+        // from the newest back.
+        let hasher = RandomState::new();
+        let mark = |scope: &Scope, room: u64, at: i64, text: &str| {
+            hasher.hash_one((scope, room, at, text))
+        };
+        let mut here: HashMap<u64, u32> = HashMap::new();
+        for entry in &self.entries {
+            let mark = mark(&entry.scope, entry.room, entry.at, &entry.text);
+            *here.entry(mark).or_default() += 1;
+        }
+        // The backend may have brought a line back already, dated by its own clock.
+        let read: Vec<&Entry> = (self.entries.iter())
+            .filter(|entry| matches!(entry.kept, Kept::Read(_)))
+            .collect();
+        let mut missing: Vec<Stored> = Vec::new();
+        for line in lines.into_iter().rev() {
+            let mark = mark(&line.scope, line.room, line.at, &line.text);
+            if let Some(count) = here.get_mut(&mark)
+                && *count > 0
+            {
+                *count -= 1;
+                continue;
+            }
+            let again = line.kind == Kind::Message
+                && read.iter().any(|entry| {
+                    entry.scope == line.scope
+                        && entry.room == line.room
+                        && entry.text == line.text
+                        && (entry.from == line.from || (entry.own && line.own))
+                        && (entry.at - line.at).abs() <= SAME_LINE_SECONDS
+                });
+            if !again && (missing.len() as u64) < self.lowest {
+                missing.push(line);
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        self.extra += missing.len();
+        self.lowest -= missing.len() as u64;
+        let mut older = Vec::new();
+        for (id, line) in (self.lowest..).zip(missing.into_iter().rev()) {
+            older.push(self.stored(line, id));
+        }
+        let mut older = older.into_iter().peekable();
+        for entry in std::mem::take(&mut self.entries) {
+            while let Some(line) = older.next_if(|line| line.at <= entry.at) {
+                self.entries.push_back(line);
+            }
+            self.entries.push_back(entry);
+        }
+        self.entries.extend(older);
         self.version += 1;
     }
 
@@ -315,6 +419,8 @@ impl Chat {
             attached: old.attached,
             parked: old.parked,
             returned: old.returned,
+            written_in: old.written_in,
+            older: Older::Here,
             me: old.me,
             sent: old.sent,
             assumed: old.assumed,

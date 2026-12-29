@@ -167,6 +167,14 @@ impl App {
         self.settings_sync_request(Effect::Fetch)
     }
 
+    /// The same again, after they couldn't be read.
+    pub(crate) fn setup_read_account(&mut self) -> Task {
+        if self.setup.from_account != FromAccount::Failed || !self.setup_starts_from_account() {
+            return Task::none();
+        }
+        self.read_account_settings()
+    }
+
     /// The account's settings came, before setup has saved any here: they are this computer's
     /// from now on. The rest of setup goes on from them.
     pub(crate) fn account_settings_read(&mut self, answer: Answer) {

@@ -96,15 +96,62 @@ fn conversations_come_back_after_a_restart_until_history_is_off_or_cleared() {
     assert_eq!(texts(&app), ["see you tomorrow", "psst"]);
     assert!(app.server().chat.peers.is_empty(), "Mara's tab was closed");
 
-    // Clearing asks twice, then empties the file and the window.
-    let _ = app.update(Message::Chat(chat::Action::ClearHistory));
-    assert_eq!(texts(&app).len(), 2);
+    // Clearing empties the file and the window.
     let _ = app.update(Message::Chat(chat::Action::ClearHistory));
     assert!(texts(&app).is_empty());
     let mut app = restart();
     let (_id, _commands) = connect(&mut app, uid);
     assert!(texts(&app).is_empty());
     assert!(app.alerts.visible().is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn the_search_looks_through_all_that_is_kept_and_not_only_what_came_back() {
+    let (mut app, root) = saved_fixture("chat-older");
+    let settings_file = root.join("settings.json");
+    let connect = |app: &mut App| {
+        let (sender, commands) = mpsc::channel(16);
+        let id = live(app, sender);
+        let up = client::Event::Connected("test".into());
+        let _ = app.update(Message::Backend(id, up));
+        let state = client::Snapshot {
+            server_uid: "c2VydmVyLXVpZA==".into(),
+            ..Default::default()
+        };
+        let _ = app.update(Message::Backend(id, client::Event::State(state)));
+        (id, commands)
+    };
+    let (id, _commands) = connect(&mut app);
+    let mut say = |text: String| {
+        let line = chat_event(chat::Scope::Channel, "Theo", &text, false);
+        let _ = app.update(Message::Backend(id, line));
+    };
+    say("the vault code is 4711".into());
+    for n in 0..260 {
+        say(format!("pull {n}"));
+    }
+    let mut app = App::with_devices(audio::Devices::default(), None);
+    app.load_settings(settings_file);
+    let (_id, _commands) = connect(&mut app);
+    let had = app.server().chat.entries().count();
+    assert!(had < 261, "only the latest come back: {had}");
+    let read = app.update(Message::Chat(chat::Action::Search(true)));
+    let _ = app.update(Message::Chat(chat::Action::Query("vault".into())));
+    assert!(app.server().chat.found().is_empty());
+    assert_eq!(app.server().chat.older(), chat::Older::Reading);
+    let Task::Perform(read) = read else {
+        panic!("the older lines are read off the window's thread");
+    };
+    let _ = app.update(read());
+    let found = app.server().chat.found();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].text, "the vault code is 4711");
+    assert_eq!(app.server().chat.entries().count(), 261, "none twice");
+    // Once is enough.
+    let _ = app.update(Message::Chat(chat::Action::Search(false)));
+    let again = app.update(Message::Chat(chat::Action::Search(true)));
+    assert!(matches!(again, Task::None));
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -123,12 +170,12 @@ fn a_history_that_cant_be_cleared_stays_and_says_so() {
     ));
     let _ = app.update(Message::Chat(chat::Action::Draft("me too".into())));
     let clear = |app: &mut App| {
-        for _ in 0..2 {
-            let _ = app.update(Message::Chat(chat::Action::ClearHistory));
-        }
+        let _ = app.update(Message::ChatClearAsk(true));
+        let _ = app.update(Message::Chat(chat::Action::ClearHistory));
     };
     clear(&mut app);
     assert!(app.ui.chat_clear_failed && app.settings_message.is_none());
+    assert!(app.ui.chat_clear_asked, "the question says so");
     assert_eq!(app.server().chat.entries().count(), 1);
     assert_eq!(
         app.alerts.current().map(|alert| alert.source),
@@ -137,7 +184,7 @@ fn a_history_that_cant_be_cleared_stays_and_says_so() {
     // It is tried again once asked again, and what is being written stays.
     std::fs::remove_dir(&file).unwrap();
     clear(&mut app);
-    assert!(!app.ui.chat_clear_failed);
+    assert!(!app.ui.chat_clear_failed && !app.ui.chat_clear_asked);
     assert_eq!(
         app.settings_message.as_deref(),
         Some("Chat history cleared")

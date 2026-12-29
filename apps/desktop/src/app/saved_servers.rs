@@ -2,8 +2,10 @@
 //! the identities themselves.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use super::chat_panel::linkable;
+use crate::armed::{self, Armed};
 use crate::{
     App, Message, ServerPasswordPrompt, Task, file_words, hub, identities, identity_app,
     onboarding, secret, server_icons, settings, ui,
@@ -41,7 +43,7 @@ pub struct ServerEditor {
     pub reading: bool,
     pub error: Option<String>,
     /// Remove was pressed once; the second press removes the server.
-    pub remove_armed: bool,
+    pub remove_armed: Armed,
     /// Saving also connects: the dialog is Add and Connect.
     pub connect: bool,
 }
@@ -77,6 +79,17 @@ impl ServerEditor {
         if self.nickname == left.nickname {
             self.nickname.clear();
         }
+    }
+
+    /// Whether anything was set by hand, for a new server, that isn't as `saved` has it: following
+    /// an invitation there would lose it. The `usual` identity is the one it opened with.
+    fn differs_from(&self, saved: &settings::Server, usual: &str) -> bool {
+        let typed = |value: &str, saved: &str| !value.trim().is_empty() && value.trim() != saved;
+        typed(&self.name, &saved.name)
+            || (typed(&self.nickname, &saved.nickname) && self.nickname != self.link.nickname)
+            || (self.identity != usual && self.identity != saved.identity)
+            || (self.auto_connect && !saved.auto_connect)
+            || self.picture.is_some()
     }
 }
 
@@ -152,18 +165,48 @@ impl App {
         }
     }
 
-    /// Adds or updates the dialog's server and saves the list. Returns the server to connect to
-    /// when the dialog was Add and Connect.
-    pub(super) fn submit_server(&mut self) -> Option<usize> {
+    /// Adds or updates the dialog's server and saves the list. Connects there when the dialog was
+    /// Add and Connect, also to a server that is in the list already.
+    pub(super) fn submit_server(&mut self) -> Task {
         // An invitation that was typed is taken apart only now, as it is whole.
-        self.server_editor.as_mut()?.take_link();
-        let editor = self.server_editor.clone().filter(|open| !open.reading)?;
+        if let Some(open) = &mut self.server_editor {
+            open.take_link();
+        }
+        let Some(editor) = self.server_editor.clone().filter(|open| !open.reading) else {
+            return Task::none();
+        };
         let normalized = onboarding::normalize_address(&editor.address);
         let address = normalized.clone().unwrap_or_default();
         let same = |server: &settings::Server| onboarding::address_key(&server.address) == address;
         let old = editor.index.and_then(|index| self.servers.get(index));
         // While you are on it, its address and password stay.
         let used = old.filter(|server| self.session_at(&server.address).is_some());
+        let known = self.saved_index(&address).filter(|_| normalized.is_ok());
+        if editor.connect
+            && let Some(index) = known
+        {
+            if editor.differs_from(&self.servers[index], &self.usual_identity()) {
+                if let Some(open) = &mut self.server_editor {
+                    open.error = Some(
+                        "This server is saved already. Change it with its pencil in the list."
+                            .into(),
+                    );
+                }
+                return Task::none();
+            }
+            let session = self.session_at(&self.servers[index].address);
+            if session.is_some_and(|session| session.stopping) {
+                if let Some(open) = &mut self.server_editor {
+                    open.error = Some("Still disconnecting there. Try again in a moment.".into());
+                }
+                return Task::none();
+            }
+            self.server_editor = None;
+            let invited = editor.link.address == address;
+            let channel = editor.link.channel.filter(|_| invited);
+            let channel = channel.map(|channel| channel.id);
+            return self.follow_invitation(index, channel, editor.password, editor.remember);
+        }
         let error = if let Err(error) = normalized {
             Some(error)
         } else if used.is_some_and(|server| !same(server)) {
@@ -184,7 +227,7 @@ impl App {
             if let Some(open) = &mut self.server_editor {
                 open.error = Some(error.into());
             }
-            return None;
+            return Task::none();
         }
         let icon = match &editor.picture {
             None => editor.icon,
@@ -195,7 +238,7 @@ impl App {
                         let why = file_words::why_any(&error);
                         open.error = Some(format!("The picture wasn't saved: {why}."));
                     }
-                    return None;
+                    return Task::none();
                 }
             },
         };
@@ -283,7 +326,10 @@ impl App {
             self.identity_changed_on(index, &identity);
         }
         self.server_editor = None;
-        editor.connect.then_some(index)
+        if editor.connect {
+            return self.update(Message::Connect(index));
+        }
+        Task::none()
     }
 
     /// Removes the dialog's server, unless it is in use.
@@ -294,9 +340,9 @@ impl App {
         if self.server_in_use(index) {
             return;
         }
-        // The first press only asks, as Clear History does.
+        // The first press only asks.
         if let Some(editor) = &mut self.server_editor
-            && !std::mem::replace(&mut editor.remove_armed, true)
+            && !editor.remove_armed.press(Instant::now())
         {
             return;
         }
@@ -690,8 +736,7 @@ impl App {
         if !self.servers_with_identity(&id).is_empty() {
             return;
         }
-        if self.identities.removing.as_ref() != Some(&id) {
-            self.identities.removing = Some(id);
+        if !armed::press_for(&mut self.identities.removing, &id, Instant::now()) {
             return;
         }
         self.identities.removing = None;

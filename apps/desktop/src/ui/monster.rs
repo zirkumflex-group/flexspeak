@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{Local, NaiveDate};
-use rune::{Color, Cursor, Cx, El, KeyEvent, Transition, Tx, col, el, icon, row, text};
+use rune::{Color, Cursor, Cx, El, Transition, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use super::dispatch::dispatch;
@@ -20,7 +20,7 @@ use super::widgets::{
     well,
 };
 use crate::monster::{self, Action, Board, Gate, PasskeyStep, Rarity, Section, flavours};
-use crate::{App, Message, SettingsPage};
+use crate::{App, Message};
 pub(super) use caffeine::this_minute;
 use figures::ByDay;
 use words::local_date;
@@ -111,6 +111,7 @@ impl Page {
         self.plan = None;
         self.lit = None;
         self.viewing = None;
+        self.rarity = None;
     }
 }
 
@@ -132,16 +133,6 @@ fn clear_search(s: &mut App, tx: &mut Tx) -> bool {
     };
     dispatch(s, tx, cleared);
     true
-}
-
-/// Around a search field: Escape empties it before it lets go of the keyboard. The field takes
-/// every key it is offered, so this has to see them first.
-fn search_box(key: &'static str, field: El) -> El {
-    el().key(key)
-        .on_key_preview(|s: &mut App, key: &KeyEvent, tx: &mut Tx| {
-            key.key == rune::Key::Escape && clear_search(s, tx)
-        })
-        .child(field)
 }
 
 /// A press that changes only the page itself.
@@ -247,7 +238,7 @@ fn overview(
     let adding = col()
         .gap(28.0)
         .child(add::panel(s, t, k, beside))
-        .child(caffeine::panel(s, cx, t, k, beside));
+        .children(caffeine::panel(s, cx, t, k, beside));
     let unread = s.monster.unread();
     // Of no cans there is nothing to say. The first one has them there before it is counted, so
     // the card it opened stays where it is as they go up.
@@ -377,7 +368,7 @@ fn needs_account(s: &App, t: &Theme) -> El {
             },
             None,
             Variant::Primary,
-            Some(Message::OpenSettings(SettingsPage::Profile)),
+            Some(Message::OpenSignIn),
         )]))
 }
 
@@ -485,9 +476,11 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
             wrong,
             tries_left,
             resent,
+            spent,
         } => {
             let code = crate::monster::whole_code(&s.ui.monster_login_code.text);
             let next = code.and_then(|code| act(Action::CheckCode(code)));
+            let next = next.filter(|_| !spent);
             let mut form = vec![
                 title(t, "Check Your Email"),
                 muted(
@@ -509,20 +502,29 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 form.push(faint(t, "New code sent. The old one no longer works."));
             }
             form.push(gate_buttons([
-                gate_primary(
+                button(
                     t,
                     "monster-check-code",
-                    ("Continue", "Checking…"),
+                    if busy { "Checking…" } else { "Continue" },
                     None,
-                    busy,
-                    next,
+                    if *spent {
+                        Variant::Secondary
+                    } else {
+                        Variant::Primary
+                    },
+                    next.filter(|_| !busy),
                 ),
                 button(
                     t,
                     "monster-send-again",
                     "Send Again",
                     None,
-                    Variant::Ghost,
+                    // The only thing that helps with one that is used up.
+                    if *spent {
+                        Variant::Primary
+                    } else {
+                        Variant::Ghost
+                    },
                     act(Action::SendAgain).filter(|_| !busy),
                 ),
                 button(
@@ -637,10 +639,7 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                         "Choose a Username"
                     },
                 ),
-                muted(
-                    t,
-                    "Others see this on the leaderboard, never your email address.",
-                ),
+                muted(t, "Others see this name, never your email address."),
                 field(
                     k,
                     &s.ui.monster_name,
@@ -679,7 +678,7 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                 && matches!(&found[..], [identity] if !identity.linked) =>
         {
             vec![
-                title(t, "Link Your TeamSpeak Identity?"),
+                title(t, "Link your TeamSpeak identity?"),
                 muted(t, LINKING),
                 gate_buttons([
                     gate_primary(
@@ -832,7 +831,7 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
                     if tracker.identities_asked {
                         "Linked Identities"
                     } else {
-                        "Link Your TeamSpeak Identities?"
+                        "Link your TeamSpeak identities?"
                     },
                 ),
                 muted(t, LINKING),
@@ -863,8 +862,8 @@ pub(super) fn sign_in(s: &App, t: &Theme, k: &Kit, gate: &Gate, in_setup: bool) 
 }
 
 /// What linking an identity to the account is for.
-const LINKING: &str = "It tells your account who you are on a server. Channel history, sending \
-                       files and sharing what you track work once it's linked.";
+const LINKING: &str = "A linked identity tells your account who you are on a server. Channel \
+                       history, sending files and sharing what you track need one.";
 
 /// Enough of an email address to know it by, for a window others may be watching:
 /// `s•••@e•••.com`.
@@ -939,7 +938,7 @@ pub(super) fn sync_status(s: &App) -> Option<String> {
         Status::Syncing => "Syncing settings…".into(),
         Status::UpToDate(Some(at)) => format!("Settings synced {}", ago(at.elapsed())),
         Status::UpToDate(None) => "Settings synced".into(),
-        Status::Offline => "Settings sync can't reach the server".into(),
+        Status::Offline => "Settings sync can't reach the Flexspeak server".into(),
     })
 }
 

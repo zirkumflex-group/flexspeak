@@ -278,7 +278,7 @@ impl Sound {
             Self::TalkPowerGranted => "You were given talk power",
             Self::TalkPowerRevoked => "Your talk power was taken away",
             Self::WhisperReceived => "Someone is whispering to you",
-            Self::PrivateMessage => "Private message or mention while in the background",
+            Self::PrivateMessage => "Private message or mention you don't see",
             Self::InsufficientPermissions => "The server refused an action",
             Self::ServerGroupAssigned => "You were added to a server group",
             Self::ServerGroupRevoked => "You were removed from a server group",

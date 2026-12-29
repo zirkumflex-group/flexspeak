@@ -30,7 +30,7 @@ use super::file_lists;
 use super::theme::{Theme, motion, radius, shadow, size, ty};
 use super::widgets::divider;
 use crate::App;
-use crate::chat::{Filter, Layout, Scope};
+use crate::chat::{Filter, Layout, Older, Scope};
 
 pub use arrivals::{BUTTON, corner_button, opener, toast};
 use arrivals::{fresh, peek};
@@ -41,7 +41,7 @@ use head::{Head, earlier_button, top};
 pub use layouts::layout_choice;
 pub use lines::badge;
 pub(super) use lines::linked;
-use lines::{LINE_PAD, Lines, carries_on, day_line, line, line_menu};
+use lines::{LINE_PAD, Lines, carries_on, day_line, day_words, line, line_menu, marked};
 use place::{FIELD_LEAST, FRAME, LEAST, NAMED, TEXT_LINE, resizer, stage_size};
 pub use place::{clearance, place};
 use places::{Places, Reach};
@@ -243,6 +243,8 @@ fn panel(
     let finding = s.chat_finding();
     let view = view(s);
     let today = chrono::Local::now().date_naive();
+    let new = chat.new_line(layout).filter(|_| !finding);
+    let found = s.ui.chat_found;
     // Rebuilt only when a line arrives or the view changes, not with every meter reading.
     let lines = rune::memo(
         "chat-history",
@@ -253,8 +255,8 @@ fn panel(
             today,
             t,
             s.previews.version,
-            finding.then_some(&chat.query),
-            chat.earlier,
+            finding.then_some((&chat.query, chat.older())),
+            (chat.earlier, new, found),
             s.live(),
             (&s.contacts, &s.ui.chat_link),
         ),
@@ -271,6 +273,7 @@ fn panel(
                 cards: s.monster_on(),
                 pointed: s.ui.chat_link.as_ref(),
                 found: finding,
+                live: s.live(),
             };
             // A line names the day wherever the day changes, and above the first line when the
             // history starts before today.
@@ -289,18 +292,34 @@ fn panel(
             let mut before = None;
             let mut known = HashMap::new();
             let mut places = Places::of(&style, &shown[skip..]);
-            for entry in &shown[skip..] {
+            for (at, entry) in shown[skip..].iter().enumerate() {
+                // What came since you last read here starts under a line of its own, or under
+                // the day's. With nothing over it there is nothing to tell it from.
+                let news = at > 0 && new == Some(entry.id);
                 if entry.day != day {
                     day = entry.day;
-                    lines.push(day_line(t, day, today));
+                    let words = day_words(day, today);
+                    let words = if news {
+                        format!("{words} · New")
+                    } else {
+                        words
+                    };
+                    lines.push(day_line(t, format!("chat-day-{day}"), words));
                     places.under = None;
+                } else if news {
+                    lines.push(day_line(t, "chat-new".to_owned(), "New".to_owned()));
+                    places.under = None;
+                    before = None;
                 }
                 // What a search found stands on its own, each with its way back.
                 let on = !finding && carries_on(before, entry);
                 before = Some(entry);
                 let reach = Reach::on_line(s, &mut known, entry);
                 let standing = s.contacts.standing(&entry.who);
-                let line = line(t, k, &style, entry, on, standing, reach);
+                let mut line = line(t, k, &style, entry, on, standing, reach);
+                if found == Some(entry.id) {
+                    line = marked(t, line, style.large || places.on() || entry.mention);
+                }
                 places.add(t, &style, entry, reach, line, &mut lines);
             }
             history(
@@ -309,7 +328,11 @@ fn panel(
                 lines,
                 if finding { FOUND } else { &view },
                 match &chat.target {
-                    _ if finding => "No messages match",
+                    _ if finding => match chat.older() {
+                        Older::Reading => "Searching…",
+                        Older::Failed => "No match in the recent messages",
+                        Older::Left | Older::Here => "No messages match",
+                    },
                     _ if head.feed => "No messages yet",
                     Scope::Past(_) => "Nothing was said here",
                     _ => "No messages here yet",

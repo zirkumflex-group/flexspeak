@@ -334,11 +334,13 @@ pub fn best(cans: &[Can]) -> Option<&Can> {
     cans.iter().max_by_key(|can| can.rarity())
 }
 
-/// What the last try at adding a can came to.
+/// What the last try at adding a can came to, or at fetching the collection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
     Added(Rarity),
     Failed(String),
+    /// The collection couldn't be fetched. It is over once that works.
+    NotLoaded(String),
 }
 
 /// A step of signing in to the collection server, shown in the page's place.
@@ -346,12 +348,14 @@ pub enum Notice {
 pub enum Gate {
     Email,
     /// The code sent to `email`. `wrong` after one that didn't match, with how many more tries
-    /// the server allows it; `resent` once a new code was asked for.
+    /// the server allows it; `resent` once a new code was asked for; `spent` while the one typed
+    /// has run out or has no tries left.
     Code {
         email: String,
         wrong: bool,
         tries_left: Option<u32>,
         resent: bool,
+        spent: bool,
     },
     /// The passkey page for `ticket`, for what `step` says. `waiting` while the page is open in
     /// the browser and the app asks the server whether it's done.
@@ -479,6 +483,8 @@ pub struct Tracker {
     pub people_loading: bool,
     /// Why the leaderboard, or hiding from it, failed.
     pub people_problem: Option<String>,
+    /// Why hiding from it failed, for the same switch in Settings.
+    pub hiding_problem: Option<String>,
     /// The board of someone opened from the leaderboard.
     pub visit: Option<Visit>,
     pub ranking: Ranking,
@@ -524,6 +530,10 @@ impl Tracker {
     pub fn open(&mut self, settings: Option<&Path>) {
         self.shown = self.shown.max(PAGE);
         self.section = Section::Overview;
+        // A card added on an earlier visit isn't news any more.
+        if matches!(self.notice, Some(Notice::Added(_))) {
+            self.notice = None;
+        }
         self.read(settings);
     }
 
@@ -655,7 +665,10 @@ impl Tracker {
         let (rarity, flavour) = (can.rarity(), can.flavour_index());
         let first = self.first_of_card(can);
         self.reveals += 1;
-        self.selected = Some(identity.clone());
+        // One seen again gives the cabinet back to the card that was in it.
+        if !again {
+            self.selected = Some(identity.clone());
+        }
         Some(self.reveal.insert(Reveal {
             id: self.reveals,
             identity,
@@ -781,10 +794,11 @@ impl Tracker {
         )
     }
 
-    /// The card shown large.
+    /// The card shown large: the one being opened, or else the one picked.
     pub fn featured(&self) -> Option<&Can> {
-        self.selected
-            .as_deref()
+        let opening = self.reveal.as_ref().map(|reveal| reveal.identity.as_str());
+        opening
+            .or(self.selected.as_deref())
             .and_then(|identity| self.cans.iter().find(|can| can.identity() == identity))
             .or_else(|| self.cans.last())
     }

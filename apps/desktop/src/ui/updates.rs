@@ -8,11 +8,11 @@ use rune_kit::Kit;
 use super::icons;
 use super::monster::words::day;
 use super::theme::{Theme, motion, radius, size, ty};
-use super::widgets::{Variant, button, divider, faint, form_row, pulse};
+use super::widgets::{Variant, button, divider, faint, fold_line, form_row, pulse};
 use crate::changelog::{self, Entry};
 use crate::updater::{Event, Notes, Phase, Progress, Retry};
 use crate::usage::format_bytes;
-use crate::{App, Message};
+use crate::{App, Message, SettingsPage};
 
 fn send(event: Event) -> Option<Message> {
     Some(Message::Updater(event))
@@ -154,24 +154,22 @@ fn notes_toggle(t: &Theme, open: bool) -> El {
         )
 }
 
-/// What Restart says it does, since it asks nothing first.
-fn what_restarting_does(s: &App) -> String {
-    let back = if s.shares_go_on() {
+/// What Restart says it does.
+fn what_restarting_does(s: &App) -> &'static str {
+    if s.shares_go_on() {
         "Reopens Flexspeak, rejoins your servers and shares again what you share now"
     } else {
         "Reopens Flexspeak and rejoins your servers"
-    };
-    // A file on its way doesn't go on afterwards.
-    super::modals::files_on_their_way(s.cut_off(None))
-        .fold(back.to_owned(), |said, files| format!("{said}\n{files}"))
+    }
 }
 
-/// The floating notice, while there's an update to act on and it hasn't been dismissed. It keeps
-/// its size under the pointer: what's new opens with a press, on the far side of the buttons
+/// The floating notice, while there's an update to act on and it hasn't been dismissed. Over
+/// Settings > General, which says and offers the same, it isn't needed. It keeps its size under the pointer: what's new opens with a press, on the far side of the buttons
 /// from the card's fixed edge, so the buttons stay where they are.
 pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
     let u = &s.updater;
-    if s.onboarding.is_some() || !u.notice_visible() {
+    let on_general = s.settings_page == Some(SettingsPage::General);
+    if s.onboarding.is_some() || on_general || !u.notice_visible() {
         return None;
     }
     let release = u.release.as_ref()?;
@@ -276,7 +274,7 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
         Phase::Failed { retry, .. } => Some(button(
             t,
             "retry-update",
-            "Retry",
+            "Try Again",
             None,
             Variant::Secondary,
             send(match retry {
@@ -400,8 +398,8 @@ pub fn status_row(s: &App, t: &Theme) -> El {
         Phase::Failed { retry, .. } => Some(button(
             t,
             "settings-retry",
-            "Retry",
-            Some(&icons::REFRESH),
+            "Try Again",
+            Some(&icons::ROTATE_CW),
             Variant::Secondary,
             send(match retry {
                 Retry::Download => Event::Download,
@@ -466,38 +464,15 @@ fn released(date: &str) -> String {
 
 /// The row that shows or hides every release before the latest.
 fn earlier_toggle(t: &Theme, count: usize, open: bool) -> El {
-    row()
-        .key("changelog-earlier")
-        .role("button")
-        .label("Earlier versions")
-        .expanded(open)
-        .w_full()
-        .h(size::CONTROL + 12.0)
-        .px(size::CARD_PAD)
-        .gap(10.0)
-        .center_y()
-        .focusable(true)
-        .cursor(rune::Cursor::Pointer)
-        .hover(t.wash(0.05))
-        .press(t.wash(0.09))
-        .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
-        .motion(motion::QUICK)
-        .on_press(|s: &mut App| s.ui.changelog_open = !s.ui.changelog_open)
-        .child(
-            text("Earlier versions")
-                .font(ty::BODY)
-                .color(t.text)
-                .grow(1.0)
-                .a11y_hidden(),
-        )
-        .child(faint(t, count.to_string()).a11y_hidden())
-        .child(
-            icon(&icons::CHEVRON_RIGHT, 14.0)
-                .color(t.faint)
-                .rotate(if open { FRAC_PI_2 } else { 0.0 })
-                .motion(motion::QUICK)
-                .a11y_hidden(),
-        )
+    fold_line(
+        t,
+        "changelog-earlier",
+        "Earlier versions".to_owned(),
+        None,
+        Some(faint(t, count.to_string())),
+        open,
+        |s: &mut App| s.ui.changelog_open = !s.ui.changelog_open,
+    )
 }
 
 /// A downloaded update's notes, then the latest release, then a row that opens the rest back

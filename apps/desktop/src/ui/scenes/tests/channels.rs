@@ -380,3 +380,87 @@ fn dragging_someone_targets_the_channel_under_the_cursor() {
     settle(&mut rt);
     assert!(rt.state.ui.drag.is_none());
 }
+
+/// The menu says why you can't join, and offers nothing a server that isn't saved can't keep.
+#[test]
+fn a_channel_you_may_not_join_says_so_in_its_menu() {
+    let mut rt = runtime(channel_menu_denied, (900.0, 790.0));
+    settle(&mut rt);
+    assert!(says(&rt, "You don't have permission to join this channel"));
+    assert!(rt.find("channel-default").is_none());
+    let mut rt = runtime(channel_menu, (900.0, 790.0));
+    settle(&mut rt);
+    assert!(rt.find("channel-default").is_some());
+    let spacer = |s: &mut App| {
+        channel_tree_spacers(s);
+        s.ui.channel_menu = Some((101, rune::PointerPress { x: 150.0, y: 170.0 }));
+    };
+    let mut rt = runtime(spacer, (900.0, 790.0));
+    settle(&mut rt);
+    assert!(says(&rt, "You can't join this one yourself"));
+}
+
+/// Somebody the server doesn't let you move isn't picked up, and the pointer says so.
+#[test]
+fn dragging_someone_you_may_not_move_shows_it() {
+    let mut rt = runtime(connected, (900.0, 790.0));
+    let members = (rt.state.server_mut().state.channels.iter_mut()).flat_map(|c| &mut c.members);
+    for member in members.filter(|member| member.id == 2) {
+        member.can_move = Some(false);
+    }
+    rt.invalidate();
+    settle(&mut rt);
+    let (x, y) = rt.find("member-2").expect("Mara");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y + 30.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.ui.drag.is_none());
+    assert_eq!(rt.cursor(), rune::Cursor::NotAllowed);
+    rt.pointer_up(x, y + 30.0);
+    settle(&mut rt);
+    assert_ne!(rt.cursor(), rune::Cursor::NotAllowed);
+}
+
+/// Held at the edge of a long list, somebody you drag reaches the channels beyond it.
+#[test]
+fn dragging_someone_to_the_edge_scrolls_the_list() {
+    let mut rt = runtime(lyl::lyl, (1100.0, 720.0));
+    let server = rt.state.server_mut();
+    for member in (server.state.channels.iter_mut()).flat_map(|c| &mut c.members) {
+        member.can_move = None;
+    }
+    let people: Vec<u16> = (server.state.channels.iter())
+        .flat_map(|channel| channel.members.iter().map(|member| member.id))
+        .collect();
+    rt.invalidate();
+    settle(&mut rt);
+    let at = |rt: &Runtime<App>| rt.scroll_offset_f64("channel-scroll").expect("the list").1;
+    let ([left, top, wide, tall], _) = rt.presented("channel-scroll").expect("the list");
+    let (x, y) = (people.iter())
+        .filter_map(|id| rt.find(&format!("member-{id}")))
+        .find(|(_, y)| *y > top + 60.0 && *y < top + tall - 60.0)
+        .expect("somebody in view");
+    let before = at(&rt);
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(x, y);
+    let (x, edge) = (left + wide / 2.0, top + tall - 4.0);
+    rt.pointer_move(x, (y + edge) / 2.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(x, edge);
+    rt.frame(1.0 / 60.0);
+    let first = rt.state.ui.drag.as_ref().expect("dragging").target;
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!((at(&rt) - before).abs() > 60.0, "{before} {}", at(&rt));
+    let now = rt.state.ui.drag.as_ref().expect("dragging").target;
+    assert_ne!(first, now, "another channel is under the pointer");
+    rt.pointer_move(900.0, 400.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(900.0, 400.0);
+    settle(&mut rt);
+    assert!(rt.state.ui.drag.is_none());
+}

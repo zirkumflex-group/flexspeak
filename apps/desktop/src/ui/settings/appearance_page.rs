@@ -1,8 +1,9 @@
 //! Settings > Appearance: how large everything is, light or dark, and the colour themes.
 
-use rune::{Color, El, col, el, icon, row, text};
+use rune::{Color, El, col, el, row, text};
 use rune_kit::Kit;
 
+use super::super::chosen_theme;
 use super::super::dispatch::send;
 use super::super::icons;
 use super::super::style::interface_zoom;
@@ -26,7 +27,7 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
         ColorScheme::ALL.len(),
         ColorScheme::ALL
             .into_iter()
-            .map(|scheme| scheme_card(t, current, scheme))
+            .map(|scheme| scheme_card(s, t, scheme))
             .collect(),
     )
     .role("radiogroup")
@@ -337,8 +338,7 @@ fn extra_card(s: &App, t: &Theme, theme: &crate::themes::Extra) -> El {
         )
 }
 
-/// Pressing a swatch uses that theme for its mode. On a fixed scheme it also switches to that
-/// mode, so the choice shows at once; System keeps following the computer.
+/// A swatch of one of More Themes' palettes.
 fn extra_orb(
     current: &Appearance,
     t: &Theme,
@@ -346,60 +346,86 @@ fn extra_orb(
     colors: &crate::themes::Colors,
     dark: bool,
 ) -> El {
-    const SIZE: f32 = 30.0;
-    let palette = Theme::extra(colors, dark);
-    let selected = current.extra_theme(dark) == Some(theme.id.as_str());
-    let mode = if dark { "dark" } else { "light" };
-    let help = format!("Use {} in {mode} mode", theme.label);
     let mut next = current.clone();
     if dark {
         next.dark_theme_id = Some(theme.id.clone());
     } else {
         next.light_theme_id = Some(theme.id.clone());
     }
-    if next.scheme != ColorScheme::System {
-        next.scheme = if dark {
-            ColorScheme::Dark
-        } else {
-            ColorScheme::Light
-        };
-    }
-    let mut orb = el()
-        .key(format!("{}-{mode}", theme.id))
-        .role("radio")
-        .label(help.clone())
-        .help(help)
-        .checked(selected)
-        .size(SIZE, SIZE)
-        .radius(SIZE / 2.0)
-        .fill(palette.surface)
-        .radial_gradient(
-            [0.62, 0.32],
-            SIZE * 0.78,
-            [
-                (0.0, palette.accent),
-                (0.45, palette.accent.alpha(0.55)),
-                (1.0, palette.accent.alpha(0.0)),
-            ],
-        )
-        .border(1.0, palette.hairline)
-        .focusable(true)
-        .cursor(rune::Cursor::Pointer)
-        .hover(t.wash(0.08))
-        .press(t.wash(0.14))
-        .focus_ring(2.0, 3.0, t.accent.alpha(0.7))
-        .motion(motion::QUICK)
-        .on_press(send(Message::Appearance(next)));
-    if selected {
-        orb = orb.outline(2.0, 3.0, t.accent);
-    }
-    orb
+    let orb = Orb {
+        side: 30.0,
+        id: &theme.id,
+        name: &theme.label,
+        palette: Theme::extra(colors, dark),
+        selected: current.extra_theme(dark) == Some(theme.id.as_str()),
+        dark,
+    };
+    orb.render(t, next)
 }
 
-fn scheme_card(t: &Theme, current: &Appearance, scheme: ColorScheme) -> El {
+/// A swatch of a theme's light or dark palette.
+struct Orb<'a> {
+    side: f32,
+    id: &'a str,
+    name: &'a str,
+    palette: Theme,
+    selected: bool,
+    dark: bool,
+}
+
+impl Orb<'_> {
+    /// Pressing it uses `next`, which has that theme for its mode. On a fixed scheme it also
+    /// switches to that mode, so the choice shows at once; System keeps following the computer.
+    fn render(self, t: &Theme, mut next: Appearance) -> El {
+        let (side, p) = (self.side, &self.palette);
+        let mode = if self.dark { "dark" } else { "light" };
+        let help = format!("Use {} in {mode} mode", self.name);
+        if next.scheme != ColorScheme::System {
+            next.scheme = if self.dark {
+                ColorScheme::Dark
+            } else {
+                ColorScheme::Light
+            };
+        }
+        let orb = el()
+            .key(format!("{}-{mode}", self.id))
+            .role("radio")
+            .label(help.clone())
+            .help(help)
+            .checked(self.selected)
+            .size(side, side)
+            .radius(side / 2.0)
+            .fill(p.surface)
+            .radial_gradient(
+                [0.62, 0.32],
+                side * 0.78,
+                [
+                    (0.0, p.accent),
+                    (0.45, p.accent.alpha(0.55)),
+                    (1.0, p.accent.alpha(0.0)),
+                ],
+            )
+            .border(1.0, p.hairline)
+            .focusable(true)
+            .cursor(rune::Cursor::Pointer)
+            .hover(t.wash(0.08))
+            .press(t.wash(0.14))
+            .focus_ring(2.0, 3.0, t.accent.alpha(0.7))
+            .motion(motion::QUICK)
+            .on_press(send(Message::Appearance(next)));
+        if self.selected {
+            orb.outline(2.0, 3.0, t.accent)
+        } else {
+            orb
+        }
+    }
+}
+
+fn scheme_card(s: &App, t: &Theme, scheme: ColorScheme) -> El {
+    let current = &s.appearance;
     let selected = current.scheme == scheme;
-    let light = Theme::new(current.light_theme, false);
-    let dark = Theme::new(current.dark_theme, true);
+    let light = chosen_theme(s, false);
+    let dark = chosen_theme(s, true);
     let preview = match scheme {
         ColorScheme::Light => mini_window(&light),
         ColorScheme::Dark => mini_window(&dark),
@@ -533,13 +559,8 @@ fn theme_card(t: &Theme, current: &Appearance, name: ThemeName) -> El {
         .child(text(name.title()).font(ty::BODY).color(t.text))
 }
 
-/// A swatch of `name`'s light or dark palette. Pressing it uses that theme for that mode.
+/// A swatch of `name`'s light or dark palette.
 fn orb(t: &Theme, current: &Appearance, name: ThemeName, dark: bool) -> El {
-    const SIZE: f32 = 36.0;
-    let p = Theme::new(name, dark);
-    let selected = current.extra_theme(dark).is_none() && current.theme(dark) == name;
-    let mode = if dark { "dark" } else { "light" };
-    let help = format!("Use {} in {mode} mode", name.title());
     let next = if dark {
         Appearance {
             dark_theme: name,
@@ -553,50 +574,15 @@ fn orb(t: &Theme, current: &Appearance, name: ThemeName, dark: bool) -> El {
             ..current.clone()
         }
     };
-    let mut e = el()
-        .key(format!("{}-{mode}", name.title()))
-        .role("radio")
-        .label(help.clone())
-        .help(help)
-        .checked(selected)
-        .size(SIZE, SIZE)
-        .radius(SIZE / 2.0)
-        .fill(p.surface)
-        .radial_gradient(
-            [0.62, 0.32],
-            SIZE * 0.78,
-            [
-                (0.0, p.accent),
-                (0.45, p.accent.alpha(0.55)),
-                (1.0, p.accent.alpha(0.0)),
-            ],
-        )
-        .border(1.0, p.hairline)
-        .focusable(true)
-        .cursor(rune::Cursor::Pointer)
-        .hover(t.wash(0.08))
-        .press(t.wash(0.14))
-        .focus_ring(2.0, 3.0, t.accent.alpha(0.7))
-        .motion(motion::QUICK)
-        .on_press(send(Message::Appearance(next)));
-    if selected {
-        e = e.outline(2.0, 3.0, t.accent).child(
-            el().key("badge")
-                .absolute(SIZE - 12.0, SIZE - 12.0)
-                .size(16.0, 16.0)
-                .radius(8.0)
-                .center()
-                .fill(t.surface)
-                .border(1.0, t.hairline)
-                .child(
-                    icon(if dark { &icons::MOON } else { &icons::SUN }, 10.0)
-                        .color(t.text)
-                        .a11y_hidden(),
-                )
-                .a11y_hidden(),
-        );
-    }
-    e
+    let orb = Orb {
+        side: 36.0,
+        id: name.title(),
+        name: name.title(),
+        palette: Theme::new(name, dark),
+        selected: current.extra_theme(dark).is_none() && current.theme(dark) == name,
+        dark,
+    };
+    orb.render(t, next)
 }
 
 /// Cards in as many equal columns as `width` holds at `least` points each, but no more than

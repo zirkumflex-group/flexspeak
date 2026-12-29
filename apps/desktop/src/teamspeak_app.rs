@@ -10,7 +10,7 @@ use crate::audio::DeviceChoice;
 use crate::onboarding::address_key;
 use crate::transmission::{self, Mode};
 use crate::ts6_import::{self, Bookmark, Device, Imported, Program, Talk};
-use crate::{App, Message, Task, audio_processing, identities, settings, ui};
+use crate::{App, Message, Tab, Task, audio_processing, identities, settings, ui};
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -19,7 +19,8 @@ pub enum Msg {
     TookOver(Imported, Vec<Program>),
     /// Setup: leaves the bookmark with this address out of the servers it adds.
     LeaveOut(String),
-    /// Reads the bookmarks, to pick from: in Settings, or in place of adding one by hand.
+    /// Reads the bookmarks, to pick from: in Settings, on a start page without a server, or in
+    /// place of adding one by hand.
     Import,
     Found(Imported, Vec<Program>),
     Pick(usize, bool),
@@ -179,7 +180,9 @@ impl App {
             }
             Msg::Found(found, unread) => {
                 // Settings or the dialog closed meanwhile: nobody waits for it any more.
-                let waiting = self.settings_page.is_some() || self.adding_server();
+                let waiting = self.settings_page.is_some()
+                    || self.adding_server()
+                    || self.asks_for_first_server();
                 if std::mem::take(&mut self.teamspeak.reading) && waiting {
                     self.bookmarks_found(found, unread);
                 }
@@ -305,6 +308,11 @@ impl App {
     fn adding_server(&self) -> bool {
         let editor = self.server_editor.as_ref();
         editor.is_some_and(|editor| editor.index.is_none())
+    }
+
+    /// Whether the start page is up with no server on it, where it offers this import itself.
+    fn asks_for_first_server(&self) -> bool {
+        self.onboarding.is_none() && self.tab == Tab::Home && self.servers.is_empty()
     }
 
     /// Offers the bookmarks that aren't saved here yet, or says why there are none.

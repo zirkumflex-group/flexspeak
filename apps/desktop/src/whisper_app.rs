@@ -10,9 +10,12 @@ mod talking;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::extras::Extra;
+use crate::teamspeak_app::unread_problem;
 use crate::ts3_import::Found;
+use crate::ts6_import::Program;
 use crate::whisper::{self, Entry, GroupKind, Key, List, Scope, Target, Whom};
 use crate::{App, Task, client, file_words, hub, settings, shortcuts};
 
@@ -104,8 +107,8 @@ pub enum Msg {
     /// The same for a channel.
     ToChannel(u64),
     ImportOpen,
-    /// The lists in TeamSpeak's settings.
-    ImportFound(Vec<Found>),
+    /// The lists in TeamSpeak's settings, and the programs whose settings couldn't be read.
+    ImportFound(Vec<Found>, Vec<Program>),
     ImportChoose,
     ImportFiles(Vec<PathBuf>),
     ImportPick(usize, bool),
@@ -502,8 +505,7 @@ impl App {
                 let Some(editor) = &mut self.whisper_editor else {
                     return Task::none();
                 };
-                if !editor.remove_armed {
-                    editor.remove_armed = true;
+                if !editor.remove_armed.press(Instant::now()) {
                     return Task::none();
                 }
                 if let Some(index) = editor.index {
@@ -571,12 +573,14 @@ impl App {
             }
             Msg::ImportOpen => {
                 if !std::mem::replace(&mut self.whisper_reading, true) {
+                    self.whisper_note = None;
                     return Task::Perform(Box::new(|| {
-                        crate::Message::Whisper(Msg::ImportFound(teamspeak_lists()))
+                        let (found, unread) = teamspeak_lists();
+                        crate::Message::Whisper(Msg::ImportFound(found, unread))
                     }));
                 }
             }
-            Msg::ImportFound(found) => {
+            Msg::ImportFound(found, unread) => {
                 self.whisper_reading = false;
                 // You went elsewhere meanwhile.
                 let waiting = self.settings_page == Some(crate::SettingsPage::Whisper);
@@ -585,8 +589,10 @@ impl App {
                 }
                 let import = self.whisper_import.get_or_insert_with(Import::default);
                 import.add(found);
-                // With nothing found here, a file it exported is all there is to choose.
-                if import.found.is_empty() {
+                import.error = unread_problem(&unread);
+                // With nothing found here, a file it exported is all there is to choose. Lists
+                // that couldn't be read may still be there, which the dialog says.
+                if import.found.is_empty() && import.error.is_none() {
                     return Task::ChooseWhisperLists;
                 }
             }
@@ -615,7 +621,7 @@ impl App {
                     return Task::none();
                 };
                 let mut next = self.whisper.clone();
-                let mut added = 0;
+                let (mut added, mut replaced) = (0, 0);
                 for candidate in import
                     .found
                     .into_iter()
@@ -629,14 +635,19 @@ impl App {
                         list.key = String::new();
                     }
                     match next.lists.iter().position(|saved| saved.id == list.id) {
-                        Some(at) => next.lists[at] = list,
-                        None => next.lists.push(list),
+                        Some(at) => {
+                            next.lists[at] = list;
+                            replaced += 1;
+                        }
+                        None => {
+                            next.lists.push(list);
+                            added += 1;
+                        }
                     }
-                    added += 1;
                 }
-                tracing::info!(target: "flexspeak::whisper", lists = added, "imported");
-                if added > 0 {
-                    self.save_whisper(next);
+                tracing::info!(target: "flexspeak::whisper", lists = added + replaced, "imported");
+                if added + replaced > 0 && self.save_whisper(next) {
+                    self.whisper_note = Some(came_over(added, replaced));
                 }
             }
             Msg::ImportCancel => self.whisper_import = None,
@@ -671,6 +682,19 @@ impl App {
             trouble: None,
             held: false,
         });
+    }
+}
+
+/// "2 whisper lists added, 1 replaced.", leaving out what there is none of.
+fn came_over(added: usize, replaced: usize) -> String {
+    let lists = |count: usize| match count {
+        1 => "1 whisper list".to_owned(),
+        n => format!("{n} whisper lists"),
+    };
+    match (added, replaced) {
+        (added, 0) => format!("{} added.", lists(added)),
+        (0, replaced) => format!("{} replaced.", lists(replaced)),
+        (added, replaced) => format!("{} added, {replaced} replaced.", lists(added)),
     }
 }
 

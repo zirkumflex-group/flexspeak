@@ -263,6 +263,14 @@ fn log_search(s: &App, t: &Theme, k: &Kit) -> El {
             let value = s.ui.log_search.text.clone();
             dispatch(s, tx, Message::LogQuery(value));
         })
+        // Otherwise the first Escape would only take the keyboard from the field.
+        .on_key(|s: &mut App, key: &rune::KeyEvent, tx: &mut Tx| {
+            let leave = key.key == rune::Key::Escape;
+            if leave {
+                dispatch(s, tx, Message::LogSearch(false));
+            }
+            leave
+        })
         // The X clears what's typed first; with nothing typed it closes the search. Beside a
         // person's name there is no room for it until something is typed.
         .trailing(if log.query().is_empty() && log.person().is_some() {

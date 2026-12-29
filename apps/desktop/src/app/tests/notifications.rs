@@ -6,6 +6,7 @@ use super::*;
 fn a_line_for_you_on_another_server_sounds_and_waits_on_its_tile() {
     let (mut app, (first, _a), (second, _b)) = two_servers();
     app.window_focused = true;
+    app.chat_options.hidden = false;
     let chat = &mut app.server_mut().chat;
     let line = chat.add(
         chat::Scope::Channel,

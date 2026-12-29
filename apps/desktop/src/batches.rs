@@ -258,7 +258,18 @@ impl Batches {
         done.then(|| self.open.remove(index).outcome(wait))
     }
 
-    /// The connection is gone, and with it every answer still on its way.
+    /// The connection is gone, and with it every answer still on its way: how the last thing
+    /// asked for went, as far as anybody can say.
+    pub fn lost(&mut self) -> Option<Outcome> {
+        let mut last = self.open.pop()?;
+        self.clear();
+        for (_, person) in std::mem::take(&mut last.waiting) {
+            last.fail(person, client::NO_ANSWER);
+        }
+        Some(last.outcome(0))
+    }
+
+    /// Lets go of whatever is still being answered.
     pub fn clear(&mut self) {
         self.open.clear();
     }
@@ -463,5 +474,21 @@ mod tests {
             named(&["Theo", "Mara", "Jan", "Pia"]),
             "Theo, Mara and 2 more"
         );
+    }
+
+    #[test]
+    fn a_drop_says_once_what_was_still_unanswered() {
+        let mut batches = Batches::new(1);
+        assert_eq!(batches.lost(), None);
+        sent(&mut batches, Asked::Move, &["Theo"]);
+        let asked = sent(&mut batches, Asked::Poke, &["Mara", "Jan"]);
+        assert_eq!(batches.answered(asked[1], &Ok(()), 0), None);
+        let lost = batches.lost().unwrap();
+        assert_eq!(lost.source, Source::Poke);
+        assert_eq!(
+            lost.problem.as_deref(),
+            Some("Mara couldn't be poked: the server didn't answer.")
+        );
+        assert_eq!(batches.lost(), None);
     }
 }

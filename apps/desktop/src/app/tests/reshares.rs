@@ -436,3 +436,49 @@ fn a_share_without_its_output_after_an_update_goes_on_silent_and_says_so() {
     let told = back.notice(Source::StreamAudio).unwrap();
     assert!(told.contains("without sound"));
 }
+
+#[test]
+fn while_a_lost_connection_is_made_again_stop_calls_the_share_off() {
+    let mut back = dropped_while_sharing(true);
+    assert_eq!(back.session().live_again(), Some(LiveAgain::Connected));
+    // Put somewhere else, it waits for you, which it says and can be called off as well.
+    back.session().connected = true;
+    back.enter(1);
+    let elsewhere = back.session().live_again();
+    assert!(matches!(elsewhere, Some(LiveAgain::Channel(_))));
+
+    let _ = back.app.update(Message::StayOffAir(back.id));
+    assert!(back.session().live_again().is_none() && !back.waits());
+    back.session().connected = true;
+    back.enter(4);
+    assert!(!back.looks(NOW) && back.told().is_none());
+
+    // With the setting off nothing comes back.
+    let mut unwanted = dropped_while_sharing(false);
+    assert!(unwanted.session().live_again().is_none());
+}
+
+#[test]
+fn a_window_waited_for_after_a_drop_can_be_called_off_even_with_its_notice_closed() {
+    for by_the_notice in [true, false] {
+        let mut back = dropped_while_sharing(true);
+        back.session().connected = true;
+        back.enter(4);
+        assert!(back.looks(NOW));
+        let screen = back.screen.clone();
+        back.find(&[&screen]);
+        assert_eq!(back.started().len(), 1, "the screen is there");
+        assert_eq!(back.session().live_again(), Some(LiveAgain::Window));
+        assert!(back.told().unwrap().contains("minimized"));
+        if by_the_notice {
+            let notice = back.app.alerts.current().unwrap().id;
+            let _ = back.app.update(Message::DismissAlert(notice));
+        } else {
+            let _ = back.app.update(Message::StayOffAir(back.id));
+        }
+        assert!(back.session().live_again().is_none() && !back.waits());
+        assert!(back.told().is_none());
+        back.app.window_state = |_| streaming::WindowState::Shown;
+        assert!(!back.looks(RESHARE_LOOK) && back.started().is_empty());
+    }
+}

@@ -134,12 +134,14 @@ fn hiding_takes_you_off_the_leaderboard() {
     let mut rt = runtime(monster_leaderboard, (1100.0, 1200.0));
     settle(&mut rt);
     assert!(rt.find("monster-person-1").is_some());
-    click(&mut rt, "monster-hide-me");
+    // By the name the same switch has in Settings.
+    assert!(says(&rt, "Share what you track"));
+    click(&mut rt, "monster-share");
     settle(&mut rt);
     assert_eq!(rt.state.monster.sent, [Effect::Hide(true)]);
     assert!(rt.find("monster-person-1").is_none(), "at once");
-    assert!(rt.find("monster-show-me").is_some());
-    click(&mut rt, "monster-show-me");
+    assert!(says(&rt, "You're hidden."));
+    click(&mut rt, "monster-share");
     settle(&mut rt);
     assert_eq!(rt.state.monster.sent.last(), Some(&Effect::Hide(false)));
     assert!(rt.find("monster-person-1").is_some());
@@ -171,4 +173,23 @@ fn someone_elses_flavours_light_their_days_but_lead_nowhere() {
         let yours = ["You're on it", "Your first", "Add one"];
         assert!(!yours.iter().any(|with| line.contains(with)), "{line}");
     }
+}
+
+/// Nothing is known of who is on it then.
+#[test]
+fn a_leaderboard_that_failed_to_load_only_says_that() {
+    let mut rt = runtime(monster_leaderboard_failed, (1100.0, 900.0));
+    settle(&mut rt);
+    assert!(says(&rt, "Can't reach the Flexspeak server."));
+    assert!(!says(&rt, "Nobody shows on the leaderboard yet."));
+}
+
+/// A rarity picked in your own collection says nothing about somebody else's.
+#[test]
+fn another_persons_collection_opens_unfiltered() {
+    let mut rt = runtime(monster_leaderboard, (1100.0, 1200.0));
+    rt.state.ui.monster.rarity = Some(crate::monster::Rarity::Legendary);
+    settle(&mut rt);
+    click(&mut rt, "monster-person-3");
+    assert_eq!(rt.state.ui.monster.rarity, None);
 }

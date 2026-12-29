@@ -230,7 +230,7 @@ On first sign-in the app uploads the local collection once, and tries again as l
 
 The server learns: an email address, a display name, passkey public keys, linked TeamSpeak identity keys, and which flavour was drunk when. That is a record of what someone drinks and when, tied to an identity other TeamSpeak users can see.
 
-- **Assumed:** a new account shows on the leaderboard, and Hide Me takes it off at once. A hidden person's place, board and cards can't be fetched by anyone else. Showing by TeamSpeak identity is a separate opt-in.
+- **Assumed:** a new account shows on the leaderboard, and switching off Share what you track takes it off at once. A hidden person's place, board and cards can't be fetched by anyone else. Showing by TeamSpeak identity is a separate opt-in.
 - A board shows what someone drinks and when (the heatmap), so the leaderboard page says plainly that others can open it.
 - The email address is used for sign-in codes only.
 - An export and a delete-everything call from day one.
@@ -277,7 +277,7 @@ A third tab on the page, beside Overview and Flavours. Its screens exist as prev
 - Ties share a place. The top three show in gold, silver and bronze.
 - **Clicking a person opens their board:** the same stats, heatmap, flavour mix and card collection as your own Overview, read-only. Their cards can't be featured, replayed or removed. Back returns to the leaderboard.
 - Your own row is marked You and opens your Overview.
-- **Hide Me** takes you off the leaderboard and stops others opening your board; Show Me puts you back.
+- **Share what you track** off takes you off the leaderboard and stops others opening your board; on puts you back.
 - The server answers the leaderboard from stored totals, recomputed when a can is added or removed, so it doesn't scan every can on each request.
 
 ## Not in this plan

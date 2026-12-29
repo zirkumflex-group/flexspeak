@@ -3,24 +3,27 @@
 use super::*;
 
 #[test]
-fn clearing_the_chat_history_takes_two_presses() {
+fn clearing_the_chat_history_asks_in_a_dialog() {
     let mut rt = runtime(settings_chat, (1180.0, 790.0));
     let root = temp_settings(&mut rt, "chat-clear");
     settle(&mut rt);
     scroll_into_view(&mut rt, "settings-body-Chat", "chat-history-clear");
     click(&mut rt, "chat-history-clear");
-    assert!(rt.state.ui.chat_clear_armed, "the first press only asks");
-    assert!(rt.state.settings_message.is_none());
+    assert!(rt.state.ui.chat_clear_asked && rt.state.settings_message.is_none());
+    // Return leaves things as they are.
+    key(&mut rt, rune::Key::Enter, false);
+    assert!(!rt.state.ui.chat_clear_asked && rt.state.settings_message.is_none());
     click(&mut rt, "chat-history-clear");
-    assert!(!rt.state.ui.chat_clear_armed);
+    click(&mut rt, "chat-clear-prompt-confirm");
+    assert!(!rt.state.ui.chat_clear_asked);
     assert_eq!(
         rt.state.settings_message.as_deref(),
         Some("Chat history cleared")
     );
-    // Leaving Settings between the two presses forgets the first.
+    // Leaving Settings puts the question away.
     click(&mut rt, "chat-history-clear");
     rt.state.close_settings();
-    assert!(!rt.state.ui.chat_clear_armed);
+    assert!(!rt.state.ui.chat_clear_asked);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -215,7 +218,7 @@ fn files_in_the_box_go_with_send_and_not_before() {
     let [file] = rt.state.server().files.files() else {
         panic!("the file is on its way");
     };
-    assert!(file.name.starts_with("Pasted image "), "{}", file.name);
+    assert!(file.name.starts_with("Image "), "{}", file.name);
     assert!(rt.find("chat-attached").is_none());
 
     let mut rt = runtime(chat_attached_one, (1400.0, 900.0));

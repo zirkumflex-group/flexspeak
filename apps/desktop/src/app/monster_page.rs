@@ -18,7 +18,10 @@ use crate::{
 impl App {
     pub(super) fn monster_action(&mut self, action: monster::Action) -> Task {
         self.ui.monster.leave();
-        let entering = matches!(action, monster::Action::SendCode(_));
+        let entering = matches!(
+            action,
+            monster::Action::SendCode(_) | monster::Action::SendAgain
+        );
         let renaming = matches!(action, monster::Action::Rename);
         let effects = self.monster.act(action);
         if entering && !effects.is_empty() {
@@ -464,11 +467,12 @@ impl App {
         session
             .unboxed
             .insert(client, monster::Lit::new(card.clone()));
-        if !own && !deafened && self.active == Some(id) {
+        let volume = f32::from(self.playback_volume.percent()) * self.sounds.gain();
+        if !own && !deafened && self.active == Some(id) && self.sound_cues && volume > 0.0 {
             self.unbox_sound = Some(reveal_sound::play_chime(
                 card.rarity,
                 self.output.clone(),
-                self.playback_volume.percent(),
+                volume.round().min(255.0) as u8,
             ));
         }
         if std::mem::replace(&mut self.unbox_ticking, true) {

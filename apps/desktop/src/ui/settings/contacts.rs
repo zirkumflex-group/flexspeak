@@ -2,14 +2,15 @@
 //! are. Whether they are marked at all is a switch on Settings > Extras.
 
 use rune::{Color, El, col, el, icon, row, text};
-use rune_kit::{Checkbox, Kit};
+use rune_kit::Kit;
 
-use super::super::dispatch::dispatch;
 use super::super::icons;
-use super::super::theme::{Theme, size, ty};
+use super::super::theme::{Theme, radius, size, ty};
 use super::super::widgets::{
-    Variant, button, dialog_body, error_text, faint, form_row, icon_button, labelled, scroll_group,
+    Variant, button, dialog_body, error_text, faint, form_row, icon_button, keeps_return, labelled,
+    pressed_whole, scroll_group, tick_row,
 };
+use super::bookmarks::from_teamspeak;
 use super::{Fold, Row, Section, item, unfolded};
 use crate::contacts::{Candidate, Contact, Standing};
 use crate::contacts_app::Msg;
@@ -59,7 +60,8 @@ fn list(s: &App, t: &Theme, standing: Standing, people: &[(&String, &Contact)]) 
         return None;
     }
     // One more person takes no more room than the button that would show them.
-    let folded = !unfolded(s, Fold::Contacts(standing)) && people.len() > SHOWN + 1;
+    let many = people.len() > SHOWN + 1;
+    let folded = many && !unfolded(s, Fold::Contacts(standing));
     let shown = if folded { SHOWN } else { people.len() };
     let mut rows: Vec<Row> = people
         .iter()
@@ -73,7 +75,7 @@ fn list(s: &App, t: &Theme, standing: Standing, people: &[(&String, &Contact)]) 
             ..item(contact.name.clone(), "friend blocked contact", el())
         })
         .collect();
-    if folded {
+    if many {
         rows.push(item("", "", more_row(t, standing, people.len() - shown)));
     }
     let (key, title) = match standing {
@@ -87,24 +89,18 @@ fn list(s: &App, t: &Theme, standing: Standing, people: &[(&String, &Contact)]) 
 /// TeamSpeak 6 keeps its contacts online, out of reach.
 fn import_row(s: &App, t: &Theme) -> Option<Row> {
     crate::contacts::teamspeak3(&s.identities.teamspeak)?;
-    let import = button(
+    let import = from_teamspeak(
         t,
         "import-contacts",
-        if s.contacts_reading {
-            "Reading…"
-        } else {
-            "Import…"
-        },
-        Some(&icons::DOWNLOAD),
-        Variant::Secondary,
-        (!s.contacts_reading).then_some(Message::Contacts(Msg::Import)),
+        s.contacts_reading,
+        Message::Contacts(Msg::Import),
     )
-    .help("You pick who to bring over. TeamSpeak keeps its own.");
+    .help("From TeamSpeak 3 on this computer, which keeps its own");
     let note = s.contacts_note.as_ref().map(|note| match note {
         Ok(done) => labelled(&icons::CHECK, done.clone(), t.good),
         Err(problem) => error_text(t, problem.clone()),
     });
-    let title = "TeamSpeak 3 contacts";
+    let title = "Friends and blocked people";
     Some(item(
         title,
         "ts3 contacts import friends blocked foe",
@@ -120,6 +116,26 @@ fn person_row(s: &App, t: &Theme, uid: &str, contact: &Contact) -> El {
     let name = contact.name.clone();
     // Blocking mutes, so only somebody unmuted since says so.
     let heard = contact.standing == Standing::Blocked && !s.user_audio(uid).muted;
+    let forget = Some(Message::Contacts(Msg::Forget(uid.to_owned())));
+    let key = format!("forget-contact-{uid}");
+    let (what, again) = match contact.standing {
+        Standing::Friend => (
+            format!("Remove {name} from your friends"),
+            "Press Again to Remove",
+        ),
+        Standing::Blocked => (format!("Unblock {name}"), "Press Again to Unblock"),
+    };
+    let forget = if s
+        .contacts_removing
+        .as_ref()
+        .is_some_and(|(asked, _)| asked == uid)
+    {
+        button(t, &key, again, None, Variant::Danger, forget)
+            .help(what)
+            .on_key(keeps_return(true))
+    } else {
+        icon_button(t, &key, &icons::X, what, Variant::Ghost, forget)
+    };
     row()
         .key(format!("contact-{uid}"))
         .w_full()
@@ -136,25 +152,22 @@ fn person_row(s: &App, t: &Theme, uid: &str, contact: &Contact) -> El {
                 .min_w(0.0),
         )
         .children(heard.then(|| faint(t, "Not muted")))
-        .child(icon_button(
-            t,
-            &format!("forget-contact-{uid}"),
-            &icons::X,
-            match contact.standing {
-                Standing::Friend => format!("Remove {name} from your friends"),
-                Standing::Blocked => format!("Unblock {name}"),
-            },
-            Variant::Ghost,
-            Some(Message::Contacts(Msg::Forget(uid.to_owned()))),
-        ))
+        .child(forget.shrink_by(0.0))
 }
 
+/// Opens a long list, or folds it again while nobody is `hidden`.
 fn more_row(t: &Theme, standing: Standing, hidden: usize) -> El {
-    let label = format!("Show {hidden} More");
+    let open = hidden == 0;
+    let label = if open {
+        "Show Fewer".to_owned()
+    } else {
+        format!("Show {hidden} More")
+    };
     row()
         .key(format!("contacts-more-{}", standing.title()))
         .role("button")
         .label(label.clone())
+        .expanded(open)
         .w_full()
         .min_h(40.0)
         .px(size::CARD_PAD)
@@ -165,11 +178,17 @@ fn more_row(t: &Theme, standing: Standing, hidden: usize) -> El {
         .hover(t.wash(0.05))
         .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
         .on_press(move |s: &mut App| {
-            s.ui.unfolded.insert(Fold::Contacts(standing));
+            let fold = Fold::Contacts(standing);
+            if open {
+                s.ui.unfolded.remove(&fold);
+            } else {
+                s.ui.unfolded.insert(fold);
+            }
         })
         .child(
             icon(&icons::CHEVRON_DOWN, 14.0)
                 .color(t.faint)
+                .rotate(if open { std::f32::consts::PI } else { 0.0 })
                 .a11y_hidden(),
         )
         .child(text(label).font(ty::BODY).color(t.muted).a11y_hidden())
@@ -181,7 +200,7 @@ pub(super) fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         return;
     };
     let rows = import.found.iter().enumerate();
-    let rows = rows.map(|(index, candidate)| candidate_row(t, k, index, candidate));
+    let rows = rows.map(|(index, candidate)| candidate_row(t, index, candidate));
     let picked = import.picked();
     let buttons = row()
         .w_full()
@@ -210,16 +229,19 @@ pub(super) fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 Variant::Primary,
                 (picked > 0).then_some(Message::Contacts(Msg::Confirm)),
             )
-            .default_button(),
+            .default_button()
+            .autofocus(),
         );
-    let mut body = dialog_body().child(scroll_group(t, k, "contacts-import-list", rows));
+    let mut body = dialog_body()
+        .children((import.found.len() > 1).then(|| everyone_row(t, picked, import.found.len())))
+        .child(scroll_group(t, k, "contacts-import-list", rows));
     if !s.contacts.on {
         body = body.child(faint(
             t,
             "This also turns on marking friends and blocked people.",
         ));
     }
-    rune_kit::Dialog::new("contacts-import", "Import From TeamSpeak 3")
+    rune_kit::Dialog::new("contacts-import", "Import Friends From TeamSpeak")
         .description("Nothing in TeamSpeak is changed. Pick the people to bring over.")
         .open(true)
         .fit()
@@ -232,7 +254,24 @@ pub(super) fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-fn candidate_row(t: &Theme, k: &Kit, index: usize, candidate: &Candidate) -> El {
+/// Ticks or unticks all of them at once, over the list and in line with its boxes.
+fn everyone_row(t: &Theme, picked: usize, all: usize) -> El {
+    let on = match picked {
+        0 => Some(false),
+        n => (n == all).then_some(true),
+    };
+    let label = format!("All {all} people");
+    let line = tick_row(t, "contacts-import-all".into(), label.clone(), on, false);
+    let pick = Message::Contacts(Msg::PickAll(on != Some(true)));
+    pressed_whole(t, line, pick)
+        .h(size::CONTROL)
+        .shrink_by(0.0)
+        .gap(12.0)
+        .radius(radius::CONTROL)
+        .child(text(label).font(ty::BODY).color(t.muted).a11y_hidden())
+}
+
+fn candidate_row(t: &Theme, index: usize, candidate: &Candidate) -> El {
     let found = &candidate.found;
     let picked = candidate.picked;
     let (what, ink): (&str, Color) = match (candidate.here, found.standing) {
@@ -241,23 +280,17 @@ fn candidate_row(t: &Theme, k: &Kit, index: usize, candidate: &Candidate) -> El 
         (None, Standing::Blocked) if !found.muted => ("Blocked · Not muted", t.muted),
         (None, standing) => (standing.title(), t.muted),
     };
-    row()
-        .key(format!("contacts-import-{index}"))
-        .w_full()
+    let line = tick_row(
+        t,
+        format!("contacts-import-pick-{index}"),
+        format!("Import {}, {what}", found.name),
+        Some(picked),
+        false,
+    );
+    let pick = Message::Contacts(Msg::Pick(index, !picked));
+    pressed_whole(t, line, pick)
         .min_h(40.0)
-        .px(size::CARD_PAD)
         .gap(12.0)
-        .center_y()
-        .child(
-            Checkbox::new(picked)
-                .label(format!("Import {}, {what}", found.name))
-                .hide_label()
-                .on_toggle_tx(move |s: &mut App, tx| {
-                    dispatch(s, tx, Message::Contacts(Msg::Pick(index, !picked)));
-                })
-                .build(k)
-                .key(format!("contacts-import-pick-{index}")),
-        )
         .child(
             text(found.name.clone())
                 .font(ty::BODY)
@@ -268,7 +301,8 @@ fn candidate_row(t: &Theme, k: &Kit, index: usize, candidate: &Candidate) -> El 
                 })
                 .truncate_fade()
                 .grow(1.0)
-                .min_w(0.0),
+                .min_w(0.0)
+                .a11y_hidden(),
         )
-        .child(text(what).font(ty::CAPTION).color(ink))
+        .child(text(what).font(ty::CAPTION).color(ink).a11y_hidden())
 }

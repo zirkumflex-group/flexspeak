@@ -435,3 +435,23 @@ fn hiding_unjoined_streams_is_offered_only_while_there_are_some() {
     assert!(!others.state.stream_view.hide_unjoined);
     assert!(others.find("stage-more").is_none(), "closes on choosing");
 }
+
+#[test]
+fn a_stream_elsewhere_you_cannot_get_to_says_why() {
+    let mut rt = runtime(live_elsewhere, (1180.0, 790.0));
+    let raid = |rt: &mut Runtime<App>, access| {
+        let channels = &mut rt.state.server_mut().state.channels;
+        let has_ines =
+            |channel: &&mut client::Channel| channel.members.iter().any(|member| member.id == 4);
+        channels.iter_mut().find(has_ines).unwrap().join_access = access;
+        rt.invalidate();
+        settle(rt);
+    };
+    raid(&mut rt, client::JoinAccess::Allowed);
+    assert!(tooltip(&mut rt, "live-elsewhere-join-4").starts_with("Join "));
+    raid(&mut rt, client::JoinAccess::Denied);
+    assert_eq!(
+        tooltip(&mut rt, "live-elsewhere-join-4"),
+        client::JoinAccess::Denied.refusal().unwrap()
+    );
+}
