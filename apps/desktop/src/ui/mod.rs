@@ -373,6 +373,8 @@ pub struct UiState {
     pub settings_target: Option<(String, u64)>,
     /// How many search results have been opened, which tells their timers apart.
     pub settings_jumps: u64,
+    /// What of the channel tree is in sight, and whether it is being scrolled.
+    pub(super) tree: home::Sight,
     /// Find Me was picked: your own row in the channels is marked until its timer clears it.
     pub found_me: bool,
     /// How often it was, which tells those timers apart.
@@ -587,6 +589,7 @@ impl Default for UiState {
             settings_pick: 0,
             settings_target: None,
             settings_jumps: 0,
+            tree: home::Sight::default(),
             found_me: false,
             finds: 0,
             monster_search: TextEdit::new(""),
@@ -927,6 +930,10 @@ fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
         (s.active, tab, around)
     };
     let open = conversation(s);
+    // Nobody who comes or goes moves what you are looking at.
+    let people = matches!(&message, Message::Backend(_, client::Event::State(_)));
+    let watched = (people && !s.ui.unseen).then(|| home::Watched::now(s, tx));
+    let watched = watched.flatten();
     let place = (s.active, s.server().own_place());
     let finds = s.ui.finds;
     let task = s.update(message);
@@ -937,9 +944,18 @@ fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
         let row = format!("member-{me}");
         if s.ui.finds != finds {
             tx.scroll_center_in("channel-scroll", row);
+            s.ui.tree.glides(tx);
         } else if now != place {
-            tx.scroll_into_view_in("channel-scroll", row);
+            s.ui.tree.shows_you(watched.is_some(), row, tx);
         }
+    }
+    // It glides to where you are now, unless that waits for what you are looking at.
+    let goes = now != place && watched.is_none();
+    if let Some(watched) = watched {
+        watched.hold(s, tx);
+    }
+    if people && !s.ui.unseen && !goes {
+        home::Sight::closes_up(tx);
     }
     // Its tab may be scrolled out of the bar, however the conversation came up: a poke's Reply,
     // a notification, the chat unfolding.
@@ -1297,6 +1313,11 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if appeared {
         // The quick-share buttons are checked again at once; they weren't while it was away.
         s.ui.next_quick_check = now;
+        // What you were looking at is where you left it, whoever came and went meanwhile.
+        if let Some(watched) = home::Watched::now(s, tx) {
+            watched.hold(s, tx);
+        }
+        home::Sight::closes_up(tx);
         // These say so for as long as if you had been there.
         if let Some(open) = &mut s.ui.mic_open {
             open.until = now + MIC_NOTICE;
@@ -1358,6 +1379,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         dispatch(s, tx, Message::Resume);
         changed = true;
     }
+    home::Sight::poll(s, clock, tx);
     // The next beat of a can being opened. Nobody pressed anything for it, so its motion has to
     // be asked for: without that Rune would put every change in place at once.
     if s.monster.reveal_due(clock).is_some_and(|due| clock >= due) {

@@ -3,7 +3,7 @@
 //! plates stand in for them here.
 
 use super::{add_session, connected, member};
-use crate::client::{Channel, Group, JoinAccess, Snapshot};
+use crate::client::{Channel, Group, JoinAccess, Snapshot, Typed};
 use crate::{App, settings};
 
 /// Its channels in order: two spaces for each step in, the id, `*` for a password, the name.
@@ -44,6 +44,47 @@ const PEOPLE: [Person; 24] = [
     (3003, "Olga", &[211], 166),
     (1119, "Nele", &[207], 0),
     (1119, "Zoe", &[], 0),
+];
+
+/// Who is where on a busy evening, and the role they have there.
+const CROWD: [(u64, &str, &[u64]); 37] = [
+    (867, "Nora Timo Elif", &[]),
+    (868, "Jan Lena Theo Noor Pia", &[]),
+    (869, "Malik Romy", &[]),
+    (1297, "Hanna Jasper Lotta Emre", &[]),
+    (872, "Smilla", &[]),
+    (876, "Ines Paul", &[]),
+    (878, "Bela Carla", &[]),
+    (1157, "Ruben Alma", &[]),
+    (887, "Emil Juna Mats", &[]),
+    (888, "Oskar", &[]),
+    (893, "Greta Milo", &[]),
+    (899, "Mika Fritz Yara Leo", &[]),
+    (906, "Marlene Ilja", &[]),
+    (917, "Kofi Mara", &[]),
+    (920, "Edda Jonte Suri", &[]),
+    (923, "Henri Zita", &[]),
+    (930, "Birk", &[]),
+    (943, "Vera Anton", &[263]),
+    (948, "Ole Finn Nick Till", &[262]),
+    (949, "Ida Jonas Merle Cem", &[261]),
+    (951, "Rike Enno", &[262]),
+    (957, "Tara", &[255]),
+    (1187, "Jule", &[262]),
+    (966, "Sven Kim Liv", &[269]),
+    (983, "Arne", &[]),
+    (988, "Levi Dana Max", &[244]),
+    (997, "Sina Tom Frida", &[249]),
+    (1027, "Olga Hugo", &[]),
+    (1134, "Pelle Aylin", &[280]),
+    (3003, "Wim Thea Joris Nela", &[]),
+    (3006, "Bo Lia", &[]),
+    (3010, "Rasmus Ella Kjell Mina Piet", &[]),
+    (3014, "Tilda", &[]),
+    (3020, "Lasse Mirja", &[]),
+    (1118, "Gesa Ivo Runa", &[]),
+    (1119, "Nele Zoe Kai Sam", &[]),
+    (1120, "Uma Veit", &[]),
 ];
 
 pub fn state(people: &[Person]) -> Snapshot {
@@ -158,24 +199,77 @@ pub fn lyl(s: &mut App) {
     on_lyl(s, &PEOPLE);
 }
 
+/// A busy evening, with you in one of the rooms that share a line of numbers.
+pub fn lyl_busy(s: &mut App) {
+    let people = CROWD.iter().flat_map(|(channel, names, roles)| {
+        names
+            .split(' ')
+            .map(move |name| (*channel, name, *roles, 0))
+    });
+    on_lyl(s, &people.collect::<Vec<_>>());
+}
+
+/// All that can go on there at once: you whisper to the room below yours, somebody talks in both,
+/// some are away, two are being dragged to an empty room, and the support's waiting room and the
+/// police's control room are folded.
+pub fn lyl_marks(s: &mut App) {
+    lyl_busy(s);
+    let server = s.server_mut();
+    server.muted = false;
+    server.collapsed_channels = [887, 943].into();
+    let mut ids = std::collections::HashMap::new();
+    let channels = server.state.channels.iter_mut();
+    for person in channels.flat_map(|channel| &mut channel.members) {
+        ids.entry(person.name.clone()).or_insert(person.id);
+        if ["Timo", "Theo"].contains(&person.name.as_str()) {
+            person.away = Some(Typed("Essen".into()));
+        }
+    }
+    server.talking = ["Lena", "Malik"].map(|name| ids[name]).into();
+    server.selected_members = ["Hanna", "Jasper"].map(|name| ids[name]).into();
+    let _ = s.update(crate::Message::Whisper(crate::whisper_app::Msg::ToChannel(
+        869,
+    )));
+    s.ui.drag = Some(super::super::MemberDrag {
+        ids: ["Hanna", "Jasper"].map(|name| ids[name]).into(),
+        at: (150.0, 318.0),
+        target: Some(1283),
+    });
+}
+
+/// With only your own channel's people shown, so nothing is known of who is in the others.
+pub fn lyl_narrowed(s: &mut App) {
+    lyl_busy(s);
+    let server = s.server_mut();
+    server
+        .subscribe_all
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let yours = server.own_place().map(|(channel, _)| channel);
+    for channel in &mut server.state.channels {
+        if Some(channel.id) != yours {
+            channel.members.clear();
+            channel.members_visible = false;
+        }
+    }
+}
+
 /// The same with nobody else on, as short as it gets.
 pub fn lyl_empty(s: &mut App) {
     on_lyl(s, &PEOPLE[..1]);
 }
 
-/// The same for someone with the police, on patrol: the police's sections are open.
+/// The same for someone with the police, on patrol.
 pub fn lyl_police(s: &mut App) {
     let mut people = PEOPLE;
     people[0] = (949, YOU, &[262], 0);
     on_lyl(s, &people);
 }
 
-/// The clans' heading and one clan opened by hand.
+/// In a clan's channels, near the end of the list.
 pub fn lyl_clans(s: &mut App) {
-    on_lyl(s, &PEOPLE);
-    for id in [crate::ui::lyl::Part::Clans.id(), 3008] {
-        let _ = s.update(crate::Message::ToggleSection(id));
-    }
+    let mut people = PEOPLE;
+    people[0] = (3006, YOU, &[], 0);
+    on_lyl(s, &people);
 }
 
 pub fn lyl_light(s: &mut App) {

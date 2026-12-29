@@ -1,0 +1,190 @@
+#Team Büros
+Projektleitung
+Administrator
+Developer
+Grafiker
+Moderator
+Mapper
+Meeting (Bitte nicht stören!)
+Support-Besprechung
+
+#Gesellschaftsräume
+Aufenthaltsraum: 1 2 3 4 5 6 7
+Bereitschaft
+Chillout-Lounge
+--
+#Support
+Supportbüro: 1 2 3 4 5 6 7 8 9 10
+
+#Warten auf Support (12–24 Uhr)
+Projektleitung
+Administrator
+Teammitglied
+Bewerbung
+Support (mit Video)
+Verifizierung
+Nicht Erreicht
+Abgeschlossen
+
+#Diplomatie
+Diplo: 1 2 3 4
+--
+Eingangshalle!
+--
+#Community-Management
+Repräsentanten
+Eingangshalle (bitte [Tag] vorm Namen)
+Besprechung
+
+#Events
+Eventplaner
+Eventraum Eingangshalle
+Eventraum: 1 2 3 4 5 6
+--
+#VIP
+Lounge: 1 2 3 4
+
+#Streamer
+Streamer 1
+Streamer 2
+  Wartebereich
+--
+#Einwohner
+Entspannung
+Einwohner: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+--
+#Polizei|leitung
+Präsidentenbüro
+  Wartebereich
+Direktionsbüro
+  Wartebereich
+Ausbilderbüro: 1 2 3
+  Wartebereich
+Personalbüro
+  Wartebereich
+Besprechungsraum
+Besprechung (So. 15:00)
+Eventchannel
+
+#Polizei |Diplo
+: 1 2 3
+Wartebereich
+  Abgeschlossen
+
+#Polizei|streifen
+Leitstelle
+  Freie Streife I - Lima
+  Freie Streife II - Sierra
+  Freie Streife III - X-Ray
+  Streifengebiet I
+    Alpha
+    Bravo
+  Streifengebiet II
+    Charlie
+    Delta
+  Streifengebiet III
+    Echo
+    Foxtrot
+  Einsatzchannel
+    Golf (Staatsbankchannel/Asservatenk.)
+    Hotel
+    India
+  Dezernate
+    BKA
+    SEK
+    MEK
+
+#Polizei|bereich
+Polizeilounge
+  Zocker Lounge
+  Pief Café
+Dienstpausenraum
+
+#Polizei |Ausbildung
+Ausbildung I
+Ausbildung II
+Wartebereich (4.OG)
+--
+#THW |Leitung
+Präsidenten Suite (3.OG)
+  Wartebereich
+Bundessprecherbüro (2.OG)
+Ausbilder Empfang (1.OG)
+Ausbilder Empfang (EG)
+  Wartebereich
+Personalmitarbeiterkeller (UG)
+  Wartebereich
+Gespräch (Nicht Stören!)
+Teambesprechung (27.12. 20:00)
+Wartebereich Support
+Support (Abgeschlossen)
+
+#THW |Einsatz
+Einsatzleitung
+  Bodeneinheit
+    Alpha
+    Bravo
+    Charlie
+    Delta
+  Lufteinheit
+    Echo
+    Foxtrot
+    Golf
+Sandkasten
+Gamenight
+Bereitschaftsraum
+Dienstpausenraum
+
+#THW |Ausbildung
+: 1 2 3
+Wartebereich
+
+#THW |Bewerbung
+Gesprächsraum (U1)
+Gesprächsraum (U2)
+Wartebereich
+-- Fraktionen
+#Altis News Network
+Foyer
+Leitungs-Büro
+Redaktion
+Pausenraum
+
+#Taxigesellschaft Altis
+Rezeption
+Taxifunk
+Aufenthaltsraum
+Leitungs-Büro
+Dienstpause
+-- Gruppierungen · Legale
+#[NLC] Northern Logistics
+Coffee corner 24/7
+Leader Talk
+Fahrzeugbau
+Konvoi
+Farming
+AFK
+
+#[ACW] Altis Crafting Works
+Eingangsbereich
+Farming
+Kraftlos (AFK)
+
+#[SDP] Sunday Drivers
+Eingangsbereich (Bewerbungen)
+Channel: 1 2 3
+Ruheraum
+-- Illegale
+#[BLK] Black Lake Crew
+Eingangshalle (Bewerbungen OFFEN)
+Besprechungen
+AFK
+
+#[RRB] RedRiverBoys
+Methalle (Geschlossen)
+: 2 3 4
+--
+#AFK
+Anderer TS
+Kurz weg
+Lange weg

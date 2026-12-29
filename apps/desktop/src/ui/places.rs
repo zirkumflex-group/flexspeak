@@ -3,7 +3,7 @@
 //! so the label over a channel may be all that tells it from the next one.
 
 use super::home::plain;
-use super::sections::{Gap, Line, Tree};
+use super::sections::{Gap, Line, Shown, Tree};
 use crate::client::{Channel, SpacerAlign};
 
 /// How many lines of text above a channel are taken for its label: the last ones of a notice
@@ -29,21 +29,21 @@ pub enum Row {
 /// is in already, `here`. That one stays where it has channels in it, or they would seem to be
 /// in the one above it. A label or line with no channel under it is left out.
 pub fn rows(channels: &[Channel], tree: &Tree, here: Option<u64>) -> Vec<Row> {
-    let shown = |id: u64| tree.names.get(&id).map(|shown| shown.name.clone());
+    let shown = |id: u64| tree.names.get(&id).cloned().map(Shown::in_full);
     let mut rows = Vec::new();
     // What stands before the next channel: a label, or else a line. Labels right above one
     // another are the lines of one.
     let mut labels: Vec<String> = Vec::new();
     let (mut labelled, mut parted) = (false, false);
-    let mut area: Option<String> = None;
     for line in &tree.lines {
         let (places, step, gap) = match line {
-            Line::Area { id, .. } => {
-                area = shown(*id);
-                labels = area.clone().into_iter().collect();
-                labelled = true;
+            Line::Rule { words } => {
+                labels = Vec::from_iter((!words.is_empty()).then(|| words.clone()));
+                (labelled, parted) = (!words.is_empty(), true);
                 continue;
             }
+            // Those channels have had their row.
+            Line::People { .. } => continue,
             Line::Channel {
                 place, step, gap, ..
             } => (vec![*place], *step, *gap),
@@ -57,7 +57,7 @@ pub fn rows(channels: &[Channel], tree: &Tree, here: Option<u64>) -> Vec<Row> {
         };
         if gap == Gap::Section {
             labels.clear();
-            (area, parted) = (None, true);
+            parted = true;
         }
         for place in places {
             let channel = &channels[place];
@@ -72,17 +72,8 @@ pub fn rows(channels: &[Channel], tree: &Tree, here: Option<u64>) -> Vec<Row> {
                     parted = true;
                     continue;
                 }
-                let own = plain(channel.title());
-                let mut name = shown(channel.id).unwrap_or_else(|| own.to_owned());
-                // The tree leaves out of a label what the heading over it says. In a list that
-                // heading may have scrolled away, so the label says it itself.
-                if let Some(area) = area.as_ref().filter(|area| own.starts_with(area.as_str())) {
-                    labels.retain(|above| above != area);
-                    if !name.starts_with(area.as_str()) {
-                        name = format!("{area} {name}");
-                    }
-                }
-                labels.push(name);
+                let own = || plain(channel.title()).to_owned();
+                labels.push(shown(channel.id).unwrap_or_else(own));
                 continue;
             }
             labelled = false;
@@ -287,12 +278,7 @@ mod tests {
         use crate::ui::{lyl, scenes};
         let state = scenes::lyl::state(&[]);
         let none = HashSet::new();
-        let set = Set {
-            folded: &none,
-            open: &none,
-            closed: &none,
-        };
-        let tree = lyl::tree(&state.channels, None, set, false, Default::default());
+        let tree = lyl::tree(&state.channels, None, &none);
         let rows = rows(&state.channels, &tree, None);
         let mut places: Vec<usize> = rows
             .iter()
@@ -313,7 +299,7 @@ mod tests {
             .collect();
         // No two alike: the police and the THW both have such a section.
         assert_eq!(labels.iter().collect::<HashSet<_>>().len(), labels.len());
-        for label in ["Polizei Ausbildungsbereich", "THW Ausbildungsbereich"] {
+        for label in ["Polizei Ausbildung", "THW Ausbildung"] {
             assert!(labels.contains(&label), "{label}");
         }
     }

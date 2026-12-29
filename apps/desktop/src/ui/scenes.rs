@@ -496,6 +496,9 @@ pub const SCENES: &[Scene] = &[
     ("channel-tree-large-narrowed", channel_tree_large_narrowed),
     ("channel-tree-large-menu", channel_tree_large_menu),
     ("lyl", lyl::lyl),
+    ("lyl-busy", lyl::lyl_busy),
+    ("lyl-marks", lyl::lyl_marks),
+    ("lyl-narrowed", lyl::lyl_narrowed),
     ("lyl-empty", lyl::lyl_empty),
     ("lyl-police", lyl::lyl_police),
     ("lyl-clans", lyl::lyl_clans),
@@ -9420,6 +9423,7 @@ mod tests {
     mod fit;
     mod servers;
     mod shortcuts;
+    mod steady;
 
     use super::super::ShareMenu;
     use super::super::home::initials;
@@ -11448,45 +11452,6 @@ mod tests {
         assert!(rt.find("channel-5/name").is_some());
     }
 
-    /// LiveYourLife's police, factions and clans are a heading each, which opens and closes like
-    /// a section's label. What it says there is kept, though the server has no such channel.
-    #[test]
-    fn a_heading_over_several_sections_opens_and_closes_them() {
-        let mut rt = runtime(lyl::lyl, (900.0, 3900.0));
-        settle(&mut rt);
-        let there = |rt: &Runtime<App>, id: u64| rt.find(&format!("channel-{id}/name")).is_some();
-        let clans = super::super::lyl::Part::Clans.id();
-        let heading = format!("area-{clans}/name");
-        assert!(there(&rt, 3003) && !there(&rt, 3002), "people always show");
-        click(&mut rt, &heading);
-        assert!(there(&rt, 3008) && !there(&rt, 3009), "its own headings");
-        assert_eq!(rt.state.server().expected_channel, None, "it joins nothing");
-        click(&mut rt, "channel-3008/name");
-        click(&mut rt, "channel-3009/name");
-        assert_eq!(rt.state.server().expected_channel, Some(3009));
-        assert!(rt.state.server().tree(true).labels.contains(&clans));
-        click(&mut rt, &heading);
-        assert!(there(&rt, 3003) && !there(&rt, 3009));
-
-        // All at once from the servers' menu: back on, what isn't for you stays closed, and what
-        // was open in it before is again.
-        let open = |rt: &Runtime<App>| {
-            let heads = rt.state.server().tree(true).heads;
-            let mut open: Vec<_> = heads.into_iter().filter(|(_, head)| head.open).collect();
-            open.sort_unstable_by_key(|(id, _)| *id);
-            open.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
-        };
-        rt.state.server_mut().role_icons.standing.police = true;
-        rt.state.server_mut().open_sections.clear();
-        rt.state.server_mut().closed_sections.clear();
-        let before = open(&rt);
-        assert!(before.contains(&942), "the patrols");
-        for on in [false, true] {
-            let _ = rt.state.update(crate::Message::ShowEmptyChannels(on));
-            assert_eq!(open(&rt), if on { before.as_slice() } else { &[] });
-        }
-    }
-
     /// Who someone is stands on their row there as pictures, and in words when pointed at.
     #[test]
     fn a_persons_roles_are_on_their_row() {
@@ -11514,7 +11479,7 @@ mod tests {
     /// person's own. Pointing at somebody tells all they are in.
     #[test]
     fn roles_without_a_picture_are_named() {
-        let mut rt = runtime(lyl::lyl_names, (1100.0, 1900.0));
+        let mut rt = runtime(lyl::lyl_names, (1100.0, 2600.0));
         settle(&mut rt);
         let members = rt.state.server().state.current_members().to_vec();
         let id = |name: &str| members.iter().find(|m| m.name == name).expect(name).id;
@@ -11532,9 +11497,22 @@ mod tests {
         };
         assert_eq!(said(&rt, "Ole").last().map(String::as_str), Some("BKA"));
         assert!(said(&rt, "Greta").contains(&"Teamleitung".to_owned()));
-        let greta = format!("member-{}/roles", id("Greta"));
-        let ([_, _, wide, _], _) = rt.presented(&greta).expect("their roles");
-        assert!(wide < 75.0, "a long one gives way to the name: {wide}");
+        let greta = id("Greta");
+        let wide = |rt: &Runtime<App>| {
+            let roles = format!("member-{greta}/roles");
+            rt.presented(&roles).expect("their roles").0[2]
+        };
+        let whole = wide(&rt);
+        for channel in &mut rt.state.server_mut().state.channels {
+            let mut people = channel.members.iter_mut();
+            if let Some(member) = people.find(|member| member.id == greta) {
+                member.name.push_str(" Sommerfeld-Brandt");
+            }
+        }
+        rt.invalidate();
+        settle(&mut rt);
+        let short = wide(&rt);
+        assert!(short < whole - 20.0, "{short} of {whole}, for a long name");
 
         let row = format!("member-{}", id("Finn"));
         hover(&mut rt, &row);

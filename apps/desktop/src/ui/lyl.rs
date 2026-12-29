@@ -1,185 +1,66 @@
 //! LiveYourLife's channel tree (`crate::lyl`): 250 channels under 50 spacers.
 //!
-//! Its sections are laid out as any large server's are (`sections`), with what is known of this
-//! one on top. The sections of the police, the THW, the factions and the clans stand together
-//! under a heading each, which opens and closes them all. The server doesn't say which channels
-//! you may join, so what starts open goes by your own roles: the parts everybody uses do, and
-//! those of a group you belong to, or are in right now. Whatever is closed says how much it leaves
-//! out, and still shows where people are. Names lose their decoration and what their heading says
-//! already; the full one is in the tooltip.
+//! Every channel has its place, in the server's order, and keeps it whoever is in it: people alone
+//! make rows come and go. There is nothing to open or close, so nothing is hidden and nothing
+//! jumps. What keeps so many rows readable is what they leave out. Rooms that differ in a number
+//! share a line of numbers. A name loses its decoration and what the heading over it says
+//! already, and what only describes a room, such as its floor or a date, stands beside it as a
+//! note. The full name is in the tooltip.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ops::Range;
 
-use super::sections::{Gap, Head, Line, Look, Set, Shown, Tree, runs};
+use super::sections::{self, Cut, Gap, Line, Look, RUN, Shown, Tree, cuts};
 use crate::client::{Channel, SpacerAlign};
-use crate::lyl::Standing;
 
+/// Where everyone arrives. The server has it as a label with nothing under it.
+const HALL: &str = "Eingangshalle";
 /// What the server calls a waiting room.
 const WAITING: &str = "Wartebereich";
+/// The police and the THW start their sections, and many of the rooms in those, with their name.
+const SERVICES: [&str; 2] = ["Polizei", "THW"];
+/// The names none of the rules below makes read well.
+const BETTER: [(&str, &str); 5] = [
+    ("Administator", "Administrator"),
+    ("Ausbilder Empfangsbereich", "Ausbilder Empfang"),
+    ("Chillout - Lounge", "Chillout-Lounge"),
+    ("Community - Management", "Community-Management"),
+    ("Eventbereich", "Events"),
+];
 
-/// Several sections that belong together, under one heading.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Part {
-    Police = 1,
-    Rescue,
-    /// The companies: news and taxis.
-    Factions,
-    Clans,
-}
-
-impl Part {
-    /// Its heading's id among the channels', which it is none of. The server's own ids are small
-    /// numbers, and this still fits a JSON number exactly.
-    pub const fn id(self) -> u64 {
-        1 << 52 | self as u64
+/// Lays the tree out in the server's order. `current` is the channel you are in, and `folded`
+/// has those whose people and channels you put away by hand.
+pub fn tree(channels: &[Channel], current: Option<u64>, folded: &HashSet<u64>) -> Tree {
+    let mut layout = Layout {
+        channels,
+        used: sections::used(channels, current),
+        current,
+        folded,
+        ruled: false,
+        over: Vec::new(),
+        tree: Tree {
+            steady: true,
+            ..Tree::default()
+        },
+    };
+    let blocks = blocks(channels);
+    for (at, block) in blocks.iter().enumerate() {
+        let next = blocks.get(at + 1);
+        layout.block(block, next.is_some_and(|next| !next.label.is_empty()));
     }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Police => "Polizei",
-            Self::Rescue => "THW",
-            Self::Factions => "Fraktionen",
-            Self::Clans => "Gruppierungen",
-        }
-    }
-
-    /// Whose section this is by its label: the police and the THW lead theirs with their name.
-    fn of(label: &str) -> Option<Self> {
-        [Self::Police, Self::Rescue]
-            .into_iter()
-            .find(|part| label.starts_with(part.name()))
-    }
-
-    /// The part whose sections come after this label, up to the next line across the tree.
-    fn after(label: &str) -> Option<Self> {
-        [Self::Factions, Self::Clans]
-            .into_iter()
-            .find(|part| label == part.name())
-    }
-
-    /// What its channels' names start with, which its heading says already.
-    fn lead(self) -> Option<&'static str> {
-        matches!(self, Self::Police | Self::Rescue).then(|| self.name())
-    }
-
-    fn yours(self, standing: Standing) -> bool {
-        match self {
-            Self::Police => standing.police,
-            Self::Rescue => standing.rescue,
-            Self::Factions => standing.taxi || standing.news,
-            Self::Clans => standing.clans,
-        }
-    }
-
-    /// Whether this section of it is yours. Which clan is, your roles don't tell.
-    fn section_yours(self, label: &str, standing: Standing) -> bool {
-        match self {
-            Self::Police | Self::Rescue => self.yours(standing),
-            Self::Factions => {
-                (standing.taxi && label.contains("Taxi"))
-                    || (standing.news && label.contains("News"))
-            }
-            Self::Clans => false,
-        }
-    }
+    layout.tree
 }
 
 /// A spacer with what is under it.
-#[derive(Debug, Clone)]
 struct Block<'a> {
     /// The spacer's place, unless the tree starts without one.
     spacer: Option<usize>,
-    /// What it says, or nothing for a line.
+    /// What it says, or nothing for a line or an empty row.
     label: Cow<'a, str>,
+    /// It is drawn across the tree.
+    line: bool,
     rooms: Range<usize>,
-}
-
-/// What stands in the tree at one place: a part of the server, or a section on its own.
-#[derive(Debug)]
-enum Area<'a> {
-    Part(Part, Vec<Block<'a>>),
-    Section {
-        block: Block<'a>,
-        /// The label above it that has nothing under it but this, and says what it is.
-        over: Option<Cow<'a, str>>,
-    },
-}
-
-/// Lays the tree out in the server's order. `current` is the channel you are in, `standing` what
-/// your roles say of you, and `everyone` as in [`super::sections::of`].
-pub fn tree(
-    channels: &[Channel],
-    current: Option<u64>,
-    set: Set,
-    everyone: bool,
-    standing: Standing,
-) -> Tree {
-    let mut layout = Layout {
-        channels,
-        current,
-        set,
-        everyone,
-        standing,
-        tree: Tree::default(),
-        above: None,
-    };
-    for area in areas(channels) {
-        match area {
-            Area::Part(part, blocks) => layout.part(part, &blocks),
-            Area::Section { block, over } => layout.block(&block, None, over.as_deref()),
-        }
-    }
-    let Layout { mut tree, .. } = layout;
-    let lines = std::mem::take(&mut tree.lines);
-    tree.lines = runs(channels, lines, |place| {
-        let channel = &channels[place];
-        let name = tree.names.get(&channel.id);
-        without_seats(name.map_or(channel.title(), |shown| &shown.name))
-    });
-    tree
-}
-
-/// Sorts the server's sections into its parts, each where its first section stands. Who is in
-/// which channel makes no difference here, or headings would come and go with people.
-fn areas(channels: &[Channel]) -> Vec<Area<'_>> {
-    let mut areas: Vec<Area> = Vec::new();
-    // The part that takes what follows, and a label that may say what the next section is.
-    let mut going = None;
-    let mut over = None;
-    for block in blocks(channels) {
-        let above = over.take();
-        if block.label.is_empty() {
-            // `- - -` parts what belongs together; an unbroken line or an empty row ends it.
-            let spacer = block.spacer.and_then(|place| channels[place].spacer());
-            going = going.filter(|_| spacer.is_some_and(|line| line.text.trim().contains(' ')));
-        }
-        let of = Part::of(&block.label);
-        if of.is_some() {
-            going = None;
-        }
-        if let Some(part) = Part::after(&block.label) {
-            going = Some(part);
-        }
-        // A line says nothing and stays where it is.
-        let part = of.or(going.filter(|_| !block.label.is_empty() || !block.rooms.is_empty()));
-        if let Some(part) = part {
-            let known = areas.iter_mut().find_map(|area| match area {
-                Area::Part(one, blocks) if *one == part => Some(blocks),
-                _ => None,
-            });
-            match known {
-                Some(blocks) => blocks.push(block),
-                None => areas.push(Area::Part(part, vec![block])),
-            }
-            continue;
-        }
-        if block.rooms.is_empty() && block.label.starts_with("Warten auf") {
-            over = Some(block.label.clone());
-        }
-        areas.push(Area::Section { block, over: above });
-    }
-    areas
 }
 
 fn blocks(channels: &[Channel]) -> Vec<Block<'_>> {
@@ -187,11 +68,12 @@ fn blocks(channels: &[Channel]) -> Vec<Block<'_>> {
     for (place, channel) in channels.iter().enumerate() {
         if let Some(spacer) = channel.spacer() {
             let line = spacer.align == SpacerAlign::Repeat;
-            let label = heading(spacer.text);
+            let label = plain_label(spacer.text);
             let words = !line && label.chars().any(char::is_alphanumeric);
             blocks.push(Block {
                 spacer: Some(place),
                 label: if words { label } else { Cow::Borrowed("") },
+                line,
                 rooms: place + 1..place + 1,
             });
         } else if let Some(block) = blocks.last_mut() {
@@ -200,6 +82,7 @@ fn blocks(channels: &[Channel]) -> Vec<Block<'_>> {
             blocks.push(Block {
                 spacer: None,
                 label: Cow::Borrowed(""),
+                line: false,
                 rooms: place..place + 1,
             });
         }
@@ -209,19 +92,15 @@ fn blocks(channels: &[Channel]) -> Vec<Block<'_>> {
 
 struct Layout<'a> {
     channels: &'a [Channel],
+    /// Whether someone is in each channel or in one below it.
+    used: Vec<bool>,
     current: Option<u64>,
-    set: Set<'a>,
-    everyone: bool,
-    standing: Standing,
+    folded: &'a HashSet<u64>,
+    /// One of the server's lines stands before what comes next.
+    ruled: bool,
+    /// The labels right above the next one, which say what it and those after it are.
+    over: Vec<(usize, String)>,
     tree: Tree,
-    /// What the last line is, and whether people show under it.
-    above: Option<(Above, bool)>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Above {
-    Heading { open: bool, step: usize },
-    Room,
 }
 
 impl Layout<'_> {
@@ -231,213 +110,188 @@ impl Layout<'_> {
         !channel.members.is_empty() || self.current == Some(channel.id)
     }
 
-    /// Whether you are in one of its channels.
-    fn yours(&self, block: &Block) -> bool {
-        let mut places = block.spacer.into_iter().chain(block.rooms.clone());
-        places.any(|place| self.current == Some(self.channels[place].id))
-    }
-
-    /// The channels under a label but for those in a folded one.
-    fn unfolded(&self, block: &Block) -> Vec<usize> {
-        let mut hidden_below = None;
-        let shown = |place: &usize| {
-            let channel = &self.channels[*place];
-            if hidden_below.is_some_and(|depth| channel.depth > depth) {
-                return false;
-            }
-            hidden_below = (self.set.folded.contains(&channel.id)).then_some(channel.depth);
-            true
-        };
-        block.rooms.clone().filter(shown).collect()
-    }
-
-    /// Whether a channel shows while its section is closed: someone is in it, or in one that is
-    /// folded into it.
-    fn stays(&self, place: usize) -> bool {
+    /// Whether its people and channels were put away. A label can't be folded, though it may
+    /// have been a channel once that was.
+    fn folded(&self, place: usize) -> bool {
         let channel = &self.channels[place];
-        let below = || {
-            let after = place + 1..self.channels.len();
-            after
-                .take_while(|next| self.channels[*next].depth > channel.depth)
-                .any(|next| self.here(next))
-        };
-        // A label can't be folded, though it may have been a channel once that was.
-        let folded = channel.spacer().is_none() && self.set.folded.contains(&channel.id);
-        self.here(place) || (folded && below())
+        channel.spacer().is_none() && self.folded.contains(&channel.id)
     }
 
-    /// How many channels closing a section leaves out.
-    fn quiet(&self, block: &Block) -> usize {
-        let rooms = self.unfolded(block).into_iter();
-        rooms.filter(|place| !self.stays(*place)).count()
-    }
-
-    /// Notes what a heading says of the channels under it, or of the sections. Nothing where it
-    /// leaves none out.
-    fn head(&mut self, id: u64, quiet: usize, starts_open: bool, sections: bool) -> Option<Head> {
-        self.tree.labels.push(id);
-        if !self.everyone || quiet == 0 {
-            return None;
-        }
-        let head = Head {
-            open: self.set.open.contains(&id) || (starts_open && !self.set.closed.contains(&id)),
-            quiet,
-            joinable: true,
-            starts_open,
-            sections,
-        };
-        self.tree.heads.insert(id, head);
-        Some(head)
-    }
-
-    fn part(&mut self, part: Part, blocks: &[Block]) {
-        if blocks.iter().all(|block| block.rooms.is_empty()) {
-            // Labels alone: nothing to head, unless someone is in one.
-            for block in blocks {
-                self.block(block, None, None);
+    /// A spacer and what is under it. `labelled` says whether the next one has words.
+    fn block(&mut self, block: &Block, labelled: bool) {
+        let label = &*block.label;
+        let alone = block.rooms.is_empty();
+        match block.spacer {
+            Some(place) if !label.is_empty() && !alone => self.section(place, block),
+            Some(place) if label == HALL => {
+                self.rule();
+                self.word(place, label);
             }
-            return;
-        }
-        let id = part.id();
-        let quiet = blocks.iter().map(|block| self.quiet(block)).sum();
-        let yours = part.yours(self.standing) || blocks.iter().any(|block| self.yours(block));
-        let head = self.head(id, quiet, yours, true);
-        let open = head.is_none_or(|head| head.open);
-        let gap = self.heading_gap(open, 0);
-        self.tree.names.insert(id, Shown::from(part.name()));
-        self.tree.lines.push(Line::Area { id, head, gap });
-        self.above = Some((Above::Heading { open, step: 0 }, false));
-        for block in blocks {
-            if open {
-                self.block(block, Some(part), None);
-                continue;
+            Some(place) if !label.is_empty() && labelled => {
+                self.over.push((place, label.to_owned()));
             }
-            let label = block.spacer.filter(|_| !block.label.is_empty());
-            if let Some(place) = label {
-                let id = self.channels[place].id;
-                self.tree.labels.push(id);
-                self.tree.names.insert(id, Shown::from(&*block.label));
-                // Every clan has its `AFK`: theirs say whose room it is.
-                let mut rooms = self.unfolded(block).into_iter();
-                let used = rooms.any(|room| self.stays(room)) || self.here(place);
-                if used && !block.rooms.is_empty() && part.lead().is_none() {
-                    self.section_heading(place, Shown::from(&*block.label), None, 1);
+            // A line, an empty row, or a word nobody is ever in, such as `Regeln`. It has a row
+            // for as long as someone is, before the line that is still to be drawn.
+            spacer => {
+                if let Some(place) = spacer.filter(|place| self.here(*place)) {
+                    self.word(place, if label.is_empty() { "–" } else { label });
+                }
+                self.ruled |= block.line;
+                if !alone {
+                    self.rule();
+                    self.rooms(block, &Heading::default());
                 }
             }
-            self.name_rooms(block, Some(part), false, false);
-            self.occupied(block);
         }
     }
 
-    /// The heading of a section, by the label at `place`.
-    fn section_heading(&mut self, place: usize, shown: Shown, head: Option<Head>, step: usize) {
-        let channel = &self.channels[place];
-        let open = head.is_none_or(|head| head.open);
-        let gap = self.heading_gap(open, step);
-        self.tree.names.insert(channel.id, shown);
-        self.push(place, Look::Heading(head), step, gap);
-        let people = !channel.members.is_empty();
-        self.above = Some((Above::Heading { open, step }, people));
-    }
-
-    /// A label and what is under it. `over` is the label it takes the name of.
-    fn block(&mut self, block: &Block, part: Option<Part>, over: Option<&str>) {
-        let step = usize::from(part.is_some());
-        if block.rooms.is_empty() {
-            return self.lone_label(block, step);
+    fn section(&mut self, place: usize, block: &Block) {
+        let mut heading = Heading::of(&block.label);
+        let mut above = None;
+        // When the support is there is a label of its own, under the one with its name.
+        if let Some(hours) = hours(&block.label)
+            && let Some((place, name)) = self.over.pop()
+        {
+            heading = Heading::of(&name);
+            heading.shown.note = hours;
+            above = Some(place);
         }
-        if let Some(place) = block.spacer.filter(|_| !block.label.is_empty()) {
-            let lead = part.and_then(Part::lead);
-            let label = lead.and_then(|lead| without_lead(&block.label, lead));
-            let label = label.unwrap_or(&block.label);
-            let shown = match over {
-                // Its own words stand beside that, such as the hours of the support.
-                Some(over) => Shown {
-                    name: over.to_owned(),
-                    note: hours(label),
-                },
-                None => Shown::from(label),
-            };
-            let waiting = shown.name.starts_with("Warten");
-            let starts_open = self.yours(block)
-                || part.map_or_else(
-                    || for_you(&block.label, self.standing),
-                    |part| part.section_yours(&block.label, self.standing),
-                );
-            let quiet = self.quiet(block);
-            let head = self.head(self.channels[place].id, quiet, starts_open, false);
-            let open = head.is_none_or(|head| head.open);
-            self.section_heading(place, shown, head, step);
-            self.name_rooms(block, part, waiting, open);
-            if !open {
-                return self.occupied(block);
-            }
+        let first = self.tree.lines.is_empty();
+        let gap = if self.rule() || first {
+            Gap::None
         } else {
-            if let Some(place) = block.spacer.filter(|place| self.here(*place)) {
-                self.room(place, 0);
-            }
-            self.name_rooms(block, part, false, true);
+            Gap::Section
+        };
+        self.name(place, heading.shown.clone());
+        self.push(place, Look::Heading(None), 0, gap);
+        for place in above.into_iter().chain([place]) {
+            self.people(place, "", 0);
         }
+        self.rooms(block, &heading);
+    }
+
+    /// A spacer that stands there as a channel does.
+    fn word(&mut self, place: usize, label: &str) {
+        self.name(place, Shown::from(label));
+        self.room(place, 0);
+    }
+
+    /// The server's line, with what the labels before the next one say. Says whether there is one.
+    fn rule(&mut self) -> bool {
+        let over = std::mem::take(&mut self.over);
+        let ruled = std::mem::take(&mut self.ruled) && !self.tree.lines.is_empty();
+        if over.is_empty() && !ruled {
+            return false;
+        }
+        let words: Vec<_> = over.iter().map(|(_, label)| label.as_str()).collect();
+        self.tree.lines.push(Line::Rule {
+            words: words.join(" · "),
+        });
+        for (place, _) in over {
+            self.people(place, "", 0);
+        }
+        true
+    }
+
+    fn rooms(&mut self, block: &Block, heading: &Heading) {
         let under = usize::from(block.spacer.is_some());
-        for place in self.unfolded(block) {
-            self.room(place, self.channels[place].depth.saturating_sub(under));
-        }
-    }
-
-    /// A label with nothing under it: a room while someone is in it, as in the hall everyone
-    /// arrives in, or a word between sections that belong together.
-    fn lone_label(&mut self, block: &Block, step: usize) {
-        let Some(place) = block.spacer else { return };
-        let id = self.channels[place].id;
-        if !block.label.is_empty() {
-            self.tree.names.insert(id, Shown::from(&*block.label));
-        }
-        // The part's own label is its heading, which stands there already.
-        let heading = block.label.is_empty() || Part::after(&block.label).is_some();
-        if self.here(place) {
-            self.room(place, 0);
-            // On its own it stands apart, as the label would.
-            if step == 0
-                && let [_, .., Line::Channel { gap, .. }] = &mut self.tree.lines[..]
-            {
-                *gap = Gap::Section;
-            }
-        } else if step > 0 && !heading {
-            let gap = self.heading_gap(true, step);
-            self.push(place, Look::Heading(None), step, gap);
-            self.above = Some((Above::Heading { open: true, step }, false));
-        }
-    }
-
-    /// The channels of a closed section that have people in them, side by side: a heading above
-    /// says where they are, and the empty ones between would only be in the way.
-    fn occupied(&mut self, block: &Block) {
-        for place in block.spacer.into_iter().chain(self.unfolded(block)) {
-            // Under its own heading, the people in a label show with that.
-            let headed = self.tree.lines.last().is_some_and(
-                |line| matches!(line, Line::Channel { place: last, .. } if *last == place),
+        let mut places = Vec::new();
+        let mut hidden_below = None;
+        for place in block.rooms.clone() {
+            let depth = self.channels[place].depth;
+            self.name(
+                place,
+                heading.room(&self.channels[place].name, depth > under),
             );
-            if self.stays(place) && !headed {
-                self.room(place, 0);
+            if hidden_below.is_some_and(|below| depth > below) {
+                continue;
             }
+            hidden_below = self.folded(place).then_some(depth);
+            places.push(place);
+        }
+        let mut at = 0;
+        while let Some(&place) = places.get(at) {
+            let step = self.channels[place].depth.saturating_sub(under);
+            // Right under a heading, numbers need no name but that.
+            let over = Some(heading.topic()).filter(|topic| at == 0 && !topic.is_empty());
+            let Some((name, numbers)) = self.run(&places[at..], over) else {
+                self.room(place, step);
+                at += 1;
+                continue;
+            };
+            at += numbers.len();
+            self.tree.lines.push(Line::Run {
+                name,
+                numbers: numbers.clone(),
+                step,
+                gap: Gap::None,
+            });
+            for (place, number) in numbers {
+                self.people(place, &number, step);
+            }
+        }
+    }
+
+    /// The rooms from the first of `places` on that differ in a number alone, and what they
+    /// share, or nothing where the heading `over` them says that, or their names are no more than
+    /// the numbers. Only the last can have rooms of its own, or those would stand between them.
+    fn run(&self, places: &[usize], over: Option<&str>) -> Option<(String, Vec<(usize, String)>)> {
+        let first = places[0];
+        let alike = |cut: Cut| -> Vec<(usize, String)> {
+            let number = |&place: &usize| {
+                let beside = self.channels[place].parent == self.channels[first].parent;
+                let mut cuts = cuts(self.called(place)).into_iter();
+                let same = cuts.find(|(before, _, after)| (*before, *after) == (cut.0, cut.2));
+                let (_, number, _) = same.filter(|_| beside)?;
+                Some((place, number.to_owned()))
+            };
+            places.iter().map_while(number).collect()
+        };
+        let runs = cuts(self.called(first)).into_iter().filter_map(|cut| {
+            let numbers = alike(cut);
+            let name = sections::called(cut);
+            let told = over.is_some() && name.as_deref().is_none_or(|name| Some(name) == over);
+            let bare = cut.0.is_empty() && cut.2.is_empty();
+            let name = if told || bare { String::new() } else { name? };
+            (numbers.len() >= RUN).then_some((name, numbers))
+        });
+        // The first of equals: the last number of the name.
+        runs.rev().max_by_key(|(_, numbers)| numbers.len())
+    }
+
+    /// What a channel goes by here.
+    fn called(&self, place: usize) -> &str {
+        let channel = &self.channels[place];
+        let shown = self.tree.names.get(&channel.id);
+        shown.map_or(&channel.name, |shown| &shown.name)
+    }
+
+    fn name(&mut self, place: usize, shown: Shown) {
+        let channel = &self.channels[place];
+        if shown != Shown::from(channel.name.as_str()) {
+            self.tree.names.insert(channel.id, shown);
         }
     }
 
     fn room(&mut self, place: usize, step: usize) {
-        let channel = &self.channels[place];
-        let people = !channel.members.is_empty() && !self.set.folded.contains(&channel.id);
-        let look = if self.stays(place) {
+        // Folded, it stands for those in it as well.
+        let look = if self.here(place) || (self.folded(place) && self.used[place]) {
             Look::Room
         } else {
             Look::Quiet
         };
-        let gap = match self.above {
-            None | Some((Above::Heading { .. }, false)) => Gap::None,
-            Some((_, people_above)) if people || people_above => Gap::People,
-            Some(_) => Gap::None,
-        };
-        self.push(place, look, step, gap);
-        self.above = Some((Above::Room, people));
+        self.push(place, look, step, Gap::None);
+    }
+
+    /// The people of a channel that has no row of its own, if there are any to see.
+    fn people(&mut self, place: usize, number: &str, step: usize) {
+        if !self.channels[place].members.is_empty() && !self.folded(place) {
+            self.tree.lines.push(Line::People {
+                place,
+                number: number.to_owned(),
+                step,
+            });
+        }
     }
 
     fn push(&mut self, place: usize, look: Look, step: usize, gap: Gap) {
@@ -448,61 +302,73 @@ impl Layout<'_> {
             gap,
         });
     }
-
-    /// Closed headings stand together, as the lines of a list do. One over sections stands apart
-    /// from those of the sections before it.
-    fn heading_gap(&self, open: bool, step: usize) -> Gap {
-        match self.above {
-            None => Gap::None,
-            Some((
-                Above::Heading {
-                    open: above,
-                    step: last,
-                },
-                false,
-            )) if step > 0 || !(open || above || last > 0) => Gap::None,
-            Some(_) if step > 0 => Gap::People,
-            Some(_) => Gap::Section,
-        }
-    }
-
-    /// Notes how the channels under a label are called there. `waiting` is a section of waiting
-    /// rooms, and `open` one that shows each channel under the one it is in.
-    fn name_rooms(&mut self, block: &Block, part: Option<Part>, waiting: bool, open: bool) {
-        let first = block.label.split_whitespace().next().unwrap_or_default();
-        for place in block.rooms.clone() {
-            let channel = &self.channels[place];
-            let mut name = undecorated(&channel.name);
-            if let Some(lead) = part.and_then(Part::lead) {
-                name = without_lead(name, lead).unwrap_or(name);
-            }
-            if waiting {
-                name = without_lead(name, WAITING).unwrap_or(name);
-            } else if open && channel.depth > 1 && without_lead(name, WAITING).is_some() {
-                // Whose waiting room it is, the office above it says.
-                name = WAITING;
-            } else if first.chars().count() > 3 {
-                name = without_lead(name, first).unwrap_or(name);
-            }
-            if name != channel.name {
-                self.tree.names.insert(channel.id, Shown::from(name));
-            }
-        }
-    }
 }
 
-/// Whether a section of its own starts open for you: most are for everyone. The offices and the
-/// lounges of the few are for those.
-fn for_you(label: &str, standing: Standing) -> bool {
-    let label = label.to_lowercase();
-    if label.starts_with("team") || label.starts_with("support") {
-        standing.staff
-    } else if label.starts_with("vip") {
-        standing.vip || standing.staff
-    } else if label.starts_with("streamer") {
-        standing.media || standing.staff
-    } else {
-        true
+/// The heading of a section, and what the names of the rooms under it needn't say again.
+#[derive(Default)]
+struct Heading {
+    shown: Shown,
+    /// All the server says there.
+    label: String,
+    service: Option<&'static str>,
+}
+
+impl Heading {
+    fn of(label: &str) -> Self {
+        let words = better(without_map(label));
+        let service = SERVICES.into_iter().find(|name| words.starts_with(name));
+        // `THW - Leitungsbereich` is `THW Leitung`, and `Polizeileitung` stays one word.
+        let (whose, topic) = words.split_at(service.map_or(0, str::len));
+        let bare = topic.trim_start_matches([' ', '-']);
+        let shown = if bare.is_empty() {
+            Shown::from(words)
+        } else {
+            let space = if bare.len() < topic.len() { " " } else { "" };
+            Shown {
+                name: format!("{whose}{space}{}", without_area(bare)),
+                lead: whose.len() + space.len(),
+                ..Shown::default()
+            }
+        };
+        Self {
+            shown,
+            label: label.to_owned(),
+            service,
+        }
+    }
+
+    /// What it is about, beside whose it is.
+    fn topic(&self) -> &str {
+        &self.shown.name[self.shown.lead..]
+    }
+
+    /// What a room goes by under it. One that is `nested` is in another room.
+    fn room(&self, name: &str, nested: bool) -> Shown {
+        let mut name = undecorated(name);
+        if let Some(service) = self.service {
+            name = without_lead(name, service).unwrap_or(name);
+        }
+        let first = self.label.split_whitespace().next().unwrap_or_default();
+        if self.label.starts_with("Warten") {
+            name = without_lead(name, WAITING).unwrap_or(name);
+        } else if nested && without_lead(name, WAITING).is_some() {
+            // Whose waiting room it is, the room above it says.
+            name = WAITING;
+        } else if first.chars().count() > 3 {
+            name = without_lead(name, first).unwrap_or(name);
+        }
+        if self.service.is_some() {
+            // `Wartebereich Polizei Diplo`
+            let bare = name.strip_suffix(self.label.as_str()).map(str::trim_end);
+            name = bare.filter(|bare| !bare.is_empty()).unwrap_or(name);
+        }
+        let (name, note) = noted(name);
+        let name = better(without_map(name));
+        Shown {
+            name: without_topic(name, self.topic()).unwrap_or_else(|| name.to_owned()),
+            note,
+            lead: 0,
+        }
     }
 }
 
@@ -535,7 +401,7 @@ fn undecorated(name: &str) -> &str {
 }
 
 /// A label's words: `🌍[GLI]Global Logistic Inc🌍` is `[GLI] Global Logistic Inc`.
-fn heading(text: &str) -> Cow<'_, str> {
+fn plain_label(text: &str) -> Cow<'_, str> {
     let words = undecorated(text).trim_end_matches(|c: char| c == '-' || c.is_whitespace());
     let tagged = words
         .strip_prefix('[')
@@ -548,6 +414,32 @@ fn heading(text: &str) -> Cow<'_, str> {
     }
 }
 
+fn better(name: &str) -> &str {
+    let known = BETTER.iter().find(|(theirs, _)| *theirs == name);
+    known.map_or(name, |(_, better)| better)
+}
+
+/// Without the map, which everything here is on: `Leitstelle - Altis` is `Leitstelle`.
+fn without_map(name: &str) -> &str {
+    let bare = name
+        .strip_suffix("- Altis")
+        .or_else(|| name.strip_suffix("- ALTIS"));
+    bare.map_or(name, str::trim_end)
+}
+
+/// `Support Bereich` is `Support`, and `Ausbildungsbereich` is `Ausbildung`.
+fn without_area(label: &str) -> &str {
+    let bare = label
+        .strip_suffix("Bereich")
+        .or_else(|| label.strip_suffix("bereich"));
+    let Some(bare) = bare.map(str::trim_end).filter(|bare| !bare.is_empty()) else {
+        return label;
+    };
+    // The `s` only joined the two words.
+    let word = bare.strip_suffix('s').filter(|word| word.ends_with("ung"));
+    word.unwrap_or(bare)
+}
+
 /// `THW - Sandkasten` is `Sandkasten` under a heading that says THW. Nothing for a name that
 /// doesn't start with that word, or has only a number after it.
 fn without_lead<'a>(name: &'a str, lead: &str) -> Option<&'a str> {
@@ -556,24 +448,70 @@ fn without_lead<'a>(name: &'a str, lead: &str) -> Option<&'a str> {
     (words.len() < rest.len() && words.starts_with(char::is_alphabetic)).then_some(words)
 }
 
-/// `Diplo 3 - [4 User]` and `Diplo 1 | max 2. Personen` without how many it holds, which would
-/// keep them out of one row of numbers. The tooltip says it.
-fn without_seats(name: &str) -> &str {
-    let from = if name.ends_with("User]") || name.ends_with("User)") {
-        name.rfind(['[', '('])
-    } else {
-        name.find("| max")
+/// `Ausbildungswartebereich` is `Wartebereich` under `Ausbildung`.
+fn without_topic(name: &str, topic: &str) -> Option<String> {
+    let rest = name.strip_prefix(topic).filter(|_| !topic.is_empty())?;
+    let mut letters = rest.strip_prefix('s')?.chars();
+    let first = letters.next().filter(|c| c.is_lowercase())?;
+    Some(first.to_uppercase().chain(letters).collect())
+}
+
+/// A room's name without what only describes it, and that: its floor, a date, how many it holds.
+fn noted(name: &str) -> (&str, String) {
+    let bracket = || {
+        name.rfind(['(', '['])
+            .filter(|_| name.ends_with([')', ']']))
     };
-    let words = from.map_or(name, |from| &name[..from]);
-    let words = words.trim_end_matches(|c: char| c.is_whitespace() || c == '-');
-    if words.is_empty() { name } else { words }
+    let floor = || {
+        let at = name.rfind(' ')?;
+        let word = &name[at + 1..];
+        let ends = ["OG", "EG", "UG"].iter().any(|end| word.ends_with(end));
+        (ends && word.len() <= 5).then_some(at)
+    };
+    let day = || {
+        let days = [" Mo.", " Di.", " Mi.", " Do.", " Fr.", " Sa.", " So."];
+        days.iter().find_map(|day| name.find(day))
+    };
+    let at = name.find('|').or_else(|| name.find(" / "));
+    let Some(at) = at.or_else(bracket).or_else(floor).or_else(day) else {
+        return (name, String::new());
+    };
+    let words = name[..at].trim_end_matches(|c: char| c.is_whitespace() || c == '-');
+    let note = name[at..].trim_matches(|c: char| c.is_whitespace() || "|/()[]".contains(c));
+    // `Ausbildung | 1` is the first of several.
+    if words.is_empty() || note.chars().all(|c| c.is_ascii_digit()) {
+        return (name, String::new());
+    }
+    (words, tidy(note))
+}
+
+/// `27.12.2026 20 Uhr` is `27.12. 20:00`, `So. - 15:00 Uhr` is `So. 15:00`, and `Status: Offen`
+/// is `Offen`.
+fn tidy(note: &str) -> String {
+    let words = note.trim_start_matches("Status:").split_whitespace();
+    let words = words.filter(|word| *word != "xx:xx");
+    let words: Vec<_> = words
+        .map(|word| match word.rsplit_once('.') {
+            Some((day, year)) if day.contains('.') && year.len() == 4 => &word[..=day.len()],
+            _ => word,
+        })
+        .collect();
+    let note = words.join(" ").replace(". - ", ". ");
+    let Some(time) = note.strip_suffix(" Uhr") else {
+        return note;
+    };
+    let hour = time.rsplit(' ').next().unwrap_or(time);
+    if hour.chars().all(|c| c.is_ascii_digit()) {
+        return format!("{time}:00");
+    }
+    time.to_owned()
 }
 
 /// `Täglich von 12 - 24  Uhr` says `12–24 Uhr` beside a heading.
-fn hours(label: &str) -> String {
-    let words = label.strip_prefix("Täglich von").unwrap_or(label);
-    let words: Vec<_> = words.split_whitespace().collect();
-    words.join(" ").replace(" - ", "–")
+fn hours(label: &str) -> Option<String> {
+    let words = label.strip_prefix("Täglich von")?.split_whitespace();
+    let words: Vec<_> = words.collect();
+    Some(words.join(" ").replace(" - ", "–"))
 }
 
 #[cfg(test)]
@@ -581,7 +519,7 @@ mod tests {
     use super::*;
     use crate::client::{Member, Snapshot};
     use crate::ui::scenes::lyl::state;
-    use std::collections::HashSet;
+    use std::collections::BTreeMap;
 
     /// Someone in each of these channels, and you in the first.
     fn with(places: &[u64]) -> Snapshot {
@@ -596,33 +534,25 @@ mod tests {
         state
     }
 
-    fn laid_out(places: &[u64], open: &[u64], closed: &[u64], standing: Standing) -> Vec<String> {
-        let state = with(places);
-        let ids = |ids: &[u64]| ids.iter().copied().collect::<HashSet<_>>();
-        let (folded, open, closed) = (HashSet::new(), ids(open), ids(closed));
-        let set = Set {
-            folded: &folded,
-            open: &open,
-            closed: &closed,
-        };
-        let current = places.first().copied();
-        read(&state, &tree(&state.channels, current, set, true, standing))
+    fn laid_out(state: &Snapshot, folded: &[u64]) -> Tree {
+        let folded = folded.iter().copied().collect();
+        let me = |channel: &&Channel| channel.members.iter().any(|member| member.is_self);
+        let current = state.channels.iter().find(me).map(|channel| channel.id);
+        tree(&state.channels, current, &folded)
     }
 
-    /// The lines as they read: two spaces for each step in, `#` before a heading with `+` and
-    /// what it leaves out while closed, `!` after a room with people, and a blank line for the
-    /// space before a section.
+    /// The lines as they read: `#` before a heading, with a `|` after whose it is, `!` after
+    /// what has people in it, `>` before those that stand apart from it, and what is beside a
+    /// name in brackets. A blank line is the space before a section, `--` the server's line, and
+    /// two spaces are a step in.
     fn read(state: &Snapshot, tree: &Tree) -> Vec<String> {
-        let mut lines = Vec::new();
-        let heading = |shown: &Shown, head: &Option<Head>| {
-            let more = head.filter(|head| !head.open);
-            let more = more.map_or(String::new(), |head| format!(" +{}", head.quiet));
-            let note = Some(&shown.note).filter(|note| !note.is_empty());
-            let note = note.map_or(String::new(), |note| format!(" ({note})"));
-            format!("#{}{note}{more}", shown.name)
+        let beside = |shown: &Shown| match shown.note.as_str() {
+            "" => String::new(),
+            note => format!(" ({note})"),
         };
+        let mut lines = Vec::new();
         for line in &tree.lines {
-            let (step, gap, words) = match line {
+            let (step, words) = match line {
                 Line::Channel {
                     place,
                     look,
@@ -630,32 +560,44 @@ mod tests {
                     gap,
                 } => {
                     let channel = &state.channels[*place];
-                    let plain = || Shown::from(channel.title());
-                    let shown = tree.names.get(&channel.id).cloned().unwrap_or_else(plain);
+                    let own = || Shown::from(channel.name.as_str());
+                    let shown = tree.names.get(&channel.id).cloned().unwrap_or_else(own);
+                    if *gap == Gap::Section {
+                        lines.push(String::new());
+                    }
+                    let (lead, topic) = shown.name.split_at(shown.lead);
                     let words = match look {
-                        Look::Heading(head) => heading(&shown, head),
-                        Look::Room => format!("{}!", shown.name),
-                        _ => shown.name,
+                        Look::Heading(_) if lead.is_empty() => format!("#{topic}"),
+                        Look::Heading(_) => format!("#{lead}|{topic}"),
+                        Look::Room => format!("{topic}!"),
+                        _ => topic.to_owned(),
                     };
-                    (*step, *gap, words)
+                    (*step, words + &beside(&shown))
                 }
                 Line::Run {
                     name,
                     numbers,
                     step,
-                    gap,
+                    ..
                 } => {
-                    let numbers: Vec<_> = numbers.iter().map(|(_, n)| n.as_str()).collect();
-                    (*step, *gap, format!("{name}: {}", numbers.join(" ")))
+                    let numbers = numbers.iter().map(|(place, number)| {
+                        let busy = !state.channels[*place].members.is_empty();
+                        format!("{number}{}", if busy { "!" } else { "" })
+                    });
+                    let numbers: Vec<_> = numbers.collect();
+                    (*step, format!("{name}: {}", numbers.join(" ")))
                 }
-                Line::Area { id, head, gap } => (0, *gap, heading(&tree.names[id], head)),
+                Line::People { number, step, .. } => (*step, format!("> {number}")),
+                Line::Rule { words } => (0, format!("-- {words}")),
             };
-            if gap == Gap::Section {
-                lines.push(String::new());
-            }
-            lines.push("  ".repeat(step) + &words);
+            lines.push(format!("{}{}", "  ".repeat(step), words.trim_end()));
         }
         lines
+    }
+
+    fn lines(places: &[u64]) -> Vec<String> {
+        let state = with(places);
+        read(&state, &laid_out(&state, &[]))
     }
 
     /// The lines from this one up to the next section.
@@ -663,366 +605,169 @@ mod tests {
         let from = lines.iter().position(|line| line == first);
         let from = from.unwrap_or_else(|| panic!("no {first} in {lines:#?}"));
         let rest = &lines[from..];
-        let end = rest.iter().position(String::is_empty);
-        &rest[..end.unwrap_or(rest.len())]
+        let next = |line: &String| line.is_empty() || line.starts_with("--");
+        &rest[..rest.iter().position(next).unwrap_or(rest.len())]
     }
 
     #[test]
-    fn two_hundred_channels_fit_a_screen_for_someone_without_a_rank() {
-        assert_eq!(
-            laid_out(&[899], &[], &[], Standing::default()),
-            [
-                "#Team Büros +8",
-                "",
-                "#Gesellschaftsräume",
-                "Aufenthaltsraum: 1 2 3 4 5 6 7",
-                "Bereitschaft",
-                "Chillout - Lounge",
-                "",
-                "#Support Bereich +10",
-                "",
-                "#Warten auf Support (12–24 Uhr)",
-                "Projektleitung",
-                "Administrator",
-                "Teammitglied",
-                "Bewerbung",
-                "Support (mit Video)",
-                "Verifizierung",
-                "Nicht Erreicht",
-                "Abgeschlossen",
-                "",
-                "#Diplomatiebereich",
-                "Diplo: 1 2 3 4",
-                "",
-                "Eingangshalle!",
-                "",
-                "#Community - Management",
-                "Repräsentanten",
-                "Eingangshalle | bitte [Tag] vorm Namen",
-                "Besprechung",
-                "",
-                "#Eventbereich",
-                "Eventplaner",
-                "Eventraum Eingangshalle",
-                "Eventraum: 1 2 3 4 5 6",
-                "",
-                "#VIP Bereich +4",
-                "#Streamer Bereich +3",
-                "",
-                "#Einwohner Bereich",
-                "Entspannung",
-                "Einwohner: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15",
-                "",
-                "#Polizei +46",
-                "#THW +33",
-                "#Fraktionen +9",
-                "#Gruppierungen +21",
-                "",
-                "#AFK Bereich",
-                "Anderer TS",
-                "Kurz weg",
-                "Lange weg",
-            ]
-        );
+    fn the_whole_server_reads_like_this() {
+        let list = include_str!("scenes/lyl-list.txt");
+        let lines = lines(&[899]);
+        let expected: Vec<_> = list.lines().collect();
+        assert_eq!(lines, expected, "\n{}", lines.join("\n"));
     }
 
+    /// Whoever is where: every channel is there once, with all its people, and nothing else has
+    /// moved, come or gone.
     #[test]
-    fn a_closed_part_shows_where_its_people_are_under_its_one_heading() {
-        // At the police's control room and on patrol, in a waiting room, with the THW.
-        let lines = laid_out(&[899, 943, 948, 1873, 997], &[], &[], Standing::default());
-        let police = [
-            "#Polizei +43",
-            // No office above it says whose it is.
-            "Wartebereich - Polizeipräsident!",
-            "Leitstelle - Altis!",
-            "Alpha!",
-        ];
-        assert_eq!(section(&lines, police[0]), police);
-        assert_eq!(
-            section(&lines, "#THW +32")[..2],
-            ["#THW +32", "Bereitschaftsraum!"]
-        );
-    }
-
-    #[test]
-    fn what_is_yours_starts_open() {
-        let starts_open = |standing, heading: &str| {
-            let lines = laid_out(&[899], &[], &[], standing);
-            lines.iter().any(|line| line == heading)
+    fn people_alone_make_rows_come_and_go() {
+        let alone = with(&[899]);
+        let base = laid_out(&alone, &[]);
+        let place = |line: &Line| match line {
+            Line::Channel { place, .. } | Line::People { place, .. } => Some(*place),
+            _ => None,
         };
-        let nobody = Standing::default();
-        let of = |change: fn(&mut Standing)| {
-            let mut standing = nobody;
-            change(&mut standing);
-            standing
+        // With somebody in it, a row is the same row.
+        let still = |line: &Line| match line.clone() {
+            Line::Channel {
+                place,
+                look: Look::Room | Look::Quiet,
+                step,
+                gap,
+            } => Line::Channel {
+                place,
+                look: Look::Quiet,
+                step,
+                gap,
+            },
+            line => line,
         };
-        for (standing, heading) in [
-            (of(|you| you.police = true), "#Polizei"),
-            (of(|you| you.rescue = true), "#THW"),
-            (of(|you| you.taxi = true), "  #Taxigesellschaft Altis"),
-            (of(|you| you.news = true), "  #Altis News Network"),
-            (of(|you| you.clans = true), "#Gruppierungen"),
-            (of(|you| you.vip = true), "#VIP Bereich"),
-            (of(|you| you.media = true), "#Streamer Bereich"),
-            (of(|you| you.staff = true), "#Team Büros"),
-            (of(|you| you.staff = true), "#Support Bereich"),
-        ] {
-            assert!(starts_open(standing, heading), "{heading} is yours");
-            assert!(!starts_open(nobody, heading), "{heading} isn't");
+        let rows = |tree: &Tree| tree.lines.iter().map(still).collect::<Vec<_>>();
+        for (at, channel) in alone.channels.iter().enumerate() {
+            let state = with(&[899, channel.id]);
+            let tree = laid_out(&state, &[]);
+            assert_eq!(tree.names.len(), base.names.len().max(tree.names.len()));
+            let more = tree.lines.len() - base.lines.len();
+            let own = |line: &&Line| place(line) == Some(at);
+            // A row of its own holds its people. A number and a label have them after it, and a
+            // spacer that has no row gets one.
+            let people = tree.lines.iter().filter(own).count();
+            assert!(more <= 1 && people > 0, "{}: {more}", channel.name);
+            let mut left = rows(&tree);
+            if more == 1 {
+                let new = left.iter().rposition(|line| place(line) == Some(at));
+                left.remove(new.expect("a row"));
+            }
+            assert_eq!(left, rows(&base), "{}", channel.name);
         }
-        // The news network stays shut beside the taxis.
-        let taxi = laid_out(&[899], &[], &[], of(|you| you.taxi = true));
-        assert_eq!(
-            section(&taxi, "#Fraktionen")[..3],
-            [
-                "#Fraktionen",
-                "  #Altis News Network +4",
-                "  #Taxigesellschaft Altis"
-            ]
-        );
-        // A clan has no role that tells: being in one of its channels does.
-        let clan = laid_out(&[3010], &[], &[], nobody);
-        assert_eq!(
-            section(&clan, "#Gruppierungen"),
-            [
-                "#Gruppierungen",
-                "  #Legale",
-                "  #[NLC] Northern Logistics +6",
-                "  #[ACW] Altis Crafting Works",
-                "Eingangsbereich",
-                "Farming!",
-                "Kraftlos [AFK]",
-                "  #[SDP] Sunday Drivers +5",
-                "  #Illegale",
-                "  #[BLK] Black Lake Crew +3",
-                "  #[RRB] RedRiverBoys +4",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_part_opened_reads_without_what_its_heading_says() {
-        let police = Part::Police.id();
-        let lines = laid_out(&[899], &[police], &[], Standing::default());
-        // Its sections are closed until opened, too: 46 channels at once help nobody.
-        assert_eq!(
-            section(&lines, "#Polizei"),
-            [
-                "#Polizei",
-                "  #Polizeileitung +13",
-                "  #Diplo +5",
-                "  #Polizeistreifen - ALTIS +21",
-                "  #Polizeibereich +4",
-                "  #Ausbildungsbereich +3",
-            ]
-        );
-        let lines = laid_out(&[899], &[police, 933], &[], Standing::default());
-        assert_eq!(
-            section(&lines, "#Polizei")[1..6],
-            [
-                "  #Polizeileitung",
-                "Präsidentenbüro",
-                "  Wartebereich",
-                "Direktionsbüro",
-                "  Wartebereich",
-            ]
-        );
-    }
-
-    #[test]
-    fn what_was_set_by_hand_wins_over_what_is_yours() {
-        let police = Standing {
-            police: true,
-            ..Standing::default()
-        };
-        let lines = laid_out(&[949], &[], &[Part::Police.id()], police);
-        assert_eq!(section(&lines, "#Polizei +45"), ["#Polizei +45", "Bravo!"]);
-    }
-
-    /// Whatever is open or closed: nobody is left out, nothing shows twice, and the headings say
-    /// how much isn't there.
-    #[test]
-    fn everyone_shows_once_and_the_rest_is_counted() {
-        let empty = state(&[]);
-        let everywhere: Vec<u64> = empty.channels.iter().map(|channel| channel.id).collect();
-        let parts = [Part::Police, Part::Rescue, Part::Factions, Part::Clans].map(Part::id);
-        let all: HashSet<u64> = everywhere.iter().copied().chain(parts).collect();
-        let none = HashSet::new();
-        for people in everywhere.chunks(7) {
-            for (open, closed) in [(&none, &none), (&all, &none), (&none, &all)] {
-                let shown = with(people);
-                let set = Set {
-                    folded: &none,
-                    open,
-                    closed,
-                };
-                let current = people.first().copied();
-                let tree = tree(&shown.channels, current, set, true, Standing::default());
-                let mut seen = HashSet::new();
-                let mut rooms = 0;
-                for line in &tree.lines {
-                    let places: Vec<usize> = match line {
-                        Line::Channel { place, .. } => vec![*place],
-                        Line::Run { numbers, .. } => numbers.iter().map(|(at, _)| *at).collect(),
-                        Line::Area { id, .. } => {
-                            assert!(seen.insert(*id), "{id} twice");
-                            continue;
-                        }
-                    };
-                    for place in places {
-                        let channel = &shown.channels[place];
-                        assert!(seen.insert(channel.id), "{} twice", channel.id);
-                        rooms += usize::from(channel.spacer().is_none());
-                    }
-                }
-                for id in people {
-                    assert!(seen.contains(id), "{id} is missing");
-                }
-                let closed = tree.heads.values().filter(|head| !head.open);
-                let left_out: usize = closed.map(|head| head.quiet).sum();
-                let every = shown.channels.iter().filter(|one| one.spacer().is_none());
-                assert_eq!(rooms + left_out, every.count(), "{people:?}");
+        let mut seen = BTreeMap::<usize, usize>::new();
+        for line in &base.lines {
+            let places: Vec<usize> = match line {
+                Line::Channel { place, .. } => vec![*place],
+                Line::Run { numbers, .. } => numbers.iter().map(|(at, _)| *at).collect(),
+                _ => Vec::new(),
+            };
+            for place in places {
+                *seen.entry(place).or_default() += 1;
             }
         }
-    }
-
-    /// A label is a place people can stand in, and the headings stay as they are when one does.
-    #[test]
-    fn someone_in_a_label_moves_no_section() {
-        let headings = |places: &[u64]| {
-            let state = with(places);
-            let none = HashSet::new();
-            let set = Set {
-                folded: &none,
-                open: &none,
-                closed: &none,
-            };
-            let tree = tree(&state.channels, None, set, true, Standing::default());
-            let mut heads: Vec<_> = tree.heads.into_iter().collect();
-            heads.sort_unstable_by_key(|(id, _)| *id);
-            let named = |(id, head): (u64, Head)| (tree.names[&id].clone(), head.open, head.quiet);
-            heads.into_iter().map(named).collect::<Vec<_>>()
-        };
-        let before = headings(&[]);
-        let spacers = state(&[]);
-        for channel in spacers.channels.iter().filter(|one| one.spacer().is_some()) {
-            assert_eq!(headings(&[channel.id]), before, "{}", channel.name);
+        for (at, channel) in alone.channels.iter().enumerate() {
+            let rows = seen.get(&at).copied().unwrap_or(0);
+            assert!(rows <= 1, "{} twice", channel.name);
+            assert!(rows == 1 || channel.spacer().is_some(), "{}", channel.name);
         }
-        let lines = laid_out(&[899, 1105, 883], &[], &[], Standing::default());
-        assert_eq!(
-            section(&lines, "#Gruppierungen +21"),
-            ["#Gruppierungen +21", "Gruppierungen!"]
-        );
-        // In a clan's own label, they are under it, as those in its rooms are.
-        let clans = laid_out(&[899, 3006, 3008, 1008], &[], &[], Standing::default());
-        assert_eq!(
-            section(&clans, "#Gruppierungen +20"),
-            [
-                "#Gruppierungen +20",
-                "Legale!",
-                "  #[NLC] Northern Logistics",
-                "Farming!",
-                "  #[ACW] Altis Crafting Works",
-            ]
-        );
-        assert!(lines.contains(&"Warten auf Support!".to_owned()));
-        assert!(lines.contains(&"#Warten auf Support (12–24 Uhr)".to_owned()));
     }
 
-    /// Every clan has its farm and its `AFK`, and both companies an office.
+    /// What was left out of a name must not have been what told it from the next one.
     #[test]
-    fn a_room_in_a_closed_part_says_whose_it_is() {
-        let lines = laid_out(
-            &[899, 3006, 3010, 3021, 1026, 1491],
-            &[],
-            &[],
-            Standing::default(),
-        );
-        assert_eq!(
-            section(&lines, "#Gruppierungen +18"),
-            [
-                "#Gruppierungen +18",
-                "  #[NLC] Northern Logistics",
-                "Farming!",
-                "  #[ACW] Altis Crafting Works",
-                "Farming!",
-                "  #[BLK] Black Lake Crew",
-                "AFK!",
-            ]
-        );
-        assert_eq!(
-            section(&lines, "#Fraktionen +7"),
-            [
-                "#Fraktionen +7",
-                "  #Altis News Network",
-                "Leitungs-Büro!",
-                "  #Taxigesellschaft Altis",
-                "Leitungs-Büro!",
-            ]
-        );
+    fn no_two_rooms_beside_each_other_read_the_same() {
+        let state = with(&[]);
+        let tree = laid_out(&state, &[]);
+        let mut seen = HashSet::new();
+        for channel in state.channels.iter().filter(|one| one.spacer().is_none()) {
+            let own = || Shown::from(channel.name.as_str());
+            let shown = tree.names.get(&channel.id).cloned().unwrap_or_else(own);
+            let name = shown.in_full();
+            assert!(seen.insert((channel.parent, name.clone())), "{name}");
+        }
     }
 
-    /// Counted as what opening shows.
     #[test]
-    fn what_is_folded_away_isnt_counted() {
+    fn people_in_numbered_rooms_come_after_all_the_numbers() {
+        let state = with(&[871, 868, 868, 1712, 1714, 938]);
+        let read = read(&state, &laid_out(&state, &[]));
+        assert_eq!(
+            section(&read, "#Gesellschaftsräume")[1..5],
+            [
+                "Aufenthaltsraum: 1 2! 3 4 5! 6 7",
+                "> 2",
+                "> 5",
+                "Bereitschaft",
+            ]
+        );
+        // The last of them can have a room of its own.
+        let police = section(&read, "#Polizei|leitung");
+        let from = police.iter().position(|line| line.contains(':')).unwrap();
+        assert_eq!(
+            police[from..from + 4],
+            ["Ausbilderbüro: 1 2! 3!", "> 2", "> 3", "  Wartebereich!"]
+        );
+        // One that is opened to everyone stays among them.
+        let mut open = with(&[899]);
+        let room = open.channels.iter_mut().find(|channel| channel.id == 908);
+        room.unwrap().has_password = false;
+        let all = section(&self::read(&open, &laid_out(&open, &[])), "#Events").to_vec();
+        assert_eq!(all, section(&lines(&[899]), "#Events"));
+    }
+
+    #[test]
+    fn people_in_a_label_stand_under_it() {
+        let lines = lines(&[899, 1131, 883, 884, 897, 1008, 854]);
+        assert_eq!(lines[..3], ["#Team Büros", ">", "Projektleitung"]);
+        for (label, next) in [
+            ("-- Fraktionen", &[">", "#Altis News Network"][..]),
+            ("-- Gruppierungen · Legale", &[">"]),
+            ("#Warten auf Support (12–24 Uhr)", &[">", ">"]),
+            // Nobody is ever there, so it is left out until someone is.
+            ("Regeln!", &["--", "Eingangshalle!"]),
+        ] {
+            let at = lines.iter().position(|line| line == label).expect(label);
+            assert_eq!(lines[at + 1..][..next.len()], *next, "{label}");
+        }
+    }
+
+    /// Folded is folded: neither its people nor its channels show, but all others stay.
+    #[test]
+    fn what_you_folded_stays_away() {
+        let state = with(&[899, 948, 943, 868]);
+        let read = read(&state, &laid_out(&state, &[943, 868]));
+        assert_eq!(
+            section(&read, "#Polizei|streifen"),
+            ["#Polizei|streifen", "Leitstelle!"]
+        );
+        assert_eq!(
+            section(&read, "#Gesellschaftsräume")[1..3],
+            ["Aufenthaltsraum: 1 2! 3 4 5 6 7", "Bereitschaft"]
+        );
+        // A room whose people were folded away once, and that nobody is in now, reads as any.
         let state = with(&[899]);
-        let folded = HashSet::from([956]);
-        let none = HashSet::new();
-        let set = Set {
-            folded: &folded,
-            open: &none,
-            closed: &none,
-        };
-        let tree = tree(&state.channels, Some(899), set, true, Standing::default());
-        assert_eq!(tree.heads[&Part::Police.id()].quiet, 43);
-    }
-
-    /// Folded is folded, whether the section is open or not. The channel they are in shows.
-    #[test]
-    fn people_in_a_folded_channel_show_as_that_channel() {
-        let state = with(&[899, 948, 966]);
-        let folded = HashSet::from([943, 942]);
-        let none = HashSet::new();
-        let police = Standing {
-            police: true,
-            ..Standing::default()
-        };
-        for (standing, first) in [(Standing::default(), "#Polizei +24"), (police, "#Polizei")] {
-            let set = Set {
-                folded: &folded,
-                open: &none,
-                closed: &none,
-            };
-            let tree = tree(&state.channels, Some(899), set, true, standing);
-            let lines = read(&state, &tree);
-            let police = section(&lines, first);
-            assert!(police.contains(&"Leitstelle - Altis!".to_owned()));
-            assert!(police.contains(&"Ausbildung I!".to_owned()));
-            assert!(!lines.contains(&"Alpha!".to_owned()));
-        }
+        let folded = laid_out(&state, &[868, 893]);
+        assert_eq!(self::read(&state, &folded), lines(&[899]));
+        // Neither would a label be, that was a channel once.
+        let clan = with(&[899, 3006, 3001]);
+        assert_eq!(laid_out(&clan, &[3001]), laid_out(&clan, &[]));
     }
 
     /// What the server may well change some day.
     #[test]
     fn a_line_or_a_room_more_or_less_changes_no_other_section() {
-        let read_all = |state: &Snapshot| {
-            let none = HashSet::new();
-            let set = Set {
-                folded: &none,
-                open: &none,
-                closed: &none,
-            };
-            read(
-                state,
-                &tree(&state.channels, Some(899), set, true, Standing::default()),
-            )
-        };
+        let read_all = |state: &Snapshot| read(state, &laid_out(state, &[]));
         let before = with(&[899]);
         // The empty row after the support's waiting rooms is gone.
         let mut state = before.clone();
         state.channels.retain(|channel| channel.id != 891);
         assert_eq!(read_all(&state), read_all(&before));
-        // The entrance hall gets a room, and isn't one of the rules above it.
+        // The entrance hall gets a room.
         let hall = state.channels.iter().position(|channel| channel.id == 899);
         state.channels.insert(
             hall.unwrap() + 1,
@@ -1036,59 +781,30 @@ mod tests {
         );
         assert_eq!(
             section(&read_all(&state), "#Eingangshalle"),
-            ["#Eingangshalle", "Garderobe"]
+            ["#Eingangshalle", ">", "Garderobe"]
         );
-    }
-
-    /// Seeing only your own channel's people, nothing says which channels are empty.
-    #[test]
-    fn nothing_is_left_out_while_only_your_own_channels_people_show() {
-        let state = with(&[899]);
-        let folded = HashSet::new();
-        let set = Set {
-            folded: &folded,
-            open: &folded,
-            closed: &folded,
-        };
-        let tree = tree(&state.channels, Some(899), set, false, Standing::default());
-        assert!(tree.heads.is_empty());
-        let rooms = state
-            .channels
-            .iter()
-            .filter(|channel| channel.spacer().is_none());
-        let shown: usize = tree
-            .lines
-            .iter()
-            .map(|line| match line {
-                Line::Channel { place, .. } => state.channels[*place].spacer().is_none().into(),
-                Line::Run { numbers, .. } => numbers.len(),
-                Line::Area { .. } => 0,
-            })
-            .sum();
-        assert_eq!(shown, rooms.count());
+        // The line before the factions is gone, and so is the support's word above its hours.
+        let gone = [1006, 883];
+        state.channels.retain(|channel| !gone.contains(&channel.id));
+        let read = read_all(&state);
+        assert!(read.contains(&"-- Fraktionen".to_owned()));
+        assert!(read.contains(&"#Täglich von 12 - 24  Uhr".to_owned()));
     }
 
     /// The server is theirs to change: a tree without the parts known here is still one.
     #[test]
     fn it_holds_for_another_tree() {
-        let set = HashSet::new();
-        let set = Set {
-            folded: &set,
-            open: &set,
-            closed: &set,
-        };
-        let none = tree(&[], None, set, true, Standing::default());
-        assert!(none.lines.is_empty() && none.labels.is_empty());
+        let none = tree(&[], None, &HashSet::new());
+        assert!(none.lines.is_empty());
         let mut state = state(&[]);
         state.channels.retain(|channel| channel.spacer().is_none());
         for channel in &mut state.channels {
             channel.depth -= 1;
         }
-        let rooms = tree(&state.channels, None, set, true, Standing::default());
-        assert!(rooms.heads.is_empty() && !rooms.lines.is_empty());
+        let rooms = laid_out(&state, &[]);
+        assert!(!rooms.lines.is_empty());
         state.channels.truncate(1);
-        let one = tree(&state.channels, None, set, true, Standing::default());
-        assert_eq!(read(&state, &one), ["Projektleitung"]);
+        assert_eq!(read(&state, &laid_out(&state, &[])), ["Projektleitung"]);
     }
 
     #[test]
@@ -1108,24 +824,109 @@ mod tests {
                 "THW - Gamenight",
             ),
             ("Taxifunk 24/7", "Taxifunk 24/7"),
-            // The day is known, if not the hour.
-            (
-                "Support-Besprechung | 28.12.2026 xx:xx",
-                "Support-Besprechung | 28.12.2026 xx:xx",
-            ),
             // Nothing else in it: better that than an empty row.
             ("🚖🚖", "🚖🚖"),
             ("[xx.xx]", "[xx.xx]"),
         ] {
             assert_eq!(undecorated(name), plain);
         }
-        assert_eq!(heading("🌍[GLI]Global Inc🌍"), "[GLI] Global Inc");
-        assert_eq!(heading("- Legale -"), "Legale");
+        assert_eq!(plain_label("🌍[GLI]Global Inc🌍"), "[GLI] Global Inc");
+        assert_eq!(plain_label("- Legale -"), "Legale");
         assert_eq!(without_lead("THW - Sandkasten", "THW"), Some("Sandkasten"));
         assert_eq!(without_lead("Einwohner 1 [2 User]", "Einwohner"), None);
         assert_eq!(without_lead("Polizeilounge", "Polizei"), None);
-        assert_eq!(without_seats("Diplo 3 - [4 User]"), "Diplo 3");
-        assert_eq!(without_seats("Diplo 1 | max 2. Personen"), "Diplo 1");
-        assert_eq!(without_seats("[4 User]"), "[4 User]");
+    }
+
+    #[test]
+    fn what_describes_a_room_stands_beside_its_name() {
+        for (name, words, note) in [
+            (
+                "Eingangshalle | bitte [Tag] vorm Namen",
+                "Eingangshalle",
+                "bitte [Tag] vorm Namen",
+            ),
+            ("Support (mit Video)", "Support", "mit Video"),
+            ("Diplo 3 - [4 User]", "Diplo 3", "4 User"),
+            ("Methalle / Status: Geschlossen", "Methalle", "Geschlossen"),
+            ("Präsidenten Suite 3.OG", "Präsidenten Suite", "3.OG"),
+            (
+                "Teambesprechung |27.12.2026 20 Uhr",
+                "Teambesprechung",
+                "27.12. 20:00",
+            ),
+            ("Besprechung So. - 15:00 Uhr", "Besprechung", "So. 15:00"),
+            // The day is known, if not the hour.
+            (
+                "Support-Besprechung | 28.12.2026 xx:xx",
+                "Support-Besprechung",
+                "28.12.",
+            ),
+            // One of several, and names that only look as if there were more to them.
+            ("Ausbildung | 1", "Ausbildung | 1", ""),
+            ("Coffee corner 24/7", "Coffee corner 24/7", ""),
+            ("[NLC] Lounge", "[NLC] Lounge", ""),
+            ("(privat)", "(privat)", ""),
+        ] {
+            assert_eq!(noted(name), (words, note.to_owned()));
+        }
+        assert_eq!(hours("Täglich von 12 - 24  Uhr").unwrap(), "12–24 Uhr");
+        assert_eq!(hours("Täglich"), None);
+    }
+
+    #[test]
+    fn a_heading_says_whose_it_is_and_what() {
+        for (label, lead, topic) in [
+            ("Polizeileitung", "Polizei", "leitung"),
+            ("Polizeistreifen - ALTIS", "Polizei", "streifen"),
+            ("Polizeibereich", "Polizei", "bereich"),
+            ("THW - Ausbildungsbereich", "THW ", "Ausbildung"),
+            ("THW", "", "THW"),
+            ("Support Bereich", "", "Support"),
+            ("Diplomatiebereich", "", "Diplomatie"),
+            ("Bereich", "", "Bereich"),
+            ("Altis News Network", "", "Altis News Network"),
+        ] {
+            let heading = Heading::of(label);
+            let (whose, what) = heading.shown.name.split_at(heading.shown.lead);
+            assert_eq!((whose, what), (lead, topic));
+        }
+        let room = |label: &str, name: &str, nested| Heading::of(label).room(name, nested).name;
+        for (label, name, nested, shown) in [
+            (
+                "THW - Bewerbungsbereich",
+                "THW - Bewerbungsgesprächsraum | U1",
+                false,
+                "Gesprächsraum",
+            ),
+            (
+                "Polizei Diplo",
+                "Wartebereich Polizei Diplo",
+                false,
+                "Wartebereich",
+            ),
+            (
+                "Polizeileitung",
+                "Wartebereich - Ausbilder",
+                true,
+                "Wartebereich",
+            ),
+            (
+                "Warten auf Support",
+                "Wartebereich - Ausbilder",
+                false,
+                "Ausbilder",
+            ),
+            (
+                "Community - Management",
+                "Community Besprechung",
+                false,
+                "Besprechung",
+            ),
+            // Not the name of that section, and no compound of it either.
+            ("Support Bereich", "Supportbüro", false, "Supportbüro"),
+            ("Team Büros", "Teamspeak", false, "Teamspeak"),
+        ] {
+            assert_eq!(room(label, name, nested), shown);
+        }
     }
 }

@@ -975,18 +975,36 @@ fn slider_over(
 /// The viewport is a column: in a row (`el()`), the content stretches to the viewport's own
 /// height, nothing overflows and the wheel does nothing.
 pub fn scroll_page(k: &Kit, key: &str, content: El) -> El {
+    k.scroll_bar(page(key, content))
+}
+
+/// A [`scroll_page`] whose rows come and go by themselves: what you have scrolled to stays where
+/// it is while they do above it. A row brought into view is clear of the faded edge, and of a
+/// heading that stays there. `scrolled` hears of every frame in which somebody scrolls it.
+pub fn scroll_list(k: &Kit, key: &str, content: El, scrolled: fn(&mut App, &Tx)) -> El {
+    let list = page(key, content).scroll_anchor().scroll_margin(30.0);
     k.scroll_bar(
-        col()
-            .key(key.to_owned())
-            .grow(1.0)
-            .min_h(0.0)
-            .w_full()
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .scroll_edge_fade(18.0)
-            .child(content),
+        list.on_scroll_offset_state(move |s: &mut App, at, tx: &mut Tx| {
+            use rune::ScrollSource::{Direct, EdgeReturn, Momentum};
+            if matches!(at.source, Direct | Momentum | EdgeReturn) {
+                scrolled(s, tx);
+            }
+            tx.live_only();
+        }),
     )
+}
+
+fn page(key: &str, content: El) -> El {
+    col()
+        .key(key.to_owned())
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(18.0)
+        .child(content)
 }
 
 /// A single-line field bound to one of the editors in `UiState`.
