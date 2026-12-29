@@ -413,6 +413,8 @@ pub struct UiState {
     /// The password prompt a server's refusal opens.
     pub prompt_password: TextEdit,
     pub poke_message: TextEdit,
+    /// What you write back on the card of whoever poked you.
+    pub poke_reply: TextEdit,
     /// The search in the dialog with somebody's groups.
     pub group_search: TextEdit,
     pub away_message: TextEdit,
@@ -617,6 +619,7 @@ impl Default for UiState {
             server_password: TextEdit::new("").secure(),
             prompt_password: TextEdit::new("").secure(),
             poke_message: TextEdit::new(""),
+            poke_reply: TextEdit::new(""),
             group_search: TextEdit::new(""),
             away_message: TextEdit::new(""),
             moderation_reason: TextEdit::new(""),
@@ -820,6 +823,8 @@ impl App {
             .as_ref()
             .map_or(String::new(), |draft| draft.message.clone());
         mirror(&mut self.ui.poke_message, &poke);
+        let reply = self.server().pokes.draft().to_owned();
+        mirror(&mut self.ui.poke_reply, &reply);
         let groups = self.server().group_edit.as_ref();
         let group_query = groups.map_or(String::new(), |draft| draft.query.clone());
         mirror(&mut self.ui.group_search, &group_query);
@@ -885,8 +890,15 @@ pub const MARKED: Duration = Duration::from_millis(1800);
 
 /// Runs one message on the UI thread and carries out what it returns.
 pub fn dispatch(s: &mut App, tx: &mut Tx, message: Message) {
+    let closing = matches!(message, Message::DismissPoke(_) | Message::SendPokeReply);
+    let waiting = s.server().pokes.len();
     if !dispatch_visible(s, tx, message) {
         tx.live_only();
+    }
+    // Rune hands the keyboard of a card that goes to what is beside it, the next one's field or
+    // close button, and what you type on would answer or close that.
+    if closing && s.server().pokes.len() < waiting {
+        tx.blur();
     }
 }
 

@@ -43,6 +43,7 @@ mod onboarding;
 mod onboarding_app;
 mod pacing;
 mod permissions;
+mod pokes;
 mod presence;
 mod profiler;
 #[cfg(windows)]
@@ -100,6 +101,7 @@ use alerts::{Alerts, Source};
 use connection_charts::ConnectionHistory;
 use flexspeak_api::usage::Metric;
 use icons::Icon;
+use pokes::{Poke, Pokes};
 use ui::Task;
 
 const MIN_SIZE: (f32, f32) = (760.0, 560.0);
@@ -669,8 +671,8 @@ struct ServerSession {
     group_edit: Option<GroupEditDraft>,
     /// The server was asked for its groups and doesn't show them all.
     groups_hidden: bool,
-    /// Pokes received and not yet read, oldest first.
-    pokes: Vec<Poke>,
+    /// Pokes received and not yet closed or answered.
+    pokes: Pokes,
     /// Pokes that arrived while another server was active, for the marker on the rail.
     unseen_pokes: u32,
     /// Channel and server lines that named you while another server was active.
@@ -954,7 +956,7 @@ impl ServerSession {
             moderation: None,
             group_edit: None,
             groups_hidden: false,
-            pokes: Vec::new(),
+            pokes: Pokes::default(),
             unseen_pokes: 0,
             unseen_mentions: 0,
             chat: chat::Chat::default(),
@@ -1610,15 +1612,6 @@ impl GroupMark {
     }
 }
 
-/// A poke someone sent you.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Poke {
-    from: String,
-    /// What their private conversation is filed under (`chat_key`), for Reply.
-    key: String,
-    message: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Home,
@@ -1827,6 +1820,7 @@ fn trace_message(message: &Message) {
             | Message::ServerPassword(_)
             | Message::PromptPassword(_)
             | Message::PokeText(_)
+            | Message::PokeReply(_)
             | Message::AwayText(_)
             | Message::ModerationReason(_)
             | Message::GroupQuery(_)
@@ -3168,9 +3162,16 @@ enum Message {
     ComeBack,
     /// Switches the channel menu to About Channel and asks the server for its description.
     AboutChannel(u64),
-    DismissPoke,
-    /// Closes the poke on top and opens the private chat with whoever sent it.
-    ReplyPoke,
+    /// Closes somebody's pokes, by the key of their conversation as in those after it.
+    DismissPoke(String),
+    /// Moves the field for a reply to somebody's card.
+    PokeReplyTo(String),
+    /// What you write back on the card that has the field.
+    PokeReply(String),
+    /// Sends it, and closes the card.
+    SendPokeReply,
+    /// Opens the private chat with them instead, and closes the card.
+    OpenPokeChat(String),
     /// Asks to kick or ban these clients; nothing happens until it's confirmed.
     OpenModeration(Vec<u16>, client::Moderation),
     ModerationReason(String),
@@ -3856,6 +3857,8 @@ impl App {
         self.ui.servers_menu = None;
         self.ui.share_menu = None;
         self.ui.found_me = false;
+        // It was for whoever poked you there, not for somebody here.
+        self.ui.poke_reply.focused = false;
         let new = self.server_mut();
         apply_stream_view(&mut new.streaming, view);
         new.streaming.others_hidden = others_hidden;
@@ -4432,11 +4435,11 @@ impl App {
             About::Messages(_, scope) => {
                 return self.update(Message::Chat(chat::Action::Open(scope)));
             }
-            // Its card lies over whatever is open; the others waiting come after it.
+            // Its card lies over whatever is open, ready to answer; the others come after it.
             About::Poke(_, key) => {
-                let pokes = &mut self.server_mut().pokes;
-                if let Some(at) = pokes.iter().position(|poke| poke.key == key) {
-                    pokes[..=at].rotate_right(1);
+                if self.server().pokes.has(&key) {
+                    self.server_mut().pokes.bring_forward(&key);
+                    self.ui.poke_reply.focused = true;
                 }
             }
             About::Watch(_) | About::Microphone(_) => {
@@ -10260,18 +10263,19 @@ impl App {
             Message::CancelAway => self.server_mut().away_draft = None,
             Message::ComeBack => self.set_away(None),
             Message::AboutChannel(id) => self.ask_about_channel(id),
-            Message::DismissPoke => {
-                if !self.server().pokes.is_empty() {
-                    self.server_mut().pokes.remove(0);
-                }
+            Message::DismissPoke(key) => {
+                self.close_poke(&key);
             }
-            Message::ReplyPoke => {
-                if self.server().pokes.is_empty() {
-                    return Task::none();
-                }
-                let poke = self.server_mut().pokes.remove(0);
-                self.chat_write_to(poke.key, &poke.from);
+            Message::PokeReplyTo(key) => {
+                self.server_mut().pokes.reply_to(&key);
+                self.ui.poke_reply.focused = true;
             }
+            Message::PokeReply(text) => {
+                let text = chat::fitting(&text).to_owned();
+                self.server_mut().pokes.write(text);
+            }
+            Message::SendPokeReply => self.send_poke_reply(),
+            Message::OpenPokeChat(key) => self.open_poke_chat(&key),
             Message::OpenModeration(ids, action) => {
                 let people = self.others(&ids);
                 if self.live() && !people.is_empty() {
@@ -11272,9 +11276,6 @@ impl App {
                     },
                     about: notify::About::Poke(id, key.clone()),
                 });
-                if session.pokes.len() >= 10 {
-                    session.pokes.remove(0);
-                }
                 session.pokes.push(Poke { from, key, message });
                 if !active {
                     session.unseen_pokes = session.unseen_pokes.saturating_add(1);
@@ -13040,6 +13041,61 @@ impl App {
         self.chat_seen();
     }
 
+    /// Closes somebody's pokes, and hands back what was written on their card. The field that is
+    /// on the next one then waits to be pressed, so that nothing typed on goes to them.
+    fn close_poke(&mut self, key: &str) -> String {
+        let pokes = &mut self.server_mut().pokes;
+        let had_field = pokes.to() == Some(key);
+        let written = pokes.close(key);
+        if had_field {
+            self.ui.poke_reply.focused = false;
+        }
+        written
+    }
+
+    /// Sends what was written on a poke's card as a private message, and closes the card. It
+    /// stays, with what is on it, where they can't be written to.
+    fn send_poke_reply(&mut self) {
+        let pokes = &self.server().pokes;
+        let written = pokes.draft().to_owned();
+        let Some(key) = pokes.to().map(str::to_owned) else {
+            return;
+        };
+        let scope = chat::Scope::Private(key.clone());
+        let (Some(text), Some(target)) = (chat::outgoing(&written), self.chat_target(&scope))
+        else {
+            return;
+        };
+        self.begin_alert(Source::Chat);
+        let number = self.server_mut().chat.number();
+        if self.command(client::Command::Chat(target, text.clone(), Some(number))) {
+            let chat = &mut self.server_mut().chat;
+            chat.sent_beside(number, scope, &text, &written, Instant::now());
+            self.close_poke(&key);
+        }
+    }
+
+    /// Opens the conversation with whoever poked you, with what was written on their card in its
+    /// box unless something waits there already. The card stays where there is none to open.
+    fn open_poke_chat(&mut self, key: &str) {
+        let pokes = &self.server().pokes;
+        let Some(name) = (pokes.iter().rfind(|poke| poke.key == key)).map(|poke| poke.from.clone())
+        else {
+            return;
+        };
+        let known = self.server().chat.peer(key).is_some() || self.private_target(key).is_some();
+        if !self.live() || !known {
+            return;
+        }
+        let written = self.close_poke(key);
+        self.chat_come_back();
+        self.chat_write_to(key.to_owned(), &name);
+        let chat = &mut self.server_mut().chat;
+        if chat.draft.is_empty() && chat.target == chat::Scope::Private(key.to_owned()) {
+            chat.draft = written;
+        }
+    }
+
     /// Shows a conversation and points the message box at it. `name` is whom it is with. One Feed
     /// shows one that can't be written to alone, as the box would only be locked by it.
     fn chat_turn_to(&mut self, scope: chat::Scope, name: &str) {
@@ -13239,14 +13295,10 @@ impl App {
             }
             Action::Show(id) => self.chat_show(id),
             Action::Draft(text) => {
-                let mut end = text.len().min(chat::MAX_BYTES);
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
                 let chat = &mut self.server_mut().chat;
                 // More than a character over: a paste was cut, which the box says.
                 chat.draft_cut = text.len() > chat::MAX_BYTES + 4;
-                chat.draft = text[..end].to_owned();
+                chat.draft = chat::fitting(&text).to_owned();
             }
             Action::Send => {
                 let chat = &self.server().chat;
@@ -15993,7 +16045,7 @@ mod tests {
         assert_eq!(app.session(second).unwrap().unseen_pokes, 2);
         assert!(
             app.server().pokes.is_empty(),
-            "no dialog over the active view"
+            "no card over the active view"
         );
         let _ = app.update(Message::SwitchServer(second));
         assert_eq!(app.session(second).unwrap().unseen_pokes, 0);
@@ -18740,9 +18792,9 @@ mod tests {
         // Back at the window, its card is still to be closed.
         let _ = app.update(Message::WindowFocus(true));
         assert_eq!(app.toast_links, [mara, theo.clone()]);
-        let _ = app.update(Message::DismissPoke);
+        let _ = app.update(Message::DismissPoke("uid-2".into()));
         assert_eq!(app.toast_links, [theo]);
-        let _ = app.update(Message::ReplyPoke);
+        let _ = app.update(Message::OpenPokeChat("uid-3".into()));
         assert!(app.toast_links.is_empty());
 
         // The server went away meanwhile, and the card with it: it waits until you are back.
@@ -20587,11 +20639,11 @@ mod tests {
             commands.try_recv(),
             Ok(client::Command::Poke(ids, message)) if ids == [2] && message == "Raid now"
         ));
-        for from in ["Mara", "Theo"] {
+        for (from, key) in [("Mara", "uid-8"), ("Theo", "uid-9")] {
             let _ = app.update(Message::Backend(
                 id,
                 client::Event::Poked {
-                    key: "uid-9".into(),
+                    key: key.into(),
                     from: from.into(),
                     sender: 9,
                     message: String::new(),
@@ -20599,7 +20651,7 @@ mod tests {
             ));
         }
         assert_eq!(app.server().pokes.len(), 2);
-        let _ = app.update(Message::DismissPoke);
+        let _ = app.update(Message::DismissPoke("uid-8".into()));
         assert_eq!(app.server().pokes[0].from, "Theo");
         let _ = app.update(Message::OpenPoke(2));
         let _ = app.update(Message::Backend(id, client::Event::Stopped(None)));
@@ -22452,7 +22504,7 @@ mod tests {
                 message: String::new(),
             },
         ));
-        let _ = app.update(Message::ReplyPoke);
+        let _ = app.update(Message::OpenPokeChat("uid-41".into()));
         assert_eq!(app.server().chat.target, bot);
         // Someone the tree shows has their number now: they have gone.
         let mut state = app.server().state.clone();
@@ -22598,7 +22650,7 @@ mod tests {
             channel.members.retain(|member| member.id != 2);
         }
         let _ = app.update(Message::Backend(id, client::Event::State(state)));
-        let _ = app.update(Message::ReplyPoke);
+        let _ = app.update(Message::OpenPokeChat("uid-2".into()));
         let mara = chat::Scope::Private("uid-2".into());
         assert_eq!(app.server().chat.target, mara);
         let _ = app.update(Message::Chat(chat::Action::Draft("hm?".into())));
@@ -22786,6 +22838,48 @@ mod tests {
             ]
         );
         assert!(lines[0].other().is_none(), "The server can't be written to");
+    }
+
+    #[test]
+    fn a_reply_on_a_pokes_card_goes_to_them_and_leaves_the_message_box_alone() {
+        let (mut app, mut commands) = session_fixture();
+        let id = app.active.unwrap();
+        let poke = |app: &mut App| {
+            let _ = app.update(Message::Backend(
+                id,
+                client::Event::Poked {
+                    from: "Mara".into(),
+                    key: "uid-2".into(),
+                    sender: 2,
+                    message: "raid?".into(),
+                },
+            ));
+        };
+        poke(&mut app);
+        let _ = app.update(Message::Chat(chat::Action::Draft("gg every".into())));
+        let _ = app.update(Message::SendPokeReply);
+        assert!(commands.try_recv().is_err(), "nothing written yet");
+        let _ = app.update(Message::PokeReply("two minutes".into()));
+        let _ = app.update(Message::SendPokeReply);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(client::Command::Chat(client::ChatTarget::Client(2), text, Some(_)))
+                if text == "two minutes"
+        ));
+        assert!(app.server().pokes.is_empty() && !app.ui.poke_reply.focused);
+        let chat = &app.server().chat;
+        assert_eq!(chat.target, chat::Scope::Channel);
+        assert_eq!(chat.draft, "gg every");
+
+        // The chat takes over what was begun on the card.
+        let _ = app.update(Message::Chat(chat::Action::Draft(String::new())));
+        poke(&mut app);
+        let _ = app.update(Message::PokeReply("actually".into()));
+        let _ = app.update(Message::OpenPokeChat("uid-2".into()));
+        let chat = &app.server().chat;
+        assert_eq!(chat.target, chat::Scope::Private("uid-2".into()));
+        assert_eq!(chat.draft, "actually");
+        assert!(app.server().pokes.is_empty());
     }
 
     #[test]
@@ -23370,7 +23464,7 @@ mod tests {
         assert_eq!(
             app.server().chat.unread_private(),
             0,
-            "A poke has its own dialog and chime"
+            "A poke has its own card and chime"
         );
     }
 

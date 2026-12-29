@@ -197,10 +197,7 @@ fn longest_names(app: &mut App) {
                 );
             }
         }
-        for poke in &mut session.pokes {
-            poke.from = PERSON.into();
-            poke.message = FILE.into();
-        }
+        session.pokes.rename_all(PERSON, FILE);
         let drafts = (session.poke.iter_mut().map(|draft| &mut draft.people))
             .chain(session.moderation.iter_mut().map(|draft| &mut draft.people))
             .chain(session.group_edit.iter_mut().map(|draft| &mut draft.people));

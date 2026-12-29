@@ -1,9 +1,11 @@
 //! Notices: cards stacked in the window's top corner, one per problem, all the same shape as
-//! the update card: a tinted badge, a title, a sentence or two, a close button, and at most one
-//! thing to do about it. They never cover the window or take the keyboard. A problem that is a
+//! the update card: a glyph in the tint of what it is about, a title, a sentence or two, a close
+//! button, and at most one thing to do about it. That is a quiet button: only a card that asks
+//! you something has a Primary one. They never cover the window or take the keyboard. A poke is
+//! a card too, with what they said and a field to answer in. A problem that is a
 //! state (a missing device, a shortcut another app holds) closes itself once it recovers, a
 //! one-off failure fades after a few seconds, and any card can be closed. Only someone who asks
-//! to watch your share stays until you answer.
+//! to watch your share, or poked you, stays until you answer.
 
 use rune::{Color, El, Icon, col, el, icon, row, text};
 use rune_kit::Kit;
@@ -13,12 +15,15 @@ use super::widgets::{Variant, button, icon_button, pulse};
 use super::{icons, streams};
 use crate::alerts::{Incident, Severity, Source};
 use crate::identity_app::{Card, Msg};
+use crate::pokes::Poke;
 use crate::shortcuts::Binding;
 use crate::{App, Message, ServerSession, SettingsPage, ShareEnd};
 
 pub const WIDTH: f32 = 340.0;
 /// Cards past this many wait behind a count, so the stack can't fill the window.
 const SHOWN: usize = 3;
+/// Of what one person said in several pokes, the last few show; the chat has them all.
+const SAID: usize = 3;
 /// Longer details are cut here; the rest is in the log or the settings it points to.
 const LIMIT: usize = 200;
 
@@ -41,6 +46,7 @@ pub fn over_settings() -> El {
 /// hasn't room for both.
 pub fn stack(s: &App, t: &Theme, k: &Kit) -> Option<El> {
     let request = watch_request(s, t);
+    let pokes = poked(s, t, k);
     let update = super::updates::notice(s, t, k);
     let message = super::chat::toast(s, t);
     let microphone = microphone_on(s, t).or_else(|| muted_talk(s, t));
@@ -56,6 +62,7 @@ pub fn stack(s: &App, t: &Theme, k: &Kit) -> Option<El> {
     let mut visible = s.alerts.visible();
     visible.retain(|incident| !said_on_the_page(s, incident.source));
     if request.is_none()
+        && pokes.is_empty()
         && update.is_none()
         && message.is_none()
         && microphone.is_none()
@@ -75,6 +82,7 @@ pub fn stack(s: &App, t: &Theme, k: &Kit) -> Option<El> {
         .gap(8.0)
         // Somebody waits for an answer, and not for long.
         .children(request)
+        .children(pokes)
         .children(update)
         .children(message)
         .children(microphone)
@@ -141,7 +149,7 @@ pub fn top(
     close_key: &str,
     close: Option<Message>,
 ) -> El {
-    heading(t, badge(glyph, tint), title, detail.into()).child(close_button(t, close_key, close))
+    heading(t, mark(glyph, tint), title, detail.into()).child(close_button(t, close_key, close))
 }
 
 /// Closes a card, in its top corner.
@@ -151,7 +159,7 @@ pub fn close_button(t: &Theme, key: &str, close: Option<Message>) -> El {
         .mr(-6.0)
 }
 
-/// A card's top without a way to close it, led by `mark`, usually a badge. A title alone stands
+/// A card's top without a way to close it, led by `mark`, usually a glyph. A title alone stands
 /// in the mark's middle.
 pub fn heading(
     t: &Theme,
@@ -228,7 +236,7 @@ fn watch_request(s: &App, t: &Theme) -> Option<El> {
     let detail = (!notes.is_empty()).then(|| notes.join(" · "));
     Some(
         card(t, key, title.clone())
-            .child(heading(t, badge(&icons::EYE, t.accent), title, detail))
+            .child(heading(t, mark(&icons::EYE, t.accent), title, detail))
             .child(streams::request_answers(t, session.id, share, viewer).self_end()),
     )
 }
@@ -431,8 +439,8 @@ fn ended_shares(s: &App, t: &Theme, session: &ServerSession) -> Option<El> {
                 } else {
                     "Share Again"
                 },
-                Some(&icons::SCREEN_SHARE),
-                Variant::Primary,
+                None,
+                Variant::Secondary,
                 Some(Message::EndedShares(id, true)),
             ))),
     )
@@ -493,7 +501,7 @@ fn asking(t: &Theme, glyph: &'static Icon, title: &'static str, about: impl Into
         .w_full()
         .gap(12.0)
         .items_start()
-        .child(badge(glyph, t.accent))
+        .child(mark(glyph, t.accent))
         .child(
             col()
                 .grow(1.0)
@@ -535,23 +543,142 @@ fn sync_choice(s: &App, t: &Theme) -> Option<El> {
     )
 }
 
-/// The round mark a card starts with.
-fn badge(glyph: &'static Icon, tint: Color) -> El {
-    round(tint).child(icon(glyph, 16.0).color(tint).a11y_hidden())
+/// The side of what a card starts with, as tall as its title's line.
+pub const MARK: f32 = 18.0;
+
+/// The glyph a card starts with.
+fn mark(glyph: &'static Icon, tint: Color) -> El {
+    mark_place().child(icon(glyph, 16.0).color(tint))
 }
 
-/// The same mark while something is under way.
-pub fn busy_badge(t: &Theme) -> El {
-    round(t.accent).child(pulse(t.accent))
+/// In its place while something is under way.
+pub fn busy_mark(t: &Theme) -> El {
+    mark_place().child(pulse(t.accent))
 }
 
-fn round(tint: Color) -> El {
-    el().size(32.0, 32.0)
-        .radius(16.0)
-        .center()
-        .fill(tint.alpha(0.14))
-        .border(1.0, tint.alpha(0.28))
-        .a11y_hidden()
+fn mark_place() -> El {
+    el().size(MARK, MARK).shrink_by(0.0).center().a11y_hidden()
+}
+
+/// Everybody who poked you on the server on screen, a card each until you answer or close it.
+fn poked(s: &App, t: &Theme, k: &Kit) -> Vec<El> {
+    let pokes = &s.server().pokes;
+    let people = pokes.people();
+    let more = people.len().saturating_sub(SHOWN);
+    // The one with the field is always among them, in the last place where it came later.
+    let field = (people.iter()).position(|theirs| Some(&*theirs[0].key) == pokes.to());
+    let shown = (0..people.len().min(SHOWN)).map(|at| {
+        let last = at + 1 == SHOWN;
+        &people[field.filter(|field| last && *field > at).unwrap_or(at)]
+    });
+    let mut cards: Vec<El> = shown.map(|theirs| poke_card(s, t, k, theirs)).collect();
+    cards.extend((more > 0).then(|| {
+        let who = if more == 1 { "person" } else { "people" };
+        text(format!("{more} more {who} poked you"))
+            .font(ty::SMALL)
+            .color(t.faint)
+            .self_end()
+            .mr(4.0)
+    }));
+    cards
+}
+
+/// What somebody said with their pokes, the last in full ink, and on one card the field to
+/// answer in. Nothing takes the keyboard until the field is pressed. Pressed elsewhere, the
+/// card opens the chat with them.
+fn poke_card(s: &App, t: &Theme, k: &Kit, theirs: &[&Poke]) -> El {
+    let last = theirs[theirs.len() - 1];
+    let (name, key) = (&last.from, &last.key);
+    let what = match theirs.len() {
+        1 => "poked you".to_owned(),
+        count => format!("poked you {count} times"),
+    };
+    // Also somebody the tree leaves out, such as a server query client.
+    let reachable = s.live() && s.private_target(key).is_some();
+    let has_field = s.server().pokes.to() == Some(key);
+    let reply = (reachable && !has_field).then(|| {
+        button(
+            t,
+            &format!("poke-reply-to-{key}"),
+            "Reply",
+            None,
+            Variant::Ghost,
+            Some(Message::PokeReplyTo(key.clone())),
+        )
+        .my(-5.0)
+    });
+    let close = icon_button(
+        t,
+        &format!("poke-close-{key}"),
+        &icons::CLOSE,
+        "Close",
+        Variant::Ghost,
+        Some(Message::DismissPoke(key.clone())),
+    );
+    let top = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(mark(&icons::POKE, t.accent))
+        .child(
+            text(name.clone())
+                .font(ty::BODY_STRONG)
+                .color(t.text)
+                .truncate_fade()
+                .min_w(0.0),
+        )
+        .child(
+            text(what.clone())
+                .font(ty::BODY)
+                .color(t.muted)
+                .shrink_by(0.0),
+        )
+        .child(el().grow(1.0))
+        .children(reply)
+        .child(close.my(-5.0).mr(-6.0));
+    let said: Vec<&String> = (theirs.iter())
+        .map(|poke| &poke.message)
+        .filter(|message| !message.is_empty())
+        .collect();
+    let said = &said[said.len().saturating_sub(SAID)..];
+    let words = said.iter().enumerate().map(|(at, message)| {
+        // Its web addresses are links, as they are in chat.
+        let found = crate::chat::links(message);
+        let words = super::chat::linked(t, (*message).clone(), found, Vec::new());
+        let words = if at + 1 == said.len() {
+            words.font(ty::POKE).color(t.text)
+        } else {
+            words.font(ty::BODY).color(t.muted)
+        };
+        words.wrap().wrap_anywhere().w_full()
+    });
+    let words = (!said.is_empty()).then(|| col().w_full().gap(4.0).children(words));
+    let field = (reachable && has_field).then(|| {
+        super::widgets::field(
+            k,
+            &s.ui.poke_reply,
+            |s| &mut s.ui.poke_reply,
+            &format!("Reply to {name}…"),
+            Some(Message::PokeReply),
+            Some(Message::SendPokeReply),
+        )
+    });
+    let label = match said.last() {
+        Some(message) => format!("{name} {what}: {message}"),
+        None => format!("{name} {what}"),
+    };
+    let mut card = card(t, format!("poked-{key}"), label)
+        .gap(10.0)
+        .child(top)
+        .children(words)
+        .children(field);
+    if s.live() {
+        card = card
+            .cursor(rune::Cursor::Pointer)
+            .hover(t.wash(0.04))
+            .on_background_press(super::send(Message::OpenPokeChat(key.clone())));
+    }
+    card
 }
 
 /// You connected with the microphone on. In the red of what is live, since people hear you.
@@ -595,8 +722,8 @@ fn microphone_on(s: &App, t: &Theme) -> Option<El> {
                         t,
                         "notice-mic-on-mute",
                         "Mute",
-                        Some(&icons::MIC_OFF),
-                        Variant::Primary,
+                        None,
+                        Variant::Secondary,
                         Some(Message::MicNoticeMute),
                     )),
             ),
@@ -635,8 +762,8 @@ fn muted_talk(s: &App, t: &Theme) -> Option<El> {
                         t,
                         "notice-muted-talk-unmute",
                         "Unmute",
-                        Some(&icons::MIC),
-                        Variant::Primary,
+                        None,
+                        Variant::Secondary,
                         Some(Message::Mute),
                     )),
             ),
@@ -671,8 +798,8 @@ fn caffeine_low(s: &App, t: &Theme) -> Option<El> {
                 t,
                 "notice-caffeine-add",
                 "Add a Can",
-                Some(&icons::PLUS),
-                Variant::Primary,
+                None,
+                Variant::Secondary,
                 Some(Message::CaffeineLowClose(true)),
             ))),
     )
@@ -737,13 +864,13 @@ fn alert(s: &App, t: &Theme, incident: &Incident) -> El {
         &format!("notice-close-{}", incident.id),
         Some(Message::DismissAlert(incident.id)),
     ));
-    if let Some((label, glyph, message)) = action(s, incident) {
+    if let Some((label, message)) = action(s, incident) {
         card = card.child(row().w_full().justify_end().child(button(
             t,
             &format!("notice-action-{}", incident.id),
             label,
-            Some(glyph),
-            Variant::Primary,
+            None,
+            Variant::Secondary,
             Some(message),
         )));
     }
@@ -769,13 +896,9 @@ fn said_on_the_page(s: &App, source: Source) -> bool {
 }
 
 /// The one thing a card can offer to do about its problem, if any.
-fn action(s: &App, incident: &Incident) -> Option<(&'static str, &'static Icon, Message)> {
+fn action(s: &App, incident: &Incident) -> Option<(&'static str, Message)> {
     let settings = |label, page| {
-        (s.settings_page != Some(page)).then_some((
-            label,
-            &icons::SETTINGS,
-            Message::OpenSettings(page),
-        ))
+        (s.settings_page != Some(page)).then_some((label, Message::OpenSettings(page)))
     };
     match incident.source {
         Source::Connection | Source::Dropped => {
@@ -789,11 +912,7 @@ fn action(s: &App, incident: &Incident) -> Option<(&'static str, &'static Icon, 
                 .position(|server| server.address.trim() == address)?;
             // Trying again changes nothing while who you are there isn't on this computer.
             if s.identities.name(&s.servers[index].identity).is_none() {
-                return Some((
-                    "Choose Identity…",
-                    &icons::KEY_ROUND,
-                    Message::EditIdentity(index),
-                ));
+                return Some(("Choose Identity…", Message::EditIdentity(index)));
             }
             Some((
                 if incident.source == Source::Dropped {
@@ -801,17 +920,14 @@ fn action(s: &App, incident: &Incident) -> Option<(&'static str, &'static Icon, 
                 } else {
                     "Try Again"
                 },
-                &icons::CONNECT,
                 Message::Connect(index),
             ))
         }
-        Source::Install => (s.install_offer.is_some() && !s.installing).then_some((
-            "Try Again",
-            &icons::DOWNLOAD,
-            Message::Install,
-        )),
+        Source::Install => {
+            (s.install_offer.is_some() && !s.installing).then_some(("Try Again", Message::Install))
+        }
         // As when it reopens by itself: the installed copy takes you back where you are.
-        Source::Installed => Some(("Quit", &icons::DISCONNECT, Message::Installed(Ok(())))),
+        Source::Installed => Some(("Quit", Message::Installed(Ok(())))),
         // Setup has no Settings window to open.
         _ if s.onboarding.is_some() => None,
         Source::Audio | Source::AudioFallback => settings("Choose Output", SettingsPage::Audio),

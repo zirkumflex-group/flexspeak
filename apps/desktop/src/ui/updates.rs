@@ -18,9 +18,9 @@ fn send(event: Event) -> Option<Message> {
     Some(Message::Updater(event))
 }
 
-/// A ring that fills clockwise from twelve o'clock, with the percentage inside.
-pub fn ring(t: &Theme, key: &str, progress: &Progress, diameter: f32, label: bool) -> El {
-    let stroke = if diameter >= 30.0 { 3.0 } else { 2.5 };
+/// A ring that fills clockwise from twelve o'clock.
+pub fn ring(t: &Theme, key: &str, progress: &Progress, diameter: f32) -> El {
+    let stroke = 2.5;
     let centre = diameter / 2.0;
     let r = centre - stroke / 2.0 - 0.5;
     let point = |angle: f32| [centre + r * angle.cos(), centre + r * angle.sin()];
@@ -53,14 +53,6 @@ pub fn ring(t: &Theme, key: &str, progress: &Progress, diameter: f32, label: boo
         e = e
             .range_value(f64::from(fraction), 0.0, 1.0)
             .a11y_value(format!("{}%", (fraction * 100.0).round()));
-        if label {
-            e = e.child(
-                text(format!("{}", (fraction * 100.0).floor()))
-                    .font(ty::NUMERIC)
-                    .color(t.text)
-                    .a11y_hidden(),
-            );
-        }
     }
     e
 }
@@ -196,11 +188,11 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
     let (title, top) = match &u.phase {
         Phase::Idle => return None,
         Phase::Available => badged(&icons::DOWNLOAD, t.accent, "Update available", version),
-        // The ring stands where the other cards have their badge, a little larger than it.
+        // The ring stands where the other cards have their glyph; the detail has the figures.
         Phase::Downloading(progress) => {
             let title = "Downloading update";
-            let ring = ring(t, "update-ring", progress, 36.0, true);
-            let ring = ring.mt(-2.0).mb(-2.0).ml(-2.0).mr(-2.0);
+            let ring = ring(t, "update-ring", progress, super::notices::MARK);
+            let ring = ring.shrink_by(0.0);
             let detail = format!("{} · {}", amount(progress), speed(progress));
             let top = super::notices::heading(t, ring, title, detail).child(
                 super::notices::close_button(t, "dismiss-update", send(Event::Dismiss)),
@@ -212,7 +204,7 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
         Phase::Installing => {
             let title = "Installing update…";
             let detail = "Flexspeak reopens in a moment.".to_owned();
-            let busy = super::notices::busy_badge(t);
+            let busy = super::notices::busy_mark(t);
             (title, super::notices::heading(t, busy, title, detail))
         }
         Phase::Installed => badged(
@@ -250,8 +242,8 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
             t,
             "download-update",
             "Download",
-            Some(&icons::DOWNLOAD),
-            Variant::Primary,
+            None,
+            Variant::Secondary,
             send(Event::Download),
         )),
         Phase::Downloading(_) => Some(button(
@@ -267,8 +259,8 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
                 t,
                 "restart-update",
                 "Restart",
-                Some(&icons::ROTATE_CW),
-                Variant::Primary,
+                None,
+                Variant::Secondary,
                 send(Event::Restart),
             )
             .help(what_restarting_does(s)),
@@ -278,15 +270,15 @@ pub fn notice(s: &App, t: &Theme, k: &Kit) -> Option<El> {
             "quit-for-update",
             "Quit",
             None,
-            Variant::Primary,
+            Variant::Secondary,
             send(Event::Quit),
         )),
         Phase::Failed { retry, .. } => Some(button(
             t,
             "retry-update",
             "Retry",
-            Some(&icons::REFRESH),
-            Variant::Primary,
+            None,
+            Variant::Secondary,
             send(match retry {
                 Retry::Download => Event::Download,
                 Retry::Install => Event::Restart,
@@ -376,7 +368,7 @@ pub fn status_row(s: &App, t: &Theme) -> El {
             row()
                 .gap(size::GAP)
                 .center_y()
-                .child(ring(t, "settings-ring", progress, 24.0, false))
+                .child(ring(t, "settings-ring", progress, 24.0))
                 .child(button(
                     t,
                     "settings-cancel-download",

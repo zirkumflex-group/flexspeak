@@ -517,6 +517,12 @@ fn clearing_the_history_says_what_goes_and_what_stays_on_the_server() {
     assert!(says(&rt, shared));
 }
 
+/// Presses the top of the card of somebody who poked you, clear of what is on it.
+fn press_poke(rt: &mut Runtime<App>, key: &str) {
+    let [x, y, wide, _] = rect(rt, &format!("poked-{key}"));
+    click_at(rt, x + wide / 2.0, y + 5.0);
+}
+
 /// More conversations than the bar has room for, and a poke from somebody without one, which
 /// comes last in it.
 fn poked_beside_many(s: &mut App) {
@@ -533,6 +539,91 @@ fn poked_beside_many(s: &mut App) {
     });
 }
 
+fn enter(rt: &mut Runtime<App>) {
+    key(rt, rune::Key::Enter, false);
+    settle(rt);
+}
+
+#[test]
+fn a_poke_covers_nothing_and_is_answered_on_its_card() {
+    let mut rt = runtime(poked_twice, WIDE);
+    settle(&mut rt);
+    // Nobody pressed the field, so what is typed goes nowhere near it, and Return sends nothing.
+    typed(&mut rt, "oops");
+    enter(&mut rt);
+    assert_eq!(rt.state.server().pokes.len(), 2);
+    assert_eq!(rt.state.server().pokes.draft(), "");
+
+    // The other one is answered first: the field moves there and has the keyboard.
+    click(&mut rt, "poke-reply-to-uid-2");
+    typed(&mut rt, "coming");
+    assert_eq!(rt.state.server().pokes.to(), Some("uid-2"));
+    assert_eq!(rt.state.server().pokes.draft(), "coming");
+    assert_eq!(rt.state.ui.poke_reply.text, "coming");
+
+    // With their card gone the field is Theo's, and nothing typed on goes to him.
+    click(&mut rt, "poke-close-uid-2");
+    assert_eq!(rt.state.server().pokes.to(), Some("uid-3"));
+    typed(&mut rt, "still typing");
+    enter(&mut rt);
+    // The other card stays, so this one fades out beside it.
+    settle(&mut rt);
+    assert!(rt.find("poked-uid-3").is_some());
+    assert!(rt.find("poked-uid-2").is_none());
+    assert_eq!(rt.state.server().pokes.draft(), "");
+    click(&mut rt, "poke-close-uid-3");
+    assert!(rt.find("notices").is_none());
+}
+
+#[test]
+fn a_reply_sent_from_a_card_leaves_the_next_card_alone() {
+    let mut rt = runtime(poked_twice, WIDE);
+    let (sender, mut commands) = tokio::sync::mpsc::channel(8);
+    rt.state.server_mut().session = Some(sender);
+    settle(&mut rt);
+    click(&mut rt, "poke-reply-to-uid-2");
+    typed(&mut rt, "coming");
+    enter(&mut rt);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(crate::client::Command::Chat(crate::client::ChatTarget::Client(2), text, _))
+            if text == "coming"
+    ));
+    typed(&mut rt, "and then");
+    enter(&mut rt);
+    assert!(commands.try_recv().is_err());
+    assert_eq!(rt.state.server().pokes.len(), 1);
+    assert_eq!(rt.state.server().pokes.draft(), "");
+}
+
+#[test]
+fn a_poke_from_someone_who_left_has_no_field() {
+    let mut rt = runtime(poked_left, WIDE);
+    settle(&mut rt);
+    assert!(rt.find("poked-uid-77").is_some());
+    assert!(!says(&rt, "Reply to Kai…"));
+    press_poke(&mut rt, "uid-77");
+    assert!(rt.find("poked-uid-77").is_some(), "no conversation to open");
+    click(&mut rt, "poke-close-uid-77");
+    assert!(rt.find("poked-uid-77").is_none());
+}
+
+#[test]
+fn a_poke_can_be_closed_over_settings() {
+    let mut rt = runtime(poked_settings, WIDE);
+    settle(&mut rt);
+    press_poke(&mut rt, "uid-3");
+    settle(&mut rt);
+    assert!(
+        rt.state.settings_page.is_none(),
+        "the chat is what was asked for"
+    );
+    assert_eq!(
+        rt.state.server().chat.target,
+        Scope::Private("uid-3".into())
+    );
+}
+
 #[test]
 fn a_conversation_opened_by_replying_to_a_poke_has_its_tab_in_view() {
     let folded: fn(&mut App) = |s| {
@@ -542,7 +633,7 @@ fn a_conversation_opened_by_replying_to_a_poke_has_its_tab_in_view() {
     for scene in [poked_beside_many as fn(&mut App), folded] {
         let mut rt = runtime(scene, WIDE);
         settle(&mut rt);
-        click(&mut rt, "reply-poke");
+        press_poke(&mut rt, THEO.0);
         settle(&mut rt);
         let theo = Scope::Private(THEO.0.into());
         assert_eq!(rt.state.server().chat.target, theo);
@@ -566,7 +657,7 @@ fn a_conversation_opened_by_replying_to_a_poke_has_its_tab_in_view() {
 fn the_open_tab_is_in_view_again_after_a_search_or_another_page() {
     let mut rt = runtime(poked_beside_many, WIDE);
     settle(&mut rt);
-    click(&mut rt, "reply-poke");
+    press_poke(&mut rt, THEO.0);
     settle(&mut rt);
     let key = super::super::super::chat::tab_key(&Scope::Private(THEO.0.into()));
     let send = |rt: &mut Runtime<App>, message: Message| {
