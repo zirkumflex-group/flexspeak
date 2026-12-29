@@ -2,8 +2,10 @@
 //! rest again does anything move that needn't.
 
 use super::*;
-use crate::ui::dispatch;
+use crate::ui::{dispatch, home};
 use client::Event;
+
+type Scene = fn(&mut App);
 
 /// The window as people have it there, and one that shows the whole list.
 const WINDOW: (f32, f32) = (1180.0, 798.0);
@@ -12,6 +14,15 @@ const TALL: (f32, f32) = (900.0, 5600.0);
 const PERSON: f32 = 24.0;
 /// How long rows glide, and a little more.
 const FRAMES: usize = 28;
+
+/// Another large server, all of it unfolded. A room somebody comes to gets a row of its own there,
+/// apart from the numbers it was among.
+fn elsewhere(s: &mut App) {
+    let [raid, ..] = servers(s);
+    many_channels(s, raid);
+    s.activate(Some(raid));
+    s.server_mut().collapsed_channels.clear();
+}
 
 /// The server says what has changed, as it does while you are on it.
 fn told(rt: &mut Runtime<App>, change: impl FnOnce(&mut Vec<client::Channel>)) {
@@ -215,18 +226,113 @@ fn what_you_point_at_stays_under_the_pointer() {
     }
 }
 
+/// Whoever comes right above it is there at once, while the rows still make room. That doesn't take
+/// its place under the pointer, whatever the server says next.
+#[test]
+fn who_comes_right_above_doesnt_push_what_you_point_at() {
+    for (key, room) in [
+        ("channel-858/name", 857),
+        ("channel-868/name", 863),
+        ("channel-960/name", 959),
+    ] {
+        let mut rt = runtime(lyl::lyl, WINDOW);
+        settle(&mut rt);
+        scroll_to(&mut rt, key);
+        hover(&mut rt, key);
+        let there = |rt: &Runtime<App>| rt.presented(key).expect(key).0[1];
+        let was = there(&rt);
+        for (at, more) in (0..6).zip([room, 1119].into_iter().cycle()) {
+            arrive(&mut rt, more, 500 + 10 * at..503 + 10 * at);
+            for _ in 0..2 {
+                rt.frame(1.0 / 60.0);
+                assert!(near(there(&rt), was), "{key}: {was} to {}", there(&rt));
+            }
+        }
+        for now in frames(&mut rt, there) {
+            assert!(near(now, was), "{key}: {was} to {now}");
+        }
+    }
+}
+
+/// A heading stuck to the top has rows behind it, and they get none of its presses: a click there
+/// goes nowhere and picks nobody, and a right-click has no menu.
+#[test]
+fn a_heading_takes_what_is_pressed_on_it() {
+    let mut rt = runtime(lyl::lyl, WINDOW);
+    settle(&mut rt);
+    let list = rt.presented("channel-scroll").expect("the list").0;
+    let (x, y) = (list[0] + 40.0, list[1] + 11.0);
+    let mut behind = std::collections::BTreeSet::new();
+    for to in (0..40).map(|at| 30.0 + 50.0 * at as f32) {
+        rt.update(move |_, tx| tx.scroll_to_instant("channel-scroll", 0.0, to));
+        settle(&mut rt);
+        // The next one may be pushing it out just there.
+        let stuck = |one: rune::runtime::ElementInfo| {
+            let row = one.key.is_some_and(|key| key.starts_with("channel-"));
+            row && one.stuck > 0.0 && one.rect[1] + one.rect[3] > y
+        };
+        if !rt.elements().into_iter().any(stuck) {
+            continue;
+        }
+        let over = places(&rt)
+            .into_iter()
+            .filter(|(_, at)| at[1] < y && y < at[1] + at[3] && at[0] < x && x < at[0] + at[2]);
+        behind.extend(over.map(|(key, _)| key));
+        click_at(&mut rt, x, y);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        settle(&mut rt);
+        let server = rt.state.server();
+        assert_eq!(server.expected_channel, None, "joins at {to}");
+        assert!(server.selected_members.is_empty(), "picks at {to}");
+        let ui = &rt.state.ui;
+        let menu = ui.channel_menu.is_some() || ui.member_menu.is_some();
+        assert!(!menu, "has a menu at {to}");
+    }
+    for some in ["channel-858", "channel-868", "member-2"] {
+        assert!(behind.contains(some), "{some} is never behind one");
+    }
+    // The wheel turns the list there as well.
+    let there = |rt: &Runtime<App>| rt.presented("channels").expect("its rows").0[1];
+    let was = there(&rt);
+    rt.wheel(x, y, -60.0);
+    settle(&mut rt);
+    assert!(there(&rt) < was - 1.0, "{was} to {}", there(&rt));
+}
+
+/// Nor is it what the list holds: it is at the top wherever the rows go. They stay where they are,
+/// whoever comes further up, before that section or in it.
+#[test]
+fn the_rows_under_a_heading_stay_with_the_pointer_on_it() {
+    let mut rt = runtime(lyl::lyl, WINDOW);
+    settle(&mut rt);
+    rt.update(|_, tx| tx.scroll_to_instant("channel-scroll", 0.0, 372.0));
+    settle(&mut rt);
+    let list = rt.presented("channel-scroll").expect("the list").0;
+    let heading = rt.presented("channel-866").expect("the heading").0;
+    assert!(near(heading[1], list[1]), "it isn't stuck: {}", heading[1]);
+    hover(&mut rt, "channel-866/name");
+    stands_still(&mut rt, "channel-1155/name", [863, 868, 3006]);
+}
+
 /// With the pointer elsewhere, it is your own channel that stays, for as long as you see yourself
 /// there.
 #[test]
 fn your_own_channel_stays_where_you_see_it() {
-    for scene in [lyl::lyl as fn(&mut App), lyl::lyl_police, lyl::lyl_busy] {
+    let scenes: [(Scene, u64); 4] = [
+        (lyl::lyl, 1119),
+        (lyl::lyl_police, 1119),
+        (lyl::lyl_busy, 1119),
+        (elsewhere, 110),
+    ];
+    for (scene, below) in scenes {
         let mut rt = runtime(scene, WINDOW);
         settle(&mut rt);
         let (channel, me) = rt.state.server().own_place().expect("you");
         let you = format!("member-{me}");
         scroll_to(&mut rt, &you);
         let above = above(&rt, &you);
-        stands_still(&mut rt, &you, [above, channel, 1119]);
+        stands_still(&mut rt, &you, [above, channel, below]);
     }
 }
 
@@ -308,6 +414,124 @@ fn the_top_of_the_list_stays_the_top() {
     stands_still(&mut rt, "channel-855/name", [868, 899, 3006]);
 }
 
+/// Scrolled to its end, or so far from there.
+fn to_the_end(rt: &mut Runtime<App>, away: f32) {
+    let list = rt.presented("channel-scroll").expect("the list").0;
+    let all = rt.presented("channels").expect("its rows").0;
+    let to = all[3] - list[3] - away;
+    assert!(to > 0.0);
+    rt.update(move |_, tx| tx.scroll_to_instant("channel-scroll", 0.0, to));
+    settle(rt);
+}
+
+/// The rows in view.
+fn shown(rt: &Runtime<App>) -> Places {
+    let list = rt.presented("channel-scroll").expect("the list").0;
+    let mut rows = places(rt);
+    rows.retain(|_, at| at[1] + at[3] > list[1] && at[1] < list[1] + list[3]);
+    rows
+}
+
+/// The list can't be scrolled past its end, which is further up once somebody has left. Whoever
+/// leaves above what shows there, none of that drops and comes back: not when several go at once,
+/// nor somebody who has just come, nor while the window is minimized or behind a game.
+#[test]
+fn nothing_drops_at_the_end_of_the_list() {
+    let scenes: [(Scene, [u64; 2]); 2] = [(lyl::lyl, [867, 943]), (elsewhere, [42, 72])];
+    for ((scene, rooms), away) in scenes
+        .into_iter()
+        .flat_map(|scene| [0.0, 10.0, 60.0].map(|away| (scene, away)))
+    {
+        let mut rt = runtime(scene, WINDOW);
+        rt.poll = Some(crate::ui::poll);
+        settle(&mut rt);
+        for (at, room) in (0..).zip(rooms) {
+            arrive(&mut rt, room, 500 + 10 * at..508 + 10 * at);
+        }
+        settle(&mut rt);
+        to_the_end(&mut rt, away);
+        let was = shown(&rt);
+        assert!(was.len() > 10, "{}", was.len());
+        let still = |rt: &mut Runtime<App>, what: &str| {
+            for (frame, now) in frames(rt, places).into_iter().enumerate() {
+                for (key, at) in &was {
+                    let off = now[key][1] - at[1];
+                    assert!(
+                        near(off, 0.0),
+                        "{away}, {what}, frame {frame}, {key}: {off}"
+                    );
+                }
+            }
+        };
+        leave(&mut rt, 500..501);
+        still(&mut rt, "one leaves");
+        leave(&mut rt, 501..505);
+        still(&mut rt, "four leave");
+        arrive(&mut rt, rooms[0], 530..532);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        leave(&mut rt, 530..532);
+        still(&mut rt, "two come and go");
+        for (minimized, gone) in [(false, 510), (true, 513)] {
+            rt.state.ui.unseen = minimized;
+            for one in gone..gone + 3 {
+                leave(&mut rt, one..one + 1);
+            }
+            still(&mut rt, "three have left when it is back");
+        }
+    }
+}
+
+/// How far up the end is then follows from a count of the rows: it is of those that are drawn,
+/// whatever people are in, be it a number, a heading or a line across the list.
+#[test]
+fn the_rows_counted_are_the_rows_drawn() {
+    let mut rt = runtime(lyl::lyl_police, WINDOW);
+    settle(&mut rt);
+    let rows = |rt: &Runtime<App>| {
+        let server = rt.state.server();
+        let tree = server.tree(server.sees_everyone());
+        let drawn = rt.presented("channels").expect("its rows").0[3];
+        (home::tree_rows(server, &tree) as f32 * PERSON, drawn)
+    };
+    let was = rows(&rt);
+    let channels = &rt.state.server().state.channels;
+    let channels: Vec<u64> = channels.iter().map(|channel| channel.id).collect();
+    for some in channels.chunks(20) {
+        told(&mut rt, |channels| {
+            for (id, channel) in (500..).zip(channels) {
+                if some.contains(&channel.id) {
+                    channel.members.push(member(id, "Nils", false, false));
+                }
+            }
+        });
+        settle(&mut rt);
+        let is = rows(&rt);
+        let (more, taller) = (is.0 - was.0, is.1 - was.1);
+        assert!((more - taller).abs() < 0.5, "{some:?}: {more} for {taller}");
+    }
+}
+
+/// Who leaves in view at the very end takes their row out from under those above: these come down
+/// by it, once and at once, and what is below stands still.
+#[test]
+fn who_leaves_at_the_end_moves_what_is_above_once() {
+    let mut rt = runtime(lyl::lyl, WINDOW);
+    settle(&mut rt);
+    arrive(&mut rt, 1118, 500..501);
+    settle(&mut rt);
+    to_the_end(&mut rt, 0.0);
+    let was = shown(&rt);
+    let row = was["member-500"][1];
+    leave(&mut rt, 500..501);
+    for now in frames(&mut rt, places) {
+        for (key, at) in was.iter().filter(|(key, _)| *key != "member-500") {
+            let down = if at[1] < row { PERSON } else { 0.0 };
+            assert!(near(now[key][1] - at[1], down), "{key}");
+        }
+    }
+}
+
 /// Nothing is drawn while the window is minimized or behind a game. Back on screen the list is as
 /// you left it, however many have come and gone, and you are in view wherever you have been put.
 #[test]
@@ -381,7 +605,7 @@ fn sees_you(rt: &Runtime<App>, channel: u64) {
 /// You connect, and the list comes up: you are in view, however far down it you arrive.
 #[test]
 fn you_are_in_view_where_you_arrive() {
-    for scene in [lyl::lyl as fn(&mut App), lyl::lyl_police, lyl::lyl_clans] {
+    for scene in [lyl::lyl as Scene, lyl::lyl_police, lyl::lyl_clans] {
         let mut rt = runtime(scene, WINDOW);
         let known = std::mem::take(&mut rt.state.server_mut().state);
         let channel = known.current.as_ref().expect("yours").id;

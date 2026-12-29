@@ -1638,11 +1638,31 @@ struct Drawing {
     groups: u64,
 }
 
+/// How many rows a server's tree has, with everyone in it.
+pub(super) fn tree_rows(server: &crate::ServerSession, tree: &sections::Tree) -> usize {
+    let people = |place: usize| {
+        let channel = &server.state.channels[place];
+        let folded = server.collapsed_channels.contains(&channel.id);
+        if folded { 0 } else { channel.members.len() }
+    };
+    let rows = tree.lines.iter().map(|line| match line {
+        // Whoever is in a heading there follows in a line of their own.
+        Line::Channel {
+            look: Look::Heading(_),
+            ..
+        } if tree.steady => 1,
+        Line::Channel { place, .. } => 1 + people(*place),
+        Line::People { place, .. } => people(*place),
+        Line::Run { .. } | Line::Rule { .. } => 1,
+    });
+    rows.sum()
+}
+
 fn channel_tree(s: &App, t: &Theme) -> El {
-    s.ui.tree.drawn();
     let server = s.server();
     let channels = &server.state.channels;
     let tree = server.tree(server.sees_everyone());
+    s.ui.tree.drawn(tree_rows(server, &tree));
     let drawing = Drawing {
         grid: if tree.steady { &DENSE } else { &LOOSE },
         reach: s.whisper_reach().unwrap_or_default(),
@@ -1939,10 +1959,12 @@ fn channel_rows(s: &App, t: &Theme, drawing: &Drawing, line: &Line) -> El {
                     let shown = shown.cloned().unwrap_or_else(own);
                     if steady {
                         let heading = section_heading(t, &shown, hall, whisper.channel);
-                        // On the sidebar's own ground, or what scrolls under it would show.
+                        // On the sidebar's own ground, or what scrolls under it would show. None of
+                        // that gets its presses either.
                         return steady_rows(key)
                             .fill(t.canvas)
                             .sticky_top(0.0)
+                            .on_press(|_: &mut App| {})
                             .child(heading);
                     }
                     let id = channel.id;
@@ -2109,6 +2131,8 @@ pub struct Sight {
     /// What is to stay in place the next time it is drawn, which behind a game can be hours away:
     /// it is asked for once, not anew for everyone who comes or goes until then.
     held: std::cell::Cell<Option<Watched>>,
+    /// How many rows it had when it was last drawn.
+    rows: std::cell::Cell<usize>,
 }
 
 impl Sight {
@@ -2129,9 +2153,35 @@ impl Sight {
         self.you
     }
 
-    /// The tree is drawn anew.
-    pub(super) fn drawn(&self) {
+    /// The tree is drawn anew, with so many rows.
+    fn drawn(&self, rows: usize) {
         self.held.set(None);
+        self.rows.set(rows);
+    }
+
+    /// Rows glide to their new places, but the tree can't be scrolled past its end, and with fewer
+    /// of them that is further up at once: all in view would drop by as much and glide back. Where
+    /// it comes to that, the rows are in their places at once too.
+    pub(super) fn closes_up(tx: &mut Tx) {
+        tx.read_scroll_offset("channel-scroll", |s: &mut App, at, tx| {
+            let cut = at.is_some_and(|at| {
+                let server = s.server();
+                let tree = server.tree(server.sees_everyone());
+                let fewer = (s.ui.tree.rows.get()).saturating_sub(tree_rows(server, &tree));
+                // Elsewhere the gaps around a room close as well once nobody is in it.
+                let row = if tree.steady {
+                    DENSE.person
+                } else {
+                    LOOSE.person + 3.0 * CHANNEL_GAP
+                };
+                at.offset[1] > (at.max[1] - fewer as f32 * row).max(0.0)
+            });
+            if cut {
+                tx.instant();
+            } else {
+                tx.live_only();
+            }
+        });
     }
 
     /// The tree moved because of the wheel, a finger or its scroll bar.
@@ -2190,6 +2240,8 @@ impl Watched {
         let mut channels = s.server().state.channels.iter();
         if tx.is_hovered("channel-scroll")
             && let Some(channel) = channels.find(|channel| over("channel", channel.id))
+            // Stuck to the top, a heading stays there wherever the rows go.
+            && !tx.is_hovered(&format!("section-{0}/channel-{0}", channel.id))
         {
             let mut people = channel.members.iter().map(|member| member.id);
             return Some(Self {

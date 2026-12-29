@@ -949,8 +949,13 @@ fn dispatch_visible(s: &mut App, tx: &mut Tx, message: Message) -> bool {
             s.ui.tree.shows_you(watched.is_some(), row, tx);
         }
     }
+    // It glides to where you are now, unless that waits for what you are looking at.
+    let goes = now != place && watched.is_none();
     if let Some(watched) = watched {
         watched.hold(s, tx);
+    }
+    if people && !s.ui.unseen && !goes {
+        home::Sight::closes_up(tx);
     }
     // Its tab may be scrolled out of the bar, however the conversation came up: a poke's Reply,
     // a notification, the chat unfolding.
@@ -1312,6 +1317,7 @@ fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         if let Some(watched) = home::Watched::now(s, tx) {
             watched.hold(s, tx);
         }
+        home::Sight::closes_up(tx);
         // These say so for as long as if you had been there.
         if let Some(open) = &mut s.ui.mic_open {
             open.until = now + MIC_NOTICE;
