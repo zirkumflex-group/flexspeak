@@ -7,6 +7,7 @@ use flexspeak_api::usage::Metric;
 
 use super::notices::{Toast, activity_sound, channel_sound, log_activity};
 use super::trace::trace_event;
+use super::unsent::{Unsent, with_files};
 use super::watching::ALREADY_LIVE;
 use crate::alerts::Source;
 use crate::connection_charts::ConnectionHistory;
@@ -34,6 +35,8 @@ pub(super) struct Due {
     pub(super) toast: Option<Toast>,
     /// Shown however lately another one was.
     urgent_toast: Option<Toast>,
+    /// A server refused its password, and an invitation has brought another one since.
+    password: Option<ServerPasswordPrompt>,
 }
 
 impl App {
@@ -119,7 +122,7 @@ impl App {
             client::Event::GroupsHidden => session.groups_hidden = true,
             // Asking for it set the last failure aside. A problem that shows by now is about
             // something else you asked for in the meantime.
-            client::Event::Done(_) => {}
+            client::Event::Done(source) => session.answered(source, false),
             client::Event::Streaming(event) => self.streaming_event(index, event, &mut due),
             client::Event::Transmitting(value) => session.transmitting = value,
             client::Event::Meter {
@@ -148,6 +151,8 @@ impl App {
                 session.chat.welcome(&server, &lines);
             }
             client::Event::Warning { source, detail } => {
+                let mut told = false;
+                session.answered(source, true);
                 match source {
                     // A refused change must not keep showing as ticked.
                     Source::Groups => {
@@ -155,17 +160,22 @@ impl App {
                             draft.wanted.clear();
                             draft.channel_group = None;
                             draft.problem = Some(detail.clone());
+                            told = active;
                         }
                     }
                     // Not let in, you may still be brought there by somebody else.
                     Source::Join => session.expected_channel = None,
                     _ => {}
                 }
-                // Refused, the server shows you as there.
+                // Refused, you are to others what you were before.
                 if source == Source::Away {
-                    session.away = None;
+                    session.away = session.own_away();
                 }
-                self.raise_for(id, source, detail)
+                self.raise_for(id, source, detail);
+                // The dialog says it already.
+                if told {
+                    self.alerts.hide_in(id.0, source);
+                }
             }
             client::Event::Icon(icon, bytes) => {
                 let uid = &session.state.server_uid;
@@ -292,6 +302,12 @@ impl App {
                 if self.connection_ended(index, error, &mut due) {
                     return Task::Exit;
                 }
+                if self.idle() && !self.after_test.is_empty() {
+                    return self.connect_after_test();
+                }
+                if let Some(prompt) = due.password {
+                    return self.connect_again(prompt);
+                }
             }
         }
         for stream in due.rewatch {
@@ -343,6 +359,7 @@ impl App {
         let id = session.id;
         session.outage = None;
         let back = std::mem::take(&mut session.reconnecting);
+        session.invited_password = None;
         let notice_due = session.mic_notice_due;
         session.role_icons.reconnected();
         session.recognition.arrived(back, Instant::now());
@@ -423,8 +440,12 @@ impl App {
             }
             .into();
         }
-        // Full screen isn't taken away for it: the server waits on the rail.
-        if take_over && self.ui.fullscreen.is_none() {
+        // What you were writing when it ended, unless something is there already.
+        self.bring_back_unsent(id, &address);
+        // Full screen isn't taken away for it, nor the message you are writing: the server waits
+        // on the rail.
+        let writing = self.ui.chat_input.focused && !self.server().chat.box_empty();
+        if take_over && self.ui.fullscreen.is_none() && !writing {
             self.activate(Some(id));
         }
         self.show_one_that_is_up();
@@ -517,6 +538,15 @@ impl App {
             !session.password.is_empty(),
         );
         let brought = session.identity.is_some();
+        // By your wish, you were asked about what is on its way, and the rest was yours to drop.
+        let cut = if session.stopping || loopback {
+            0
+        } else {
+            if let Some(unsent) = Unsent::of(session) {
+                self.unsent.insert(address.clone(), unsent);
+            }
+            session.files.under_way()
+        };
         self.alerts.close_server(id.0);
         self.pace.hung_up(id.0);
         let audio_failed = matches!(error, Some((Source::Audio, _)));
@@ -541,7 +571,10 @@ impl App {
                 let session = &mut self.sessions[index];
                 let on_screen = active || session.activate_on_connect;
                 let reshare = session.reshare.take();
-                self.ask_password(ServerPasswordPrompt {
+                let invited = (session.invited_password.take())
+                    .filter(|password| *password != session.password)
+                    .filter(|_| !session.stopping && !self.closing);
+                let mut prompt = ServerPasswordPrompt {
                     index: saved,
                     title: name.clone(),
                     password: String::new(),
@@ -550,8 +583,14 @@ impl App {
                     back: self.way_back(&self.sessions[index]),
                     reshare,
                     on_screen,
-                });
-                said = Some("It asks for a password.".to_owned());
+                };
+                if let Some(password) = invited {
+                    prompt.password = password;
+                    due.password = Some(prompt);
+                } else {
+                    self.ask_password(prompt);
+                    said = Some("It asks for a password.".to_owned());
+                }
             }
             Some((Source::Connection, detail)) if !loopback => {
                 let server = Some(name.clone());
@@ -563,6 +602,7 @@ impl App {
                             }
                             _ => refusal.sentence(),
                         };
+                        let shown = with_files(shown, cut);
                         self.alerts.raise_refused_at(
                             &address,
                             server,
@@ -574,6 +614,7 @@ impl App {
                         shown
                     }
                     None => {
+                        let detail = with_files(detail, cut);
                         self.alerts.raise_at(&address, server, source, &detail);
                         detail
                     }

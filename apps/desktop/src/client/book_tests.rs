@@ -188,6 +188,24 @@ fn whoever_moves_kicks_or_bans_someone_is_named() {
     assert_eq!(told(&kicked), [(KickedFromServer, String::new())]);
 }
 
+/// One of TeamSpeak's older codecs: you can be put there, but have no voice.
+#[test]
+fn a_channel_with_an_old_codec_doesnt_let_you_talk() {
+    use super::voices::silenced;
+    let mut server = Server::new();
+    assert!(!silenced(&server.0));
+    let edit =
+        |codec| format!("notifychanneledited cid=1 reasonid=10 {BY_MARA} channel_codec={codec}");
+    for old in 0..4 {
+        server.says(&edit(old));
+        assert!(silenced(&server.0), "{old}");
+    }
+    for opus in [4, 5] {
+        server.says(&edit(opus));
+        assert!(!silenced(&server.0), "{opus}");
+    }
+}
+
 #[test]
 fn several_people_are_moved_in_one_command() {
     let mut server = Server::new();

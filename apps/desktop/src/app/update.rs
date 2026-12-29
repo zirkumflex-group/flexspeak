@@ -24,11 +24,14 @@ impl App {
         let session = self.monster.session.clone();
         let cans = self.monster.cans.len();
         let signing_in = self.sign_in_field();
+        // Opened like any other page, Profile leaves the keyboard to the search as they do.
+        let only_opened = matches!(message, Message::OpenSettings(_));
         trace_message(&message);
         let mut task = self.update_inner(message);
         // A sign-in step that comes up is ready to type into.
         if let field = self.sign_in_field()
             && field != signing_in
+            && !only_opened
             && let Some(edit) = field.map(|field| match field {
                 SignInField::Email => &mut self.ui.monster_email,
                 SignInField::Code => &mut self.ui.monster_login_code,
@@ -41,6 +44,9 @@ impl App {
         }
         if self.reveal_unseen() {
             task = Task::batch([task, self.finish_reveal()]);
+        }
+        if let Some(restart) = self.restart_unasked() {
+            task = Task::batch([task, restart]);
         }
         // A can added, or the collection arriving, moves when the level falls low.
         if self.monster.cans.len() != cans {
@@ -56,6 +62,12 @@ impl App {
             }
             // A question about the account that was signed in.
             self.ui.account_delete = false;
+            if self.monster.session.is_some() {
+                self.alerts.recover(Source::Account);
+            } else if self.monster.gate_problem.is_some() {
+                // The server ended it: signing out and deleting the account leave no problem.
+                self.tell_signed_out();
+            }
             // Other people's levels belong to the account that asked for them.
             self.levels.clear();
             let now = Instant::now();
@@ -84,13 +96,14 @@ impl App {
             Message::SetupBack => self.setup_back(),
             Message::SetupNameEntered => return self.setup_name_entered(),
             Message::SetupSignIn => return self.setup_sign_in(),
+            Message::SetupReadAccount => return self.setup_read_account(),
             Message::TeamSpeak(msg) => return self.update_teamspeak(msg),
             Message::Identity(msg) => return self.update_identity(msg),
             Message::SetupRemember(on) => self.setup.remember = Some(on),
             Message::RequestPermission(kind) => return self.request_permission(kind),
             Message::PermissionDone(kind, result) => self.permission_done(kind, result),
             Message::OpenPermissionSettings(kind) => return self.open_permission_settings(kind),
-            Message::DismissAlert(id) => self.alerts.dismiss(id),
+            Message::DismissAlert(id) => self.dismiss_alert(id),
             Message::Shortcut(action) => match action {
                 shortcuts::Action::Mute => return self.update(Message::Mute),
                 shortcuts::Action::Deafen => return self.update(Message::Deafen),
@@ -118,11 +131,6 @@ impl App {
             Message::CopyErrorLog => return Task::Copy(self.alerts.history_text()),
             Message::ClearErrorLog => self.alerts.clear_history(),
             Message::SettingsWritten(result) => self.settings_written(result),
-            Message::CopySettingsPath => {
-                if let Some(path) = &self.settings_path {
-                    return Task::Copy(path.display().to_string());
-                }
-            }
             Message::ShowTab(tab) => return self.show_tab(tab),
             Message::OpenSettings(page) => {
                 if self.onboarding.is_none() {
@@ -131,6 +139,9 @@ impl App {
                         return self.connect_backend();
                     }
                 }
+            }
+            Message::OpenSignIn => {
+                return self.update_inner(Message::OpenSettings(SettingsPage::Profile));
             }
             Message::WhatIsSent => return Task::OpenUrl(WHAT_IS_SENT.into()),
             Message::CloseSettings => self.close_settings(),
@@ -159,6 +170,7 @@ impl App {
                 let effects = self.monster.show(section);
                 return self.monster_effects(effects);
             }
+            Message::MonsterReload => return self.connect_backend(),
             Message::Monster(action) => return self.monster_action(action),
             Message::MonsterAnswer(answer) => return self.monster_answer(answer),
             Message::MonsterRanking(ranking) => {
@@ -175,6 +187,11 @@ impl App {
             Message::CaffeineOptionsOpen(open) => {
                 self.ui.caffeine_options = open;
                 self.save_caffeine();
+                if open {
+                    // They unfold under what may be the window's last line.
+                    let rows = "monster-caffeine-options".to_owned();
+                    return Task::ScrollTo("monster-scroll-overview", rows);
+                }
             }
             Message::CaffeineOptions(options) => self.set_caffeine_options(options),
             Message::AnnounceCards(on) => self.set_announce_cards(on),
@@ -183,6 +200,7 @@ impl App {
             Message::CaffeineLowClose(add) => {
                 self.caffeine_low = false;
                 if add {
+                    self.close_settings();
                     return self.update(Message::ShowTab(Tab::Monster));
                 }
             }
@@ -199,6 +217,7 @@ impl App {
             Message::RecapDeleteAsk(open) => self.ui.recap_delete = open,
             Message::RecapDelete => {
                 self.ui.recap_delete = false;
+                self.alerts.begin(Source::UsageData);
                 if !self.recap.delete() {
                     self.usage_data_not_deleted();
                 }
@@ -209,6 +228,11 @@ impl App {
             Message::ProblemReports(on) => self.set_problem_reports(on),
             Message::ReportsSent(outcome) => self.reports.sent(outcome, Instant::now()),
             Message::AccountDeleteAsk(open) => self.account_delete_ask(open),
+            Message::ChatClearAsk(open) => self.chat_clear_ask(open),
+            Message::ChatOlder(id, lines) => self.chat_older(id, lines),
+            Message::ChatFoundSeen(line) => {
+                self.ui.chat_found.take_if(|found| *found == line);
+            }
             Message::ChatServerAnswer(generation, answer) => {
                 if self.chat_server.answer(generation, answer, Instant::now()) {
                     let effects = self.monster.session_ended();
@@ -270,12 +294,7 @@ impl App {
             }
             Message::ChatFileCancel(file) => return self.chat_file_cancel(file),
             Message::ChatFileRoomReturned => {}
-            Message::ChatFileRetry(file) => {
-                if let Some(id) = self.active {
-                    self.server_mut().files.retry(file);
-                    return self.chat_files_next(id);
-                }
-            }
+            Message::ChatFileRetry(file) => return self.chat_file_retry(file),
             Message::ChatFileCopy(file) => return self.chat_file_copy(file),
             Message::ChatPreviewSeen(shared) => {
                 let jobs = self.previews.seen(&shared, Instant::now());
@@ -284,7 +303,8 @@ impl App {
             Message::ChatPreviewFetched(token, result) => {
                 return self.chat_preview_fetched(token, result);
             }
-            Message::ChatPreviewOpen(token) => return self.chat_preview_open(token),
+            Message::ChatPreviewAgain(shared) => return self.chat_preview_again(&shared),
+            Message::ChatPreviewOpen(shared) => return self.chat_preview_open(&shared),
             Message::ChatPreviewFull(token, picture) => self.previews.full(&token, picture),
             Message::ChatPreviewClose => self.previews.close(),
             Message::ChatPreviewExpand(token) => self.previews.toggle(&token),
@@ -300,8 +320,12 @@ impl App {
                 if let Some(name) = self.previews.opened(&token, grant) {
                     return Task::SaveChatFile { token, name };
                 }
+                self.chat_download_stopped(&token);
             }
-            Message::ChatDownloadTo(token, Err(why)) => self.previews.no_place(&token, why),
+            Message::ChatDownloadTo(token, Err(why)) => {
+                self.previews.no_place(&token, why);
+                self.chat_download_stopped(&token);
+            }
             Message::ChatDownloadTo(token, Ok(path)) => return self.chat_download_to(token, path),
             Message::ChatDownloadProgress(token, got, total) => {
                 self.previews.progress(&token, got, total);
@@ -422,11 +446,7 @@ impl App {
             }
             Message::ShareAdvanced(advanced) => self.ui.share_advanced = advanced,
             Message::ShareGroup(group) => return self.pick_share_group(group),
-            Message::ShareAccess(access) => {
-                if self.server().streaming.sharing.editing_share().is_none() {
-                    self.server_mut().streaming.sharing.access = access;
-                }
-            }
+            Message::ShareAccess(access) => self.set_share_access(access),
             Message::RefreshShareSources => return self.refresh_share_sources(),
             Message::ShareSources(result) => return self.share_sources_found(result),
             Message::ShareSource(source) => return self.pick_share_source(source),
@@ -454,6 +474,7 @@ impl App {
                 self.ui.quick_sources = result.unwrap_or_default();
             }
             Message::ShareAgain(id, found) => self.shares_found(id, found),
+            Message::StayOffAir(id) => self.end_reshare(id),
             Message::EndedShares(id, true) => return self.share_ended_again(id),
             Message::EndedShares(id, false) => {
                 if let Some(session) = self.session_mut(id) {
@@ -591,11 +612,7 @@ impl App {
                 self.server_password_prompts.pop_front();
                 self.focus_password_prompt();
             }
-            Message::SubmitServer => {
-                if let Some(index) = self.submit_server() {
-                    return self.update(Message::Connect(index));
-                }
-            }
+            Message::SubmitServer => return self.submit_server(),
             Message::CancelServer => self.server_editor = None,
             Message::RemoveServer => self.remove_server(),
             Message::TestAudio => return self.start(true),
@@ -643,6 +660,9 @@ impl App {
             Message::Updater(event) => {
                 if matches!(event, updater::Event::Dismiss) {
                     self.ui.update_notes = false;
+                }
+                if matches!(event, updater::Event::Restart) {
+                    return self.restart_or_ask();
                 }
                 return self.update_software(event);
             }
@@ -824,6 +844,7 @@ impl App {
             },
             Message::CloseRemember(remember) => self.close_remember = remember,
             Message::CloseChoice(choice) => return self.close_choice(choice),
+            Message::RestartAnyway => return self.restart_to_update(),
             Message::SetCloseButton(choice) => self.save_preference(
                 |saved| saved.close_button = choice,
                 "The close choice applies for now but was not saved",

@@ -522,7 +522,7 @@ pub fn viewer(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             .child(button(
                 t,
                 "viewer-feature",
-                "Put in the Cabinet",
+                "Show in the Cabinet",
                 Some(&icons::EYE),
                 Variant::Secondary,
                 Some(Message::MonsterSelect(can.identity())),

@@ -84,7 +84,7 @@ pub fn chat_grouped_history_unread(s: &mut App) {
 /// A left channel's tab open: fainter, closable, and the message box offers to join again.
 pub fn chat_history_open(s: &mut App) {
     chat_history_tabs(s);
-    s.server_mut().chat.open(chat::Scope::Past(2), "", true);
+    s.server_mut().chat.open(chat::Scope::Past(2), "");
 }
 
 /// Tabs grouped by kind: channels, the server, people.
@@ -109,13 +109,13 @@ pub fn chat_grouped_people(s: &mut App) {
 /// A private conversation open in the grouped bar: the people group carries its name.
 pub fn chat_grouped_private(s: &mut App) {
     chat_grouped(s);
-    s.server_mut().chat.open(mara(), MARA.1, true);
+    s.server_mut().chat.open(mara(), MARA.1);
     s.server_mut().chat.mark_seen(chat::Layout::Tabs);
 }
 
 pub fn chat_grouped_history(s: &mut App) {
     chat_grouped(s);
-    s.server_mut().chat.open(chat::Scope::Past(2), "", true);
+    s.server_mut().chat.open(chat::Scope::Past(2), "");
 }
 
 /// Tabs on its All tab: every conversation together, tagged, and the message box chooses
@@ -381,7 +381,7 @@ pub fn chat_welcome(s: &mut App) {
         );
     }
     chat_talk(s);
-    s.server_mut().chat.open(chat::Scope::Server, "", true);
+    s.server_mut().chat.open(chat::Scope::Server, "");
 }
 
 pub fn chat_welcome_light(s: &mut App) {
@@ -393,7 +393,7 @@ pub fn chat_welcome_light(s: &mut App) {
 pub fn chat_welcome_feed(s: &mut App) {
     chat_welcome(s);
     s.chat_options.layout = chat::Layout::Feed;
-    s.server_mut().chat.open(chat::Scope::Channel, "", false);
+    s.server_mut().chat.open(chat::Scope::Channel, "");
     s.server_mut().chat.mark_seen(chat::Layout::Feed);
 }
 
@@ -431,7 +431,7 @@ pub fn chat_pokes_bbcode(s: &mut App) {
         "[b]raid[/b] starts now: [URL]https://raid.zirkumflex.io/tonight[/URL]",
         "21:11",
     );
-    s.server_mut().chat.open(mara(), MARA.1, true);
+    s.server_mut().chat.open(mara(), MARA.1);
 }
 
 /// A server query bot the tree doesn't show wrote to you: its tab can be written back to.
@@ -450,7 +450,7 @@ pub fn chat_private_hidden(s: &mut App) {
     );
     let chat = &mut s.server_mut().chat;
     chat.wrote("uid-41", 41);
-    chat.open(bot, "Rank Bot", true);
+    chat.open(bot, "Rank Bot");
 }
 
 /// Right-clicking a line by someone who has left, whose name someone else has taken since:

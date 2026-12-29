@@ -22,9 +22,9 @@ use super::member_stats::{
 };
 use super::refusal::{Refusal, connection_error};
 use super::requests::{
-    NO_ANSWER, NO_CHANNEL, TOO_MANY, channel_join_access, denied, group_packets, groups_missing,
-    join_refusal, log_refusal, moderation_packet, move_each, move_together_packet, poke_sent,
-    refusal, report_outcome, sentence, slowed, to_move,
+    NO_ANSWER, NO_CHANNEL, NO_CODEC, TOO_MANY, channel_join_access, denied, group_packets,
+    groups_missing, join_refusal, log_refusal, moderation_packet, move_each, move_together_packet,
+    poke_sent, refusal, report_outcome, sentence, slowed, to_move,
 };
 use super::tree::{Description, FullChannels, ask_description, description, snapshot};
 use super::voices::{
@@ -230,6 +230,8 @@ pub(super) async fn run_connection(
         let mut whisperers = Whisperers::default();
         let mut outgoing = Outgoing::default();
         let mut speakers = Speakers::default();
+        // Whether the channel you are in has a codec Flexspeak can talk in.
+        let mut speaks_codec = true;
         let mut music_bots = BTreeSet::new();
         // What this server last told the app about the shared devices; `None` until it has.
         let mut reported_devices: Option<hub::Devices> = None;
@@ -264,9 +266,13 @@ pub(super) async fn run_connection(
                 streams.reset();
                 *flow.borrow_mut() = Flow::default();
                 // The new connection numbers its commands afresh, so nothing still waiting on an
-                // old one may take a new one's reply.
+                // old one may take a new one's reply. A message may have gone all the same, so
+                // its line stays as shown, as after an answer that never came.
+                if !chats.is_empty() {
+                    let _ = events.try_send(Event::Warning { source: Source::Chat, detail: sentence(NO_ANSWER) });
+                }
                 chats.clear();
-                batches.clear();
+                report_outcome(events, batches.lost());
                 pokes.clear();
                 moves.clear();
                 group_lists.clear();
@@ -358,7 +364,13 @@ pub(super) async fn run_connection(
                     }
                 },
                 Step::Command(Some(command)) => {
-                    if !connected { continue; }
+                    if !connected {
+                        // Written before the window heard of the drop: this one never went.
+                        if let Command::Chat(_, _, number) = command {
+                            let _ = events.try_send(Event::ChatRefused(number, "The connection was lost.".into()));
+                        }
+                        continue;
+                    }
                     let state = connection.get_state()?;
                     // These only queue a packet: nothing the tree shows can have changed yet.
                     let tree_unchanged = matches!(command, Command::Chat(..) | Command::Poke(..) | Command::RequestGroups | Command::MemberStats(_) | Command::ChannelDescription(_) | Command::Icons(_));
@@ -401,7 +413,7 @@ pub(super) async fn run_connection(
                         },
                         Command::WatchStream(id) => {
                             if flow.borrow().cooling_down(Instant::now()) {
-                                let _ = events.try_send(Event::Warning { source: Source::Flood, detail: flow.borrow().flood_detail(Operation::StreamJoin, Instant::now()) });
+                                let _ = events.try_send(Event::Warning { source: Source::Flood, detail: slowed(flow.borrow().wait_seconds(Instant::now())) });
                                 continue;
                             }
                             if let Err(error) = streams.watch(&mut connection, &id) {
@@ -492,11 +504,11 @@ pub(super) async fn run_connection(
                             for (packet, part) in [(client.variables().to_packet(), StatsPart::Variables), (client.connection_info().to_packet(), StatsPart::Connection)] {
                                 match flow.borrow_mut().enqueue(packet, Operation::MemberStats) {
                                     Ok(ticket) => { stats_tickets.insert(ticket, (ClientId(id), part)); },
-                                    Err(_) => asked.mark(part),
+                                    Err(_) => asked.lose(part),
                                 }
                             }
                             if asked.complete() {
-                                let _ = events.try_send(Event::MemberStats { id, stats: MemberStats { complete: true, ..MemberStats::default() } });
+                                let _ = events.try_send(Event::MemberStats { id, stats: MemberStats { complete: true, unanswered: true, ..MemberStats::default() } });
                             } else {
                                 stats_requests.insert(ClientId(id), asked);
                             }
@@ -690,7 +702,15 @@ pub(super) async fn run_connection(
                                 descriptions.insert(ticket, *id);
                             }
                         }
-                        update_codec(&connection, &audio)?;
+                        let speaks = update_codec(&connection, &audio)?;
+                        if speaks != speaks_codec {
+                            speaks_codec = speaks;
+                            let _ = events.try_send(if speaks {
+                                Event::Recovered(Source::Codec)
+                            } else {
+                                Event::Warning { source: Source::Codec, detail: NO_CODEC.into() }
+                            });
+                        }
                         streams.sync(&mut connection);
                     },
                     StreamItem::Audio(packet) => {
@@ -761,9 +781,8 @@ pub(super) async fn run_connection(
                                 let told_below = chats.contains_key(&ticket) || batches.holds(ticket)
                                     || pending_join.is_some_and(|(pending, _, _)| pending == ticket);
                                 if !reply.operation.retried() && !told_below {
-                                    let seconds = flow.borrow().wait_seconds(Instant::now());
-                                    let detail = format!("The server asked Flexspeak to slow down, so the {} didn't go through. Try again in about {seconds} seconds.", reply.operation.label());
-                                    let _ = events.try_send(Event::Warning { source: Source::Flood, detail });
+                                    tracing::info!(target: "flexspeak::connection", session, operation = reply.operation.label(), "not sent again");
+                                    let _ = events.try_send(Event::Warning { source: Source::Flood, detail: slowed(flow.borrow().wait_seconds(Instant::now())) });
                                 }
                             }
                             if reply.recovered { let _ = events.try_send(Event::Recovered(Source::Flood)); }
@@ -894,7 +913,7 @@ pub(super) async fn run_connection(
                                 // An answer arrives as a book change before its acknowledgement.
                                 // Without one (refused, or a reply the book couldn't take whole)
                                 // that part stays unknown, so the page stops waiting for it.
-                                if let Some(stats) = stats_without(&mut stats_requests, id, part, connection.get_state()?) {
+                                if let Some(stats) = stats_without(&mut stats_requests, id, part, !reply.flooded, connection.get_state()?) {
                                     let _ = events.try_send(Event::MemberStats { id: id.0, stats });
                                 }
                             } else if pending_info.is_some_and(|(pending, _, _, _)| pending == ticket) {
@@ -952,7 +971,7 @@ pub(super) async fn run_connection(
                 Step::Voice(Some(voice)) => {
                     if !connected { continue; }
                     let state = connection.get_state()?;
-                    let can_send = controls.capture_allowed() && if voice.to.is_some() { can_whisper(state) } else { connection.can_send_audio() };
+                    let can_send = controls.capture_allowed() && if voice.to.is_some() { can_whisper(state) } else { speaks_codec && connection.can_send_audio() };
                     // Empty packets end an utterance when push-to-talk or voice activation closes.
                     let packets = if can_send || voice.data.is_empty() { outgoing.packets(&voice, |target| resolve_whisper(state, target)) } else { Vec::new() };
                     if packets.is_empty() { continue; }
@@ -981,7 +1000,7 @@ pub(super) async fn run_connection(
                             reported_devices = Some(devices);
                         }
                         streams.publisher.set_voice_output(audio.output());
-                        let can_send = connected && controls.capture_allowed() && connection.can_send_audio();
+                        let can_send = connected && controls.capture_allowed() && speaks_codec && connection.can_send_audio();
                         let can_whisper = connected && controls.capture_allowed() && connection.get_state().is_ok_and(can_whisper);
                         audio.set_can_send(can_send, can_whisper);
                         audio.set_silent(controls.desired.deafened || !connected);
@@ -1017,7 +1036,7 @@ pub(super) async fn run_connection(
                                     let _ = events.try_send(Event::GroupsHidden);
                                 }
                             } else if let Some((id, part)) = stats_tickets.remove(&ticket) {
-                                if let Some(stats) = stats_without(&mut stats_requests, id, part, connection.get_state()?) {
+                                if let Some(stats) = stats_without(&mut stats_requests, id, part, false, connection.get_state()?) {
                                     let _ = events.try_send(Event::MemberStats { id: id.0, stats });
                                 }
                             } else if streams.timeout(&mut connection, ticket) {

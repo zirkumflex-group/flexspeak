@@ -41,7 +41,7 @@ pub struct Status {
     /// It ended with the connection to the server, not because anybody stopped it.
     pub lost: bool,
     pub detail: String,
-    /// Who may watch the running share. A quick share is public whatever the dialog says.
+    /// Who may watch the running share.
     pub access: Access,
     /// What the running share shows: a screen's, window's or camera's name.
     pub source: String,
@@ -61,6 +61,8 @@ pub struct Status {
     /// The slot and generation its own picture shows on, while it does.
     pub shown: Option<(usize, u64)>,
     pub requests: Vec<(u16, String)>,
+    /// Whom you turned away once already: the next Deny holds until the share ends.
+    pub denied: Vec<u16>,
     pub viewers: Vec<(u16, String, bool)>,
     pub video_frames: u64,
     pub audio_frames: u64,
@@ -76,13 +78,15 @@ impl Status {
     }
 }
 
-/// How a share ended that neither you nor a problem of its own stopped.
+/// How a share ended that can go on where you are now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ending {
     /// You are in another channel now, and streams belong to the one they started in.
     LeftChannel,
     /// The server ended it.
     ByServer,
+    /// Its capture stopped working, though what it showed is still there as far as is known.
+    Failed,
 }
 
 /// Your shares on one server: up to [`MAX_SHARES`] at once, such as a screen and a camera,

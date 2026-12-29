@@ -72,7 +72,11 @@ fn recipient(t: &Theme, head: &Head) -> El {
         .pr(6.0)
         .gap(6.0)
         .center_y()
-        .child(text("To").font(ty::CAPTION).color(t.faint))
+        // A channel you left is there to read: nothing goes to it.
+        .children(
+            (!matches!(head.target, Scope::Past(_)))
+                .then(|| text("To").font(ty::CAPTION).color(t.faint)),
+        )
         .child(lead)
         .child(
             text(name.to_owned())
@@ -149,13 +153,14 @@ pub(super) fn inline_button(t: &Theme, key: &str, label: &str, help: &str, messa
 
 /// Whether the message box names who gets what is written over its field. Almost everything goes
 /// to the channel, which the empty field names, so in One Feed only the mark at the field's
-/// start stands for it, unless the feed is narrowed to lines the message won't be among. Anyone
-/// else is named for as long as the message goes to them.
+/// start stands for it, unless the feed is narrowed to lines the message won't be among, or what
+/// is in the box was begun in another channel. Anyone else is named for as long as the message
+/// goes to them.
 pub(super) fn names_target(s: &App, head: &Head) -> bool {
     let narrowed = s.chat_options.layout == Layout::Feed && !head.filter.shows(head.target);
     match head.target {
         Scope::Past(_) => true,
-        Scope::Channel => narrowed,
+        Scope::Channel => narrowed || head.moved,
         Scope::Server | Scope::Private(_) => head.feed,
     }
 }
@@ -173,7 +178,6 @@ pub(super) fn composer(
     waiting: Look,
 ) -> El {
     let feed = head.feed;
-    let everything = head.everything;
     let (mut placeholder, enabled) = prompt(s, head);
     let chat = &s.server().chat;
     let files = chat.attached.len();
@@ -222,12 +226,7 @@ pub(super) fn composer(
                 // In the feed, Escape lets go of a private or server target.
                 let elsewhere = s.server().chat.target != Scope::Channel;
                 if key.key == rune::Key::Escape && feed && elsewhere {
-                    let back = if everything {
-                        Action::SendTo(Scope::Channel)
-                    } else {
-                        Action::Target(Scope::Channel)
-                    };
-                    dispatch(s, tx, Message::Chat(back));
+                    dispatch(s, tx, Message::Chat(Action::BackToChannel));
                     return true;
                 }
                 // Then Escape folds the chat away, or leaves the large one's message box.
@@ -311,10 +310,12 @@ pub(super) fn composer(
                     .size(20.0, 20.0)
                     .center()
                     .radius(4.0)
+                    .focusable(true)
                     .cursor(rune::Cursor::Pointer)
                     .hover(t.wash(0.10))
+                    .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
                     .child(icon(&icons::X, 12.0).color(t.muted).a11y_hidden())
-                    .on_press(send(Message::Chat(head.aim(Scope::Channel)))),
+                    .on_press(send(Message::Chat(Action::BackToChannel))),
             );
         }
     }

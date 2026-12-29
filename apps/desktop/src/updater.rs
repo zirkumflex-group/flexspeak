@@ -228,8 +228,11 @@ pub struct Updater {
     pub up_to_date: bool,
     /// Why the last check failed. Shown only on the Settings page.
     pub check_error: Option<String>,
-    /// The notice was closed; it returns for a newer release, a failure, or the next launch.
+    /// The notice was closed; it returns for a newer release, a download you ask for, a failed
+    /// install, or the next launch.
     pub dismissed: bool,
+    /// The download started by itself, so there is no notice until there is something to do.
+    by_itself: bool,
     /// The release whose download was stopped: it doesn't start by itself again in this run.
     declined: Option<String>,
     pub next_check: Option<Instant>,
@@ -254,6 +257,7 @@ impl Updater {
             up_to_date: false,
             check_error: None,
             dismissed: false,
+            by_itself: false,
             declined: None,
             next_check: None,
             next_listen: None,
@@ -275,7 +279,8 @@ impl Updater {
 
     /// Whether the top-right notice shows.
     pub fn notice_visible(&self) -> bool {
-        self.release.is_some() && !self.dismissed && self.phase != Phase::Idle
+        let quiet = self.by_itself && matches!(self.phase, Phase::Downloading(_));
+        self.release.is_some() && !self.dismissed && self.phase != Phase::Idle && !quiet
     }
 
     /// Whether what this download reports is still of interest: it wasn't stopped, nor given up
@@ -350,7 +355,10 @@ impl Updater {
                 | Phase::Failed {
                     retry: Retry::Download,
                     ..
-                } => self.start_download(),
+                } => {
+                    self.dismissed = false;
+                    self.start_download(false)
+                }
                 _ => Effect::None,
             },
             Event::Cancel => {
@@ -395,15 +403,11 @@ impl Updater {
                 Effect::None
             }
             Event::Restart => {
-                let ready = matches!(
-                    self.phase,
-                    Phase::Ready
-                        | Phase::Failed {
-                            retry: Retry::Install,
-                            ..
-                        }
-                );
-                match (ready, self.staged.clone(), self.package.clone()) {
+                match (
+                    self.can_restart(),
+                    self.staged.clone(),
+                    self.package.clone(),
+                ) {
                     (true, Some(staged), Ok(package)) => {
                         self.phase = Phase::Installing;
                         Effect::Install { staged, package }
@@ -422,7 +426,7 @@ impl Updater {
                 match result {
                     Ok(()) => return Effect::Exit,
                     // Fetched once more, it is ready again.
-                    Err(Stopped::Gone) => return self.start_download(),
+                    Err(Stopped::Gone) => return self.start_download(false),
                     Err(Stopped::NotReopened) => self.phase = Phase::Installed,
                     Err(Stopped::Failed(detail)) => {
                         self.phase = Phase::Failed {
@@ -444,7 +448,7 @@ impl Updater {
             Event::AutoDownload(on) => {
                 self.auto_download = on;
                 if on && self.phase == Phase::Available {
-                    self.start_download()
+                    self.start_download(true)
                 } else {
                     Effect::None
                 }
@@ -464,6 +468,18 @@ impl Updater {
             self.missed += 1;
             self.next_check = Some(now + *delay);
         }
+    }
+
+    /// Whether a restart would put an update in place now.
+    pub fn can_restart(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Ready
+                | Phase::Failed {
+                    retry: Retry::Install,
+                    ..
+                }
+        )
     }
 
     fn found(&mut self, found: Found) -> Effect {
@@ -507,7 +523,7 @@ impl Updater {
             && !declined
             && !matches!(self.phase, Phase::Failed { .. } if same)
         {
-            self.start_download()
+            self.start_download(true)
         } else if !same || self.phase == Phase::Idle {
             self.phase = Phase::Available;
             Effect::None
@@ -516,7 +532,7 @@ impl Updater {
         }
     }
 
-    fn start_download(&mut self) -> Effect {
+    fn start_download(&mut self, by_itself: bool) -> Effect {
         let (Some(release), Ok(package)) = (self.release.clone(), self.package.clone()) else {
             return Effect::None;
         };
@@ -526,6 +542,7 @@ impl Updater {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
         self.generation += 1;
+        self.by_itself = by_itself;
         self.declined = None;
         self.staged = None;
         self.phase = Phase::Downloading(Progress {

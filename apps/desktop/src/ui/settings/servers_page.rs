@@ -11,8 +11,8 @@ use rune_kit::{Kit, Select, SelectOption, Switch};
 use super::super::dispatch::dispatch;
 use super::super::theme::{Theme, radius, size, ty};
 use super::super::widgets::{
-    LINE_GAP, LINE_LABEL, Variant, button, divider, error_text, faint, field, icon_button, line,
-    select_field,
+    LINE_GAP, LINE_LABEL, Variant, button, divider, error_text, faint, field, fold_button,
+    icon_button, keeps_return, line, select_field,
 };
 use super::super::{home, icons, modals, rail};
 use super::profile_page::identity_note;
@@ -183,14 +183,18 @@ fn chosen(s: &App, server: &settings::Server) -> Option<String> {
     (!facts.is_empty()).then(|| facts.join(" · "))
 }
 
-/// Who you are on a server, once there is more than one you could be. TeamSpeak calls most
-/// people's identity "Default", so with one of its own it is said whose that is.
+/// Who you are on a server where that isn't as on most of them. TeamSpeak calls most people's
+/// identity "Default", so with one of its own it is said whose that is.
 pub(in crate::ui) fn identity_fact(s: &App, server: &settings::Server) -> Option<String> {
-    let name = s.identities.name(&server.identity)?;
-    if !server.identity.is_empty() {
-        return Some(format!("TeamSpeak identity: {name}"));
+    if server.identity == s.usual_identity() {
+        return None;
     }
-    (!s.identities.kept.is_empty()).then(|| format!("Identity: {name}"))
+    let name = s.identities.name(&server.identity)?;
+    Some(if server.identity.is_empty() {
+        format!("Identity: {name}")
+    } else {
+        format!("TeamSpeak identity: {name}")
+    })
 }
 
 /// Whether the identity chosen for a server isn't on this computer.
@@ -219,7 +223,7 @@ fn identity_list(
             .zip(identities::names(kept))
             .map(|(kept, name)| SelectOption::new(kept.id.as_str(), format!("TeamSpeak: {name}"))),
     );
-    let group = "Bring Over Another";
+    let group = "Import Another";
     if !s.identities.teamspeak.is_empty() {
         options.push(SelectOption::new(IMPORT, "From TeamSpeak").group(group));
     }
@@ -309,9 +313,18 @@ pub(in crate::ui) fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     if let Some(error) = &editor.error {
         body = body.child(error_text(t, error.clone()));
     } else if in_use {
+        let session = editing
+            .and_then(|index| s.servers.get(index))
+            .and_then(|server| s.session_at(&server.address));
+        let there = session.is_some_and(|session| session.connected || session.reconnecting);
         body = body.child(faint(
             t,
-            "Disconnect to change the address or password, or to remove the server.",
+            if there {
+                "Disconnect to change the address or password, or to remove the server."
+            } else {
+                "Stop connecting to change the address, password or identity, or to remove the \
+                 server."
+            },
         ));
     }
     let title = if editing.is_some() {
@@ -334,40 +347,10 @@ pub(in crate::ui) fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
 
 /// Opens and folds what a new server can do without.
 fn more_line(t: &Theme, open: bool) -> El {
-    row()
-        .key("server-more")
-        .role("button")
-        .label("More options")
-        .expanded(open)
-        .h(size::CONTROL)
+    let toggle = super::super::send(Message::ServerMore(!open));
+    fold_button(t, "server-more", "More options", open, toggle)
         .self_start()
         .ml(-6.0)
-        .px(6.0)
-        .gap(6.0)
-        .center_y()
-        .radius(radius::CONTROL)
-        .focusable(true)
-        .focus_ring(2.0, 0.0, t.accent.alpha(0.7))
-        .cursor(rune::Cursor::Pointer)
-        .hover(t.wash(0.05))
-        .press(t.wash(0.09))
-        .on_press(super::super::send(Message::ServerMore(!open)))
-        .child(
-            icon(&icons::CHEVRON_RIGHT, 12.0)
-                .color(t.muted)
-                .rotate(if open {
-                    std::f32::consts::FRAC_PI_2
-                } else {
-                    0.0
-                })
-                .a11y_hidden(),
-        )
-        .child(
-            text("More options")
-                .font(ty::BODY)
-                .color(t.muted)
-                .a11y_hidden(),
-        )
 }
 
 /// How the server looks here: its name, led by its picture as in every list.
@@ -515,25 +498,19 @@ fn identity_line(s: &App, t: &Theme, k: &Kit, editor: &ServerEditor, layer: &mut
     line(t, "Your identity", identity)
 }
 
-/// The way to the identity you have in TeamSpeak, in full view until one was brought over. After
-/// that the list has it.
+/// The way to the identity you have in TeamSpeak, in full view until one was imported. After that
+/// the list has it.
 fn bring_over(s: &App, t: &Theme) -> Option<El> {
     if s.identities.teamspeak.is_empty() || !s.identities.kept.is_empty() {
         return None;
     }
     let importing = s.identities.importing;
     Some(
-        button(
+        bookmarks::from_teamspeak(
             t,
             "dialog-import-identities",
-            if importing {
-                "Reading TeamSpeak…"
-            } else {
-                "Use Mine From TeamSpeak"
-            },
-            Some(&icons::DOWNLOAD),
-            Variant::Secondary,
-            (!importing).then_some(Message::ImportIdentities),
+            importing,
+            Message::ImportIdentities,
         )
         .self_start(),
     )
@@ -573,7 +550,8 @@ fn auto_connect_line(t: &Theme, k: &Kit, editor: &ServerEditor) -> El {
                             dispatch(s, tx, Message::ServerAutoConnect(!on));
                         })
                         .build(k)
-                        .key("server-auto-connect"),
+                        .key("server-auto-connect")
+                        .no_press_on_return(),
                 ),
         )
         .children(asks.then(|| faint(t, why)))
@@ -588,23 +566,27 @@ fn buttons(s: &App, t: &Theme, editor: &ServerEditor, in_use: bool) -> El {
             button(
                 t,
                 "remove-server",
-                if editor.remove_armed {
+                if editor.remove_armed.on() {
                     "Press Again to Remove"
                 } else {
                     "Remove"
                 },
                 Some(&icons::TRASH),
-                if editor.remove_armed {
+                if editor.remove_armed.on() {
                     Variant::Danger
                 } else {
                     Variant::Ghost
                 },
                 (!in_use).then_some(Message::RemoveServer),
             )
-            .help("Remove this server"),
+            .help("Remove this server")
+            .on_key(keeps_return(editor.remove_armed.on())),
         )
-    } else {
+    } else if editor.connect {
         bookmarks::import_button(s, t, "dialog-import-servers")
+    } else {
+        // The list in Settings has it beside Add Server….
+        None
     };
     // Somebody else there takes a new connection, which the button says.
     let reconnects = editing.is_some_and(|index| {
@@ -621,6 +603,15 @@ fn buttons(s: &App, t: &Theme, editor: &ServerEditor, in_use: bool) -> El {
     } else {
         "Add Server"
     };
+    let submit = button(
+        t,
+        "submit-server",
+        save,
+        None,
+        Variant::Primary,
+        (!editor.reading).then_some(Message::SubmitServer),
+    )
+    .default_button();
     row()
         .w_full()
         .gap(size::GAP)
@@ -636,15 +627,10 @@ fn buttons(s: &App, t: &Theme, editor: &ServerEditor, in_use: bool) -> El {
             Variant::Secondary,
             Some(Message::CancelServer),
         ))
-        .child(
-            button(
-                t,
-                "submit-server",
-                save,
-                None,
-                Variant::Primary,
-                (!editor.reading).then_some(Message::SubmitServer),
-            )
-            .default_button(),
-        )
+        .child(if editing.is_some() {
+            // Adding one starts in the address instead.
+            submit.autofocus()
+        } else {
+            submit
+        })
 }

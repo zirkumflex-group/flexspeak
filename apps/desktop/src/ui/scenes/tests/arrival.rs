@@ -224,7 +224,7 @@ fn the_first_step_says_how_bringing_teamspeak_over_goes() {
     let mut rt = runtime(setup_ts3_done, crate::MIN_SIZE);
     assert!(says(
         &rt,
-        "Your name, 3 servers, 1 identity, your audio devices, push to talk, 2 friends"
+        "Your name, 3 servers, 1 identity, your audio devices, push-to-talk, 2 friends"
     ));
     assert!(rt.find("use-teamspeak").is_none());
     // Devices that aren't connected can't be used here, and aren't said to be.
@@ -234,7 +234,7 @@ fn the_first_step_says_how_bringing_teamspeak_over_goes() {
     settle(&mut rt);
     assert!(says(
         &rt,
-        "Your name, 3 servers, 1 identity, push to talk, 2 friends"
+        "Your name, 3 servers, 1 identity, push-to-talk, 2 friends"
     ));
 }
 

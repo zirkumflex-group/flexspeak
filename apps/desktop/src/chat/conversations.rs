@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use super::text::mentions;
-use super::{Chat, Filter, Kind, Layout, Parked, Peer, Room, Scope};
+use super::{Chat, Filter, Kind, Layout, Parked, Peer, Room, Scope, Unread};
 
 impl Chat {
     /// You are in this channel now. Its earlier lines, if you were here before, are the
@@ -26,13 +26,20 @@ impl Chat {
         self.visit = self.next;
         // What is unread stays with the channel it was said in: the one you left keeps its
         // count on its own tab, and one you come back to brings its count to the channel tab.
-        for (scope, _) in &mut self.unread {
+        for Unread { scope, .. } in &mut self.unread {
             if *scope == Scope::Channel {
                 *scope = Scope::Past(left);
             } else if *scope == Scope::Past(id) {
                 *scope = Scope::Channel;
             }
         }
+        // What is being written to the channel goes to the new one now, which the box then says.
+        let waits = (self.target == Scope::Channel && !self.box_empty())
+            || self.parked().any(|scope| *scope == Scope::Channel);
+        self.written_in = self
+            .written_in
+            .or((left != 0).then_some(left))
+            .filter(|_| waits);
         if self.target == Scope::Past(id) {
             self.park(&Scope::Channel);
             self.target = Scope::Channel;
@@ -111,7 +118,7 @@ impl Chat {
     pub fn close_past(&mut self, id: u64) {
         self.rooms
             .retain(|room| room.id != id || room.id == self.here);
-        self.unread.retain(|(scope, _)| *scope != Scope::Past(id));
+        self.unread.retain(|unread| unread.scope != Scope::Past(id));
         if self.target == Scope::Past(id) {
             self.park(&Scope::Channel);
             self.target = Scope::Channel;
@@ -224,27 +231,59 @@ impl Chat {
         self.narrow(scope);
     }
 
-    /// Shows a conversation and points the message box at it. A private one gets its tab.
-    /// `park` is for Tabs, where each conversation keeps what was being written to it: the
-    /// box's text waits with the conversation it was for, and this one's comes back. One Feed
-    /// passes false: there the box keeps its text while you choose where it goes.
-    pub fn open(&mut self, scope: Scope, name: &str, park: bool) {
+    /// Shows a conversation and points the message box at it. A private one gets its tab. What
+    /// was in the box waits with the conversation it was for, and what waited for this one
+    /// comes back; only [`Chat::aim`] takes words along.
+    pub fn open(&mut self, scope: Scope, name: &str) {
         self.list(&scope, name);
         // A narrowed feed widens rather than hide the conversation just asked for.
         if !self.filter.shows(&scope) {
             self.filter = Filter::All;
         }
-        if park {
-            self.park(&scope);
-            self.target = scope;
-        } else {
-            self.point(scope);
-        }
+        self.park(&scope);
+        self.target = scope;
         self.everything = false;
     }
 
+    /// Points the message box back at your channel, leaving what is shown as it is. What was in
+    /// it waits with whom it was for.
+    pub fn back_to_channel(&mut self) {
+        self.park(&Scope::Channel);
+        self.target = Scope::Channel;
+    }
+
+    /// Something is about to be written in the box: in an empty one it is for the channel you
+    /// are in now.
+    pub fn begin(&mut self) {
+        if self.box_empty() && !self.parked().any(|scope| *scope == Scope::Channel) {
+            self.written_in = None;
+        }
+    }
+
+    /// Whether the box holds something for your channel that was begun in another one.
+    pub fn moved(&self) -> bool {
+        self.target == Scope::Channel
+            && !self.box_empty()
+            && self.here != 0
+            && self.written_in.is_some_and(|room| room != self.here)
+    }
+
+    /// Puts text back in the empty box that was begun on an earlier connection, in channel
+    /// `room` if it was for the channel.
+    pub fn bring_back(&mut self, scope: Scope, name: &str, text: String, room: u64) {
+        if !self.box_empty() {
+            return;
+        }
+        if scope == Scope::Channel {
+            self.written_in = (room != 0).then_some(room);
+        }
+        self.list(&scope, name);
+        self.target = scope;
+        self.draft = text;
+    }
+
     /// Whether nothing waits in the message box, neither words nor files.
-    pub(super) fn box_empty(&self) -> bool {
+    pub fn box_empty(&self) -> bool {
         self.draft.trim().is_empty() && self.attached.is_empty()
     }
 
@@ -257,13 +296,16 @@ impl Chat {
             })
     }
 
-    /// Points the one box of One Feed, or of Tabs' All tab, at a conversation. What is being
-    /// written goes along: that is how you choose where it goes. Otherwise the box takes up what
+    /// Points the box of One Feed, or of Tabs' All tab, at a conversation chosen for it. Whatever
+    /// is in it goes along: that is how you choose where it goes. Empty, the box takes up what
     /// was put aside for that conversation. Nothing goes along to a channel you have left, which
     /// can't be written to: it waits for whoever it was for.
     pub(super) fn point(&mut self, scope: Scope) {
-        if self.unwritten() || matches!(scope, Scope::Past(_)) {
+        if self.box_empty() || matches!(scope, Scope::Past(_)) {
             self.park(&scope);
+        } else if scope != self.target {
+            // It is for them now, and no longer what was put aside for somebody.
+            self.returned = None;
         }
         self.target = scope;
     }
@@ -315,7 +357,8 @@ impl Chat {
         if let Some(to) = to
             && self.unwritten()
         {
-            self.point(to);
+            self.park(&to);
+            self.target = to;
         }
         self.filter = filter;
     }
@@ -324,7 +367,8 @@ impl Chat {
     /// nothing is being written to someone else.
     pub fn narrow(&mut self, scope: Scope) {
         if matches!(scope, Scope::Channel | Scope::Private(_)) && self.unwritten() {
-            self.point(scope.clone());
+            self.park(&scope);
+            self.target = scope.clone();
         }
         self.filter = Filter::Only(scope);
     }
@@ -332,7 +376,7 @@ impl Chat {
     pub fn close_peer(&mut self, key: &str) {
         self.peers.retain(|peer| peer.key != key);
         self.unread
-            .retain(|(scope, _)| *scope != Scope::Private(key.to_owned()));
+            .retain(|unread| unread.scope != Scope::Private(key.to_owned()));
         if self.target == Scope::Private(key.to_owned()) {
             // What was being written to them waits for the tab to open again.
             self.park(&Scope::Channel);
@@ -347,54 +391,97 @@ impl Chat {
     pub fn unread(&self, scope: &Scope) -> u32 {
         self.unread
             .iter()
-            .find(|(other, _)| other == scope)
-            .map_or(0, |(_, count)| *count)
+            .find(|unread| unread.scope == *scope)
+            .map_or(0, |unread| unread.count)
     }
 
     pub fn unread_private(&self) -> u32 {
         self.unread
             .iter()
-            .filter(|(scope, _)| scope.is_private())
-            .map(|(_, count)| count)
+            .filter(|unread| unread.scope.is_private())
+            .map(|unread| unread.count)
             .sum()
     }
 
     pub fn unread_public(&self) -> u32 {
         self.unread
             .iter()
-            .filter(|(scope, _)| !scope.is_private())
-            .map(|(_, count)| count)
+            .filter(|unread| !unread.scope.is_private())
+            .map(|unread| unread.count)
             .sum()
     }
 
+    /// Counts the newest line of a conversation as unread.
     pub fn mark_unread(&mut self, scope: &Scope) {
-        match self.unread.iter_mut().find(|(other, _)| other == scope) {
-            Some((_, count)) => *count = count.saturating_add(1),
-            None => self.unread.push((scope.clone(), 1)),
+        match self.unread.iter_mut().find(|unread| unread.scope == *scope) {
+            Some(unread) => unread.count = unread.count.saturating_add(1),
+            None => {
+                let newest = self.entries.iter().rev();
+                let first = newest
+                    .filter(|entry| entry.scope == *scope)
+                    .map(|entry| entry.id)
+                    .next()
+                    .unwrap_or(self.next);
+                self.unread.push(Unread {
+                    scope: scope.clone(),
+                    count: 1,
+                    first,
+                });
+            }
         }
+    }
+
+    /// The line what is new on screen starts with: the first unread one, or the one that was
+    /// when it was last read ([`Chat::mark_seen`]).
+    pub fn new_line(&self, layout: Layout) -> Option<u64> {
+        let first: Vec<u64> = (self.unread.iter())
+            .filter(|unread| self.shows(layout, &unread.scope))
+            .map(|unread| unread.first)
+            .collect();
+        if first.is_empty() {
+            return self.fresh;
+        }
+        self.entries
+            .iter()
+            .map(|entry| entry.id)
+            .find(|id| first.contains(id))
+    }
+
+    /// Nothing on screen is new any more: you wrote there, or turned to something else.
+    pub fn all_known(&mut self) {
+        self.fresh = None;
+    }
+
+    /// The first unread private line `layout` has on screen.
+    pub fn first_private(&self, layout: Layout) -> Option<u64> {
+        let first: Vec<u64> = (self.unread.iter())
+            .filter(|unread| unread.scope.is_private() && self.shows(layout, &unread.scope))
+            .map(|unread| unread.first)
+            .collect();
+        self.entries
+            .iter()
+            .map(|entry| entry.id)
+            .find(|id| first.contains(id))
     }
 
     /// Unread lines among what `layout` has on screen: those that came while you read back.
     pub fn unread_shown(&self, layout: Layout) -> u32 {
         self.unread
             .iter()
-            .filter(|(scope, _)| match layout {
-                Layout::Tabs => self.everything || *scope == self.target,
-                Layout::Feed => self.filter.shows(scope),
-            })
-            .map(|(_, count)| count)
+            .filter(|unread| self.shows(layout, &unread.scope))
+            .map(|unread| unread.count)
             .sum()
     }
 
     /// Clears what `layout` has on screen. True when that changed a count.
     pub fn mark_seen(&mut self, layout: Layout) -> bool {
-        let before = self.unread.len();
-        let (target, filter, everything) =
-            (self.target.clone(), self.filter.clone(), self.everything);
-        self.unread.retain(|(scope, _)| match layout {
-            Layout::Tabs => !everything && *scope != target,
-            Layout::Feed => !filter.shows(scope),
-        });
-        self.unread.len() != before
+        if !(self.unread.iter()).any(|unread| self.shows(layout, &unread.scope)) {
+            return false;
+        }
+        self.fresh = self.new_line(layout);
+        let mut unread = std::mem::take(&mut self.unread);
+        unread.retain(|unread| !self.shows(layout, &unread.scope));
+        self.unread = unread;
+        true
     }
 }

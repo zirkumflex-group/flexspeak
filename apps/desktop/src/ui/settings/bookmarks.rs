@@ -2,13 +2,13 @@
 //! computer: from Settings > Servers, and from the dialog that adds one.
 
 use rune::{El, col, el, row, text};
-use rune_kit::{Checkbox, Kit};
+use rune_kit::Kit;
 
-use super::super::dispatch::dispatch;
 use super::super::icons;
 use super::super::theme::{Theme, size, ty};
 use super::super::widgets::{
-    Variant, button, dialog_body, error_text, faint, labelled, scroll_group,
+    Variant, button, dialog_body, error_text, faint, labelled, pressed_whole, scroll_group,
+    tick_row,
 };
 use crate::teamspeak_app::{Candidate, Msg, servers, unread_problem};
 use crate::{App, Message};
@@ -16,26 +16,31 @@ use crate::{App, Message};
 /// What search calls it.
 pub(super) const IMPORT: &str = "Import servers from TeamSpeak";
 
-/// The button that does, wherever servers are added.
+/// The button that brings something over from TeamSpeak, the same for servers, friends, whisper
+/// lists and identities. `reading` is while that goes on.
+pub(super) fn from_teamspeak(t: &Theme, key: &str, reading: bool, import: Message) -> El {
+    button(
+        t,
+        key,
+        if reading { READING } else { FROM_TEAMSPEAK },
+        Some(&icons::DOWNLOAD),
+        Variant::Secondary,
+        (!reading).then_some(import),
+    )
+}
+
+const FROM_TEAMSPEAK: &str = "Import From TeamSpeak…";
+pub(super) const READING: &str = "Reading TeamSpeak…";
+
+/// The one for servers, wherever they are added.
 pub(in crate::ui) fn import_button(s: &App, t: &Theme, key: &str) -> Option<El> {
     if s.identities.teamspeak.is_empty() {
         return None;
     }
-    let reading = s.teamspeak.reading;
+    let import = Message::TeamSpeak(Msg::Import);
     Some(
-        button(
-            t,
-            key,
-            if reading {
-                "Reading TeamSpeak…"
-            } else {
-                "Import From TeamSpeak…"
-            },
-            Some(&icons::DOWNLOAD),
-            Variant::Secondary,
-            (!reading).then_some(Message::TeamSpeak(Msg::Import)),
-        )
-        .help("The servers you have bookmarked there"),
+        from_teamspeak(t, key, s.teamspeak.reading, import)
+            .help("The servers you have bookmarked there"),
     )
 }
 
@@ -54,7 +59,7 @@ pub(super) fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         return;
     };
     let rows = import.found.iter().enumerate();
-    let rows = rows.map(|(index, candidate)| candidate_row(t, k, index, candidate));
+    let rows = rows.map(|(index, candidate)| candidate_row(t, index, candidate));
     let picked = import.picked();
     let buttons = row()
         .w_full()
@@ -83,7 +88,8 @@ pub(super) fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 Variant::Primary,
                 (picked > 0).then_some(Message::TeamSpeak(Msg::Confirm)),
             )
-            .default_button(),
+            .default_button()
+            .autofocus(),
         );
     let saved = (import.saved > 0).then(|| {
         let are = if import.saved == 1 { "is" } else { "are" };
@@ -114,7 +120,7 @@ pub(super) fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-fn candidate_row(t: &Theme, k: &Kit, index: usize, candidate: &Candidate) -> El {
+fn candidate_row(t: &Theme, index: usize, candidate: &Candidate) -> El {
     let bookmark = &candidate.bookmark;
     let picked = candidate.picked;
     let ink = if picked { t.text } else { t.muted };
@@ -124,25 +130,20 @@ fn candidate_row(t: &Theme, k: &Kit, index: usize, candidate: &Candidate) -> El 
             .font(ty::CAPTION)
             .color(t.faint)
             .truncate_fade()
+            .a11y_hidden()
     });
-    row()
-        .key(format!("servers-import-{index}"))
-        .w_full()
+    let line = tick_row(
+        t,
+        format!("servers-import-pick-{index}"),
+        format!("Import {}", bookmark.title()),
+        Some(picked),
+        false,
+    );
+    let pick = Message::TeamSpeak(Msg::Pick(index, !picked));
+    pressed_whole(t, line, pick)
         .min_h(44.0)
-        .px(size::CARD_PAD)
         .py(6.0)
         .gap(12.0)
-        .center_y()
-        .child(
-            Checkbox::new(picked)
-                .label(format!("Import {}", bookmark.title()))
-                .hide_label()
-                .on_toggle_tx(move |s: &mut App, tx| {
-                    dispatch(s, tx, Message::TeamSpeak(Msg::Pick(index, !picked)));
-                })
-                .build(k)
-                .key(format!("servers-import-pick-{index}")),
-        )
         .child(
             col()
                 .grow(1.0)
@@ -152,7 +153,8 @@ fn candidate_row(t: &Theme, k: &Kit, index: usize, candidate: &Candidate) -> El 
                     text(bookmark.title().to_owned())
                         .font(ty::BODY)
                         .color(ink)
-                        .truncate_fade(),
+                        .truncate_fade()
+                        .a11y_hidden(),
                 )
                 .children(address),
         )

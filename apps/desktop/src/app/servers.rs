@@ -2,6 +2,8 @@
 
 use std::time::Instant;
 
+use tokio::sync::mpsc;
+
 use super::watching::{ALREADY_LIVE, apply_stream_view};
 use crate::alerts::Source;
 use crate::{App, Message, ServerSession, Task, client, hub, sounds, ui};
@@ -93,6 +95,8 @@ impl App {
         let view = self.stream_view;
         self.settling = false;
         self.active = id;
+        // Lent for writing on the server before: open here, it would mark what waits as read.
+        self.return_small_chat();
         self.switches += 1;
         let switches = self.switches;
         self.hub.set_active(id);
@@ -102,9 +106,13 @@ impl App {
         self.ui.tile_drag = None;
         self.ui.servers_menu = None;
         self.ui.share_menu = None;
+        // The dialog went with the server, and so does the kind of source it was on.
+        self.ui.share_group = None;
         self.ui.found_me = false;
         // It was for whoever poked you there, not for somebody here.
         self.ui.poke_reply.focused = false;
+        // Neither is what you go on typing for them. A switch of your own gives it back.
+        self.ui.chat_input.focused = false;
         let new = self.server_mut();
         apply_stream_view(&mut new.streaming, view);
         new.streaming.others_hidden = others_hidden;
@@ -126,7 +134,9 @@ impl App {
                 session.activate_on_connect = false;
             }
             self.settling = false;
+            let writing = self.ui.chat_input.focused;
             self.activate(Some(id));
+            self.ui.chat_input.focused = writing && self.chat_showing();
         }
     }
 
@@ -168,22 +178,30 @@ impl App {
         }
     }
 
-    /// Disconnects from a server. While you share there it asks first, as leaving cuts the stream
-    /// off for its viewers, and while files are still being sent there.
+    /// Disconnects from a server, but asks first while files are still being sent there. You can
+    /// come back to the server and share again, so a stream is no reason to ask.
     pub(super) fn leave_server(&mut self, id: hub::SessionId) {
-        if self.cut_off(Some(id)).any() {
+        if self.cut_off(Some(id)).files() {
             self.disconnect_prompt = Some(id);
         } else {
             self.stop_session(id);
         }
     }
 
-    /// Ends a server's connection and moves the window to another if there is one.
-    pub(super) fn stop_session(&mut self, id: hub::SessionId) {
-        let Some(session) = self.session_mut(id) else {
-            return;
+    /// Ends a server's connection and moves the window to another if there is one. False if it
+    /// couldn't be told to end: then it goes on as it was, and an alert says so.
+    pub(super) fn stop_session(&mut self, id: hub::SessionId) -> bool {
+        let Some(session) = self.session(id) else {
+            return false;
         };
+        // Looked at first, as what comes before the command can't be taken back.
+        let full =
+            |sender: &mpsc::Sender<client::Command>| sender.is_closed() || sender.capacity() == 0;
+        if session.session.as_ref().is_some_and(full) {
+            return self.send_to(id, client::Command::Stop);
+        }
         let leaving = session.connected && !session.stopping;
+        let there = session.connected || session.reconnecting;
         session.streaming.sharing.stop_capture(None);
         self.whisper_server_gone(id);
         // While the output is still open: it closes with the last server.
@@ -192,9 +210,15 @@ impl App {
         }
         self.send_to(id, client::Command::Stop);
         self.ui.rail_kept = false;
+        let status = match there {
+            _ if self.loopback => "Stopping the microphone test…",
+            true => "Disconnecting…",
+            // As the button says that was pressed.
+            false => "Cancelling…",
+        };
         if let Some(session) = self.session_mut(id) {
             session.stopping = true;
-            session.status = "Disconnecting…".into();
+            session.status = status.into();
         }
         // Asked before the tray's Disconnect left the last one.
         self.settle_close_prompt();
@@ -204,6 +228,7 @@ impl App {
         {
             self.activate(Some(next));
         }
+        true
     }
 
     pub(super) fn command(&mut self, command: client::Command) -> bool {

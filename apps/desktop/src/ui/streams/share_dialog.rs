@@ -7,8 +7,8 @@ use super::super::dispatch::dispatch;
 use super::super::icons;
 use super::super::theme::{Theme, radius, size, ty};
 use super::super::widgets::{
-    Range, Variant, button, choice, choice_of_words, choice_with_help, divider, faint, flush_end,
-    icon_button, lit_dot, meter, muted, picker, pulse, slider,
+    Range, Variant, button, choice, choice_of_words, choice_to_confirm, choice_with_help, divider,
+    faint, fold_button, icon_button, lit_dot, meter, muted, picker, pulse, slider,
 };
 use super::live_bar::{request_inline, share_name, watching_words};
 use super::quick_share::{INCLUDE_SOUND, SYSTEM_AUDIO_NOTE};
@@ -75,7 +75,9 @@ fn source_picker(s: &App, t: &Theme, k: &Kit, rows: f32) -> El {
         &icons::REFRESH,
         "Refresh screens, windows and cameras",
         Variant::Ghost,
-        (!sharing.loading).then_some(Message::RefreshShareSources),
+        // Also while it looks, when a press changes nothing: switched off, it would hand the
+        // keyboard to the dialog's close button.
+        Some(Message::RefreshShareSources),
     ));
     let picker = col().key("share-source").w_full().gap(12.0).child(header);
     match current {
@@ -113,6 +115,7 @@ fn screen_tiles(s: &App, t: &Theme) -> El {
         let mut tile = col()
             .key(format!("share-screen-{index}"))
             .role("radio")
+            .checked(on)
             .label(source.name.clone())
             .w(SHARE_TILE_WIDTH)
             .gap(6.0)
@@ -130,9 +133,17 @@ fn screen_tiles(s: &App, t: &Theme) -> El {
             );
         if busy {
             tile = tile.opacity(0.5).help(IN_USE_HELP);
-        } else if !on {
+        } else if on {
+            // Still in reach of Tab, which stands here after it was chosen.
+            tile =
+                tile.focusable(true)
+                    .radius(radius::ROW)
+                    .focus_ring(2.0, 2.0, t.accent.alpha(0.7));
+        } else {
             tile = tile
                 .focusable(true)
+                .radius(radius::ROW)
+                .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
                 .cursor(rune::Cursor::Pointer)
                 .on_press(super::super::send(Message::ShareSource(source.clone())));
         }
@@ -216,6 +227,7 @@ fn source_rows(s: &App, t: &Theme, k: &Kit, group: SourceGroup, shown: f32) -> E
         let mut line = row()
             .key(format!("share-row-{index}"))
             .role("radio")
+            .checked(on)
             .label(source.name.clone())
             .w_full()
             .h(SHARE_ROW)
@@ -242,8 +254,11 @@ fn source_rows(s: &App, t: &Theme, k: &Kit, group: SourceGroup, shown: f32) -> E
             line.opacity(0.6).help(IN_USE_HELP)
         } else if on {
             line.fill(t.wash(0.08))
+                .focusable(true)
+                .focus_ring(2.0, -2.0, t.accent.alpha(0.7))
         } else {
             line.focusable(true)
+                .focus_ring(2.0, -2.0, t.accent.alpha(0.7))
                 .cursor(rune::Cursor::Pointer)
                 .hover(t.wash(0.05))
                 .press(t.wash(0.09))
@@ -361,7 +376,12 @@ pub fn share_dialog(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut V
                 "Your other share sends your PC's sound already; whoever watches both hears it twice.",
             ));
         }
-        body = quality_fields(s, t, k, body, &mut menus);
+        // The keyboard is with the dialog as it opens, not on its close button, so that Return
+        // goes live as soon as there is something to share.
+        body = quality_fields(s, t, k, body, &mut menus)
+            .focusable(true)
+            .tab_index(-1)
+            .autofocus();
         let ready = sharing
             .selected
             .as_ref()
@@ -393,10 +413,12 @@ pub fn share_dialog(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut V
     }
     Dialog::new(
         "share",
-        if editing.is_none() && sharing.active() {
+        if editing.is_some() {
+            "Share Options"
+        } else if sharing.active() {
             "Share Something Else"
         } else {
-            "Share Options"
+            "Share"
         },
     )
     .open(true)
@@ -479,7 +501,8 @@ fn privacy_field(s: &App, t: &Theme) -> El {
                 .w_full()
                 .gap(12.0)
                 .center_y()
-                .child(choice(
+                // It starts on Private, so a press on that is a choice as well.
+                .child(choice_to_confirm(
                     t,
                     "share-privacy",
                     "Privacy",
@@ -566,18 +589,14 @@ fn quality_fields(s: &App, t: &Theme, k: &Kit, body: El, menus: &mut Vec<El>) ->
                     .child(faint(t, line).truncate_fade().help(total)),
             )
             .child(
-                flush_end(button(
+                fold_button(
                     t,
                     "share-advanced",
                     "Advanced",
-                    Some(if advanced {
-                        &icons::CHEVRON_UP
-                    } else {
-                        &icons::CHEVRON_DOWN
-                    }),
-                    Variant::Ghost,
-                    Some(Message::ShareAdvanced(!advanced)),
-                ))
+                    advanced,
+                    super::super::send(Message::ShareAdvanced(!advanced)),
+                )
+                .mr(-6.0)
                 // In a small window they open under the dialog's edge: bring them up.
                 .chain_on_press(move |_: &mut App, tx: &mut Tx| {
                     if !advanced {
@@ -673,7 +692,7 @@ fn advanced_fields(s: &App, t: &Theme, k: &Kit, body: El, menus: &mut Vec<El>) -
                 "share-output",
                 outputs,
                 current.as_deref(),
-                "Sound output to share",
+                "Headphones or speakers",
                 true,
                 SHARE_WIDTH,
                 {
@@ -735,7 +754,8 @@ fn audio_field(s: &App, t: &Theme, k: &Kit) -> El {
                     dispatch(s, tx, Message::ShareAudio(next));
                 })
                 .build(k)
-                .key("share-audio"),
+                .key("share-audio")
+                .no_press_on_return(),
         );
     col()
         .key("share-audio-field")

@@ -44,6 +44,14 @@ impl App {
         }
     }
 
+    /// The server ended the session, which nothing on screen says but the sign-in itself.
+    pub(crate) fn tell_signed_out(&mut self) {
+        self.alerts.raise(
+            Source::Account,
+            "Sign in again to sync your settings and send files.",
+        );
+    }
+
     pub(super) fn account_delete_ask(&mut self, open: bool) {
         // Too late to put it away once it is under way.
         if !self.monster.deleting {
@@ -132,9 +140,14 @@ impl App {
 
     pub(super) fn monster_sign_in_typed(&mut self) -> Task {
         self.monster.gate_problem = None;
-        if let Some(monster::Gate::Code { wrong, resent, .. }) = &mut self.monster.gate {
-            *wrong = false;
-            *resent = false;
+        if let Some(monster::Gate::Code {
+            wrong,
+            resent,
+            spent,
+            ..
+        }) = &mut self.monster.gate
+        {
+            (*wrong, *resent, *spent) = (false, false, false);
             // A whole code needs no button.
             if let Some(code) = monster::whole_code(&self.ui.monster_login_code.text) {
                 let effects = self.monster.act(monster::Action::CheckCode(code));

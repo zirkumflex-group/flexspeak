@@ -12,14 +12,17 @@ use rune::{El, el, icon, row, text};
 use super::icons;
 use super::theme::{Theme, size, ty};
 
-pub use buttons::{Variant, button, icon_button, icon_button_with};
+pub use buttons::{
+    Variant, button, close_leaves_return, icon_button, icon_button_with, keeps_return,
+};
 pub use choices::{
-    choice, choice_of, choice_of_words, choice_with_help, field, picker, select_field, switch_line,
+    choice, choice_of, choice_of_words, choice_to_confirm, choice_with_help, field, picker,
+    search_field, select_field, switch_line,
 };
 pub use layout::{
-    LINE_GAP, LINE_LABEL, card, dialog_body, divider, fold_line, fold_row, form_row, form_row_with,
-    group, group_note, group_title, line, scroll_group, scroll_list, scroll_page, tick, title_with,
-    vertical_divider, well,
+    LINE_GAP, LINE_LABEL, card, dialog_body, divider, fold_button, fold_line, fold_row, form_row,
+    form_row_with, group, group_note, group_title, line, pressed_whole, scroll_group, scroll_list,
+    scroll_page, tick, tick_row, title_with, vertical_divider, well,
 };
 pub use levels::{
     Range, health_dot, lit_dot, live_meter, meter, percent_slider, pulse, slider, slider_with_home,

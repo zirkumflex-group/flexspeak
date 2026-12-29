@@ -106,7 +106,12 @@ impl App {
             );
         }
         let wrap = |event| Message::Updater(event);
-        match self.updater.handle(event, Instant::now()) {
+        let effect = self.updater.handle(event, Instant::now());
+        // A newer release came while it was asked about restarting into this one.
+        if self.close_restarts && !self.updater.can_restart() {
+            self.close_prompt = false;
+        }
+        match effect {
             updater::Effect::None => Task::none(),
             updater::Effect::Check { running, package } => {
                 Task::perform(updater::check(running, package), move |result| {

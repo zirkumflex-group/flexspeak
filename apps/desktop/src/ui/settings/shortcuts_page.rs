@@ -37,14 +37,14 @@ pub(super) fn section(s: &App, t: &Theme, k: &Kit) -> Section {
                 shortcut_row(s, t, k, shortcuts::Binding::Deafen, "Deafen", None),
             ),
             item(
-                "Push to talk",
+                "Push-to-talk key",
                 "push to talk ptt hold transmit",
                 shortcut_row(
                     s,
                     t,
                     k,
                     shortcuts::Binding::PushToTalk,
-                    "Push to talk",
+                    "Push-to-talk key",
                     // While you talk that way it goes without saying.
                     (s.transmission.mode != transmission::Mode::PushToTalk)
                         .then_some("Does nothing until you choose Push to Talk in Audio."),

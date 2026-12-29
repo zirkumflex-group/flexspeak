@@ -106,6 +106,9 @@ pub struct View {
     pub volumes: std::collections::HashMap<String, u16>,
     /// The volume a muted stream had, to go back to when it is unmuted.
     unmuted: std::collections::HashMap<String, u16>,
+    /// The volume a stream had before you last turned it, and when that last moved it. Turned
+    /// down to nothing, it comes back at that one.
+    turned: std::collections::HashMap<String, (u16, Instant)>,
     /// Streams evened out, or not, by their own button, by stream ID. The others do as
     /// Settings > Streaming > Even out streams says.
     evened: std::collections::HashMap<String, bool>,
@@ -135,6 +138,7 @@ impl Default for View {
             share_open: false,
             volumes: std::collections::HashMap::new(),
             unmuted: std::collections::HashMap::new(),
+            turned: std::collections::HashMap::new(),
             evened: std::collections::HashMap::new(),
             stopped: 0,
             notice: String::new(),
@@ -454,7 +458,7 @@ impl View {
     pub fn toggle_mute(&mut self, stream: &str) {
         match self.volume(stream) {
             0 => {
-                let back = self.unmuted.remove(stream).unwrap_or(100);
+                let back = self.back_at(stream);
                 self.set_volume(stream, back);
             }
             volume => {
@@ -462,6 +466,34 @@ impl View {
                 self.unmuted.insert(stream.to_owned(), volume);
             }
         }
+    }
+    /// The volume a silent stream comes back at: what it had when it was muted, or before it was
+    /// turned down to nothing.
+    pub fn back_at(&self, stream: &str) -> u16 {
+        let turned = self.turned.get(stream).map(|(before, _)| *before);
+        self.unmuted
+            .get(stream)
+            .copied()
+            .or(turned)
+            .filter(|volume| *volume > 0)
+            .unwrap_or(100)
+    }
+    /// Turns a stream to `percent`, as the slider, the wheel and the keys do, in one step of
+    /// several: those close to each other count as one turn.
+    pub fn turn(&mut self, stream: &str, percent: u16, now: Instant) {
+        const ONE_TURN: std::time::Duration = std::time::Duration::from_secs(1);
+        let before = match self.turned.get(stream) {
+            Some((before, last))
+                if self.volume(stream) == 0 && !self.muted(stream)
+                    || now.saturating_duration_since(*last) < ONE_TURN =>
+            {
+                *before
+            }
+            _ if self.muted(stream) => self.back_at(stream),
+            _ => self.volume(stream),
+        };
+        self.turned.insert(stream.to_owned(), (before, now));
+        self.set_volume(stream, percent);
     }
     /// Whether a stream is muted with a volume to come back to, rather than turned down to
     /// nothing.

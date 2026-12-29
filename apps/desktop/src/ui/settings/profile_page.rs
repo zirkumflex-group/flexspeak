@@ -6,7 +6,8 @@ use rune_kit::Kit;
 
 use super::super::icons;
 use super::super::theme::{Theme, size, ty};
-use super::super::widgets::{Variant, button, error_text, field, form_row, labelled};
+use super::super::widgets::{Variant, button, error_text, field, form_row, keeps_return, labelled};
+use super::bookmarks::from_teamspeak;
 use super::{Row, Section, account_page, control_width, item};
 use crate::{App, Message, identities};
 
@@ -62,19 +63,8 @@ fn teamspeak(s: &App, t: &Theme) -> Section {
     let importing = s.identities.importing;
     let here = !s.identities.teamspeak.is_empty();
     let import = here.then(|| {
-        button(
-            t,
-            "import-identities",
-            if importing {
-                "Reading TeamSpeak…"
-            } else {
-                "Import"
-            },
-            Some(&icons::DOWNLOAD),
-            Variant::Secondary,
-            (!importing).then_some(Message::ImportIdentities),
-        )
-        .help("From TeamSpeak on this computer, which keeps its own")
+        from_teamspeak(t, "import-identities", importing, Message::ImportIdentities)
+            .help("From TeamSpeak on this computer, which keeps its own")
     });
     let file = button(
         t,
@@ -85,7 +75,7 @@ fn teamspeak(s: &App, t: &Theme) -> Section {
         (!importing).then_some(Message::PickIdentityFiles),
     )
     .help("A file TeamSpeak 3 exported in Tools, Identities");
-    let name = "Bring over from TeamSpeak";
+    let name = "Your identities";
     let mut rows = vec![item(
         name,
         "teamspeak identities identity import export file ini groups permissions rights rank uid \
@@ -134,7 +124,7 @@ pub(super) fn identity_note(s: &App, t: &Theme) -> Option<El> {
 /// the way to remove it.
 fn identity_row(s: &App, t: &Theme, kept: &identities::Kept, name: String) -> Row {
     let used = s.servers_with_identity(&kept.id);
-    let armed = s.identities.removing.as_ref() == Some(&kept.id);
+    let armed = (s.identities.removing.as_ref()).is_some_and(|(asked, _)| *asked == kept.id);
     let line = |words: String| text(words).font(ty::CAPTION).color(t.faint).truncate_fade();
     let e = row()
         .key(format!("identity-{}", kept.id))
@@ -188,7 +178,8 @@ fn identity_row(s: &App, t: &Theme, kept: &identities::Kept, name: String) -> Ro
                 format!("Removes {name} from Flexspeak only")
             } else {
                 "Choose another identity for its servers first".to_owned()
-            }),
+            })
+            .on_key(keeps_return(armed)),
         );
     item(&name, "teamspeak identity remove", e)
 }

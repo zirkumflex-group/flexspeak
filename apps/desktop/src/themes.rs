@@ -11,6 +11,7 @@ use rune::Color;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::omarchy::{contrast, readable_on};
 use crate::ui::rgb;
 
 const BUNDLED: &str = include_str!("../assets/themes.json");
@@ -64,6 +65,41 @@ pub struct Colors {
     pub error: Option<Color>,
     pub warning: Option<Color>,
     pub success: Option<Color>,
+}
+
+impl Colors {
+    /// The same palette with whatever is written or drawn in it readable where it stands: the
+    /// channels and the chat are on `canvas` and `chrome`, and not only on the `surface` that a
+    /// theme's colours were picked for. A colour that is moves no further than it has to, toward
+    /// the text's, and one that reads already stays. The ratios are the design system's.
+    pub fn legible(self) -> Self {
+        let on = [self.canvas, self.chrome, self.surface];
+        let extreme = if self.text.luminance() > self.surface.luminance() {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        };
+        let text = readable_on(self.text, extreme, &on, 7.0);
+        let reads = |color: Color, minimum| readable_on(color, text, &on, minimum);
+        let status = |color: Option<Color>| color.map(|color| reads(color, 3.0));
+        let accent = reads(self.accent, 4.5);
+        let own = contrast(self.on_accent, accent);
+        let on_accent = [Color::BLACK, Color::WHITE]
+            .into_iter()
+            .find(|ink| own < 4.5 && contrast(*ink, accent) >= 4.5)
+            .unwrap_or(self.on_accent);
+        Self {
+            text,
+            muted: reads(self.muted, 4.5),
+            faint: reads(self.faint, 3.0),
+            accent,
+            on_accent,
+            error: status(self.error),
+            warning: status(self.warning),
+            success: status(self.success),
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -200,7 +236,8 @@ fn colors(roles: &Roles) -> Result<Colors, String> {
         error: optional("error")?,
         warning: optional("warning")?,
         success: optional("success")?,
-    })
+    }
+    .legible())
 }
 
 /// `#rgb`, `#rrggbb`, either with alpha, `rgb()`/`rgba()`, or `oklch()`.
@@ -275,6 +312,54 @@ mod tests {
         assert_eq!(library.themes.len(), bundled.len(), "none were skipped");
         assert!(library.find("tokyo-night-day").unwrap().light.is_some());
         assert!(library.find("catppuccin-mocha").unwrap().dark.is_some());
+    }
+
+    /// The design system's ratios, on everything words stand on. A theme's own backgrounds are
+    /// never touched.
+    #[test]
+    fn everything_in_a_bundled_theme_can_be_read_where_it_stands() {
+        let library = Library::new(&[]);
+        for theme in &library.themes {
+            for colors in [theme.light, theme.dark].into_iter().flatten() {
+                let status = [colors.error, colors.warning, colors.success];
+                let inks = [
+                    ("text", colors.text, 7.0),
+                    ("muted", colors.muted, 4.5),
+                    ("faint", colors.faint, 3.0),
+                    ("accent", colors.accent, 4.5),
+                ];
+                let status = status.into_iter().flatten().map(|ink| ("status", ink, 3.0));
+                for (name, ink, least) in inks.into_iter().chain(status) {
+                    for on in [colors.canvas, colors.chrome, colors.surface] {
+                        let ratio = contrast(ink, on);
+                        assert!(ratio >= least, "{} {name}: {ratio}", theme.id);
+                    }
+                }
+                let button = contrast(colors.on_accent, colors.accent);
+                assert!(button >= 4.5, "{} button: {button}", theme.id);
+            }
+        }
+    }
+
+    /// Only what can't be read changes, and it keeps its hue: most accents are the theme's own.
+    #[test]
+    fn a_theme_that_reads_is_left_as_it_is() {
+        let library = Library::new(&[]);
+        let bundled: Vec<Value> = serde_json::from_str(BUNDLED).unwrap();
+        let mut moved = 0;
+        for one in &bundled {
+            let id = one["id"].as_str().unwrap();
+            let theme = library.find(id).unwrap();
+            let colors = theme.dark.or(theme.light).unwrap();
+            let own = one["colors"]["accent"].as_str().and_then(color).unwrap();
+            assert_eq!(colors.legible(), colors, "{id}: once is enough");
+            if own != colors.accent {
+                moved += 1;
+                let warmth = [own, colors.accent].map(|ink| (ink.r - ink.b).signum());
+                assert_eq!(warmth[0], warmth[1], "{id}");
+            }
+        }
+        assert!(moved * 4 < bundled.len(), "{moved} of {}", bundled.len());
     }
 
     #[test]

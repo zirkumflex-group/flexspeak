@@ -487,7 +487,7 @@ impl Page {
             "hidden": t.hidden,
             "notice": t.notice.as_ref().map(|notice| match notice {
                 Notice::Added(rarity) => json!({ "added": rarity }),
-                Notice::Failed(why) => json!({ "failed": why }),
+                Notice::Failed(why) | Notice::NotLoaded(why) => json!({ "failed": why }),
             }),
             "ranking": t.ranking,
             "people": monster::ranked(&t.people, t.ranking, !t.hidden)
@@ -549,6 +549,7 @@ fn gate(gate: &Gate) -> Value {
             wrong,
             tries_left,
             resent,
+            ..
         } => json!({
             "step": "code", "email": email, "wrong": wrong, "triesLeft": tries_left,
             "resent": resent,

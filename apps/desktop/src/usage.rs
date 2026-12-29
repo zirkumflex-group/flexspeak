@@ -32,7 +32,7 @@ pub struct ProcessUsage {
 }
 
 #[cfg(windows)]
-pub const MEMORY_DETAIL_LABEL: &str = "Private RAM";
+pub const MEMORY_DETAIL_LABEL: &str = "Private memory";
 #[cfg(not(windows))]
 pub const MEMORY_DETAIL_LABEL: &str = "Footprint";
 
@@ -581,25 +581,16 @@ impl ConnectionUsage {
         let mut missing = Vec::new();
         for (label, value, health) in [
             (
-                "Incoming packet loss",
+                "Packet loss in",
                 self.packet_loss_in.map(|v| format!("{v:.1}%")),
                 Health::loss(self.packet_loss_in),
             ),
             (
-                "Outgoing packet loss",
+                "Packet loss out",
                 self.packet_loss_out.map(|v| format!("{v:.1}%")),
                 Health::loss(self.packet_loss_out),
             ),
-            (
-                "Ping",
-                self.ping_ms.map(|v| format!("{v:.0} ms")),
-                Health::threshold(self.ping_ms, 100.0, 200.0),
-            ),
-            (
-                "Ping variation",
-                self.ping_deviation_ms.map(|v| format!("{v:.1} ms")),
-                Health::threshold(self.ping_deviation_ms, 20.0, 50.0),
-            ),
+            ("Ping", Some(self.ping_text()), self.ping_health()),
         ] {
             match health {
                 Health::Fair | Health::Poor => {

@@ -21,10 +21,12 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
         )
         .note(group_note(
             t,
-            if cfg!(target_os = "macos") {
-                "⇧⌘C opens and folds the chat."
-            } else {
-                "Ctrl+Shift+C opens and folds the chat."
+            match (s.large_chat(), cfg!(target_os = "macos")) {
+                (false, true) => "⇧⌘C opens and folds the chat.",
+                (false, false) => "Ctrl+Shift+C opens and folds the chat.",
+                // The large chat is always open.
+                (true, true) => "⇧⌘C goes to the message box and back.",
+                (true, false) => "Ctrl+Shift+C goes to the message box and back.",
             },
         )),
         history(s, t, k),
@@ -68,14 +70,6 @@ fn bar_row(s: &App, t: &Theme) -> Row {
 /// How long messages are kept, and where.
 fn history(s: &App, t: &Theme, k: &Kit) -> Section {
     let options = s.chat_options;
-    let clearing = match (s.ui.chat_clear_armed, s.ui.chat_clear_failed) {
-        (true, _) if options.shared_history && s.monster.session.is_some() => {
-            "Everything on this computer goes for good. Shared channels stay on the server."
-        }
-        (true, _) => "Everything on this computer goes for good.",
-        (_, true) => "Couldn't clear the history. Try again in a moment.",
-        _ => "From every server, on this computer.",
-    };
     let rows = vec![
         item(
             "Keep chat history",
@@ -106,14 +100,15 @@ fn history(s: &App, t: &Theme, k: &Kit) -> Section {
                 t,
                 "Share channel history",
                 Some(
-                    "Your account's server keeps what is said in a channel for 30 days, for \
-                     everyone who joins it.",
+                    "Only on your account's own server: channels keep 30 days for everyone who \
+                     joins.",
                 ),
                 switch(
                     "chat-history-share",
                     "Share channel history",
                     options.shared_history,
-                    true,
+                    // Signed out, nothing is shared either way.
+                    s.monster.session.is_some(),
                     k,
                     |s, shared_history| {
                         with(Chat {
@@ -130,18 +125,14 @@ fn history(s: &App, t: &Theme, k: &Kit) -> Section {
             form_row(
                 t,
                 "Saved conversations",
-                Some(clearing),
+                Some("From every server, on this computer."),
                 button(
                     t,
                     "chat-history-clear",
-                    if s.ui.chat_clear_armed {
-                        "Press Again to Clear"
-                    } else {
-                        "Clear History"
-                    },
+                    "Clear History…",
                     Some(&icons::TRASH),
-                    Variant::Danger,
-                    Some(Message::Chat(Action::ClearHistory)),
+                    Variant::Secondary,
+                    Some(Message::ChatClearAsk(true)),
                 ),
             ),
         ),

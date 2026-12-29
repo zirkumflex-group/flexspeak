@@ -13,13 +13,32 @@ use crate::{
     file_words, folder_zip, hub, updater,
 };
 
+/// A file that stopped while its row wasn't on screen.
+pub struct Trouble {
+    /// The server it was sent on. None for a download.
+    server: Option<hub::SessionId>,
+    /// Its name and what became of it.
+    shown: String,
+    /// It is on a card already.
+    told: bool,
+}
+
 impl App {
     /// Whether files can go from a server's message box just now, to where it points; why
     /// not, in words fit to show.
     fn files_can_go(&self, session: &ServerSession) -> Result<(), String> {
         if !session.files_ready {
-            return Err(if self.monster.session.is_none() {
-                "Sign in to your account in Settings to send files.".into()
+            // Only the account's own server takes any, which the backend names once you are
+            // signed in.
+            let other = (self.chat_server.uid())
+                .is_some_and(|uid| !session.state.server_uid.is_empty() && !session.has_uid(uid));
+            let none = self.chat_server.uid().is_some() && !self.chat_server.files();
+            return Err(if other || none {
+                "This server takes no files.".into()
+            } else if self.monster.session.is_none() {
+                "Files go only on your account's own server. Sign in to your account in \
+                 Settings to send them."
+                    .into()
             } else {
                 "Files can't be sent just now; try again in a moment.".into()
             });
@@ -36,13 +55,19 @@ impl App {
     }
 
     /// Files and folders dropped on the chat, pasted or picked: each waits in the message box, to
-    /// go with the next message to wherever the box points then. One that can't go says why now.
+    /// go with the next message to wherever the box points then. One that can't go says why now,
+    /// and several are counted.
     pub(super) fn chat_stage_files(&mut self, paths: Vec<PathBuf>) -> Task {
         let Some(id) = self.active else {
             return Task::none();
         };
         self.begin_alert(Source::Chat);
+        if let Err(why) = self.files_can_go(self.server()) {
+            self.raise_for(id, Source::Chat, why);
+            return Task::none();
+        }
         let mut tasks = Vec::new();
+        let mut failed = Vec::new();
         for path in paths {
             let name = path
                 .file_name()
@@ -68,7 +93,16 @@ impl App {
             };
             match staged {
                 Ok(task) => tasks.push(task),
-                Err(why) => self.raise_for(id, Source::Chat, why),
+                Err(why) => failed.push(why),
+            }
+        }
+        match failed.as_slice() {
+            [] => {}
+            [why] => self.raise_for(id, Source::Chat, why),
+            [first, ..] => {
+                let count = failed.len();
+                let why = format!("{count} files weren't added. {first}");
+                self.raise_for(id, Source::Chat, why);
             }
         }
         Task::batch(tasks)
@@ -82,7 +116,7 @@ impl App {
         };
         self.begin_alert(Source::Chat);
         let name = format!(
-            "Pasted image {}.png",
+            "Image {}.png",
             chrono::Local::now().format("%Y-%m-%d %H.%M.%S")
         );
         let size = png.len() as u64;
@@ -119,6 +153,7 @@ impl App {
             ));
         }
         let file = session.staged.add(source.clone(), name.clone(), size)?;
+        session.chat.begin();
         session.chat.attached.push(file);
         let wanted = session.staged.wanted(file);
         if self.active == Some(id) {
@@ -317,6 +352,7 @@ impl App {
         if let Some(session) = self.session_mut(id) {
             session.files.zipped(file, zipped);
         }
+        self.chat_file_stopped(id, file);
         self.chat_files_next(id)
     }
 
@@ -360,6 +396,7 @@ impl App {
                         }
                     }
                 }
+                self.chat_file_stopped(id, file);
                 self.chat_files_next(id)
             }
             Effect::Ask {
@@ -443,6 +480,7 @@ impl App {
             return Task::none();
         };
         let (effect, ended) = session.files.asked(file, answer);
+        self.chat_file_stopped(id, file);
         let mut tasks = vec![match effect {
             Some(effect) => self.chat_file_effect(id, effect),
             None => self.chat_files_next(id),
@@ -489,7 +527,157 @@ impl App {
         }
         match session.files.sent(file, result) {
             Some(effect) => self.chat_file_effect(id, effect),
+            None => {
+                self.chat_file_stopped(id, file);
+                self.chat_files_next(id)
+            }
+        }
+    }
+
+    /// Tries a file again: from where it stopped, or posts the line one lacks.
+    pub(super) fn chat_file_retry(&mut self, file: u64) -> Task {
+        let Some(id) = self.active else {
+            return Task::none();
+        };
+        self.begin_alert(Source::ChatUpload);
+        match self.server_mut().files.retry(file) {
+            Some(effect) => self.chat_file_effect(id, effect),
             None => self.chat_files_next(id),
+        }
+    }
+
+    /// If a file has just failed, or lacks only its line now, says so where its row isn't on
+    /// screen.
+    fn chat_file_stopped(&mut self, id: hub::SessionId, file: u64) {
+        let Some(out) = self
+            .session(id)
+            .and_then(|session| session.files.files().iter().find(|out| out.id == file))
+        else {
+            return;
+        };
+        let (what, why) = match &out.state {
+            chat_files::State::Failed(why) => ("wasn't sent", why),
+            chat_files::State::Held(why) => ("is uploaded, but nobody has its link yet", why),
+            _ => return,
+        };
+        let shown = format!("{} {what}. {why}", out.name);
+        self.chat_file_trouble(Some(id), shown);
+    }
+
+    /// As [`App::chat_file_stopped`], for a download.
+    pub(super) fn chat_download_stopped(&mut self, token: &str) {
+        if let Some(download) = self.previews.download_of(token)
+            && let chat_preview::Saving::Failed(why) = &download.state
+        {
+            let shown = format!("{} wasn't downloaded. {why}", download.name);
+            self.chat_file_trouble(None, shown);
+        }
+    }
+
+    /// Keeps what became of a file whose row isn't on screen, on a server or for a download, and
+    /// tells you now if you have the window in front of you.
+    fn chat_file_trouble(&mut self, server: Option<hub::SessionId>, shown: String) {
+        if self.chat_showing() && server.is_none_or(|id| self.active == Some(id)) {
+            return;
+        }
+        self.file_troubles.push(Trouble {
+            server,
+            shown,
+            told: false,
+        });
+        if self.in_front() {
+            self.tell_file_troubles();
+        }
+    }
+
+    /// Shows what happened to files while you were away: the notice fades after some seconds, so
+    /// it waits until you can read it. Those told already count on while their card is up.
+    pub(super) fn tell_file_troubles(&mut self) {
+        let mut waiting = std::mem::take(&mut self.file_troubles);
+        waiting.retain(|trouble| {
+            let server = trouble.server;
+            let there = server.is_none_or(|id| self.session(id).is_some());
+            there && (!trouble.told || self.file_card_up(server))
+        });
+        let mut servers: Vec<_> = waiting
+            .iter()
+            .filter(|trouble| !trouble.told)
+            .map(|trouble| trouble.server)
+            .collect();
+        servers.sort();
+        servers.dedup();
+        for server in servers {
+            let mut here = waiting.iter().filter(|trouble| trouble.server == server);
+            let count = here.clone().count();
+            let Some(first) = here.next().map(|trouble| &trouble.shown) else {
+                continue;
+            };
+            let shown = match count {
+                1 => first.clone(),
+                _ if server.is_some() => format!("{count} files weren't sent. {first}"),
+                _ => format!("{count} files weren't downloaded. {first}"),
+            };
+            // The names are for the card alone.
+            let logged = format!("{count} files stopped");
+            // One you closed doesn't keep the next from showing.
+            let closed = !self.file_card_up(server);
+            match server {
+                Some(id) => {
+                    if closed {
+                        self.alerts.begin_in(id.0, Source::ChatUpload);
+                    }
+                    let name = self.server_to_name(id).map(str::to_owned);
+                    self.alerts
+                        .raise_typed_in(id.0, name, Source::ChatUpload, &shown, &logged);
+                }
+                None => {
+                    if closed {
+                        self.alerts.begin(Source::ChatDownload);
+                    }
+                    self.alerts
+                        .raise_typed(Source::ChatDownload, &shown, &logged);
+                }
+            }
+        }
+        for trouble in &mut waiting {
+            trouble.told = true;
+        }
+        self.file_troubles = waiting;
+    }
+
+    /// Whether the card about files that stopped, on a server or as downloads, is up.
+    fn file_card_up(&self, server: Option<hub::SessionId>) -> bool {
+        match server {
+            Some(id) => self.alerts.shows_on(Some(id.0), Source::ChatUpload),
+            None => self.alerts.shows_on(None, Source::ChatDownload),
+        }
+    }
+
+    /// Whether the line of a file that is on Files could be posted now.
+    pub(crate) fn chat_file_reaches(&self, file: &chat_files::Outgoing) -> bool {
+        Self::file_target(self.server(), &file.to, file.channel).is_ok()
+    }
+
+    /// Where a sent file's line goes, or why it can't be posted.
+    fn file_target(
+        session: &ServerSession,
+        to: &chat::Scope,
+        channel: u64,
+    ) -> Result<client::ChatTarget, &'static str> {
+        if !session.connected || session.stopping {
+            return Err("You weren't connected to the server.");
+        }
+        match to {
+            chat::Scope::Channel if session.chat.here != channel => {
+                Err("You left the channel it was for.")
+            }
+            chat::Scope::Channel => Ok(client::ChatTarget::Channel),
+            chat::Scope::Server => Ok(client::ChatTarget::Server),
+            chat::Scope::Private(key) => match Self::private_client(session, key) {
+                Some(peer) => Ok(client::ChatTarget::Client(peer)),
+                None => Err("They left the server."),
+            },
+            chat::Scope::Past(_) => Err("You left the channel it was for."),
         }
     }
 
@@ -505,21 +693,7 @@ impl App {
         let Some(session) = self.session(id) else {
             return Err("The server is gone.");
         };
-        if !session.connected || session.stopping {
-            return Err("You aren't connected to the server just now.");
-        }
-        let target = match to {
-            chat::Scope::Channel if session.chat.here != channel => {
-                return Err("You left the channel it was for.");
-            }
-            chat::Scope::Channel => client::ChatTarget::Channel,
-            chat::Scope::Server => client::ChatTarget::Server,
-            chat::Scope::Private(key) => match Self::private_client(session, key) {
-                Some(peer) => client::ChatTarget::Client(peer),
-                None => return Err("They left the server."),
-            },
-            chat::Scope::Past(_) => return Err("You left the channel it was for."),
-        };
+        let target = Self::file_target(session, to, channel)?;
         let Some(tagged) = chat::outgoing(text) else {
             return Err("Its line came out empty.");
         };
@@ -530,7 +704,7 @@ impl App {
             id,
             client::Command::Chat(target, tagged.clone(), Some(number)),
         ) {
-            return Err("The connection is busy.");
+            return Err("The connection was busy.");
         }
         // Refused, the line lists the file again.
         let mut size = None;
@@ -597,8 +771,15 @@ impl App {
         self.chat_preview_jobs(jobs)
     }
 
-    pub(super) fn chat_preview_open(&mut self, token: String) -> Task {
-        if self.previews.open(&token) && !self.previews.offline {
+    /// Loads a preview that was given up on once more.
+    pub(super) fn chat_preview_again(&mut self, shared: &chat_preview::Shared) -> Task {
+        let jobs = self.previews.again(shared, Instant::now());
+        self.chat_preview_jobs(jobs)
+    }
+
+    pub(super) fn chat_preview_open(&mut self, shared: &chat_preview::Shared) -> Task {
+        if self.previews.open(shared) && !self.previews.offline {
+            let token = shared.token.clone();
             return Task::perform(chat_preview::fetch_full(token.clone()), move |picture| {
                 Message::ChatPreviewFull(token, picture)
             });
@@ -616,6 +797,7 @@ impl App {
     }
 
     pub(super) fn chat_download(&mut self, shared: chat_preview::Shared) -> Task {
+        self.alerts.begin(Source::ChatDownload);
         if self.previews.download(&shared) && !self.previews.offline {
             let token = shared.token;
             return Task::perform(chat_preview::open(token.clone()), move |grant| {
@@ -657,6 +839,7 @@ impl App {
             tracing::info!(target: "flexspeak::chat", ?failure, "A chat file's download failed");
         }
         let jobs = self.previews.saved(&token, result, Instant::now());
+        self.chat_download_stopped(&token);
         self.chat_preview_jobs(jobs)
     }
 

@@ -1,5 +1,6 @@
 mod arrival;
 mod cans;
+mod chat_drafts;
 mod chat_lines;
 mod chat_records;
 mod chat_uploads;

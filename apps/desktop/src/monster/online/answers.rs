@@ -26,6 +26,7 @@ impl Tracker {
                             wrong: false,
                             tries_left: None,
                             resent,
+                            spent: false,
                         });
                     }
                     Err(problem) => self.gate_problem = Some(problem.message),
@@ -55,6 +56,11 @@ impl Tracker {
                     }
                     Ok(api::LoginFinished::SignedIn { session, me }) => self.signed_in(session, me),
                     Err(problem) => {
+                        if let Some(Gate::Code { spent, .. }) = &mut self.gate {
+                            *spent = problem.error == problem::EXPIRED
+                                || (problem.error == problem::WRONG_CODE
+                                    && problem.tries_left == Some(0));
+                        }
                         if problem.error == problem::WRONG_CODE
                             && let Some(Gate::Code {
                                 wrong, tries_left, ..
@@ -216,6 +222,9 @@ impl Tracker {
                         {
                             self.selected = None;
                         }
+                        if matches!(self.notice, Some(Notice::NotLoaded(_))) {
+                            self.notice = None;
+                        }
                         self.find_unanswered();
                         if self.has_local() {
                             self.local_done = true;
@@ -225,7 +234,10 @@ impl Tracker {
                     }
                     Err(problem) if signed_out(&problem) => self.ended(),
                     Err(problem) => {
-                        self.notice = Some(Notice::Failed(problem.message));
+                        // Why a can wasn't added says more than that they weren't fetched again.
+                        if self.unread() || !matches!(self.notice, Some(Notice::Failed(_))) {
+                            self.notice = Some(Notice::NotLoaded(problem.message));
+                        }
                         Vec::new()
                     }
                 }
@@ -398,6 +410,7 @@ impl Tracker {
                     Err(problem) if signed_out(&problem) => self.ended(),
                     Err(problem) => {
                         self.hidden = !hidden;
+                        self.hiding_problem = Some(problem.message.clone());
                         self.people_problem = Some(problem.message);
                         Vec::new()
                     }

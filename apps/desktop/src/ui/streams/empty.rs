@@ -232,8 +232,8 @@ fn live_elsewhere(s: &App, t: &Theme) -> Option<El> {
             .fill(super::super::rail::person_colour(&member.name))
             .a11y_hidden()
             .child(
-                text(crate::chat::initial(&member.name))
-                    .font(rune::TextStyle::new(12.0, 650.0))
+                text(super::super::home::initials(&member.name))
+                    .font(rune::TextStyle::new(10.5, 650.0))
                     .color(Color::WHITE),
             );
         let name = row()
@@ -260,10 +260,9 @@ fn live_elsewhere(s: &App, t: &Theme) -> Option<El> {
             Variant::Secondary,
             can_join.then_some(Message::Join(id)),
         )
-        .help(if channel.join_access == crate::client::JoinAccess::Full {
-            "It's full".to_owned()
-        } else {
-            format!("Join {} to watch {}", channel.title(), member.name)
+        .help(match channel.join_access.refusal() {
+            Some(refusal) => refusal.to_owned(),
+            None => format!("Join {} to watch {}", channel.title(), member.name),
         });
         list = list.child(
             row()

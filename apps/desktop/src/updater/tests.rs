@@ -410,6 +410,13 @@ fn automatic_download_starts_on_discovery_and_a_staged_build_is_ready_at_once() 
     // Re-checking the same release doesn't restart the download.
     u.handle(Event::Check, now);
     assert!(matches!(u.handle(found(7), now), Effect::None));
+    assert!(!u.notice_visible(), "nothing to decide yet");
+    let fetched = |generation| Event::Downloaded {
+        generation,
+        result: Ok("/cache/Flexspeak.app".into()),
+    };
+    u.handle(fetched(u.generation), now);
+    assert!(u.phase == Phase::Ready && u.notice_visible());
 
     let mut later = updater(true);
     let staged = Found {
@@ -453,6 +460,10 @@ fn automatic_download_starts_on_discovery_and_a_staged_build_is_ready_at_once() 
         stopped.handle(Event::Download, now),
         Effect::Download { .. }
     ));
+    assert!(stopped.notice_visible(), "this one was asked for");
+    stopped.handle(fetched(stopped.generation), now);
+    assert!(stopped.phase == Phase::Ready && stopped.notice_visible());
+    stopped.phase = Phase::Downloading(Progress::default());
     stopped.handle(Event::Cancel, now);
     assert!(matches!(
         stopped.handle(found(8), now),
@@ -604,7 +615,7 @@ fn a_newer_release_supersedes_the_old_one_and_reappears_after_dismissal() {
     u.handle(Event::Dismiss, now);
     assert!(matches!(u.handle(found(8), now), Effect::Download { .. }));
     assert!(cancel.load(Ordering::Relaxed), "the build 7 download stops");
-    assert!(u.notice_visible());
+    assert!(!u.dismissed, "it shows once it is ready");
     u.handle(
         Event::Downloaded {
             generation,

@@ -153,9 +153,30 @@ pub fn monster_loading(s: &mut App) {
 pub fn monster_unreachable(s: &mut App) {
     monster_loading(s);
     s.monster.loading = false;
-    s.monster.notice = Some(crate::monster::Notice::Failed(
-        "Can't reach the Flexspeak server. Check your connection.".into(),
-    ));
+    s.monster.notice = Some(crate::monster::Notice::NotLoaded(OFFLINE.into()));
+}
+
+const OFFLINE: &str = "Can't reach the Flexspeak server. Check your connection.";
+
+/// The same on the Flavours tab, whose count is unknown.
+pub fn monster_flavours_unreachable(s: &mut App) {
+    monster_unreachable(s);
+    s.monster.section = crate::monster::Section::Flavours;
+}
+
+/// A can added from its flavour's page that the server didn't take.
+pub fn monster_flavour_failed(s: &mut App) {
+    signed_in(s);
+    let (gold, _) = crate::monster::flavour_by_id("ultra-gold").unwrap();
+    s.monster.section = crate::monster::Section::Flavour(gold);
+    s.monster.notice = Some(crate::monster::Notice::Failed(OFFLINE.into()));
+}
+
+/// The leaderboard, but it couldn't be fetched.
+pub fn monster_leaderboard_failed(s: &mut App) {
+    signed_in(s);
+    s.monster.section = crate::monster::Section::Leaderboard;
+    s.monster.people_problem = Some(OFFLINE.into());
 }
 
 /// The cans kept on this computer couldn't be sent yet, which is the longest that can go wrong
@@ -343,6 +364,16 @@ pub fn data_notice_reports(s: &mut App) {
     s.recap = crate::recap::Recap::default();
 }
 
+/// The server ended the session while another page is open.
+pub fn account_session_ended(s: &mut App) {
+    account_signed_in(s);
+    s.settings_page = None;
+    s.tab = Tab::Home;
+    let effects = s.monster.session_ended();
+    debug_assert!(!effects.is_empty());
+    s.tell_signed_out();
+}
+
 pub fn account_sign_in_email(s: &mut App) {
     gated(s, crate::monster::Gate::Email);
     s.ui.monster_email.text = SCENE_EMAIL.into();
@@ -354,6 +385,7 @@ pub fn code_step(wrong: bool, tries_left: Option<u32>) -> crate::monster::Gate {
         wrong,
         tries_left,
         resent: false,
+        spent: tries_left == Some(0),
     }
 }
 
@@ -371,6 +403,9 @@ pub fn account_sign_in_code_wrong(s: &mut App) {
 /// A code that has run out, in the server's words.
 pub fn account_sign_in_code_expired(s: &mut App) {
     gated(s, code_step(false, None));
+    if let Some(crate::monster::Gate::Code { spent, .. }) = &mut s.monster.gate {
+        *spent = true;
+    }
     s.ui.monster_login_code.text = "482913".into();
     s.monster.gate_problem = Some("That code has run out. Send a new one.".into());
 }

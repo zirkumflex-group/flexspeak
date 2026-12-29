@@ -357,7 +357,7 @@ fn voice_icon(t: &Theme, talking: bool, mic: Mic, sound: Sound) -> El {
     // As wide as a channel's glyph, so it stands under one.
     let slot = el().key("voice").size(TREE_GLYPH, 20.0).center();
     let muted = match sound {
-        Sound::Muted => Some((&icons::HEADPHONE_OFF_GLYPH, &icons::STRIKE, "Sound muted")),
+        Sound::Muted => Some((&icons::HEADPHONE_OFF_GLYPH, &icons::STRIKE, "Deafened")),
         Sound::Deactivated => Some((
             &icons::HEADPHONES_DEACTIVATED_GLYPH,
             &icons::MIC_DEACTIVATED_CROSS,

@@ -644,6 +644,24 @@ fn a_share_that_never_started_is_told_from_one_that_stopped() {
     }
 }
 
+/// Only a capture that broke off for no reason of its source's can be shared again as it was.
+#[test]
+fn a_live_share_that_breaks_off_is_kept_unless_its_source_is_gone() {
+    let ending = |live: bool, error: anyhow::Error| {
+        let (mut publisher, _commands, _output) = fixture();
+        if !live {
+            publisher.shares[0].id = None;
+        }
+        let Publisher { link, shares, .. } = &mut publisher;
+        shares[0].fail(link, &error);
+        shares[0].status.ending
+    };
+    let closed = anyhow!("0x887a0005").context(Plain("The window was closed."));
+    assert_eq!(ending(true, closed), None);
+    assert_eq!(ending(false, anyhow!("0x887a0005")), None);
+    assert_eq!(ending(true, anyhow!("0x887a0005")), Some(Ending::Failed));
+}
+
 #[test]
 fn a_refused_start_says_why() {
     let answer = |error, missing_permission| {
@@ -706,7 +724,7 @@ fn going_live_clears_both_notices() {
 }
 
 /// A share left behind in another channel can go on in the new one, and so can one the
-/// server ended. One you stopped can't, nor can one that broke.
+/// server ended or whose capture broke off. One you stopped can't.
 #[test]
 fn an_ended_share_says_whether_it_can_go_on() {
     let last = |end: &dyn Fn(&mut Publisher)| {
@@ -735,7 +753,7 @@ fn an_ended_share_says_whether_it_can_go_on() {
             let Publisher { shares, link, .. } = publisher;
             shares[0].fail(link, &anyhow!("broken"));
         }),
-        None
+        Some(Ending::Failed)
     );
 }
 #[test]
@@ -805,6 +823,39 @@ fn a_no_holds_for_a_while_and_a_second_one_for_good() {
     a_while_ago(&mut publisher);
     assert_eq!(asks(&mut publisher), (false, 1));
     assert_eq!(asks(&mut publisher), (false, 1));
+}
+#[test]
+fn a_no_for_want_of_room_does_not_count_towards_the_last_one() {
+    let (mut publisher, _commands, _output) = fixture();
+    let asks_and_hears_no = |publisher: &mut Publisher| {
+        if let Some(denied) = publisher.shares[0].denied.get_mut(&2) {
+            denied.last -= ASK_AGAIN;
+        }
+        notify(publisher, "notifyjoinstreamrequest", "id=ours clid=2");
+        let asked = share(publisher).requests.contains_key(&2);
+        publisher.decide(1, 2, false);
+        asked
+    };
+    let serial = |client| PeerKey { client, serial: 0 };
+    for id in 10..10 + MAX_VIEWERS as u16 {
+        let viewer = share::Viewer {
+            name: "Viewer".into(),
+            ready: true,
+            key: serial(id),
+            candidates: Default::default(),
+        };
+        publisher.shares[0].viewers.insert(id, viewer);
+    }
+    for _ in 0..3 {
+        assert!(asks_and_hears_no(&mut publisher));
+        assert!(share(&publisher).status.denied.is_empty());
+    }
+    // With room it does, and the window knows that the next one lasts.
+    publisher.shares[0].viewers.clear();
+    assert!(asks_and_hears_no(&mut publisher));
+    assert_eq!(share(&publisher).status.denied, [2]);
+    assert!(asks_and_hears_no(&mut publisher));
+    assert!(!asks_and_hears_no(&mut publisher));
 }
 #[test]
 fn requests_are_bounded() {

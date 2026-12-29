@@ -7,7 +7,7 @@ use rune_kit::Kit;
 use super::super::dispatch::send;
 use super::super::icons;
 use super::super::theme::{Theme, radius, rgb, size, ty};
-use super::super::widgets::{Variant, button, choice, error_text, flush_end, muted, well};
+use super::super::widgets::{Variant, button, choice, error_text, muted, switch_line, well};
 use super::cards::hovering;
 use super::collection;
 use super::figures::{ByDay, figures, share_bar};
@@ -126,7 +126,7 @@ pub fn leaderboard(s: &App, t: &Theme) -> Vec<El> {
         return vec![
             muted(
                 t,
-                "This build has no collection server, so there is no leaderboard.",
+                "This build has no Flexspeak server, so there is no leaderboard.",
             )
             .key("monster-leaderboard-local"),
         ];
@@ -157,7 +157,8 @@ pub fn leaderboard(s: &App, t: &Theme) -> Vec<El> {
     let rows = monster::ranked(&tracker.people, ranking, !tracker.hidden);
     let placed = placed(&rows, ranking);
     let mut list = col().key("monster-leaderboard").w_full().gap(4.0);
-    if placed.is_empty() {
+    // What went wrong stands below, and says enough.
+    if placed.is_empty() && tracker.people_problem.is_none() {
         list = list.child(
             muted(
                 t,
@@ -336,28 +337,20 @@ fn entry(
 
 /// Who can see your board, and the way to change that.
 fn privacy(t: &Theme, hidden: bool) -> El {
-    let (line, key, label, variant) = if hidden {
-        (
-            "You're hidden. Others can't see your place or open your board.",
-            "monster-show-me",
-            "Show Me",
-            Variant::Secondary,
-        )
+    let line = if hidden {
+        "You're hidden. Others can't see your place or open your board."
     } else {
-        (
-            "Anyone here can open your board and see your caffeine beside your name.",
-            "monster-hide-me",
-            "Hide Me",
-            Variant::Ghost,
-        )
+        "Anyone here can open your board and see your caffeine beside your name."
     };
-    let change = button(
+    // The same switch as in Settings, by the same name.
+    let change = switch_line(
         t,
-        key,
-        label,
-        None,
-        variant,
-        Some(Message::MonsterHidden(!hidden)),
+        "monster-share",
+        [&icons::EYE, &icons::EYE_OFF],
+        "Share what you track",
+        "Also in Settings, under Extras",
+        !hidden,
+        Message::MonsterHidden(!hidden),
     );
     row()
         .w_full()
@@ -365,7 +358,7 @@ fn privacy(t: &Theme, hidden: bool) -> El {
         .center_y()
         .flex_wrap()
         .child(muted(t, line).grow(1.0))
-        .child(if hidden { change } else { flush_end(change) })
+        .child(change)
 }
 
 /// Someone else's board and cards, as they'd see their own, without anything to change.

@@ -127,7 +127,9 @@ impl App {
     /// Takes back a first press on something that asks for a second, and what came of the last.
     fn disarm_settings(&mut self) {
         self.identities.removing = None;
-        self.ui.chat_clear_armed = false;
+        self.contacts_removing = None;
+        self.monster.hiding_problem = None;
+        self.ui.chat_clear_asked = false;
         self.ui.chat_clear_failed = false;
     }
 
@@ -146,6 +148,7 @@ impl App {
         self.server_editor = None;
         self.whisper_editor = None;
         self.whisper_import = None;
+        self.whisper_note = None;
         self.contacts_import = None;
         (self.teamspeak.import, self.teamspeak.note) = (None, None);
         self.ui.open = None;

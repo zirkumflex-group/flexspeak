@@ -1,6 +1,7 @@
 //! Dialogs that ask for something: a channel password, a poke, a kick or ban, a volume. They are
 //! Rune modals: the window behind them is inert, Tab stays inside, Escape closes them and Return
-//! presses the default button. Problems never open one; they go to the notice strip.
+//! presses the default button, or the one the keyboard is on. Problems never open one; they go to
+//! the notice strip.
 
 use rune::{El, col, el, icon, row, text};
 use rune_kit::{Checkbox, Dialog, Kit};
@@ -50,7 +51,8 @@ fn install(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, offer: &crate::inst
                             super::dispatch(s, tx, Message::InstallRemember(remember));
                         })
                         .build(k)
-                        .key("never-install"),
+                        .key("never-install")
+                        .no_press_on_return(),
                 )
                 .child(el().grow(1.0))
                 .child(button(
@@ -74,7 +76,8 @@ fn install(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, offer: &crate::inst
                         Variant::Primary,
                         (!s.installing).then_some(Message::Install),
                     )
-                    .default_button(),
+                    .default_button()
+                    .autofocus(),
                 ),
         );
     Dialog::new("install", "Install Flexspeak?")
@@ -108,6 +111,7 @@ pub(super) fn remember_password(
     }
     remember
         .build(k)
+        .no_press_on_return()
         .key(key)
         .help("Saved in the settings file, sealed so only your Windows account can read it")
 }
@@ -160,7 +164,8 @@ fn server_password(
                     "Connect",
                     Some(&icons::CONNECT),
                     Variant::Primary,
-                    Some(Message::SubmitPromptPassword),
+                    // It was refused without one.
+                    (!prompt.password.is_empty()).then_some(Message::SubmitPromptPassword),
                 )
                 .default_button(),
             ),
@@ -191,7 +196,7 @@ fn your_streams(count: usize) -> &'static str {
 }
 
 /// What those questions say of files that wouldn't get through, a sentence for each direction.
-pub(super) fn files_on_their_way(cut: CutOff) -> impl Iterator<Item = String> {
+fn files_on_their_way(cut: CutOff) -> impl Iterator<Item = String> {
     [(cut.sending, "sent"), (cut.saving, "downloaded")]
         .into_iter()
         .filter_map(|(count, being)| match count {
@@ -243,22 +248,27 @@ fn leaving_everything(s: &App, cut: CutOff) -> (&'static str, String) {
     }
 }
 
-/// Asked before quitting while files are on their way, or each time if the close button is set
-/// to: hide to the tray and stay, or leave every server and quit.
+/// Asked before quitting or an update's restart while files are on their way, or each time if the
+/// close button is set to: hide to the tray and stay, or leave every server and quit.
 fn close_prompt(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     use crate::settings::CloseButton;
     let cut = s.cut_off(None);
-    let each_time = s.close_button() == CloseButton::Ask && s.any_server();
+    let restarts = s.close_restarts;
+    let each_time = !restarts && s.close_button() == CloseButton::Ask && s.any_server();
     let (title, leaving) = if each_time {
         let (title, leaving) = leaving_everything(s, cut);
         (title, Some(leaving))
     } else {
-        let title = match (cut.sending > 0, cut.saving > 0) {
-            (true, false) => "Stop sending and quit?",
-            (false, true) => "Stop downloading and quit?",
-            (true, true) => "Stop the transfers and quit?",
+        let title = match (cut.sending > 0, cut.saving > 0, restarts) {
+            (true, false, false) => "Stop sending and quit?",
+            (true, false, true) => "Stop sending and restart?",
+            (false, true, false) => "Stop downloading and quit?",
+            (false, true, true) => "Stop downloading and restart?",
+            (true, true, false) => "Stop the transfers and quit?",
+            (true, true, true) => "Stop the transfers and restart?",
             // They got through while it asks.
-            (false, false) => "Quit Flexspeak?",
+            (false, false, false) => "Quit Flexspeak?",
+            (false, false, true) => "Restart Flexspeak?",
         };
         (title, None)
     };
@@ -271,6 +281,7 @@ fn close_prompt(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 super::dispatch(s, tx, Message::CloseRemember(remember));
             })
             .build(k)
+            .no_press_on_return()
     });
     let mut actions = row()
         .w_full()
@@ -286,18 +297,25 @@ fn close_prompt(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             Variant::Secondary,
             Some(Message::CloseChoice(None)),
         ));
-    let tray = s.tray_available();
+    // Hidden, it wouldn't be updated.
+    let tray = s.tray_available() && !restarts;
+    let (key, says, message) = if restarts {
+        ("close-restart", "Restart", Message::RestartAnyway)
+    } else {
+        let quit = Message::CloseChoice(Some(CloseButton::Quit));
+        ("close-quit", "Quit", quit)
+    };
     let quit = button(
         t,
-        "close-quit",
-        "Quit",
+        key,
+        says,
         None,
         if tray {
             Variant::Secondary
         } else {
             Variant::Danger
         },
-        Some(Message::CloseChoice(Some(CloseButton::Quit))),
+        Some(message),
     );
     // What Return does stands at the end, as in every dialog.
     actions = if tray {
@@ -310,10 +328,11 @@ fn close_prompt(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 Variant::Primary,
                 Some(Message::CloseChoice(Some(CloseButton::HideToTray))),
             )
-            .default_button(),
+            .default_button()
+            .autofocus(),
         )
     } else {
-        actions.child(quit.default_button())
+        actions.child(quit.default_button().autofocus())
     };
     let body = col()
         .w_full()
@@ -331,23 +350,16 @@ fn close_prompt(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-/// Disconnect while you share live or files are still being sent: leaving ends the one for
-/// everyone watching, and stops the others.
+/// Disconnect while files are still being sent, which leaving stops.
 fn disconnect_prompt(s: &App, id: SessionId, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let cut = s.cut_off(Some(id));
-    let streams = (cut.streams > 0).then(|| {
-        let watched = if cut.streams > 1 { "them" } else { "it" };
-        let streams = your_streams(cut.streams);
-        format!("Disconnecting ends {streams} for everyone watching {watched}.")
-    });
-    // Both may be over by now, while it still asks.
-    let detail = streams.into_iter().chain(files_on_their_way(cut));
     let body = col()
         .w_full()
         .px(16.0)
         .pb(16.0)
         .gap(14.0)
-        .children(cut.any().then(|| sentences(t, detail)))
+        // They may be through by now, while it still asks.
+        .children(cut.files().then(|| sentences(t, files_on_their_way(cut))))
         .child(
             row()
                 .w_full()
@@ -370,21 +382,17 @@ fn disconnect_prompt(s: &App, id: SessionId, t: &Theme, k: &Kit, layer: &mut Vec
                         Variant::Danger,
                         Some(Message::ConfirmDisconnect(true)),
                     )
-                    .default_button(),
+                    .default_button()
+                    .autofocus(),
                 ),
         );
     let name = (s.session(id)).map_or("the server", crate::ServerSession::title);
-    let ending = if cut.streams > 0 {
-        Some("sharing")
+    let title = if !cut.files() {
+        format!("Disconnect from {name}?")
+    } else if s.rail_sessions().count() > 1 {
+        format!("Stop sending and leave {name}?")
     } else {
-        cut.files().then_some("sending")
-    };
-    let title = match ending {
-        Some(ending) if s.rail_sessions().count() > 1 => {
-            format!("Stop {ending} and leave {name}?")
-        }
-        Some(ending) => format!("Stop {ending} and disconnect?"),
-        None => format!("Disconnect from {name}?"),
+        "Stop sending and disconnect?".to_owned()
     };
     Dialog::new("disconnect-prompt", title_with(&title))
         .open(true)
@@ -498,7 +506,8 @@ fn add_can_prompt(
                         Variant::Primary,
                         Some(Message::MonsterAdd(index)),
                     )
-                    .default_button(),
+                    .default_button()
+                    .autofocus(),
                 ),
         );
     let body = row()
@@ -556,6 +565,7 @@ fn user_volume(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, target: &UserVo
             .build(k)
             .key("user-even-out")
             .help("Turn off for a music bot, so it stays as quiet as it was set")
+            .no_press_on_return()
     });
     let body = col()
         .w_full()
@@ -604,7 +614,8 @@ fn user_volume(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, target: &UserVo
                         Variant::Primary,
                         Some(Message::CloseUserVolume),
                     )
-                    .default_button(),
+                    .default_button()
+                    .autofocus(),
                 ),
         );
     Dialog::new(
@@ -743,7 +754,7 @@ const BAN_LENGTHS: [(&str, Option<u64>); 5] = [
     ("Forever", None),
 ];
 
-/// Confirms a kick or ban and takes its reason. Return never sends it: this needs a real click.
+/// Confirms a kick or ban and takes its reason. Return sends it only from its own button.
 fn moderation(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, draft: &ModerationDraft) {
     let who = match draft.people.as_slice() {
         [one] => one.name.clone(),
@@ -851,6 +862,7 @@ fn delete_prompt(
     (label, message): (&str, Option<Message>),
     cancel: fn() -> Message,
 ) {
+    let under_way = message.is_none();
     let body = col()
         .w_full()
         .px(16.0)
@@ -874,9 +886,10 @@ fn delete_prompt(
                         None,
                         Variant::Secondary,
                         // Under way, it can't be called off.
-                        message.is_some().then(cancel),
+                        (!under_way).then(cancel),
                     )
-                    .default_button(),
+                    .default_button()
+                    .autofocus(),
                 )
                 .child(button(
                     t,
@@ -891,6 +904,7 @@ fn delete_prompt(
         .open(true)
         .fit()
         .width(440.0)
+        .close_disabled(under_way)
         .on_close(move |s: &mut App| {
             let _ = s.update(cancel());
         })
@@ -919,9 +933,33 @@ pub fn build(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         );
         return;
     }
+    if s.ui.chat_clear_asked {
+        let shared = s.chat_options.shared_history && s.monster.session.is_some();
+        let detail = if shared {
+            "Everything on this computer goes for good. Shared channels stay on the Flexspeak server."
+        } else {
+            "Everything on this computer goes for good."
+        };
+        let failed = "Couldn't clear the history. Try again in a moment.".to_owned();
+        delete_prompt(
+            t,
+            k,
+            layer,
+            "chat-clear-prompt",
+            "Clear your chat history?",
+            detail,
+            s.ui.chat_clear_failed.then_some(&failed),
+            (
+                "Clear History",
+                Some(Message::Chat(crate::chat::Action::ClearHistory)),
+            ),
+            || Message::ChatClearAsk(false),
+        );
+        return;
+    }
     if s.ui.account_delete && s.monster.session.is_some() {
-        let detail = "This deletes your collection, saved settings, linked identities, passkeys \
-                      and usage data. It can't be undone.";
+        let detail = "This deletes everything in it, including saved settings, linked \
+                      identities, passkeys and usage data. It can't be undone.";
         let deleting = s.monster.deleting;
         delete_prompt(
             t,

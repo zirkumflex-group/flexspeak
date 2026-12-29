@@ -1,10 +1,10 @@
 //! Buttons, with words or with an icon.
 
-use rune::{Color, El, Icon, el, icon, row, text};
+use rune::{Color, El, Icon, Tx, el, icon, row, text};
 
 use super::super::dispatch::send;
 use super::super::theme::{Theme, motion, radius, size, ty};
-use crate::Message;
+use crate::{App, Message};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Variant {
@@ -184,6 +184,38 @@ pub fn button(
             .a11y_hidden(),
     );
     surface(t, e, v, true, on)
+}
+
+/// For the keys of a button that deletes something at its second press: while it is `armed`, a
+/// Return does nothing, as the first press may have been a click and the Return meant for
+/// something else. Space presses it.
+pub fn keeps_return(armed: bool) -> impl Fn(&mut App, &rune::KeyEvent, &mut Tx) -> bool {
+    move |_, key, _| armed && key.key == rune::Key::Enter
+}
+
+/// Makes the × of every dialog in `layer` that has a default button leave Return to that one. The
+/// keyboard gets to a dialog's first control, its ×, without anybody choosing it, whenever what it
+/// was on goes away or is disabled, and Return would then throw away what the dialog holds. Space
+/// and Escape still close it, and without a default button so does Return.
+pub fn close_leaves_return(layer: &mut [El]) {
+    fn answers(el: &El) -> bool {
+        el.cold.focus.default || el.children.iter().any(answers)
+    }
+    /// The × is `close` inside the `header` that rune-kit's dialogs begin with.
+    fn leave(el: &mut El, in_header: bool) {
+        let key = el.key.as_deref();
+        if in_header && key == Some("close") {
+            *el = std::mem::replace(el, rune::el()).no_press_on_return();
+            return;
+        }
+        let in_header = in_header || key == Some("header");
+        el.children
+            .iter_mut()
+            .for_each(|child| leave(child, in_header));
+    }
+    for dialog in layer.iter_mut().filter(|dialog| answers(dialog)) {
+        leave(dialog, false);
+    }
 }
 
 /// A square icon button. `help` names it for tooltips and screen readers.

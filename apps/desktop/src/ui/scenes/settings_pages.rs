@@ -105,6 +105,12 @@ pub fn settings_appearance(s: &mut App) {
     settings_at(s, SettingsPage::Appearance);
 }
 
+/// A theme from More Themes for dark: the Dark card shows it.
+pub fn settings_appearance_extra(s: &mut App) {
+    settings_appearance(s);
+    s.appearance.dark_theme_id = Some("catppuccin-mocha".into());
+}
+
 /// Settings › Audio with nothing chosen: the system's default, named under its label.
 pub fn settings_audio(s: &mut App) {
     settings_at(s, SettingsPage::Audio);
@@ -384,6 +390,12 @@ pub fn connected_light(s: &mut App) {
     connected(s);
     s.appearance.scheme = settings::ColorScheme::Light;
     s.appearance.light_theme = settings::ThemeName::Ocean;
+}
+
+/// A bundled light theme whose own colours are too pale for the channels' background.
+pub fn connected_tokyo_day(s: &mut App) {
+    connected_light(s);
+    s.appearance.light_theme_id = Some("tokyo-night-day".into());
 }
 
 /// Settings > Appearance > Interface Size at 125%: the whole window drawn a quarter larger.

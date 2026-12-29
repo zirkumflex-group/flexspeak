@@ -40,7 +40,9 @@ pub(crate) use identity::{encode_identity, load_identity, recover_identity};
 pub use member_stats::MemberStats;
 pub use refusal::{IDENTITY_ELSEWHERE, Refusal};
 use requests::MAY_NOT_JOIN;
-pub use requests::{GONE, NO_ANSWER, NO_CHANNEL, TOO_MANY, denied, log_refusal, refusal, sentence};
+pub use requests::{
+    GONE, NO_ANSWER, NO_CHANNEL, NO_CODEC, TOO_MANY, denied, log_refusal, refusal, sentence,
+};
 pub use tree::{Channel, Description, Group, Snapshot, Spacer, SpacerAlign};
 
 /// One person's playback on this computer.

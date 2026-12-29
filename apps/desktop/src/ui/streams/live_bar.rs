@@ -13,6 +13,8 @@ use super::super::widgets::{
 };
 use super::controls::text_width;
 use super::overlays::fullscreen;
+use super::quick_share::{SHARE_OPTIONS, who_watches};
+use crate::app::LiveAgain;
 use crate::streaming::publishing::{self, Access, ShareSource, SourceGroup, SourceKind, Status};
 use crate::{App, Message};
 
@@ -188,9 +190,13 @@ fn share_lines(s: &App, t: &Theme, status: &Status, line: El) -> El {
         .w_full()
         .transition(Transition::opacity())
         .child(line);
-    for (id, name) in &status.requests {
+    // One at a time, so that however many ask, the voice buttons stay in the window. The share
+    // dialog lists them all.
+    if let Some((id, name)) = status.requests.first() {
+        let more = more_asking(status.requests.len() - 1);
         lines = lines.child(
             request_row(s, t, status, *id, name)
+                .children(more.map(|more| muted(t, more).key("more-asking")))
                 .pl(size::LEAD + size::LEAD_GAP)
                 .pr(size::LEAD_GAP)
                 .pt(2.0)
@@ -198,6 +204,56 @@ fn share_lines(s: &App, t: &Theme, status: &Status, line: El) -> El {
         );
     }
     lines
+}
+
+/// How many ask to watch besides the one named: "2 more are asking".
+pub fn more_asking(more: usize) -> Option<String> {
+    match more {
+        0 => None,
+        1 => Some("1 more is asking".to_owned()),
+        more => Some(format!("{more} more are asking")),
+    }
+}
+
+/// In Share's place while something a lost connection ended may still go live again by itself: what
+/// that waits for, and Stop, which calls it off. As tall as Share, also with its words on two lines.
+pub fn live_again(s: &App, t: &Theme) -> Option<El> {
+    let id = s.active?;
+    let waiting = s.server().live_again()?;
+    // Only a channel's name can be too long for the two lines.
+    let may_be_cut = matches!(waiting, LiveAgain::Channel(Some(_)));
+    let words = match waiting {
+        LiveAgain::Connected => "Live again when connected".into(),
+        LiveAgain::Window => "Live again when the window is back".into(),
+        LiveAgain::Channel(Some(name)) => format!("Live again when you're back in {name}"),
+        LiveAgain::Channel(None) => "Live again when you're back in its channel".into(),
+    };
+    let line = text(words.clone())
+        .font(ty::CAPTION)
+        .color(t.text)
+        .grow(1.0)
+        .min_w(0.0)
+        .wrap()
+        .max_lines(2);
+    let bar = row()
+        .key("live-again")
+        .w_full()
+        .h(VOICE_BUTTON)
+        .pl(8.0)
+        .pr(LIVE_INSET)
+        .center_y()
+        .radius(radius::CONTROL)
+        .fill(t.wash(0.07))
+        .child(if may_be_cut { line.help(words) } else { line })
+        .child(icon_button_with(
+            t,
+            "stop-live-again",
+            icon(&icons::STOP, 16.0).color(t.muted).a11y_hidden(),
+            "Don't go live again",
+            Variant::Leave,
+            Some(Message::StayOffAir(id)),
+        ));
+    Some(bar)
 }
 
 /// What you use on a share while it runs, each one press: whether you see it yourself, whether its
@@ -426,12 +482,13 @@ pub fn share_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             ));
         }
         ShareMenu::Another => {
-            menu = menu.label("Share another").group_label("Also share");
+            let access = s.quick_access();
+            menu = menu.label("Share another").group_label(match access {
+                Access::Public => "Also share",
+                Access::Private => "Also share, private",
+            });
             let found = other_sources(s);
-            let who = match s.quick_access() {
-                Access::Public => "Public: anyone in the channel can watch.",
-                Access::Private => "Private, as what you share now: people ask to watch.",
-            };
+            let who = who_watches(access);
             if found.is_empty() {
                 menu = menu.custom(
                     row().h(size::CONTROL).px(MENU_INSET).center_y().child(
@@ -473,7 +530,7 @@ pub fn share_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             menu = menu.separator().item(pick(
                 MenuItem::new(name)
                     .key("share-other-options")
-                    .help("Choose the window, the quality and who may watch"),
+                    .help(SHARE_OPTIONS),
                 messages,
             ));
         }
@@ -591,7 +648,8 @@ fn preview_toggle(t: &Theme, status: &Status) -> El {
 
 /// Whether your share sends your PC's sound, lit while it does and crossed out while it doesn't,
 /// as on the Share button before; a press turns it on or off without stopping the share. Until it
-/// is known whether the sound can be recorded, it is neither. A camera rarely sends any, so its
+/// is known whether the sound can be recorded, it is neither. Crossed out in `fair` it should go
+/// out and can't. A camera rarely sends any, so its
 /// toggle shows once it does. `lit` is how it looks while on: on the live bar its ink says so, on
 /// a stream's bar its box.
 pub(super) fn sound_toggle(t: &Theme, status: &Status, lit: Variant) -> Option<El> {
@@ -600,7 +658,7 @@ pub(super) fn sound_toggle(t: &Theme, status: &Status, lit: Variant) -> Option<E
         return None;
     }
     let help = if status.sound_lost {
-        "Your PC's sound can't be recorded right now. Try again"
+        "Your PC's sound can't be recorded right now. It follows as soon as it can. Stop sharing it"
     } else if status.sound_starting {
         "Your PC's sound is about to go out. Stop sharing it"
     } else if !asked {
@@ -610,23 +668,24 @@ pub(super) fn sound_toggle(t: &Theme, status: &Status, lit: Variant) -> Option<E
     } else {
         "Your PC's sound is shared, and nothing is playing right now. Stop sharing it"
     };
-    let quiet = status.sound_lost || !asked;
-    Some(icon_button(
-        t,
-        "share-audio-toggle",
-        if quiet {
-            &icons::VOLUME_OFF
-        } else {
-            &icons::VOLUME_2
-        },
-        help,
-        if status.system_audio {
-            lit
-        } else {
-            Variant::Ghost
-        },
-        Some(Message::ShareSystemAudio(status.key, quiet)),
-    ))
+    let variant = if status.system_audio {
+        lit
+    } else {
+        Variant::Ghost
+    };
+    let press = Some(Message::ShareSystemAudio(status.key, !asked));
+    let key = "share-audio-toggle";
+    if status.sound_lost {
+        // On, but not going out: in the colour of what is wrong, unlike sound you left out.
+        let glyph = icon(&icons::VOLUME_OFF, 16.0).color(t.fair).a11y_hidden();
+        return Some(icon_button_with(t, key, glyph, help, variant, press));
+    }
+    let glyph = if asked {
+        &icons::VOLUME_2
+    } else {
+        &icons::VOLUME_OFF
+    };
+    Some(icon_button(t, key, glyph, help, variant, press))
 }
 
 /// What stands for Allow once nobody else fits: "4 of 4 are watching".
@@ -647,14 +706,18 @@ pub fn request_answers(
         let message = Message::DecideViewer(server, status.key, viewer, allow);
         button(t, key, label, None, variant, Some(message))
     };
+    let full = full_words(status).is_some();
+    let deny = answer("deny", "Deny", Variant::Secondary, false);
+    // The first only holds for a minute, and one for want of room doesn't count.
+    let last = !full && status.denied.contains(&viewer);
     row()
         .gap(size::GAP)
-        .children(
-            full_words(status)
-                .is_none()
-                .then(|| answer("allow", "Allow", Variant::Primary, true)),
-        )
-        .child(answer("deny", "Deny", Variant::Secondary, false))
+        .children((!full).then(|| answer("allow", "Allow", Variant::Primary, true)))
+        .child(if last {
+            deny.help("They can't ask again during this share")
+        } else {
+            deny
+        })
 }
 
 /// A request to watch on one line, for the wide share dialog.

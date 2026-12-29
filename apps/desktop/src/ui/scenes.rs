@@ -228,6 +228,15 @@ pub const SCENES: &[Scene] = &[
     ("monster-rare", cans::monster_rare),
     ("monster-mythic", cans::monster_mythic),
     ("monster-legendary", cans::monster_legendary),
+    (
+        "monster-flavours-unreachable",
+        account::monster_flavours_unreachable,
+    ),
+    ("monster-flavour-failed", account::monster_flavour_failed),
+    (
+        "monster-leaderboard-failed",
+        account::monster_leaderboard_failed,
+    ),
     ("monster-leaderboard", account::monster_leaderboard),
     (
         "monster-leaderboard-light",
@@ -258,6 +267,7 @@ pub const SCENES: &[Scene] = &[
     ("data-notice", account::data_notice),
     ("data-notice-usage", account::data_notice_usage),
     ("data-notice-reports", account::data_notice_reports),
+    ("account-session-ended", account::account_session_ended),
     ("monster-loading", account::monster_loading),
     ("monster-unreachable", account::monster_unreachable),
     ("monster-import-failed", account::monster_import_failed),
@@ -363,6 +373,10 @@ pub const SCENES: &[Scene] = &[
     (
         "settings-sounds-search",
         settings_pages::settings_sounds_search,
+    ),
+    (
+        "settings-appearance-extra",
+        settings_pages::settings_appearance_extra,
     ),
     ("settings-more-themes", settings_pages::settings_more_themes),
     (
@@ -479,6 +493,12 @@ pub const SCENES: &[Scene] = &[
     ),
     ("home-connecting", server_list::home_connecting),
     (
+        "server-edit-connecting",
+        server_list::server_edit_connecting,
+    ),
+    ("server-add-saved", server_list::server_add_saved),
+    ("home-no-servers", server_list::home_no_servers),
+    (
         "home-connecting-waiting",
         server_list::home_connecting_waiting,
     ),
@@ -537,6 +557,7 @@ pub const SCENES: &[Scene] = &[
     ("settings-light", settings_pages::settings_light),
     ("themes", settings_pages::themes),
     ("connected-light", settings_pages::connected_light),
+    ("connected-tokyo-day", settings_pages::connected_tokyo_day),
     ("interface-size-large", settings_pages::interface_size_large),
     (
         "settings-interface-size",
@@ -609,6 +630,18 @@ pub const SCENES: &[Scene] = &[
         whispering::settings_whisper_import_many,
     ),
     (
+        "settings-whisper-import-unread",
+        whispering::settings_whisper_import_unread,
+    ),
+    (
+        "settings-whisper-imported",
+        whispering::settings_whisper_imported,
+    ),
+    (
+        "settings-whisper-edit-taken",
+        whispering::settings_whisper_edit_taken,
+    ),
+    (
         "settings-whisper-import-empty",
         whispering::settings_whisper_import_empty,
     ),
@@ -652,6 +685,10 @@ pub const SCENES: &[Scene] = &[
     ("contacts-chat", people::contacts_chat),
     ("settings-extras", people::settings_extras),
     ("settings-extras-light", people::settings_extras_light),
+    (
+        "settings-extras-share-failed",
+        people::settings_extras_share_failed,
+    ),
     ("settings-extras-new", people::settings_extras_new),
     ("settings-extras-search", people::settings_extras_search),
     ("settings-large-chat", large_chat::settings_large_chat),
@@ -667,6 +704,10 @@ pub const SCENES: &[Scene] = &[
         people::settings_contacts_hackerman,
     ),
     ("settings-contacts-many", people::settings_contacts_many),
+    (
+        "settings-contacts-removing",
+        people::settings_contacts_removing,
+    ),
     ("settings-contacts-import", people::settings_contacts_import),
     (
         "settings-contacts-import-many",
@@ -693,6 +734,7 @@ pub const SCENES: &[Scene] = &[
     ("member-stats-loading", people::member_stats_loading),
     ("member-stats-flexspeak", people::member_stats_flexspeak),
     ("member-stats-refused", people::member_stats_refused),
+    ("member-stats-failed", people::member_stats_failed),
     ("member-stats-away", people::member_stats_away),
     ("member-groups", people::member_groups),
     ("member-groups-selection", people::member_groups_selection),
@@ -721,6 +763,7 @@ pub const SCENES: &[Scene] = &[
     ("poked-reply", people::poked_reply),
     ("poked-many", people::poked_many),
     ("poked-left", people::poked_left),
+    ("poked-left-writing", people::poked_left_writing),
     ("poked-settings", people::poked_settings),
     ("away", people::away),
     ("share", sharing::share),
@@ -731,6 +774,7 @@ pub const SCENES: &[Scene] = &[
     ("share-advanced", sharing::share_advanced),
     ("share-custom", sharing::share_custom),
     ("share-quick", sharing::share_quick),
+    ("share-private", sharing::share_private),
     ("share-quick-no-game", sharing::share_quick_no_game),
     ("share-quick-streams", sharing::share_quick_streams),
     ("channel-tree", tree::channel_tree),
@@ -775,6 +819,8 @@ pub const SCENES: &[Scene] = &[
     ("channel-menu", tree::channel_menu),
     ("channel-menu-default", tree::channel_menu_default),
     ("channel-menu-full", tree::channel_menu_full),
+    ("channel-menu-denied", tree::channel_menu_denied),
+    ("channel-codec", tree::channel_codec),
     ("channel-about", tree::channel_about),
     ("channel-about-light", tree::channel_about_light),
     ("channel-about-long", tree::channel_about_long),
@@ -789,10 +835,6 @@ pub const SCENES: &[Scene] = &[
         sharing::sharing_options_starting,
     ),
     ("sharing-options-full", sharing::sharing_options_full),
-    (
-        "sharing-fast-capture-fallback",
-        sharing::sharing_fast_capture_fallback,
-    ),
     ("sharing-alone", sharing::sharing_alone),
     ("sharing-sound", sharing::sharing_sound),
     ("sharing-audio-off", sharing::sharing_audio_off),
@@ -814,6 +856,17 @@ pub const SCENES: &[Scene] = &[
     ("sharing-viewer-trouble", sharing::sharing_viewer_trouble),
     ("sharing-not-started", sharing::sharing_not_started),
     ("not-shared-again", sharing::not_shared_again),
+    ("sharing-drops", sharing::sharing_drops),
+    (
+        "sharing-waits-for-window",
+        sharing::sharing_waits_for_window,
+    ),
+    (
+        "sharing-waits-for-channel",
+        sharing::sharing_waits_for_channel,
+    ),
+    ("sharing-broke-off", sharing::sharing_broke_off),
+    ("sharing-requests", sharing::sharing_requests),
     ("share-ended", sharing::share_ended),
     ("share-ended-moved", sharing::share_ended_moved),
     ("sharing-request-full", sharing::sharing_request_full),
@@ -849,6 +902,7 @@ pub const SCENES: &[Scene] = &[
     ("watching-second-light", watching::watching_second_light),
     ("watching-solo", watching::watching_solo),
     ("watching-solo-hover", watching::watching_solo_hover),
+    ("watching-keyboard", watching::watching_keyboard),
     ("watching-solo-wide", watching::watching_solo_wide),
     (
         "watching-solo-wide-light",
@@ -946,6 +1000,7 @@ pub const SCENES: &[Scene] = &[
     ("multiview-hidden-one", multiview::multiview_hidden_one),
     ("multiview-hidden-menu", multiview::multiview_hidden_menu),
     ("multiview-hidden-grid", multiview::multiview_hidden_grid),
+    ("multiview-grid-menu", multiview::multiview_grid_menu),
     (
         "multiview-hidden-fullscreen",
         multiview::multiview_hidden_fullscreen,
@@ -993,6 +1048,7 @@ pub const SCENES: &[Scene] = &[
         watching::watching_trouble_thumbnail,
     ),
     ("watching-trouble-hover", watching::watching_trouble_hover),
+    ("watching-trouble-chat", watching::watching_trouble_chat),
     ("watching-loud", watching::watching_loud),
     ("watching-same-streamer", watching::watching_same_streamer),
     (
@@ -1007,8 +1063,6 @@ pub const SCENES: &[Scene] = &[
     ("close-prompt-connecting", dialogs::close_prompt_connecting),
     ("close-prompt-files", dialogs::close_prompt_files),
     ("close-prompt-transfers", dialogs::close_prompt_transfers),
-    ("disconnect-sharing", dialogs::disconnect_sharing),
-    ("disconnect-sharing-two", dialogs::disconnect_sharing_two),
     ("disconnect-files", dialogs::disconnect_files),
     ("password", dialogs::password),
     ("server-password", dialogs::server_password),
@@ -1066,6 +1120,7 @@ pub const SCENES: &[Scene] = &[
         dialogs::update_downloading_light,
     ),
     ("update-ready", dialogs::update_ready),
+    ("update-restart-files", dialogs::update_restart_files),
     ("update-installing", dialogs::update_installing),
     ("update-download-failed", dialogs::update_download_failed),
     ("update-install-failed", dialogs::update_install_failed),
@@ -1156,6 +1211,10 @@ pub const SCENES: &[Scene] = &[
     ("chat-pokes-feed", chat::chat_pokes_feed),
     ("chat-poke-menu", chat::chat_poke_menu),
     ("chat-servers", chat::chat_servers),
+    ("chat-new-line", chat::chat_new_line),
+    ("chat-found", chat::chat_found),
+    ("chat-found-light", chat::chat_found_light),
+    ("chat-moved", chat::chat_moved),
     ("chat-history-tabs", chat_history::chat_history_tabs),
     ("chat-history-open", chat_history::chat_history_open),
     ("chat-grouped", chat_history::chat_grouped),
@@ -1217,6 +1276,7 @@ pub const SCENES: &[Scene] = &[
     ("chat-file-text-light", chat_files::chat_file_text_light),
     ("chat-file-states", chat_files::chat_file_states),
     ("chat-file-viewer", chat_files::chat_file_viewer),
+    ("chat-file-broken", chat_files::chat_file_broken),
     ("chat-mention-light", chat::chat_mention_light),
     ("chat-mention-feed", chat::chat_mention_feed),
     ("chat-drafts", chat::chat_drafts),

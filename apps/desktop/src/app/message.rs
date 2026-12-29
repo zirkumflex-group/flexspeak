@@ -20,6 +20,8 @@ pub enum Message {
     SetupNameEntered,
     /// Setup starts from an account there is already.
     SetupSignIn,
+    /// Asks the account for its settings again, after they couldn't be read.
+    SetupReadAccount,
     RequestPermission(permissions::Kind),
     PermissionDone(permissions::Kind, Result<String, String>),
     OpenPermissionSettings(permissions::Kind),
@@ -43,7 +45,6 @@ pub enum Message {
     StartOver,
     /// How the last settings fared on disk; heard only when that is news.
     SettingsWritten(settings_writer::Report),
-    CopySettingsPath,
     /// Copies the error log as text, for a bug report.
     CopyErrorLog,
     ClearErrorLog,
@@ -199,6 +200,8 @@ pub enum Message {
     /// The close dialog's answer; `None` stays as you were.
     CloseChoice(Option<settings::CloseButton>),
     CloseRemember(bool),
+    /// Restarts into the update, though files are on their way.
+    RestartAnyway,
     /// Settings: what the close button does while connected.
     SetCloseButton(settings::CloseButton),
     /// Settings: say who wrote to you while the window is out of sight.
@@ -216,8 +219,8 @@ pub enum Message {
     MicNoticeClose,
     /// Settings: start with Windows, and whether in the tray.
     SetAutostart(autostart::Autostart),
-    /// The tray's Disconnect, for the server on screen, and its Quit. Both ask first while you
-    /// share or files are being sent, and bring the window forward for it.
+    /// The tray's Disconnect, for the server on screen, and its Quit. Both ask first while files
+    /// are on their way, and bring the window forward for it.
     TrayDisconnect,
     TrayQuit,
     /// Mutes or unmutes you on one server, on screen or not.
@@ -242,6 +245,8 @@ pub enum Message {
     UsageTick,
     ShowTab(Tab),
     OpenSettings(SettingsPage),
+    /// Settings where you sign in, from a button that says so: the step there takes the keyboard.
+    OpenSignIn,
     /// Asks before adding a can of this flavour; `None` closes the question.
     MonsterConfirm(Option<usize>),
     /// Records a can of this flavour, by its place in `flavours()`, drunk just now.
@@ -262,6 +267,8 @@ pub enum Message {
     MonsterSelect(String),
     MonsterMore,
     MonsterShow(monster::Section),
+    /// Ask for the collection again after it couldn't be fetched.
+    MonsterReload,
     /// A sign-in step's button, or Sign Out.
     Monster(monster::Action),
     /// The collection server answered.
@@ -308,6 +315,12 @@ pub enum Message {
     /// Settings > Profile: report crashes and problems.
     ProblemReports(bool),
     ReportsSent(reports::Outcome),
+    /// Ask before clearing the chat history, or put that question away.
+    ChatClearAsk(bool),
+    /// The whole history kept of a server was read for the chat's search, or couldn't be.
+    ChatOlder(hub::SessionId, Option<Vec<chat::Stored>>),
+    /// The mark on the chat line a search led to has been up long enough.
+    ChatFoundSeen(u64),
     /// Ask before deleting the account, or put that question away.
     AccountDeleteAsk(bool),
     /// The backend said which TeamSpeak server it keeps channel history for, answering the
@@ -362,7 +375,7 @@ pub enum Message {
     ChatFileCancel(u64),
     /// A file's room on Files was given back, or couldn't be: Files lets it go in a day.
     ChatFileRoomReturned,
-    /// Sends a file that failed again, from where it stopped.
+    /// Sends a file that failed again, from where it stopped, or posts the line one lacks.
     ChatFileRetry(u64),
     /// Copies the link of a file whose line couldn't be posted.
     ChatFileCopy(u64),
@@ -370,8 +383,10 @@ pub enum Message {
     ChatPreviewSeen(chat_preview::Shared),
     /// A file's preview loaded, or didn't.
     ChatPreviewFetched(String, Result<chat_preview::Fetched, chat_preview::Failure>),
+    /// Loads a file's preview again after it broke too often.
+    ChatPreviewAgain(chat_preview::Shared),
     /// Shows a picture sent in chat full size over the window.
-    ChatPreviewOpen(String),
+    ChatPreviewOpen(chat_preview::Shared),
     /// The full-size picture loaded, or didn't.
     ChatPreviewFull(String, Result<chat_preview::Picture, chat_preview::Failure>),
     ChatPreviewClose,
@@ -464,6 +479,8 @@ pub enum Message {
     QuickSources(Result<Vec<streaming::publishing::ShareSource>, String>),
     /// What can be shared now, for the shares to take up again on this server.
     ShareAgain(hub::SessionId, Result<Shareable, String>),
+    /// Nothing that a lost connection ended on this server goes live again by itself.
+    StayOffAir(hub::SessionId),
     /// Your answer to the card about shares that ended on this server: share them again, or
     /// leave it.
     EndedShares(hub::SessionId, bool),

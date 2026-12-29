@@ -393,7 +393,9 @@ impl SettingsSync {
             // The server has what this computer last saw. If the settings here differ, a
             // change made while offline, or just before the app last closed, never went out.
             self.common = Some(taken(&synced, local));
-            if synced.matches(local) {
+            // It may lack the one setting that is left out until it is chosen.
+            let lacks = synced.share_private.is_none() && local.share_private.is_some();
+            if synced.matches(local) && !lacks {
                 self.last_synced = Some(now);
             } else {
                 self.save_due = None;
@@ -434,6 +436,8 @@ impl SettingsSync {
         // A setting the copy lacks, or that this version can't read, is as it was.
         let mut before = local.clone();
         was.clone().apply(&mut before);
+        // Not chosen then, it isn't there either, and choosing it here since is news.
+        before.share_private = was.share_private;
         let there = taken(copy, &before);
         let joined = Joined::new(&was, &here, &there);
         tracing::info!(
@@ -567,13 +571,15 @@ impl Joined {
     fn new(was: &Synced, here: &Synced, there: &Synced) -> Self {
         let (was, here) = (fields(was), fields(here));
         let (mut all, mut kept, mut given_up) = (Map::new(), Vec::new(), Vec::new());
-        for (name, there) in fields(there) {
-            let (was, here) = (was.get(&name), here.get(&name));
-            let value = join(was, here, Some(&there), IN_PARTS.contains(&name.as_str()));
+        let theirs = fields(there);
+        let only_here = here.keys().filter(|name| !theirs.contains_key(*name));
+        for name in theirs.keys().chain(only_here).cloned() {
+            let (was, here, there) = (was.get(&name), here.get(&name), theirs.get(&name));
+            let value = join(was, here, there, IN_PARTS.contains(&name.as_str()));
             if here != was && value.as_ref() != here {
                 given_up.push(name.clone());
             }
-            if value.as_ref() != Some(&there) {
+            if value.as_ref() != there {
                 kept.push(name.clone());
             }
             if let Some(value) = value {

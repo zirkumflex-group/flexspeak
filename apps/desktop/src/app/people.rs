@@ -27,6 +27,15 @@ impl Person {
         }
     }
 
+    /// Whether all of these are among the `earlier` people, whatever they are called by now. Of
+    /// several, those it worked for may be gone or need nothing more.
+    fn among(these: &[Self], earlier: &[Self]) -> bool {
+        let known = |person: &Self| {
+            (earlier.iter()).any(|other| other.id == person.id && other.uid == person.uid)
+        };
+        !these.is_empty() && these.iter().all(known)
+    }
+
     /// Whether they are still there, under that number.
     pub(super) fn is_in(&self, state: &client::Snapshot) -> bool {
         let mut members = state.channels.iter().flat_map(|channel| &channel.members);
@@ -248,21 +257,29 @@ impl App {
     pub(super) fn poke_people(&mut self, ids: Vec<u16>) -> Task {
         let people = self.others(&ids);
         if self.live() && !people.is_empty() {
-            self.server_mut().poke = Some(PokeDraft {
+            let server = self.server_mut();
+            // What the server refused the last time waits here for them.
+            let sent = (server.poke_sent).take_if(|sent| Person::among(&people, &sent.people));
+            server.poke = Some(PokeDraft {
                 people,
-                message: String::new(),
+                message: sent.map(|sent| sent.message).unwrap_or_default(),
             });
             return Task::Focus(ui::Field::PokeMessage);
         }
         Task::none()
     }
 
-    /// It shows in the conversation, and counts, once the server has taken it.
+    /// It shows in the conversation, and counts, once the server has taken it. Until then the
+    /// draft is kept: the dialog for the same people brings it back.
     pub(super) fn submit_poke(&mut self) {
-        if let Some(draft) = self.server_mut().poke.take()
+        if let Some(draft) = self.server().poke.clone()
             && let Some(ids) = self.reachable(&draft.people, Source::Poke)
+            && self.command(client::Command::Poke(ids, draft.message.clone()))
         {
-            self.command(client::Command::Poke(ids, draft.message));
+            let server = self.server_mut();
+            server.poke = None;
+            server.poke_sent = Some(draft);
+            server.pokes_unanswered += 1;
         }
     }
 
@@ -301,7 +318,8 @@ impl App {
     }
 
     /// Opens the conversation with whoever poked you, with what was written on their card in its
-    /// box unless something waits there already. The card stays where there is none to open.
+    /// box, under what waits there already. The card stays where there is none to open, and with
+    /// its words where the box can't take them.
     pub(super) fn open_poke_chat(&mut self, key: &str) {
         let pokes = &self.server().pokes;
         let Some(name) = (pokes.iter().rfind(|poke| poke.key == key)).map(|poke| poke.from.clone())
@@ -312,22 +330,41 @@ impl App {
         if !self.live() || !known {
             return;
         }
-        let written = self.close_poke(key);
         self.chat_come_back();
         self.chat_write_to(key.to_owned(), &name);
-        let chat = &mut self.server_mut().chat;
-        if chat.draft.is_empty() && chat.target == chat::Scope::Private(key.to_owned()) {
-            chat.draft = written;
+        let server = self.server_mut();
+        let (chat, written) = (&mut server.chat, server.pokes.written(key));
+        if !written.trim().is_empty() {
+            let draft = if chat.draft.trim().is_empty() {
+                written.to_owned()
+            } else {
+                format!("{}\n{written}", chat.draft)
+            };
+            let theirs = chat.target == chat::Scope::Private(key.to_owned());
+            if !theirs || draft.len() > chat::MAX_BYTES {
+                return;
+            }
+            chat.draft = draft;
         }
+        self.close_poke(key);
     }
 
     pub(super) fn open_moderation(&mut self, ids: Vec<u16>, action: client::Moderation) -> Task {
         let people = self.others(&ids);
         if self.live() && !people.is_empty() {
-            self.server_mut().moderation = Some(ModerationDraft {
+            use std::mem::discriminant;
+            let server = self.server_mut();
+            // As for a poke. A ban has its length back too.
+            let sent = server.moderation_sent.take_if(|sent| {
+                discriminant(&sent.action) == discriminant(&action)
+                    && Person::among(&people, &sent.people)
+            });
+            let (action, reason) =
+                sent.map_or((action, String::new()), |sent| (sent.action, sent.reason));
+            server.moderation = Some(ModerationDraft {
                 people,
                 action,
-                reason: String::new(),
+                reason,
             });
             return Task::Focus(ui::Field::ModerationReason);
         }
@@ -335,11 +372,19 @@ impl App {
     }
 
     pub(super) fn submit_moderation(&mut self) {
-        if let Some(draft) = self.server_mut().moderation.take() {
-            self.server_mut().selected_members.clear();
-            if let Some(ids) = self.reachable(&draft.people, Source::Moderate) {
-                self.command(client::Command::Moderate(ids, draft.action, draft.reason));
-            }
+        if let Some(draft) = self.server().moderation.clone()
+            && let Some(ids) = self.reachable(&draft.people, Source::Moderate)
+            && self.command(client::Command::Moderate(
+                ids,
+                draft.action,
+                draft.reason.clone(),
+            ))
+        {
+            let server = self.server_mut();
+            server.selected_members.clear();
+            server.moderation = None;
+            server.moderation_sent = Some(draft);
+            server.moderations_unanswered += 1;
         }
     }
 

@@ -4,6 +4,7 @@ use rune::{El, Icon, TextEdit, Tx, el, icon, row, text};
 use rune_kit::{Kit, Select, TextInput};
 
 use super::super::dispatch::{dispatch, send};
+use super::super::icons;
 use super::super::theme::{Theme, motion, radius, size, ty};
 use crate::{App, Message};
 
@@ -17,6 +18,38 @@ pub fn field(
     on_change: Option<fn(String) -> Message>,
     on_submit: Option<Message>,
 ) -> El {
+    input(edit, access, placeholder, on_change, on_submit).build(k)
+}
+
+/// A [`field`] to search with: led by the magnifier, and Escape empties it before it lets go of
+/// the keyboard, or closes what it is in.
+pub fn search_field(
+    k: &Kit,
+    edit: &TextEdit,
+    access: fn(&mut App) -> &mut TextEdit,
+    placeholder: &str,
+    on_change: fn(String) -> Message,
+    on_submit: Option<Message>,
+) -> El {
+    input(edit, access, placeholder, Some(on_change), on_submit)
+        .leading_icon(&icons::SEARCH)
+        .on_key(move |s: &mut App, key: &rune::KeyEvent, tx: &mut Tx| {
+            if key.key != rune::Key::Escape || access(s).text.is_empty() {
+                return false;
+            }
+            dispatch(s, tx, on_change(String::new()));
+            true
+        })
+        .build(k)
+}
+
+fn input(
+    edit: &TextEdit,
+    access: fn(&mut App) -> &mut TextEdit,
+    placeholder: &str,
+    on_change: Option<fn(String) -> Message>,
+    on_submit: Option<Message>,
+) -> TextInput {
     let mut input = TextInput::new(edit)
         .placeholder(placeholder)
         .label(placeholder)
@@ -35,7 +68,7 @@ pub fn field(
     if let Some(submit) = on_submit {
         input = input.on_submit(send(submit));
     }
-    input.build(k)
+    input
 }
 
 /// A choice of a few, side by side: each an icon and a word, the chosen one raised with its
@@ -84,6 +117,22 @@ pub fn choice_with_help(
     choice_of(t, key, label, options, selected)
 }
 
+/// [`choice`] whose chosen option says so again when it is pressed: one that may be chosen without
+/// anybody having picked it.
+pub fn choice_to_confirm(
+    t: &Theme,
+    key: &str,
+    label: &str,
+    options: Vec<(&'static Icon, &'static str, Message)>,
+    selected: Option<usize>,
+) -> El {
+    let options = options
+        .into_iter()
+        .map(|(glyph, name, message)| (Some(glyph), name.to_owned(), "", message))
+        .collect();
+    choices(t, key, label, options, selected, true)
+}
+
 /// What every [`choice`] is made of: options with an icon, a word and a tooltip each, of which
 /// only the word has to be.
 pub fn choice_of(
@@ -92,6 +141,18 @@ pub fn choice_of(
     label: &str,
     options: Vec<(Option<&'static Icon>, String, &'static str, Message)>,
     selected: Option<usize>,
+) -> El {
+    choices(t, key, label, options, selected, false)
+}
+
+/// [`choice_of`], with whether pressing the chosen option sends its message again.
+fn choices(
+    t: &Theme,
+    key: &str,
+    label: &str,
+    options: Vec<(Option<&'static Icon>, String, &'static str, Message)>,
+    selected: Option<usize>,
+    again: bool,
 ) -> El {
     let mut group = row()
         .key(key.to_owned())
@@ -110,12 +171,15 @@ pub fn choice_of(
             .key(format!("{key}-{index}"))
             .role("radio")
             .label(name.clone())
+            .checked(on)
             .h_full()
             .px(12.0)
             .gap(6.0)
             .center()
             .radius(radius::CONTROL - 2.0)
             .motion(motion::QUICK)
+            .focusable(true)
+            .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
             .children(glyph.map(|glyph| {
                 icon(glyph, 14.0)
                     .color(if on { t.accent } else { t.muted })
@@ -128,16 +192,23 @@ pub fn choice_of(
                     .a11y_hidden(),
             );
         option = if on {
-            option
+            let option = option
                 .fill(t.raised)
-                .border_gradient(1.0, t.bevel_top, t.bevel_bottom)
+                .border_gradient(1.0, t.bevel_top, t.bevel_bottom);
+            let option = if again {
+                option.on_press(send(message))
+            } else {
+                option.on_press(|_: &mut App, tx: &mut Tx| tx.live_only())
+            };
+            option
+                // It keeps the keyboard once it is picked. Pressing it again changes nothing, and
+                // Return goes on to what the dialog is for.
+                .no_press_on_return()
         } else {
             option
-                .focusable(true)
                 .cursor(rune::Cursor::Pointer)
                 .hover(t.wash(0.06))
                 .press(t.wash(0.10))
-                .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
                 .on_press(send(message))
         };
         if !help.is_empty() {

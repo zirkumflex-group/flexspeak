@@ -70,3 +70,42 @@ fn once_four_watch_only_deny_is_left_and_it_says_why() {
         assert!(says(&rt, "4 of 4 are watching"));
     }
 }
+
+#[test]
+fn the_live_bar_asks_about_one_at_a_time_and_the_dialog_lists_all() {
+    let mut rt = runtime(sharing_requests, crate::MIN_SIZE);
+    settle(&mut rt);
+    let rows = |rt: &Runtime<App>| {
+        let elements = rt.elements();
+        let is_it = |key: &str| key.starts_with("request-");
+        let rows = elements.iter().filter(|e| !e.exiting);
+        rows.filter(|e| e.key.as_deref().is_some_and(is_it)).count()
+    };
+    assert_eq!(rows(&rt), 1);
+    assert!(says(&rt, "Ines wants to watch") && says(&rt, "2 more are asking"));
+    first_share(&mut rt.state).requests.remove(0);
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(says(&rt, "Theo wants to watch") && says(&rt, "1 more is asking"));
+    deliver(&mut rt, crate::Message::OpenShare(Some(1)));
+    settle(&mut rt);
+    assert_eq!(rows(&rt), 3, "one in the bar and both in the dialog");
+}
+
+#[test]
+fn deny_says_when_it_is_for_good() {
+    let mut rt = runtime(sharing, crate::MIN_SIZE);
+    first_share(&mut rt.state).denied = vec![4];
+    rt.invalidate();
+    settle(&mut rt);
+    assert_eq!(
+        tooltip(&mut rt, "deny"),
+        "They can't ask again during this share"
+    );
+    // Not the first time.
+    let mut rt = runtime(sharing, crate::MIN_SIZE);
+    settle(&mut rt);
+    hover(&mut rt, "deny");
+    rt.frame(rt.help_delay + 0.2);
+    assert!(rt.help_tooltip().is_none());
+}

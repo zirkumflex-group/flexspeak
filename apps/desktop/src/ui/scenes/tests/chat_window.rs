@@ -165,14 +165,21 @@ fn a_double_click_on_the_chats_button_sends_nothing() {
     fn folded_with_a_file(s: &mut App) {
         evening_chat_hidden(s);
         s.server_mut().files_ready = true;
-        attach(s, "Pasted image 2026-12-08 21.14.07.png", 1_340_000);
+        attach(s, "Image 2026-12-08 21.14.07.png", 1_340_000);
     }
     let mut rt = runtime(folded_with_a_file, (2560.0, 1392.0));
     let root = temp_settings(&mut rt, "chat-double");
     settle(&mut rt);
     let (x, y) = rt.find("chat-button").unwrap();
     rt.pointer_move(x, y);
-    for _ in 0..2 {
+    for click in 0..2 {
+        if click == 1 {
+            // The app reads the real clock, and a busy computer may take longer than a
+            // double-click to draw the frames in between.
+            let opened = &mut rt.state.ui.chat_opened;
+            assert!(opened.is_some(), "the first click opened the chat");
+            *opened = Some(std::time::Instant::now());
+        }
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
@@ -373,7 +380,7 @@ fn opening_the_chat_goes_to_a_private_message_that_waits() {
     settle(&mut rt);
     assert!(rt.find("chat").is_none());
     let chat = &mut rt.state.server_mut().chat;
-    chat.open(chat::Scope::Channel, "", true);
+    chat.open(chat::Scope::Channel, "");
     chat.mark_seen(chat::Layout::Tabs);
     chat.mark_unread(&mara());
     settle(&mut rt);

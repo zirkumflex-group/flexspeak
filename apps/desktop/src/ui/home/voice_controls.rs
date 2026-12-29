@@ -68,8 +68,14 @@ pub(super) fn voice_controls(s: &App, t: &Theme, k: &Kit) -> El {
     if s.server().streaming.sharing.active() {
         panel = panel.child(needs_connection(s, streams::live_bar(s, t, k)));
     }
+    // In reach while the connection is made again: what it says is about to happen.
+    // Beside a share that is live already, another may still wait for its window.
+    if let Some(line) = streams::live_again(s, t) {
+        panel = panel.child(line);
+    } else {
+        panel = panel.children(share_row(s, t).map(|share| needs_connection(s, share)));
+    }
     panel
-        .children(share_row(s, t).map(|share| needs_connection(s, share)))
         .child(controls)
         .child(live_meter(t, "mic-level", s.microphone_meter(), t.good))
 }
@@ -277,14 +283,17 @@ fn share_row(s: &App, t: &Theme) -> Option<El> {
     let sources = streams::quick_sources(s);
     let mut lines = col().key("share").w_full().gap(6.0);
     for (index, source) in sources.iter().enumerate().skip(1) {
-        lines = lines.child(share_button(
-            t,
-            &format!("share-{index}"),
-            streams::quick_icon(source),
-            &source.name,
-            streams::quick_share_help(s, source),
-            Message::QuickShare(source.clone()),
-        ));
+        lines = lines.child(
+            share_button(
+                t,
+                &format!("share-{index}"),
+                streams::quick_icon(source),
+                &source.name,
+                streams::quick_share_help(s, source),
+                Message::QuickShare(source.clone()),
+            )
+            .children(streams::private_mark(s, t.muted)),
+        );
     }
     let main = match sources.first() {
         Some(source) => share_button(
@@ -300,7 +309,8 @@ fn share_row(s: &App, t: &Theme) -> Option<El> {
             },
             streams::quick_share_help(s, source),
             Message::QuickShare(source.clone()),
-        ),
+        )
+        .children(streams::private_mark(s, t.muted)),
         None => share_button(
             t,
             "share-screen",
@@ -347,7 +357,7 @@ fn share_row(s: &App, t: &Theme) -> Option<El> {
                     t,
                     "share-options",
                     &icons::SLIDERS,
-                    "Share options: a window or camera, the quality, and who may watch",
+                    streams::SHARE_OPTIONS,
                     Variant::Ghost,
                     Some(Message::OpenShare(None)),
                 ))),

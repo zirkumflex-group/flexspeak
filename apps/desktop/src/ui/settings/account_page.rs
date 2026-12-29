@@ -77,7 +77,7 @@ pub(super) fn account(s: &App, t: &Theme, k: &Kit) -> Section {
             Some(if needs_name {
                 "You haven't picked one, so others see a made-up name."
             } else {
-                "What others see on the leaderboard."
+                "The name others see."
             }),
             does(
                 t,
@@ -192,7 +192,9 @@ pub(super) fn privacy(s: &App, t: &Theme, k: &Kit) -> Section {
             form_row(
                 t,
                 "Delete usage data",
-                (!holds).then_some("Deleted here. Your account follows once the server answers."),
+                (!holds).then_some(
+                    "Deleted here. Your account follows once the Flexspeak server answers.",
+                ),
                 does(
                     t,
                     "recap-delete",

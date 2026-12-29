@@ -117,6 +117,35 @@ pub fn home_identities(s: &mut App) {
     s.servers[1].address = "a-rather-long-host-name.community.example.org:9988".into();
 }
 
+/// The start page before there is a server, on a computer with a TeamSpeak.
+pub fn home_no_servers(s: &mut App) {
+    home(s);
+    s.servers.clear();
+    s.identities.teamspeak = vec!["settings.db".into()];
+}
+
+/// Edit Server for one that is still being connected to.
+pub fn server_edit_connecting(s: &mut App) {
+    home_connecting(s);
+    identities(s);
+    let _ = s.update(crate::Message::EditServer(1));
+    s.sync_fields();
+}
+
+/// Add Server from Home, with a nickname for a server that is in the list already.
+pub fn server_add_saved(s: &mut App) {
+    home(s);
+    let _ = s.update(crate::Message::AddServer);
+    let address = s.servers[1].address.clone();
+    let _ = s.update(crate::Message::ServerAddress(address));
+    if let Some(editor) = &mut s.server_editor {
+        editor.more = true;
+    }
+    let _ = s.update(crate::Message::ServerNickname("Jan Petersen".into()));
+    let _ = s.update(crate::Message::SubmitServer);
+    s.sync_fields();
+}
+
 /// More saved servers than the window has room for.
 pub fn home_many_servers(s: &mut App) {
     home(s);

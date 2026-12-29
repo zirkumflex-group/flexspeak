@@ -194,13 +194,13 @@ fn a_card_about_a_device_leads_to_where_that_one_is_chosen() {
         (
             alert_no_audio as fn(&mut App),
             "No sound",
-            "Choose Output",
+            "Choose Headphones",
             SettingsPage::Audio,
         ),
         (
             alert_audio_fallback,
-            "Output switched",
-            "Choose Output",
+            "Headphones or speakers switched",
+            "Choose Headphones",
             SettingsPage::Audio,
         ),
         (

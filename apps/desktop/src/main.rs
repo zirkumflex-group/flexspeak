@@ -4,6 +4,7 @@
 
 mod alerts;
 mod app;
+mod armed;
 mod audio;
 mod audio_processing;
 mod autostart;

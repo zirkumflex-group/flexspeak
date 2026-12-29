@@ -310,9 +310,15 @@ pub(super) fn open_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
             ));
         }
     }
-    if let Some(watch) = watch.filter(|_| pointed.is_some()) {
+    let large = watch.is_some_and(|watch| {
+        streaming
+            .stage()
+            .is_some_and(|main| main.generation == watch.generation)
+    });
+    // The large one's bar has the button for this.
+    if let Some(watch) = watch.filter(|_| pointed.is_some() || !large) {
         let id = &watch.stream.id;
-        if has_sound(watch) && watch.own.is_none() {
+        if pointed.is_some() && has_sound(watch) && watch.own.is_none() {
             menu = menu.item(pick(
                 MenuItem::new(if streaming.volume(id) == 0 {
                     "Unmute Stream"
@@ -324,7 +330,12 @@ pub(super) fn open_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 Message::ToggleStreamMute(id.clone()),
             ));
         }
-        menu = menu.item(if fullscreen(s) {
+        menu = menu.item(if fullscreen(s) && !solo(s) {
+            pick(
+                MenuItem::new("This Stream Alone").key("stream-fullscreen"),
+                Message::StreamAlone(id.clone()),
+            )
+        } else if fullscreen(s) {
             pick(
                 MenuItem::new("Leave Full Screen")
                     .key("stream-fullscreen")
@@ -337,7 +348,7 @@ pub(super) fn open_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 Message::StreamAlone(id.clone()),
             )
         });
-        if let Some(key) = watch.own {
+        if let Some(key) = watch.own.filter(|_| pointed.is_some()) {
             menu = menu.item(pick(
                 MenuItem::new("Share Options…").key("stream-options"),
                 Message::OpenShare(Some(key)),
@@ -376,17 +387,18 @@ pub(super) fn open_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
     }
     if let Some(watch) = watch {
         let id = &watch.stream.id;
-        let large = streaming
-            .stage()
-            .is_some_and(|main| main.generation == watch.generation);
         if several || (large && others(s) > 0) {
             menu = menu.separator();
         }
         if several && large {
+            let item = MenuItem::new("Show All in a Grid").key("unfocus");
             menu = menu.item(pick(
-                MenuItem::new("Show Streams Side by Side")
-                    .key("unfocus")
-                    .shortcut("Esc"),
+                // In full screen Escape leaves that first.
+                if fullscreen(s) {
+                    item
+                } else {
+                    item.shortcut("Esc")
+                },
                 Message::StreamLayout(None),
             ));
         } else if several {

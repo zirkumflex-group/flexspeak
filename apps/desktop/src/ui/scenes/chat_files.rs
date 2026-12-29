@@ -6,6 +6,7 @@ use super::chat::{chat_tabs, say};
 use super::chat_history::writer;
 use super::connected::connected;
 use super::settings_pages::settings_at;
+use crate::chat_preview::Shared;
 use crate::{App, SettingsPage, chat, settings};
 
 /// On the server the backend keeps channel history for, the Lobby shows what was said there
@@ -171,7 +172,7 @@ pub fn attach(s: &mut App, name: &str, size: u64) {
 pub fn chat_attached(s: &mut App) {
     chat_tabs(s);
     s.server_mut().files_ready = true;
-    attach(s, "Pasted image 2026-12-08 21.14.07.png", 1_340_000);
+    attach(s, "Image 2026-12-08 21.14.07.png", 1_340_000);
     attach(s, "raid-notes-week-49.pdf", 2_400_000);
     attach(s, "boss-timers.zip", 18_200_000);
     s.server_mut().chat.draft = "tonight's plan, have a look".into();
@@ -187,7 +188,7 @@ pub fn chat_attached_light(s: &mut App) {
 pub fn chat_attached_one(s: &mut App) {
     chat_tabs(s);
     s.server_mut().files_ready = true;
-    attach(s, "Pasted image 2026-12-08 21.14.07.png", 1_340_000);
+    attach(s, "Image 2026-12-08 21.14.07.png", 1_340_000);
     s.ui.chat_input.focused = true;
 }
 
@@ -231,6 +232,7 @@ pub fn chat_files_everywhere(s: &mut App) {
         s.previews.show_download(
             &format!("{:A<43}", format!("scene{n}")),
             Download {
+                shared: scene_shared(n, name),
                 name: name.into(),
                 path: Some(format!("C:\\Users\\jan\\Downloads\\{name}").into()),
                 got,
@@ -336,15 +338,8 @@ pub fn chat_folder_zipping_light(s: &mut App) {
 
 /// A file sent in chat, as its line reads, from `from` in the Lobby; returns its link's secret.
 pub fn file_line(s: &mut App, from: &str, name: &str, size: u64, time: &str, n: u32) -> String {
-    use chrono::TimeZone;
     let token = format!("{:A<43}", format!("scene{n}"));
-    let link = format!("{}/share#{token}", crate::chat_preview::ORIGIN);
-    // A fixed day, so the shot doesn't change with the date it is taken on.
-    let expires = chrono::Local
-        .with_ymd_and_hms(2026, 12, 15, 12, 0, 0)
-        .single()
-        .map_or(0, |when| when.timestamp());
-    let text = crate::chat_files::message(name, size, &link, expires);
+    let text = line_of(&token, name, size);
     say(
         s,
         chat::Scope::Channel,
@@ -355,6 +350,33 @@ pub fn file_line(s: &mut App, from: &str, name: &str, size: u64, time: &str, n: 
         time,
     );
     token
+}
+
+/// The line of a file sent in chat, as its card and its download start from.
+fn scene_shared(n: u32, name: &str) -> Option<Shared> {
+    let token = format!("{:A<43}", format!("scene{n}"));
+    Shared::parse(&line_of(&token, name, 48_200_000))
+}
+
+fn line_of(token: &str, name: &str, size: u64) -> String {
+    use chrono::TimeZone;
+    let link = format!("{}/share#{token}", crate::chat_preview::ORIGIN);
+    // A fixed day, so the shot doesn't change with the date it is taken on.
+    let expires = chrono::Local
+        .with_ymd_and_hms(2026, 12, 15, 12, 0, 0)
+        .single()
+        .map_or(0, |when| when.timestamp());
+    crate::chat_files::message(name, size, &link, expires)
+}
+
+/// A picture whose preview broke too often to be loaded again by itself.
+pub fn chat_file_broken(s: &mut App) {
+    use crate::chat_preview::Failure;
+    chat_tabs(s);
+    let lost = file_line(s, "Mara", "boss-kill.jpg", 3_400_000, "21:20", 5);
+    let failure = Failure::Broken("The download broke off.".into());
+    s.previews.show(&lost, Err(failure));
+    s.server_mut().chat.mark_seen(chat::Layout::Tabs);
 }
 
 /// A dusk over hills, drawn here: a screenshot someone sent.
@@ -572,6 +594,7 @@ pub fn chat_file_states(s: &mut App) {
         s.previews.show_download(
             &token,
             Download {
+                shared: Shared::parse(&line_of(&token, name, 48_200_000)),
                 name: name.into(),
                 path: Some(format!("C:\\Users\\jan\\Downloads\\{name}").into()),
                 got,
@@ -586,22 +609,23 @@ pub fn chat_file_states(s: &mut App) {
 /// The picture shown full size over the window, once it has loaded.
 pub fn chat_file_viewer(s: &mut App) {
     chat_file_cards(s);
-    let token = format!("{:A<43}", "scene1");
-    s.previews.open(&token);
+    let shared = scene_shared(1, "dusk-over-the-hills.png").expect("its line");
+    s.previews.open(&shared);
+    let token = shared.token;
     static SENT: LazyLock<crate::chat_preview::Picture> =
         LazyLock::new(|| scene_picture(1920, 1080));
     s.previews.full(&token, Ok(SENT.clone()));
 }
 
-/// Settings › Chat with Clear History pressed once. History is low on the page, and the panel
-/// stops growing at 800 points, so snap it with a `--script` that wheels the page down:
-/// `[{"type": "wheel", "key": "settings-body-Chat", "dy": -3000}]`.
+/// Settings › Chat with Clear History pressed, which asks.
 pub fn settings_chat_history(s: &mut App) {
     settings_chat(s);
-    s.ui.chat_clear_armed = true;
+    s.ui.chat_clear_asked = true;
 }
 
-/// Settings › Chat; the same script shows its History section.
+/// Settings › Chat. History is low on the page, and the panel stops growing at 800 points, so
+/// snap it with a `--script` that wheels the page down:
+/// `[{"type": "wheel", "key": "settings-body-Chat", "dy": -3000}]`.
 pub fn settings_chat(s: &mut App) {
     settings_at(s, SettingsPage::Chat);
 }

@@ -57,7 +57,8 @@ pub(super) fn attach(s: &App, t: &Theme, enabled: bool) -> Option<El> {
 /// beside it (a screenshot), wait in the box where files can be sent; anything else pastes as
 /// text.
 pub(super) fn paste(s: &mut App, content: &rune::ClipboardContent, tx: &mut Tx) -> bool {
-    if !takes_files(s) {
+    // Where files can't go, a notice says why, unless there is text to paste instead.
+    if !takes_files(s) && !content.text().trim().is_empty() {
         return false;
     }
     if !content.files().is_empty() {
@@ -236,13 +237,17 @@ fn staged(t: &Theme, file: &Staged) -> El {
 /// The files on their way from this server's chat, oldest first.
 pub(super) fn uploads(s: &App, t: &Theme, k: &Kit, look: Look) -> Option<El> {
     let files = s.server().files.files();
-    let rows = files.iter().map(|file| upload(t, file)).collect();
+    let rows = files
+        .iter()
+        .map(|file| upload(t, file, s.chat_file_reaches(file)))
+        .collect();
     let words = file_lists::sending(files);
     file_lists::over_box(t, k, Files::Sending, look, words, rows)
 }
 
 /// One file being sent: its name, how far it got or why it stopped, and what can be done.
-fn upload(t: &Theme, file: &Outgoing) -> El {
+/// `reaches` is whether the line of one that lacks only that could be posted now.
+fn upload(t: &Theme, file: &Outgoing, reaches: bool) -> El {
     use chat_files::{State, size_text};
     let size = size_text(file.size);
     let (detail, ink, level) = match &file.state {
@@ -265,33 +270,31 @@ fn upload(t: &Theme, file: &Outgoing) -> El {
             )
         }
         State::Failed(why) => (why.clone(), t.fair, None),
-        State::Held(why) => (file_lists::held(why), t.muted, None),
+        State::Held(why) => (file_lists::held(why, reaches), t.muted, None),
     };
     let id = file.id;
     let glyph = file_card::glyph(chat_preview::Kind::of(&file.name));
     let mut actions = row().key("actions").gap(2.0);
-    match file.state {
-        State::Failed(_) => {
-            actions = actions.child(icon_button(
-                t,
-                "retry",
-                &icons::ROTATE_CW,
-                "Try again",
-                Variant::Ghost,
-                Some(Message::ChatFileRetry(id)),
-            ));
-        }
-        State::Held(_) => {
-            actions = actions.child(icon_button(
-                t,
-                "copy",
-                &icons::LINK,
-                "Copy link",
-                Variant::Ghost,
-                Some(Message::ChatFileCopy(id)),
-            ));
-        }
-        _ => {}
+    let lacks_line = matches!(file.state, State::Held(_));
+    if matches!(file.state, State::Failed(_)) || (lacks_line && reaches) {
+        actions = actions.child(icon_button(
+            t,
+            "retry",
+            &icons::ROTATE_CW,
+            "Try again",
+            Variant::Ghost,
+            Some(Message::ChatFileRetry(id)),
+        ));
+    }
+    if lacks_line {
+        actions = actions.child(icon_button(
+            t,
+            "copy",
+            &icons::LINK,
+            "Copy link",
+            Variant::Ghost,
+            Some(Message::ChatFileCopy(id)),
+        ));
     }
     actions = actions.child(icon_button(
         t,

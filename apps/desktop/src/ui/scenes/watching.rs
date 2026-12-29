@@ -556,6 +556,19 @@ pub fn watching_trouble_hover(s: &mut App) {
     s.ui.streams_hover = true;
 }
 
+/// The chat open as tall as it goes: the sign stands beside it.
+pub fn watching_trouble_chat(s: &mut App) {
+    watching_trouble_yours(s);
+    s.chat_options.hidden = false;
+    s.chat_height = Some(5000);
+}
+
+/// Tab went to the stream, whose bar shows as if the pointer were there.
+pub fn watching_keyboard(s: &mut App) {
+    watching_solo(s);
+    s.ui.stream_focus = Some("s1".into());
+}
+
 /// Trouble on a small tile under the stage shows the sign alone.
 pub fn watching_trouble_thumbnail(s: &mut App) {
     watching_five_below(s);

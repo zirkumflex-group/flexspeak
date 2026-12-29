@@ -28,6 +28,8 @@ pub struct MemberStats {
     pub month_up: Option<u64>,
     /// Both questions are answered or refused, so what is still `None` stays so.
     pub complete: bool,
+    /// One of them came to nothing without a word from the server, so asking again can help.
+    pub unanswered: bool,
 }
 
 /// One of the two questions a Stats page asks.
@@ -44,6 +46,8 @@ pub(super) enum StatsPart {
 pub(super) struct StatsRequest {
     pub(super) variables: Option<bool>,
     pub(super) connection: Option<bool>,
+    /// A question never got to the server or back.
+    pub(super) lost: bool,
 }
 
 impl StatsRequest {
@@ -57,9 +61,14 @@ impl StatsRequest {
     pub(super) fn answer(&mut self, part: StatsPart) {
         *self.slot(part) = Some(true);
     }
-    /// The server refused, or the question couldn't be asked; an answer already in stands.
+    /// The server refused; an answer already in stands.
     pub(super) fn mark(&mut self, part: StatsPart) {
         self.slot(part).get_or_insert(false);
+    }
+    /// The question couldn't be asked, or had no answer in time.
+    pub(super) fn lose(&mut self, part: StatsPart) {
+        self.lost |= self.unanswered(part);
+        self.mark(part);
     }
     pub(super) fn unanswered(&mut self, part: StatsPart) -> bool {
         self.slot(part).is_none()
@@ -80,6 +89,7 @@ pub(super) fn member_stats(
     let mut stats = MemberStats {
         country: Some(client.country_code.trim().to_owned()).filter(|code| !code.is_empty()),
         complete: asked.complete(),
+        unanswered: asked.lost,
         ..MemberStats::default()
     };
     if asked.connection == Some(true)
@@ -107,24 +117,31 @@ pub(super) fn member_stats(
 }
 
 /// Ends the wait for one part of a Stats page the server refused or never answered: the page as
-/// it is without it, or `None` when that part is in or nobody waits for it.
+/// it is without it, or `None` when that part is in or nobody waits for it. `refused` is whether
+/// the server said no.
 pub(super) fn stats_without(
     requests: &mut HashMap<ClientId, StatsRequest>,
     id: ClientId,
     part: StatsPart,
+    refused: bool,
     state: &tsclientlib::data::Connection,
 ) -> Option<MemberStats> {
     let asked = requests.get_mut(&id)?;
     if !asked.unanswered(part) {
         return None;
     }
-    asked.mark(part);
+    if refused {
+        asked.mark(part);
+    } else {
+        asked.lose(part);
+    }
     let mut stats = state
         .clients
         .get(&id)
         .map(|client| member_stats(client, asked))
         .unwrap_or_default();
     stats.complete = asked.complete();
+    stats.unanswered = asked.lost;
     if stats.complete {
         requests.remove(&id);
     }

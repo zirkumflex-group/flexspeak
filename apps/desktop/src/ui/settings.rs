@@ -504,6 +504,18 @@ pub(super) fn change_nickname(s: &mut App, tx: &mut Tx) {
     s.ui.settings_search.focused = false;
 }
 
+/// Opens Profile at the switches for what is counted and sent.
+pub(super) fn show_privacy(s: &mut App, tx: &mut Tx) {
+    let hit = Hit {
+        page: SettingsPage::Profile,
+        title: "Privacy".to_owned(),
+        key: title_key("privacy"),
+        fold: None,
+        rank: 0,
+    };
+    open_hit(s, tx, &hit);
+}
+
 /// Opens a result's page at its row, with what the row is folded into, and marks the row for a
 /// moment.
 fn open_hit(s: &mut App, tx: &mut Tx, hit: &Hit) {
@@ -544,7 +556,7 @@ fn page_icon(page: SettingsPage) -> &'static Icon {
         SettingsPage::Streaming => &icons::MONITOR_UP,
         SettingsPage::Appearance => &icons::PALETTE,
         SettingsPage::Extras => &icons::BLOCKS,
-        SettingsPage::Whisper => &icons::WHISPER,
+        SettingsPage::Whisper => &icons::EAR,
         SettingsPage::Friends => &icons::USERS,
         SettingsPage::Permissions => &icons::SHIELD,
         SettingsPage::General => &icons::SETTINGS,

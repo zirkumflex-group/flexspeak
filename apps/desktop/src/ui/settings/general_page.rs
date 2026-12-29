@@ -412,18 +412,20 @@ fn file_row(s: &App, t: &Theme) -> Row {
         .unwrap_or_else(|| "Unavailable".into());
     item(
         "Settings file",
-        "settings file location path copy json portable disk edit storage save",
+        "settings file location path folder open json portable disk edit storage save",
         form_row(
             t,
             "Settings file",
             Some(location.as_str()),
             button(
                 t,
-                "copy-path",
-                "Copy Path",
-                Some(&icons::COPY),
+                "open-file-folder",
+                "Open Folder",
+                Some(&icons::FOLDER_OPEN),
                 Variant::Secondary,
-                s.settings_path.as_ref().map(|_| Message::CopySettingsPath),
+                s.settings_path
+                    .as_ref()
+                    .map(|_| Message::OpenSettingsFolder),
             ),
         ),
     )
@@ -433,7 +435,10 @@ fn file_row(s: &App, t: &Theme) -> Row {
 fn problem_section(s: &App, t: &Theme) -> Option<Section> {
     let idle = s.idle();
     let damaged = s.settings_damaged.as_ref().map(|why| {
-        let detail = format!("{why} {}", crate::settings::NOT_KEPT);
+        let detail = format!(
+            "{why} {} Start Over keeps the old file.",
+            crate::settings::NOT_KEPT
+        );
         let start = button(
             t,
             "start-over",

@@ -8,9 +8,9 @@ use rune_kit::Kit;
 use super::super::dispatch::{dispatch, send};
 use super::super::icons;
 use super::super::theme::{Theme, motion, radius, rgb, ty};
-use super::super::widgets::{error_text, faint, field, muted};
+use super::super::widgets::{Variant, button, error_text, faint, muted, search_field};
 use super::cards::{dot, flavour_can};
-use super::{Page, chip, search_box, set};
+use super::{Page, chip, set};
 use crate::monster::facts::{self, Pick, Why};
 use crate::monster::{self, Flavour, Notice, flavours};
 use crate::{App, Message};
@@ -42,19 +42,20 @@ pub fn panel(s: &App, t: &Theme, k: &Kit, w: f32) -> El {
     } else {
         Vec::new()
     };
-    let field = field(
+    let search = search_field(
         k,
         &s.ui.monster_search,
         |s: &mut App| &mut s.ui.monster_search,
         &format!("Search all {} flavours", flavours().len()),
-        Some(Message::MonsterSearch),
+        Message::MonsterSearch,
         // Enter takes the first match, so a search and Enter is the quickest way in.
         matches
             .first()
             .filter(|_| open)
             .map(|(index, _)| Message::MonsterConfirm(Some(*index))),
-    );
-    let search = search_box("monster-search", field).w_full();
+    )
+    .key("monster-search")
+    .w_full();
     let beside = w >= 520.0;
     let title = row()
         .grow(1.0)
@@ -85,13 +86,15 @@ pub fn panel(s: &App, t: &Theme, k: &Kit, w: f32) -> El {
     let mut none = None;
     if searching {
         if matches.is_empty() {
-            none = Some(
-                muted(
-                    t,
-                    "No flavour by that name. “Another Flavour” is under Other.",
-                )
-                .key("monster-no-match"),
-            );
+            none = Some(muted(t, "No flavour by that name.").key("monster-no-match"));
+            // What a flavour that isn't here goes by.
+            let other = monster::flavour_index(monster::OTHER);
+            let of_it = tracker
+                .cans
+                .iter()
+                .filter(|can| can.flavour_index() == other);
+            let caption = had(of_it.count() as u32);
+            tiles = tiles.child(tile(s, t, other, LOW, caption, open, false));
         }
         for (place, (index, count)) in matches.iter().enumerate() {
             let caption = had(*count);
@@ -122,8 +125,8 @@ pub fn panel(s: &App, t: &Theme, k: &Kit, w: f32) -> El {
         .gap(10.0)
         .child(head)
         .child(lines(t, line, searching))
-        .child(tiles)
-        .children(none);
+        .children(none)
+        .child(tiles);
     if let Some(error) = &tracker.load_error {
         panel = panel.child(error_text(
             t,
@@ -133,14 +136,33 @@ pub fn panel(s: &App, t: &Theme, k: &Kit, w: f32) -> El {
     panel
 }
 
-/// Why the last can or the collection didn't come through.
-fn failure(s: &App, t: &Theme) -> Option<El> {
-    match s.monster.notice.as_ref()? {
-        Notice::Failed(error) if !s.monster.loading => {
-            Some(error_text(t, error.clone()).key("monster-notice"))
-        }
-        _ => None,
-    }
+/// Why the last can or the collection didn't come through, with another try at the collection.
+pub(super) fn failure(s: &App, t: &Theme) -> Option<El> {
+    let (error, again) = match s.monster.notice.as_ref()? {
+        _ if s.monster.loading => return None,
+        Notice::Failed(error) => (error, false),
+        Notice::NotLoaded(error) => (error, true),
+        Notice::Added(_) => return None,
+    };
+    let retry = again.then(|| {
+        button(
+            t,
+            "monster-try-again",
+            "Try Again",
+            None,
+            Variant::Secondary,
+            Some(Message::MonsterReload),
+        )
+        .shrink_by(0.0)
+    });
+    Some(
+        row()
+            .key("monster-notice")
+            .gap(12.0)
+            .center_y()
+            .child(error_text(t, error.clone()).shrink().min_w(0.0))
+            .children(retry),
+    )
 }
 
 /// What is going on with the collection, beside the panel's title.
@@ -164,7 +186,7 @@ fn status(s: &App, t: &Theme) -> Option<El> {
                         .color(t.muted),
                 ),
         ),
-        Notice::Failed(_) => None,
+        Notice::Failed(_) | Notice::NotLoaded(_) => None,
     }
 }
 

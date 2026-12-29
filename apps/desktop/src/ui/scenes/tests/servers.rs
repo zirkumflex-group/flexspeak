@@ -302,6 +302,10 @@ fn each_row_on_home_says_how_its_own_server_is_doing() {
         let (rt, testing) = rows(home_microphone_test);
         assert_eq!(testing.map(|[.., tall]| tall), idle.map(|[.., tall]| tall));
         assert!(rt.find("status").is_some() && rt.find("stop-test").is_some());
+        // Connect ends it by itself.
+        let mut rt = rt;
+        click(&mut rt, "connect-1");
+        assert!(rt.state.server().stopping);
     }
 }
 
@@ -546,7 +550,7 @@ type Question = (fn(&mut App), &'static str, &'static [&'static str]);
 #[test]
 fn the_questions_before_leaving_say_what_it_ends() {
     const FILES: &str = "2 files are still being sent.";
-    let questions: [Question; 13] = [
+    let questions: [Question; 12] = [
         (
             close_prompt,
             "Still connected",
@@ -567,8 +571,9 @@ fn the_questions_before_leaving_say_what_it_ends() {
         ),
         (
             |s| {
-                disconnect_sharing_two(s);
-                s.disconnect_prompt = None;
+                chat_files(s);
+                add_share(s, screen_share(1));
+                add_share(s, camera_share(2));
                 closing(s, settings::CloseButton::Ask);
             },
             "You're live",
@@ -614,19 +619,7 @@ fn the_questions_before_leaving_say_what_it_ends() {
             "Quit Flexspeak?",
             &[],
         ),
-        (
-            disconnect_sharing,
-            "Stop sharing and disconnect?",
-            &["Disconnecting ends your stream for everyone watching it."],
-        ),
-        (
-            disconnect_sharing_two,
-            "Stop sharing and disconnect?",
-            &[
-                "Disconnecting ends your streams for everyone watching them.",
-                FILES,
-            ],
-        ),
+        (update_restart_files, "Stop sending and restart?", &[FILES]),
         (disconnect_files, "Stop sending and disconnect?", &[FILES]),
     ];
     for (scene, title, detail) in questions {
@@ -661,29 +654,36 @@ fn a_loss_told_while_the_window_was_minimized_is_taken_back_as_it_returns() {
     assert!(rt.state.toast_links.is_empty());
 }
 
-/// An update's restart asks nothing, so its button says what doesn't come back with it, on its
-/// card and in Settings.
+/// An update's restart ends files on their way, so it asks about them first and offers to go
+/// ahead, but not to hide.
 #[test]
-fn the_restart_for_an_update_says_that_files_are_still_being_sent() {
-    let help = |scene: fn(&mut App), button: &str| {
-        let mut rt = runtime(scene, crate::MIN_SIZE);
-        settle(&mut rt);
-        element(&rt, button).help.unwrap_or_default()
-    };
-    let back = "Reopens Flexspeak and rejoins your servers";
-    assert_eq!(help(update_ready, "restart-update"), back);
-    assert_eq!(help(update_settings, "settings-restart"), back);
-    let with_files = format!("{back}\n2 files are still being sent.");
-    let on_the_card = |s: &mut App| {
-        chat_files(s);
-        with_update(s, Phase::Ready);
-    };
-    assert_eq!(help(on_the_card, "restart-update"), with_files);
+fn the_restart_for_an_update_asks_about_files_on_their_way() {
+    let mut rt = runtime(update_restart_files, crate::MIN_SIZE);
+    rt.state.appearance.hide_tray_icon = false;
+    settle(&mut rt);
+    assert!(rt.find("close-hide").is_none() && rt.find("close-quit").is_none());
+    click(&mut rt, "close-cancel");
+    assert!(!rt.state.close_prompt);
+    assert_eq!(rt.state.updater.phase, Phase::Ready);
+    // From its card and from Settings.
     let in_settings = |s: &mut App| {
         chat_files(s);
         update_settings(s);
     };
-    assert_eq!(help(in_settings, "settings-restart"), with_files);
+    for (scene, button) in [
+        (update_restart_files as fn(&mut App), "restart-update"),
+        (in_settings, "settings-restart"),
+    ] {
+        let mut rt = runtime(scene, crate::MIN_SIZE);
+        rt.state.close_prompt = false;
+        rt.state.updater.staged = Some("/tmp/Flexspeak.app".into());
+        settle(&mut rt);
+        click(&mut rt, button);
+        assert!(says(&rt, "Stop sending and restart?"), "{button}");
+        assert_eq!(rt.state.updater.phase, Phase::Ready);
+        click(&mut rt, "close-restart");
+        assert_eq!(rt.state.updater.phase, Phase::Installing);
+    }
 }
 
 /// A press outside closes Settings, a dialog or a picture, and once that was all × did there.
@@ -694,7 +694,7 @@ fn the_windows_own_buttons_work_over_whatever_is_open() {
     type Open = fn(&App) -> bool;
     let over: [(Scene, Open); 3] = [
         (settings_connected, |s| s.settings_page.is_some()),
-        (disconnect_sharing, |s| s.disconnect_prompt.is_some()),
+        (password, |s| s.server().password_channel.is_some()),
         (chat_file_viewer, |s| s.previews.viewer.is_some()),
     ];
     for (scene, open) in over {
@@ -729,6 +729,7 @@ fn a_question_before_quitting_shows_over_a_picture_open_full_size() {
     let mut rt = runtime(chat_file_viewer, crate::MIN_SIZE);
     let running = crate::chat_preview::Saving::Running(Default::default());
     let download = crate::chat_preview::Download {
+        shared: None,
         name: "clip.mp4".into(),
         path: None,
         got: 1,

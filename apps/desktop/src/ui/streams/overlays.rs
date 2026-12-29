@@ -1,6 +1,6 @@
 //! The controls that lie over a picture: when they show, how long they stay, and full screen.
 
-use rune::{Color, El, Transition};
+use rune::{Color, El, Transition, Tx};
 
 use super::super::icons;
 use super::super::state::{BarHold, StreamMenu};
@@ -74,6 +74,19 @@ pub(super) fn hold_bar(s: &mut App, of: StreamMenu, time: std::time::Duration, v
     });
 }
 
+/// Keeps a stream's bar up while the keyboard is on `part` or in it. A click there doesn't, as the
+/// pointer has the bar anyway.
+pub(super) fn follows_keyboard(part: El, id: &str) -> El {
+    let id = id.to_owned();
+    part.on_focus_within_change(move |s: &mut App, within, tx: &mut Tx| {
+        if within && tx.focus_visible() {
+            s.ui.stream_focus = Some(id.clone());
+        } else if !within {
+            s.ui.stream_focus.take_if(|focus| *focus == id);
+        }
+    })
+}
+
 /// Closes the stage's open menu. The bar it belongs to stays where it was.
 pub(super) fn close_menu(s: &mut App) {
     s.ui.stream_menu_at = None;
@@ -132,18 +145,22 @@ pub(super) fn hides_pointer(s: &App) -> bool {
     fullscreen(s) && s.ui.streams_hover && s.ui.streams_idle && !overlays(s)
 }
 
-/// Whether a stream's own bar is up: the pointer is over it, or something holds the bar.
+/// Whether a stream's own bar is up: the pointer is over it, the keyboard is on it, or something
+/// holds the bar.
 pub(super) fn bar_up(s: &App, id: &str) -> bool {
     let is = |menu: &StreamMenu| matches!(menu, StreamMenu::Stream(of) if of == id);
     s.ui.stream_menu.as_ref().is_some_and(is)
         || s.ui.bar_hold.as_ref().is_some_and(|hold| is(&hold.of))
+        || s.ui.stream_focus.as_deref() == Some(id)
         || (overlays(s) && s.ui.stream_hover.as_deref() == Some(id))
 }
 
 /// Whether the bar over a stream on its own is up: also while it connects, so that Stop is
 /// always at hand.
 pub(super) fn lone_bar_up(s: &App, watch: &Watching) -> bool {
-    overlays(s) || watch.phase != streaming::Phase::Receiving
+    overlays(s)
+        || s.ui.stream_focus.as_deref() == Some(watch.stream.id.as_str())
+        || watch.phase != streaming::Phase::Receiving
 }
 
 /// Whether a stream could fill the screen: you watch one, on the server's own page.

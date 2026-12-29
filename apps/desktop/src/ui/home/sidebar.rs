@@ -83,6 +83,8 @@ pub(super) fn sidebar(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut
                 k,
                 "channel-scroll",
                 channel_tree(s, t).px(ROW_EDGE).pt(2.0).pb(8.0),
+                // People dragged to its edge reach the channels beyond it.
+                s.ui.drag.is_some(),
                 |s, tx| s.ui.tree.scrolled(tx),
             )),
         ))

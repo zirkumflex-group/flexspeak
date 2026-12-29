@@ -7,7 +7,7 @@ use super::chat_files::{chat_files, chat_files_everywhere};
 use super::connected::{connected, home};
 use super::server_list::home_connecting_several;
 use super::settings_pages::{settings_at, unfold};
-use super::sharing::{add_share, camera_share, screen_share, sharing};
+use super::sharing::sharing;
 use crate::alerts::Source;
 use crate::updater::{self, Build, Phase, Progress, Retry};
 use crate::{App, SettingsPage, client, hub, settings};
@@ -68,21 +68,15 @@ pub fn close_prompt_transfers(s: &mut App) {
     s.appearance.hide_tray_icon = true;
 }
 
-/// Disconnect while sharing live asks first.
-pub fn disconnect_sharing(s: &mut App) {
-    sharing(s);
-    s.disconnect_prompt = s.active;
-}
-
-/// The same with two streams and files on their way to the chat.
-pub fn disconnect_sharing_two(s: &mut App) {
+/// Restart was pressed for an update while two files are on their way.
+pub fn update_restart_files(s: &mut App) {
     chat_files(s);
-    add_share(s, screen_share(1));
-    add_share(s, camera_share(2));
-    s.disconnect_prompt = s.active;
+    with_update(s, Phase::Ready);
+    s.close_prompt = true;
+    s.close_restarts = true;
 }
 
-/// Nothing is shared, but two files are on their way.
+/// Disconnect while two files are on their way asks first.
 pub fn disconnect_files(s: &mut App) {
     chat_files(s);
     s.disconnect_prompt = s.active;
@@ -417,13 +411,12 @@ pub fn update_install_failed(s: &mut App) {
     );
 }
 
-/// Settings with a downloaded build waiting and the notice closed. What's New leads with the
+/// Settings with a downloaded build waiting, which needs no notice there. What's New leads with the
 /// waiting build's notes.
 pub fn update_settings(s: &mut App) {
     settings_at(s, SettingsPage::General);
     unfold(s, Fold::WhatsNew);
     with_update(s, Phase::Ready);
-    s.updater.dismissed = true;
 }
 
 /// The same page with every earlier release listed.
@@ -436,7 +429,6 @@ pub fn update_settings_downloading(s: &mut App) {
     settings_at(s, SettingsPage::General);
     with_update(s, downloading());
     s.updater.auto_download = false;
-    s.updater.dismissed = true;
 }
 
 /// Just launched, before the first check.

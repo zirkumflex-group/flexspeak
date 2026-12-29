@@ -1,7 +1,9 @@
 //! The dialog that makes a whisper list, and lists taken over from TeamSpeak.
 
 use super::{EDITOR, numbered_group};
+use crate::armed::Armed;
 use crate::ts3_import::Found;
+use crate::ts6_import::Program;
 use crate::whisper::{self, Entry, Group, GroupKind, Key, List, Scope, Whom};
 use crate::{App, client, hub, lyl};
 
@@ -27,7 +29,7 @@ pub struct Editor {
     /// What is typed to find somebody.
     pub query: String,
     pub error: Option<String>,
-    pub remove_armed: bool,
+    pub remove_armed: Armed,
 }
 
 impl Editor {
@@ -117,7 +119,7 @@ struct Side {
 #[derive(Debug, Clone, Default)]
 pub struct Import {
     pub found: Vec<Candidate>,
-    /// Why a file couldn't be read, or that nothing was found.
+    /// Why a file or TeamSpeak's settings couldn't be read.
     pub error: Option<String>,
 }
 
@@ -226,7 +228,7 @@ impl App {
             aside: None,
             query: String::new(),
             error: None,
-            remove_armed: false,
+            remove_armed: Armed::default(),
             list,
         });
         self.settle_editor();
@@ -297,19 +299,20 @@ pub(super) fn place(list: &mut List, address: &str) {
     list.server_uid.clear();
 }
 
-/// The lists in the settings of every TeamSpeak on this computer. Waits for the disk, and up to
-/// a second for a TeamSpeak that is writing.
-pub(super) fn teamspeak_lists() -> Vec<Found> {
-    let mut all = Vec::new();
+/// The lists in the settings of every TeamSpeak on this computer, and the programs whose settings
+/// can't be read. Waits for the disk, and up to a second for a TeamSpeak that is writing.
+pub(super) fn teamspeak_lists() -> (Vec<Found>, Vec<Program>) {
+    let (mut all, mut unread) = (Vec::new(), Vec::new());
     for path in crate::identities::databases() {
         match crate::ts3_import::read_settings(&path) {
             Ok(found) => all.extend(found),
             Err(error) => {
-                tracing::info!(target: "flexspeak::whisper", %error, "TeamSpeak settings unreadable")
+                tracing::info!(target: "flexspeak::whisper", %error, "TeamSpeak settings unreadable");
+                unread.push(Program::of(&path));
             }
         }
     }
-    all
+    (all, unread)
 }
 
 /// A group whisper's target in words, with the group's name when the server has said it.

@@ -391,13 +391,6 @@ impl Flow {
         }
         expired
     }
-    pub fn flood_detail(&self, operation: Operation, now: Instant) -> String {
-        format!(
-            "The server asked Flexspeak to slow down, so the {} wasn't sent. Try again in about {} seconds.",
-            operation.label(),
-            self.wait_seconds(now)
-        )
-    }
     pub fn wait_seconds(&self, now: Instant) -> u64 {
         self.cooldown.map_or(0, |until| {
             until

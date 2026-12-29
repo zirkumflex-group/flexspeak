@@ -219,16 +219,23 @@ fn an_imported_whisper_list_stays_with_its_server() {
     desk.app.session_mut(desk.first).unwrap().state.server_uid6 = "6 of First".into();
     desk.app.open_settings(SettingsPage::Whisper);
     let people = list("people", "");
-    desk.tell(Msg::ImportFound(vec![
-        found(officers("address", "clan.example"), "", ""),
-        found(officers("known", ""), "uid of Second", "Clan"),
-        found(officers("unknown", ""), "uid of nobody", "Clan"),
-        found(people, "uid of nobody", "Clan"),
-        found(officers("six", ""), "6 of First", "Clan"),
-        found(officers("saved", ""), "uid of raid", "Night Raiders"),
-        found(officers("nowhere", ""), "", ""),
-    ]));
+    desk.tell(Msg::ImportFound(
+        vec![
+            found(officers("address", "clan.example"), "", ""),
+            found(officers("known", ""), "uid of Second", "Clan"),
+            found(officers("unknown", ""), "uid of nobody", "Clan"),
+            found(people, "uid of nobody", "Clan"),
+            found(officers("six", ""), "6 of First", "Clan"),
+            found(officers("saved", ""), "uid of raid", "Night Raiders"),
+            found(officers("nowhere", ""), "", ""),
+        ],
+        Vec::new(),
+    ));
     desk.tell(Msg::ImportConfirm);
+    assert_eq!(
+        desk.app.whisper_note.as_deref(),
+        Some("7 whisper lists added.")
+    );
     let lists = &desk.app.whisper.lists;
     let servers: Vec<&str> = lists.iter().map(|list| list.server.as_str()).collect();
     // The fourth one's people are found on any server.
@@ -390,6 +397,11 @@ fn a_whisper_goes_on_while_the_whisper_settings_change() {
     let delete = |desk: &mut Desk| {
         desk.tell(Msg::Edit(0));
         desk.tell(Msg::Delete);
+        // The second half of a double-click is no answer.
+        desk.tell(Msg::Delete);
+        let editor = desk.app.whisper_editor.as_mut().expect("it still asks");
+        assert!(editor.remove_armed.on());
+        editor.remove_armed = crate::armed::Armed::asked();
         desk.tell(Msg::Delete);
     };
     delete(&mut desk);
@@ -619,15 +631,28 @@ fn teamspeaks_lists_are_read_aside_and_open_where_you_wait_for_them() {
     assert!(matches!(desk.tell(Msg::ImportOpen), Task::Perform(_)));
     assert!(matches!(desk.tell(Msg::ImportOpen), Task::None), "once");
     assert!(desk.app.whisper_import.is_none());
-    assert!(matches!(desk.tell(Msg::ImportFound(one())), Task::None));
+    assert!(matches!(
+        desk.tell(Msg::ImportFound(one(), Vec::new())),
+        Task::None
+    ));
     assert_eq!(desk.app.whisper_import.as_ref().unwrap().found.len(), 1);
     desk.tell(Msg::ImportCancel);
 
     // Without any there, a file TeamSpeak exported is all there is to choose.
     assert!(matches!(desk.tell(Msg::ImportOpen), Task::Perform(_)));
-    let none = desk.tell(Msg::ImportFound(Vec::new()));
+    let none = desk.tell(Msg::ImportFound(Vec::new(), Vec::new()));
     assert!(matches!(none, Task::ChooseWhisperLists));
     assert!(desk.app.whisper_import.is_some());
+    desk.tell(Msg::ImportCancel);
+
+    // Settings that couldn't be read may hold some, so nobody is sent looking for a file.
+    desk.tell(Msg::ImportOpen);
+    let unread = desk.tell(Msg::ImportFound(Vec::new(), vec![ts6_import::Program::Six]));
+    assert!(matches!(unread, Task::None));
+    assert_eq!(
+        desk.app.whisper_import.as_ref().unwrap().error.as_deref(),
+        Some("TeamSpeak 6's settings couldn't be read.")
+    );
     desk.tell(Msg::ImportCancel);
 
     // By then you may be editing a list, or gone from the page.
@@ -642,7 +667,10 @@ fn teamspeaks_lists_are_read_aside_and_open_where_you_wait_for_them() {
     for go in elsewhere {
         desk.tell(Msg::ImportOpen);
         go(&mut desk);
-        assert!(matches!(desk.tell(Msg::ImportFound(one())), Task::None));
+        assert!(matches!(
+            desk.tell(Msg::ImportFound(one(), Vec::new())),
+            Task::None
+        ));
         assert!(desk.app.whisper_import.is_none() && !desk.app.whisper_reading);
         desk.tell(Msg::Cancel);
     }

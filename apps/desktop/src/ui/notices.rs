@@ -17,7 +17,7 @@ use crate::alerts::{Incident, Severity, Source};
 use crate::identity_app::{Card, Msg};
 use crate::pokes::Poke;
 use crate::shortcuts::Binding;
-use crate::{App, Message, ServerSession, SettingsPage, ShareEnd};
+use crate::{App, Message, ServerSession, SettingsPage, ShareEnd, Tab};
 
 pub const WIDTH: f32 = 340.0;
 /// Cards past this many wait behind a count, so the stack can't fill the window.
@@ -226,11 +226,7 @@ fn watch_request(s: &App, t: &Theme) -> Option<El> {
         notes.push(streams::share_name(share));
     }
     notes.extend(streams::full_words(share));
-    match asking.count() {
-        0 => {}
-        1 => notes.push("1 more is asking".to_owned()),
-        more => notes.push(format!("{more} more are asking")),
-    }
+    notes.extend(streams::more_asking(asking.count()));
     let title = on_server(s, session, format!("{name} wants to watch"));
     let key = format!("notice-watch-{}-{}-{viewer}", session.id.0, share.key);
     let detail = (!notes.is_empty()).then(|| notes.join(" · "));
@@ -387,6 +383,10 @@ fn recognition(s: &App, t: &Theme) -> Option<El> {
 /// The card stays until you answer it or share something there.
 fn ended_shares(s: &App, t: &Theme, session: &ServerSession) -> Option<El> {
     let ended = (session.ended_shares.as_ref()).filter(|_| session.connected)?;
+    // The notice about that has the button.
+    if ended.by == ShareEnd::Failed {
+        return None;
+    }
     let channel = session.state.current.as_ref()?;
     let what = if ended.names.len() > 1 {
         "shares"
@@ -397,7 +397,7 @@ fn ended_shares(s: &App, t: &Theme, session: &ServerSession) -> Option<El> {
         ShareEnd::ChangedChannels => format!("Your {what} ended because you changed channels"),
         ShareEnd::Moved => format!("Your {what} ended because you were moved"),
         ShareEnd::Kicked => format!("Your {what} ended because you were kicked from the channel"),
-        ShareEnd::ByServer => format!("The server ended your {what}"),
+        ShareEnd::ByServer | ShareEnd::Failed => format!("The server ended your {what}"),
     };
     let title = on_server(s, session, title);
     let mut names: Vec<String> = Vec::new();
@@ -472,6 +472,14 @@ fn data_notice(s: &App, t: &Theme) -> Option<El> {
     };
     let heading = asking(t, &icons::ACTIVITY, title, about);
     let answer = |key, label, variant, message| button(t, key, label, None, variant, Some(message));
+    // Down the page is where the switches are.
+    let settings = answer(
+        "notice-data-settings",
+        "Settings",
+        Variant::Secondary,
+        Message::OpenSettings(SettingsPage::Profile),
+    )
+    .on_press(super::settings::show_privacy);
     Some(
         card(t, "notice-data", title).child(heading).child(
             row()
@@ -479,12 +487,7 @@ fn data_notice(s: &App, t: &Theme) -> Option<El> {
                 .gap(size::GAP)
                 .center_y()
                 .child(el().grow(1.0))
-                .child(answer(
-                    "notice-data-settings",
-                    "Settings",
-                    Variant::Secondary,
-                    Message::OpenSettings(SettingsPage::Profile),
-                ))
+                .child(settings)
                 .child(answer(
                     "notice-data-ok",
                     "OK",
@@ -653,15 +656,20 @@ fn poke_card(s: &App, t: &Theme, k: &Kit, theirs: &[&Poke]) -> El {
         words.wrap().wrap_anywhere().w_full()
     });
     let words = (!said.is_empty()).then(|| col().w_full().gap(4.0).children(words));
-    let field = (reachable && has_field).then(|| {
-        super::widgets::field(
+    // What you have begun to write stays where you can copy it, should they leave meanwhile.
+    let begun = !s.server().pokes.draft().trim().is_empty();
+    let field = (has_field && (reachable || begun)).then(|| {
+        let field = super::widgets::field(
             k,
             &s.ui.poke_reply,
             |s| &mut s.ui.poke_reply,
             &format!("Reply to {name}…"),
             Some(Message::PokeReply),
             Some(Message::SendPokeReply),
-        )
+        );
+        let left =
+            (s.live() && !reachable).then(|| text("They have left").font(ty::SMALL).color(t.faint));
+        col().w_full().gap(6.0).child(field).children(left)
     });
     let label = match said.last() {
         Some(message) => format!("{name} {what}: {message}"),
@@ -840,12 +848,12 @@ pub fn glyph(source: Source) -> &'static Icon {
         | Source::StreamStart
         | Source::StreamPublish
         | Source::StreamViewer
-        | Source::StreamResume
-        | Source::StreamCapture => &icons::SCREEN_SHARE,
+        | Source::StreamResume => &icons::SCREEN_SHARE,
         Source::StreamAudio => &icons::VOLUME_OFF,
         Source::Install | Source::Installed => &icons::DOWNLOAD,
         Source::Link => &icons::LINK,
         Source::Folder => &icons::FOLDER,
+        Source::Account => &icons::USER,
         _ => &icons::TRIANGLE_ALERT,
     }
 }
@@ -888,11 +896,20 @@ fn shortcuts_page(s: &App) -> SettingsPage {
 }
 
 /// Whether the page that is open says this itself, with what to do about it: a settings file that
-/// can't be read, on General.
+/// can't be read, on General, and an account you were signed out of, on Profile and in the
+/// collection's place.
 fn said_on_the_page(s: &App, source: Source) -> bool {
-    source == Source::SettingsLoad
-        && s.settings_page == Some(SettingsPage::General)
-        && (s.settings_damaged.is_some() || s.settings_edit_problem.is_some())
+    match source {
+        Source::SettingsLoad => {
+            s.settings_page == Some(SettingsPage::General)
+                && (s.settings_damaged.is_some() || s.settings_edit_problem.is_some())
+        }
+        Source::Account => match s.settings_page {
+            Some(page) => page == SettingsPage::Profile,
+            None => s.tab == Tab::Monster,
+        },
+        _ => false,
+    }
 }
 
 /// The one thing a card can offer to do about its problem, if any.
@@ -928,9 +945,21 @@ fn action(s: &App, incident: &Incident) -> Option<(&'static str, Message)> {
         }
         // As when it reopens by itself: the installed copy takes you back where you are.
         Source::Installed => Some(("Quit", Message::Installed(Ok(())))),
+        // Where what you shared is still there.
+        Source::StreamPublish => {
+            let id = crate::hub::SessionId(s.alerts.session_of(incident.id)?);
+            let session = s.session(id).filter(|session| session.connected)?;
+            let ended = session.ended_shares.as_ref()?;
+            let label = if ended.asks() {
+                "Share Again…"
+            } else {
+                "Share Again"
+            };
+            (ended.by == ShareEnd::Failed).then_some((label, Message::EndedShares(id, true)))
+        }
         // Setup has no Settings window to open.
         _ if s.onboarding.is_some() => None,
-        Source::Audio | Source::AudioFallback => settings("Choose Output", SettingsPage::Audio),
+        Source::Audio | Source::AudioFallback => settings("Choose Headphones", SettingsPage::Audio),
         Source::Microphone | Source::MicrophoneFallback => {
             settings("Choose Microphone", SettingsPage::Audio)
         }
@@ -939,9 +968,12 @@ fn action(s: &App, incident: &Incident) -> Option<(&'static str, Message)> {
             settings("Choose Key", SettingsPage::Shortcuts)
         }
         Source::PushToTalk => settings("Audio Settings", SettingsPage::Audio),
-        Source::SettingsLoad | Source::SettingsSave => {
+        Source::SettingsLoad => settings("Open Settings", SettingsPage::General),
+        // General has nothing to say about a save that failed, only about a damaged file.
+        Source::SettingsSave if s.settings_damaged.is_some() => {
             settings("Open Settings", SettingsPage::General)
         }
+        Source::Account => Some(("Sign In", Message::OpenSignIn)),
         _ => None,
     }
 }

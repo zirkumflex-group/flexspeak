@@ -145,8 +145,15 @@ fn a_search_narrows_the_flavours_and_enter_adds_the_first() {
 
     let mut rt = runtime(monster_search_none, (1100.0, 1500.0));
     settle(&mut rt);
-    assert!(offered(&rt).is_empty());
     assert!(rt.find("monster-no-match").is_some());
+    // The way on is right there, and Enter doesn't take it unasked.
+    assert_eq!(offered(&rt), [crate::monster::OTHER]);
+    click(&mut rt, "monster-search");
+    key(&mut rt, rune::Key::Enter, false);
+    assert_eq!(rt.state.monster.confirming, None);
+    click(&mut rt, "monster-flavour-other");
+    let other = crate::monster::flavour_index(crate::monster::OTHER);
+    assert_eq!(rt.state.monster.confirming, Some(other));
 }
 
 #[test]
@@ -290,4 +297,40 @@ fn what_went_wrong_beside_add_a_can_stays_inside_its_panel() {
             assert!(clear, "over the search field at {size:?}");
         }
     }
+}
+
+/// A can that wasn't added from here says so here, and the album says why its count is unknown.
+#[test]
+fn what_went_wrong_is_told_on_the_page_it_went_wrong_on() {
+    use crate::monster::{Answer, Section, api, flavour_by_id};
+    let mut rt = runtime(monster_signed_in, (1180.0, 790.0));
+    let (gold, _) = flavour_by_id("ultra-gold").unwrap();
+    rt.state.monster.section = Section::Flavour(gold);
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find("monster-notice").is_none());
+    let refused = api::Problem {
+        error: api::problem::SLOW_DOWN.into(),
+        message: "Too many cans at once. Wait a minute.".into(),
+        tries_left: None,
+    };
+    let answer = Answer::Added(Err(refused));
+    deliver(&mut rt, crate::Message::MonsterAnswer(answer));
+    settle(&mut rt);
+    assert!(says(&rt, "Too many cans at once."));
+    assert!(rt.find("monster-try-again").is_none(), "Add a Can is there");
+
+    let mut rt = runtime(monster_flavours_unreachable, (1180.0, 790.0));
+    settle(&mut rt);
+    assert!(rt.find("monster-try-again").is_some());
+}
+
+/// At the size the window starts with, nothing of the page is cut off below an empty space.
+#[test]
+fn a_flavours_rarities_stand_beside_its_cabinet_in_a_window_of_the_usual_size() {
+    let mut rt = runtime(monster_flavour, (1180.0, 790.0));
+    settle(&mut rt);
+    let (stage, places) = (rect(&rt, "monster-stage"), rect(&rt, "flavour-rarities"));
+    assert!(places[0] >= stage[0] + stage[2], "{stage:?} {places:?}");
+    assert!(places[1] + places[3] <= 790.0, "{places:?}");
 }

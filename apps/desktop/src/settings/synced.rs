@@ -128,6 +128,14 @@ pub struct Synced {
         skip_serializing_if = "Option::is_none"
     )]
     pub share: Option<crate::streaming::publishing::ShareDefaults>,
+    /// Left out until somebody picks who may watch, so that a computer where nobody did never
+    /// says "public" to one where Private was picked.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub share_private: Option<bool>,
     #[serde(
         default,
         deserialize_with = "lenient",
@@ -250,6 +258,7 @@ impl Synced {
             lower_streams: Some(settings.lower_streams),
             sounds: Some(settings.sounds.clone()),
             share: Some(settings.share),
+            share_private: settings.share_private,
             stream_view: Some(settings.stream_view),
             close_button: Some(settings.close_button),
             close_button_chosen: Some(true),
@@ -413,6 +422,9 @@ impl Synced {
         }
         if let Some(share) = self.share {
             settings.share = share;
+        }
+        if let Some(private) = self.share_private {
+            settings.share_private = Some(private);
         }
         if let Some(view) = self.stream_view {
             settings.stream_view = view;

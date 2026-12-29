@@ -187,7 +187,7 @@ fn usage_view(s: &App, cx: &mut Cx<App>, t: &Theme) -> El {
                     cx,
                     t,
                     "cpu",
-                    "App CPU",
+                    "CPU",
                     s.process_usage.cpu_percent.map_or_else(
                         || "—".into(),
                         |value| usage::format_cpu_percent(f64::from(value)),
@@ -200,7 +200,7 @@ fn usage_view(s: &App, cx: &mut Cx<App>, t: &Theme) -> El {
                     cx,
                     t,
                     "ram",
-                    "RAM",
+                    "Memory",
                     usage::format_memory(s.process_usage.memory_bytes),
                     &s.ram_history,
                     false,
@@ -276,7 +276,13 @@ fn usage_view(s: &App, cx: &mut Cx<App>, t: &Theme) -> El {
                         ("Rebuilt from the next packet", thousands(voice.recovered)),
                         ("Dropped · too late", thousands(voice.dropped)),
                         ("Talkers timed out", thousands(voice.timed_out)),
-                        ("Buffered", format!("{} packets", voice.queued)),
+                        (
+                            "Buffered",
+                            match voice.queued {
+                                1 => "1 packet".to_owned(),
+                                queued => format!("{queued} packets"),
+                            },
+                        ),
                         ("Playback gaps", crate::audio::playback_gaps().to_string()),
                     ],
                 )),

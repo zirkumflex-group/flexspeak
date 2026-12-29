@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use tsclientlib::{ClientId, Codec, Connection};
 use tsproto_packets::packets::{AudioData, CodecType, InAudioBuf, OutPacket};
 
@@ -282,31 +282,40 @@ pub(super) fn sender_playback(
     }
 }
 
+/// The codec to talk in where a channel has this one: nothing for TeamSpeak's older ones, which
+/// Flexspeak can't speak.
+fn voice_codec(codec: Codec) -> Option<CodecType> {
+    match codec {
+        Codec::OpusVoice => Some(CodecType::OpusVoice),
+        Codec::OpusMusic => Some(CodecType::OpusMusic),
+        _ => None,
+    }
+}
+
 /// Whether the channel you are in doesn't let you talk, whatever your microphone is set to.
 pub(super) fn silenced(state: &tsclientlib::data::Connection) -> bool {
     let Some(me) = state.clients.get(&state.own_client) else {
         return false;
     };
-    let needed = state
-        .channels
-        .get(&me.channel)
-        .and_then(|channel| channel.needed_talk_power);
-    needed.is_some_and(|needed| !me.talk_power_granted && me.talk_power < needed)
+    let Some(channel) = state.channels.get(&me.channel) else {
+        return false;
+    };
+    let needed = channel.needed_talk_power;
+    voice_codec(channel.codec).is_none()
+        || needed.is_some_and(|needed| !me.talk_power_granted && me.talk_power < needed)
 }
 
-pub(super) fn update_codec(connection: &Connection, link: &Link) -> Result<()> {
+/// Talks in the codec of the channel you are in. False where that is one Flexspeak can't speak,
+/// so that nothing can be said or heard there.
+pub(super) fn update_codec(connection: &Connection, link: &Link) -> Result<bool> {
     let state = connection.get_state()?;
     if let Some(client) = state.clients.get(&state.own_client)
         && let Some(channel) = state.channels.get(&client.channel)
     {
-        let codec = match channel.codec {
-            Codec::OpusVoice => CodecType::OpusVoice,
-            Codec::OpusMusic => CodecType::OpusMusic,
-            _ => bail!(
-                "The current channel uses a legacy codec. This prototype requires an Opus channel."
-            ),
+        let Some(codec) = voice_codec(channel.codec) else {
+            return Ok(false);
         };
         link.set_codec(codec, channel.codec_quality.unwrap_or(7));
     }
-    Ok(())
+    Ok(true)
 }

@@ -66,7 +66,7 @@ pub(super) enum Pending {
 }
 
 pub(super) struct Viewer {
-    name: String,
+    pub(super) name: String,
     pub(super) ready: bool,
     pub(super) key: PeerKey,
     /// Connection candidates still to reach this viewer.
@@ -251,6 +251,10 @@ impl Share {
             .iter()
             .map(|(id, name)| (*id, name.clone()))
             .collect();
+        status.denied = (self.denied.iter())
+            .filter(|(_, denied)| denied.times > 0)
+            .map(|(id, _)| *id)
+            .collect();
         status.viewers = self
             .viewers
             .iter()
@@ -306,6 +310,10 @@ impl Share {
         let words = error
             .downcast_ref::<Plain>()
             .map_or(general, |plain| plain.0);
+        // With words of its own the source is gone, or the server is: the same can't go on.
+        if self.id.is_some() && !error.is::<Plain>() {
+            self.status.ending = Some(Ending::Failed);
+        }
         self.stop(link, words);
         link.warn(source, words, error);
     }
@@ -395,11 +403,15 @@ impl Share {
                 "Too many denied requests; restart sharing to clear them"
             );
             self.turn_away(link, &id, peer)?;
-            let last = Instant::now();
-            let denied = self.denied.entry(peer);
-            denied
-                .and_modify(|denied| (denied.twice, denied.last) = (true, last))
-                .or_insert(Denied { twice: false, last });
+            let denied = self.denied.entry(peer).or_insert(Denied {
+                times: 0,
+                last: Instant::now(),
+            });
+            denied.last = Instant::now();
+            // For want of room it was the only answer there was.
+            if self.viewers.len() < MAX_VIEWERS {
+                denied.times += 1;
+            }
         }
         self.requests.remove(&peer);
         self.emit(link);
@@ -409,7 +421,7 @@ impl Share {
     fn stays_out(&self, peer: u16) -> bool {
         self.denied
             .get(&peer)
-            .is_some_and(|denied| denied.twice || denied.last.elapsed() < ASK_AGAIN)
+            .is_some_and(|denied| denied.times > 1 || denied.last.elapsed() < ASK_AGAIN)
     }
     /// Tells somebody that they can't watch.
     fn turn_away(&self, link: &mut Link, id: &str, peer: u16) -> Result<()> {
@@ -725,7 +737,7 @@ impl Share {
                     self.emit(link);
                 }
             }
-            // The share carries on, so this is no "Screen sharing stopped".
+            // The share carries on, so this is no "Your share stopped".
             publish_media::Output::Warning(error) => {
                 let why = error
                     .downcast_ref::<Plain>()
@@ -738,11 +750,8 @@ impl Share {
             }
             publish_media::Output::StandardCapture(error) => {
                 self.fast_capture = false;
-                link.warn(
-                    Source::StreamCapture,
-                    "Fast capture stopped working. Your share goes on without it.",
-                    &error,
-                );
+                // Nothing changes for anybody, so only the live bar's tooltip says which it is.
+                tracing::warn!(target: "flexspeak::stream", "fast capture stopped working, the standard capture goes on: {error:#}");
                 self.emit(link);
             }
             publish_media::Output::Failed(error) => return Err(error),
@@ -753,7 +762,8 @@ impl Share {
 
 /// Somebody you turned away from a share.
 pub(super) struct Denied {
-    /// More than once, which holds until the share ends.
-    twice: bool,
+    /// How often, not counting while the share was full. The second time holds until the share
+    /// ends.
+    times: u8,
     pub(super) last: Instant,
 }

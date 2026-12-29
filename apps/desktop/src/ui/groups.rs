@@ -5,13 +5,12 @@
 use rune::{El, col, row, text};
 use rune_kit::{Dialog, Kit};
 
-use super::dispatch::send;
 use super::settings;
 use super::state::GroupsTab;
 use super::theme::{Theme, size, ty};
 use super::widgets::{
-    Variant, button, choice_of_words, dialog_body, error_text, faint, field, muted, scroll_group,
-    tick, title_with,
+    Variant, button, choice_of_words, dialog_body, error_text, faint, muted, pressed_whole,
+    scroll_group, search_field, tick_row, title_with,
 };
 use crate::client::{Group, Snapshot};
 use crate::{App, GroupEditDraft, GroupMark, Message, lyl};
@@ -118,21 +117,13 @@ fn group_row(s: &App, t: &Theme, draft: &GroupEditDraft, ids: &[u16], group: &Gr
     };
     let some = mark == GroupMark::Mixed;
     let on = (!some).then_some(mark == GroupMark::On);
-    let line = row()
-        .key(format!("group-{id}"))
-        .role(if one { "radio" } else { "checkbox" })
-        .label(if some {
-            format!("{}, some of them", group.name)
-        } else {
-            group.name.clone()
-        })
-        .checked(mark == GroupMark::On)
-        .w_full()
+    let label = if some {
+        format!("{}, some of them", group.name)
+    } else {
+        group.name.clone()
+    };
+    let line = tick_row(t, format!("group-{id}"), label, on, one)
         .h(ROW)
-        .px(size::CARD_PAD)
-        .gap(10.0)
-        .center_y()
-        .child(tick(t, on, one))
         .child(
             text(group.name.clone())
                 .font(ty::BODY)
@@ -150,15 +141,11 @@ fn group_row(s: &App, t: &Theme, draft: &GroupEditDraft, ids: &[u16], group: &Gr
             .aria_disabled(true)
             .dim(0.6);
     }
-    line.focusable(true)
-        .cursor(rune::Cursor::Pointer)
-        .hover(t.wash(0.05))
-        .press(t.wash(0.09))
-        .focus_ring(2.0, -2.0, t.accent.alpha(0.7))
-        .on_press(send(match draft.tab {
-            GroupsTab::Server => Message::ToggleServerGroup(id),
-            GroupsTab::Channel => Message::PickChannelGroup(id),
-        }))
+    let press = match draft.tab {
+        GroupsTab::Server => Message::ToggleServerGroup(id),
+        GroupsTab::Channel => Message::PickChannelGroup(id),
+    };
+    pressed_whole(t, line, press)
 }
 
 /// Where a channel group counts: one is held in a channel, not on the server.
@@ -200,12 +187,12 @@ pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, draft: &GroupEdi
     let groups = of(state, draft.tab);
     if searched(groups) {
         body = body.child(
-            field(
+            search_field(
                 k,
                 &s.ui.group_search,
                 |s| &mut s.ui.group_search,
                 "Search groups",
-                Some(Message::GroupQuery),
+                Message::GroupQuery,
                 Some(Message::GroupSubmit),
             )
             .shrink_by(0.0),
@@ -268,14 +255,19 @@ pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>, draft: &GroupEdi
     if let Some(problem) = &draft.problem {
         body = body.child(error_text(t, problem.clone()).w_full().shrink_by(0.0));
     }
-    body = body.child(row().w_full().shrink_by(0.0).justify_end().child(button(
-        t,
-        "groups-done",
-        "Done",
-        None,
-        Variant::Primary,
-        Some(Message::CloseGroups),
-    )));
+    body = body.child(
+        row().w_full().shrink_by(0.0).justify_end().child(
+            button(
+                t,
+                "groups-done",
+                "Done",
+                None,
+                Variant::Primary,
+                Some(Message::CloseGroups),
+            )
+            .default_button(),
+        ),
+    );
     Dialog::new("groups", title_with(&format!("Groups of {who}")))
         .open(true)
         .fit()

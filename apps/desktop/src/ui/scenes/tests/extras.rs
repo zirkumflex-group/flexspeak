@@ -91,3 +91,34 @@ fn without_whispering_no_menu_offers_it() {
         assert_eq!(rt.find("member-menu-whisper").is_some(), there);
     }
 }
+
+/// The switch went back by itself: the page says why, until it is tried again or left.
+#[test]
+fn a_share_switch_the_server_refused_says_why() {
+    use crate::monster::{Answer, api};
+    let mut rt = runtime(settings_extras, LARGE);
+    settle(&mut rt);
+    let refuse = |rt: &mut Runtime<App>| {
+        click(rt, "extras-share");
+        assert!(rt.state.monster.hidden);
+        let problem = api::Problem {
+            error: "offline".into(),
+            message: "Can't reach the Flexspeak server.".into(),
+            tries_left: None,
+        };
+        let answer = Answer::Hidden(true, Err(problem));
+        deliver(rt, crate::Message::MonsterAnswer(answer));
+        settle(rt);
+        assert!(!rt.state.monster.hidden);
+        assert!(rt.find("extras-share-problem").is_some());
+    };
+    refuse(&mut rt);
+    click(&mut rt, "extras-share");
+    assert!(rt.find("extras-share-problem").is_none());
+    rt.state.monster.hidden = false;
+    rt.invalidate();
+    settle(&mut rt);
+    refuse(&mut rt);
+    deliver(&mut rt, crate::Message::CloseSettings);
+    assert!(rt.state.monster.hiding_problem.is_none());
+}

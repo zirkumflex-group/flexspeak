@@ -260,6 +260,37 @@ fn two_streams_of_one_publisher_keep_their_own_volumes() {
 }
 
 #[test]
+fn a_stream_turned_down_to_nothing_comes_back_as_loud_as_before_that() {
+    let mut view = View::default();
+    let start = Instant::now();
+    let turn = |view: &mut View, percent, after: u64| {
+        view.turn(
+            "a",
+            percent,
+            start + std::time::Duration::from_millis(after),
+        );
+    };
+    view.set_volume("a", 30);
+    for (step, percent) in [20, 10, 0].into_iter().enumerate() {
+        turn(&mut view, percent, 5000 + step as u64 * 100);
+    }
+    assert!(!view.muted("a"), "turned up it climbs from nothing");
+    view.toggle_mute("a");
+    assert_eq!(view.volume("a"), 30);
+    // Up a little from nothing and down again is still that turn's volume to come back to.
+    turn(&mut view, 0, 9000);
+    turn(&mut view, 5, 12_000);
+    turn(&mut view, 0, 12_100);
+    view.toggle_mute("a");
+    assert_eq!(view.volume("a"), 30);
+    // A volume listened at for a while is the one.
+    turn(&mut view, 60, 20_000);
+    turn(&mut view, 0, 30_000);
+    view.toggle_mute("a");
+    assert_eq!(view.volume("a"), 60);
+}
+
+#[test]
 fn each_stream_is_evened_out_on_its_own_until_the_setting_changes() {
     let mut view = View::default();
     let evened = |view: &View| [0, 1].map(|slot| view.surfaces.get(slot).even_out());

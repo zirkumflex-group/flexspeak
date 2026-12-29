@@ -29,9 +29,18 @@ impl App {
         }
         match action {
             // Asked for again, the search keeps what was typed and takes the keyboard back.
+            // Opened, it offers what the last one that led somewhere was for, to go on from.
             Action::Search(true) => {
-                self.server_mut().chat.searching = true;
+                let chat = &mut self.server_mut().chat;
+                if !std::mem::replace(&mut chat.searching, true) && chat.query.is_empty() {
+                    chat.query = chat.last_query.clone();
+                    let query = chat.query.clone();
+                    let field = &mut self.ui.chat_search;
+                    field.replace_text(query);
+                    (field.anchor, field.focus) = (0, field.text.len());
+                }
                 self.ui.chat_search.focused = true;
+                return self.chat_read_older();
             }
             Action::Search(false) => {
                 self.server_mut().chat.end_search();
@@ -48,9 +57,10 @@ impl App {
             Action::Earlier => {
                 self.server_mut().chat.earlier += ui::CHAT_LINES;
             }
-            Action::Show(id) => self.chat_show(id),
+            Action::Show(id) => return self.chat_show(id),
             Action::Draft(text) => {
                 let chat = &mut self.server_mut().chat;
+                chat.begin();
                 // More than a character over: a paste was cut, which the box says.
                 chat.draft_cut = text.len() > chat::MAX_BYTES + 4;
                 chat.draft = chat::fitting(&text).to_owned();
@@ -101,6 +111,7 @@ impl App {
                 if chat.draft.is_empty()
                     && let Some(text) = chat.last_own().map(str::to_owned)
                 {
+                    chat.begin();
                     chat.draft = text;
                 }
             }
@@ -135,7 +146,11 @@ impl App {
                     _ => String::new(),
                 };
                 self.server_mut().chat.aim(scope, &name);
-                self.ui.chat_input.focused = self.chat_showing();
+                self.chat_pointed();
+            }
+            Action::BackToChannel => {
+                self.server_mut().chat.back_to_channel();
+                self.chat_pointed();
             }
             Action::Message(id) => {
                 if let Some(member) = self.find_member(id).filter(|member| !member.is_self) {
@@ -179,13 +194,9 @@ impl App {
                 self.chat_seen();
             }
             Action::ClearHistory => {
-                // The first press asks; the second, while Settings is still open, clears.
-                if !std::mem::replace(&mut self.ui.chat_clear_armed, true) {
-                    return Task::none();
-                }
-                self.ui.chat_clear_armed = false;
                 self.ui.chat_clear_failed = !self.clear_history();
                 if !self.ui.chat_clear_failed {
+                    self.ui.chat_clear_asked = false;
                     self.settings_message = Some("Chat history cleared".into());
                 }
             }
@@ -236,10 +247,13 @@ impl App {
             return;
         }
         self.chat_options.hidden = !open;
+        self.ui.chat_lent = false;
         if !open {
             self.ui.chat_input.focused = false;
             self.ui.close_chat_lists();
-            self.server_mut().chat.end_search();
+            let chat = &mut self.server_mut().chat;
+            chat.end_search();
+            chat.all_known();
         }
         self.save_preference(
             |saved| saved.chat.hidden = !open,
@@ -272,6 +286,11 @@ impl App {
     /// Changes a chat setting and stores only that. Setup keeps it for its own save.
     fn set_chat_options(&mut self, options: settings::Chat) {
         self.chat_options = options;
+        // Open only for now, it is still kept as folded.
+        let options = settings::Chat {
+            hidden: options.hidden || self.ui.chat_lent,
+            ..options
+        };
         if self.onboarding.is_none() {
             self.save_preference(
                 |saved| saved.chat = options,
@@ -307,7 +326,9 @@ impl App {
         if view != self.ui.chat_view {
             self.ui.chat_view = view;
             self.ui.chat_back = false;
-            self.server_mut().chat.earlier = 0;
+            let chat = &mut self.server_mut().chat;
+            chat.earlier = 0;
+            chat.all_known();
         }
     }
 
@@ -336,18 +357,18 @@ impl App {
             self.chat_turned();
         }
         let showing = active && self.chat_showing();
-        let back = self.ui.chat_back || self.chat_finding();
-        // A private message is for you alone, and so is a line that names you: in the
-        // background they sound and flash the taskbar. Other channel and server messages only
-        // wait as unread.
+        let finding = self.chat_finding();
+        let back = self.ui.chat_back || finding;
+        // A private message is for you alone, and so is a line that names you: they sound
+        // unless their conversation is on screen, and in the background they flash the taskbar.
+        // Other channel and server messages only wait as unread.
         let for_you = entry.scope.is_private() || entry.mention;
         let in_front = self.in_front();
-        if for_you && !active && in_front {
-            // On another server it would wait unheard until you look there.
+        let on_screen = showing && !finding && self.server().chat.shows(layout, &entry.scope);
+        if for_you && !on_screen {
             self.play_sound(sounds::Sound::PrivateMessage);
         }
         if for_you && !in_front {
-            self.play_sound(sounds::Sound::PrivateMessage);
             self.background_attention(Some(id), None);
             self.message_missed(id, &entry);
         }
@@ -460,7 +481,7 @@ impl App {
         if over && !tabs {
             chat.read(scope, name);
         } else {
-            chat.open(scope, name, tabs);
+            chat.open(scope, name);
         }
     }
 
@@ -471,7 +492,9 @@ impl App {
             self.close_settings();
         }
         self.server_editor = None;
-        if self.tab == Tab::Statistics {
+        // The large chat stands on Home, but gives way there to a stream you watch.
+        let large = self.large_chat() && !self.server().streaming.active();
+        if self.tab == Tab::Statistics || (self.tab == Tab::Monster && large) {
             let _ = self.update(Message::ShowTab(Tab::Home));
         }
     }
@@ -505,10 +528,16 @@ impl App {
 
     /// Tabs show one conversation at a time, so an opened chat goes to one with something
     /// unread: a private one first, since those are what its button counts, then the one that
-    /// was open. A private one that was open and has some itself stays.
+    /// was open. A private one that was open and has some itself stays. Where every conversation
+    /// is shown together, it opens at the first private line that waits.
     fn chat_show_waiting(&mut self) {
+        let layout = self.chat_options.layout;
         let chat = &self.server().chat;
-        if self.chat_options.layout != chat::Layout::Tabs || chat.everything {
+        if layout != chat::Layout::Tabs || chat.everything {
+            if let Some(line) = chat.first_private(layout) {
+                self.chat_turned();
+                self.chat_reveal(line);
+            }
             return;
         }
         let private = |scope: &chat::Scope| matches!(scope, chat::Scope::Private(_));
@@ -523,17 +552,19 @@ impl App {
         }
     }
 
-    /// Shows a line a search found in its conversation, with what was said around it.
-    fn chat_show(&mut self, id: u64) {
+    /// Shows a line a search found in its conversation, with what was said around it, and marks
+    /// it for a moment.
+    fn chat_show(&mut self, id: u64) -> Task {
         let layout = self.chat_options.layout;
         let chat = &mut self.server_mut().chat;
+        chat.last_query = std::mem::take(&mut chat.query);
         chat.end_search();
         let Some(scope) = chat
             .entries()
             .find(|entry| entry.id == id)
             .map(|entry| chat.conversation(entry))
         else {
-            return;
+            return Task::none();
         };
         match layout {
             // The box keeps pointing where it did: only the view moves.
@@ -546,6 +577,17 @@ impl App {
             chat::Layout::Tabs => self.chat_open(scope),
         }
         self.chat_turned();
+        self.chat_reveal(id);
+        self.ui.chat_found = Some(id);
+        Task::Perform(Box::new(move || {
+            std::thread::sleep(ui::MARKED);
+            Message::ChatFoundSeen(id)
+        }))
+    }
+
+    /// Brings a line of what the chat shows into view.
+    fn chat_reveal(&mut self, id: u64) {
+        let layout = self.chat_options.layout;
         // As far back as the line, with some lines before it.
         let chat = &mut self.server_mut().chat;
         let shown = chat.shown(layout);
@@ -555,6 +597,43 @@ impl App {
             self.ui.chat_reveal = Some(id);
         }
         self.ui.chat_back = false;
+    }
+
+    /// The message box was pointed somewhere: One Feed widens rather than hide what is said
+    /// there, and the caret is ready.
+    fn chat_pointed(&mut self) {
+        let layout = self.chat_options.layout;
+        let chat = &mut self.server_mut().chat;
+        if layout == chat::Layout::Feed && !chat.shows(layout, &chat.target) {
+            chat.filter = chat::Filter::All;
+        }
+        self.chat_seen();
+        self.ui.chat_input.focused = self.chat_showing();
+    }
+
+    /// Asks before the chat history is cleared, or puts that question away.
+    pub(super) fn chat_clear_ask(&mut self, open: bool) {
+        self.ui.chat_clear_asked = open;
+        self.ui.chat_clear_failed = false;
+    }
+
+    /// The large chat has just given its place to a stream. If you were writing in it, the small
+    /// one opens for now, although it is kept folded, so the message box stays at hand.
+    pub(crate) fn lend_small_chat(&mut self) {
+        let writing = self.ui.chat_input.focused || !self.server().chat.box_empty();
+        if writing && self.chat_options.hidden && self.server().streaming.active() {
+            self.chat_options.hidden = false;
+            self.ui.chat_lent = true;
+        }
+    }
+
+    /// Folds the small chat again that [`App::lend_small_chat`] opened: the large one is back,
+    /// or another server is on screen.
+    pub(crate) fn return_small_chat(&mut self) {
+        if std::mem::take(&mut self.ui.chat_lent) {
+            self.chat_options.hidden = true;
+            self.ui.chat_input.focused &= self.chat_fills();
+        }
     }
 
     /// Sends a line the server turned away once more, to where it was going.
@@ -583,6 +662,7 @@ impl App {
     fn chat_show_sent(&mut self) {
         let layout = self.chat_options.layout;
         let chat = &mut self.server_mut().chat;
+        chat.all_known();
         if layout == chat::Layout::Feed && !chat.shows(layout, &chat.target) {
             chat.filter = chat::Filter::All;
             self.chat_seen();

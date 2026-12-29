@@ -5,10 +5,10 @@ use rune_kit::{Kit, MenuItem};
 
 use super::super::dispatch::dispatch;
 use super::super::theme::Theme;
-use super::super::{channel_info, icons, members, menus};
+use super::super::{channel_info, icons, members, menus, streams};
 use crate::extras::Extra;
 use crate::whisper_app::{self, Msg};
-use crate::{App, Message, client};
+use crate::{App, Message};
 
 /// Right-clicking a channel: join it, fold it, read about it, or make it the one you join on
 /// connecting.
@@ -39,9 +39,10 @@ pub(super) fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let default = s.default_channel() == Some(id);
     let k = &menus::kit(t, k);
     let title = channel.title().to_owned();
+    let refused = channel.join_access.refusal().is_some() || channel.spacer().is_some();
     let mut join = MenuItem::new("Join")
         .key("channel-join")
-        .lead(menus::glyph(t, &icons::CONNECT))
+        .lead(menus::glyph(t, &icons::MOVE_IN))
         .disabled(current || !s.server().can_request_join_channel(s.loopback, channel))
         .on_select_tx(move |s: &mut App, tx: &mut Tx| {
             s.ui.close_channel_menu();
@@ -49,7 +50,7 @@ pub(super) fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         });
     if current {
         join = join.description("You're in this channel");
-    } else if channel.join_access == client::JoinAccess::Full {
+    } else if refused {
         join = join.description(channel_info::hint(channel, false));
     }
     let mut menu = menus::at_pointer(s, "channel-menu", point, layer)
@@ -91,7 +92,7 @@ pub(super) fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         ));
     }
     // Streams are announced by themselves; this is for the rare one that went unnoticed.
-    if current {
+    if current && !streams::too_old(s) {
         menu = menu.item(
             MenuItem::new("Look for Streams Again")
                 .key("channel-streams")
@@ -102,26 +103,26 @@ pub(super) fn channel_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 }),
         );
     }
-    let menu = menu
-        .separator()
-        .item(
-            MenuItem::new("About Channel")
-                .key("channel-about")
-                .lead(menus::glyph(t, &icons::INFO))
-                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                    dispatch(s, tx, Message::AboutChannel(id));
-                }),
-        )
-        .item(
+    menu = menu.separator().item(
+        MenuItem::new("About Channel")
+            .key("channel-about")
+            .lead(menus::glyph(t, &icons::INFO))
+            .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                dispatch(s, tx, Message::AboutChannel(id));
+            }),
+    );
+    // Only a saved server remembers where to go.
+    if s.server_saved() {
+        menu = menu.item(
             MenuItem::new("Join on Connect")
                 .key("channel-default")
                 .lead(menus::glyph(t, &icons::HISTORY))
                 .checked(default)
-                .disabled(!s.server_saved())
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                     s.ui.close_channel_menu();
                     dispatch(s, tx, Message::DefaultChannel((!default).then_some(id)));
                 }),
         );
+    }
     let _ = menu.build(k, layer);
 }

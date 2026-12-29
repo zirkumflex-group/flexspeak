@@ -219,6 +219,28 @@ fn stream_volume_goes_to_300_percent_and_is_remembered_per_streamer() {
     assert!(later.stream_volumes.is_empty());
 }
 
+#[test]
+fn a_stream_turned_down_to_nothing_is_kept_as_muted_at_the_volume_before() {
+    let (mut app, _commands) = session_fixture();
+    app.stream_volumes.insert("uid-2".into(), 30);
+    let id = app.active.unwrap();
+    let _ = app.update(Message::Backend(id, watch_event(2, 900)));
+    for percent in [20, 10, 0] {
+        let _ = app.update(Message::StreamVolume("stream-2".into(), percent));
+    }
+    assert_eq!(app.stream_volumes.get("uid-2"), Some(&30));
+    assert!(app.stream_muted.contains("uid-2"));
+
+    let (mut later, _commands) = session_fixture();
+    later.stream_volumes = app.stream_volumes.clone();
+    later.stream_muted = app.stream_muted.clone();
+    let id = later.active.unwrap();
+    let _ = later.update(Message::Backend(id, watch_event(2, 901)));
+    assert_eq!(later.server().streaming.volume("stream-2"), 0);
+    let _ = later.update(Message::ToggleStreamMute("stream-2".into()));
+    assert_eq!(later.server().streaming.volume("stream-2"), 30);
+}
+
 /// One of a streamer's streams, in its own slot, with or without sound.
 fn stream_event(id: &str, publisher: u16, slot: usize, has_audio: bool) -> client::Event {
     client::Event::Streaming(streaming::Event::State {

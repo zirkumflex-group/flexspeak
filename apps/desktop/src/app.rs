@@ -26,6 +26,7 @@ mod sidebar;
 #[cfg(test)]
 pub(crate) mod tests;
 mod trace;
+mod unsent;
 mod update;
 mod upkeep;
 mod watching;
@@ -56,7 +57,7 @@ pub use people::{
     AWAY_LENGTH, GroupEditDraft, GroupMark, ModerationDraft, Person, PokeDraft, listed,
 };
 pub use preferences::{SettingsPage, Tab};
-pub use resharing::{Reshare, ShareEnd, Shareable};
+pub use resharing::{LiveAgain, Reshare, ShareEnd, Shareable};
 pub use saved_servers::ServerEditor;
 pub use session::{BACK_SOON, Outage, ServerSession};
 pub use sharing::{NO_SYSTEM_AUDIO_DEVICE, screen_allowed};
@@ -88,6 +89,8 @@ pub struct App {
     pub whisper_import: Option<whisper_app::Import>,
     /// TeamSpeak's lists are being read, for the import.
     pub whisper_reading: bool,
+    /// What the last import brought over.
+    pub whisper_note: Option<String>,
     pub whispering: Option<whisper_app::Whispering>,
     pub last_whisper: Option<whisper_app::Whisperer>,
     /// The shortcut being recorded, if Change was pressed.
@@ -156,10 +159,14 @@ pub struct App {
     pub contacts_reading: bool,
     /// How the last import went, or why it didn't work.
     pub contacts_note: Option<Result<String, String>>,
+    /// Whose mark goes, by identity, if the button beside them is pressed again.
+    pub contacts_removing: Option<(String, crate::armed::Armed)>,
     pub sound_cues: bool,
     pub sounds: sounds::Settings,
     pub share_defaults: streaming::publishing::ShareDefaults,
     /// The output picked last to take a share's sound from, where it isn't the system's default.
+    /// Whether shares started with one press are private, once you picked it in the share dialog.
+    pub share_private: Option<bool>,
     pub share_output: Option<audio::DeviceChoice>,
     /// Settings > Streaming, applied when a share starts.
     pub stream_options: settings::Streaming,
@@ -195,6 +202,12 @@ pub struct App {
     /// Servers, by address, that a notification says you aren't on, until they are back or you
     /// have looked.
     pub losses_told: BTreeSet<String>,
+    /// What was in the message box of a server whose connection ended by itself, by its address,
+    /// for when it is made again.
+    pub unsent: HashMap<String, unsent::Unsent>,
+    /// What became of files sent on a server, or downloaded, while their rows were out of sight
+    /// and the window wasn't in front.
+    pub file_troubles: Vec<chat_transfers::Trouble>,
     /// Messages for you since the window was last in front.
     pub missed: Vec<Missed>,
     /// A notification says who wrote to you while the window is out of sight.
@@ -267,8 +280,9 @@ pub struct App {
     /// again".
     pub close_prompt: bool,
     pub close_remember: bool,
-    /// Disconnect asked first, because you were sharing live.
-    /// The server to leave once you say yes, since you share there.
+    /// What that asks about is an update's restart.
+    pub close_restarts: bool,
+    /// The server to leave once you say yes, since files are still being sent there.
     pub disconnect_prompt: Option<hub::SessionId>,
     /// The window has the system's focus; false while another app is in front or it is minimized.
     pub window_focused: bool,
@@ -373,6 +387,8 @@ pub struct App {
     pub resume_started: bool,
     /// The channel, with its password, the next connection asks to arrive in.
     pub arrive_in: Option<(u64, String)>,
+    /// Asked for during the microphone test, which is ending for them: one for each server.
+    pub after_test: Vec<connecting::AfterTest>,
     /// The next connection wasn't asked for by hand: at sign-in, or after an update's restart.
     /// Nobody may be there to press Connect again, so it keeps trying like a dropped one.
     pub unattended: bool,
@@ -525,6 +541,7 @@ impl App {
             whisper_editor: None,
             whisper_import: None,
             whisper_reading: false,
+            whisper_note: None,
             whispering: None,
             last_whisper: None,
             key_capture: None,
@@ -563,9 +580,11 @@ impl App {
             contacts_import: None,
             contacts_reading: false,
             contacts_note: None,
+            contacts_removing: None,
             sound_cues: true,
             sounds: sounds::Settings::default(),
             share_defaults: Default::default(),
+            share_private: None,
             share_output: None,
             stream_options: settings::Streaming::default(),
             stream_view: settings::StreamView::default(),
@@ -587,6 +606,8 @@ impl App {
             last_toast: None,
             notice_links: notify::Links::default(),
             losses_told: BTreeSet::new(),
+            unsent: HashMap::new(),
+            file_troubles: Vec::new(),
             missed: Vec::new(),
             message_notices: true,
             mic_start: settings::MicStart::default(),
@@ -639,6 +660,7 @@ impl App {
             installing: false,
             close_prompt: false,
             close_remember: false,
+            close_restarts: false,
             disconnect_prompt: None,
             switches: 0,
             dropped_at: None,
@@ -705,6 +727,7 @@ impl App {
             resume: None,
             resume_started: false,
             arrive_in: None,
+            after_test: Vec::new(),
             unattended: false,
             auto_connect_checked: false,
             sessions: Vec::new(),

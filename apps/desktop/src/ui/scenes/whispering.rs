@@ -101,6 +101,13 @@ pub fn settings_whisper_taken(s: &mut App) {
     s.taken_shortcuts = vec![crate::shortcuts::Binding::Whisper(list)];
 }
 
+/// The editor of that list: the shortcut can still be made one to press once.
+pub fn settings_whisper_edit_taken(s: &mut App) {
+    connected_altis(s);
+    whisper_page(s, [crate::whisper_app::Msg::Edit(1)]);
+    s.taken_shortcuts = vec![crate::shortcuts::Binding::Whisper(WhisperKey::List(1))];
+}
+
 pub fn settings_whisper_taken_light(s: &mut App) {
     settings_whisper_taken(s);
     s.appearance.scheme = settings::ColorScheme::Light;
@@ -391,6 +398,20 @@ pub fn settings_whisper_import_many(s: &mut App) {
 pub fn settings_whisper_import_empty(s: &mut App) {
     settings_at(s, SettingsPage::Whisper);
     s.whisper_import = Some(crate::whisper_app::Import::default());
+}
+
+/// TeamSpeak was there, but its settings couldn't be read.
+pub fn settings_whisper_import_unread(s: &mut App) {
+    settings_at(s, SettingsPage::Whisper);
+    let unread = vec![crate::ts6_import::Program::Three];
+    let found = crate::whisper_app::Msg::ImportFound(Vec::new(), unread);
+    let _ = s.update(crate::Message::Whisper(found));
+}
+
+/// The page right after an import.
+pub fn settings_whisper_imported(s: &mut App) {
+    settings_whisper(s);
+    s.whisper_note = Some("2 whisper lists added, 1 replaced.".into());
 }
 
 /// Holding the exported list's key: both its channels hear you.

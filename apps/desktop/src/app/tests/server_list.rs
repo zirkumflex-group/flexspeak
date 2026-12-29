@@ -95,6 +95,9 @@ fn an_identity_is_imported_and_chosen_for_one_server_and_stays_with_it() {
     let _ = app.update(Message::RemoveIdentity(friends.1.clone()));
     assert_eq!(app.identities.kept.len(), 2, "the first press only asks");
     let _ = app.update(Message::RemoveIdentity(friends.1.clone()));
+    assert_eq!(app.identities.kept.len(), 2, "nor is a double-click");
+    app.identities.removing = Some((friends.1.clone(), crate::armed::Armed::asked()));
+    let _ = app.update(Message::RemoveIdentity(friends.1.clone()));
     assert_eq!(app.identities.kept.len(), 1);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -305,7 +308,10 @@ fn servers_are_added_edited_and_removed_and_save_at_once() {
     let _ = app.update(Message::EditServer(0));
     let _ = app.update(Message::RemoveServer);
     assert_eq!(app.servers.len(), 2, "the first press only asks");
-    assert!(app.server_editor.as_ref().unwrap().remove_armed);
+    assert!(app.server_editor.as_ref().unwrap().remove_armed.on());
+    let _ = app.update(Message::RemoveServer);
+    assert_eq!(app.servers.len(), 2, "nor does a double-click answer");
+    app.server_editor.as_mut().unwrap().remove_armed = crate::armed::Armed::asked();
     let _ = app.update(Message::RemoveServer);
     assert_eq!(app.servers.len(), 1);
     assert_eq!(app.servers[0].address, "two.example:9988");

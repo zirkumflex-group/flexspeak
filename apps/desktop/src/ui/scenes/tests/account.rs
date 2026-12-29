@@ -1,5 +1,6 @@
 //! Signing in, the account's page, linked identities, and settings that follow the account.
 
+use super::chat_panel::element;
 use super::*;
 
 #[test]
@@ -62,8 +63,14 @@ fn the_card_about_usage_data_offers_ok_and_the_settings() {
     settle(&mut rt);
     click(&mut rt, "notice-data-settings");
     settle(&mut rt);
+    // It opens at them.
+    let (page, _) = rt.presented("settings-body-Profile").unwrap();
     for switch in ["recap-count", "problem-reports"] {
-        scroll_into_view(&mut rt, "settings-body-Profile", switch);
+        let (at, _) = rt.presented(switch).unwrap();
+        assert!(
+            at[1] >= page[1] && at[1] + at[3] <= page[1] + page[3],
+            "{switch}"
+        );
         click(&mut rt, switch);
         settle(&mut rt);
     }
@@ -92,6 +99,66 @@ fn a_passkey_step_has_a_way_back_and_a_deletion_under_way_has_none() {
     click(&mut rt, "account-delete-prompt-cancel");
     settle(&mut rt);
     assert!(rt.state.ui.account_delete);
+    assert!(element(&rt, "close").disabled);
+}
+
+/// The server ended the session: a card says so and leads to the sign-in, ready to type in.
+#[test]
+fn a_session_the_server_ended_is_told_and_leads_to_signing_in() {
+    let mut rt = runtime(account_signed_in, (1180.0, 790.0));
+    deliver(&mut rt, crate::Message::CloseSettings);
+    deliver(&mut rt, crate::Message::ShowTab(crate::Tab::Home));
+    settle(&mut rt);
+    let title = "Signed out of your Flexspeak account";
+    let over = crate::backend_api::Problem {
+        error: crate::backend_api::problem::SIGNED_OUT.into(),
+        message: "You're signed out. Sign in again.".into(),
+        tries_left: None,
+    };
+    let answer = crate::monster::Answer::Me(Err(over));
+    deliver(&mut rt, crate::Message::MonsterAnswer(answer));
+    settle(&mut rt);
+    assert!(rt.state.monster.session.is_none() && says(&rt, title));
+    // The collection's place says it itself.
+    deliver(&mut rt, crate::Message::ShowTab(crate::Tab::Monster));
+    settle(&mut rt);
+    assert!(!says(&rt, title));
+    deliver(&mut rt, crate::Message::ShowTab(crate::Tab::Home));
+    settle(&mut rt);
+    rt.state.ui.monster_email.replace_text("");
+    let id = rt.state.alerts.current().unwrap().id;
+    click(&mut rt, &format!("notice-action-{id}"));
+    settle(&mut rt);
+    assert_eq!(rt.state.settings_page, Some(SettingsPage::Profile));
+    assert!(!says(&rt, title));
+    typed(&mut rt, "sam@example.com");
+    assert_eq!(rt.state.ui.monster_email.text, "sam@example.com");
+
+    // Signing out yourself is no news.
+    let mut rt = runtime(account_signed_in, (1180.0, 790.0));
+    let sign_out = crate::monster::Action::SignOut;
+    deliver(&mut rt, crate::Message::Monster(sign_out));
+    deliver(&mut rt, crate::Message::CloseSettings);
+    deliver(&mut rt, crate::Message::ShowTab(crate::Tab::Home));
+    settle(&mut rt);
+    assert!(rt.state.monster.session.is_none() && !says(&rt, title));
+}
+
+/// With a code that is used up, the button that helps is the bright one, and the old code can't
+/// be sent again.
+#[test]
+fn a_code_that_has_run_out_leaves_only_a_new_one() {
+    let mut rt = runtime(account_sign_in_code_expired, (1100.0, 720.0));
+    settle(&mut rt);
+    assert!(element(&rt, "monster-check-code").disabled);
+    click(&mut rt, "monster-send-again");
+    settle(&mut rt);
+    assert_eq!(rt.state.ui.monster_login_code.text, "");
+    let sent = &rt.state.monster.sent;
+    assert_eq!(
+        sent[..],
+        [crate::monster::Effect::LoginStart(SCENE_EMAIL.into())]
+    );
 }
 
 #[test]
@@ -136,7 +203,8 @@ fn only_an_unused_identity_is_removed_and_on_the_second_press() {
     click(&mut rt, &remove("a"));
     assert_eq!(rt.state.identities.removing, None);
     click(&mut rt, &remove("b"));
-    assert_eq!(rt.state.identities.removing, Some("b".repeat(40)));
+    let asked = rt.state.identities.removing.as_ref();
+    assert_eq!(asked.map(|(id, _)| id.clone()), Some("b".repeat(40)));
 }
 
 #[test]
@@ -420,18 +488,22 @@ fn setup_asks_which_settings_to_keep_on_the_account_step() {
 
 #[test]
 fn your_channel_hearing_of_new_cards_is_a_switch_for_accounts() {
-    let mut rt = runtime(monster_caffeine_options, (1100.0, 1500.0));
+    let mut rt = runtime(settings_extras_new, (1100.0, 1500.0));
     settle(&mut rt);
-    assert!(rt.find("monster-announce-cards").is_none(), "no account");
+    assert!(rt.find("extras-announce").is_none(), "no account");
+    // Not among the caffeine options, where nobody looks for it.
     let mut rt = runtime(monster_caffeine_options_signed_in, (1100.0, 1500.0));
+    settle(&mut rt);
+    assert!(!says(&rt, "Tell my channel"));
+    let mut rt = runtime(settings_extras, (1100.0, 1500.0));
     let root = temp_settings(&mut rt, "announce-switch");
     settle(&mut rt);
     assert!(says(&rt, "Works once you link an identity"));
-    click(&mut rt, "monster-announce-cards");
+    click(&mut rt, "extras-announce");
     settle(&mut rt);
     assert!(!rt.state.announce_cards);
     assert!(!rt.state.saved.as_ref().unwrap().announce_cards);
-    click(&mut rt, "monster-announce-cards");
+    click(&mut rt, "extras-announce");
     settle(&mut rt);
     assert!(rt.state.announce_cards);
     let _ = std::fs::remove_dir_all(root);
@@ -503,8 +575,16 @@ fn a_sign_in_step_has_the_cursor_in_its_field() {
     let _ = rt.state.update(crate::Message::CloseSettings);
     rt.invalidate();
     settle(&mut rt);
+    // Opened like any other page, it leaves the cursor in the search.
     let account = crate::SettingsPage::Profile;
     let _ = rt.state.update(crate::Message::OpenSettings(account));
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(!rt.state.ui.monster_email.focused);
+    let _ = rt.state.update(crate::Message::CloseSettings);
+    rt.invalidate();
+    settle(&mut rt);
+    let _ = rt.state.update(crate::Message::OpenSignIn);
     rt.invalidate();
     settle(&mut rt);
     typed(&mut rt, "sam@example.com");

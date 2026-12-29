@@ -136,7 +136,7 @@ fn saved_devices_are_found_by_name_under_a_new_id_and_kept_while_unplugged() {
     assert_eq!(app.input.as_ref().unwrap().name, "Microphone B");
     assert_eq!(
         app.output.as_ref().unwrap().name,
-        "Your saved playback device",
+        "Your saved headphones or speakers",
         "unplugged and unnamed, it stays chosen"
     );
     let stored = settings::load(&path).unwrap().unwrap();

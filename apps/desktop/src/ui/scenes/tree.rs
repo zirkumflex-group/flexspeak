@@ -370,6 +370,34 @@ pub fn channel_menu_full(s: &mut App) {
     channel.join_access = client::JoinAccess::Full;
 }
 
+/// The menu on a channel you may not join, which says so, on a server that isn't saved.
+pub fn channel_menu_denied(s: &mut App) {
+    channel_menu(s);
+    raid_night(s).join_access = client::JoinAccess::Denied;
+    let address = s.server().address.trim().to_owned();
+    s.servers.retain(|server| server.address.trim() != address);
+}
+
+/// You were put in a channel with one of TeamSpeak's old codecs, which carries no voice for you.
+pub fn channel_codec(s: &mut App) {
+    channel_tree(s);
+    let session = s.server_mut();
+    (session.muted, session.deafened) = (false, false);
+    session.state.silenced = true;
+    session.server_controls = Some(crate::command_flow::AudioState {
+        muted: false,
+        deafened: false,
+    });
+    let id = s.active.expect("a server");
+    let _ = s.update(crate::Message::Backend(
+        id,
+        client::Event::Warning {
+            source: crate::alerts::Source::Codec,
+            detail: client::NO_CODEC.into(),
+        },
+    ));
+}
+
 /// About Channel, with what its owner wrote for TeamSpeak: a banner, a heading, a line, a list
 /// and a link.
 pub fn channel_about(s: &mut App) {

@@ -67,6 +67,18 @@ pub(super) fn hide_preview_button(t: &Theme, key: u64) -> El {
     )
 }
 
+/// Stops watching one stream.
+pub(super) fn stop_button(t: &Theme, id: String) -> El {
+    icon_button(
+        t,
+        "stop-watching",
+        &icons::X,
+        "Stop watching",
+        Variant::Leave,
+        Some(Message::StopWatching(Some(id))),
+    )
+}
+
 /// Whether a stream has sound. A share can turn its sound on after it was announced without;
 /// sound arriving counts.
 pub(super) fn has_sound(watch: &Watching) -> bool {
@@ -118,14 +130,17 @@ fn turn_volume(s: &mut App, tx: &mut Tx, id: &str, step: f32) {
 }
 
 /// The stream a key turns: the one under the pointer, else the large one. Outside full screen
-/// only while the pointer is over the streams, so the keys stay free for what else has them.
+/// only while the pointer or the keyboard is on the streams, so the keys stay free for what else
+/// has them.
 pub(super) fn heard(s: &App) -> Option<String> {
-    if !fullscreen_allowed(s) || !(fullscreen(s) || s.ui.streams_hover) {
+    let here = fullscreen(s) || s.ui.streams_hover || s.ui.stream_focus.is_some();
+    if !fullscreen_allowed(s) || !here {
         return None;
     }
     let streaming = &s.server().streaming;
     s.ui.stream_hover
         .as_deref()
+        .or(s.ui.stream_focus.as_deref())
         .and_then(|id| streaming.watching(id))
         .or_else(|| streaming.stage())
         .filter(|watch| has_sound(watch) && watch.own.is_none())
@@ -481,14 +496,7 @@ pub(super) fn controls(
         .children(hides.then(|| hide_button(t, &watch.stream, has_sound(watch))))
         .child(match watch.own {
             Some(key) => hide_preview_button(t, key),
-            None => icon_button(
-                t,
-                "stop-watching",
-                &icons::X,
-                "Stop watching",
-                Variant::Leave,
-                Some(Message::StopWatching(Some(id))),
-            ),
+            None => stop_button(t, id),
         });
     bar.child(ways)
 }

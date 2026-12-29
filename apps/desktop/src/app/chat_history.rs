@@ -3,9 +3,11 @@
 use std::time::Instant;
 
 use crate::alerts::Source;
-use crate::{App, ServerSession, Task, chat, chat_share, chat_store, client, hub, monster, ui};
 #[cfg(not(test))]
-use crate::{Message, backend_api};
+use crate::backend_api;
+use crate::{
+    App, Message, ServerSession, Task, chat, chat_share, chat_store, client, hub, monster, ui,
+};
 
 impl App {
     /// Runs `work` on the history file while history is kept. A failure is reported once and the
@@ -82,6 +84,45 @@ impl App {
         }
         self.ui.chat_toast = None;
         true
+    }
+
+    /// Reads all that is kept of the server on screen, once, on a thread of its own: connecting
+    /// brings back only the latest lines, and the search looks through the older ones too.
+    pub(super) fn chat_read_older(&mut self) -> Task {
+        if ui::tooling()
+            || self.loopback
+            || self.chat_store_failed
+            || !self.chat_options.history
+            || !self.server_mut().chat.wants_older()
+        {
+            return Task::none();
+        }
+        let file = (self.settings_path.as_deref())
+            .and_then(std::path::Path::parent)
+            .map(|folder| folder.join(chat_store::FILE));
+        let server = Self::history_key(self.server());
+        let id = self.server().id;
+        Task::Perform(Box::new(move || {
+            // Nothing was ever kept, then.
+            let Some(file) = file.filter(|file| file.exists()) else {
+                return Message::ChatOlder(id, Some(Vec::new()));
+            };
+            let lines = chat_store::all(&file, &server);
+            if let Err(error) = &lines {
+                tracing::warn!(
+                    target: "flexspeak::chat",
+                    "The older chat history couldn't be read: {error:#}"
+                );
+            }
+            Message::ChatOlder(id, lines.ok())
+        }))
+    }
+
+    /// The older lines are here, or couldn't be read.
+    pub(super) fn chat_older(&mut self, id: hub::SessionId, lines: Option<Vec<chat::Stored>>) {
+        if let Some(session) = self.session_mut(id) {
+            session.chat.bring_older(lines);
+        }
     }
 
     /// What a server's history is filed under: the server's own identity, so one reached by

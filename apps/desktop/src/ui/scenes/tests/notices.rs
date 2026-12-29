@@ -6,8 +6,8 @@ use super::*;
 fn the_update_notices_buttons_stay_put_while_whats_new_opens_and_folds() {
     // In Settings the notice stands on the window's foot instead of hanging from its top.
     fn in_settings(s: &mut App) {
-        update_settings(s);
-        s.updater.dismissed = false;
+        settings_at(s, SettingsPage::Chat);
+        with_update(s, Phase::Ready);
     }
     for (scene, button) in [
         (update_available as fn(&mut App), "download-update"),
@@ -38,6 +38,40 @@ fn the_update_notices_buttons_stay_put_while_whats_new_opens_and_folds() {
         assert!(rt.find("update-notes-pane").is_none());
         assert_eq!(rect(&rt, "update-notice"), card);
     }
+}
+
+/// General has the update with its buttons, and a card would say it twice.
+#[test]
+fn the_update_card_stays_away_from_the_page_that_says_the_same() {
+    let mut rt = runtime(update_settings, (900.0, 790.0));
+    settle(&mut rt);
+    assert!(rt.find("update-notice").is_none() && rt.find("settings-restart").is_some());
+    deliver(&mut rt, crate::Message::OpenSettings(SettingsPage::Chat));
+    settle(&mut rt);
+    assert!(rt.find("update-notice").is_some());
+}
+
+/// A save that failed has nothing to be done about it on General, but a damaged file has.
+#[test]
+fn the_card_about_a_failed_save_leads_to_general_only_with_a_damaged_file() {
+    for damaged in [false, true] {
+        let mut rt = runtime(connected, (900.0, 790.0));
+        rt.state.settings_damaged = damaged.then(|| "It is broken.".into());
+        rt.state.alerts.raise(Source::SettingsSave, "Not saved.");
+        let id = rt.state.alerts.current().unwrap().id;
+        rt.invalidate();
+        settle(&mut rt);
+        let offered = rt.find(&format!("notice-action-{id}")).is_some();
+        assert_eq!(offered, damaged);
+    }
+    // Usage data that couldn't be deleted is no setting, and General has nothing on it.
+    let mut rt = runtime(connected, (900.0, 790.0));
+    rt.state.usage_data_not_deleted();
+    let id = rt.state.alerts.current().unwrap().id;
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(says(&rt, "Usage data not deleted"));
+    assert!(rt.find(&format!("notice-action-{id}")).is_none());
 }
 
 #[test]
@@ -75,8 +109,8 @@ fn a_running_update_download_can_be_stopped() {
 #[test]
 fn notices_over_settings_take_presses_and_leave_settings_open() {
     fn scene(s: &mut App) {
-        update_settings(s);
-        s.updater.dismissed = false;
+        settings_at(s, SettingsPage::Chat);
+        with_update(s, Phase::Ready);
     }
     let key = "dismiss-update";
     for size in [(900.0, 790.0), (1600.0, 1000.0)] {
@@ -125,6 +159,15 @@ fn the_low_caffeine_notice_closes_or_goes_on_to_add_a_can() {
     settle(&mut rt);
     click(&mut rt, "notice-caffeine-add");
     assert!(rt.find("notice-caffeine").is_none());
+    assert_eq!(rt.state.tab, crate::Tab::Monster);
+
+    // Also from over Settings, which would hide the page.
+    let mut rt = runtime(caffeine_low, (900.0, 790.0));
+    let settings = crate::Message::OpenSettings(SettingsPage::Audio);
+    deliver(&mut rt, settings);
+    settle(&mut rt);
+    click(&mut rt, "notice-caffeine-add");
+    assert_eq!(rt.state.settings_page, None);
     assert_eq!(rt.state.tab, crate::Tab::Monster);
 }
 

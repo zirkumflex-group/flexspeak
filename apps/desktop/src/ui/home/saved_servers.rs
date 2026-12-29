@@ -42,8 +42,8 @@ fn connect_as(t: &Theme, nickname: &str) -> El {
         .child(icon(&icons::PENCIL, 12.0).color(t.faint).a11y_hidden())
 }
 
-/// The saved servers, each with its own Connect. Only a microphone test holds them back. The card
-/// is as tall as they are; where the window hasn't the room for all of them, the list scrolls.
+/// The saved servers, each with its own Connect, which ends a microphone test first. The card is
+/// as tall as they are; where the window hasn't the room for all of them, the list scrolls.
 pub(super) fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
     let busy = s.loopback && !s.idle();
     let mut content = col().w_full().shrink().min_h(0.0).gap(14.0);
@@ -68,7 +68,7 @@ pub(super) fn saved_servers(s: &App, t: &Theme, k: &Kit) -> El {
                 // Inset by the rows' own padding, so it ends where the Connect buttons do.
                 list = list.child(el().h(1.0).w_full().px(8.0).child(divider(t)));
             }
-            list = list.child(server_row(s, t, index, server, session, busy, ready));
+            list = list.child(server_row(s, t, index, server, session, ready));
         }
         content = content.child(
             k.scroll_bar(
@@ -163,7 +163,6 @@ fn server_row(
     index: usize,
     server: &crate::settings::Server,
     session: Option<&crate::ServerSession>,
-    busy: bool,
     ready: bool,
 ) -> El {
     let mine = session.is_some();
@@ -175,7 +174,7 @@ fn server_row(
     );
     // The card's heading says who you connect as; a server where you are someone else says so.
     let nickname = server.own_nickname().map(|name| format!("as {name}"));
-    let identity = settings::identity_fact(s, server).filter(|_| !server.identity.is_empty());
+    let identity = settings::identity_fact(s, server);
     let you: Vec<_> = nickname.into_iter().chain(identity).collect();
     if let Some(session) = session.filter(|session| !session.stopping) {
         names = names.child(attempt_line(session, t).key(format!("server-status-{index}")));
@@ -199,13 +198,10 @@ fn server_row(
             (!session.stopping).then_some(Message::StopServer(session.id)),
         )
     } else {
-        (
-            "Connect",
-            (!busy && ready).then_some(Message::Connect(index)),
-        )
+        ("Connect", ready.then_some(Message::Connect(index)))
     };
     // The first server is the window's default button, so Return connects to it.
-    let default = index == 0 && !busy && !mine;
+    let default = index == 0 && !mine;
     let mut connect = button(
         t,
         &format!("connect-{index}"),
@@ -222,9 +218,7 @@ fn server_row(
         },
         action,
     );
-    if busy && !mine {
-        connect = connect.help("Stop the microphone test first");
-    }
+
     if default {
         connect = connect.default_button();
     }

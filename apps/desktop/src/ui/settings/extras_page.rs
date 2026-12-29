@@ -5,7 +5,7 @@ use rune::{El, Icon, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use super::super::theme::{Theme, radius, size, ty};
-use super::super::widgets::{Variant, button, faint, group_note};
+use super::super::widgets::{Variant, button, error_text, faint, group_note};
 use super::super::{icons, rail};
 use super::{Row, Section, item, servers_page, switch_to};
 use crate::extras::Extra;
@@ -126,12 +126,48 @@ fn sharing(s: &App, t: &Theme, k: &Kit) -> Option<Row> {
     let shared = !s.monster.hidden;
     let flip = Message::MonsterHidden(shared);
     let flip = switch_to("extras-share", name, shared, true, k, flip);
+    let share = line(
+        t,
+        mark(t, &icons::EYE),
+        name,
+        Some(detail.to_owned()),
+        None,
+        flip,
+    );
+    // The switch goes back when the server didn't take it, and this is why.
+    let problem = s.monster.hiding_problem.as_ref().map(|problem| {
+        let problem = error_text(t, problem.clone()).key("extras-share-problem");
+        el().w_full().px(size::CARD_PAD).pb(10.0).child(problem)
+    });
     Some(item(
         name,
         "share hide me show visible private others leaderboard board caffeine beside name privacy",
+        col().w_full().child(share).children(problem),
+    ))
+}
+
+/// Whether the cards you open are told in your channel, which only happens with an identity
+/// linked.
+fn tell_channel(s: &App, t: &Theme, k: &Kit) -> Option<Row> {
+    if s.monster.session.is_none() || !s.monster_on() {
+        return None;
+    }
+    let name = "Tell my channel about new cards";
+    let linked = (s.monster.me.as_ref()).is_some_and(|me| !me.identities.is_empty());
+    let detail = if linked {
+        "Writes each card you open in your channel's chat."
+    } else {
+        "Works once you link an identity under Profile."
+    };
+    let on = s.announce_cards;
+    let flip = Message::AnnounceCards(!on);
+    let flip = switch_to("extras-announce", name, on, true, k, flip);
+    Some(item(
+        name,
+        "announce tell channel chat message new card cards opened monster",
         line(
             t,
-            mark(t, &icons::EYE),
+            mark(t, &icons::MESSAGE),
             name,
             Some(detail.to_owned()),
             None,
@@ -204,13 +240,14 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
         "Extras",
         "optional features parts turn off hide disable enable",
         vec![
-            extra(Extra::Whisper, &icons::WHISPER),
+            extra(Extra::Whisper, &icons::EAR),
             extra(Extra::Friends, &icons::USERS),
         ],
     )
     .untitled();
     let mut tracked = vec![extra(Extra::Monster, &icons::CAN)];
     tracked.extend(sharing(s, t, k));
+    tracked.extend(tell_channel(s, t, k));
     let mut sections = vec![
         voice,
         large_chat(s, t, k),

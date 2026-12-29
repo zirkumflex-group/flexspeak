@@ -9,19 +9,20 @@ use super::super::widgets::{Variant, button, lit_dot, pulse};
 use super::super::{chat, icons};
 use super::arrange::Place;
 use super::controls::{
-    BAR_GAP, TILE_PAD, controls, has_sound, hide_preview_button, mute_button, own_share,
+    BAR_GAP, TILE_PAD, bar_lines, controls, has_sound, hide_preview_button, mute_button, own_share,
+    stop_button,
 };
 use super::details::{TOOLS_CLEARANCE, stats, trouble};
 use super::live_bar::share_title;
 use super::moving::{double_click_fullscreen, movable, moves};
 use super::names::{in_one_line, names, publisher_name, tucked, watch_blocked};
 use super::overlays::{
-    bar_transition, bar_up, frosted, fullscreen, hides_pointer, holds_overlays, lone_bar_up,
-    overlays,
+    bar_transition, bar_up, follows_keyboard, frosted, fullscreen, hides_pointer, holds_overlays,
+    lone_bar_up, overlays,
 };
 use super::stage::{
-    FOLD_ACROSS, FOLD_ALONG, Part, STAGE_PAD, also_live, fold_handle, hide_button, tucked_away,
-    under_chat, watch_help,
+    FOLD_ACROSS, FOLD_ALONG, Part, STAGE_PAD, also_live, chat_over_corner, fold_handle,
+    hide_button, tucked_away, under_chat, watch_help,
 };
 use super::tools::right_click;
 use super::{backdrop, supported};
@@ -81,13 +82,29 @@ pub(super) fn tile(
                 ],
             )
             // A small tile's bar shows it connecting, with a pulsing dot of its own.
-            .children((mode != Mode::Thumbnail).then(|| {
-                col().gap(10.0).center().child(pulse(t.accent)).child(
-                    text(watch.label())
-                        .font(ty::SMALL)
-                        .color(Color::WHITE.alpha(0.7)),
+            .children(if mode != Mode::Thumbnail {
+                Some(
+                    col().gap(10.0).center().child(pulse(t.accent)).child(
+                        text(watch.label())
+                            .font(ty::SMALL)
+                            .color(Color::WHITE.alpha(0.7)),
+                    ),
                 )
-            })),
+            } else if watch.own.is_none() {
+                // In what its bar leaves of the box.
+                Some(
+                    text(watch.label())
+                        .key("waiting")
+                        .font(ty::SMALL)
+                        .color(Color::WHITE.alpha(0.7))
+                        .max_w_full()
+                        .truncate_fade()
+                        .mx(8.0)
+                        .mb(SMALL_BAR),
+                )
+            } else {
+                None
+            }),
         None => video.pr(beside_chat(Part::Words)).child(
             col().gap(10.0).center().child(pulse(t.accent)).child(
                 text(watch.label())
@@ -108,22 +125,23 @@ pub(super) fn tile(
         video = video.child(stats(s, watch).absolute(10.0, 10.0));
     }
     if let Some(problem) = s.stream_problem(watch) {
+        let pad = if mode == Mode::Thumbnail { 6.0 } else { 10.0 };
         video = video.child(
             row()
                 .key("trouble-corner")
                 .absolute(0.0, 0.0)
                 .w_full()
-                .padding(if mode == Mode::Thumbnail { 6.0 } else { 10.0 })
+                .padding(pad)
                 // Below the toolbar that floats over the top right of full screen.
                 .pt(
                     if overlays(s) && fullscreen(s) && matches!(mode, Mode::Grid | Mode::Stage) {
                         TOOLS_CLEARANCE
-                    } else if mode == Mode::Thumbnail {
-                        6.0
                     } else {
-                        10.0
+                        pad
                     },
                 )
+                // Clear of an open chat that reaches this high.
+                .pr(pad + chat_over_corner(place, pad + TROUBLE_HEIGHT, chat))
                 .child(el().grow(1.0))
                 .child(trouble(t, problem, mode == Mode::Thumbnail)),
         );
@@ -200,12 +218,15 @@ pub(super) fn tile(
                 )
                 .transition(bar_transition())
         });
-        let frame = pane_frame(s, t, &id, video).children(overlay);
+        let frame = focusable(s, t, pane_frame(s, t, &id, video), watch).children(overlay);
         return right_click(frame, StreamMenu::Stream(id));
     }
     let mut frame = tile_frame(t, &id, video);
     if drag.is_some_and(|drag| drag.id == id) {
         frame = frame.opacity(0.45);
+    }
+    if mode != Mode::Thumbnail {
+        frame = focusable(s, t, frame, watch);
     }
     frame = hovered(frame, &id);
     frame = right_click(frame, StreamMenu::Stream(id.clone()));
@@ -242,7 +263,13 @@ pub(super) fn tile(
                         row()
                             .gap(2.0)
                             .child(mute_button(s, t, watch, Variant::Floating))
-                            .child(hide_button(t, &watch.stream, has_sound(watch))),
+                            // Until it has a picture the way out is to stop it: put away, it
+                            // would only go on asking where nobody sees it.
+                            .child(if receiving {
+                                hide_button(t, &watch.stream, has_sound(watch))
+                            } else {
+                                stop_button(t, id.clone())
+                            }),
                     )
             }
         }
@@ -318,6 +345,18 @@ fn tile_frame(t: &Theme, id: &str, video: El) -> El {
         .child(video)
 }
 
+/// Lets Tab reach a stream's box, which brings up its bar for as long as the keyboard is on the
+/// box or in the bar. The pointer has the bar anyway, so a click doesn't.
+fn focusable(s: &App, t: &Theme, frame: El, watch: &Watching) -> El {
+    follows_keyboard(frame, &watch.stream.id)
+        .role("group")
+        .label(in_one_line(bar_lines(s, watch)))
+        .focusable(true)
+        .keyboard_focus_only()
+        // Inside, as the pane's own edge would cut it off.
+        .focus_ring(2.0, -2.0, t.accent.alpha(0.7))
+}
+
 /// Notes the stream the pointer is over, whose bar shows.
 fn hovered(frame: El, id: &str) -> El {
     let id = id.to_owned();
@@ -354,6 +393,12 @@ fn label_row(t: &Theme, name: String, dot: El) -> El {
                 .min_w(0.0),
         )
 }
+
+/// About how tall a small tile's bar is with the space under it.
+const SMALL_BAR: f32 = 36.0;
+
+/// About how tall the sign of a stream's trouble is.
+const TROUBLE_HEIGHT: f32 = 28.0;
 
 /// The least height of a box with room for the circle over an offer's words.
 const OFFER_CIRCLE: f32 = 160.0;

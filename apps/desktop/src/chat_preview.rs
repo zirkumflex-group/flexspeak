@@ -346,6 +346,8 @@ pub enum Shown {
 
 /// A file being saved, or saved.
 pub struct Download {
+    /// Its line, to start over with. None once the file is gone.
+    pub shared: Option<Shared>,
     pub name: String,
     pub path: Option<PathBuf>,
     pub got: u64,
@@ -371,7 +373,7 @@ impl Saving {
 
 /// The picture open full size over the window.
 pub struct Viewer {
-    pub token: String,
+    pub shared: Shared,
     pub name: String,
     pub natural: (u32, u32),
     /// Until the picture is decoded at full size, the thumbnail stands in.
@@ -484,7 +486,10 @@ impl Previews {
         let preview = match fetched {
             Ok(fetched) => self.ready(fetched),
             Err(Failure::Gone) => Preview::Gone,
-            Err(_) => Preview::Failed(Instant::now()),
+            Err(_) => {
+                self.attempts.insert(token.to_owned(), ATTEMPTS);
+                Preview::Failed(Instant::now())
+            }
         };
         self.entries.insert(token.to_owned(), preview);
         self.version += 1;
@@ -539,6 +544,28 @@ impl Previews {
                 kind: shared.kind(),
             });
         }
+        self.next(now)
+    }
+
+    /// Whether a preview broke too often to be loaded again by itself.
+    pub fn given_up(&self, token: &str) -> bool {
+        matches!(self.entries.get(token), Some(Preview::Failed(_)))
+            && self.attempts.get(token).copied().unwrap_or(0) >= ATTEMPTS
+    }
+
+    /// Loads a preview that was given up once more, because you asked. Returns the previews to
+    /// start loading.
+    pub fn again(&mut self, shared: &Shared, now: Instant) -> Vec<Job> {
+        if !self.given_up(&shared.token) {
+            return Vec::new();
+        }
+        self.attempts.remove(&shared.token);
+        self.entries.insert(shared.token.clone(), Preview::Queued);
+        self.waiting.push_back(Job {
+            token: shared.token.clone(),
+            kind: shared.kind(),
+        });
+        self.version += 1;
         self.next(now)
     }
 
@@ -698,6 +725,7 @@ impl Previews {
         self.downloads.push((
             shared.token.clone(),
             Download {
+                shared: Some(shared.clone()),
                 name: shared.name.clone(),
                 path: None,
                 got: 0,
@@ -727,6 +755,7 @@ impl Previews {
             Err(failure) => {
                 download.state = Saving::Failed(failure.text());
                 if failure == Failure::Gone {
+                    download.shared = None;
                     self.entries.insert(token.to_owned(), Preview::Gone);
                 }
                 None
@@ -792,6 +821,9 @@ impl Previews {
                 }
                 Err(failure) => {
                     gone = failure == Failure::Gone;
+                    if gone {
+                        download.shared = None;
+                    }
                     Saving::Failed(failure.text())
                 }
             };
@@ -816,8 +848,8 @@ impl Previews {
 
     /// Opens a picture full size, with its thumbnail until the full one is decoded. False when
     /// it has no picture to show.
-    pub fn open(&mut self, token: &str) -> bool {
-        let Some(Preview::Ready(ready)) = self.entries.get(token) else {
+    pub fn open(&mut self, shared: &Shared) -> bool {
+        let Some(Preview::Ready(ready)) = self.entries.get(&shared.token) else {
             return false;
         };
         let Shown::Image {
@@ -827,7 +859,7 @@ impl Previews {
             return false;
         };
         self.viewer = Some(Viewer {
-            token: token.to_owned(),
+            shared: shared.clone(),
             name: ready.name.clone(),
             natural: *natural,
             pixels: thumbnail.clone(),
@@ -842,7 +874,7 @@ impl Previews {
         let Some(viewer) = &mut self.viewer else {
             return;
         };
-        if viewer.token != token {
+        if viewer.shared.token != token {
             return;
         }
         match picture {

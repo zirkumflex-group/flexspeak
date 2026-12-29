@@ -26,6 +26,8 @@ pub enum Source {
     MicrophoneFallback,
     Worker,
     Join,
+    /// The channel you are in has a codec Flexspeak can't speak, so it has no voice for you.
+    Codec,
     Controls,
     /// The server wouldn't have you under the name you chose.
     Nickname,
@@ -52,13 +54,15 @@ pub enum Source {
     StreamViewer,
     /// Something you shared before an update's restart isn't live again.
     StreamResume,
-    /// Fast capture gave up during a share, which carries on with the standard capture.
-    StreamCapture,
     /// System audio couldn't be turned on for a running share, which carries on without it.
     StreamAudio,
     Poke,
     /// A text message the server didn't take.
     Chat,
+    /// A file sent in the chat that stopped, or whose line couldn't be posted.
+    ChatUpload,
+    /// A file from the chat that couldn't be saved.
+    ChatDownload,
     /// The chat history file couldn't be read or written.
     ChatHistory,
     Move,
@@ -75,6 +79,10 @@ pub enum Source {
     Folder,
     /// Windows' list of what starts at sign-in couldn't be changed.
     Autostart,
+    /// The server ended the session with your account.
+    Account,
+    /// The usage data couldn't be deleted.
+    UsageData,
 }
 
 /// How much a problem matters, which sets its colour.
@@ -96,6 +104,7 @@ impl Source {
             Self::Connection
                 | Self::Dropped
                 | Self::Join
+                | Self::Codec
                 | Self::Controls
                 | Self::Nickname
                 | Self::Away
@@ -103,6 +112,7 @@ impl Source {
                 | Self::Flood
                 | Self::Poke
                 | Self::Chat
+                | Self::ChatUpload
                 | Self::Move
                 | Self::Moderate
                 | Self::Groups
@@ -114,7 +124,6 @@ impl Source {
                 | Self::StreamPublish
                 | Self::StreamViewer
                 | Self::StreamResume
-                | Self::StreamCapture
                 | Self::StreamAudio
         )
     }
@@ -139,6 +148,8 @@ impl Source {
                 | Self::StreamResume
                 | Self::Install
                 | Self::Installed
+                | Self::Account
+                | Self::UsageData
         )
     }
 
@@ -159,7 +170,6 @@ impl Source {
             | Self::Flood
             | Self::StreamEnded
             | Self::StreamViewer
-            | Self::StreamCapture
             | Self::Installed => Severity::Notice,
             _ => Severity::Warning,
         }
@@ -170,11 +180,12 @@ impl Source {
             Self::Connection => "Couldn't connect",
             Self::Dropped => "Disconnected",
             Self::Audio => "No sound",
-            Self::AudioFallback => "Output switched",
+            Self::AudioFallback => "Headphones or speakers switched",
             Self::Microphone => "No microphone",
             Self::MicrophoneFallback => "Microphone switched",
             Self::Worker => "Command not delivered",
             Self::Join => "Couldn't join channel",
+            Self::Codec => "No voice in this channel",
             Self::Controls => "Mute state not synced",
             Self::Nickname => "Nickname not changed",
             Self::Away => "Away not set",
@@ -190,13 +201,14 @@ impl Source {
             Self::StreamEnded => "Stream ended",
             Self::StreamFrame => "Video frame dropped",
             Self::StreamStart => "Couldn't start sharing",
-            Self::StreamPublish => "Screen sharing stopped",
+            Self::StreamPublish => "Your share stopped",
             Self::StreamViewer => "A viewer couldn't connect",
             Self::StreamResume => "Not shared again",
-            Self::StreamCapture => "Sharing with standard capture",
             Self::StreamAudio => "Your PC's sound isn't shared",
             Self::Poke => "Poke not sent",
             Self::Chat => "Message not sent",
+            Self::ChatUpload => "File not sent",
+            Self::ChatDownload => "File not saved",
             Self::ChatHistory => "Chat history not saved",
             Self::Move => "Couldn't move",
             Self::Moderate => "Couldn't kick or ban",
@@ -207,6 +219,8 @@ impl Source {
             Self::Link => "Couldn't open link",
             Self::Folder => "Couldn't open folder",
             Self::Autostart => "Start with Windows not changed",
+            Self::Account => "Signed out of your Flexspeak account",
+            Self::UsageData => "Usage data not deleted",
         }
     }
 }
@@ -300,6 +314,10 @@ impl Alerts {
         let logged = format!("{shown} ({cause})");
         self.insert(key.clone(), None, None, shown, Some(&logged));
         self.elaborate(&key, logged);
+    }
+    /// Like `raise`, for a detail with words somebody typed: the log file gets `logged`.
+    pub fn raise_typed(&mut self, source: Source, shown: &str, logged: &str) {
+        self.insert((Scope::App, source), None, None, shown, Some(logged));
     }
     /// Raises an alert for one server, naming it when `server` is given.
     pub fn raise_in(
@@ -464,6 +482,15 @@ impl Alerts {
         });
     }
 
+    /// The live connection an incident is about, if it is about one.
+    pub fn session_of(&self, incident: u64) -> Option<u64> {
+        let mut incidents = self.incidents.iter();
+        match incidents.find(|(_, found)| found.id == incident)?.0.0 {
+            Scope::Session(id) => Some(id),
+            _ => None,
+        }
+    }
+
     /// The error log, newest first.
     pub fn history(&self) -> impl Iterator<Item = &Logged> {
         self.history.iter().rev()
@@ -513,6 +540,18 @@ impl Alerts {
     #[cfg(test)]
     pub fn current(&self) -> Option<&Incident> {
         self.visible().into_iter().next()
+    }
+    /// Whether a card about this kind of problem is up: on one server, or without one about the
+    /// app.
+    pub fn shows_on(&self, scope: Option<u64>, source: Source) -> bool {
+        let scope = scope.map_or(Scope::App, Scope::Session);
+        (self.incidents.get(&(scope, source))).is_some_and(|incident| !incident.hidden)
+    }
+    /// Closes the row about this kind of problem on one server, which is told elsewhere.
+    pub fn hide_in(&mut self, scope: u64, source: Source) {
+        if let Some(incident) = self.incidents.get_mut(&(Scope::Session(scope), source)) {
+            incident.hidden = true;
+        }
     }
     /// Closes one row. A lasting problem stays quiet until it recovers; a one-off failure is
     /// forgotten once its time is up, so the next one shows.
@@ -704,7 +743,11 @@ mod tests {
         assert_eq!(log[1].reports, 2);
         assert!(log[1].resolved);
         let text = alerts.history_text();
-        assert!(text.contains("Output switched: Speakers stand in (\u{d7}2) [resolved]"));
+        assert!(
+            text.contains(
+                "Headphones or speakers switched: Speakers stand in (\u{d7}2) [resolved]"
+            )
+        );
         // Retrying doesn't count as resolved.
         alerts.raise(Source::Shortcuts, "Taken");
         alerts.begin(Source::Shortcuts);

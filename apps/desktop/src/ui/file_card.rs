@@ -56,7 +56,8 @@ pub(super) fn file_name(t: &Theme, name: &str) -> El {
             .color(t.text)
             .truncate_fade()
             .shrink()
-            .min_w(0.0),
+            .min_w(0.0)
+            .help_when_truncated(name.to_owned()),
     );
     if !extension.is_empty() {
         line = line.child(
@@ -166,6 +167,7 @@ pub fn card(t: &Theme, k: &Kit, previews: &Previews, shared: &Shared) -> El {
                         .color(t.faint)
                         .truncate_fade()
                         .min_w(0.0)
+                        .help_when_truncated(detail.clone())
                         .a11y_hidden(),
                 ),
         )
@@ -175,6 +177,10 @@ pub fn card(t: &Theme, k: &Kit, previews: &Previews, shared: &Shared) -> El {
         Some(Preview::Queued | Preview::Loading) => Some(loading(t, kind)),
         // Not seen yet: its place is kept, so the history doesn't jump when it loads.
         None if shared.previewed() => Some(loading(t, kind)),
+        // It broke too often to be tried again by itself.
+        Some(Preview::Failed(_)) if previews.given_up(&shared.token) => {
+            Some(again(t, shared.clone()))
+        }
         _ => None,
     };
     let seen = shared.clone();
@@ -209,6 +215,32 @@ fn loading(t: &Theme, kind: Kind) -> El {
         .child(el().w_full().h_full().radius(4.0).fill(t.wash(0.04)))
 }
 
+/// In the place of a preview that didn't load: says so, and tries again when it is pressed.
+fn again(t: &Theme, shared: Shared) -> El {
+    row()
+        .key("again")
+        .role("button")
+        .label("The preview didn't load. Try again.")
+        .help("Try again")
+        .w_full()
+        .h(28.0)
+        .px(10.0)
+        .center_y()
+        .radius(4.0)
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.wash(0.06))
+        .press(t.wash(0.10))
+        .focus_ring(2.0, -2.0, t.accent.alpha(0.7))
+        .on_press(send(Message::ChatPreviewAgain(shared)))
+        .child(
+            text("The preview didn't load")
+                .font(ty::CAPTION)
+                .color(t.faint)
+                .a11y_hidden(),
+        )
+}
+
 /// What a loaded preview shows, if anything.
 fn shown(t: &Theme, k: &Kit, previews: &Previews, shared: &Shared, ready: &Ready) -> Option<El> {
     match &ready.body {
@@ -236,8 +268,10 @@ fn shown(t: &Theme, k: &Kit, previews: &Previews, shared: &Shared, ready: &Ready
                         .role("button")
                         .label(label)
                         .help("Show full size")
+                        .focusable(true)
                         .cursor(rune::Cursor::Pointer)
-                        .on_press(send(Message::ChatPreviewOpen(shared.token.clone()))),
+                        .focus_ring(2.0, 2.0, t.accent.alpha(0.7))
+                        .on_press(send(Message::ChatPreviewOpen(shared.clone()))),
                 ),
             )
         }
@@ -308,7 +342,7 @@ fn text_preview(
     if foldable {
         let label = if expanded {
             "Show Less".to_owned()
-        } else if cut {
+        } else if rest {
             "Show More".to_owned()
         } else {
             format!("Show All {total} Lines")
@@ -463,6 +497,17 @@ fn download_row(t: &Theme, token: &str, download: &Download) -> El {
             Some(Message::ChatDownloadReveal(token.to_owned())),
         ));
     }
+    // The link opens anew, and the save dialog with it. None once the file is gone.
+    if let (Saving::Failed(_), Some(shared)) = (&download.state, &download.shared) {
+        actions = actions.child(icon_button(
+            t,
+            "retry",
+            &icons::ROTATE_CW,
+            "Try again",
+            Variant::Ghost,
+            Some(Message::ChatDownload(shared.clone())),
+        ));
+    }
     actions = actions.child(icon_button(
         t,
         "stop",
@@ -512,8 +557,24 @@ pub fn viewer(s: &App, t: &Theme, k: &Kit, reduced: bool) -> Option<El> {
     let window = [s.window_size.0, s.window_size.1];
     let natural = [viewer.natural.0 as f32, viewer.natural.1 as f32];
     let picture = el().key("chat-viewer-picture").pixels(&viewer.pixels);
+    let saving = (s.previews.download_of(&viewer.shared.token))
+        .is_some_and(|download| download.state.busy());
+    // Beside the zoom bar and part of the preview, which takes every press and key while open.
+    let download = row()
+        .padding(2.0)
+        .radius(k.radius.lg)
+        .fill(k.c.layer_01)
+        .child(icon_button(
+            t,
+            "chat-viewer-download",
+            &icons::DOWNLOAD,
+            if saving { "Downloading" } else { "Download" },
+            Variant::Ghost,
+            (!saving).then(|| Message::ChatDownload(viewer.shared.clone())),
+        ));
     let preview = rune_kit::Preview::new(|s: &mut App| &mut s.previews.zoom, natural, picture)
         .icons(&icons::MINUS, &icons::PLUS)
+        .trailing(download)
         .on_close(|s: &mut App, tx: &mut Tx| dispatch(s, tx, Message::ChatPreviewClose))
         .build(&s.previews.zoom, k, window, reduced);
     let mut caption = row()

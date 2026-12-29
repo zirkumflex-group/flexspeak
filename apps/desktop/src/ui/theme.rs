@@ -82,7 +82,7 @@ impl Theme {
 
     /// The ink of somebody's name: a friend's and a blocked person's say which they are, and
     /// anyone else's is `usual`. The same green and red in every theme, never its `good` and
-    /// `poor`: Hackerman's are both green. Light palettes take a darker pair, to read on tints.
+    /// `poor`, which can be any colour. Light palettes take a darker pair, to read on tints.
     pub fn name_ink(&self, standing: Option<Standing>, usual: Color) -> Color {
         match (standing, self.dark) {
             (Some(Standing::Friend), true) => rgb(0x6fdc9a),
@@ -105,6 +105,13 @@ struct Palette {
     faint: u32,
     accent: u32,
     on_accent: u32,
+}
+
+/// How far apart two colours are in what colour they are, whatever their lightness: 0 for two
+/// greys, over 0.15 for nearly every theme's red and green.
+fn hues_apart(a: Color, b: Color) -> f32 {
+    let ([_, a1, b1, _], [_, a2, b2, _]) = (a.to_oklab(), b.to_oklab());
+    (a1 - a2).hypot(b1 - b2)
 }
 
 /// The stream pane's backdrop, from a palette's own neutrals so every theme follows: well below
@@ -333,9 +340,15 @@ impl Theme {
         }
     }
 
-    /// A palette from the More Themes section, over the shared edges and status colours.
+    /// A palette from the More Themes section, over the shared edges and status colours. One whose
+    /// error is no other colour than its success, as Hackerman's two greens, keeps the shared red:
+    /// a muted microphone must not look like somebody talking.
     pub fn extra(colors: &crate::themes::Colors, dark: bool) -> Self {
         let base = Self::new(ThemeName::default(), dark);
+        let good = colors.success.unwrap_or(base.good);
+        let error = colors
+            .error
+            .filter(|error| hues_apart(*error, good) >= 0.09);
         Self {
             canvas: colors.canvas,
             chrome: colors.chrome,
@@ -349,9 +362,9 @@ impl Theme {
             accent: colors.accent,
             on_accent: colors.on_accent,
             hairline: colors.border.unwrap_or(base.hairline),
-            poor: colors.error.unwrap_or(base.poor),
+            poor: error.unwrap_or(base.poor),
             fair: colors.warning.unwrap_or(base.fair),
-            good: colors.success.unwrap_or(base.good),
+            good,
             ..base
         }
     }
@@ -536,5 +549,27 @@ mod tests {
             }
             assert!(seen.iter().all(|pair| *pair == seen[0]));
         }
+    }
+
+    #[test]
+    fn muted_never_looks_like_talking_in_any_theme() {
+        let library = crate::themes::Library::new(&[]);
+        let mut kept = 0;
+        for dark in [true, false] {
+            let shared = Theme::new(ThemeName::default(), dark).poor;
+            for extra in &library.themes {
+                let Some(colors) = extra.colors(dark) else {
+                    continue;
+                };
+                let theme = Theme::extra(colors, dark);
+                let apart = hues_apart(theme.poor, theme.good);
+                assert!(apart >= 0.09, "{}: {apart}", extra.id);
+                kept += usize::from(Some(theme.poor) == colors.error);
+                if extra.id == "omarchy-hackerman" {
+                    assert_eq!(theme.poor, shared);
+                }
+            }
+        }
+        assert!(kept > 20, "a theme's own error colour stays where it can");
     }
 }

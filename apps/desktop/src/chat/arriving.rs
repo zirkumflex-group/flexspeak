@@ -182,7 +182,7 @@ impl Chat {
         });
         self.next += 1;
         self.version += 1;
-        if self.entries.len() > LIMIT {
+        if self.entries.len() > LIMIT + self.extra {
             self.entries.pop_front();
         }
         self.entries.back_mut().expect("just pushed")

@@ -96,7 +96,7 @@ pub struct Identities {
     /// How the last import or removal went, or why it didn't work.
     pub note: Option<Result<String, String>>,
     /// Remove was pressed once for this one; the second press removes it.
-    pub removing: Option<String>,
+    pub removing: Option<(String, crate::armed::Armed)>,
 }
 
 impl Identities {

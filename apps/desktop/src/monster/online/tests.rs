@@ -180,7 +180,8 @@ fn a_code_goes_only_to_an_address_and_then_waits_for_the_answer() {
             email: "sam@example.com".into(),
             wrong: false,
             tries_left: None,
-            resent: false
+            resent: false,
+            spent: false
         })
     );
 }
@@ -211,6 +212,21 @@ fn a_wrong_code_says_how_many_tries_are_left() {
     ));
     assert!(!t.busy);
     assert_eq!(t.session, None);
+
+    // With none left, or run out, only a new one helps.
+    let spent = |t: &Tracker| matches!(t.gate, Some(Gate::Code { spent: true, .. }));
+    assert!(!spent(&t));
+    for (error, tries_left) in [(problem::WRONG_CODE, Some(0)), (problem::EXPIRED, None)] {
+        t.act(Action::CheckCode("123456".into()));
+        t.answer(Answer::LoginFinished(Err(Problem {
+            tries_left,
+            ..problem(error)
+        })));
+        assert!(spent(&t), "{error}");
+        t.act(Action::SendAgain);
+        t.answer(Answer::LoginStarted("sam@example.com".into(), Ok(())));
+        assert!(!spent(&t));
+    }
 }
 
 #[test]
@@ -1328,4 +1344,32 @@ fn a_server_address_must_be_a_web_address() {
     assert!(server_address("collection.example.com").is_err());
     assert!(server_address("https://").is_err());
     assert!(server_address("https://a b").is_err());
+}
+
+/// A failure is over when what failed works: reading the cans, or adding one.
+#[test]
+fn a_failed_load_ends_with_the_cans_and_a_failed_add_doesnt() {
+    let cans = || Answer::Cans(Ok(api::Cans { cans: Vec::new() }));
+    let offline = || problem(crate::backend_api::OFFLINE);
+    let mut t = online();
+    t.connect(Some("s1".into()));
+    t.answer(Answer::Cans(Err(offline())));
+    assert!(matches!(t.notice, Some(Notice::NotLoaded(_))));
+    t.connect(None);
+    t.answer(cans());
+    assert_eq!(t.notice, None);
+
+    t.add_online(0, NOW);
+    t.answer(Answer::Added(Err(offline())));
+    let failed = t.notice.clone();
+    assert!(matches!(failed, Some(Notice::Failed(_))));
+    t.answer(cans());
+    assert_eq!(t.notice, failed, "that can is still not added");
+    t.answer(Answer::Cans(Err(offline())));
+    assert_eq!(t.notice, failed);
+
+    // What was added is told once, not on every visit.
+    t.notice = Some(Notice::Added(Rarity::Mythic));
+    t.open(None);
+    assert_eq!(t.notice, None);
 }

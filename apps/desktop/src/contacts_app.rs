@@ -13,12 +13,13 @@ pub enum Msg {
     On(bool),
     /// From a person's menu: marks them, or with `None` takes their mark away.
     Mark(u16, Option<Standing>),
-    /// From the list in Settings, by identity.
+    /// From the list in Settings, by identity, with a second press.
     Forget(String),
     /// Reads TeamSpeak 3's contacts, to pick from.
     Import,
     Found(Result<Vec<Found>, String>),
     Pick(usize, bool),
+    PickAll(bool),
     Confirm,
     Cancel,
 }
@@ -62,6 +63,12 @@ impl App {
                 self.save_contacts();
             }
             Msg::Forget(uid) => {
+                // The first press only asks: nobody offline could be marked again.
+                let now = std::time::Instant::now();
+                if !crate::armed::press_for(&mut self.contacts_removing, &uid, now) {
+                    return Task::none();
+                }
+                self.contacts_removing = None;
                 self.mark(uid, "", None, true);
                 self.save_contacts();
             }
@@ -74,6 +81,13 @@ impl App {
                     .and_then(|import| import.found.get_mut(index))
                 {
                     candidate.picked = picked;
+                }
+            }
+            Msg::PickAll(picked) => {
+                if let Some(import) = &mut self.contacts_import {
+                    for candidate in &mut import.found {
+                        candidate.picked = picked;
+                    }
                 }
             }
             Msg::Confirm => {

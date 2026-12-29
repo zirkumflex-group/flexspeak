@@ -58,7 +58,7 @@ fn came_over(s: &App) -> String {
     }
     if let Some((_, talk)) = talk_here(taken) {
         what.push(match talk.mode {
-            Mode::PushToTalk => "push to talk".into(),
+            Mode::PushToTalk => "push-to-talk".into(),
             mode => mode.to_string().to_lowercase(),
         });
     }
@@ -105,16 +105,16 @@ fn offer(s: &App, t: &Theme) -> Option<El> {
             (!problems.is_empty()).then_some("Try Again"),
         )
     } else {
-        let people = if programs.contains(&Program::Three) {
-            ", friends and blocked people"
+        let too = if programs.contains(&Program::Three) {
+            "Audio devices, talk mode, friends and blocked people"
         } else {
-            ""
+            "Audio devices and talk mode"
         };
         (
             format!("{name} is on this computer"),
             format!(
                 "Bring over your name, servers and identities, and your servers know you as \
-                 before. Audio devices, talk mode{people} come along."
+                 before. {too} come along."
             ),
             Some(if running {
                 "Reading TeamSpeak…"
@@ -317,8 +317,9 @@ fn account(s: &App, t: &Theme, k: &Kit) -> El {
             FromAccount::Came(0) => Some("Your settings are here.".to_owned()),
             FromAccount::Came(n) => Some(format!("Your settings and {} are here.", servers(n))),
             FromAccount::Empty => Some("It has no settings yet, so set things up here.".to_owned()),
-            FromAccount::Failed => Some("Its settings can't be read just now.".to_owned()),
+            FromAccount::Failed => None,
         };
+        let failed = s.setup.from_account == FromAccount::Failed;
         let done = card(t).key("setup-signed-in").max_w(SIGN_IN).child(
             row()
                 .w_full()
@@ -337,8 +338,23 @@ fn account(s: &App, t: &Theme, k: &Kit) -> El {
                                 .wrap()
                                 .wrap_anywhere(),
                         )
-                        .children(brought.map(|brought| faint(t, brought))),
-                ),
+                        .children(brought.map(|brought| faint(t, brought)))
+                        .children(failed.then(|| {
+                            error_text(t, "Your settings couldn't be read.")
+                                .key("setup-account-unread")
+                        })),
+                )
+                .children(failed.then(|| {
+                    button(
+                        t,
+                        "setup-read-account",
+                        "Try Again",
+                        None,
+                        Variant::Secondary,
+                        Some(Message::SetupReadAccount),
+                    )
+                    .shrink_by(0.0)
+                })),
         );
         let choice = super::monster::sync_choice(s, t).map(|choice| choice.max_w(SIGN_IN));
         return step.child(done).children(choice);

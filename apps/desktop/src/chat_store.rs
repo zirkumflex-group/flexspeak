@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, Row, params};
 
 use crate::chat::{Entry, Kind, Scope};
 pub use crate::chat::{Loaded, Stored};
@@ -42,6 +42,53 @@ fn stored(kind: Kind) -> i64 {
         Kind::Poke => 1,
         Kind::Unsent => 2,
     }
+}
+
+/// A row of `scope, key, kind, own, sender, place, body, at, who`.
+fn line(row: &Row) -> rusqlite::Result<Stored> {
+    let (scope, key): (i64, String) = (row.get(0)?, row.get(1)?);
+    let room = if scope == 0 {
+        key.parse().unwrap_or(0)
+    } else {
+        0
+    };
+    Ok(Stored {
+        scope: match scope {
+            0 => Scope::Channel,
+            1 => Scope::Server,
+            _ => Scope::Private(key),
+        },
+        kind: match row.get(2)? {
+            1 => Kind::Poke,
+            2 => Kind::Unsent,
+            _ => Kind::Message,
+        },
+        own: row.get(3)?,
+        from: row.get(4)?,
+        who: row.get(8)?,
+        place: row.get(5)?,
+        room,
+        text: row.get(6)?,
+        at: row.get(7)?,
+    })
+}
+
+/// Every line kept of a server, oldest first, for the chat's search. Read beside the open
+/// store, on a thread of its own: [`Store::load`] brings back only the latest.
+pub fn all(path: &Path, server: &str) -> Result<Vec<Stored>> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("Could not open {}", path.display()))?;
+    let lines = db
+        .prepare(
+            "SELECT scope, key, kind, own, sender, place, body, at, who FROM lines
+             WHERE server = ?1 ORDER BY id",
+        )?
+        .query_map(params![server], line)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(lines)
 }
 
 impl Store {
@@ -189,33 +236,7 @@ impl Store {
             )?
             .query_map(
                 params![server, PER_CONVERSATION as i64, crate::chat::LIMIT as i64],
-                |row| {
-                    let (scope, key): (i64, String) = (row.get(0)?, row.get(1)?);
-                    let room = if scope == 0 {
-                        key.parse().unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    Ok(Stored {
-                        scope: match scope {
-                            0 => Scope::Channel,
-                            1 => Scope::Server,
-                            _ => Scope::Private(key),
-                        },
-                        kind: match row.get(2)? {
-                            1 => Kind::Poke,
-                            2 => Kind::Unsent,
-                            _ => Kind::Message,
-                        },
-                        own: row.get(3)?,
-                        from: row.get(4)?,
-                        who: row.get(8)?,
-                        place: row.get(5)?,
-                        room,
-                        text: row.get(6)?,
-                        at: row.get(7)?,
-                    })
-                },
+                line,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         lines.reverse();
@@ -403,7 +424,7 @@ mod tests {
         let mut restored = Chat::default();
         restored.restore(loaded);
         assert!(restored.peers.is_empty(), "No tab");
-        restored.open(mara.clone(), "Mara", true);
+        restored.open(mara.clone(), "Mara");
         assert_eq!(
             restored.shown(crate::chat::Layout::Tabs).len(),
             1,

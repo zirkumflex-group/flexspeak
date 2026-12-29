@@ -543,6 +543,20 @@ pub(super) fn under_chat(
     }
 }
 
+/// What the open chat takes off the right of a stream's box for a sign in its top right corner,
+/// which reaches `down` that far. Nothing where the chat stays below it or beside the box, nor
+/// where it has the whole width.
+pub(super) fn chat_over_corner(
+    [x, y, width, _]: Place,
+    down: f32,
+    chat: Option<(f32, f32)>,
+) -> f32 {
+    match chat {
+        Some((left, top)) if top < y + down && left > x => (x + width - left).max(0.0),
+        _ => 0.0,
+    }
+}
+
 /// Takes the second press of a double one on the handle that brought the small streams back:
 /// they lie under the pointer then, with their buttons, and none of that was meant.
 pub(super) fn second_press(s: &App) -> Option<El> {

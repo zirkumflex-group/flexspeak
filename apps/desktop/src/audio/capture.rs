@@ -22,7 +22,7 @@ use super::playback::{Downmix, Join};
 #[cfg(target_os = "ios")]
 use super::watchdog::CALLBACKS;
 use super::watchdog::report_stream_error;
-use crate::audio_processing::{Processor, Timed, callback_time, sample_time};
+use crate::audio_processing::{NO_ECHO_CANCELLATION, Processor, Timed, callback_time, sample_time};
 use crate::profiler::{self, Category};
 
 /// Meter reading (the square root of the microphone level) above which you count as speaking.
@@ -170,13 +170,7 @@ impl Reference {
                     .samples
                     .pop()
                     .expect("Only the worker consumes reference audio");
-                anyhow::ensure!(
-                    sample.at.is_some(),
-                    Advice(
-                        "Echo cancellation doesn't work with this output. Turn it off or choose \
-                         another one."
-                    )
-                );
+                anyhow::ensure!(sample.at.is_some(), Advice(NO_ECHO_CANCELLATION));
                 if i == 0 {
                     at = sample.at;
                 }

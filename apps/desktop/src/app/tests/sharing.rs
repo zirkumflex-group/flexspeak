@@ -717,3 +717,159 @@ fn an_answer_to_a_viewer_goes_to_the_server_they_asked_on() {
     desk.publish(asked(&[5, 6]));
     assert_eq!(desk.app.shown_toasts.len(), 1);
 }
+
+#[test]
+fn switching_the_dialog_to_a_kind_picks_one_that_is_not_live() {
+    let mut desk = Desk::new();
+    desk.app.ui.quick_sources = vec![screen()];
+    desk.publish(live(1, &screen(), None));
+    let all = [screen(), second_screen(), factorio(), camera()];
+    desk.choose_from(&all);
+    assert_eq!(desk.sharing().selected, Some(camera()), "the usual pair");
+    desk.does(Message::ShareGroup(SourceGroup::Screen));
+    assert_eq!(desk.sharing().selected, Some(second_screen()));
+    // Looking again leaves the kind, though the screen chosen first was unplugged.
+    desk.does(Message::ShareSources(Ok(vec![screen(), camera()])));
+    assert_eq!(desk.sharing().selected, None);
+    desk.does(Message::ShareSources(Ok(all.to_vec())));
+    assert_eq!(desk.sharing().selected, Some(second_screen()));
+    // A window still waits for you, unless it is a game.
+    desk.does(Message::ShareGroup(SourceGroup::Window));
+    assert_eq!(desk.sharing().selected, None);
+    desk.does(Message::ShareSources(Ok(all.to_vec())));
+    assert_eq!(desk.sharing().selected, None);
+}
+
+#[test]
+fn private_counts_for_one_press_once_you_picked_it_and_until_you_pick_public() {
+    let mut desk = Desk::new();
+    let access = |desk: &mut Desk| {
+        desk.does(Message::QuickShare(screen()));
+        desk.started()[0].access
+    };
+    // The dialog starts on Private, which nobody picked; closing it keeps that.
+    desk.does(Message::OpenShare(None));
+    assert_eq!(desk.sharing().access, Access::Private);
+    desk.does(Message::CloseShare);
+    assert_eq!(access(&mut desk), Access::Public);
+
+    desk.does(Message::OpenShare(None));
+    desk.does(Message::ShareAccess(Access::Private));
+    desk.does(Message::CloseShare);
+    assert_eq!(access(&mut desk), Access::Private);
+    let saved = desk.app.edited_settings();
+    let mut later = Desk::new();
+    later.app.apply_settings(saved);
+    assert_eq!(access(&mut later), Access::Private, "after a restart too");
+
+    // What a running share has isn't a choice for the next one.
+    later.publish(live(1, &screen(), None));
+    later.does(Message::OpenShare(Some(1)));
+    later.does(Message::ShareAccess(Access::Public));
+    later.does(Message::CloseShare);
+    later.publish(over(live(1, &screen(), None), None));
+    assert_eq!(access(&mut later), Access::Private);
+
+    later.does(Message::OpenShare(None));
+    later.does(Message::ShareAccess(Access::Public));
+    later.does(Message::CloseShare);
+    assert_eq!(access(&mut later), Access::Public);
+}
+
+#[test]
+fn a_share_that_broke_off_can_be_shared_again_as_it_was() {
+    let mut desk = Desk::new();
+    let share = Status {
+        access: Access::Private,
+        ..live(1, &factorio(), Some("headset"))
+    };
+    desk.publish(share.clone());
+    // However recently you came here: that isn't what ended it.
+    desk.went(ActivityKind::Switched);
+    desk.publish(over(share, Some(Ending::Failed)));
+    let ended = desk.ended().unwrap();
+    assert_eq!((ended.by, ended.shares.len()), (ShareEnd::Failed, 1));
+    desk.tell(client::Event::Warning {
+        source: Source::StreamPublish,
+        detail: "The capture stopped working. You can share it again.".into(),
+    });
+    assert_eq!(desk.told().len(), 1);
+    let again = desk.share_again(&[factorio()]);
+    let [(channel, options)] = again.as_slice() else {
+        panic!("{again:?}");
+    };
+    assert_eq!((*channel, &options.source), (LOBBY, &factorio()));
+    assert_eq!(options.access, Access::Private);
+    assert_eq!(options.audio, Some(output("headset")));
+    assert!(desk.ended().is_none() && desk.told().is_empty());
+}
+
+/// The notice about a share is the latest one's, so what it offers has to be as well.
+#[test]
+fn share_again_never_brings_back_another_share_than_the_notice_is_about() {
+    let mut desk = Desk::new();
+    let share = live(1, &factorio(), None);
+    desk.publish(share.clone());
+    desk.publish(live(2, &camera(), None));
+    desk.publish(over(share, Some(Ending::Failed)));
+    assert!(desk.ended().is_some());
+    // The second ends for a reason of its own, such as its window being closed.
+    desk.publish(over(live(2, &camera(), None), None));
+    assert!(desk.ended().is_none());
+
+    // One you stop says nothing, so the notice about the first stays with its button.
+    let share = live(3, &factorio(), None);
+    desk.publish(share.clone());
+    let other = live(4, &camera(), None);
+    desk.publish(other.clone());
+    desk.publish(over(share, Some(Ending::Failed)));
+    desk.does(Message::StopSharing(Some(4)));
+    desk.publish(over(other, None));
+    assert!(desk.ended().is_some());
+}
+
+#[test]
+fn going_live_with_private_lit_counts_as_picking_it() {
+    let mut desk = Desk::new();
+    desk.choose_from(&[screen()]);
+    assert_eq!(desk.sharing().access, Access::Private);
+    assert_eq!(desk.app.share_private, None);
+    desk.does(Message::StartSharing);
+    assert_eq!(desk.started()[0].access, Access::Private);
+    assert_eq!(desk.app.share_private, Some(true));
+    desk.does(Message::QuickShare(second_screen()));
+    assert_eq!(desk.started()[0].access, Access::Private);
+}
+
+/// Settings arrive from another computer while the dialog is open, and it is closed by a switch to
+/// another server.
+#[test]
+fn who_may_watch_is_kept_as_it_is_picked() {
+    let mut desk = Desk::new();
+    desk.does(Message::OpenShare(None));
+    desk.does(Message::ShareAccess(Access::Public));
+    let (other, _commands) = connection(&mut desk.app);
+    desk.does(Message::ShareAccess(Access::Private));
+    let saved = desk.app.edited_settings();
+    assert_eq!(saved.share.access, Access::Private);
+    assert_eq!(saved.share_private, Some(true));
+    for id in [desk.id, other] {
+        let session = desk.app.session(id).unwrap();
+        assert_eq!(session.streaming.sharing.access, Access::Private);
+    }
+    desk.app.apply_settings(saved);
+    assert_eq!(desk.app.server().streaming.sharing.access, Access::Private);
+}
+
+#[test]
+fn the_dialog_starts_afresh_on_another_server() {
+    let mut desk = Desk::new();
+    desk.choose_from(&[screen(), camera()]);
+    desk.does(Message::ShareGroup(SourceGroup::Camera));
+    let (other, _commands) = connection(&mut desk.app);
+    desk.does(Message::SwitchServer(desk.id));
+    desk.does(Message::OpenShare(None));
+    desk.does(Message::ShareGroup(SourceGroup::Camera));
+    desk.does(Message::SwitchServer(other));
+    assert_eq!(desk.app.ui.share_group, None);
+}

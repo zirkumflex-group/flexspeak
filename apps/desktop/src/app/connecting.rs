@@ -23,13 +23,43 @@ pub(super) type StartClient =
 
 impl App {
     pub(super) fn connect(&mut self, index: usize) -> Task {
-        if self.onboarding.is_some() || self.loopback {
+        self.connect_with(index, None)
+    }
+
+    /// Connects to the saved server at `index`, with this password in place of the one known.
+    pub(super) fn connect_with(&mut self, index: usize, password: Option<String>) -> Task {
+        if self.onboarding.is_some() {
             return Task::none();
         }
         let Some(server) = self.servers.get(index) else {
             return Task::none();
         };
         let address = server.address.trim().to_owned();
+        if self.loopback {
+            // The microphone test has the devices to itself, so it ends first.
+            self.ui.servers_menu = None;
+            let next = AfterTest {
+                address,
+                arrive_in: self.arrive_in.take(),
+                password,
+            };
+            // Asked for again, a server goes where you asked last.
+            match (self.after_test.iter_mut()).find(|known| known.address == next.address) {
+                Some(known) => *known = next,
+                None => self.after_test.push(next),
+            }
+            let running = self.sessions.iter().find(|session| !session.stopping);
+            if let Some(id) = running.map(|session| session.id)
+                && !self.stop_session(id)
+            {
+                self.after_test.clear();
+                self.alerts.raise(
+                    Source::Worker,
+                    "The microphone test couldn't be stopped, so you weren't connected. Try again.",
+                );
+            }
+            return Task::none();
+        }
         if self.session_at(&address).is_some() {
             return Task::none();
         }
@@ -42,10 +72,8 @@ impl App {
         self.ui.servers_menu = None;
         // How many came over isn't news any more.
         self.teamspeak.note = None;
-        self.password = self
-            .server_passwords
-            .get(&address)
-            .cloned()
+        self.password = password
+            .or_else(|| self.server_passwords.get(&address).cloned())
             .unwrap_or_default();
         self.address = address.clone();
         // An edited nickname is kept; one that can't be falls back to the saved one.
@@ -69,6 +97,69 @@ impl App {
         {
             session.join_on_connect(channel);
         }
+        task
+    }
+
+    /// The microphone test is over: connects to every server you asked for during it.
+    pub(super) fn connect_after_test(&mut self) -> Task {
+        let mut tasks = Vec::new();
+        for next in std::mem::take(&mut self.after_test) {
+            let Some(index) = self.saved_index(&next.address) else {
+                continue;
+            };
+            self.arrive_in = next.arrive_in;
+            tasks.push(self.connect_with(index, next.password));
+            self.arrive_in = None;
+        }
+        Task::batch(tasks)
+    }
+
+    /// An invitation to a server that is saved already: shows it if you are on it, else connects,
+    /// into the channel it names and with its password. One that is still on its way there goes to
+    /// that channel, and has the password for its next attempt. What is saved for the server stays.
+    pub(super) fn follow_invitation(
+        &mut self,
+        index: usize,
+        channel: Option<u64>,
+        password: String,
+        remember: bool,
+    ) -> Task {
+        let address = self.servers[index].address.trim().to_owned();
+        let password = Some(password).filter(|password| !password.is_empty());
+        if let Some(password) = &password {
+            if remember {
+                self.remember_password(&address, Some(password));
+            }
+            // One that is known may be right where the invitation's is out of date.
+            if remember || !self.server_passwords.contains_key(&address) {
+                self.server_passwords
+                    .insert(address.clone(), password.clone());
+            }
+        }
+        if let Some(id) = self.session_at(&address).map(|session| session.id) {
+            let shown = self.update(Message::SwitchServer(id));
+            let Some(session) = self.session_mut(id) else {
+                return shown;
+            };
+            if !session.connected && password.is_some() {
+                session.invited_password = password;
+            }
+            let Some(channel) = channel else {
+                return shown;
+            };
+            let there = session.state.current.as_ref().map(|current| current.id);
+            let listed = (session.state.channels.iter()).any(|listed| listed.id == channel);
+            // Just connected, the server hasn't told of its channels yet.
+            if !session.connected || (there.is_none() && !listed) {
+                session.go_to_on_connect(channel);
+            } else if there != Some(channel) {
+                return Task::batch([shown, self.join_channel(channel)]);
+            }
+            return shown;
+        }
+        self.arrive_in = channel.map(|channel| (channel, String::new()));
+        let task = self.connect_with(index, password);
+        self.arrive_in = None;
         task
     }
 
@@ -284,7 +375,20 @@ impl App {
                 ..going
             };
         }
-        let channel = session.state.current.as_ref().map(|channel| channel.id);
+        // One that dropped may be on its way to another channel than the one it was in.
+        let going = (session.resume.as_ref())
+            .filter(|_| !session.connected)
+            .and_then(|going| Some((going.channel?, going.channel_password.clone())));
+        let (channel, channel_password) = match going {
+            Some((channel, password)) => (Some(channel), password),
+            None => {
+                let channel = session.state.current.as_ref().map(|channel| channel.id);
+                let secret = (session.channel_secret.as_ref())
+                    .filter(|(id, _)| Some(*id) == channel)
+                    .map(|(_, password)| password.clone());
+                (channel, secret.unwrap_or_default())
+            }
+        };
         let shares = if self.share_after_update {
             self.shares_to_resume(session)
         } else {
@@ -294,12 +398,7 @@ impl App {
             address: session.address.clone(),
             password: session.password.clone(),
             channel,
-            channel_password: session
-                .channel_secret
-                .as_ref()
-                .filter(|(id, _)| Some(*id) == channel)
-                .map(|(_, password)| password.clone())
-                .unwrap_or_default(),
+            channel_password,
             muted: session.muted,
             deafened: session.deafened,
             untouched: false,
@@ -342,6 +441,16 @@ impl App {
         }
         task
     }
+}
+
+/// Where to connect once the microphone test has ended.
+#[derive(Debug)]
+pub struct AfterTest {
+    /// The saved server's address.
+    address: String,
+    arrive_in: Option<(u64, String)>,
+    /// One to use in place of the password known for it.
+    password: Option<String>,
 }
 
 /// The prompt for a server's password, after the server refused the one it was given.
@@ -390,10 +499,29 @@ impl App {
     }
 
     pub(super) fn submit_prompt_password(&mut self) -> Task {
+        // The server asks for one, so none would only be refused again.
+        let typed = |prompt: &ServerPasswordPrompt| !prompt.password.is_empty();
+        if !self.server_password_prompts.front().is_some_and(typed) {
+            return Task::none();
+        }
         let Some(prompt) = self.server_password_prompts.pop_front() else {
             return Task::none();
         };
         self.focus_password_prompt();
+        if secret::AVAILABLE
+            && let Some(server) = self.servers.get(prompt.index)
+        {
+            let address = server.address.clone();
+            self.remember_password(
+                &address,
+                prompt.remember.then_some(prompt.password.as_str()),
+            );
+        }
+        self.connect_again(prompt)
+    }
+
+    /// Goes back to a server that refused its password, with the one in `prompt`.
+    pub(super) fn connect_again(&mut self, prompt: ServerPasswordPrompt) -> Task {
         let Some(address) = self
             .servers
             .get(prompt.index)
@@ -401,18 +529,8 @@ impl App {
         else {
             return Task::none();
         };
-        if prompt.password.is_empty() {
-            self.server_passwords.remove(&address);
-        } else {
-            self.server_passwords
-                .insert(address.clone(), prompt.password.clone());
-        }
-        if secret::AVAILABLE {
-            self.remember_password(
-                &address,
-                prompt.remember.then_some(prompt.password.as_str()),
-            );
-        }
+        self.server_passwords
+            .insert(address.clone(), prompt.password.clone());
         if self.session_at(&address).is_some() {
             return Task::none();
         }

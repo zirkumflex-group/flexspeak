@@ -96,10 +96,10 @@ fn a_message_goes_where_the_box_points_and_links_are_marked_for_teamspeak() {
     assert!(app.server().chat.draft.is_empty());
     let _ = app.update(Message::Chat(chat::Action::Target(mara)));
     assert_eq!(app.server().chat.draft, "still there?");
-    // One Feed has one box, and what is being written goes wherever it is pointed.
+    // One Feed has one box, and what is being written goes to whom the list there names.
     let _ = app.update(Message::Chat(chat::Action::Layout(chat::Layout::Feed)));
     let _ = app.update(Message::Chat(chat::Action::Draft("anyone there?".into())));
-    let _ = app.update(Message::Chat(chat::Action::Target(chat::Scope::Server)));
+    let _ = app.update(Message::Chat(chat::Action::SendTo(chat::Scope::Server)));
     let _ = app.update(Message::Chat(chat::Action::Send));
     assert!(matches!(
         commands.try_recv(),
@@ -570,6 +570,22 @@ fn a_reply_on_a_pokes_card_goes_to_them_and_leaves_the_message_box_alone() {
     assert_eq!(chat.target, chat::Scope::Private("uid-2".into()));
     assert_eq!(chat.draft, "actually");
     assert!(app.server().pokes.is_empty());
+
+    // Under what waits in the box for them already.
+    poke(&mut app);
+    let _ = app.update(Message::PokeReply("in five".into()));
+    let _ = app.update(Message::OpenPokeChat("uid-2".into()));
+    assert_eq!(app.server().chat.draft, "actually\nin five");
+    assert!(app.server().pokes.is_empty());
+
+    // With no room for it there, the card keeps it.
+    let long = "a".repeat(chat::MAX_BYTES);
+    let _ = app.update(Message::Chat(chat::Action::Draft(long.clone())));
+    poke(&mut app);
+    let _ = app.update(Message::PokeReply("in ten".into()));
+    let _ = app.update(Message::OpenPokeChat("uid-2".into()));
+    assert_eq!(app.server().chat.draft, long);
+    assert_eq!(app.server().pokes.draft(), "in ten");
 }
 
 #[test]
@@ -703,12 +719,19 @@ fn messages_in_the_background_wait_unread_and_private_ones_sound() {
     let _ = app.update(Message::WindowFocus(true));
     assert!(app.chat_showing());
     assert_eq!(app.server().chat.unread(&chat::Scope::Channel), 0);
-    app.played_sounds.clear();
-    let _ = app.update(Message::Backend(
-        id,
-        chat_event(mara.clone(), "Mara", "again", false),
-    ));
-    assert!(app.played_sounds.is_empty(), "In front, the chat shows it");
+    let sounds = |app: &mut App, text: &str| {
+        app.played_sounds.clear();
+        let line = chat_event(mara.clone(), "Mara", text, false);
+        let _ = app.update(Message::Backend(id, line));
+        app.played_sounds.len()
+    };
+    assert_eq!(sounds(&mut app, "again"), 1, "Her tab isn't the open one");
+    let _ = app.update(Message::Chat(chat::Action::Target(chat::Scope::Private(
+        "uid-2".into(),
+    ))));
+    assert_eq!(sounds(&mut app, "here"), 0, "In front, the chat shows it");
+    let _ = app.update(Message::ChatOpen(false));
+    assert_eq!(sounds(&mut app, "still?"), 1, "Folded away, it doesn't");
     // Hidden in the tray counts as the background too.
     app.window_hidden = true;
     assert!(!app.chat_showing());
