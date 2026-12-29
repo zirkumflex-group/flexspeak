@@ -563,11 +563,37 @@ fn a_poke_covers_nothing_and_is_answered_on_its_card() {
 
     // With their card gone the field is Theo's, and nothing typed on goes to him.
     click(&mut rt, "poke-close-uid-2");
+    assert_eq!(rt.state.server().pokes.to(), Some("uid-3"));
     typed(&mut rt, "still typing");
-    assert!(rt.find("poked-uid-2").is_none() && rt.find("poked-uid-3").is_some());
+    enter(&mut rt);
+    // The other card stays, so this one fades out beside it.
+    settle(&mut rt);
+    assert!(rt.find("poked-uid-3").is_some());
+    assert!(rt.find("poked-uid-2").is_none());
     assert_eq!(rt.state.server().pokes.draft(), "");
     click(&mut rt, "poke-close-uid-3");
     assert!(rt.find("notices").is_none());
+}
+
+#[test]
+fn a_reply_sent_from_a_card_leaves_the_next_card_alone() {
+    let mut rt = runtime(poked_twice, WIDE);
+    let (sender, mut commands) = tokio::sync::mpsc::channel(8);
+    rt.state.server_mut().session = Some(sender);
+    settle(&mut rt);
+    click(&mut rt, "poke-reply-to-uid-2");
+    typed(&mut rt, "coming");
+    enter(&mut rt);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(crate::client::Command::Chat(crate::client::ChatTarget::Client(2), text, _))
+            if text == "coming"
+    ));
+    typed(&mut rt, "and then");
+    enter(&mut rt);
+    assert!(commands.try_recv().is_err());
+    assert_eq!(rt.state.server().pokes.len(), 1);
+    assert_eq!(rt.state.server().pokes.draft(), "");
 }
 
 #[test]
