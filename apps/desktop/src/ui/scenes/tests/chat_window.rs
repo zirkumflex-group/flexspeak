@@ -172,7 +172,14 @@ fn a_double_click_on_the_chats_button_sends_nothing() {
     settle(&mut rt);
     let (x, y) = rt.find("chat-button").unwrap();
     rt.pointer_move(x, y);
-    for _ in 0..2 {
+    for click in 0..2 {
+        if click == 1 {
+            // The app reads the real clock, and a busy computer may take longer than a
+            // double-click to draw the frames in between.
+            let opened = &mut rt.state.ui.chat_opened;
+            assert!(opened.is_some(), "the first click opened the chat");
+            *opened = Some(std::time::Instant::now());
+        }
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
