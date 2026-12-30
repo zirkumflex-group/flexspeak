@@ -66,7 +66,7 @@ fn scale_top(highest: f32) -> f32 {
 /// The minute it is, which the chart and what is said beside it both count from. By the second
 /// the same moment could be a minute apart in the two.
 pub fn this_minute() -> i64 {
-    chrono::Utc::now().timestamp() / 60 * 60
+    crate::clock::timestamp() / 60 * 60
 }
 
 /// The panel, `w` points wide. While the cans aren't known there is none, but for its options.

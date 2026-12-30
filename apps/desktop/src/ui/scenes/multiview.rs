@@ -2,7 +2,18 @@
 
 use super::connected::connected;
 use super::watching::{joins_you, watch, watching};
-use crate::{App, settings};
+use crate::App;
+
+scenes! {
+    watching_grid, watching_focus, watching_grid_live, watching_grid_hover, multiview_three,
+    multiview_four, multiview_three_below, multiview_three_beside, multiview_fullscreen,
+    multiview_fullscreen_hover, multiview_strip_hover, multiview_grid_chat, multiview_fold_beside,
+    multiview_fold_below, multiview_fold_chat, multiview_folded_beside, multiview_folded_below,
+    multiview_folded_chat, multiview_folded_fullscreen, multiview_hidden_one, multiview_hidden_menu,
+    multiview_hidden_grid, multiview_grid_menu, multiview_hidden_fullscreen, multiview_offer_hover,
+    multiview_strip_turned, multiview_strip_menu, watching_offer_menu, streams_crowded,
+    watching_focus_hover,
+}
 
 pub fn watching_grid(s: &mut App) {
     use crate::streaming::Phase;
@@ -92,12 +103,6 @@ pub fn streams_crowded(s: &mut App) {
     }
 }
 
-/// The same in a light palette: full screen still sits on the dark the pictures do.
-pub fn multiview_fullscreen_light(s: &mut App) {
-    multiview_fullscreen(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// The pointer over a small tile under the large stream: its name and sound float over it.
 pub fn multiview_strip_hover(s: &mut App) {
     multiview_three_below(s);
@@ -158,11 +163,6 @@ pub fn multiview_folded_fullscreen(s: &mut App) {
     s.ui.fullscreen = Some(s.server().streaming.arrangement());
     s.ui.window_fullscreen = true;
     s.server_mut().streaming.others_hidden = true;
-}
-
-pub fn multiview_folded_light(s: &mut App) {
-    multiview_folded_beside(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// One small stream put away: the others take its room, and a button in the header has it.
@@ -248,12 +248,6 @@ pub fn watching_offer_menu(s: &mut App) {
     });
 }
 
-/// The same in a light palette.
-pub fn multiview_strip_hover_light(s: &mut App) {
-    multiview_strip_hover(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// Three streams with one on the stage and the others below it, in a wide pane.
 pub fn multiview_three_below(s: &mut App) {
     multiview_three(s);
@@ -271,12 +265,6 @@ pub fn watching_grid_hover(s: &mut App) {
     watching_grid_live(s);
     s.ui.streams_hover = true;
     s.ui.stream_hover = Some("s2".into());
-}
-
-/// The pointer over the stream on the stage: its bar floats over its picture.
-pub fn watching_grid_hover_light(s: &mut App) {
-    watching_grid_hover(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 pub fn watching_focus_hover(s: &mut App) {

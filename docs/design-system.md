@@ -250,4 +250,4 @@ Charts are Rune vector shapes sized from layout. Connection charts show 60 s wit
 
 ## Previews
 
-`cargo run --release --locked --features tooling -- --snap out.png --scene <name>` renders a screen headlessly with demo data (`--list-scenes`, `--size 760x560`, `--at 1.5`). `apps/desktop/src/ui/scenes.rs` lists the scenes, and the files in `ui/scenes/` draw them, one for each topic. A test (`scenes/tests/fit.rs`) builds each one at four window sizes, and at the smallest once more with the longest names, and fails where something runs out of its box at a side or a text is wider than the room it has.
+`cargo run --locked -- --snap out.png --scene <name> --scale 1` renders a screen headlessly with demo data, and `python scripts/scenes.py` names the scenes a change shows in; [Previews](development.md#previews) has the rest. The files in `apps/desktop/src/ui/scenes/` draw the scenes, one for each topic. A test (`scenes/tests/fit.rs`) builds each one at four window sizes, one of them in light mode, and at the smallest once more with the longest names, and fails where something runs out of its box at a side or a text is wider than the room it has.

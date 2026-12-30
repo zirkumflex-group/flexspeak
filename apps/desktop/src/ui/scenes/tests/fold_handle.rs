@@ -145,7 +145,7 @@ fn a_double_click_on_the_fold_handle_only_brings_the_streams_back() {
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
             for _ in 0..4 {
-                rt.frame(1.0 / 60.0);
+                rt.step_headless(1.0 / 60.0);
             }
         };
         rt.pointer_move(x, y);
@@ -196,7 +196,7 @@ fn the_wheel_on_the_fold_handle_turns_the_stream_under_it() {
         settle(&mut rt);
         let (x, y) = rt.find("fold-streams").unwrap();
         rt.pointer_move(x, y);
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
         rt.wheel_event(rune::WheelEvent::new(0.0, 120.0).at(x, y));
         settle(&mut rt);
         assert_eq!(rt.state.server().streaming.volume("s2"), 85);
@@ -212,11 +212,11 @@ fn the_fold_handle_glides_to_the_edge_as_one_element() {
     let before = rect(&rt, "fold-streams")[0];
     let (x, y) = rt.find("fold-streams").unwrap();
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     for _ in 0..4 {
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
     }
     let (now, count) = drawn(&rt, "fold-streams");
     let after = rect(&rt, "fold-streams")[0];

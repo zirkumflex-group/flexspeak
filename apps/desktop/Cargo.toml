@@ -6,8 +6,8 @@ rust-version = "1.100"
 description = "A minimal native TeamSpeak voice client"
 
 [features]
-# Rune's headless agent tooling (--snap, --scene, --list-scenes, --tree, ...) in a release build.
-# Shipped builds leave it out; screenshots use `cargo run --release --locked --features tooling`.
+# Rune's headless agent tooling (--snap, --scene, --list-scenes, --tree, ...) in a release build,
+# to measure with. Shipped builds leave it out, and debug builds always have it.
 tooling = ["rune/tooling"]
 
 [dependencies]

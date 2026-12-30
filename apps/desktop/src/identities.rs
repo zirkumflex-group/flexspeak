@@ -473,17 +473,8 @@ pub fn names(kept: &[Kept]) -> Vec<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::testing::folder;
     use tsproto_types::crypto::EccKeyPrivP256;
-
-    fn folder(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join(format!(
-            "flexspeak-identities-{name}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&folder);
-        fs::create_dir_all(&folder).unwrap();
-        folder
-    }
 
     /// An identity made for a test, always the same one for a number. Its private key is short:
     /// it starts with a zero byte, which the library can't read back by itself.

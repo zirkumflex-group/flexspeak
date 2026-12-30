@@ -15,7 +15,7 @@ use crate::{App, client, usage};
 /// caffeine as the row shows it, whether they watch you, and the card they just opened, with how
 /// strongly it glows in percent.
 pub(super) fn beside(s: &App, member: &client::Member) -> impl std::hash::Hash {
-    let level = s.caffeine_beside(member, chrono::Utc::now().timestamp());
+    let level = s.caffeine_beside(member, crate::clock::timestamp());
     let card = s.server().unboxed.get(&member.id).and_then(|lit| {
         let glow = lit.glow(Instant::now() - lit.at)?;
         let card = &lit.card;
@@ -120,7 +120,7 @@ pub(super) fn member_row(
     // It gets a line of its own under the name, so a long name gives up no room for it. The row
     // grows by that line, and what stands beside the name stays level with the name.
     let level = s
-        .caffeine_beside(member, chrono::Utc::now().timestamp())
+        .caffeine_beside(member, crate::clock::timestamp())
         .map(|mg| {
             let level = crate::monster::caffeine_text(mg);
             let whose = if member.is_self { "your" } else { "their" };

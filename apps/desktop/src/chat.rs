@@ -22,7 +22,7 @@ mod text;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use chrono::{Local, NaiveDate};
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 pub use demo::demo;
@@ -583,7 +583,7 @@ impl Chat {
 
 /// The local time now, as lines are stamped with it.
 fn clock() -> String {
-    Local::now().format("%H:%M").to_string()
+    crate::clock::now().format("%H:%M").to_string()
 }
 
 /// The first letter of a name, for its round tile.

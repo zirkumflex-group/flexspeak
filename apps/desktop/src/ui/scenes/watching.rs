@@ -8,7 +8,22 @@ use super::multiview::{multiview_three_below, watching_grid};
 use super::sharing::{
     add_share, first_share, live_share, share_quick, share_sources, sharing_stream_options,
 };
-use crate::{App, client, settings, usage};
+use crate::{App, client, usage};
+
+scenes! {
+    watching, watching_second, watching_solo, watching_solo_hover, watching_keyboard,
+    watching_solo_wide, watching_fullscreen, watching_others_hidden, watching_others_hidden_hover,
+    watching_toolbar, watching_1440p, stream_live_chat, stream_live_relayed, streams_live,
+    streams_live_menu, streams_live_hidden, streams_live_one, watching_hide_unjoined,
+    watching_hide_unjoined_hover, watching_two_hide_unjoined, sharing_watching, watching_crowded,
+    watching_five, watching_five_below, watching_five_beside, watching_five_drag,
+    watching_five_beside_drag, watching_asked, watching_left, watching_reconnecting,
+    multiview_reconnecting, watching_stats, watching_trouble_yours, watching_trouble_streamer,
+    watching_trouble_between, watching_trouble_paused, watching_trouble_computer,
+    watching_trouble_fewer, watching_trouble_reconnecting, watching_trouble_streamer_reconnecting,
+    watching_trouble_thumbnail, watching_trouble_hover, watching_trouble_chat, watching_loud,
+    watching_same_streamer, watching_same_streamer_evened, sharing_live_audio,
+}
 
 /// Streams watched side by side, without frames yet: what a fresh view looks like before video
 /// arrives.
@@ -221,11 +236,6 @@ pub fn watching_solo_wide(s: &mut App) {
     s.ui.streams_hover = true;
 }
 
-pub fn watching_solo_wide_light(s: &mut App) {
-    watching_solo_wide(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// The stream fills the screen: no header, sidebar, chat or status bar, its bar on hover.
 pub fn watching_fullscreen(s: &mut App) {
     watching_solo_hover(s);
@@ -261,11 +271,6 @@ pub fn watching(s: &mut App) {
         });
 }
 
-pub fn watching_light(s: &mut App) {
-    watching(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// Right after pressing Watch on the second stream: it starts small and the first stays large.
 pub fn watching_second(s: &mut App) {
     use crate::streaming::{Event, Phase};
@@ -279,11 +284,6 @@ pub fn watching_second(s: &mut App) {
         phase: Phase::Negotiating,
         detail: String::new(),
     });
-}
-
-pub fn watching_second_light(s: &mut App) {
-    watching_second(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// Five watched and more on offer than share the pane, so the grid scrolls in pairs.
@@ -599,12 +599,10 @@ pub fn watching_same_streamer(s: &mut App) {
     s.ui.stream_hover = Some("s2".into());
 }
 
-/// The same two streams in a light palette, the pointer over the one still playing and evened
-/// out.
-pub fn watching_same_streamer_light(s: &mut App) {
+/// The same two streams, the pointer over the one still playing and evened out.
+pub fn watching_same_streamer_evened(s: &mut App) {
     watching_same_streamer(s);
     s.ui.stream_hover = Some("s1".into());
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// The dialog of a running share with your PC's sound on: how loud it is shows under the switch.

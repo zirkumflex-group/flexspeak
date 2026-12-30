@@ -318,25 +318,22 @@ fn noted_view(s: &App, cx: &mut rune::Cx<App>) -> rune::El {
 /// All of them: chat, sharing, whisper, imports, groups and whatever comes next.
 #[test]
 fn every_dialog_with_an_answer_keeps_return_for_it() {
-    let mut seen = 0;
-    for (name, scene) in crate::ui::scenes::SCENES {
+    let seen = AtomicUsize::new(0);
+    for_every_scene(|name, scene| {
         let mut app = App::with_devices(crate::audio::Devices::default(), None);
         scene(&mut app);
         CLOSES.with_borrow_mut(Vec::clear);
-        let env = Env::new(true, 1.0);
-        let mut rt = match TEXT.take() {
-            Some(text) => Runtime::with_text(app, noted_view, LARGE, env, text),
-            None => Runtime::new(app, noted_view, LARGE, env),
-        };
-        rt.frame(0.0);
+        let mut rt = shown_by(noted_view, app, LARGE);
+        rt.step_headless(0.0);
         put_away(rt);
         CLOSES.with_borrow(|found| {
             for (default, leaves) in found {
                 assert_eq!(default, leaves, "{name}");
-                seen += usize::from(*default);
+                seen.fetch_add(usize::from(*default), Ordering::Relaxed);
             }
         });
-    }
+    });
+    let seen = seen.into_inner();
     assert!(seen > 30, "{seen} dialogs looked at");
 }
 

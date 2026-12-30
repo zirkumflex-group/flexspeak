@@ -279,7 +279,7 @@ impl App {
         if self.monster.reveal.is_some() {
             return Task::none();
         }
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::clock::timestamp();
         if self.monster.online() {
             let effects = self.monster.add_online(flavour, now);
             return self.monster_effects(effects);

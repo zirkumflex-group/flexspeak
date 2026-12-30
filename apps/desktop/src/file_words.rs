@@ -111,7 +111,7 @@ mod tests {
         );
         assert_eq!(sentence(&anyhow::anyhow!("Not a list.")), "Not a list.");
         // What a database says is as good as nothing to most.
-        let path = std::env::temp_dir().join(format!("flexspeak-words-{}.db", std::process::id()));
+        let path = crate::testing::folder("words").join("a.db");
         std::fs::write(&path, "not a database, whatever its name says").unwrap();
         let error = rusqlite::Connection::open(&path)
             .and_then(|db| db.query_row("pragma user_version", [], |row| row.get::<_, i64>(0)))

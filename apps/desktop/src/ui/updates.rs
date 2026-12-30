@@ -458,7 +458,7 @@ fn release(t: &Theme, entry: &Entry) -> El {
 fn released(date: &str) -> String {
     chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").map_or_else(
         |_| date.to_owned(),
-        |date| day(date, chrono::Local::now().date_naive()),
+        |date| day(date, crate::clock::now().date_naive()),
     )
 }
 

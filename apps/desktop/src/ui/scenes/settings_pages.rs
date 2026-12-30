@@ -10,6 +10,25 @@ use crate::alerts::Source;
 use crate::permissions::Status;
 use crate::{App, SettingsPage, audio_processing, client, settings, transmission};
 
+scenes! {
+    settings_page, settings_nickname_empty, settings_appearance, settings_general, settings_omarchy,
+    settings_sounds, settings_sounds_pack, settings_sounds_no_teamspeak, settings_sounds_open,
+    settings_sounds_search, settings_appearance_extra, settings_more_themes,
+    settings_more_themes_open, settings_audio, settings_audio_devices, settings_audio_no_microphone,
+    settings_audio_voice, settings_audio_voice_quiet, settings_audio_ptt,
+    settings_audio_ptt_recording, settings_audio_as_left, settings_audio_even_out,
+    settings_audio_unplugged, settings_audio_refused, member_volume_even_out,
+    member_volume_left_out, settings_streaming, settings_streaming_even_out, settings_picker,
+    settings_shortcuts, settings_shortcuts_recording, settings_shortcuts_held,
+    settings_shortcuts_layout, settings_shortcuts_taken, settings_shortcuts_none,
+    settings_shortcuts_extra, settings_shortcuts_extra_pad, settings_permissions, settings_file,
+    settings_file_unread, settings_search, settings_tray, settings_empty_search,
+    settings_search_opened, settings_search_picked, settings_connected, themes, connected_tokyo_day,
+    interface_size_large, settings_interface_size, audio_processing_page, audio_processing_standard,
+    alert_settings, settings_file_damaged, settings_error_log, settings_error_log_empty,
+    settings_diagnostics_debug,
+}
+
 pub fn settings_page(s: &mut App) {
     settings_at(s, SettingsPage::Servers);
 }
@@ -140,11 +159,6 @@ pub fn settings_audio_voice(s: &mut App) {
     s.ui.voice_db = Some(-18.0);
 }
 
-pub fn settings_audio_voice_light(s: &mut App) {
-    settings_audio_voice(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// The same with the noise of a quiet room, which stays under the threshold.
 pub fn settings_audio_voice_quiet(s: &mut App) {
     settings_audio_voice(s);
@@ -229,11 +243,6 @@ pub fn settings_streaming_even_out(s: &mut App) {
     settings_streaming(s);
     s.even_out_streams = true;
     s.home.streaming.surfaces.set_lower(true);
-}
-
-pub fn settings_streaming_even_out_light(s: &mut App) {
-    settings_streaming_even_out(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// The microphone menu open inside the window: it draws above the panel.
@@ -374,11 +383,6 @@ pub fn settings_connected(s: &mut App) {
     s.open_settings(SettingsPage::Servers);
 }
 
-pub fn settings_light(s: &mut App) {
-    settings_audio(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// Different themes for light and dark, in dark.
 pub fn themes(s: &mut App) {
     settings_appearance(s);
@@ -386,15 +390,10 @@ pub fn themes(s: &mut App) {
     s.appearance.dark_theme = settings::ThemeName::Ember;
 }
 
-pub fn connected_light(s: &mut App) {
-    connected(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-    s.appearance.light_theme = settings::ThemeName::Ocean;
-}
-
 /// A bundled light theme whose own colours are too pale for the channels' background.
 pub fn connected_tokyo_day(s: &mut App) {
-    connected_light(s);
+    connected(s);
+    s.appearance.scheme = settings::ColorScheme::Light;
     s.appearance.light_theme_id = Some("tokyo-night-day".into());
 }
 

@@ -189,6 +189,7 @@ fn parse(text: &str) -> Option<(bool, Colors)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::folder;
 
     const NIGHT: &str = r##"
 mode = "dark"
@@ -208,13 +209,6 @@ accent = "#205ea6"
 background = "#fffcf0"
 foreground = "#100f0f"
 "##;
-
-    fn folder(name: &str) -> std::path::PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("flexspeak-omarchy-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        root
-    }
 
     fn install(home: &Path, layout: &str, name: &str, colors: Option<&str>) {
         let current = home.join(layout);

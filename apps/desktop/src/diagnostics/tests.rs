@@ -46,8 +46,7 @@ fn a_native_crash_says_where_it_was() {
         }
         return;
     }
-    let folder = std::env::temp_dir().join(format!("flexspeak-crash-{}", std::process::id()));
-    fs::create_dir_all(&folder).unwrap();
+    let folder = crate::testing::folder("crash");
     let ended = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -203,8 +202,7 @@ fn harmless_webrtc_lines_are_kept_for_debugging_only() {
 
 #[test]
 fn compress_replaces_the_log_with_a_gzip_of_it() {
-    let dir = std::env::temp_dir().join(format!("flexspeak-log-test-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    let dir = crate::testing::folder("log-test");
     let path = dir.join("flexspeak-20260101-000000-01.jsonl");
     fs::write(&path, "{\"msg\":\"a\"}\n".repeat(1000)).unwrap();
     compress(&path).unwrap();

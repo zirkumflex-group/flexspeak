@@ -1,15 +1,12 @@
 use super::*;
 use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::synced::SyncedServer;
 use anyhow::Context;
 
 #[test]
 fn a_damaged_file_is_described_without_quoting_from_it_and_kept_under_a_free_name() {
-    let folder = std::env::temp_dir().join(format!("flexspeak-damaged-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&folder);
-    fs::create_dir_all(&folder).unwrap();
+    let folder = crate::testing::folder("damaged");
     let path = folder.join("settings.json");
     fs::write(
         &path,
@@ -207,8 +204,7 @@ fn a_full_file_from_an_older_build_keeps_every_choice() -> Result<()> {
         "debug_logging": true,
         "interface_size": 110
     });
-    let root = std::env::temp_dir().join(format!("flexspeak-old-file-{}", std::process::id()));
-    fs::create_dir_all(&root)?;
+    let root = crate::testing::folder("old-file");
     let path = root.join("settings.json");
     fs::write(&path, serde_json::to_vec(&old)?)?;
     let read = load(&path)?.context("the file is there")?;
@@ -535,11 +531,7 @@ fn settings_are_portable_and_missing_fields_have_defaults() -> Result<()> {
 
 #[test]
 fn save_replaces_complete_settings_and_failed_load_preserves_the_file() -> Result<()> {
-    let root = std::env::temp_dir().join(format!(
-        "flexspeak-settings-test-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-    ));
+    let root = crate::testing::folder("settings-test");
     let path = root.join("settings.json");
     assert_eq!(load(&path)?, None);
     assert!(

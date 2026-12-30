@@ -15,6 +15,16 @@ use super::settings_pages::settings_page;
 use super::setup::setup;
 use Program::{Six, Three};
 
+scenes! {
+    setup_name, setup_name_missing, setup_address_wrong, setup_invitation, setup_ts6_offer,
+    setup_ts3_offer, setup_teamspeak_offer, setup_teamspeak_importing, setup_teamspeak_unread,
+    setup_teamspeak_nothing, setup_ts3_done, setup_ts3_problem, setup_ts6_done,
+    setup_teamspeak_servers, setup_teamspeak_twelve, setup_ts6_audio, setup_again, setup_sign_in,
+    setup_sign_in_reading, setup_sign_in_done, setup_sign_in_empty, setup_sign_in_failed,
+    setup_from_account, settings_servers_import, settings_servers_import_many,
+    settings_servers_imported, setup_account_identities,
+}
+
 /// Bookmarks as TeamSpeak has them: a name, which may be empty, and an address.
 type Bookmarks<'a> = &'a [(&'a str, &'a str)];
 
@@ -199,11 +209,6 @@ pub fn setup_ts6_done(s: &mut App) {
     with_identity(s);
 }
 
-pub fn setup_ts6_done_light(s: &mut App) {
-    setup_ts6_done(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// Bookmarks of both programs, the two they share once.
 pub fn setup_teamspeak_servers(s: &mut App) {
     begin(s, &[Six, Three]);
@@ -326,11 +331,6 @@ pub fn setup_account_identities(s: &mut App) {
 pub fn settings_servers_import(s: &mut App) {
     settings_page(s);
     found_for_settings(s, THREE_SERVERS);
-}
-
-pub fn settings_servers_import_light(s: &mut App) {
-    settings_servers_import(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// More servers than the window has room for: the list scrolls, its buttons stay.

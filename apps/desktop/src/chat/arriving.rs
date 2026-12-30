@@ -1,7 +1,5 @@
 //! Lines that come in: from people, from the server, and pokes.
 
-use chrono::Local;
-
 use super::records::Kept;
 use super::text::plain;
 use super::{Chat, Entry, Incoming, Kind, LIMIT, Room, Scope, Sent, clock};
@@ -162,7 +160,7 @@ impl Chat {
                 name: place.clone(),
             });
         }
-        let now = Local::now();
+        let now = crate::clock::now();
         let mention = self.names_me(&scope, kind, own, &text);
         self.entries.push_back(Entry {
             id: self.next,

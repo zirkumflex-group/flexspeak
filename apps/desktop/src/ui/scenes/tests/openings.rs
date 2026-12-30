@@ -30,7 +30,7 @@ fn a_flavour_tapped_online_opens_its_card_when_the_server_answers() {
         crate::Message::MonsterAnswer(Answer::Added(Ok(api::Can {
             id: 999,
             flavour: "khaotic".into(),
-            at: chrono::Utc::now().timestamp(),
+            at: crate::clock::timestamp(),
             rarity: Rarity::Rare,
             seed: 5,
             legacy: false,
@@ -149,7 +149,7 @@ fn open_a_can(rt: &mut Runtime<App>, mut each: impl FnMut(&Runtime<App>)) -> f32
     let mut took = 0.0;
     while rt.state.monster.reveal.is_some() {
         assert!(took < 20.0, "still at {:?}", beat(rt));
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
         took += 1.0 / 60.0;
         each(rt);
     }
@@ -177,7 +177,7 @@ fn an_opening_runs_by_itself_and_ends_with_its_card_in_the_cabinet() {
     assert!(rt.find("monster-replay").is_some());
     // And it stays at rest: nothing starts over.
     for _ in 0..240 {
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
         assert_eq!(beat(&rt), None);
     }
 }

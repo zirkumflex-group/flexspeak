@@ -384,10 +384,9 @@ fn sign_out_returns_to_the_first_step() {
 
 #[test]
 fn choosing_the_accounts_settings_applies_them_and_sends_nothing_back() {
-    let root = std::env::temp_dir().join(format!("flexspeak-settings-sync-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = crate::testing::folder("settings-sync");
     let path = root.join("settings.json");
-    let mut rt = runtime(settings_sync_choose, (1100.0, 900.0));
+    let mut rt = runtime(account_sync_choose, (1100.0, 900.0));
     settle(&mut rt);
     rt.state.settings_path = Some(path.clone());
     assert!(rt.find("settings-sync-computer").is_some());
@@ -426,7 +425,7 @@ fn choosing_the_accounts_settings_applies_them_and_sends_nothing_back() {
 #[test]
 fn a_card_asks_which_settings_to_keep_until_it_is_answered() {
     use crate::settings_sync::Effect;
-    let mut rt = runtime(settings_sync_notice, crate::MIN_SIZE);
+    let mut rt = runtime(account_sync_notice, crate::MIN_SIZE);
     let root = temp_settings(&mut rt, "sync-notice");
     settle(&mut rt);
     assert!(says(&rt, "Your account has 4 servers, this computer 3."));
@@ -455,7 +454,7 @@ fn a_card_asks_which_settings_to_keep_until_it_is_answered() {
 /// Together they would hide most of a small window.
 #[test]
 fn the_card_about_your_settings_waits_until_the_one_about_usage_data_is_answered() {
-    let mut rt = runtime(settings_sync_notice_data, crate::MIN_SIZE);
+    let mut rt = runtime(account_sync_notice_data, crate::MIN_SIZE);
     let root = temp_settings(&mut rt, "sync-notice-data");
     settle(&mut rt);
     assert!(rt.find("notice-sync").is_none());

@@ -292,7 +292,7 @@ fn sharing_dialog_fits_small_windows_and_keeps_actions_visible_while_scrolling()
     let (x, y) = rt.find("share-scroll").unwrap();
     for _ in 0..8 {
         rt.wheel(x, y, -120.0);
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
     }
     run(&mut rt, 30, 1.0 / 60.0);
     let audio_after = rt.presented("share-audio-bitrate").unwrap().0[1];

@@ -475,8 +475,7 @@ mod tests {
         assert!(parse_file(b"").is_empty());
         assert!(parse_file(b"hello world").is_empty());
         assert!(parse_file(&EXPORTED[..40]).is_empty());
-        let dir = std::env::temp_dir().join(format!("flexspeak-ts3-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::folder("ts3");
         let path = dir.join("not.whisperlist");
         std::fs::write(&path, b"{}").unwrap();
         assert!(read_file(&path).is_err());
@@ -556,8 +555,7 @@ mod tests {
 
     #[test]
     fn reads_lists_from_a_settings_database() {
-        let dir = std::env::temp_dir().join(format!("flexspeak-ts3-db-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::folder("ts3-db");
         let path = dir.join("settings.db");
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch(

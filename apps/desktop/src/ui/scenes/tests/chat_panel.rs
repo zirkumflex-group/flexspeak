@@ -43,7 +43,7 @@ fn line_in(rt: &Runtime<App>, place: &str) -> u64 {
 fn middle_click(rt: &mut Runtime<App>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.button_down(x, y, PointerButton::Middle);
     rt.button_up(x, y, PointerButton::Middle);
     settle(rt);

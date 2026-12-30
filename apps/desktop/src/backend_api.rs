@@ -672,9 +672,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn a_session_under_the_old_name_moves_to_the_new_one() {
-        let dir =
-            std::env::temp_dir().join(format!("flexspeak-legacy-session-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::testing::folder("legacy-session");
         let settings = dir.join("settings.json");
         assert_eq!(load_session(&settings), None);
         write_session(&legacy_session_path(&settings), Some("token-1")).unwrap();
@@ -702,9 +700,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn the_session_file_is_private_and_goes_on_sign_out() {
-        let dir =
-            std::env::temp_dir().join(format!("flexspeak-backend-session-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::testing::folder("backend-session");
         let path = session_path(&dir.join("settings.json"));
         assert_eq!(read_session(&path), None);
         write_session(&path, Some("token-1")).unwrap();

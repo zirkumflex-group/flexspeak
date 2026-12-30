@@ -201,9 +201,7 @@ mod tests {
 
     #[test]
     fn the_list_is_there_again_at_the_next_launch() {
-        let folder =
-            std::env::temp_dir().join(format!("flexspeak-flavours-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::testing::folder("flavours");
         let settings = folder.join("settings.json");
         read_kept(&settings);
         assert_eq!(flavours().len(), FLAVOURS.len());

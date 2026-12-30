@@ -1,12 +1,19 @@
 //! Setup from its account step on, and the permissions a Mac asks for.
 
 use super::account::{
-    SCENE_EMAIL, code_step, own_identity, passkey_step, scene_me, settings_sync_choose, unnamed,
+    SCENE_EMAIL, account_sync_choose, code_step, own_identity, passkey_step, scene_me, unnamed,
     use_scene_server,
 };
 use super::dark;
 use crate::permissions::{Kind, Status};
 use crate::{App, onboarding};
+
+scenes! {
+    setup, devices, permissions_not_asked, permissions_allowed, permissions_denied,
+    permissions_mixed, permissions_windows, setup_account, setup_account_code,
+    setup_account_passkey, setup_account_username, setup_account_identity, setup_account_signed_in,
+    setup_account_choose,
+}
 
 pub fn setup(s: &mut App) {
     dark(s);
@@ -71,7 +78,7 @@ pub fn setup_account_signed_in(s: &mut App) {
 
 /// The account signed in to there has other settings than this computer.
 pub fn setup_account_choose(s: &mut App) {
-    settings_sync_choose(s);
+    account_sync_choose(s);
     let (sync, saved) = (std::mem::take(&mut s.settings_sync), s.saved.take());
     setup_account_signed_in(s);
     s.settings_page = None;

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
-use chrono::{Local, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{NaiveDate, NaiveDateTime, Timelike};
 
 /// Enough for a very long session; the oldest go first.
 const LIMIT: usize = 1000;
@@ -94,7 +94,7 @@ pub struct Log {
 
 impl Log {
     pub fn add(&mut self, tone: Tone, name: impl Into<String>, action: impl Into<String>) {
-        self.add_at(Local::now().naive_local(), tone, name, action);
+        self.add_at(crate::clock::now().naive_local(), tone, name, action);
     }
 
     pub fn add_at(

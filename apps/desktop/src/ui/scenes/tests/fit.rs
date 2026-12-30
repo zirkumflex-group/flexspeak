@@ -5,17 +5,19 @@ use super::*;
 use crate::whisper::{Entry, Whom};
 use rune::{OverflowKind, OverflowWarning};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Between the smallest window and a large one: the size the app opens with, and one where rows
-/// begin to wrap.
-const BETWEEN: [(f32, f32); 2] = [(1180.0, 790.0), (900.0, 700.0)];
-
+/// Each scene in the smallest window, in a large one, at the size the app opens with, and at one
+/// where rows begin to wrap. That last one is in light mode, so every scene is drawn in it too.
+/// With `FLEXSPEAK_SCENES` naming a file, what each came to goes there, for `scripts/scenes.py`.
 #[test]
 fn every_scene_builds_and_fits_its_window() {
     let wrong = Mutex::new(Vec::new());
+    let file = std::env::var_os("FLEXSPEAK_SCENES");
+    let prints = file.as_ref().map(|_| Mutex::new(Vec::<String>::new()));
     let check = |rt: &mut Runtime<App>, name: &str, window: &str| {
         run(rt, 30, 1.0 / 30.0);
+        // The last frame as the window draws it, so the scene's glyphs and pictures are made too.
+        rt.frame(0.0);
         assert!(
             rt.find("content").is_some(),
             "{name}, {window}: there is no content"
@@ -24,37 +26,59 @@ fn every_scene_builds_and_fits_its_window() {
         let found = warnings.iter().filter(|warning| !is_meant(warning));
         let found = found.map(|warning| format!("{name}, {window}: {}", warning.message));
         wrong.lock().unwrap().extend(found);
-    };
-    // Hundreds of scene runs take most of the suite's time, so they are spread over every core, and
-    // a window is used again wherever that shows the same as a new one. One scene at a time:
-    // neighbours in the list are alike, so fixed shares left one thread with all the slow ones.
-    let next = AtomicUsize::new(0);
-    let take = || SCENES.get(next.fetch_add(1, Ordering::Relaxed));
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                while let Some(&(name, scene)) = take() {
-                    let mut rt = runtime(scene, crate::MIN_SIZE);
-                    check(&mut rt, name, "smallest window");
-                    longest_names(&mut rt.state);
-                    rt.invalidate();
-                    check(&mut rt, name, "smallest window, longest names");
-                    put_away(rt);
-
-                    let mut rt = runtime(scene, (1600.0, 1000.0));
-                    check(&mut rt, name, "large window");
-                    for size in BETWEEN {
-                        rt.set_viewport(size, 2.0);
-                        check(&mut rt, name, &format!("window of {size:?}"));
-                    }
-                    put_away(rt);
-                }
-            });
+        if let Some(prints) = &prints {
+            let line = format!("{name}\t{window}\t{:016x}", print(rt));
+            prints.lock().unwrap().push(line);
         }
+    };
+    // These take most of the suite's time, so a window is used again wherever that shows the same
+    // as a new one.
+    for_every_scene(|name, scene| {
+        let mut rt = runtime(scene, crate::MIN_SIZE);
+        check(&mut rt, name, "760x560");
+        longest_names(&mut rt.state);
+        rt.invalidate();
+        check(&mut rt, name, "760x560, longest names");
+        put_away(rt);
+
+        let mut rt = runtime(scene, (1600.0, 1000.0));
+        check(&mut rt, name, "1600x1000");
+        rt.set_viewport((1180.0, 790.0), 2.0);
+        check(&mut rt, name, "1180x790");
+        rt.set_viewport((900.0, 700.0), 2.0);
+        rt.state.appearance.scheme = crate::settings::ColorScheme::Light;
+        rt.invalidate();
+        check(&mut rt, name, "900x700, light");
+        put_away(rt);
     });
+    if let (Some(file), Some(prints)) = (file, prints) {
+        let mut prints = prints.into_inner().unwrap();
+        prints.sort();
+        std::fs::write(file, prints.join("\n")).unwrap();
+    }
     let wrong = wrong.into_inner().unwrap();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The frame just drawn as one number, which stays the same for as long as the picture does. What
+/// a shader paints by itself, a can or a video, isn't in it.
+fn print(rt: &mut Runtime<App>) -> u64 {
+    use rune::render::Kind;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    for part in rt.instances() {
+        let mut part = *part;
+        // Where a letter or a picture lies in memory depends on what was drawn before it.
+        match Kind::from_f32(part.params[1]) {
+            Some(Kind::Glyph) => (part.uv, part.border) = ([0.0; 4], [0.0; 4]),
+            Some(Kind::Image) => part.uv = [0.0; 4],
+            _ => {}
+        }
+        format!("{part:?}").hash(&mut hash);
+    }
+    let drawn = rt.frame_snapshot(0.0).snapshot;
+    format!("{:?}{:?}", drawn.clear_color, drawn.commands).hash(&mut hash);
+    hash.finish()
 }
 
 /// Names stay in one piece as long as there is room for it, and break where they read best.

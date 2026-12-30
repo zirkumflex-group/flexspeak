@@ -229,12 +229,7 @@ mod tests {
 
     #[test]
     fn a_fresh_file_is_read_once_and_a_stale_one_is_ignored() {
-        let dir = std::env::temp_dir().join(format!(
-            "flexspeak-resume-{}-{}",
-            std::process::id(),
-            seconds(SystemTime::now())
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::folder("resume");
         let path = path(&dir.join("settings.json"));
         assert_eq!(path, dir.join("resume.json"));
         let resume = Resume::new(
@@ -308,12 +303,7 @@ mod tests {
 
     #[test]
     fn a_file_from_an_older_build_reconnects_its_one_server() {
-        let dir = std::env::temp_dir().join(format!(
-            "flexspeak-resume-old-{}-{}",
-            std::process::id(),
-            seconds(SystemTime::now())
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::folder("resume-old");
         let path = path(&dir.join("settings.json"));
         let now = SystemTime::now();
         let old = serde_json::json!({

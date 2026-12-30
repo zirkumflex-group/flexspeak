@@ -92,9 +92,7 @@ mod tests {
 
     #[test]
     fn levels_come_back_in_the_next_run_and_a_broken_file_does_no_harm() {
-        let dir =
-            std::env::temp_dir().join(format!("flexspeak-voice-memory-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::folder("voice-memory");
         let settings = dir.join("settings.json");
         let file = dir.join("voice-levels.json");
         let _ = fs::remove_file(&file);

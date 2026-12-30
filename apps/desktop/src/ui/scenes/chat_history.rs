@@ -2,7 +2,17 @@
 
 use super::chat::{INES, MARA, THEO, chat_pokes, chat_tabs, chat_talk, mara, poke_line, say};
 use super::connected::{connected, member};
-use crate::{App, chat, settings};
+use crate::{App, chat};
+
+scenes! {
+    chat_history_tabs, chat_history_open, chat_grouped, chat_grouped_channels, chat_grouped_people,
+    chat_grouped_private, chat_grouped_history, chat_tabs_all, chat_grouped_all, chat_feed_grouped,
+    chat_feed_grouped_channels, chat_feed_grouped_people, chat_feed_grouped_channel,
+    chat_feed_grouped_person, chat_feed_elsewhere, chat_many_channels, chat_many_people,
+    chat_many_send_to, chat_history_unread, chat_grouped_history_unread, chat_restored,
+    chat_restored_feed, chat_restored_tabs, chat_welcome, chat_welcome_feed, chat_teamspeak_links,
+    chat_pokes_bbcode, chat_private_hidden, chat_line_menu_left,
+}
 
 /// Earlier in the evening you were in Raid night and AFK; what was said there stays to read.
 fn chat_past(s: &mut App) {
@@ -248,7 +258,7 @@ pub fn chat_restored(s: &mut App) {
     connected(s);
     s.chat_options.hidden = false;
     // Yesterday evening by this computer's clock, whatever today is.
-    let midnight = chrono::Local::now()
+    let midnight = crate::clock::now()
         .date_naive()
         .and_hms_opt(0, 0, 0)
         .and_then(|time| time.and_local_timezone(chrono::Local).single())
@@ -322,7 +332,7 @@ pub fn writer(name: &str) -> String {
 
 /// Midnight today by this computer's clock, in Unix seconds, for history from last night.
 fn last_midnight() -> i64 {
-    chrono::Local::now()
+    crate::clock::now()
         .date_naive()
         .and_hms_opt(0, 0, 0)
         .and_then(|time| time.and_local_timezone(chrono::Local).single())
@@ -382,11 +392,6 @@ pub fn chat_welcome(s: &mut App) {
     }
     chat_talk(s);
     s.server_mut().chat.open(chat::Scope::Server, "");
-}
-
-pub fn chat_welcome_light(s: &mut App) {
-    chat_welcome(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// In the feed it is the first line, tagged Server.

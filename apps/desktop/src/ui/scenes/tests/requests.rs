@@ -106,6 +106,6 @@ fn deny_says_when_it_is_for_good() {
     let mut rt = runtime(sharing, crate::MIN_SIZE);
     settle(&mut rt);
     hover(&mut rt, "deny");
-    rt.frame(rt.help_delay + 0.2);
+    rt.step_headless(rt.help_delay + 0.2);
     assert!(rt.help_tooltip().is_none());
 }

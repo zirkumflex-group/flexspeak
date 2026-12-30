@@ -504,7 +504,7 @@ fn a_chunk_is_read_where_it_falls_and_a_shrunken_file_is_noticed() {
     assert_eq!(reader.read(4, 3).unwrap(), vec![4, 5, 6]);
     assert!(reader.read(8, 4).is_err());
 
-    let path = std::env::temp_dir().join(format!("flexspeak-chat-file-{}", std::process::id()));
+    let path = crate::testing::folder("chat-file").join("a.bin");
     std::fs::write(&path, b"0123456789").unwrap();
     let source = Source::Path(path.clone());
     let reader = Reader::open(&source).unwrap();

@@ -7,6 +7,22 @@ use super::cans::{sample_cans, stocked};
 use super::saved;
 use crate::{App, SettingsPage, Tab, settings};
 
+scenes! {
+    account_sync_syncing, account_sync_up_to_date, account_sync_choose, account_sync_offline,
+    account_sync_notice, account_sync_notice_data, monster_flavours_unreachable,
+    monster_flavour_failed, monster_leaderboard_failed, monster_leaderboard,
+    monster_leaderboard_legendary, monster_leaderboard_hidden, monster_leaderboard_local,
+    monster_person_loading, monster_person, monster_signed_in, monster_signed_out,
+    account_signed_in, account_erasing, account_delete, account_delete_failed, account_deleting,
+    account_delete_usage_data, data_notice, data_notice_usage, data_notice_reports,
+    account_session_ended, monster_loading, monster_unreachable, monster_import_failed,
+    monster_adding, account_sign_in_email, account_sign_in_code, account_sign_in_code_wrong,
+    account_sign_in_code_expired, account_sign_in_passkey, account_sign_in_passkey_confirm,
+    account_sign_in_passkey_waiting, account_sign_in_passkey_existing, account_sign_in_naming,
+    account_sign_in_username, account_sign_in_username_taken, account_username, account_unnamed,
+    monster_leaderboard_unnamed, account_sign_in_identity, account_sign_in_identity_linked,
+}
+
 /// Signed in to the collection server on Settings' Profile page, settings sync's first check
 /// out. The steps run on their own, so no request goes anywhere and nothing is saved.
 fn settings_sync_started(s: &mut App, seen: i64) -> crate::settings_sync::SettingsSync {
@@ -49,12 +65,12 @@ fn settings_sync_answer(
     s.settings_sync = sync;
 }
 
-pub fn settings_sync_syncing(s: &mut App) {
+pub fn account_sync_syncing(s: &mut App) {
     s.settings_sync = settings_sync_started(s, 3);
 }
 
 /// The account's copy is the one this computer last saw, checked two minutes ago.
-pub fn settings_sync_up_to_date(s: &mut App) {
+pub fn account_sync_up_to_date(s: &mut App) {
     let sync = settings_sync_started(s, 3);
     let copy = s.saved.as_ref().map(|saved| settings_sync_copy(3, saved));
     let now = Instant::now();
@@ -63,7 +79,7 @@ pub fn settings_sync_up_to_date(s: &mut App) {
 }
 
 /// First contact, and the account keeps other settings: nothing changes until a choice.
-pub fn settings_sync_choose(s: &mut App) {
+pub fn account_sync_choose(s: &mut App) {
     let sync = settings_sync_started(s, 0);
     let servers = [
         "voice.friday.gg",
@@ -85,20 +101,20 @@ pub fn settings_sync_choose(s: &mut App) {
 }
 
 /// The same question anywhere but on the Account page and in setup: on a card.
-pub fn settings_sync_notice(s: &mut App) {
-    settings_sync_choose(s);
+pub fn account_sync_notice(s: &mut App) {
+    account_sync_choose(s);
     s.settings_page = None;
     s.tab = Tab::Home;
 }
 
 /// With the card about usage data above it, as after signing in on a new computer.
-pub fn settings_sync_notice_data(s: &mut App) {
-    settings_sync_notice(s);
+pub fn account_sync_notice_data(s: &mut App) {
+    account_sync_notice(s);
     s.recap = crate::recap::Recap::in_memory();
     s.problem_reports = None;
 }
 
-pub fn settings_sync_offline(s: &mut App) {
+pub fn account_sync_offline(s: &mut App) {
     let sync = settings_sync_started(s, 3);
     let problem = crate::backend_api::Problem {
         error: crate::backend_api::OFFLINE.into(),
@@ -233,11 +249,6 @@ pub fn monster_leaderboard(s: &mut App) {
     s.monster.section = crate::monster::Section::Leaderboard;
 }
 
-pub fn monster_leaderboard_light(s: &mut App) {
-    monster_leaderboard(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 pub fn monster_leaderboard_legendary(s: &mut App) {
     monster_leaderboard(s);
     s.monster.ranking = crate::monster::Ranking::Legendary;
@@ -339,7 +350,7 @@ pub fn account_delete_failed(s: &mut App) {
         Some("Can't reach the Flexspeak server. Check your connection.".into());
 }
 
-pub fn recap_delete(s: &mut App) {
+pub fn account_delete_usage_data(s: &mut App) {
     account_signed_in(s);
     s.ui.recap_delete = true;
 }

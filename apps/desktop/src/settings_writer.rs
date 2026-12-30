@@ -351,8 +351,7 @@ pub mod tests {
 
     #[test]
     fn only_what_somebody_else_wrote_counts_as_an_edit() {
-        let folder = std::env::temp_dir().join(format!("flexspeak-edited-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::testing::folder("edited");
         let path = folder.join("settings.json");
         let writer = Arc::new(Writer::new(settings::save_over));
         assert!(!writer.edited(&path), "there is none yet");

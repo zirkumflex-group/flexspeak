@@ -11,11 +11,11 @@ fn a_press_anywhere_on_an_offered_streams_box_watches_it() {
     let [x, y, width, height] = rect(&rt, "tile-s2");
     let mut asked = |rt: &mut Runtime<App>, x: f32, y: f32| {
         rt.pointer_move(x, y);
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
         assert_eq!(rt.cursor(), rune::Cursor::Pointer);
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
         let mut watches = 0;
         while let Ok(command) = commands.try_recv() {
             watches += usize::from(

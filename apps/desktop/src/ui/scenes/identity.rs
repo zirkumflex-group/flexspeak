@@ -6,9 +6,14 @@ use std::time::{Duration, Instant};
 use super::connected::connected;
 use super::server_list::{identities, server_edit_connected};
 use super::servers::drop_connection;
+use crate::App;
 use crate::client::{Cause, Group};
 use crate::identity_app::Card;
-use crate::{App, settings};
+
+scenes! {
+    alert_identity_gone, identity_guest, identity_reading, identity_failed, identity_failed_others,
+    identity_other, identity_changing, identity_known, identity_stranger, identity_change,
+}
 
 /// Connected as a guest: in no group but the ones everybody is in.
 fn guest(s: &mut App) {
@@ -42,11 +47,6 @@ fn card(s: &mut App, card: Card) {
 
 pub fn identity_guest(s: &mut App) {
     guest(s);
-}
-
-pub fn identity_guest_light(s: &mut App) {
-    guest(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// TeamSpeak's settings are being read.
@@ -110,7 +110,7 @@ pub fn identity_change(s: &mut App) {
 }
 
 /// The identity a server connects with isn't on this computer.
-pub fn identity_gone(s: &mut App) {
+pub fn alert_identity_gone(s: &mut App) {
     super::connected::home(s);
     s.servers[0].identity = "f".repeat(40);
     s.alerts.raise_at(

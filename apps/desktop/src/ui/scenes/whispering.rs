@@ -1,11 +1,25 @@
 //! Push-to-talk and whisper lists: the pages, the editor, and a whisper under way.
 
 use super::connected::{connected, member};
-use super::servers::{another_server, servers_rail};
+use super::servers::{another_server, servers};
 use super::settings_pages::settings_at;
 use super::tree::{channel_tree, channel_tree_large};
 use crate::whisper::Key as WhisperKey;
-use crate::{App, SettingsPage, client, settings, transmission};
+use crate::{App, SettingsPage, client, transmission};
+
+scenes! {
+    push_to_talk_page, push_to_talk_connected, push_to_talk_no_key, settings_whisper_empty,
+    settings_whisper, settings_whisper_taken, settings_whisper_recording, settings_whisper_edit,
+    settings_whisper_edit_many, settings_whisper_edit_away, settings_whisper_edit_servers,
+    settings_whisper_new, settings_whisper_new_picked, settings_whisper_search,
+    settings_whisper_search_none, settings_whisper_group, settings_whisper_group_new,
+    settings_whisper_group_away, settings_whisper_import, settings_whisper_import_many,
+    settings_whisper_import_unread, settings_whisper_imported, settings_whisper_edit_taken,
+    settings_whisper_import_empty, connected_whispering, connected_whisper_toggled,
+    connected_whisper_nobody, connected_whisper_muted, connected_whisper_elsewhere,
+    connected_whisper_deleted, whispered, member_menu_whisper, member_menu_whisper_several,
+    channel_menu_whisper, whisper_new_from_menu,
+}
 
 /// Settings with push-to-talk chosen and its key set.
 pub fn push_to_talk_page(s: &mut App) {
@@ -106,11 +120,6 @@ pub fn settings_whisper_edit_taken(s: &mut App) {
     connected_altis(s);
     whisper_page(s, [crate::whisper_app::Msg::Edit(1)]);
     s.taken_shortcuts = vec![crate::shortcuts::Binding::Whisper(WhisperKey::List(1))];
-}
-
-pub fn settings_whisper_taken_light(s: &mut App) {
-    settings_whisper_taken(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// A server whose channels the exported list names, with people in them.
@@ -218,11 +227,6 @@ pub fn settings_whisper_recording(s: &mut App) {
 pub fn settings_whisper_edit(s: &mut App) {
     connected_altis(s);
     whisper_page(s, [crate::whisper_app::Msg::Edit(0)]);
-}
-
-pub fn settings_whisper_edit_light(s: &mut App) {
-    settings_whisper_edit(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// Twelve people on the list: they scroll, and the buttons stay.
@@ -444,7 +448,7 @@ pub fn connected_whisper_muted(s: &mut App) {
 
 /// A whisper on one server while another is on screen.
 pub fn connected_whisper_elsewhere(s: &mut App) {
-    servers_rail(s);
+    servers(s);
     s.whisper = whisper_lists();
     let raid = s.rail_sessions().nth(1).expect("raid").id;
     let channels = s.server().state.channels.clone();

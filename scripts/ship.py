@@ -34,6 +34,7 @@ CRATES = ["--locked", "-p", "flexspeak", "-p", "flexspeak-api", "-p", "flexspeak
           "-p", "flexspeak-leveler", "-p", "flexspeak-synth"]
 APP_LINT = ["cargo", "clippy", *CRATES, "--all-targets", "--", "-D", "warnings"]
 APP_TEST = ["cargo", "test", *CRATES]
+VENDOR_TEST = ["cargo", "test", "--locked", "-p", "tsclientlib", "-p", "tsproto"]
 
 
 def output(*args, **kwargs):
@@ -146,11 +147,26 @@ def checks(files):
     return quick, heavy
 
 
+def vendored():
+    """The tests of the patched TeamSpeak library in vendor/, unless it is what last passed them in
+    this build folder. It changes every few weeks, and building them takes minutes."""
+    mark = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target", "ship/vendored")
+    now = output("git", "rev-parse", f"{tree()}:vendor").strip()
+    if mark.is_file() and mark.read_text() == now:
+        return True
+    if subprocess.run(VENDOR_TEST, cwd=ROOT, stderr=subprocess.STDOUT).returncode:
+        return False
+    mark.parent.mkdir(parents=True, exist_ok=True)
+    mark.write_text(now)
+    return True
+
+
 def app(_options):
     """The app's tests, with Clippy beside them (ci.yml). Cargo compiles for one command at a time
     in a folder, so Clippy starts once the tests are built and run, and Cargo is free again: before
     that, one would only wait for the other. Both run to the end, whatever the other says. A Clippy
     that found nothing gets one line, so that failed tests stay at the end, where `check` looks."""
+    library = vendored()
     with tempfile.TemporaryFile() as report:
         def lint():
             return subprocess.Popen(APP_LINT, cwd=ROOT, stdout=report, stderr=subprocess.STDOUT)
@@ -164,6 +180,8 @@ def app(_options):
                 clippy = lint()
         clippy = clippy or lint()  # the tests didn't compile
         failed = [name for name, process in (("Clippy", clippy), ("The tests", tests)) if process.wait()]
+        if not library:
+            failed.append("The TeamSpeak library's tests")
         report.seek(0)
         said = report.read().splitlines(keepends=True)
         sys.stdout.buffer.write(b"\nClippy:\n" + b"".join(said if clippy.returncode else said[-1:]))

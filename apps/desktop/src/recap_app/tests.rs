@@ -343,10 +343,7 @@ fn the_question_about_deleting_goes_with_the_account_it_was_about() {
 /// A folder with a can from before there were accounts, and its settings.json, which isn't
 /// written yet.
 fn can_from_before(name: &str) -> (PathBuf, PathBuf) {
-    let name = format!("flexspeak-{name}-{}", std::process::id());
-    let root = std::env::temp_dir().join(name);
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::testing::folder(name);
     let settings = root.join("settings.json");
     let mut before = monster::Tracker::default();
     before.open(Some(&settings));
@@ -510,9 +507,7 @@ fn signing_in_from_settings_takes_the_cans_on_this_computer_along() {
 
 #[test]
 fn turning_reports_off_forgets_this_computer() {
-    let root = std::env::temp_dir().join(format!("flexspeak-telling-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::testing::folder("telling");
     let mut app = untold();
     app.settings_path = Some(root.join("settings.json"));
     // Left from an earlier time: a yes begins with a new number, and nothing from before it.

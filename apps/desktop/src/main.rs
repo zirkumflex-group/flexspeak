@@ -17,6 +17,7 @@ mod chat_preview;
 mod chat_share;
 mod chat_store;
 mod client;
+mod clock;
 mod command_flow;
 mod connection_charts;
 mod contacts;
@@ -72,6 +73,8 @@ mod stamp;
 mod streaming;
 mod system_appearance;
 mod teamspeak_app;
+#[cfg(test)]
+mod testing;
 mod themes;
 mod trackers;
 mod transmission;

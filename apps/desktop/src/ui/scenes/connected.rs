@@ -5,6 +5,12 @@ use std::time::{Duration, Instant};
 use super::saved;
 use crate::{App, ServerSession, Tab, client, hub, settings, usage};
 
+scenes! {
+    home, connected, connected_quiet, connected_system_clients, connected_deafened, member_states,
+    streaming_elsewhere, live_elsewhere, own_channel_only, limited, connection_card, statistics,
+    statistics_internals, microphone_on, talking_while_muted,
+}
+
 pub fn home(s: &mut App) {
     saved(s);
     s.server_mut().status = "Ready to connect".into();
@@ -264,7 +270,16 @@ pub fn statistics(s: &mut App) {
         s.ram_history
             .push(at, Some(92e6 + 4e6 * (x * 0.02).sin() + x * 2e4));
     }
-    s.process_usage.cpu_percent = Some(2.4);
+    s.process_usage = usage::ProcessUsage {
+        // Where the curve ends.
+        memory_bytes: Some(96_800_000),
+        memory_detail_bytes: Some(61 * 1024 * 1024),
+        cpu_percent: Some(2.4),
+    };
+    s.heap_usage = crate::memory::HeapUsage {
+        live: 36 * 1024 * 1024,
+        peak: 71 * 1024 * 1024,
+    };
     s.server_mut().connection_usage.loss_in = usage::LossIn {
         voice: Some(0.2),
         keepalive: Some(0.0),
@@ -297,11 +312,6 @@ pub fn microphone_on(s: &mut App) {
         servers: s.active.into_iter().collect(),
         until: Instant::now() + super::super::MIC_NOTICE * 60,
     });
-}
-
-pub fn microphone_on_light(s: &mut App) {
-    microphone_on(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// Said something while muted.

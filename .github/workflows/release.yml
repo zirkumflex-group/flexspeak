@@ -34,6 +34,7 @@ on:
       - '!.github/dependabot.yml'
       - '!.gitattributes'
       - '!scripts/ship.py'
+      - '!scripts/scenes.py'
       - '!scripts/test_*.py'
   workflow_dispatch:
 

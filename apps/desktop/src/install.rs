@@ -522,9 +522,7 @@ mod tests {
 
     #[test]
     fn replacing_keeps_the_old_file_until_the_copy_is_complete() {
-        let dir = std::env::temp_dir().join(format!("flexspeak-install-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testing::folder("install");
         let (from, to) = (dir.join("download"), dir.join("installed"));
         fs::write(&from, b"new").unwrap();
         fs::write(&to, b"old").unwrap();

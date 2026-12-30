@@ -8,8 +8,14 @@ use super::connected::connected;
 use super::lyl;
 use super::settings_pages::settings_at;
 use crate::chat::{Layout, Scope, TabBar};
-use crate::settings::ColorScheme;
 use crate::{App, SettingsPage, settings};
+
+scenes! {
+    settings_large_chat, settings_large_chat_none, large_chat, large_chat_feed, large_chat_tabs,
+    large_chat_search, large_chat_files, large_chat_sending, large_chat_empty, large_chat_lyl,
+    large_chat_wide_side, large_chat_dragging, large_chat_live, large_chat_live_two,
+    large_chat_watching,
+}
 
 /// Switches it on for the server on screen, which is saved for that.
 fn on(s: &mut App) {
@@ -70,11 +76,6 @@ pub fn large_chat(s: &mut App) {
     connected(s);
     evening_talk(s, "Lobby", ["Mara", "Theo", "Ines"]);
     on(s);
-}
-
-pub fn large_chat_light(s: &mut App) {
-    large_chat(s);
-    s.appearance.scheme = ColorScheme::Light;
 }
 
 /// Every conversation in one history: each line says where it went, private ones are tinted, and

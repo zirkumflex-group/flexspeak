@@ -3,8 +3,13 @@
 //! plates stand in for them here.
 
 use super::connected::{add_session, connected, member};
+use crate::App;
 use crate::client::{Channel, Group, JoinAccess, Snapshot, Typed};
-use crate::{App, settings};
+
+scenes! {
+    lyl, lyl_busy, lyl_marks, lyl_narrowed, lyl_empty, lyl_police, lyl_clans, lyl_move, lyl_names,
+    lyl_groups, lyl_groups_search, lyl_groups_none, lyl_channel_group, lyl_stats, lyl_stats_many,
+}
 
 /// Its channels in order: two spaces for each step in, the id, `*` for a password, the name.
 const CHANNELS: &str = include_str!("lyl-channels.txt");
@@ -272,11 +277,6 @@ pub fn lyl_clans(s: &mut App) {
     on_lyl(s, &people);
 }
 
-pub fn lyl_light(s: &mut App) {
-    lyl(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// Moving someone there: the list has the tree's headings and names.
 pub fn lyl_move(s: &mut App) {
     lyl(s);
@@ -318,11 +318,6 @@ pub fn lyl_groups(s: &mut App) {
     let id = person(s, "Finn");
     let _ = s.update(crate::Message::OpenGroups(vec![id]));
     s.sync_fields();
-}
-
-pub fn lyl_groups_light(s: &mut App) {
-    lyl_groups(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 fn searched(s: &mut App, query: &str) {

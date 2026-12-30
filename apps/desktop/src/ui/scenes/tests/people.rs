@@ -158,7 +158,7 @@ fn roles_without_a_picture_are_named() {
 
     let row = format!("member-{}", id("Finn"));
     hover(&mut rt, &row);
-    rt.frame(rt.help_delay + 0.2);
+    rt.step_headless(rt.help_delay + 0.2);
     let tip = rt
         .help_tooltip()
         .map(|(tip, _)| tip.to_owned())

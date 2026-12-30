@@ -689,7 +689,7 @@ fn stats(
         table = table.child(fact_words(t, "In channel", here));
     }
     let after_groups = here.is_some() || !groups.is_empty();
-    for (index, facts) in facts(stats, since, chrono::Local::now())
+    for (index, facts) in facts(stats, since, crate::clock::now())
         .into_iter()
         .filter(|facts| !facts.is_empty())
         .enumerate()

@@ -4,7 +4,27 @@ use super::account::signed_in;
 use super::chat::{chat_talk, say};
 use super::connected::connected;
 use super::saved;
-use crate::{App, Tab, chat, settings};
+use crate::{App, Tab, chat};
+
+scenes! {
+    monster_empty, monster_board, monster_add_confirm, monster_add_confirm_caffeine, monster_usual,
+    monster_add_line, monster_caffeine_plan, monster_caffeine_offered, monster_year_flavours,
+    monster_year_cards, monster_year_lit, monster_collection_every, monster_collection_rarity,
+    monster_viewer, monster_album, monster_album_missing, monster_album_search,
+    monster_flavour_usual, monster_caffeine, monster_caffeine_reading, monster_caffeine_options,
+    monster_caffeine_options_signed_in, monster_caffeine_quiet, monster_caffeine_sleep,
+    monster_caffeine_sleep_now, monster_caffeine_weight, caffeine_names, caffeine_names_long,
+    caffeine_low, monster_connected, monster_unboxed, monster_unboxed_rare, monster_unboxed_own,
+    monster_search, monster_search_none, monster_search_alias, monster_rarities, monster_common,
+    monster_uncommon, monster_rare, monster_mythic, monster_legendary, monster_opening_common,
+    monster_opening_uncommon, monster_opening_rare, monster_opening_mythic,
+    monster_opening_legendary, monster_opening_java, monster_opening_rehab, monster_opening_reserve,
+    monster_opening_espresso, monster_opening_other, monster_opening_dark, monster_opening_pale,
+    monster_opening_again, monster_opening_opened, monster_opening_live_common,
+    monster_opening_live_rare, monster_opening_live_legendary, monster_opening_card,
+    monster_can_hover, monster_can_lid, monster_can_base, monster_flavours, monster_flavours_empty,
+    monster_flavour, monster_flavour_aka, monster_flavour_new,
+}
 
 pub fn monster_empty(s: &mut App) {
     saved(s);
@@ -16,7 +36,7 @@ pub fn monster_empty(s: &mut App) {
 /// shape. Rarities come from a fixed key, so they spread as the odds say.
 fn year_of_cans() -> Vec<crate::monster::Can> {
     use crate::monster::{Can, draw, flavours};
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::timestamp();
     const DAY: i64 = 86_400;
     let mut cans = Vec::new();
     let mut state = 7u32;
@@ -64,7 +84,7 @@ pub fn can_rolling(rarity: crate::monster::Rarity) -> String {
 pub fn stocked(s: &mut App) {
     use crate::monster::{Can, Rarity};
     monster_empty(s);
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::timestamp();
     const DAY: i64 = 86_400;
     let mut cans = year_of_cans();
     for (i, (rarity, flavour)) in Rarity::ALL.into_iter().zip(NEWEST).enumerate() {
@@ -98,12 +118,6 @@ pub fn monster_add_confirm_caffeine(s: &mut App) {
     s.monster.confirming = Some(khaotic);
 }
 
-pub fn monster_add_confirm_caffeine_light(s: &mut App) {
-    monster_add_confirm_caffeine(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-    s.appearance.light_theme = settings::ThemeName::Ocean;
-}
-
 /// A line of flavours picked in the Add panel, instead of the likely ones.
 pub fn monster_add_line(s: &mut App) {
     monster_usual(s);
@@ -124,7 +138,7 @@ fn usual_cans() -> Vec<crate::monster::Can> {
         "khaotic",
         "ultra-peachy-keen",
     ];
-    let now = Local::now();
+    let now = crate::clock::now();
     let mut cans: Vec<Can> = Vec::new();
     let mut state = 9u32;
     let mut add = |at: i64, flavour: &str| {
@@ -177,15 +191,10 @@ pub fn monster_usual(s: &mut App) {
     s.monster.cans = usual_cans();
 }
 
-pub fn monster_usual_light(s: &mut App) {
-    monster_usual(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// A can tried out on the caffeine chart, four hours from now.
 pub fn monster_caffeine_plan(s: &mut App) {
     monster_usual(s);
-    s.ui.monster.plan = Some(chrono::Utc::now().timestamp() / 60 * 60 + 4 * 3600);
+    s.ui.monster.plan = Some(crate::clock::timestamp() / 60 * 60 + 4 * 3600);
 }
 
 /// The pointer on a flavour in the Add panel: the chart shows what a can of it now would do.
@@ -252,20 +261,10 @@ pub fn monster_album_search(s: &mut App) {
     s.sync_fields();
 }
 
-pub fn monster_viewer_light(s: &mut App) {
-    monster_viewer(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// The album of someone who has found a few flavours.
 pub fn monster_album(s: &mut App) {
     monster_usual(s);
     s.monster.section = crate::monster::Section::Flavours;
-}
-
-pub fn monster_album_light(s: &mut App) {
-    monster_album(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// Only the flavours still to find.
@@ -281,17 +280,12 @@ pub fn monster_flavour_usual(s: &mut App) {
     s.monster.section = crate::monster::Section::Flavour(white);
 }
 
-pub fn monster_flavour_usual_light(s: &mut App) {
-    monster_flavour_usual(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// Three cans today, five hours, two hours and ten minutes ago: the caffeine chart is still
 /// climbing from the last one.
 pub fn monster_caffeine(s: &mut App) {
     use crate::monster::{Can, Rarity};
     stocked(s);
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::timestamp();
     for (flavour, minutes) in [("ultra-white", 300), ("mango-loco", 120), ("original", 10)] {
         let id = s.monster.cans.len() as i64 + 1;
         s.monster.cans.push(Can {
@@ -304,22 +298,11 @@ pub fn monster_caffeine(s: &mut App) {
     }
 }
 
-pub fn monster_caffeine_light(s: &mut App) {
-    monster_caffeine(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-    s.appearance.light_theme = settings::ThemeName::Ocean;
-}
-
 /// The pointer rests on the chart three hours and twenty minutes ahead: a line, a point on
 /// the curve and the level it reads there.
 pub fn monster_caffeine_reading(s: &mut App) {
     monster_caffeine(s);
-    s.ui.caffeine_hover = Some(chrono::Utc::now().timestamp() / 60 * 60 + 200 * 60);
-}
-
-pub fn monster_caffeine_reading_light(s: &mut App) {
-    monster_caffeine_light(s);
-    s.ui.caffeine_hover = Some(chrono::Utc::now().timestamp() / 60 * 60 + 200 * 60);
+    s.ui.caffeine_hover = Some(crate::clock::timestamp() / 60 * 60 + 200 * 60);
 }
 
 /// The gear on the chart pressed: its rows unfold under it, Use my weight still off.
@@ -349,7 +332,7 @@ pub fn monster_caffeine_quiet(s: &mut App) {
 pub fn monster_caffeine_sleep(s: &mut App) {
     use crate::monster::{Can, Rarity};
     stocked(s);
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::timestamp();
     s.monster.cans.retain(|can| can.at < now - 48 * 3600);
     let id = s.monster.cans.len() as i64 + 1;
     s.monster.cans.push(Can {
@@ -369,22 +352,10 @@ pub fn monster_caffeine_sleep_now(s: &mut App) {
     }
 }
 
-pub fn monster_caffeine_sleep_light(s: &mut App) {
-    monster_caffeine_sleep(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-    s.appearance.light_theme = settings::ThemeName::Ocean;
-}
-
 /// Use my weight switched on under the chart, at 86 kg: its slider, and the half-life it
 /// comes to.
 pub fn monster_caffeine_weight(s: &mut App) {
     monster_caffeine_options(s);
-    s.caffeine_weight = Some(86);
-}
-
-pub fn monster_caffeine_weight_light(s: &mut App) {
-    monster_caffeine_light(s);
-    s.ui.caffeine_options = true;
     s.caffeine_weight = Some(86);
 }
 
@@ -393,7 +364,7 @@ pub fn monster_caffeine_weight_light(s: &mut App) {
 pub fn caffeine_names(s: &mut App) {
     use crate::monster::{Can, Rarity};
     connected(s);
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::timestamp();
     s.monster.cans.push(Can {
         id: 1,
         flavour: "ultra-white".into(),
@@ -423,12 +394,6 @@ pub fn caffeine_names_long(s: &mut App) {
     s.server_mut().streaming.streamers.insert(3);
 }
 
-pub fn caffeine_names_light(s: &mut App) {
-    caffeine_names(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-    s.appearance.light_theme = settings::ThemeName::Ocean;
-}
-
 /// Your level has just fallen under the mark: the notice offers to add a can.
 pub fn caffeine_low(s: &mut App) {
     use crate::monster::{Can, Rarity};
@@ -436,17 +401,11 @@ pub fn caffeine_low(s: &mut App) {
     s.monster.cans.push(Can {
         id: 1,
         flavour: "original".into(),
-        at: chrono::Utc::now().timestamp() - 5 * 3600 - 40 * 60,
+        at: crate::clock::timestamp() - 5 * 3600 - 40 * 60,
         rarity: Rarity::Common,
         seed: 0,
     });
     s.caffeine_low = true;
-}
-
-pub fn caffeine_low_light(s: &mut App) {
-    caffeine_low(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-    s.appearance.light_theme = settings::ThemeName::Ocean;
 }
 
 /// Mara opens a Legendary: her row lights up in its colour and the channel gets the card.
@@ -540,7 +499,7 @@ pub fn monster_rarities(s: &mut App) {
 /// so no two people match.
 pub fn sample_cans(seed: u32, busy: u32) -> Vec<crate::monster::Can> {
     use crate::monster::{Can, draw, flavours};
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::timestamp();
     const DAY: i64 = 86_400;
     let mut cans = Vec::new();
     let mut state = seed;
@@ -676,13 +635,6 @@ pub fn monster_opening_again(s: &mut App) {
     earlier.id = s.monster.cans[0].id - 1;
     s.monster.cans.insert(0, earlier);
     s.monster.start_reveal(identity, false);
-}
-
-/// The cabinet stays dark in a light theme.
-pub fn monster_opening_light_theme(s: &mut App) {
-    monster_opening_legendary(s);
-    s.appearance.ignore_omarchy = true;
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// The mouth has given, and the drink is on its way.

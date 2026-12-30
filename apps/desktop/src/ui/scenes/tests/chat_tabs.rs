@@ -8,7 +8,7 @@ fn double_clicking_someone_opens_their_private_chat() {
     settle(&mut rt);
     let (x, y) = rt.find("member-2").expect("Mara's row");
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     for _ in 0..2 {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -23,7 +23,7 @@ fn double_clicking_someone_opens_their_private_chat() {
     // Your own row has no chat to open.
     let (x, y) = rt.find("member-1").unwrap();
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     for _ in 0..2 {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);

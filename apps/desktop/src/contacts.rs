@@ -256,9 +256,7 @@ pub mod tests {
     }
 
     pub fn database(name: &str, records: Option<&[String]>) -> PathBuf {
-        let folder =
-            std::env::temp_dir().join(format!("flexspeak-contacts-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::testing::folder(name);
         let path = folder.join("settings.db");
         let _ = std::fs::remove_file(&path);
         let db = rusqlite::Connection::open(&path).unwrap();

@@ -8,9 +8,22 @@ use super::chat_history::chat_grouped;
 use super::connected::connected;
 use super::evening::evening_quiet;
 use super::multiview::multiview_four;
-use super::servers::servers;
+use super::servers::four_servers;
 use super::watching::watching_solo;
-use crate::{App, SettingsPage, chat, client, settings};
+use crate::{App, SettingsPage, chat, client};
+
+scenes! {
+    chat_tabs, chat_tabs_private, chat_new_messages, chat_search, chat_search_empty,
+    chat_search_none, chat_earlier, chat_line_menu, chat_composer_lines, chat_composer_limit,
+    chat_composer_cut, chat_unsent, chat_unsent_feed, chat_feed, chat_feed_private,
+    chat_feed_target, chat_empty, chat_offline, chat_tabs_stream, chat_feed_stream, chat_hidden,
+    chat_hidden_message, chat_hidden_private, chat_hidden_settings, chat_hidden_settings_file,
+    chat_hidden_fullscreen, chat_hidden_collection, chat_fullscreen, chat_fullscreen_files,
+    chat_streams, chat_fullscreen_streams, chat_stage_empty, chat_collection,
+    chat_collection_waiting, chat_pokes_tabs, chat_pokes_feed, chat_poke_menu, chat_servers,
+    chat_new_line, chat_found, chat_moved, chat_mention, chat_mention_feed, chat_drafts,
+    chat_grouped_drafts,
+}
 
 /// A line of chat at a fixed time, so previews don't change with the clock. Someone the tree
 /// shows keeps their line, as a received one does.
@@ -165,11 +178,6 @@ pub fn chat_tabs_private(s: &mut App) {
     s.sync_fields();
 }
 
-pub fn chat_tabs_light(s: &mut App) {
-    chat_tabs(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// The search just opened: its field stands in for the tabs, over the conversation.
 pub fn chat_search_empty(s: &mut App) {
     chat_tabs(s);
@@ -189,11 +197,6 @@ pub fn chat_search(s: &mut App) {
         say(s, scope, own, from, "Mara", text, "21:09");
     }
     s.sync_fields();
-}
-
-pub fn chat_search_light(s: &mut App) {
-    chat_search(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 pub fn chat_search_none(s: &mut App) {
@@ -298,11 +301,6 @@ pub fn chat_unsent(s: &mut App) {
     s.sync_fields();
 }
 
-pub fn chat_unsent_light(s: &mut App) {
-    chat_unsent(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// In the feed: one to Mara, and one to someone who has left since, which can't go again.
 pub fn chat_unsent_feed(s: &mut App) {
     chat_tabs(s);
@@ -335,11 +333,6 @@ pub fn chat_mention(s: &mut App) {
         "jan, can you take the left side tonight?",
         "21:08",
     );
-}
-
-pub fn chat_mention_light(s: &mut App) {
-    chat_mention(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 pub fn chat_mention_feed(s: &mut App) {
@@ -502,11 +495,6 @@ pub fn chat_fullscreen(s: &mut App) {
     s.ui.chat_input.focused = true;
 }
 
-pub fn chat_fullscreen_light(s: &mut App) {
-    chat_fullscreen(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// A file, an opened card and the server's own words in the talk, and a file waiting in the
 /// message box.
 pub fn chat_fullscreen_files(s: &mut App) {
@@ -666,11 +654,6 @@ pub fn chat_found(s: &mut App) {
     s.ui.chat_found = shown.iter().rev().nth(1).map(|entry| entry.id);
 }
 
-pub fn chat_found_light(s: &mut App) {
-    chat_found(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// Half written in the Lobby, and moved to another channel since: the box says who gets it now.
 pub fn chat_moved(s: &mut App) {
     chat_tabs(s);
@@ -691,7 +674,7 @@ pub fn chat_moved(s: &mut App) {
 /// Private messages waiting on a server that isn't on screen mark its tile on the rail.
 pub fn chat_servers(s: &mut App) {
     s.chat_options.hidden = false;
-    servers(s);
+    four_servers(s);
     if let Some(other) = s
         .sessions
         .iter_mut()

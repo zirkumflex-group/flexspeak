@@ -40,7 +40,7 @@ fn one_server_has_no_rail_and_its_name_lists_the_servers() {
     settle(&mut rt);
     let (x, y) = rt.find("server-switch").unwrap();
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.secondary_down(x, y);
     rt.secondary_up(x, y);
     settle(&mut rt);
@@ -48,7 +48,7 @@ fn one_server_has_no_rail_and_its_name_lists_the_servers() {
     assert!(rt.state.ui.servers_menu.is_none());
 
     // With several, the rail stands and the name switches between them too.
-    let mut rt = runtime(servers_rail, (900.0, 790.0));
+    let mut rt = runtime(servers, (900.0, 790.0));
     settle(&mut rt);
     assert!(rt.find("server-rail").is_some());
     let other = rt.state.sessions[1].id;
@@ -61,7 +61,7 @@ fn one_server_has_no_rail_and_its_name_lists_the_servers() {
 #[test]
 fn clicking_tiles_switches_servers_and_the_plus_offers_the_rest() {
     use crate::ui::state::ServersMenu;
-    let mut rt = runtime(servers_rail, (900.0, 790.0));
+    let mut rt = runtime(servers, (900.0, 790.0));
     settle(&mut rt);
     let first = rt.state.active.unwrap();
     let other = rt.state.sessions[1].id;
@@ -86,7 +86,7 @@ fn clicking_tiles_switches_servers_and_the_plus_offers_the_rest() {
 
 #[test]
 fn the_servers_name_is_in_the_title_bar_with_one_server_or_several() {
-    for scene in [connected as fn(&mut App), servers_rail] {
+    for scene in [connected as fn(&mut App), servers] {
         let mut rt = runtime(scene, (900.0, 790.0));
         settle(&mut rt);
         assert!(rect(&rt, "server-switch")[1] < theme::size::HEADER);
@@ -104,7 +104,7 @@ fn nothing_that_happens_on_a_server_moves_the_rail() {
             .map(|id| rect(&rt, &format!("rail-plate-{id}")))
             .collect::<Vec<_>>()
     };
-    let still = place(servers_rail);
+    let still = place(servers);
     assert_eq!(still.len(), 4);
     for scene in [
         servers_heard as fn(&mut App),
@@ -247,7 +247,7 @@ fn a_channel_that_does_not_let_you_talk_looks_unlike_a_muted_one() {
 
 #[test]
 fn ctrl_and_a_number_shows_that_server() {
-    let mut rt = runtime(servers_rail, (1280.0, 800.0));
+    let mut rt = runtime(servers, (1280.0, 800.0));
     settle(&mut rt);
     let servers: Vec<_> = rt.state.rail_sessions().map(|s| s.id).collect();
     for (number, shown) in [('2', 1), ('9', 1), ('1', 0)] {
@@ -285,7 +285,7 @@ fn a_tile_shows_the_server_state_without_a_fake_list() {
 /// On a server with very many channels you lose sight of yourself.
 #[test]
 fn find_me_brings_your_row_into_view_from_any_server() {
-    let mut rt = runtime(servers_rail, (1280.0, 800.0));
+    let mut rt = runtime(servers, (1280.0, 800.0));
     let raid = rt.state.rail_sessions().nth(1).unwrap().id;
     many_channels(&mut rt.state, raid);
     settle(&mut rt);
@@ -338,7 +338,7 @@ fn full_screen_says_when_another_server_hears_you() {
 
 #[test]
 fn right_clicking_a_server_in_the_rail_offers_disconnect() {
-    let mut rt = runtime(servers_rail, (900.0, 790.0));
+    let mut rt = runtime(servers, (900.0, 790.0));
     settle(&mut rt);
     let second = rt.state.rail_sessions().nth(1).unwrap();
     let (id, active) = (second.id, rt.state.active);

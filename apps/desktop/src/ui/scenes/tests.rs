@@ -41,6 +41,7 @@ use super::*;
 use crate::ui::home::initials;
 use crate::ui::theme;
 use rune::{Env, Runtime};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::super::state::ShareMenu;
@@ -71,7 +72,7 @@ fn runtime(scene: fn(&mut App), size: (f32, f32)) -> Runtime<App> {
     scene(&mut app);
     let mut rt = shown(app, size);
     rt.on_key = Some(crate::ui::keys::on_key);
-    rt.frame(0.0);
+    rt.step_headless(0.0);
     rt
 }
 
@@ -83,10 +84,19 @@ thread_local! {
 
 /// A window on `app`, with the fonts and glyphs of the last one [`put_away`] on this thread.
 fn shown(app: App, size: (f32, f32)) -> Runtime<App> {
+    shown_by(crate::ui::view, app, size)
+}
+
+/// The same with a view of the test's own around the window's.
+fn shown_by(
+    view: fn(&App, &mut rune::Cx<App>) -> rune::El,
+    app: App,
+    size: (f32, f32),
+) -> Runtime<App> {
     let env = Env::new(true, 2.0);
     match TEXT.take() {
-        Some(text) => Runtime::with_text(app, crate::ui::view, size, env, text),
-        None => Runtime::new(app, crate::ui::view, size, env),
+        Some(text) => Runtime::with_text(app, view, size, env, text),
+        None => Runtime::new(app, view, size, env),
     }
 }
 
@@ -94,6 +104,35 @@ fn shown(app: App, size: (f32, f32)) -> Runtime<App> {
 /// glyphs once too, and a test of many scenes took most of its time doing it for each.
 fn put_away(mut rt: Runtime<App>) {
     TEXT.set(Some(std::mem::take(rt.split_state_and_text_mut().1)));
+}
+
+/// Runs `check` on every scene, spread over every core. Each takes the next one that's left:
+/// neighbours in the list are alike, so fixed shares left one thread with all the slow ones.
+fn for_every_scene(check: impl Fn(&str, fn(&mut App)) + Sync) {
+    let next = AtomicUsize::new(0);
+    let take = || SCENES.get(next.fetch_add(1, Ordering::Relaxed));
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while let Some(&(name, scene)) = take() {
+                    check(name, scene);
+                }
+            });
+        }
+    });
+}
+
+/// `--scene` finds a scene by its name, and in light mode by that with `-light` after it.
+#[test]
+fn every_scene_has_a_name_of_its_own() {
+    let mut names = std::collections::HashSet::new();
+    for (name, _) in SCENES.iter() {
+        assert!(names.insert(name), "two scenes are called {name}");
+        assert!(in_light(name).is_none(), "{name} means another one too");
+        assert!(in_light(&format!("{name}-light")).is_some(), "{name}");
+    }
+    assert!(in_light("nothing-light").is_none());
 }
 
 thread_local! {
@@ -125,7 +164,7 @@ fn label_in(rt: &Runtime<App>, key: &str, ends: &[&str]) -> Option<String> {
 /// The tooltip that shows once the pointer has rested on an element.
 fn tooltip(rt: &mut Runtime<App>, key: &str) -> String {
     hover(rt, key);
-    rt.frame(rt.help_delay + 0.2);
+    rt.step_headless(rt.help_delay + 0.2);
     let shown = rt.help_tooltip().map(|(tip, _)| tip.to_owned());
     shown.unwrap_or_else(|| panic!("no tooltip on {key}"))
 }
@@ -171,7 +210,7 @@ fn hover(rt: &mut Runtime<App>, key: &str) {
 fn click(rt: &mut Runtime<App>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     settle(rt);
@@ -194,13 +233,13 @@ fn drag(rt: &mut Runtime<App>, from: &str, to: &str) {
     let (x, y) = rt.find(from).unwrap_or_else(|| panic!("no {from}"));
     let (to_x, to_y) = rt.find(to).unwrap_or_else(|| panic!("no {to}"));
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_down(x, y);
     rt.pointer_move((x + to_x) / 2.0, (y + to_y) / 2.0);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_move(to_x, to_y);
-    rt.frame(1.0 / 60.0);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     assert_eq!(
         rt.state
             .ui
@@ -216,12 +255,7 @@ fn drag(rt: &mut Runtime<App>, from: &str, to: &str) {
 }
 
 fn temp_settings(rt: &mut Runtime<App>, name: &str) -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "flexspeak-{name}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::testing::folder(name);
     rt.state.settings_path = Some(root.join("settings.json"));
     root
 }
@@ -248,7 +282,7 @@ fn offered(rt: &Runtime<App>) -> Vec<String> {
 
 fn click_at(rt: &mut Runtime<App>, x: f32, y: f32) {
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     settle(rt);
@@ -322,11 +356,11 @@ fn glides(rt: &mut Runtime<App>, key: &str, tile: &str) {
     let before = rect(rt, tile);
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     for _ in 0..6 {
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
     }
     let after = rect(rt, tile);
     let (now, count) = drawn(rt, tile);
@@ -364,7 +398,7 @@ fn frames(rt: &mut Runtime<App>, count: usize) {
 fn run(rt: &mut Runtime<App>, count: usize, dt: f64) {
     let mut left = count;
     while left > 0 {
-        rt.frame(dt);
+        rt.step_headless(dt);
         left -= 1;
         if rt.animating() || rt.needs_commit() || rt.stale() {
             continue;
@@ -373,7 +407,7 @@ fn run(rt: &mut Runtime<App>, count: usize, dt: f64) {
         // The frame in which something is due is one of its own, as is the one before it.
         let at_rest = ((until_due / dt).ceil() - 1.0).clamp(0.0, left as f64) as usize;
         if at_rest > 1 {
-            rt.frame(at_rest as f64 * dt);
+            rt.step_headless(at_rest as f64 * dt);
             left -= at_rest;
         }
     }
@@ -382,7 +416,7 @@ fn run(rt: &mut Runtime<App>, count: usize, dt: f64) {
 fn right_click(rt: &mut Runtime<App>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.secondary_down(x, y);
     rt.secondary_up(x, y);
     settle(rt);
@@ -437,7 +471,7 @@ fn press(rt: &mut Runtime<App>, key: &str) {
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     for _ in 0..20 {
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
     }
 }
 
@@ -450,6 +484,6 @@ fn key(rt: &mut Runtime<App>, key: rune::Key, cmd: bool) {
         },
     });
     for _ in 0..20 {
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
     }
 }

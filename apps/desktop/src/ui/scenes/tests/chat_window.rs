@@ -66,11 +66,11 @@ fn the_chats_top_edge_drags_its_height_which_is_kept() {
     let pull = |rt: &mut Runtime<App>, by: f32| {
         let (x, y) = rt.find("chat-edge").unwrap();
         rt.pointer_move(x, y);
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
         rt.pointer_down(x, y);
         for step in 1..=10 {
             rt.pointer_move(x, y + by * step as f32 / 10.0);
-            rt.frame(1.0 / 60.0);
+            rt.step_headless(1.0 / 60.0);
         }
         rt.pointer_up(x, y + by);
         settle(rt);
@@ -182,8 +182,8 @@ fn a_double_click_on_the_chats_button_sends_nothing() {
         }
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
     }
     settle(&mut rt);
     assert!(!rt.state.chat_options.hidden);
