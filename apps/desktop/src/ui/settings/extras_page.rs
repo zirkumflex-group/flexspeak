@@ -16,6 +16,7 @@ fn title(extra: Extra) -> &'static str {
     match extra {
         Extra::Whisper => "Whisper",
         Extra::Friends => "Friends and blocked people",
+        Extra::Drawing => "Drawing on streams",
         Extra::Monster => "Monster",
         Extra::Lyl => "LiveYourLife",
     }
@@ -25,6 +26,7 @@ fn detail(extra: Extra) -> &'static str {
     match extra {
         Extra::Whisper => "Talk to chosen people and channels only.",
         Extra::Friends => "Green and red names, with sounds of their own.",
+        Extra::Drawing => "Point, draw and write on a shared screen. Both of you need it on.",
         Extra::Monster => "The cans you drink: your caffeine, and a card for each.",
         Extra::Lyl => "Ranks beside names, highest on top, and the channels in order.",
     }
@@ -38,6 +40,10 @@ fn terms(extra: Extra) -> &'static str {
         }
         Extra::Friends => {
             "friends friend blocked block foe contacts mark mute colour color green red name import teamspeak ts3"
+        }
+        Extra::Drawing => {
+            "draw drawing on screen share annotate annotation mark pointer pen pencil eraser text \
+             write telestrator whiteboard viewers"
         }
         Extra::Monster => {
             "monster cans can energy drink caffeine collection cards tracker tracking leaderboard"
@@ -53,7 +59,7 @@ fn leads_to(extra: Extra) -> Option<&'static str> {
     match extra {
         Extra::Whisper | Extra::Friends => Some("Settings"),
         Extra::Monster => Some("Open"),
-        Extra::Lyl => None,
+        Extra::Drawing | Extra::Lyl => None,
     }
 }
 
@@ -242,6 +248,7 @@ pub(super) fn sections(s: &App, t: &Theme, k: &Kit) -> Vec<Section> {
         vec![
             extra(Extra::Whisper, &icons::EAR),
             extra(Extra::Friends, &icons::USERS),
+            extra(Extra::Drawing, &icons::PENCIL),
         ],
     )
     .untitled();

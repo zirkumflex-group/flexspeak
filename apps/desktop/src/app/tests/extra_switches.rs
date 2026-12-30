@@ -51,14 +51,20 @@ fn list(name: &str, key: &str) -> List {
 
 #[test]
 fn somebody_new_has_no_extras_and_a_switch_is_kept() {
+    let chosen = [
+        Extra::Monster,
+        Extra::Whisper,
+        Extra::Friends,
+        Extra::Drawing,
+    ];
     let (mut app, root) = saved_fixture("extras-new");
-    for extra in [Extra::Monster, Extra::Whisper, Extra::Friends] {
+    for extra in chosen {
         assert!(!app.extra_on(extra), "{extra:?}");
     }
     assert!(!app.lyl_known());
     let _ = app.update(Message::ShowTab(Tab::Monster));
     assert!(app.tab == Tab::Home, "there is no such page");
-    for extra in [Extra::Monster, Extra::Whisper, Extra::Friends] {
+    for extra in chosen {
         let _ = app.update(Message::Extra(extra, true));
         assert!(app.extra_on(extra), "{extra:?}");
     }
@@ -66,7 +72,7 @@ fn somebody_new_has_no_extras_and_a_switch_is_kept() {
     assert!(app.tab == Tab::Monster && app.settings_page.is_none());
     let mut again = App::with_devices(audio::Devices::default(), None);
     again.load_settings(root.join("settings.json"));
-    for extra in [Extra::Monster, Extra::Whisper, Extra::Friends] {
+    for extra in chosen {
         assert!(again.extra_on(extra), "{extra:?}");
     }
     drop((app, again));
@@ -186,6 +192,69 @@ fn switched_off_whispering_ends_gives_its_keys_away_and_keeps_its_lists() {
 }
 
 #[test]
+fn switched_off_drawing_ends_on_what_you_share_and_gives_its_key_away() {
+    use streaming::draw::{Canvas, Lets, Point};
+    let (mut app, root) = saved_fixture("extras-drawing");
+    let (_, _commands) = connection(&mut app);
+    assert!(!app.viewers_draw().offered);
+    let _ = app.update(Message::Extra(Extra::Drawing, true));
+    app.keybind_draft.toggle_drawing = "F20".into();
+    app.save_keybinds();
+    assert_eq!(app.shortcuts_given.toggle_drawing, "F20");
+    assert_eq!(on_disk(&app).drawing.key, "F20");
+
+    // A viewer draws on what you share.
+    let canvas = Canvas::new(app.viewers_draw(), true);
+    let status = streaming::publishing::Status {
+        active: true,
+        live: true,
+        canvas: Some(canvas.clone()),
+        ..Default::default()
+    };
+    let shared = streaming::Event::Publishing(status);
+    app.server_mut().streaming.update(shared);
+    let draws = |app: &App| {
+        let mut streamer = ui::scenes::drawing::Streamer::of(canvas.clone());
+        streamer.also(app, "Mara", |sheet| {
+            sheet.words(None, Point::new(0.5, 0.5), "here");
+        });
+        canvas.has_marks()
+    };
+    assert!(draws(&app));
+    // One press stops that, and the next lets them again.
+    let press = Message::Shortcut(shortcuts::Action::Drawing);
+    let _ = app.update(press.clone());
+    assert!(!canvas.lets().open && !canvas.has_marks());
+    assert!(!on_disk(&app).drawing.open);
+    let _ = app.update(press.clone());
+    assert!(canvas.lets().open);
+
+    assert!(draws(&app));
+    let _ = app.update(Message::Extra(Extra::Drawing, false));
+    assert!(!canvas.has_marks());
+    let off = Lets {
+        offered: false,
+        open: true,
+    };
+    assert_eq!((canvas.lets(), app.viewers_draw()), (off, off));
+    let _ = app.update(press);
+    assert!(app.drawing.open, "it is nobody's key any more");
+    assert_eq!(app.shortcuts_given.toggle_drawing, "");
+    assert_eq!(on_disk(&app).drawing.key, "F20", "for when it is back on");
+    // Its key is free, also in the file.
+    app.keybind_draft.toggle_mute = "F20".into();
+    app.save_keybinds();
+    assert!(on_disk(&app).validate().is_ok());
+
+    let _ = app.update(Message::Extra(Extra::Drawing, true));
+    assert_eq!(canvas.lets(), app.viewers_draw());
+    assert_eq!(app.shortcuts_given.toggle_mute, "F20");
+    assert_eq!(app.shortcuts_given.toggle_drawing, "", "mute has it now");
+    drop(app);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn who_never_whispered_can_still_say_what_happens_to_whispers_to_them() {
     let (mut app, root) = saved_fixture("extras-whisper-accept");
     let _ = app.update(Message::Whisper(whisper_app::Msg::Accept(false)));
@@ -262,11 +331,14 @@ fn a_switch_flipped_on_another_computer_is_flipped_here() {
     app.save_keybinds();
     // Back on there, while its key is taken here.
     app.apply_synced(settings::Synced::read(&serde_json::json!({
-        "extras": {"whisper": true}
+        "extras": {"whisper": true, "drawing": true},
+        "drawing": {"open": false, "colour": 4}
     })));
     assert!(app.extra_on(Extra::Whisper) && !app.monster_on());
     assert_eq!(app.whisper.lists[0].key, "");
     assert_eq!(app.keybinds.toggle_mute, "F20");
+    assert!(app.extra_on(Extra::Drawing) && !app.viewers_draw().open);
+    assert_eq!(app.drawing.colour, Some(4));
     drop(app);
     std::fs::remove_dir_all(root).unwrap();
 }

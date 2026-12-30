@@ -24,6 +24,8 @@ pub enum Extra {
     /// Friends and blocked people. The switch itself is `contacts::Settings::on`, from before
     /// there was a page for all of them.
     Friends,
+    /// Drawing on streams: viewers on what you share, and you on what you watch.
+    Drawing,
     /// The Monster page and everything the cans do elsewhere.
     Monster,
     /// LiveYourLife's ranks beside names, its people in their order, and its channels in one. Its Groups dialog knows the
@@ -52,6 +54,8 @@ pub struct Chosen {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub whisper: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub drawing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub monster: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lyl: Option<bool>,
@@ -65,8 +69,14 @@ impl Chosen {
     /// Takes the choices made in `other`, and keeps this one's where it has none.
     pub fn take(&mut self, other: Self) {
         self.whisper = other.whisper.or(self.whisper);
+        self.drawing = other.drawing.or(self.drawing);
         self.monster = other.monster.or(self.monster);
         self.lyl = other.lyl.or(self.lyl);
+    }
+
+    /// Whether drawing on streams is on, which it is only for whoever chose it.
+    pub fn drawing(&self) -> bool {
+        self.drawing == Some(true)
     }
 
     /// Whether whispering is on. Without a choice it is for whoever has a list or a key for it.
@@ -94,6 +104,7 @@ impl Chosen {
         match extra {
             Extra::Whisper => Some(&mut self.whisper),
             Extra::Friends => None,
+            Extra::Drawing => Some(&mut self.drawing),
             Extra::Monster => Some(&mut self.monster),
             Extra::Lyl => Some(&mut self.lyl),
         }
@@ -141,6 +152,7 @@ impl App {
         match extra {
             Extra::Whisper => self.extras.whisper(&self.whisper),
             Extra::Friends => self.contacts.on,
+            Extra::Drawing => self.extras.drawing(),
             Extra::Monster => self
                 .extras
                 .monster
@@ -188,7 +200,13 @@ impl App {
             "The switch applies for now but was not saved",
         );
         self.extras_changed();
-        if extra == Extra::Whisper && self.onboarding.is_none() && self.key_capture.is_none() {
+        if extra == Extra::Drawing {
+            let key = if on { self.drawing.key.as_str() } else { "" };
+            self.keybinds = self.keybinds.with_drawing(key, &self.whisper_in_use());
+            self.keybind_draft = self.keybinds.clone();
+        }
+        let keyed = matches!(extra, Extra::Whisper | Extra::Drawing);
+        if keyed && self.onboarding.is_none() && self.key_capture.is_none() {
             self.give_back_shortcuts();
         }
         if extra == Extra::Lyl && on {
@@ -208,7 +226,7 @@ impl App {
                 self.close_settings();
                 Message::ShowTab(Tab::Monster)
             }
-            Extra::Lyl => return Task::none(),
+            Extra::Drawing | Extra::Lyl => return Task::none(),
         };
         self.update(to)
     }
@@ -228,6 +246,7 @@ impl App {
             self.stop_whisper();
             (self.whisper_editor, self.whisper_import) = (None, None);
         }
+        self.drawing_changed();
         let lyl_off = !self.extra_on(Extra::Lyl);
         self.home.lyl_off = lyl_off;
         for session in &mut self.sessions {
@@ -377,7 +396,7 @@ mod tests {
         let mut here = Chosen {
             whisper: Some(false),
             monster: Some(false),
-            lyl: None,
+            ..Chosen::default()
         };
         here.take(read);
         assert_eq!(
@@ -385,7 +404,7 @@ mod tests {
             Chosen {
                 whisper: Some(false),
                 monster: Some(true),
-                lyl: None
+                ..Chosen::default()
             }
         );
     }

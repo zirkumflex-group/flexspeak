@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::account::SignInField;
+use super::drawing;
 use crate::alerts::Source;
 use crate::{
     AWAY_LENGTH, App, Message, SettingsPage, Tab, Task, chat, chat_preview, client, memory_log,
@@ -108,6 +109,7 @@ impl App {
                 shortcuts::Action::Mute => return self.update(Message::Mute),
                 shortcuts::Action::Deafen => return self.update(Message::Deafen),
                 shortcuts::Action::PushToTalk(_) => {}
+                shortcuts::Action::Drawing => self.update_drawing(drawing::Msg::Toggle),
                 shortcuts::Action::Whisper(key, pressed) => self.whisper_shortcut(key, pressed),
             },
             Message::PlaybackVolume(percent) => {
@@ -126,6 +128,7 @@ impl App {
             }
             Message::Whisper(msg) => return self.update_whisper(msg),
             Message::Contacts(msg) => return self.update_contacts(msg),
+            Message::Drawing(msg) => self.update_drawing(msg),
             Message::Recorded(recorded) => return self.shortcut_recorded(recorded),
             Message::StartOver => self.start_over(),
             Message::CopyErrorLog => return Task::Copy(self.alerts.history_text()),

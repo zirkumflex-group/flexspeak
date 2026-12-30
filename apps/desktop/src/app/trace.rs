@@ -311,6 +311,8 @@ fn trace_stream(session: u64, event: &streaming::Event) {
         Event::Streamers(streamers) => {
             tracing::debug!(target: "flexspeak::stream", session, ?streamers, "streamers")
         }
+        // As often as somebody types on a picture.
+        Event::Drawing => {}
     }
 }
 

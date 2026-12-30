@@ -165,6 +165,9 @@ fn harmless_webrtc_lines_are_kept_for_debugging_only() {
          host:udp:192.168.56.x:52708->b:1:1685921535:srflx:udp:176.198.77.x:51|C--I|-|0|0|7|-]\
          : Failed to send STUN ping  err=-1 id=67474b6b",
         "(physical_socket_server.cc:790): Socket::OPT_DSCP not supported.",
+        "(sctp_data_channel.cc:342): DataChannelObserver - adapter needed",
+        "(dcsctp_transport.cc:559): DcSctpTransport3->OnAborted(error=PEER_REPORTED, \
+         message=User-Initiated Abort, reason=Close called).",
     ] {
         assert!(harmless("libwebrtc", line), "{line}");
         assert!(!harmless("flexspeak", line));
@@ -173,6 +176,8 @@ fn harmless_webrtc_lines_are_kept_for_debugging_only() {
         "(video_receive_stream2.cc:863): Failed to decode frame. Return code: -1, SSRC: 7",
         "(srtp_transport.cc:201): Failed to unprotect RTP packet: size=1112, seqnum=5",
         "(connection.cc:1021): Failed to parse a STUN message",
+        "(dcsctp_transport.cc:559): DcSctpTransport3->OnAborted(error=TOO_MANY_RETRIES, \
+         message=Too many retransmissions of DATA).",
         "Binding request timed out",
         "",
     ] {

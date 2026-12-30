@@ -72,6 +72,24 @@ The player and its Stop button appear only while requesting or watching a stream
 
 The receiving UI reports the server version, negotiated video codec/parameters, decoder name, ICE candidate types (without IP addresses), video RTP packet/byte counts, decoded frames/FPS, UI updates and the publisher's version when the server reports it. CPU and memory are in the connection's card at the top right. Existing Statistics network counters describe the TeamSpeak transport; WebRTC media bytes are reported separately in Streaming.
 
+## Drawing on a share
+
+What it does for people is under [drawing on streams](controls-and-settings.md#drawing-on-streams). This is how it works.
+
+**The way.** Marks go straight between a viewer and whoever shares, over two WebRTC data channels on the connection that has the picture and the sound (`streaming/draw/channels.rs`); no server of ours is involved. What stays goes over one that is ordered and loses nothing. Where a pointer is goes over one that may lose it, since the next place makes up for it. Both ends make the channels with fixed numbers (`negotiated`), so nothing has to be agreed on.
+
+A connection with data channels has a data section in its offer, which an official client has never been offered here. So it is cut out of the offer that travels, and one line before the first section stands for it: `a=x-flexspeak-draw:<mid>`, an attribute that everybody who doesn't know it has to read past. A Flexspeak viewer puts the section back before answering, and for one who didn't the publisher adds the refusal to the answer itself (`streaming/sdp/data.rs`). The line is there while the streamer has the extra on. A viewer's app takes the section whether they have it on or not, so switching it on works in the middle of a stream; a streamer who does reaches those already watching only once they watch again.
+
+**What is sent** (`streaming/draw/wire.rs`). A place is a part of the picture's width and height in 16 bits each, so it is the same place however large either end shows the picture. A viewer's app sends what came together at most every 8 ms. The publisher's app decides what counts (`canvas.rs`): it takes nothing while drawing is off or from somebody who is blocked, at most 500 packets a second, 200 marks and 20,000 places from each viewer, and only that viewer's own marks can be changed or erased by them. Messages carry their length, so an older version reads past what a newer one adds.
+
+**On the shared screen** (Windows, `overlay.rs`) the marks are in ordinary transparent windows of Flexspeak's own that lie above the others. Clicks go through them, they never take the keyboard, and they are there only while there is something to see. A thread of their own paints them, with the processor and only where something changed, so a game's graphics card has nothing to do with it. Marks on a shared window follow it and stay under whatever covers it.
+
+Nothing of this touches a game: nothing is injected or hooked, no memory is read and no input is sent. The windows are also **not hidden from captures** (`WDA_EXCLUDEFROMCAPTURE`). That is what cheats do and what anti-cheat programs look for, so it has to stay that way. On a shared screen being captured is also how the viewers get to see the marks; the capture of a window has only that window, so there the publisher's app passes the marks on to the other viewers with Flexspeak (`Terms::in_picture`).
+
+**For whoever draws**, their own marks are there at once, painted by the GPU over the picture (`ui/marks.rs`), and the ones in the picture arrive underneath a moment later. A line grows with the mouse without the window being built again.
+
+Measured on the maintainer's PC on 2026-12-30, both ends on it: what a viewer draws was known to the publisher's app within 13 to 22 ms, and on the screen, in a picture captured from it, 14 ms after that. Not tried yet: a game with an anti-cheat program, an official TeamSpeak client watching a share that offers drawing, and the delay between two homes. `cargo test --locked -p flexspeak -- --ignored native::tests::drawing` plays two real connections, one of them with a viewer that ignores the line, and `draw::overlay` shows marks on a desktop nobody sees and, for a moment, one on the real screen.
+
 ## Resource and lifecycle bounds
 
 - Up to five receivers run at once, alongside your own share. Native decoding runs on a separate worker so peer setup does not block the voice loop.

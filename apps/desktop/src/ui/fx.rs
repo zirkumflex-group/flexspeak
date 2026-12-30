@@ -1,7 +1,7 @@
 //! The window's compositor: Rune's own frame, with received video drawn in the place of each
-//! video element, and the Monster cards' rune-fx layers and 3D cans in the place of theirs. A
-//! view marks an element with [`card_fx`]; the compositor finds the marked instances each frame
-//! and draws the matching layer there.
+//! video element and what is drawn on it over that, and the Monster cards' rune-fx layers and 3D
+//! cans in the place of theirs. A view marks an element with [`card_fx`]; the compositor finds
+//! the marked instances each frame and draws the matching layer there.
 
 use std::sync::mpsc::{
     Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, channel, sync_channel,
@@ -353,6 +353,7 @@ struct Ready {
 #[derive(Default)]
 pub struct Effects {
     videos: super::video::Videos,
+    marks: super::marks::Marks,
     cans: super::can3d::Cans,
     openings: super::opening::Openings,
     renderer: Option<(DeviceKey, Box<FxRenderer>)>,
@@ -460,6 +461,7 @@ impl Compositor<App> for Effects {
     /// again for the device it gets.
     fn release_gpu(&mut self) {
         self.videos.release_gpu();
+        self.marks.release_gpu();
         self.cans.release_gpu();
         self.openings.release_gpu();
         self.renderer = None;
@@ -482,6 +484,7 @@ impl Compositor<App> for Effects {
         f.rt.state.ui.warm_blur = false;
         let ready = self.warm(f);
         let video_visible = self.videos.prepare(f);
+        let marks = self.marks.prepare(f);
         let cans = if ready.cans {
             self.cans.prepare(f)
         } else {
@@ -520,9 +523,12 @@ impl Compositor<App> for Effects {
                     .blend(layer_blend(kind)),
             );
         }
-        self.moving =
-            ready.waiting || cans.moving || opening || layers.iter().any(FxLayer::is_animating);
-        if layers.is_empty() && !video_visible && !cans.visible && !opening {
+        self.moving = ready.waiting
+            || marks.moving
+            || cans.moving
+            || opening
+            || layers.iter().any(FxLayer::is_animating);
+        if layers.is_empty() && !video_visible && !marks.visible && !cans.visible && !opening {
             f.draw_ui();
             return;
         }
@@ -557,6 +563,7 @@ impl Compositor<App> for Effects {
             &mut |mut phase, site: &EffectSite<'_>| {
                 if let EffectPhase::Draw(pass) = &mut phase {
                     self.videos.draw(device, pass, site);
+                    self.marks.draw(device, pass, site);
                     if ready.cans {
                         self.cans.draw(key, device, pass, site);
                     }

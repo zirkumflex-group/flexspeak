@@ -5,6 +5,7 @@
 mod native;
 
 use super::{
+    draw::{Canvas, Lets},
     protocol,
     publishing::{Options, ShareSource, Still},
 };
@@ -93,6 +94,8 @@ pub struct Publisher {
     pub input: mpsc::Sender<Input>,
     pub output: mpsc::Receiver<Output>,
     pub stop: Stop,
+    /// What viewers draw on the shared picture, where they can at all.
+    pub canvas: Option<Arc<Canvas>>,
 }
 /// Stops a share's capture straight from the window.
 #[derive(Debug, Clone)]
@@ -120,6 +123,10 @@ impl Stop {
 impl Drop for Publisher {
     fn drop(&mut self) {
         self.stop.end();
+        // Marks go with the share, not when its thread is done, and none come after that.
+        if let Some(canvas) = &self.canvas {
+            canvas.set(Lets::default());
+        }
     }
 }
 
@@ -143,6 +150,7 @@ pub fn test_worker() -> (
                 active: active.clone(),
                 by_you: Arc::default(),
             },
+            canvas: Some(Canvas::new(super::draw::Lets::default(), true)),
         },
         commands,
         events,
@@ -210,6 +218,8 @@ pub fn start(options: Options) -> Result<Publisher> {
     let (cancel, cancelled) = watch::channel(false);
     let active = Arc::new(AtomicBool::new(true));
     let running = active.clone();
+    let canvas = super::draw::canvas_for(&options.source.kind, options.drawing);
+    let drawn = canvas.clone();
     std::thread::Builder::new()
         .name("stream-publisher".into())
         .spawn(move || {
@@ -217,7 +227,9 @@ pub fn start(options: Options) -> Result<Publisher> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                runtime.block_on(native::run(options, commands, cancelled, running, &events))
+                runtime.block_on(native::run(
+                    options, commands, cancelled, running, drawn, &events,
+                ))
             })();
             if let Err(error) = result {
                 let _ = events.try_send(Output::Failed(error));
@@ -234,5 +246,6 @@ pub fn start(options: Options) -> Result<Publisher> {
             active,
             by_you: Arc::default(),
         },
+        canvas,
     })
 }

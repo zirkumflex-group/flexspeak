@@ -133,6 +133,11 @@ pub(super) fn on_key(s: &mut App, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     {
         return true;
     }
+    // D takes out the tools to draw on a stream with, which have a few keys of their own, and
+    // Escape puts them away before it does anything to the stream.
+    if s.onboarding.is_none() && s.settings_page.is_none() && streams::drawing_key(s, key, tx) {
+        return true;
+    }
     // Escape brings a full-screen stream back into the window before anything else.
     if key.key == rune::Key::Escape && s.ui.fullscreen.is_some() && s.settings_page.is_none() {
         dispatch(s, tx, Message::LeaveFullscreen);

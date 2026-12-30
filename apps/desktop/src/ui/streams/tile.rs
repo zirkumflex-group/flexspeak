@@ -13,6 +13,7 @@ use super::controls::{
     stop_button,
 };
 use super::details::{TOOLS_CLEARANCE, stats, trouble};
+use super::drawing;
 use super::live_bar::share_title;
 use super::moving::{double_click_fullscreen, movable, moves};
 use super::names::{in_one_line, names, publisher_name, tucked, watch_blocked};
@@ -113,11 +114,17 @@ pub(super) fn tile(
             ),
         ),
     };
-    if several {
+    // Drawing on it, the mouse does nothing else to the stream.
+    let draws = drawing::on(s, &id);
+    if draws {
+        video = drawing::hand(s, video);
+    } else if several {
         video = movable(s, video, watch, mode);
     } else {
         video = double_click_fullscreen(video, &id);
     }
+    let small = mode == Mode::Thumbnail;
+    video = video.children(drawing::over(s, watch, [width, place[3]], small));
     if hides_pointer(s) {
         video = video.cursor(rune::Cursor::Hidden);
     }
@@ -168,7 +175,7 @@ pub(super) fn tile(
         // the pointer is over the stream, so nothing covers the picture otherwise.
         let hidden = tucked_away(s);
         let below = s.server().streaming.strip == Strip::Below;
-        let bar = lone_bar_up(s, watch);
+        let bar = lone_bar_up(s, watch) && !drawing::aside(s, &id);
         // The bar stays clear of the chat's button, and where it would run under the open chat
         // it is centred in what the chat leaves. The picture never moves.
         let chat = beside_chat(Part::Bar);
@@ -197,7 +204,9 @@ pub(super) fn tile(
                     also_live(s, t, supported(s), &tucked(s))
                         .map(|chips| holds_overlays("also-live", chips.justify_center())),
                 )
-                .child(
+                .child(drawing::placed(
+                    s,
+                    &id,
                     frosted(
                         t,
                         holds_overlays(
@@ -213,12 +222,14 @@ pub(super) fn tile(
                         ),
                     )
                     .key("solo-bar")
-                    .self_center()
                     .radius(radius::CARD),
-                )
+                    [width - chat, place[3]].map(|room| room - 2.0 * STAGE_PAD),
+                ))
                 .transition(bar_transition())
         });
-        let frame = focusable(s, t, pane_frame(s, t, &id, video), watch).children(overlay);
+        let frame = focusable(s, t, pane_frame(s, t, &id, video), watch)
+            .children(overlay)
+            .children(drawing::closed(s, t, watch, STAGE_PAD, chat));
         return right_click(frame, StreamMenu::Stream(id));
     }
     let mut frame = tile_frame(t, &id, video);
@@ -276,7 +287,7 @@ pub(super) fn tile(
     } else {
         controls(s, t, k, watch, mode, width - chat - 2.0 * TILE_PAD)
     };
-    let bar = if several {
+    let bar = if several && !draws {
         moves(s, bar, &watch.stream, mode)
     } else {
         bar
@@ -284,7 +295,8 @@ pub(super) fn tile(
     // The bar floats over the bottom of the picture while the pointer is over this stream, and
     // stays while it connects, so the picture has the whole box.
     let pad = if thumbnail { 4.0 } else { TILE_PAD };
-    let overlay = (bar_up(s, &id) || !receiving).then(|| {
+    let up = (bar_up(s, &id) || !receiving) && !drawing::aside(s, &id);
+    let overlay = up.then(|| {
         col()
             // A bar of its own in each size, so when the stream changes size one bar fades into
             // the next rather than its buttons sliding over each other.
@@ -299,19 +311,23 @@ pub(super) fn tile(
             .justify_end()
             .padding(pad)
             .pr(pad + chat)
-            .child(
+            .child(drawing::placed(
+                s,
+                &id,
                 frosted(t, holds_overlays("bar", bar))
                     .key("tile-bar")
-                    .self_center()
                     .radius(if thumbnail {
                         radius::CONTROL
                     } else {
                         radius::CARD
                     }),
-            )
+                [width - chat, place[3]].map(|room| room - 2.0 * pad),
+            ))
             .transition(bar_transition())
     });
-    frame.children(overlay)
+    frame
+        .children(overlay)
+        .children(drawing::closed(s, t, watch, pad, chat))
 }
 
 /// The frame of a stream that has the pane to itself, which is the pane. As with the box of one

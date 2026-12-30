@@ -9,6 +9,7 @@ use super::super::theme::{Theme, motion, radius, size};
 use super::super::widgets::{Variant, icon_button, vertical_divider};
 use super::super::{chat, icons};
 use super::controls::has_sound;
+use super::drawing;
 use super::live_bar::own_live;
 use super::names::{
     channel_title, hidden, in_one_line, names, offered, short, unwatched, watch_blocked,
@@ -17,6 +18,7 @@ use super::overlays::{close_menu, frosted, fullscreen, holds_overlays};
 use super::quick_share::voice_buttons;
 use super::stage::{STAGE_PAD, lone_offer, others, show_hidden, solo};
 use super::{on_stage, supported};
+use crate::app::drawing::Msg;
 use crate::streaming::{Strip, Watching};
 use crate::{App, Message};
 
@@ -328,6 +330,20 @@ pub(super) fn open_menu(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .key("stream-silence")
                 .shortcut("M"),
                 Message::ToggleStreamMute(id.clone()),
+            ));
+        }
+        // Yours to draw on, or already with the tools out.
+        let draws = drawing::on(s, id);
+        if draws || s.can_draw(id) {
+            menu = menu.item(pick(
+                MenuItem::new(if draws {
+                    "Stop Drawing"
+                } else {
+                    "Draw on Stream"
+                })
+                .key("stream-draw")
+                .shortcut("D"),
+                Message::Drawing(Msg::On((!draws).then(|| id.clone()))),
             ));
         }
         menu = menu.item(if fullscreen(s) && !solo(s) {

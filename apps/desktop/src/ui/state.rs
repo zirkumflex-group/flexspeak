@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use rune::TextEdit;
 
 use super::hover_list::HoverList;
-use super::{can3d, file_lists, home, monster, settings};
+use super::{can3d, file_lists, home, marks, monster, settings};
 use crate::{App, Message, Tab, client};
 
 /// What the servers' menu hangs from.
@@ -97,6 +97,66 @@ pub struct TileClick {
     pub when: Instant,
     /// The stage as it was before the click changed it.
     pub before: crate::streaming::Arrangement,
+}
+
+/// What you draw with on a picture.
+#[derive(Default)]
+pub struct Drawing {
+    /// The stream you draw on, by its ID on the server on screen. Its bar has the tools
+    /// meanwhile.
+    pub on: Option<String>,
+    pub tool: crate::streaming::draw::Tool,
+    /// The colours are open.
+    pub colours: bool,
+    /// What the button held down on the picture, or on the bar, does.
+    pub hold: Option<Hold>,
+    /// The mouse is over the picture with the pointer, or over words of yours with the text.
+    pub over: bool,
+    /// Where on the picture you are typing, and what.
+    pub words: Option<Words>,
+    pub typed: TextEdit,
+    /// How many times words were typed.
+    pub fields: u32,
+    /// Where the bar was dragged to: from the middle, in parts of the way to either side, and
+    /// up, in parts of the way to the top.
+    pub place: [f32; 2],
+    /// Where the bar is, in window points: left, top, width and height.
+    pub bar: [f32; 4],
+    /// It steps aside for what you draw or type where it is.
+    pub aside: bool,
+    /// The stream whose streamer has just turned drawing off, and how long its picture says so.
+    pub closed: Option<(String, Instant)>,
+}
+
+/// What the mouse button held down does while you draw.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Hold {
+    /// Nothing so far: let go here, it is a click.
+    Press,
+    Line,
+    /// Rubs out, from the last place it did on, in points of the picture.
+    Erase([f32; 2]),
+    /// Moves words of yours, held this far from where they stand. Let go before they have moved,
+    /// it is a click on them.
+    Words {
+        id: u16,
+        off: [f32; 2],
+        moved: bool,
+    },
+    /// Moves the bar, which had come this far from its place.
+    Bar([f32; 2]),
+}
+
+/// Words being typed on a picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Words {
+    pub at: crate::streaming::draw::Point,
+    /// What the picture's marks call them, once there are any.
+    pub id: Option<u16>,
+    /// What they said before, for Escape.
+    pub before: String,
+    /// Different for each time some are typed, as each has a field of its own.
+    pub time: u32,
 }
 
 /// Who the volume dialog is adjusting.
@@ -282,6 +342,12 @@ pub struct UiState {
     pub stream_focus: Option<String>,
     /// The last click on a stream, which the next one may make a double-click.
     pub tile_click: Option<TileClick>,
+    /// The tools to draw on a stream with.
+    pub drawing: Drawing,
+    /// How far in points the bar with those tools is from its place.
+    pub(super) bar_moved: rune::Live<[f32; 2]>,
+    /// The names beside other people's pointers on the streams.
+    pub(super) tags: marks::Tags,
     /// When the handle brought the small streams back, and where on the stage it was pressed,
     /// for as long as a double-click takes.
     pub streams_unfolded: Option<(Instant, (f32, f32))>,
@@ -440,6 +506,9 @@ impl Default for UiState {
             stream_hover: None,
             stream_focus: None,
             tile_click: None,
+            drawing: Drawing::default(),
+            bar_moved: rune::Live::new([0.0, 0.0]),
+            tags: marks::Tags::default(),
             fullscreen: None,
             window_fullscreen: false,
             share_advanced: false,

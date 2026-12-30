@@ -293,6 +293,57 @@ fn the_output_a_share_takes_its_sound_from_is_kept_on_this_computer_only() {
 }
 
 #[test]
+fn drawing_is_written_once_it_is_used_and_travels_without_its_shortcut() {
+    let untouched = serde_json::to_string(&Settings::default()).unwrap();
+    assert!(!untouched.contains("drawing"), "{untouched}");
+    let there = Settings {
+        drawing: Drawing {
+            open: false,
+            colour: Some(3),
+            key: "F9".into(),
+        },
+        ..Settings::default()
+    };
+    let text = serde_json::to_string(&there).unwrap();
+    assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), there);
+
+    let travelling = serde_json::to_value(Synced::from_settings(&there)).unwrap();
+    assert!(!travelling.to_string().contains("F9"), "{travelling}");
+    let mut here = Settings {
+        drawing: Drawing {
+            key: "F10".into(),
+            ..Drawing::default()
+        },
+        ..Settings::default()
+    };
+    Synced::read(&travelling).apply(&mut here);
+    let wanted = Drawing {
+        key: "F10".into(),
+        ..there.drawing
+    };
+    assert_eq!(here.drawing, wanted);
+    // An older version says nothing about it.
+    Synced::read(&serde_json::json!({})).apply(&mut here);
+    assert_eq!(here.drawing, wanted);
+}
+
+#[test]
+fn the_shortcut_for_drawing_counts_while_drawing_is_on_and_nothing_else_has_it() {
+    let mut saved = Settings {
+        drawing: Drawing {
+            key: "F9".into(),
+            ..Drawing::default()
+        },
+        ..Settings::default()
+    };
+    assert_eq!(saved.keybinds_in_use(), saved.keybinds);
+    saved.extras.drawing = Some(true);
+    assert_eq!(saved.keybinds_in_use().toggle_drawing, "F9");
+    saved.keybinds.toggle_mute = "F9".into();
+    assert_eq!(saved.keybinds_in_use(), saved.keybinds);
+}
+
+#[test]
 fn a_remembered_password_round_trips_sealed_and_is_left_out_when_not_remembered() {
     let plain = serde_json::to_string(&Server::new("one.example")).unwrap();
     assert!(!plain.contains("password"), "{plain}");

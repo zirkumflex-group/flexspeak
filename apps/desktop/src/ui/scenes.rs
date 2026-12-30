@@ -16,6 +16,7 @@ mod chat_files;
 mod chat_history;
 mod connected;
 mod dialogs;
+pub mod drawing;
 mod evening;
 pub mod identity;
 pub mod large_chat;
@@ -48,6 +49,7 @@ pub static SCENES: LazyLock<Vec<Scene>> = LazyLock::new(|| {
         chat_history::LIST,
         connected::LIST,
         dialogs::LIST,
+        drawing::LIST,
         evening::LIST,
         identity::LIST,
         large_chat::LIST,
@@ -108,6 +110,7 @@ fn dark(s: &mut App) {
 const EVERY_EXTRA: crate::extras::Chosen = crate::extras::Chosen {
     whisper: Some(true),
     monster: Some(true),
+    drawing: Some(true),
     lyl: None,
 };
 

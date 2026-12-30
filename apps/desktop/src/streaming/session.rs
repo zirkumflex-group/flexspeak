@@ -1008,6 +1008,7 @@ impl Session {
                 }
                 self.state(generation, Phase::Receiving, "");
             }
+            Some(rtc::Output::Drawing) => self.emit(Event::Drawing),
             Some(rtc::Output::Stats(mut stats)) => {
                 if let Some(data) = connection
                     .get_state()

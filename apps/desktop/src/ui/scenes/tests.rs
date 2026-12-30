@@ -8,6 +8,7 @@ mod chat_reach;
 mod chat_tabs;
 mod chat_window;
 mod collection;
+mod drawing;
 mod extras;
 mod fit;
 mod flavours;

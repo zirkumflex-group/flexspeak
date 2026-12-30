@@ -21,6 +21,7 @@ mod keys;
 mod launch;
 mod log;
 pub mod lyl;
+mod marks;
 mod members;
 mod menus;
 mod modals;
@@ -66,8 +67,8 @@ use launch::blur_warm_up;
 pub use launch::{Launch, STARTED_HIDDEN, headless, is_tool_flag, requested_size, run, tooling};
 pub use polling::{DEVICE_REFRESH, forward_settings_reports, forward_shortcuts};
 pub use state::{
-    ChatToast, Field, GroupsTab, JUST_MUTED, MIC_NOTICE, MUTED_TALK_GAP, MemberDrag, MicOpen,
-    ShareMenu, StreamMenu, UiState, UserVolumeTarget,
+    ChatToast, Drawing, Field, GroupsTab, JUST_MUTED, MIC_NOTICE, MUTED_TALK_GAP, MemberDrag,
+    MicOpen, ShareMenu, StreamMenu, UiState, UserVolumeTarget,
 };
 use style::{interface_zoom, style};
 pub use tasks::Task;

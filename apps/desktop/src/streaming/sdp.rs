@@ -19,6 +19,8 @@ use std::{
 };
 use tokio::sync::Notify;
 
+pub mod data;
+
 /// How long a description waits for the address a router gives this computer. It is normally
 /// there within a few tens of milliseconds; without it the description goes as it is.
 const GATHER: Duration = Duration::from_millis(150);

@@ -115,6 +115,8 @@ pub struct Options {
     /// Settings > Streaming, on by default: offer AV1 from the NVIDIA hardware encoder before
     /// VP8 (Windows, RTX 40 series and newer). Without such a GPU, VP8 is used.
     pub hardware_av1: bool,
+    /// What viewers may draw on it.
+    pub drawing: crate::streaming::draw::Lets,
 }
 
 /// The largest picture a share sends. A smaller source keeps its own size; nothing is

@@ -5,7 +5,8 @@
 //! makes it large, and dragging one onto another trades their places. Each stream has one bar,
 //! over the foot of its picture while the pointer moves there: who it is, its volume (the wheel
 //! over the stream turns it too), a ⋯ menu for the rest, full screen and the way out. A
-//! right-click on a stream has all of that where the pointer is.
+//! right-click on a stream has all of that where the pointer is. For whoever has that on, a pencil
+//! on the bar turns it into the tools to draw on the stream with ([`drawing`]).
 //! Going live is one click in the sidebar or on the empty stage; [`share_dialog()`] has everything
 //! else. You can run several shares at once, such as a screen and a camera, each with its own
 //! line in the sidebar's live bar, and see each one's own picture on the stage beside the streams
@@ -14,6 +15,7 @@
 mod arrange;
 mod controls;
 mod details;
+mod drawing;
 mod empty;
 mod live_bar;
 mod moving;
@@ -36,6 +38,7 @@ use crate::{App, Message};
 use arrange::pane_size;
 pub use controls::sound_key;
 pub(super) use controls::text_width;
+pub use drawing::key as drawing_key;
 use empty::no_streams;
 #[cfg(test)]
 pub(super) use live_bar::other_sources;

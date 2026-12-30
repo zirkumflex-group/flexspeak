@@ -126,6 +126,7 @@ pub async fn run(
     mut input: mpsc::Receiver<Input>,
     mut cancel: watch::Receiver<bool>,
     active: Arc<AtomicBool>,
+    canvas: Option<Arc<Canvas>>,
     events: &mpsc::Sender<Output>,
 ) -> Result<()> {
     if !active.load(Ordering::Acquire) {
@@ -320,8 +321,9 @@ pub async fn run(
                             pictures.wake(Instant::now());
                             let (factory, audio) = (factory.clone(), audio_track.clone());
                             let (callbacks, overflow, servers, codecs) = (callbacks.clone(), overflow.clone(), servers.clone(), codecs.clone());
+                            let canvas = canvas.clone().filter(|canvas| canvas.lets().offered);
                             negotiating.push(step(id, async move {
-                                let (peer, offer) = add_peer(&factory,video,&audio,id,callbacks,overflow,servers,quality,&codecs).await?;
+                                let (peer, offer) = add_peer(&factory,video,&audio,id,callbacks,overflow,servers,quality,&codecs,canvas).await?;
                                 Ok(Step::Offered(Box::new(peer), offer))
                             }));
                         },
@@ -470,6 +472,13 @@ pub async fn run(
                         pictures.sent(fresh, now);
                         fresh = false; last_video = now; frames += 1;
                         if frames == 1 { emit(events,Output::Ready { fast_capture: repeats, hardware_av1 })?; }
+                    }
+                }
+                _ = async { match &canvas { Some(canvas) => canvas.waiting().await, None => std::future::pending().await } } => {
+                    for out in canvas.iter().flat_map(|canvas| canvas.take()) {
+                        if let Some(channels) = peers.get(&out.key).and_then(|peer| peer.drawing.as_ref()) {
+                            channels.send(&out.marks, &out.pointer);
+                        }
                     }
                 }
                 _ = tick.tick() => {

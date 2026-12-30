@@ -34,7 +34,7 @@ use saved_servers::{narrowed, saved_servers, server_name, servers_overlay};
 pub(super) use sidebar::WORDS;
 use sidebar::{EDGE_LINE, side_handle, sidebar};
 pub(super) use voice_controls::{
-    VOICE_BUTTON, deafen_help, microphone_glyph, microphone_help, sound_glyph,
+    VOICE_BUTTON, deafen_help, microphone_glyph, microphone_help, sound_glyph, with_key,
 };
 
 pub fn normal(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut Vec<El>) -> El {

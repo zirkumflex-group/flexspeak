@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::draw::Sheet;
 use super::view::SLOTS;
 use super::{MAX_VOLUME, duck, playout};
 
@@ -198,6 +199,8 @@ pub struct Surface {
     seen: tokio::sync::Notify,
     /// Frames this session uploaded to the GPU for drawing.
     presented: std::sync::atomic::AtomicU64,
+    /// What is drawn on this stream.
+    sheet: Sheet,
 }
 
 impl Surface {
@@ -211,6 +214,16 @@ impl Surface {
     /// Wakes the window for each new planar upload.
     pub fn set_waker(&self, waker: rune::Waker) {
         *self.waker.lock().unwrap() = Some(waker);
+    }
+    /// Has the window show what changed on top of the picture.
+    pub fn wake(&self) {
+        if let Some(waker) = self.waker.lock().unwrap().as_ref() {
+            waker();
+        }
+    }
+    /// What you and others draw on this stream.
+    pub fn sheet(&self) -> &Sheet {
+        &self.sheet
     }
     /// This stream's playback volume, 0–3, on top of the app's playback volume. The playback
     /// mix eases what goes past full scale back in (see `audio::soft_limit`).
@@ -263,6 +276,7 @@ impl Surface {
         audio.leveler = flexspeak_leveler::Leveler::new(flexspeak_leveler::STREAMS);
         drop(audio);
         self.presented.store(0, Ordering::Relaxed);
+        self.sheet.begin(generation);
         generation
     }
     pub fn end(&self, generation: u64) {
@@ -280,6 +294,7 @@ impl Surface {
         }
         drop(state);
         drop(previous);
+        self.sheet.end(generation);
         let mut audio = self.audio();
         if audio.generation == generation {
             audio.active = false;
@@ -527,6 +542,9 @@ impl Default for Surfaces {
 impl Surfaces {
     pub fn get(&self, slot: usize) -> &Arc<Surface> {
         &self.slots[slot.min(SLOTS - 1)]
+    }
+    pub fn all(&self) -> &[Arc<Surface>] {
+        &self.slots
     }
     pub fn set_waker(&self, waker: rune::Waker) {
         for surface in &self.slots {

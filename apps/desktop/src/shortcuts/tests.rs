@@ -634,6 +634,7 @@ fn a_real_press_with_shift_held_mutes_once() {
         toggle_mute: "F22".into(),
         toggle_deafen: String::new(),
         push_to_talk: String::new(),
+        toggle_drawing: String::new(),
         extra_modifiers: true,
     };
     let whisper = crate::whisper::Settings::default();
@@ -673,6 +674,7 @@ fn extra_modifiers_leave_push_to_talk_its_combinations_while_it_is_used() {
         toggle_mute: "F21".into(),
         toggle_deafen: String::new(),
         push_to_talk: "Shift+F21".into(),
+        toggle_drawing: String::new(),
         extra_modifiers: true,
     };
     let bindings = keys.parse().unwrap();

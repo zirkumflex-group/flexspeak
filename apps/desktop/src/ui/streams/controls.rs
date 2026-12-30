@@ -10,6 +10,7 @@ use super::super::widgets::{
     Range, Variant, icon_button, lit_dot, pulse, slider_with_home, vertical_divider,
 };
 use super::super::{chat, icons};
+use super::drawing;
 use super::live_bar::{share_name, share_title, share_viewers_text, sound_toggle};
 use super::names::{in_one_line, names, short};
 use super::overlays::{
@@ -321,7 +322,8 @@ fn share_group(t: &Theme, share: &Status) -> El {
 }
 
 /// A stream's bar, one slim line in three parts: who it is, its sound (or who watches your own),
-/// and the ways to change and leave it. In full screen your own voice comes first. Over a large
+/// and the ways to change and leave it. While you draw on the stream, the tools for that are in
+/// place of the first two. In full screen your own voice comes first. Over a large
 /// stream it is as wide as what it holds; `width` is the most it may take. What doesn't fit
 /// gives way whole rather than cut short: the words after the name, then the volume's figure,
 /// then its slider.
@@ -364,16 +366,25 @@ pub(super) fn controls(
 
     // What the bar always holds, so what is left goes to the name and then to the slider.
     let buttons = |count: usize| count as f32 * (size::ICON_BUTTON + 2.0);
+    let ways = 1 + usize::from(large) + usize::from(more) + usize::from(own.is_some() || hides);
+    let voices = if voice {
+        buttons(2) + 1.0 + 2.0 * BAR_GAP
+    } else {
+        0.0
+    };
+    // The tools to draw with take the place of name and sound. That much is there before they
+    // are out, so the pencil that brings them stays under the pointer.
+    let tools = drawing::room(
+        s,
+        watch,
+        width - 20.0 - BAR_GAP - voices - buttons(ways + 1),
+    );
     let mut room = width
         - 20.0
         - 18.0
         - BAR_GAP
-        - buttons(1 + usize::from(large) + usize::from(more) + usize::from(own.is_some() || hides))
-        - if voice {
-            buttons(2) + 1.0 + 2.0 * BAR_GAP
-        } else {
-            0.0
-        }
+        - buttons(ways + usize::from(tools.is_some()))
+        - voices
         - if sound {
             size::ICON_BUTTON + BAR_GAP
         } else {
@@ -460,18 +471,46 @@ pub(super) fn controls(
             pulse(t.fair)
         })
         .child(name);
-    bar = bar
+    let about = row()
+        .key("about")
+        .min_w(0.0)
+        .shrink()
+        .gap(BAR_GAP)
+        .center_y()
         .child(if large { who } else { who.grow(1.0) })
         .children(
             sound.then(|| volume_group(s, t, watch, large, slider.then_some(slider_width), figure)),
         )
         .children(own.map(|share| share_group(t, share)));
+    // The wheel or a key that turns the sound shows that for a moment, over the tools as well.
+    let turned =
+        s.ui.bar_hold.as_ref().is_some_and(|hold| {
+            hold.volume && matches!(&hold.of, StreamMenu::Stream(of) if *of == id)
+        });
+    let out = tools.filter(|_| drawing::on(s, &id) && !turned);
+    let surface = s.server().streaming.surfaces.get(watch.slot);
+    let about = if out.is_some() {
+        about.opacity(0.0).inert()
+    } else {
+        about
+    };
+    let mut left = row()
+        .key("bar-left")
+        .h(size::ICON_BUTTON)
+        .min_w(tools.unwrap_or(0.0))
+        .shrink()
+        .center_y()
+        .child(if large { about } else { about.grow(1.0) })
+        .children(out.map(|room| drawing::tools(s, t, surface, room)));
     if !large {
+        left = left.grow(1.0);
         bar = bar.w_full();
     }
+    bar = bar.child(left);
     let ways = row()
         .gap(2.0)
         .center_y()
+        .children(tools.map(|_| drawing::pencil(s, t, &id)))
         .children(own.map(|share| {
             icon_button(
                 t,
@@ -496,6 +535,7 @@ pub(super) fn controls(
         .children(hides.then(|| hide_button(t, &watch.stream, has_sound(watch))))
         .child(match watch.own {
             Some(key) => hide_preview_button(t, key),
+            None if drawing::on(s, &id) => drawing::done(t),
             None => stop_button(t, id),
         });
     bar.child(ways)

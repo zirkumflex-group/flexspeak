@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use super::draw::Next;
 use super::surface::{Frame, Surface, Surfaces, Synced};
 use super::{Event, MAX_SHARES, MAX_VOLUME, MAX_WATCHES, Phase, Stats, StreamInfo, publishing};
 
@@ -114,6 +115,9 @@ pub struct View {
     evened: std::collections::HashMap<String, bool>,
     /// Generations stopped from this window, so a late state from them can't bring them back.
     stopped: u64,
+    /// What had happened to the marks on each picture when the window last asked
+    /// ([`Self::sync_marks`]).
+    marks: [u64; SLOTS],
     pub notice: String,
     pub surfaces: Arc<Surfaces>,
     pub visible: Arc<AtomicBool>,
@@ -141,6 +145,7 @@ impl Default for View {
             turned: std::collections::HashMap::new(),
             evened: std::collections::HashMap::new(),
             stopped: 0,
+            marks: [0; SLOTS],
             notice: String::new(),
             surfaces: Arc::new(Surfaces::default()),
             visible: Arc::new(AtomicBool::new(false)),
@@ -643,8 +648,8 @@ impl View {
     }
     pub fn update(&mut self, event: Event) {
         match event {
-            // The app notes what ran, to take it up again.
-            Event::Lost => {}
+            // The app notes what ran, to take it up again. What is drawn is on the surfaces.
+            Event::Lost | Event::Drawing => {}
             Event::Publishing(status) => {
                 self.sharing.update(status);
                 self.sync_own();
@@ -769,5 +774,22 @@ impl View {
             synced.fresh |= surface.shown();
         }
         synced
+    }
+
+    /// When the window has to paint again for what is drawn on the streams it shows: at once
+    /// after a change, and while something fades.
+    pub fn sync_marks(&mut self, now: Instant) -> Next {
+        let mut next = Next::Never;
+        for (surface, seen) in self.surfaces.all().iter().zip(&mut self.marks) {
+            if !surface.shown() {
+                continue;
+            }
+            let (changes, by_itself) = surface.sheet().next(now);
+            next = next.min(by_itself);
+            if std::mem::replace(seen, changes) != changes {
+                next = Next::Now;
+            }
+        }
+        next
     }
 }

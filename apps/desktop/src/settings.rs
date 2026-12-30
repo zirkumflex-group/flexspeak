@@ -126,6 +126,10 @@ pub struct Settings {
     /// Where the other streams go and whether stream details show.
     #[serde(skip_serializing_if = "StreamView::is_default")]
     pub stream_view: StreamView,
+    /// Drawing on streams, for whoever has that on in Settings > Extras. Saved straight away when
+    /// changed.
+    #[serde(skip_serializing_if = "Drawing::is_default")]
+    pub drawing: Drawing,
     /// Kept as written, so one bad entry can't stop the settings from loading.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub custom_themes: Vec<serde_json::Value>,
@@ -377,6 +381,38 @@ impl Streaming {
     }
 }
 
+/// Drawing on streams (`crate::streaming::draw`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Drawing {
+    /// Viewers can draw on what you share.
+    #[serde(skip_serializing_if = "is_true")]
+    pub open: bool,
+    /// The colour you draw in, by its number. Without one it is whichever is free on a stream.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colour: Option<u8>,
+    /// The shortcut that switches `open`. It joins the other shortcuts only while drawing is on
+    /// (`Settings::keybinds_in_use`), and stays on this computer as they do.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub key: String,
+}
+
+impl Default for Drawing {
+    fn default() -> Self {
+        Self {
+            open: true,
+            colour: None,
+            key: String::new(),
+        }
+    }
+}
+
+impl Drawing {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// How watched streams are laid out. Saved straight away when changed.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -474,6 +510,7 @@ impl Default for Settings {
             share_output: None,
             streaming: Streaming::default(),
             stream_view: StreamView::default(),
+            drawing: Drawing::default(),
             custom_themes: Vec::new(),
             skip_install_prompt: false,
             close_button: CloseButton::default(),
@@ -526,6 +563,13 @@ impl Settings {
         self.keybinds.parse_with(&self.whisper_in_use())?;
         self.transmission.validate()?;
         Ok(())
+    }
+
+    /// The shortcuts that count.
+    pub fn keybinds_in_use(&self) -> Keybinds {
+        let drawing = self.extras.drawing() && !self.drawing.key.is_empty();
+        let key = if drawing { &self.drawing.key } else { "" };
+        self.keybinds.with_drawing(key, &self.whisper_in_use())
     }
 }
 

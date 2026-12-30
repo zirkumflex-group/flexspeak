@@ -128,6 +128,10 @@ impl App {
         if !broke_off {
             session.streaming.update(event.clone());
         }
+        // A viewer who is new may be somebody you blocked.
+        if matches!(event, streaming::Event::Publishing(_)) {
+            session.bar_blocked(&self.contacts);
+        }
         // What a card says of your PC's sound is about a share that goes on.
         if shared && !session.streaming.sharing.active() {
             self.alerts.begin_in(id.0, Source::StreamAudio);

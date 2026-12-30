@@ -5,6 +5,7 @@ mod adapters;
 pub mod broadcast;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod camera;
+pub mod draw;
 pub mod duck;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod games;
@@ -236,6 +237,9 @@ pub enum Event {
         generation: u64,
         stats: Stats,
     },
+    /// What you may draw on a watched stream has changed, or what somebody wrote on one. The
+    /// marks themselves are on its [`Surface::sheet`].
+    Drawing,
 }
 
 /// The loudest a stream can be turned up, in percent.

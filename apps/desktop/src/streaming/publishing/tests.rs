@@ -1,3 +1,5 @@
+mod drawing;
+
 use super::super::Event;
 use super::super::publish_media::{PeerKey, Plain};
 use super::share::ASK_AGAIN;
@@ -16,6 +18,7 @@ fn options() -> Options {
         access: Access::default(),
         fast_capture: false,
         hardware_av1: false,
+        drawing: Default::default(),
     }
 }
 fn camera() -> Options {

@@ -208,6 +208,7 @@ impl App {
             },
             "Your friends and blocked people apply for now but were not saved",
         );
+        self.bar_blocked();
     }
 }
 

@@ -23,6 +23,7 @@ use libwebrtc::rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit};
 use libwebrtc::session_description::{SdpType, SessionDescription};
 use libwebrtc::video_source::native::NativeVideoSource;
 
+use super::super::super::draw::{Canvas, Channels};
 use super::super::super::pace::{Limits, Line, Next, Reading};
 use super::super::super::publish_media::*;
 use super::super::super::publishing::{Quality, Struggle};
@@ -50,6 +51,10 @@ pub(super) struct Peer {
     candidate_count: usize,
     /// When the connection last dropped to `Disconnected`, which it can recover from.
     pub(super) disconnected: Option<Instant>,
+    /// The way for what they draw, where that is offered.
+    pub(super) drawing: Option<Channels>,
+    /// What the offer calls the section that way has, which it keeps to itself.
+    data: Option<String>,
 }
 
 impl Peer {
@@ -114,6 +119,9 @@ const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a viewer's connection may stay `Disconnected` before it counts as gone.
 pub(super) const RECONNECT_GRACE: Duration = Duration::from_secs(10);
+
+/// The sections of an offer everybody knows: picture and sound.
+const SECTIONS: i32 = 2;
 
 /// How often a share nobody watches yet captures, to keep its checks alive.
 pub(super) const IDLE_FRAME: Duration = Duration::from_secs(1);
@@ -246,6 +254,10 @@ pub(super) fn signal(
             // Sound goes out in stereo whether the viewer's app asks for that or not: one
             // that plays a single channel folds the two, and keeps the bass WebRTC cuts
             // from a single one.
+            let sdp = match &peer.data {
+                Some(mid) => sdp::data::refused(&sdp, mid),
+                None => sdp,
+            };
             let sound = sdp::with_stereo(&sdp, quality.audio_kbps >= STEREO_KBPS);
             let answer = SessionDescription::parse(&sound, SdpType::Answer)
                 .or_else(|_| SessionDescription::parse(&sdp, SdpType::Answer))?;
@@ -358,6 +370,7 @@ pub(super) async fn add_peer(
     servers: Vec<String>,
     quality: Quality,
     codecs: &[RtpCodecCapability],
+    canvas: Option<Arc<Canvas>>,
 ) -> Result<(Peer, String)> {
     let mut config = RtcConfiguration::default();
     config.continual_gathering_policy = ContinualGatheringPolicy::GatherOnce;
@@ -370,7 +383,7 @@ pub(super) async fn add_peer(
     }
     let pc = factory.create_peer_connection(config)?;
     let track = factory.create_video_track("shared-video", video.clone());
-    let peer = Peer {
+    let mut peer = Peer {
         pc,
         video,
         line: Line::default(),
@@ -382,6 +395,8 @@ pub(super) async fn add_peer(
         started: Instant::now(),
         candidate_count: 0,
         disconnected: None,
+        drawing: None,
+        data: None,
     };
     let tx = callbacks.clone();
     // A candidate there is no room for is left out: the connection has others, and a
@@ -398,6 +413,11 @@ pub(super) async fn add_peer(
             }
         })));
     peer.pc.on_ice_candidate(Some(Box::new(move |c| {
+        // The way for drawings is the one for picture and sound, and the viewer hasn't heard
+        // of a third section.
+        if c.sdp_mline_index() >= SECTIONS {
+            return;
+        }
         let sdp = c.candidate();
         if adapters.hosts(&sdp) {
             tracing::debug!(target: "flexspeak::stream", "candidate on a virtual machine adapter left out");
@@ -431,6 +451,13 @@ pub(super) async fn add_peer(
     transceiver.set_codec_preferences(codecs)?;
     peer.pc
         .add_transceiver(MediaStreamTrack::Audio(audio.clone()), init())?;
+    if let Some(canvas) = canvas {
+        peer.drawing = Some(Channels::on(
+            &peer.pc,
+            move |packet| canvas.heard(id, packet),
+            || {},
+        )?);
+    }
     let offer = peer.pc.create_offer(OfferOptions::default()).await?;
     // Lost sound can be asked for again, as lost video always could.
     let offer = SessionDescription::parse(&sdp::with_resends(&offer.to_string()), SdpType::Offer)
@@ -442,7 +469,10 @@ pub(super) async fn add_peer(
     // The way in travels with the offer rather than as commands that wait behind it.
     let candidates = gathering.take().await;
     let (gathered, bytes) = (candidates.len(), wire.len());
-    let (wire, later) = sdp::with_candidates(&wire, candidates);
+    let (mut wire, later) = sdp::with_candidates(&wire, candidates);
+    if let Some((without, mid)) = sdp::data::hidden(&wire) {
+        (wire, peer.data) = (without, Some(mid));
+    }
     tracing::info!(
         target: "flexspeak::stream",
         viewer = id.client,

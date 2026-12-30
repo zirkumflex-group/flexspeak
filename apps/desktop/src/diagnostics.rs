@@ -483,7 +483,7 @@ impl<S> Filter<S> for Switchable {
 
 /// What libwebrtc warns of though nothing is wrong, by source file and words. These were nearly
 /// every warning and error in the log and hid the few that mattered.
-const HARMLESS: [(&str, &str); 14] = [
+const HARMLESS: [(&str, &str); 16] = [
     // It tries its STUN and TURN servers from every adapter, a virtual machine's too, which
     // leads nowhere (streaming/adapters.rs). A connection that fails has lines of its own.
     ("stun_port.cc", "UDP send of"),
@@ -505,6 +505,9 @@ const HARMLESS: [(&str, &str); 14] = [
         "jsep_transport_controller.cc",
         "the JsepTransport doesn't exist",
     ),
+    ("sctp_data_channel.cc", "adapter needed"),
+    // The other end of a share closed its data channels, as whoever stops watching does.
+    ("dcsctp_transport.cc", "User-Initiated Abort"),
     // An adapter without a screen, asked for the sources to share.
     ("dxgi_adapter_duplicator.cc", "Cannot initialize any"),
     ("dxgi_duplicator_controller.cc", "Failed to initialize"),

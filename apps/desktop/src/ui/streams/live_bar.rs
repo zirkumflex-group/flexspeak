@@ -4,7 +4,7 @@ use rune::{Align, Color, El, Side, Transition, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, Menu, MenuItem, Placement};
 
 use super::super::dispatch::dispatch;
-use super::super::home::VOICE_BUTTON;
+use super::super::home::{VOICE_BUTTON, with_key};
 use super::super::icons;
 use super::super::state::ShareMenu;
 use super::super::theme::{Theme, radius, size, ty};
@@ -15,6 +15,8 @@ use super::controls::text_width;
 use super::overlays::fullscreen;
 use super::quick_share::{SHARE_OPTIONS, who_watches};
 use crate::app::LiveAgain;
+use crate::app::drawing::Msg;
+use crate::extras::Extra;
 use crate::streaming::publishing::{self, Access, ShareSource, SourceGroup, SourceKind, Status};
 use crate::{App, Message};
 
@@ -113,7 +115,8 @@ pub(super) fn share_summary_text(status: &Status) -> String {
 /// in the same box, only lit in `live`: going live moves nothing, and what is live stands apart
 /// from the log over it and the voice buttons under it. Its first line says Live, with the + that
 /// shares another beside it. The only share has its controls at the end of that line; several have
-/// a line each under it, by name, with the controls in the same columns.
+/// a line each under it, by name, with the controls in the same columns. Whether viewers can draw
+/// goes for all of them, so that is on the first line either way.
 pub fn live_bar(s: &App, t: &Theme, k: &Kit) -> El {
     let shares = &s.server().streaming.sharing.shares;
     let live = shares.iter().any(|share| share.live);
@@ -127,19 +130,25 @@ pub fn live_bar(s: &App, t: &Theme, k: &Kit) -> El {
         .w_full()
         .radius(radius::CONTROL)
         .fill(t.live.alpha(0.10));
+    let wide = control_width(s);
+    let draws = shares.iter().any(|share| share.live && drawn_on(s, share));
+    let pencil = draws.then(|| drawing_toggle(s, t).w(wide));
     if let [share] = shares.as_slice() {
         let name = live_words(Some(mark(live)), word.a11y_hidden());
         let line = first
             .child(share_name_button(s, t, k, share, name))
-            .children(share_another(s, t, k))
+            .children(share_another(s, t, k, wide))
             .child(el().grow(1.0))
-            .child(share_controls(t, share, false));
+            .children(pencil)
+            .child(share_controls(t, share, false, wide));
         return bar.child(share_lines(s, t, share, line));
     }
     let mut bar = bar.pb(LIVE_INSET).child(
         first
             .child(live_words(Some(mark(live)), word))
-            .children(share_another(s, t, k)),
+            .children(share_another(s, t, k, wide))
+            .child(el().grow(1.0))
+            .children(pencil),
     );
     for share in shares {
         let name = text(line_name(share, shares))
@@ -157,7 +166,7 @@ pub fn live_bar(s: &App, t: &Theme, k: &Kit) -> El {
             .px(LIVE_INSET)
             .center_y()
             .child(share_name_button(s, t, k, share, name).grow(1.0).min_w(0.0))
-            .child(share_controls(t, share, true));
+            .child(share_controls(t, share, true, wide));
         bar = bar.child(share_lines(s, t, share, line));
     }
     bar
@@ -256,26 +265,38 @@ pub fn live_again(s: &App, t: &Theme) -> Option<El> {
     Some(bar)
 }
 
-/// What you use on a share while it runs, each one press: whether you see it yourself, whether its
-/// sound goes along, and Stop at the edge. The dot is the only strong red at rest: Stop turns red
-/// under the pointer, as Disconnect does. Among several shares, a camera without sound keeps the
-/// speaker's place empty, so they line up.
-fn share_controls(t: &Theme, status: &Status, several: bool) -> El {
+/// How wide each button for your shares is. With the pencil, which viewers' drawing adds, they
+/// move together where the sidebar is as narrow as usual. They do so whatever runs, and before the
+/// pencil and the + are there, so that none of them moves when those come.
+fn control_width(s: &App) -> f32 {
+    if !s.extra_on(Extra::Drawing) {
+        return size::ICON_BUTTON;
+    }
+    let live = size::LEAD + size::LEAD_GAP + text_width("Live", 13.0) + 6.0;
+    let room = s.side_width() - 2.0 * size::EDGE - live - LIVE_INSET;
+    (room / 5.0).floor().clamp(24.0, size::ICON_BUTTON)
+}
+
+/// What you use on a share while it runs, each one press and this `wide`: whether you see it
+/// yourself, whether its sound goes along, and Stop at the edge. The dot is the only strong red at
+/// rest: Stop turns red under the pointer, as Disconnect does. Among several shares, a camera
+/// without sound keeps the speaker's place empty, so they line up.
+fn share_controls(t: &Theme, status: &Status, several: bool, wide: f32) -> El {
     let stop = icon(&icons::STOP, 16.0).color(t.muted).a11y_hidden();
-    let sound = sound_toggle(t, status, Variant::Lit)
-        .or_else(|| several.then(|| el().w(size::ICON_BUTTON)));
+    let sound = sound_toggle(t, status, Variant::Lit).or_else(|| several.then(el));
+    let stop = icon_button_with(
+        t,
+        "stop-sharing",
+        stop,
+        "Stop sharing this",
+        Variant::Leave,
+        Some(Message::StopSharing(Some(status.key))),
+    );
     row()
         .center_y()
-        .child(preview_toggle(t, status))
-        .children(sound)
-        .child(icon_button_with(
-            t,
-            "stop-sharing",
-            stop,
-            "Stop sharing this",
-            Variant::Leave,
-            Some(Message::StopSharing(Some(status.key))),
-        ))
+        .child(preview_toggle(t, status).w(wide))
+        .children(sound.map(|sound| sound.w(wide)))
+        .child(stop.w(wide))
 }
 
 /// What a share's line calls it when several run: what it sends, in one word unless two would read
@@ -345,7 +366,7 @@ fn share_name_button(s: &App, t: &Theme, k: &Kit, status: &Status, name: El) -> 
 
 /// The + beside Live, as long as another share can join: what else could go live, a press away. It
 /// is needed far less than what runs, so its words are in the tooltip and over its menu.
-fn share_another(s: &App, t: &Theme, k: &Kit) -> Option<El> {
+fn share_another(s: &App, t: &Theme, k: &Kit, wide: f32) -> Option<El> {
     let of = ShareMenu::Another;
     if !has_share_menu(s, of) {
         return None;
@@ -359,6 +380,7 @@ fn share_another(s: &App, t: &Theme, k: &Kit) -> Option<El> {
         Variant::Ghost,
         Some(Message::ShareMenu((!open).then_some(of))),
     )
+    .w(wide)
     .expanded(open);
     if open {
         button = button.fill(t.wash(0.07));
@@ -476,7 +498,16 @@ pub fn share_menu(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             for viewer in &status.viewers {
                 menu = menu.custom(viewer_row(t, Some(viewer)));
             }
-            menu = menu.separator().item(pick(
+            menu = menu.separator();
+            if let Some(canvas) = status.canvas.as_ref().filter(|_| drawn_on(s, status)) {
+                menu = menu.item(pick(
+                    MenuItem::new("Clear Drawings")
+                        .key("clear-drawings")
+                        .disabled(!canvas.has_marks()),
+                    vec![Message::Drawing(Msg::Clear(key))],
+                ));
+            }
+            menu = menu.item(pick(
                 MenuItem::new("Share Options…").key("manage-share"),
                 vec![Message::OpenShare(Some(key))],
             ));
@@ -643,6 +674,30 @@ fn preview_toggle(t: &Theme, status: &Status) -> El {
         },
         if on { Variant::Lit } else { Variant::Ghost },
         Some(Message::PreviewShare(Some(status.key), !on)),
+    )
+}
+
+/// Whether viewers draw on this share at all: you have that on, and it is no camera's.
+fn drawn_on(s: &App, status: &Status) -> bool {
+    s.extra_on(Extra::Drawing) && status.canvas.is_some()
+}
+
+/// Whether viewers can draw on what you share, which goes for all of it, lit while they can. The
+/// pencil stays a pencil, as the eye beside it stays an eye.
+fn drawing_toggle(s: &App, t: &Theme) -> El {
+    let on = s.drawing.open;
+    let help = if on {
+        "Viewers can draw on what you share. Turn it off"
+    } else {
+        "Viewers can't draw on what you share. Let them"
+    };
+    icon_button(
+        t,
+        "share-draw-toggle",
+        &icons::PENCIL,
+        with_key(help.to_owned(), &s.keybinds.toggle_drawing),
+        if on { Variant::Lit } else { Variant::Ghost },
+        Some(Message::Drawing(Msg::Let(!on))),
     )
 }
 

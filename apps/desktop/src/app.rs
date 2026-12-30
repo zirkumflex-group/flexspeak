@@ -7,6 +7,7 @@ mod chat_history;
 mod chat_panel;
 mod chat_transfers;
 mod connecting;
+pub(crate) mod drawing;
 mod keybinds;
 mod message;
 mod microphone;
@@ -171,6 +172,8 @@ pub struct App {
     pub share_output: Option<audio::DeviceChoice>,
     /// Settings > Streaming, applied when a share starts.
     pub stream_options: settings::Streaming,
+    /// Who may draw on what you share, and your colour on what you watch.
+    pub drawing: settings::Drawing,
     /// The streams' layout and details toggle, saved straight away and shared by every server.
     pub stream_view: settings::StreamView,
     /// Settings > Chat. Saved straight to settings when changed.
@@ -588,6 +591,7 @@ impl App {
             share_private: None,
             share_output: None,
             stream_options: settings::Streaming::default(),
+            drawing: settings::Drawing::default(),
             stream_view: settings::StreamView::default(),
             chat_options: settings::Chat::default(),
             chat_store: None,

@@ -97,10 +97,10 @@ pub(super) fn close_menu(s: &mut App) {
 }
 
 /// What time does to the overlays, with every poll: they step aside once the pointer rests on
-/// the picture, and the menu of a stream or a share that ended goes with it. Whether anything
-/// changed, and when to come back.
+/// the picture, and the menu of a stream or a share that ended goes with it, as the tools go
+/// from one that can't be drawn on any more. Whether anything changed, and when to come back.
 pub fn tick(s: &mut App, now: std::time::Instant) -> (bool, Option<std::time::Instant>) {
-    let mut changed = false;
+    let mut changed = s.settle_drawing(now);
     if s.ui
         .stream_menu
         .as_ref()
@@ -131,6 +131,7 @@ pub fn tick(s: &mut App, now: std::time::Instant) -> (bool, Option<std::time::In
     }
     let next = [
         s.ui.bar_hold.as_ref().map(|hold| hold.until),
+        s.ui.drawing.closed.as_ref().map(|(_, until)| *until),
         rests.filter(|until| now < *until),
         unfolded.filter(|until| now < *until),
     ]

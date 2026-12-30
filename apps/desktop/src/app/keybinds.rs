@@ -3,6 +3,7 @@
 
 use super::microphone::spoken_list;
 use crate::alerts::Source;
+use crate::extras::Extra;
 use crate::{
     App, Message, ServerSession, SettingsPage, Task, keyboard, onboarding, permissions, shortcuts,
     transmission, whisper,
@@ -116,8 +117,15 @@ impl App {
             return;
         }
         self.keybinds = keys.clone();
+        if self.extra_on(Extra::Drawing) {
+            self.drawing.key.clone_from(&keys.toggle_drawing);
+        }
+        let drawing = self.drawing.clone();
         self.save_preference(
-            |saved| saved.keybinds = keys,
+            |saved| {
+                saved.keybinds = keys.with(shortcuts::Binding::Drawing, String::new());
+                saved.drawing = drawing;
+            },
             "That shortcut applies for now but was not saved",
         );
     }
@@ -209,6 +217,7 @@ impl App {
                     shortcuts::Binding::Mute => "mute",
                     shortcuts::Binding::Deafen => "deafen",
                     shortcuts::Binding::PushToTalk => "push-to-talk",
+                    shortcuts::Binding::Drawing => "drawing",
                     shortcuts::Binding::Whisper(whisper::Key::List(_)) => "whisper list",
                     shortcuts::Binding::Whisper(whisper::Key::Reply) => "whisper back",
                 }

@@ -794,6 +794,23 @@ impl Drop for Capture {
     }
 }
 
+/// Where a screen is on the desktop, in its own pixels: left, top, right and bottom.
+pub fn screen_rect(id: u64) -> Option<[i32; 4]> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is sized for the call.
+    let known = unsafe { GetMonitorInfoW(monitor(id).ok()?, &mut info) };
+    let RECT {
+        left,
+        top,
+        right,
+        bottom,
+    } = info.rcMonitor;
+    known.as_bool().then_some([left, top, right, bottom])
+}
+
 /// The monitor for a WebRTC screen id, which is the screen's index among display devices.
 fn monitor(id: u64) -> Result<HMONITOR> {
     let index = u32::try_from(id).map_err(|_| anyhow!("Unknown screen"))?;

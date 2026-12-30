@@ -17,6 +17,8 @@ pub enum Output {
     Signal(Value),
     TransportConnected,
     Playing,
+    /// What you may do on the picture has changed, or what stands on it in words.
+    Drawing,
     /// Once a second; boxed, as it is far larger than the rest.
     Stats(Box<Stats>),
     Failed(String),
@@ -112,7 +114,9 @@ pub(super) fn start_with_servers(
 mod native {
     use super::*;
     use crate::streaming::{
-        MAX_CANDIDATES, PlaneData, protocol, sdp,
+        MAX_CANDIDATES, PlaneData,
+        draw::Channels,
+        protocol, sdp,
         sync::{Together, Told},
     };
     use anyhow::{anyhow, bail, ensure};
@@ -139,12 +143,16 @@ mod native {
         sync::atomic::{AtomicBool, Ordering},
         time::{Duration, Instant},
     };
+    use tokio::sync::Notify;
 
     /// How long the connection may stay `Disconnected` before the watch ends.
     const RECONNECT_GRACE: Duration = Duration::from_secs(10);
     /// How long nobody sees a picture before its frames stop being decoded: long enough that a
     /// look at another page or window comes back to a picture that never stopped.
     const REST_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+    /// The least time between two sends of what you draw. A mouse says where it is up to a
+    /// thousand times a second, which nobody could see.
+    const DRAWING: Duration = Duration::from_millis(8);
 
     enum Callback {
         Candidate(Value),
@@ -168,9 +176,41 @@ mod native {
         SessionDescription::parse(&text, SdpType::Answer).unwrap_or(answer)
     }
 
+    /// The way for drawings, if whoever shares offers one. The iPhone app doesn't draw.
+    fn draws_on(
+        pc: &PeerConnection,
+        offer: &str,
+        generation: u64,
+        surface: &Arc<Surface>,
+        told: &Arc<Notify>,
+    ) -> Option<Channels> {
+        if cfg!(target_os = "ios") || sdp::data::shown(offer).is_none() {
+            return None;
+        }
+        let (heard, opened, told) = (surface.clone(), surface.clone(), told.clone());
+        Channels::on(
+            pc,
+            move |packet| {
+                let came = heard.sheet().heard(generation, packet);
+                if came.drawn {
+                    heard.wake();
+                }
+                if came.told {
+                    told.notify_one();
+                }
+            },
+            move || opened.sheet().ready(),
+        )
+        .inspect_err(|error| {
+            tracing::warn!(target: "flexspeak::stream", "nothing can be drawn on this stream: {error:#}");
+        })
+        .ok()
+    }
+
     async fn accept_offer(
         pc: &PeerConnection,
         sdp: &str,
+        draws: bool,
         candidates: &mut Vec<Input>,
         gathering: &sdp::Gathering,
         output: &mpsc::Sender<Output>,
@@ -180,7 +220,10 @@ mod native {
             sdp.lines().any(|line| line.starts_with("m=video ")),
             "The streamer did not offer video"
         );
-        let offer = SessionDescription::parse(sdp, SdpType::Offer)
+        let offer = draws
+            .then(|| SessionDescription::parse(&sdp::data::shown(sdp)?, SdpType::Offer).ok())
+            .flatten()
+            .map_or_else(|| SessionDescription::parse(sdp, SdpType::Offer), Ok)
             .map_err(|_| anyhow!("The video offer could not be parsed"))?;
         pc.set_remote_description(offer)
             .await
@@ -301,12 +344,15 @@ mod native {
         let mut video: Option<NativeVideoStream> = None;
         let mut pictures: Option<RtpReceiver> = None;
         let mut audio: Option<NativeAudioStream> = None;
+        let mut drawing: Option<Channels> = None;
+        let told_drawing = Arc::new(Notify::new());
         let result = async {
             for media in [MediaType::Video, MediaType::Audio] {
                 pc.add_transceiver_for_media(media, RtpTransceiverInit { direction: RtpTransceiverDirection::RecvOnly, stream_ids: vec![], send_encodings: vec![] })
                     .map_err(|_| anyhow!("Could not create a receive-only media track"))?;
             }
-            let accept = tokio::time::timeout(Duration::from_secs(15), accept_offer(&pc, &offer, &mut pending, &gathering, output));
+            drawing = draws_on(&pc, &offer, generation, &surface, &told_drawing);
+            let accept = tokio::time::timeout(Duration::from_secs(15), accept_offer(&pc, &offer, drawing.is_some(), &mut pending, &gathering, output));
             tokio::select! {
                 _ = cancel.changed() => return Ok(()),
                 result = accept => result.map_err(|_| anyhow!("Video negotiation timed out"))??,
@@ -330,6 +376,9 @@ mod native {
             let mut resting = false;
             let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
             stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Something you drew waits to go out, and when it next may.
+            let mut drawn = false;
+            let mut send_drawn = tokio::time::Instant::now();
             loop {
                 if *cancel.borrow() { break; }
                 ensure!(!overflow.load(Ordering::Relaxed), "Native video signaling overflowed its queue");
@@ -337,7 +386,7 @@ mod native {
                     _ = cancel.changed() => break,
                     message = input.recv() => match message {
                         Some(Input::Offer(sdp)) => {
-                            let negotiation = tokio::time::timeout(Duration::from_secs(15), accept_offer(&pc, &sdp, &mut pending, &gathering, output));
+                            let negotiation = tokio::time::timeout(Duration::from_secs(15), accept_offer(&pc, &sdp, drawing.is_some(), &mut pending, &gathering, output));
                             tokio::select! { _ = cancel.changed() => break, result = negotiation => result.map_err(|_| anyhow!("Video renegotiation timed out"))?? }
                         },
                         Some(candidate) => {
@@ -385,6 +434,17 @@ mod native {
                             if together.heard(Instant::now()) { stats_tick.reset_immediately(); }
                         }
                     },
+                    _ = surface.sheet().waiting(), if drawing.is_some() && !drawn => drawn = true,
+                    _ = tokio::time::sleep_until(send_drawn), if drawn => {
+                        drawn = false;
+                        // Before that it waits, and `ready` says when it's time.
+                        if let Some(channels) = &drawing && channels.are_open() {
+                            let out = surface.sheet().take(generation);
+                            channels.send(&out.marks, &out.pointer);
+                            send_drawn = tokio::time::Instant::now() + DRAWING;
+                        }
+                    },
+                    _ = told_drawing.notified() => { let _ = output.try_send(Output::Drawing); },
                     _ = surface.seen() => {
                         unseen = None;
                         if resting {
@@ -460,6 +520,7 @@ mod native {
         if let Some(mut stream) = audio {
             stream.close();
         }
+        drop(drawing);
         pc.on_track(None);
         pc.on_ice_candidate(None);
         pc.on_connection_state_change(None);

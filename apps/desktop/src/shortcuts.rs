@@ -28,6 +28,10 @@ pub struct Keybinds {
     /// The shortcuts also work while Shift, Ctrl or Alt is held for something else.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub extra_modifiers: bool,
+    /// Lets viewers draw on what you share, or stops them. It is here only while drawing is on:
+    /// `settings::Drawing::key` keeps it.
+    #[serde(skip)]
+    pub toggle_drawing: String,
 }
 
 impl Default for Keybinds {
@@ -37,6 +41,7 @@ impl Default for Keybinds {
             toggle_deafen: "Ctrl+Shift+D".into(),
             push_to_talk: "Ctrl+Shift+Space".into(),
             extra_modifiers: false,
+            toggle_drawing: String::new(),
         }
     }
 }
@@ -49,7 +54,17 @@ impl Keybinds {
             toggle_deafen: self.toggle_deafen.trim().into(),
             push_to_talk: self.push_to_talk.trim().into(),
             extra_modifiers: self.extra_modifiers,
+            toggle_drawing: self.toggle_drawing.trim().into(),
         }
+    }
+
+    /// These with this shortcut for drawing, unless something else took it while drawing was off.
+    pub fn with_drawing(&self, key: &str, whisper: &crate::whisper::Settings) -> Self {
+        let with = self.with(Binding::Drawing, key.trim().into());
+        if key.is_empty() || with.parse_with(whisper).is_ok() {
+            return with;
+        }
+        self.with(Binding::Drawing, String::new())
     }
 
     /// Whether Shift can't be held along with one of the hotkeys: Windows then reports the digits
@@ -94,6 +109,7 @@ impl Keybinds {
             (Binding::Mute, "mute"),
             (Binding::Deafen, "deafen"),
             (Binding::PushToTalk, "push-to-talk"),
+            (Binding::Drawing, "drawing"),
         ] {
             let shortcut = self.get(binding).trim();
             if shortcut.is_empty() {
@@ -105,6 +121,10 @@ impl Keybinds {
                 key = key.or_modifier();
             }
             if keys.iter().any(|(_, other)| *other == key) {
+                if binding == Binding::Drawing {
+                    let key = keyboard::in_words(shortcut);
+                    bail!("{key} can't be the shortcut for drawing and for something else.");
+                }
                 bail!("Mute, deafen and push-to-talk must use different shortcuts.");
             }
             keys.push((binding, key));
@@ -128,6 +148,7 @@ impl Keybinds {
                     Binding::Mute => "mute".to_owned(),
                     Binding::Deafen => "deafen".to_owned(),
                     Binding::PushToTalk => "push-to-talk".to_owned(),
+                    Binding::Drawing => "drawing".to_owned(),
                     Binding::Whisper(WhisperKey::Reply) => "whispering back".to_owned(),
                     Binding::Whisper(WhisperKey::List(index)) => {
                         format!("“{}”", whisper.lists[*index].name)
@@ -244,16 +265,19 @@ pub enum Binding {
     Mute,
     Deafen,
     PushToTalk,
+    /// Whether viewers can draw on what you share.
+    Drawing,
     Whisper(WhisperKey),
 }
 
 impl Keybinds {
-    /// The key for one of these three; the whisper keys live in the whisper settings.
+    /// The key for one of these; the whisper keys live in the whisper settings.
     pub fn get(&self, binding: Binding) -> &str {
         match binding {
             Binding::Mute => &self.toggle_mute,
             Binding::Deafen => &self.toggle_deafen,
             Binding::PushToTalk => &self.push_to_talk,
+            Binding::Drawing => &self.toggle_drawing,
             Binding::Whisper(_) => "",
         }
     }
@@ -279,6 +303,7 @@ impl Keybinds {
             Binding::Mute => next.toggle_mute = shortcut,
             Binding::Deafen => next.toggle_deafen = shortcut,
             Binding::PushToTalk => next.push_to_talk = shortcut,
+            Binding::Drawing => next.toggle_drawing = shortcut,
             Binding::Whisper(_) => {}
         }
         next
@@ -489,6 +514,8 @@ pub enum Action {
     Mute,
     Deafen,
     PushToTalk(bool),
+    /// Lets viewers draw on what you share, or stops them.
+    Drawing,
     /// Pressed or released.
     Whisper(WhisperKey, bool),
 }
@@ -544,16 +571,16 @@ impl Edges {
         let held = match binding {
             Binding::PushToTalk => Some(Action::PushToTalk(pressed)),
             Binding::Whisper(key) => Some(Action::Whisper(key, pressed)),
-            Binding::Mute | Binding::Deafen => None,
+            Binding::Mute | Binding::Deafen | Binding::Drawing => None,
         };
         if held.is_some() {
             return held.filter(|_| pressed != was_down || (cfg!(windows) && pressed));
         }
         // Windows uses MOD_NOREPEAT; its synthetic release can arrive after a fast second tap.
-        (pressed && (cfg!(windows) || !was_down)).then_some(if binding == Binding::Mute {
-            Action::Mute
-        } else {
-            Action::Deafen
+        (pressed && (cfg!(windows) || !was_down)).then_some(match binding {
+            Binding::Mute => Action::Mute,
+            Binding::Drawing => Action::Drawing,
+            _ => Action::Deafen,
         })
     }
 }

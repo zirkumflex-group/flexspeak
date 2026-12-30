@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use tokio::sync::mpsc;
 use tsclientlib::CommandError;
 
+use super::super::draw::Canvas;
 use super::super::publish_media::{self, PeerKey, Plain};
 use super::super::signals::Backlog;
 use super::super::surface::Surface;
@@ -205,6 +206,10 @@ impl Share {
     pub(super) fn active(&self) -> bool {
         self.worker.is_some()
     }
+    /// What its viewers draw on it, where they can at all.
+    pub(super) fn canvas(&self) -> Option<&Arc<Canvas>> {
+        self.worker.as_ref()?.canvas.as_ref()
+    }
     /// The server was asked to start this stream and hasn't said yet.
     pub(super) fn confirming(&self) -> bool {
         self.setup.is_some() && self.id.is_none()
@@ -227,7 +232,9 @@ impl Share {
         parts.join(" · ")
     }
     pub(super) fn emit(&mut self, link: &Link) {
+        let canvas = self.canvas().cloned();
         let status = &mut self.status;
+        status.canvas = canvas;
         status.key = self.key;
         status.stop = self.worker.as_ref().map(|worker| worker.stop.clone());
         status.active = self.worker.is_some();
@@ -388,6 +395,9 @@ impl Share {
                 serial: link.next_peer,
             };
             self.command(publish_media::Input::Add(key))?;
+            if let Some(canvas) = self.canvas() {
+                canvas.expect(key, &name);
+            }
             self.viewers.insert(
                 peer,
                 Viewer {
@@ -440,6 +450,9 @@ impl Share {
     pub(super) fn remove_viewer(&mut self, link: &mut Link, peer: u16) {
         self.requests.remove(&peer);
         if let Some(viewer) = self.viewers.remove(&peer) {
+            if let Some(canvas) = self.canvas() {
+                canvas.leave(viewer.key);
+            }
             if !viewer.ready {
                 let (gathered, sent) = viewer.candidates.counts();
                 tracing::info!(

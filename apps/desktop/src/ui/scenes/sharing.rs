@@ -601,13 +601,22 @@ pub fn live_share() -> crate::streaming::publishing::Status {
     crate::streaming::publishing::Status {
         active: true,
         live: true,
+        kind: Some(crate::streaming::publishing::SourceKind::Screen(Some(0))),
         detail: "Private · Fast capture".into(),
         ..Default::default()
     }
 }
 
-/// Runs a share as the publisher reports it.
-pub fn add_share(s: &mut App, status: crate::streaming::publishing::Status) {
+/// Runs a share as the publisher reports it, one viewers can draw on where that is possible.
+pub fn add_share(s: &mut App, mut status: crate::streaming::publishing::Status) {
+    let lets = crate::streaming::draw::Lets {
+        offered: true,
+        open: true,
+    };
+    if status.canvas.is_none() {
+        let source = status.kind.as_ref();
+        status.canvas = source.and_then(|kind| crate::streaming::draw::canvas_for(kind, lets));
+    }
     s.server_mut()
         .streaming
         .update(crate::streaming::Event::Publishing(status));

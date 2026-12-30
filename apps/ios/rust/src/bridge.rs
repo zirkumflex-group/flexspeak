@@ -442,6 +442,7 @@ fn decode(value: Value, share: u64) -> Option<Command> {
             },
             fast_capture: false,
             hardware_av1: false,
+            drawing: Default::default(),
         }),
         "stopSharing" => Command::StopSharing(None),
         "decideViewer" => {
@@ -724,7 +725,10 @@ fn encode(event: Event) -> Value {
         Event::Streaming(streaming::Event::Streamers(ids)) => {
             json!({ "type": "streamers", "ids": ids })
         }
-        Event::ClientUsage { .. } | Event::MemberStats { .. } | Event::Icon(..) => {
+        Event::Streaming(streaming::Event::Drawing)
+        | Event::ClientUsage { .. }
+        | Event::MemberStats { .. }
+        | Event::Icon(..) => {
             json!({ "type": "ignored" })
         }
         Event::Stopped(error) => json!({

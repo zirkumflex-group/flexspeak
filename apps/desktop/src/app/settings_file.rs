@@ -92,6 +92,7 @@ impl App {
     }
 
     pub(crate) fn apply_settings(&mut self, saved: settings::Settings) {
+        let keys = saved.keybinds_in_use();
         let first = saved
             .servers
             .first()
@@ -137,8 +138,9 @@ impl App {
             .set_percent(saved.playback_volume_percent);
         self.audio_processing = saved.audio_processing;
         self.transmission = saved.transmission;
-        self.keybinds = saved.keybinds.clone();
-        self.keybind_draft = saved.keybinds;
+        self.keybinds = keys;
+        self.keybind_draft = self.keybinds.clone();
+        self.drawing = saved.drawing;
         self.whisper_shared.configure(&saved.whisper);
         let before = std::mem::replace(&mut self.whisper, saved.whisper);
         self.whisper_follows(&before);
@@ -441,7 +443,10 @@ impl App {
             playback_volume_percent: self.playback_volume.percent(),
             audio_processing: self.audio_processing,
             transmission: self.transmission,
-            keybinds: self.keybind_draft.trimmed(),
+            keybinds: (self.keybind_draft)
+                .trimmed()
+                .with(crate::shortcuts::Binding::Drawing, String::new()),
+            drawing: self.drawing.clone(),
             whisper: self.whisper.clone(),
             input_device_id: self.input.as_ref().map(|device| device.id.clone()),
             output_device_id: self.output.as_ref().map(|device| device.id.clone()),
@@ -557,11 +562,12 @@ impl App {
                 .raise(Source::SettingsSave, format!("{error:#}"));
             return false;
         }
-        if let Err(error) = self.configure_shortcuts(&saved.keybinds, &saved.whisper_in_use()) {
+        let keys = saved.keybinds_in_use();
+        if let Err(error) = self.configure_shortcuts(&keys, &saved.whisper_in_use()) {
             self.alerts.raise(Source::Shortcuts, format!("{error:#}"));
             return false;
         }
-        self.keybinds = saved.keybinds.clone();
+        self.keybinds = keys;
         // Setup was run again from the settings of an app that couldn't read its file.
         if self.settings_damaged.is_some() && !self.put_damaged_aside() {
             return false;

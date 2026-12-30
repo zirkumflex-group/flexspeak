@@ -155,6 +155,8 @@ pub enum Message {
     ToggleAutoWatch(u16),
     /// Friends and blocked people (`contacts_app`).
     Contacts(contacts_app::Msg),
+    /// Drawing on streams.
+    Drawing(super::drawing::Msg),
     SoundCues(bool),
     HideSystemClients(bool),
     /// Settings > Streaming > Hide streams you don't watch, or the same in the stage's menus.

@@ -105,13 +105,15 @@ fn a_dialogs_title_breaks_a_name_only_where_it_has_to() {
     assert_eq!(broken(&family), family, "a joined emoji stays one");
 }
 
-/// The album's boards reach past their shelf, a stream being dragged follows the pointer, and
-/// buttons lined up by their words, badges and arrows stand out a little. A text never may.
+/// The album's boards reach past their shelf, a stream being dragged follows the pointer, the
+/// colours to draw in stand over their button, and buttons lined up by their words, badges and
+/// arrows stand out a little. A text never may.
 fn is_meant(warning: &OverflowWarning) -> bool {
     warning.kind == OverflowKind::Escape
         && (warning.overflow_pt <= 12.0
             || warning.path.contains("/shelf-")
-            || warning.path.ends_with("stream-drag"))
+            || warning.path.ends_with("stream-drag")
+            || warning.path.ends_with("draw-colours"))
 }
 
 /// Gives everything that people name the longest name there can be, without a gap to break it at.

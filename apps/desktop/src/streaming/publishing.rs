@@ -4,6 +4,7 @@ mod dialog;
 mod options;
 mod share;
 
+use super::draw::Canvas;
 use super::surface::Surfaces;
 use super::{MAX_SHARES, protocol, publish_media};
 use crate::{
@@ -60,6 +61,8 @@ pub struct Status {
     pub preview: bool,
     /// The slot and generation its own picture shows on, while it does.
     pub shown: Option<(usize, u64)>,
+    /// What viewers draw on it, where they can at all: the window says who may, and clears it.
+    pub canvas: Option<Arc<Canvas>>,
     pub requests: Vec<(u16, String)>,
     /// Whom you turned away once already: the next Deny holds until the share ends.
     pub denied: Vec<u16>,
@@ -224,6 +227,7 @@ impl Publisher {
             access: Access::default(),
             fast_capture: false,
             hardware_av1: false,
+            drawing: Default::default(),
         };
         self.shares.push(Share::new(self.next_key, worker, options));
         (commands, output, active)
@@ -241,6 +245,11 @@ impl Publisher {
                 .collect();
             for id in gone {
                 share.remove_viewer(&mut self.link, id);
+            }
+            if let Some(canvas) = share.canvas() {
+                for (id, viewer) in &share.viewers {
+                    canvas.rename(viewer.key, &self.link.members[id]);
+                }
             }
         }
         self.settle();

@@ -148,6 +148,13 @@ pub struct Synced {
         skip_serializing_if = "Option::is_none"
     )]
     pub close_button: Option<CloseButton>,
+    /// Without its shortcut, as those belong to one computer.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub drawing: Option<super::Drawing>,
     /// Says that an "ask" in `close_button` was chosen. Builds up to 181 asked unless told
     /// otherwise and saved that for everyone, so without this it reads as what is usual now.
     /// They leave it as it is, so what is chosen on one of them counts as well.
@@ -260,6 +267,10 @@ impl Synced {
             share: Some(settings.share),
             share_private: settings.share_private,
             stream_view: Some(settings.stream_view),
+            drawing: Some(super::Drawing {
+                key: String::new(),
+                ..settings.drawing.clone()
+            }),
             close_button: Some(settings.close_button),
             close_button_chosen: Some(true),
             footer_hidden: Some(settings.footer_hidden),
@@ -428,6 +439,10 @@ impl Synced {
         }
         if let Some(view) = self.stream_view {
             settings.stream_view = view;
+        }
+        if let Some(drawing) = self.drawing {
+            let key = std::mem::take(&mut settings.drawing.key);
+            settings.drawing = super::Drawing { key, ..drawing };
         }
         if let Some(close) = self.close_button {
             let chosen = close != CloseButton::Ask || self.close_button_chosen == Some(true);

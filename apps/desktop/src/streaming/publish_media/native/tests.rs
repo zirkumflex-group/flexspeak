@@ -1,5 +1,6 @@
 mod calls;
 mod codecs;
+mod drawing;
 mod pictures;
 mod sound;
 mod sources;
@@ -294,6 +295,14 @@ struct Pair {
     _relay: Option<Relay>,
 }
 
+/// A share its viewer may draw on.
+#[derive(Clone)]
+struct Drawn {
+    canvas: Arc<Canvas>,
+    /// Their app knows how to. Another reads past what the offer says about it.
+    knows: bool,
+}
+
 impl Pair {
     /// `asks_stereo` off is a viewer whose app says nothing about stereo.
     async fn join(
@@ -302,7 +311,18 @@ impl Pair {
         quality: Quality,
         hardware_av1: bool,
         asks_stereo: bool,
+        relay: Option<Relay>,
+    ) -> Result<Self> {
+        let av1 = hardware_av1;
+        Self::join_drawn(factory, audio, quality, (av1, asks_stereo), relay, None).await
+    }
+    async fn join_drawn(
+        factory: &PeerConnectionFactory,
+        audio: &NativeAudioSource,
+        quality: Quality,
+        (hardware_av1, asks_stereo): (bool, bool),
         mut relay: Option<Relay>,
+        drawn: Option<Drawn>,
     ) -> Result<Self> {
         let key = PeerKey {
             client: 7,
@@ -326,6 +346,7 @@ impl Pair {
             vec![],
             quality,
             &video_codecs(factory, hardware_av1),
+            drawn.as_ref().map(|drawn| drawn.canvas.clone()),
         )
         .await?;
         let mut passed = |text: &str, from: usize| match &mut relay {
@@ -333,7 +354,15 @@ impl Pair {
             None => Ok(Some(text.to_owned())),
         };
         let surface = Arc::new(Surface::default());
-        let given = passed(&offer, 0)?.context("The offer went missing")?;
+        let mut given = passed(&offer, 0)?.context("The offer went missing")?;
+        if drawn.is_some_and(|drawn| !drawn.knows) {
+            let about = |line: &&str| !line.starts_with("a=x-flexspeak");
+            given = given
+                .lines()
+                .filter(about)
+                .map(|line| format!("{line}\r\n"))
+                .collect();
+        }
         let mut receiver =
             rtc::start_with_servers(given, vec![], surface.begin(), surface.clone(), vec![])?;
         let mut answer = String::new();

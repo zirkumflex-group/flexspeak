@@ -62,6 +62,7 @@ Identities are kept as one file each in `identities`, beside Flexspeak's own `id
 | --- | --- | --- |
 | **Whisper** | Off, unless you have a list or a key to whisper back | Lists stay and their shortcuts are free for something else. Whispers *to* you still play |
 | **Friends and blocked people** | Off | Marks stay, and somebody blocked stays muted |
+| **Drawing on streams** | Off | No pencil on a stream or on your live bar. Nobody can draw on what you share, and your colour and shortcut stay for later |
 | **Monster** | Off, until your account has a can | Neither the button in the title bar nor caffeine beside names. A card somebody opens is an ordinary line in the chat, without a sound or a pop-up |
 | **Large Chat** | Off, with a switch for each saved server | The chat opens over the stage's corner, and the sidebar has its usual width |
 | **LiveYourLife** | On as soon as you are on that server | Its channels and people show as on any other server |
@@ -81,6 +82,28 @@ For a server where people talk and write but nobody shares a screen. Switch it o
 Drag the line between the channels and the chat to make the channels wider or narrower; double-click it for the usual width. The width counts for all servers with the large chat. It stays on this computer, while the switches travel with your account.
 
 If somebody does share their screen there, **Watch** with their name stands beside the search. While you watch, the stream has the window and the chat stands over its corner as on any other server; the large chat comes back when you stop. If you were writing when it gave way, the small chat opens for you to finish, even where you keep it folded.
+
+### Drawing on streams
+
+For showing somebody what you mean on the screen they share: what you draw stands on their real screen, over the game or whatever is there. Both of you need it on in **Settings → Extras**, and whoever shares has to be on Windows.
+
+**On a stream you watch**, press the pencil on its bar, or **D** with the mouse on the stream. **Draw on Stream** in its right-click menu does the same. The bar stays where it is and has the tools in place of the name and the volume:
+
+| Tool | Key | What it does |
+| --- | --- | --- |
+| **Pointer** | 1 | They see where your mouse is, with your name beside it. A click rings the place; a line drawn with the button held goes by itself after two seconds |
+| **Pen** | 2 | Draws a line that stays |
+| **Eraser** | 3 | Takes away what you drew, a whole line or text at a time |
+| **Text** | 4 | Click on the picture and type, and they read along. Enter ends it, Escape puts back what was there. Click a text of yours to change it, or drag it somewhere else |
+
+Next to the tools are your colour, **Undo** (**Ctrl+Z**; **Ctrl+Y** does it again) and the bin, which clears all you drew there. In a small box only the tools fit. Everyone gets a colour nobody else has until you pick one, which stays yours. Drag the bar by a free place on it if it covers what you want to draw on; it also steps aside by itself while you draw or type close to it. The wheel and the arrow keys still turn the sound. The **X**, **Escape** or **D** puts the tools away and leaves what you drew.
+
+**On what you share**, the pencil on the live bar says whether your viewers can draw, and switches it with one press. It is lit while they can, and goes for everything you share. Switching it off also takes away what they drew; **Clear Drawings** in the live bar's menu only does that. For doing it from a game, give **Let viewers draw** a key in **Settings → Shortcuts**.
+
+- Viewers draw on a screen or a window, not on a camera. Clicks go through what they drew, and it never takes the keyboard. A game in exclusive full screen covers it; windowed and borderless ones don't.
+- A shared screen has the marks in its picture, so everybody watching sees them, in TeamSpeak's own app too. On a shared window you see them, and so do the viewers who have drawing on.
+- What a viewer drew goes when they stop watching. Somebody you [blocked](#friends-and-blocked-people) can't draw.
+- Somebody who was already watching when you switched the extra on can draw once they watch again.
 
 ## Friends and blocked people
 
@@ -121,7 +144,9 @@ Default global shortcuts:
 - `Ctrl+Shift+M`: toggle microphone mute.
 - `Ctrl+Shift+D`: toggle deafen. Deafening stops playback and microphone transmission; undeafening restores the existing microphone-mute choice.
 
-Both work on every page, for the server on screen (see [several servers](#several-servers-at-once)). They act only during a connected voice session, not during connection setup, shutdown or the local microphone test. Push to talk listens in its own way on Windows (see [voice transmission](#voice-transmission)). Holding a key does not repeatedly toggle it: macOS/X11 events are filtered by press/release state; Windows registration uses `MOD_NOREPEAT`.
+**Let viewers draw** has none until you give it one. Its row is there while [drawing on streams](#drawing-on-streams) is on, and it does something while you share.
+
+Mute and deafen work on every page, for the server on screen (see [several servers](#several-servers-at-once)). They act only during a connected voice session, not during connection setup, shutdown or the local microphone test. Push to talk listens in its own way on Windows (see [voice transmission](#voice-transmission)). Holding a key does not repeatedly toggle it: macOS/X11 events are filtered by press/release state; Windows registration uses `MOD_NOREPEAT`.
 
 Lucide icons accompany the CPU, memory, server, channel, microphone, playback and volume labels. The microphone icon and the bar under it reflect the effective transmission state on the server on screen, including deafen and server restrictions; the crossed-out headphones indicate deafen. The microphone button's tooltip says why it is off (muted, deafened or blocked by the server) and names the push-to-talk or voice activation mode and key; the mute and deafen tooltips end with their global keys.
 
@@ -351,7 +376,7 @@ The portable format is shown in [`settings.example.json`](../apps/desktop/settin
 
 Copy the JSON to the settings location on another computer, or set `NATIVE_VOICE_SETTINGS` to a custom JSON path. What you change in the file while Flexspeak runs is taken over within a second, connected or not, and at once as you come back to its window. What you changed in the app a moment before and isn't in the file yet stays, unless the edit is about the same setting. An edit that can't be read is named by a card and under **Settings File**, and is copied aside as `settings.damaged.json` before the next save, so it isn't lost. Each entry in `servers` has an `address` and an optional `name`, in the order the home screen lists them. A file written before the server list, with one `server_address`, still loads: that server becomes the first in the list, and the next save writes `servers` instead. The file may also contain optional `input_device_id` and `output_device_id` strings, and `share_output`, the output a share takes your PC's sound from. These are machine-specific: choose devices again, or omit the fields to use defaults, when copying settings to another computer. Channel passwords and the private TeamSpeak identity are not saved in this file; server passwords are only when remembered on Windows, and a sealed one does not open on another computer or account. `"auto_download_updates": false` turns off background update downloads (see [releases](releases.md#in-app-updates)); like `footer_hidden`, the Settings switch saves it immediately. `"share_after_update": false` keeps your shares from going live again after an update's restart.
 
-Every change is saved as it is made. Missing files start onboarding; missing known fields in an existing file receive defaults. Invalid JSON, unknown field names, invalid shortcuts and out-of-range volume produce an error. Loading an invalid file does not rewrite it. Each save writes a complete temporary file and renames it into place; failed writes do not leave partially written settings. `message_notices`, `mic_start` (`"muted"` or `"as_left"`), `mic_left`, `mic_on_notice`, `muted_notice`, `share_after_update`, `share_output`, `announce_cards`, `closed_sections`, `own_channel_only` and a server's own `nickname` are in the file only once they differ from the default. Builds from before them, or from before mouse buttons (`"Mouse3"` to `"Mouse5"`) for push to talk and later for every shortcut, refuse a file that has one.
+Every change is saved as it is made. Missing files start onboarding; missing known fields in an existing file receive defaults. Invalid JSON, unknown field names, invalid shortcuts and out-of-range volume produce an error. Loading an invalid file does not rewrite it. Each save writes a complete temporary file and renames it into place; failed writes do not leave partially written settings. `message_notices`, `mic_start` (`"muted"` or `"as_left"`), `mic_left`, `mic_on_notice`, `muted_notice`, `share_after_update`, `share_output`, `announce_cards`, `closed_sections`, `own_channel_only`, `drawing` (whether viewers can draw, your colour and the shortcut) and a server's own `nickname` are in the file only once they differ from the default. Builds from before them, or from before mouse buttons (`"Mouse3"` to `"Mouse5"`) for push to talk and later for every shortcut, refuse a file that has one.
 
 ## Audio processing options
 

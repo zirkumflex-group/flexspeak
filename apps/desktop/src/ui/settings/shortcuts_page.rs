@@ -17,6 +17,48 @@ use crate::whisper_app::EDITOR;
 use crate::{App, KeyCapture, Message, keyboard, shortcuts, transmission};
 
 pub(super) fn section(s: &App, t: &Theme, k: &Kit) -> Section {
+    let drawing = s.extra_on(crate::extras::Extra::Drawing).then(|| {
+        item(
+            "Let viewers draw",
+            "draw drawing annotate viewers stream share marks clear",
+            shortcut_row(
+                s,
+                t,
+                k,
+                shortcuts::Binding::Drawing,
+                "Let viewers draw",
+                Some("While you share. Off, it also clears what they drew."),
+            ),
+        )
+    });
+    let mut rows = vec![
+        item(
+            "Mute microphone",
+            "toggle microphone mute unmute",
+            shortcut_row(s, t, k, shortcuts::Binding::Mute, "Mute microphone", None),
+        ),
+        item(
+            "Deafen",
+            "toggle deafen undeafen sound output mute",
+            shortcut_row(s, t, k, shortcuts::Binding::Deafen, "Deafen", None),
+        ),
+        item(
+            "Push-to-talk key",
+            "push to talk ptt hold transmit",
+            shortcut_row(
+                s,
+                t,
+                k,
+                shortcuts::Binding::PushToTalk,
+                "Push-to-talk key",
+                // While you talk that way it goes without saying.
+                (s.transmission.mode != transmission::Mode::PushToTalk)
+                    .then_some("Does nothing until you choose Push to Talk in Audio."),
+            ),
+        ),
+    ];
+    rows.extend(drawing);
+    rows.push(extra_modifiers_row(s, t, k));
     let section = Section::boxed(
         "shortcuts",
         "Keyboard Shortcuts",
@@ -25,33 +67,7 @@ pub(super) fn section(s: &App, t: &Theme, k: &Kit) -> Section {
         } else {
             "hotkeys keybinds keybindings keys"
         },
-        vec![
-            item(
-                "Mute microphone",
-                "toggle microphone mute unmute",
-                shortcut_row(s, t, k, shortcuts::Binding::Mute, "Mute microphone", None),
-            ),
-            item(
-                "Deafen",
-                "toggle deafen undeafen sound output mute",
-                shortcut_row(s, t, k, shortcuts::Binding::Deafen, "Deafen", None),
-            ),
-            item(
-                "Push-to-talk key",
-                "push to talk ptt hold transmit",
-                shortcut_row(
-                    s,
-                    t,
-                    k,
-                    shortcuts::Binding::PushToTalk,
-                    "Push-to-talk key",
-                    // While you talk that way it goes without saying.
-                    (s.transmission.mode != transmission::Mode::PushToTalk)
-                        .then_some("Does nothing until you choose Push to Talk in Audio."),
-                ),
-            ),
-            extra_modifiers_row(s, t, k),
-        ],
+        rows,
     )
     .untitled();
     // Only trouble needs a note: the rows already say which keys do what.

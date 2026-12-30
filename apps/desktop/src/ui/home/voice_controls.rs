@@ -262,7 +262,7 @@ pub fn deafen_help(s: &App) -> String {
 }
 
 /// A control's help with the global key bound to it, as "Settings · Ctrl+," reads.
-fn with_key(mut help: String, key: &str) -> String {
+pub fn with_key(mut help: String, key: &str) -> String {
     let key = crate::keyboard::label(key);
     if !key.is_empty() {
         help.push_str(" · ");

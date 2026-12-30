@@ -12,6 +12,7 @@ use super::streams::{self};
 use super::style::style;
 use super::tasks::execute;
 use super::{connection, home, settings};
+use crate::streaming::draw::Next;
 use crate::{App, Message, Tab, shortcuts, usage};
 
 /// What an update asks the window or a worker thread to do after it returns.
@@ -273,6 +274,19 @@ pub(super) fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // asks for nothing, so ask for the next frame: it uploads the picture without a rebuild.
     if synced.fresh && !unseen {
         tx.wake_after(Duration::ZERO);
+    }
+    // And for what is drawn on it, which the same painter puts there.
+    if !unseen {
+        match s.server_mut().streaming.sync_marks(now) {
+            Next::Now => {
+                for (slot, surface) in s.server().streaming.surfaces.all().iter().enumerate() {
+                    s.ui.tags.follow(slot, surface.sheet(), now);
+                }
+                tx.wake_after(Duration::ZERO);
+            }
+            Next::At(at) => tx.wake_after(at.saturating_duration_since(now)),
+            Next::Never => {}
+        }
     }
     // Back on screen, one frame shows everything that changed meanwhile.
     (changed && !unseen) || appeared
