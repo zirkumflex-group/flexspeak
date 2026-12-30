@@ -30,7 +30,8 @@ class PublishTests(unittest.TestCase):
                      "README.md", "scripts/release.py", ".github/platforms.json", ".github/workflows/release.yml"):
             self.assertTrue(releases(path), path)
         for path in ("AGENTS.md", "docs/shipping.md", "packages/backend/src/db.rs", "infra/mirror/src/main.rs",
-                     "apps/ios/project.yml", "scripts/ship.py", "scripts/test_release.py", ".gitattributes"):
+                     "apps/ios/project.yml", "scripts/ship.py", "scripts/scenes.py", "scripts/test_release.py",
+                     ".gitattributes"):
             self.assertFalse(releases(path), path)
         # A new workflow that only checks belongs on release.yml's list too.
         for workflow in ship.WORKFLOWS.glob("*.yml"):
@@ -129,10 +130,11 @@ class CheckTests(unittest.TestCase):
 class AppTests(unittest.TestCase):
     """Clippy runs beside the tests, and neither hides the other's failure."""
 
-    def run_app(self, tests, clippy):
+    def run_app(self, tests, clippy, library=True):
         """Runs Python code in place of the two commands. Gives what was printed and how it ended."""
         python = [sys.executable, "-c"]
-        code = f"import ship; ship.APP_TEST = {[*python, tests]!r}; ship.APP_LINT = {[*python, clippy]!r}; ship.app(None)"
+        code = (f"import ship; ship.APP_TEST = {[*python, tests]!r}; ship.APP_LINT = {[*python, clippy]!r}; "
+                f"ship.vendored = lambda: {library}; ship.app(None)")
         done = subprocess.run([*python, code], cwd=ship.ROOT / "scripts", capture_output=True, text=True, timeout=60)
         return done.stdout, done.stderr.strip(), done.returncode
 
@@ -164,6 +166,27 @@ class AppTests(unittest.TestCase):
             self.assertEqual((error, code), (said, 1))
             self.assertIn("broken", printed)
             self.assertEqual("fine" in printed, fine in (tests, clippy))
+
+    def test_the_teamspeak_library_counts_too(self):
+        fine = "print('Running unittests; fine')"
+        _, error, code = self.run_app(fine, fine, library=False)
+        self.assertEqual((error, code), ("The TeamSpeak library's tests failed.", 1))
+
+    def test_the_teamspeak_library_is_tested_once_for_each_version_of_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runs = Path(folder, "runs")
+            count = f"open({str(runs)!r}, 'a').write('x'); raise SystemExit"
+
+            def vendored(version, code):
+                with (patch.object(ship, "VENDOR_TEST", [sys.executable, "-c", f"{count}({code})"]),
+                      patch.object(ship, "tree", lambda: "abc"), patch.object(ship, "output", lambda *_: version),
+                      patch.dict(ship.os.environ, CARGO_TARGET_DIR=folder)):
+                    return ship.vendored(), len(runs.read_text())
+
+            self.assertEqual(vendored("one", 101), (False, 1))
+            self.assertEqual(vendored("one", 0), (True, 2))
+            self.assertEqual(vendored("one", 0), (True, 2))
+            self.assertEqual(vendored("two", 0), (True, 3))
 
     def test_a_clippy_that_passed_leaves_the_failed_test_in_sight(self):
         printed, _, code = self.run_app("print('Running unittests; a test broke'); raise SystemExit(101)",

@@ -31,7 +31,7 @@ fn clearing_the_chat_history_asks_in_a_dialog() {
 fn a_restored_conversation_names_the_day_it_was_said() {
     let mut rt = runtime(chat_restored, (1180.0, 790.0));
     settle(&mut rt);
-    let today = chrono::Local::now().date_naive();
+    let today = crate::clock::now().date_naive();
     let yesterday = today.pred_opt().unwrap();
     assert!(rt.find(&format!("chat-day-{yesterday}")).is_some());
     assert!(rt.find(&format!("chat-day-{today}")).is_some());

@@ -122,8 +122,7 @@ fn the_tray_icon_stays_on_until_switched_off_in_general() {
     settle(&mut rt);
     assert!(!rt.state.appearance.hide_tray_icon, "on by default");
     assert!(rt.state.tray_status().is_some());
-    let root = std::env::temp_dir().join(format!("flexspeak-tray-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::testing::folder("tray");
     let path = root.join("settings.json");
     crate::settings::save(&path, &crate::settings::Settings::default()).unwrap();
     rt.state.settings_path = Some(path.clone());
@@ -143,8 +142,7 @@ fn animations_stay_on_until_switched_off_in_appearance() {
     let mut rt = runtime(settings_appearance, (900.0, 790.0));
     settle(&mut rt);
     assert!(!rt.state.appearance.disable_animations, "on by default");
-    let root = std::env::temp_dir().join(format!("flexspeak-motion-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::testing::folder("motion");
     let path = root.join("settings.json");
     crate::settings::save(&path, &crate::settings::Settings::default()).unwrap();
     rt.state.settings_path = Some(path.clone());
@@ -171,7 +169,7 @@ fn header_buttons_switch_pages_and_escape_returns_home() {
         key: rune::Key::Escape,
         mods: rune::Mods::default(),
     });
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     assert_eq!(rt.state.tab, Tab::Home);
 }
 
@@ -261,7 +259,7 @@ fn the_threshold_shows_your_voice_while_muted_without_building_the_view() {
     };
     let hear = |rt: &mut Runtime<App>, db: f64| {
         let asked = rt.state.hub.speak_at(db);
-        rt.frame(0.1);
+        rt.step_headless(0.1);
         asked
     };
     assert_eq!(shown(&rt), (0.0, 0.0), "nothing until you say something");
@@ -300,11 +298,11 @@ fn the_threshold_shows_your_voice_while_muted_without_building_the_view() {
 fn settings_closes_when_pressed_outside_the_panel() {
     let mut rt = runtime(settings_page, (1200.0, 900.0));
     for _ in 0..20 {
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
     }
     rt.pointer_down(6.0, 450.0);
     rt.pointer_up(6.0, 450.0);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     assert_eq!(rt.state.settings_page, None);
 }
 
@@ -507,12 +505,12 @@ fn theme_swatches_choose_a_theme_for_one_mode_and_scheme_cards_switch_modes() {
     let mut rt = runtime(settings_appearance, (900.0, 790.0));
     // Nothing to store to: the choices apply without a settings file to write.
     rt.state.saved = None;
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     let press = |rt: &mut Runtime<App>, label: &str| {
         let (x, y) = rt.find(label).unwrap_or_else(|| panic!("no {label}"));
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
     };
     press(&mut rt, "Grove-dark");
     assert_eq!(rt.state.appearance.dark_theme, settings::ThemeName::Grove);
@@ -584,7 +582,7 @@ fn processing_switches_apply_while_idle_and_during_a_session() {
         .expect("echo cancellation switch");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     assert_eq!(
         rt.state.audio_processing.echo_cancellation,
         crate::audio_processing::AVAILABLE
@@ -593,14 +591,14 @@ fn processing_switches_apply_while_idle_and_during_a_session() {
     let id = add_session(&mut rt.state, "Busy", "busy.example");
     rt.state.activate(Some(id));
     for _ in 0..10 {
-        rt.frame(1.0 / 30.0);
+        rt.step_headless(1.0 / 30.0);
     }
     let (x, y) = rt
         .find("echo-cancellation-switch")
         .expect("echo cancellation switch");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     assert_eq!(
         rt.state.audio_processing.echo_cancellation,
         before.echo_cancellation != crate::audio_processing::AVAILABLE
@@ -662,7 +660,7 @@ fn long_pages_scroll_under_the_wheel() {
             rt.invalidate();
         }
         for _ in 0..10 {
-            rt.frame(1.0 / 30.0);
+            rt.step_headless(1.0 / 30.0);
         }
         let before = rt
             .presented(probe)
@@ -673,7 +671,7 @@ fn long_pages_scroll_under_the_wheel() {
             .unwrap_or_else(|| panic!("{name}: no {viewport}"));
         for _ in 0..6 {
             rt.wheel(x, y, -120.0);
-            rt.frame(1.0 / 60.0);
+            rt.step_headless(1.0 / 60.0);
         }
         run(&mut rt, 30, 1.0 / 60.0);
         let after = rt.presented(probe).unwrap().0[1];

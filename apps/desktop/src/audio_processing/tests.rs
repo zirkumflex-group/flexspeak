@@ -451,8 +451,7 @@ fn gains_are_kept_per_microphone_and_saved_only_when_they_change() {
     assert!(gains.unsaved().is_some());
 
     // A file adds what isn't known yet.
-    let dir = std::env::temp_dir().join(format!("flexspeak-gain-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::testing::folder("gain");
     let path = Gains::path(&dir.join("settings.json"));
     let later = Gains::default();
     later.note("mic", 20.0);

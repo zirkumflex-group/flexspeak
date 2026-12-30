@@ -165,8 +165,8 @@ fn a_flavour_found_by_another_name_lists_its_names_on_the_i() {
     assert!(rt.find("monster-flavour-original").is_none());
     let (x, y) = rt.find("monster-aka-lewis-hamilton").unwrap();
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
-    rt.frame(5.0);
+    rt.step_headless(1.0 / 60.0);
+    rt.step_headless(5.0);
     let tip = rt.help_tooltip().map(|(tip, _)| tip.to_owned());
     assert!(
         tip.as_deref()

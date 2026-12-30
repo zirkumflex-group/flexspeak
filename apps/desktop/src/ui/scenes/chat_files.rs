@@ -7,14 +7,21 @@ use super::chat_history::writer;
 use super::connected::connected;
 use super::settings_pages::settings_at;
 use crate::chat_preview::Shared;
-use crate::{App, SettingsPage, chat, settings};
+use crate::{App, SettingsPage, chat};
+
+scenes! {
+    chat_files, chat_files_many, chat_files_drop, chat_attached, chat_attached_one,
+    chat_attached_busy, chat_files_everywhere, chat_files_opened, chat_folder, chat_folder_one,
+    chat_folder_zipping, chat_file_cards, chat_file_code_open, chat_file_text, chat_file_states,
+    chat_file_viewer, chat_file_broken, chat_shared_history, settings_chat_history, settings_chat,
+}
 
 /// On the server the backend keeps channel history for, the Lobby shows what was said there
 /// last night, read back after you came in, above what you saw said since.
 pub fn chat_shared_history(s: &mut App) {
     connected(s);
     s.chat_options.hidden = false;
-    let midnight = chrono::Local::now()
+    let midnight = crate::clock::now()
         .date_naive()
         .and_hms_opt(0, 0, 0)
         .and_then(|time| time.and_local_timezone(chrono::Local).single())
@@ -97,11 +104,6 @@ pub fn chat_files(s: &mut App) {
     files.progress(going, 312_000_000, Some(9_400_000.0));
 }
 
-pub fn chat_files_light(s: &mut App) {
-    chat_files(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// As many files as the list takes, one on its way: the list scrolls under a line that says how
 /// far along they are, and leaves the message box and some of the conversation in view.
 pub fn chat_files_many(s: &mut App) {
@@ -145,11 +147,6 @@ pub fn chat_files_drop(s: &mut App) {
     s.ui.chat_drop = true;
 }
 
-pub fn chat_files_drop_light(s: &mut App) {
-    chat_files_drop(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// Puts a file in the message box as dropping or pasting does; a picture gets its thumbnail.
 pub fn attach(s: &mut App, name: &str, size: u64) {
     use crate::chat_files::Source;
@@ -177,11 +174,6 @@ pub fn chat_attached(s: &mut App) {
     attach(s, "boss-timers.zip", 18_200_000);
     s.server_mut().chat.draft = "tonight's plan, have a look".into();
     s.ui.chat_input.focused = true;
-}
-
-pub fn chat_attached_light(s: &mut App) {
-    chat_attached(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// A screenshot pasted on its own: the box asks for an optional message, and Enter sends it.
@@ -243,11 +235,6 @@ pub fn chat_files_everywhere(s: &mut App) {
     }
 }
 
-pub fn chat_files_everywhere_light(s: &mut App) {
-    chat_files_everywhere(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// The same with the files being sent opened by a press on their line: the others are a line
 /// each, and in a small window it takes most of the conversation's place.
 pub fn chat_files_opened(s: &mut App) {
@@ -274,11 +261,6 @@ pub fn chat_folder(s: &mut App) {
     chat_attached_one(s);
     attach_folder(s, "Raid logs week 51", 1_284, 3_200_000_000, true);
     attach_folder(s, "addons", 18_402, 845_000_000, false);
-}
-
-pub fn chat_folder_light(s: &mut App) {
-    chat_folder(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// One folder on its own, counted: Enter zips and sends it.
@@ -329,11 +311,6 @@ pub fn chat_folder_zipping(s: &mut App) {
         }),
     );
     files.progress(going, 312_000_000, Some(9_400_000.0));
-}
-
-pub fn chat_folder_zipping_light(s: &mut App) {
-    chat_folder_zipping(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// A file sent in chat, as its line reads, from `from` in the Lobby; returns its link's secret.
@@ -483,11 +460,6 @@ pub fn chat_file_cards(s: &mut App) {
     s.server_mut().chat.mark_seen(chat::Layout::Tabs);
 }
 
-pub fn chat_file_cards_light(s: &mut App) {
-    chat_file_cards(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// The code file shown whole.
 pub fn chat_file_code_open(s: &mut App) {
     chat_file_cards(s);
@@ -538,11 +510,6 @@ pub fn chat_file_text(s: &mut App) {
         }),
     );
     s.server_mut().chat.mark_seen(chat::Layout::Tabs);
-}
-
-pub fn chat_file_text_light(s: &mut App) {
-    chat_file_text(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// A picture still loading, a file Files has let go, one with nothing to preview, and three
@@ -628,9 +595,4 @@ pub fn settings_chat_history(s: &mut App) {
 /// `[{"type": "wheel", "key": "settings-body-Chat", "dy": -3000}]`.
 pub fn settings_chat(s: &mut App) {
     settings_at(s, SettingsPage::Chat);
-}
-
-pub fn settings_chat_light(s: &mut App) {
-    settings_chat(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }

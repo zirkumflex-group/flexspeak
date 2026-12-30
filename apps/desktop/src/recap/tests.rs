@@ -615,8 +615,7 @@ fn a_deleted_account_leaves_nothing_and_nobody_is_asked_again() {
 
 #[test]
 fn it_is_all_there_after_a_restart_and_a_new_build_is_an_update() {
-    let dir = std::env::temp_dir().join(format!("flexspeak-recap-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::testing::folder("recap");
     let settings = dir.join("settings.json");
     let open = |build: &str| {
         let mut recap = Recap::default();

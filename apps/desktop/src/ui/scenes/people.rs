@@ -8,10 +8,28 @@ use super::cans::monster_unboxed;
 use super::chat::chat_talk;
 use super::connected::connected;
 use super::evening::evening_watching;
-use super::servers::servers;
+use super::servers::four_servers;
 use super::settings_pages::{settings_at, settings_sounds, unfold};
 use super::tree::channel_tree_large;
 use crate::{App, SettingsPage, chat, client, settings};
+
+scenes! {
+    member_menu, member_menu_auto_join, member_menu_restricted, member_menu_friend,
+    member_menu_blocked, contacts_tree, contacts_tree_hackerman, contacts_chat, settings_extras,
+    settings_extras_share_failed, settings_extras_new, settings_extras_search, connected_no_extras,
+    settings_contacts, settings_contacts_nobody, settings_contacts_hackerman,
+    settings_contacts_many, settings_contacts_removing, settings_contacts_import,
+    settings_contacts_import_many, settings_contacts_sounds, member_menu_manage,
+    member_menu_changed, member_menu_self, member_menu_self_away, member_menu_join,
+    member_menu_elsewhere, member_menu_elsewhere_denied, member_menu_several, member_stats,
+    member_stats_loading, member_stats_flexspeak, member_stats_refused, member_stats_failed,
+    member_stats_away, member_groups, member_groups_selection, member_groups_refused,
+    member_channel_group, member_groups_guest, member_groups_hidden, member_kick,
+    member_kick_several, member_ban, member_ban_forever, servers_menu, member_volume, member_muted,
+    member_selection, member_move_large, member_drag, poke, poke_several, poked, poked_twice,
+    poked_bbcode, poked_watching, poked_reply, poked_many, poked_left, poked_left_writing,
+    poked_settings, away,
+}
 
 pub fn member_menu(s: &mut App) {
     connected(s);
@@ -74,11 +92,6 @@ fn hackerman(s: &mut App) {
         });
 }
 
-pub fn contacts_tree_light(s: &mut App) {
-    contacts_tree(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 pub fn member_menu_friend(s: &mut App) {
     contacts_tree(s);
     s.ui.member_menu = Some((2, rune::PointerPress { x: 150.0, y: 200.0 }));
@@ -95,11 +108,6 @@ pub fn settings_extras(s: &mut App) {
     s.contacts.on = true;
     s.servers.push(settings::Server::new("ts.lyl.gg"));
     s.open_settings(SettingsPage::Extras);
-}
-
-pub fn settings_extras_light(s: &mut App) {
-    settings_extras(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// The switch for sharing went back, as the server didn't take it.
@@ -209,11 +217,6 @@ pub fn settings_contacts_import_many(s: &mut App) {
     }));
 }
 
-pub fn settings_contacts_import_light(s: &mut App) {
-    settings_contacts_import(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// The sounds they come and go with, listed only while they are marked.
 pub fn settings_contacts_sounds(s: &mut App) {
     settings_sounds(s);
@@ -231,12 +234,6 @@ pub fn member_menu_restricted(s: &mut App) {
 pub fn member_menu_manage(s: &mut App) {
     member_menu(s);
     s.ui.manage_menu = true;
-}
-
-/// The menu's quiet glyphs on a light palette.
-pub fn member_menu_light(s: &mut App) {
-    member_menu_manage(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// Someone muted, at a volume of their own and always watched: the menu says so.
@@ -307,7 +304,7 @@ pub fn member_menu_several(s: &mut App) {
 /// The member menu switched to its Stats page, with what the server said about them.
 pub fn member_stats(s: &mut App) {
     member_stats_loading(s);
-    let now = chrono::Local::now().timestamp();
+    let now = crate::clock::timestamp();
     s.server_mut().member_stats.insert(
         2,
         (
@@ -489,11 +486,6 @@ pub fn member_selection(s: &mut App) {
     s.ui.move_menu = true;
 }
 
-pub fn member_selection_light(s: &mut App) {
-    member_selection(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// Moving someone on a server of a hundred channels: they stand under the labels of its tree.
 pub fn member_move_large(s: &mut App) {
     channel_tree_large(s);
@@ -534,7 +526,7 @@ pub fn member_muted(s: &mut App) {
 
 /// Right-clicked a server in the rail.
 pub fn servers_menu(s: &mut App) {
-    let [_, raid, _] = servers(s);
+    let [_, raid, _] = four_servers(s);
     s.ui.rail_menu = Some((raid, rune::PointerPress { x: 60.0, y: 180.0 }));
 }
 
@@ -604,11 +596,6 @@ pub fn poked_watching(s: &mut App) {
             message: message.into(),
         });
     }
-}
-
-pub fn poked_watching_light(s: &mut App) {
-    poked_watching(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// Writing back to the second of them.

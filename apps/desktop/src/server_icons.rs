@@ -255,8 +255,7 @@ mod tests {
 
     #[test]
     fn a_chosen_picture_is_kept_read_again_and_removed() {
-        let root = std::env::temp_dir().join(format!("flexspeak-icons-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::testing::folder("icons");
         let source = root.join("photo.png");
         RgbaImage::from_pixel(300, 200, Rgba([200, 40, 40, 255]))
             .save(&source)

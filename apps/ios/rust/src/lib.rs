@@ -18,6 +18,8 @@ mod batches;
 mod chat;
 #[path = "../../../desktop/src/client.rs"]
 mod client;
+#[path = "../../../desktop/src/clock.rs"]
+mod clock;
 #[path = "../../../desktop/src/command_flow.rs"]
 mod command_flow;
 #[path = "../../../desktop/src/connection_charts.rs"]
@@ -58,6 +60,9 @@ mod server_layout;
 mod stamp;
 #[path = "../../../desktop/src/streaming/mod.rs"]
 mod streaming;
+#[cfg(test)]
+#[path = "../../../desktop/src/testing.rs"]
+mod testing;
 #[path = "../../../desktop/src/trackers.rs"]
 mod trackers;
 #[path = "../../../desktop/src/transmission.rs"]

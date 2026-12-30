@@ -29,7 +29,7 @@ impl App {
     /// Works out again when your level falls under the notice's, after your cans or the
     /// switches changed. Heading back above it, or switched off, a notice still up goes away.
     pub(crate) fn watch_caffeine(&mut self) {
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::clock::timestamp();
         let own = self.own_caffeine(now);
         let low = self.caffeine.low() as f32;
         let watched = self.caffeine.low_notice && self.monster_on();
@@ -46,7 +46,7 @@ impl App {
         let mut due = Vec::new();
         if self
             .caffeine_low_at
-            .is_some_and(|at| chrono::Utc::now().timestamp() >= at)
+            .is_some_and(|at| crate::clock::timestamp() >= at)
         {
             due.push(Message::CaffeineLow);
         }

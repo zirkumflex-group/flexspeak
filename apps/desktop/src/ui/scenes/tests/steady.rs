@@ -19,7 +19,7 @@ const FRAMES: usize = 28;
 /// Another large server, all of it unfolded. A room somebody comes to gets a row of its own there,
 /// apart from the numbers it was among.
 fn elsewhere(s: &mut App) {
-    let [raid, ..] = servers(s);
+    let [raid, ..] = four_servers(s);
     many_channels(s, raid);
     s.activate(Some(raid));
     s.server_mut().collapsed_channels.clear();
@@ -96,7 +96,7 @@ fn near(a: f32, b: f32) -> bool {
 /// What `at` looks at on every frame until the list is at rest.
 fn frames<T>(rt: &mut Runtime<App>, at: impl Fn(&Runtime<App>) -> T) -> Vec<T> {
     let frame = |_| {
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
         at(rt)
     };
     (0..FRAMES).map(frame).collect()
@@ -245,7 +245,7 @@ fn who_comes_right_above_doesnt_push_what_you_point_at() {
         for (at, more) in (0..6).zip([room, 1119].into_iter().cycle()) {
             arrive(&mut rt, more, 500 + 10 * at..503 + 10 * at);
             for _ in 0..2 {
-                rt.frame(1.0 / 60.0);
+                rt.step_headless(1.0 / 60.0);
                 assert!(near(there(&rt), was), "{key}: {was} to {}", there(&rt));
             }
         }
@@ -394,7 +394,7 @@ fn people_who_come_dont_stop_the_wheel() {
             if let Some(channel) = comes.filter(|_| at == 4) {
                 arrive(&mut rt, channel, 500..501);
             }
-            rt.frame(1.0 / 60.0);
+            rt.step_headless(1.0 / 60.0);
         }
         settle(&mut rt);
         let moved = there(&rt) - was;
@@ -469,8 +469,8 @@ fn nothing_drops_at_the_end_of_the_list() {
         leave(&mut rt, 501..505);
         still(&mut rt, "four leave");
         arrive(&mut rt, rooms[0], 530..532);
-        rt.frame(1.0 / 60.0);
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
         leave(&mut rt, 530..532);
         still(&mut rt, "two come and go");
         for (minimized, gone) in [(false, 510), (true, 513)] {

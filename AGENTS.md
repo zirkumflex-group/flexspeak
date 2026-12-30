@@ -25,7 +25,13 @@
 
 You have a free hand with the design. [`docs/design-system.md`](docs/design-system.md) records how the app looks today and which tokens and widgets exist; it is there to inform an idea, not to veto one. Propose a different direction when you see a better one, and update the doc when it lands.
 
-Look at what you built: render each state you changed with `cargo run --release --locked --features tooling -- --snap <file>.png --scene <name>` (`--list-scenes` names them, and a new state gets a new scene), and embed the PNGs in your reply with Markdown image syntax and an absolute path. Starting a built exe from PowerShell needs `Start-Process -Wait`, or it returns before the PNG exists. Show a before shot where the comparison helps the user judge.
+Look at what you built:
+
+- `python scripts/scenes.py --pictures <folder>` names the scenes that look different from `main`, also those you didn't mean to change, and takes a PNG of each. `--before` adds `main`'s.
+- `cargo run --locked -- --snap <file>.png --scene <name> --scale 1` takes a single one. `--list-scenes` names them, and `-light` after a name shows it in light mode. The debug build is enough; a release build takes a minute more for the same picture.
+- Embed the PNGs in your reply with Markdown image syntax and an absolute path, with a before shot where the comparison helps the user judge. Starting a built exe from PowerShell needs `Start-Process -Wait`, or it returns before the PNG exists.
+
+A new state gets a scene of its own only when no other scene shows it. Light mode, another window size and long names never need one: the tests try them with every scene.
 
 ## Working on the maintainer's PC
 

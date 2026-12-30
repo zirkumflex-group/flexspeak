@@ -45,7 +45,7 @@ pub fn run(launch: Launch) {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        scenes: scenes::SCENES,
+        scenes: if tooling() { scenes::for_launch() } else { &[] },
         ..AppSpec::new("Flexspeak", (1180.0, 790.0), placeholder, view)
     };
     let saved = launch
@@ -134,9 +134,13 @@ fn opens_no_window(arg: &str) -> bool {
 /// The window size a headless run asks for with `--size WxH`, so a single frame lays out
 /// against it before any layout has reported the real size.
 pub fn requested_size() -> Option<(f32, f32)> {
-    let args: Vec<String> = std::env::args().collect();
-    let at = args.iter().position(|arg| arg == "--size")?;
-    parse_size(args.get(at + 1)?)
+    parse_size(&value_of("--size")?)
+}
+
+/// What this launch was given after `flag`.
+pub fn value_of(flag: &str) -> Option<String> {
+    let mut args = std::env::args().skip_while(|arg| arg != flag);
+    args.nth(1)
 }
 
 fn parse_size(value: &str) -> Option<(f32, f32)> {

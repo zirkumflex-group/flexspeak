@@ -2,11 +2,11 @@ use chrono::Duration;
 
 use super::*;
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 use chrono::NaiveDate;
 
 use super::caffeine::{LEVELS_EVERY, LEVELS_SOON};
+use crate::testing::folder;
 
 fn date(y: i32, m: u32, d: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(y, m, d).unwrap()
@@ -44,17 +44,6 @@ fn tracker(dir: &Path) -> Tracker {
     let mut tracker = Tracker::default();
     tracker.open(Some(&dir.join("settings.json")));
     tracker
-}
-
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "flexspeak-monster-{name}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 #[test]
@@ -205,7 +194,7 @@ fn only_a_saved_card_can_be_opened() {
 
 #[test]
 fn a_can_is_saved_with_its_roll_and_comes_back_the_same() {
-    let dir = temp_dir("saved");
+    let dir = folder("saved");
     let mut t = tracker(&dir);
     t.add(2, 100);
     t.add(2, 100);
@@ -222,12 +211,12 @@ fn a_can_is_saved_with_its_roll_and_comes_back_the_same() {
 
 #[test]
 fn the_roll_key_is_made_once_and_kept() {
-    let dir = temp_dir("key");
+    let dir = folder("key");
     let first = tracker(&dir).key;
     assert!(first.is_some());
     assert_eq!(tracker(&dir).key, first);
     assert_ne!(
-        tracker(&temp_dir("key-other")).key,
+        tracker(&folder("key-other")).key,
         first,
         "each collection has its own"
     );
@@ -249,7 +238,7 @@ fn the_roll_depends_on_the_key_and_the_can() {
 
 #[test]
 fn a_scanned_collection_moves_across_with_its_cards() {
-    let dir = temp_dir("migrate");
+    let dir = folder("migrate");
     let file = path(&dir.join("settings.json"));
     let old = Connection::open(&file).unwrap();
     old.execute_batch(
@@ -289,7 +278,7 @@ fn a_scanned_collection_moves_across_with_its_cards() {
 
 #[test]
 fn a_damaged_file_is_reported_and_never_overwritten() {
-    let dir = temp_dir("damaged");
+    let dir = folder("damaged");
     let file = path(&dir.join("settings.json"));
     fs::write(&file, b"this is not a database at all").unwrap();
     let mut t = tracker(&dir);
@@ -301,7 +290,7 @@ fn a_damaged_file_is_reported_and_never_overwritten() {
 
 #[test]
 fn a_can_that_cant_be_saved_isnt_counted() {
-    let dir = temp_dir("unsaved");
+    let dir = folder("unsaved");
     let mut t = tracker(&dir);
     // A database without its tables, so every write fails.
     t.db = Some(Connection::open_in_memory().unwrap());

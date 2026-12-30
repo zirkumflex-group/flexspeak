@@ -5,11 +5,11 @@ use super::*;
 fn double_click(rt: &mut Runtime<App>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     for _ in 0..2 {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
     }
     settle(rt);
 }

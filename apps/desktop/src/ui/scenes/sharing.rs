@@ -4,10 +4,24 @@ use std::time::Instant;
 
 use super::connected::{connected, connected_quiet};
 use super::evening::{evening, evening_fullscreen};
-use super::servers::servers;
+use super::servers::four_servers;
 use super::watching::{Drawn, publish_once, watch};
 use crate::alerts::Source;
-use crate::{App, SettingsPage, client, hub, settings};
+use crate::{App, SettingsPage, client, hub};
+
+scenes! {
+    share, share_opened, share_windows, share_camera, share_mac, share_advanced, share_custom,
+    share_quick, share_private, share_quick_no_game, share_quick_streams, sharing,
+    sharing_stream_options, sharing_options_starting, sharing_options_full, sharing_alone,
+    sharing_sound, sharing_audio_off, sharing_audio_no_device, sharing_dialog_audio_no_device,
+    sharing_sound_lost, sharing_dialog_sound_lost, sharing_sound_starting, sharing_viewer_trouble,
+    sharing_not_started, not_shared_again, sharing_drops, sharing_waits_for_window,
+    sharing_waits_for_channel, sharing_broke_off, sharing_requests, share_ended, share_ended_moved,
+    sharing_request_full, sharing_request_fullscreen, sharing_request_settings,
+    sharing_request_elsewhere, sharing_preview, sharing_preview_hover, sharing_screen_hover,
+    sharing_starting, sharing_starting_two, sharing_two, sharing_two_request, sharing_three,
+    sharing_two_watching, sharing_two_watching_hover, share_another,
+}
 
 pub fn share_sources(s: &mut App) {
     use crate::streaming::publishing::{ShareSource, SourceKind};
@@ -259,12 +273,6 @@ pub fn sharing_audio_no_device(s: &mut App) {
     no_system_audio_device(s);
 }
 
-pub fn sharing_audio_no_device_light(s: &mut App) {
-    sharing_audio_no_device(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-    s.appearance.light_theme = settings::ThemeName::Ocean;
-}
-
 /// The same from the open dialog of the running share: the switch stays off.
 pub fn sharing_dialog_audio_no_device(s: &mut App) {
     sharing_stream_options(s);
@@ -342,7 +350,7 @@ pub fn share_ended(s: &mut App) {
 
 /// Somebody moved you on a server that isn't on screen, where you shared two things.
 pub fn share_ended_moved(s: &mut App) {
-    let [raid, ..] = servers(s);
+    let [raid, ..] = four_servers(s);
     let channels = s.server().state.channels.clone();
     let session = s.session_mut(raid).expect("the server");
     session.state.channels = channels;
@@ -408,7 +416,7 @@ pub fn sharing_request_settings(s: &mut App) {
 
 /// Two people ask on a server that isn't on screen: one after the other.
 pub fn sharing_request_elsewhere(s: &mut App) {
-    let [raid, ..] = servers(s);
+    let [raid, ..] = four_servers(s);
     let session = s.session_mut(raid).expect("the server");
     let share = crate::streaming::publishing::Status {
         requests: vec![(7, "Lena".into()), (8, "Noor".into())],

@@ -785,7 +785,7 @@ fn caffeine_low(s: &App, t: &Theme) -> Option<El> {
         return None;
     }
     let title = "Caffeine running dangerously low";
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::timestamp();
     let detail = format!(
         "You're down to about {}, under your {} mg mark.",
         crate::monster::caffeine_text(s.own_caffeine(now).mg(now)),

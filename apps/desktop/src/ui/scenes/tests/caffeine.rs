@@ -34,7 +34,7 @@ fn the_pointer_reads_a_level_off_the_caffeine_chart_and_leaving_puts_it_away() {
     rt.pointer_move(x + 60.0, y);
     settle(&mut rt);
     assert!(rt.find("monster-caffeine-reading").is_some());
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::timestamp();
     let read = rt.state.ui.caffeine_hover.expect("a moment");
     assert!(read > now && read < now + 18 * 3600, "{}", read - now);
     // Moving along it reads another moment.
@@ -59,7 +59,7 @@ fn a_can_tried_on_the_caffeine_chart_can_be_moved_and_taken_away_again() {
     let ([left, _, width, _], _) = rt.presented("monster-caffeine-chart").unwrap();
     let hours = |rt: &Runtime<App>| {
         let plan = rt.state.ui.monster.plan.expect("a can on the chart");
-        (plan - chrono::Utc::now().timestamp()) as f32 / 3600.0
+        (plan - crate::clock::timestamp()) as f32 / 3600.0
     };
 
     // The chart goes from six hours ago to eighteen ahead, so its middle is six from now.

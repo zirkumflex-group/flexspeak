@@ -11,7 +11,7 @@ fn a_channels_chevron_folds_it_without_joining() {
     let press = |rt: &mut Runtime<App>, x: f32| {
         let y = y + theme::size::TREE_ROW / 2.0;
         rt.pointer_move(x, y);
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         settle(rt);
@@ -34,7 +34,7 @@ fn a_channel_joins_on_a_click_and_offers_a_menu() {
     let name = "channel-2/name";
     let (x, y) = rt.find(name).unwrap();
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.secondary_down(x, y);
     rt.secondary_up(x, y);
     settle(&mut rt);
@@ -61,7 +61,7 @@ fn a_channel_joins_on_a_click_and_offers_a_menu() {
     settle(&mut rt);
     let (x, y) = rt.find("channel-101/name").expect("the spacer");
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     for _ in 0..2 {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -133,7 +133,7 @@ fn what_stands_beside_someone_in_another_channel_is_up_to_date() {
 
     let caffeine = "member-caffeine-4";
     assert!(!shown(&mut rt, caffeine));
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::timestamp();
     rt.state.levels.set("uid-4", vec![now - 3600]);
     assert!(shown(&mut rt, caffeine));
     rt.state.caffeine.beside_names = false;
@@ -330,19 +330,19 @@ fn dragging_yourself_offers_only_what_you_may_join() {
     let mut offered = |who: &str| {
         let (x, y) = rt.find(who).expect(who);
         rt.pointer_move(x, y);
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
         rt.pointer_down(x, y);
         let targets = ["channel-4", "channel-2"].map(|channel| {
             let (x, y) = rt.find(channel).expect(channel);
             rt.pointer_move(x, y);
-            rt.frame(1.0 / 60.0);
-            rt.frame(1.0 / 60.0);
+            rt.step_headless(1.0 / 60.0);
+            rt.step_headless(1.0 / 60.0);
             rt.state.ui.drag.as_ref().expect("dragging").target
         });
         // Let go over nothing, so that nobody goes anywhere.
         rt.pointer_move(880.0, 400.0);
-        rt.frame(1.0 / 60.0);
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
         rt.pointer_up(880.0, 400.0);
         settle(&mut rt);
         targets
@@ -361,13 +361,13 @@ fn dragging_someone_targets_the_channel_under_the_cursor() {
     let (past_x, past_y) = rt.find("member-3").expect("Theo");
     let (to_x, to_y) = rt.find("channel-2").expect("Raid night");
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_down(x, y);
     rt.pointer_move(past_x, past_y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_move(to_x, to_y);
-    rt.frame(1.0 / 60.0);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     let drag = rt.state.ui.drag.clone().expect("dragging");
     assert_eq!(drag.target, Some(2), "the channel under the cursor");
     assert!(
@@ -412,10 +412,10 @@ fn dragging_someone_you_may_not_move_shows_it() {
     settle(&mut rt);
     let (x, y) = rt.find("member-2").expect("Mara");
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_down(x, y);
     rt.pointer_move(x, y + 30.0);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     assert!(rt.state.ui.drag.is_none());
     assert_eq!(rt.cursor(), rune::Cursor::NotAllowed);
     rt.pointer_up(x, y + 30.0);
@@ -444,22 +444,22 @@ fn dragging_someone_to_the_edge_scrolls_the_list() {
         .expect("somebody in view");
     let before = at(&rt);
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_down(x, y);
     let (x, edge) = (left + wide / 2.0, top + tall - 4.0);
     rt.pointer_move(x, (y + edge) / 2.0);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_move(x, edge);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     let first = rt.state.ui.drag.as_ref().expect("dragging").target;
     for _ in 0..60 {
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
     }
     assert!((at(&rt) - before).abs() > 60.0, "{before} {}", at(&rt));
     let now = rt.state.ui.drag.as_ref().expect("dragging").target;
     assert_ne!(first, now, "another channel is under the pointer");
     rt.pointer_move(900.0, 400.0);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_up(900.0, 400.0);
     settle(&mut rt);
     assert!(rt.state.ui.drag.is_none());

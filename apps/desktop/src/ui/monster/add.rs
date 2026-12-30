@@ -113,7 +113,7 @@ pub fn panel(s: &App, t: &Theme, k: &Kit, w: f32) -> El {
     } else {
         // A single row, or two where only a couple fit in one.
         let wanted = if columns >= 3 { columns } else { 4 };
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::clock::timestamp();
         for pick in facts::picks(&tracker.cans, now, wanted) {
             tiles = tiles.child(tile(s, t, pick.flavour, TALL, why(&pick), open, false));
         }

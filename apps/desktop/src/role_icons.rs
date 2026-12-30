@@ -205,8 +205,7 @@ mod tests {
 
     #[test]
     fn a_picture_is_kept_once_it_is_one() {
-        let folder =
-            std::env::temp_dir().join(format!("flexspeak-role-icons-{}", std::process::id()));
+        let folder = crate::testing::folder("role-icons").join("icons");
         let mut file = std::io::Cursor::new(Vec::new());
         image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 30, 30, 255]))
             .write_to(&mut file, image::ImageFormat::Png)

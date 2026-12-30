@@ -23,7 +23,7 @@ fn a_new_picture_on_screen_asks_for_the_next_frame() {
     };
     let surface = rt.state.server().streaming.surfaces.get(slot).clone();
     publish_demo(&surface, generation, slot);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     assert!(
         away(&rt).is_some_and(|after| after <= 0.0),
         "a new picture asks for the next frame: {:?}",
@@ -38,7 +38,7 @@ fn a_new_picture_on_screen_asks_for_the_next_frame() {
     // A picture nothing draws asks for no frame.
     surface.set_shown(false);
     publish_demo(&surface, generation, slot);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     assert!(
         away(&rt).is_some_and(|after| after > 60.0),
         "an unseen picture waits: {:?}",
@@ -77,11 +77,11 @@ fn the_connection_card_opens_at_once() {
     assert!(rt.find("connection-card").is_none());
     let (x, y) = rt.find("connection").unwrap();
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     assert!(rt.find("connection-card").is_some(), "in the next frame");
     // Within a tenth of a second it as good as stands there.
     for _ in 0..6 {
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
     }
     let (_, opacity) = rt.presented("connection-card").unwrap();
     assert!(opacity > 0.85, "{opacity}");
@@ -295,14 +295,14 @@ fn clicking_a_small_stream_trades_places_and_the_grid_keeps_its_order() {
 fn double_click(rt: &mut Runtime<App>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     for _ in 0..2 {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         // Long enough for another stream to slide under the pointer, in a few long frames:
         // the clicks count as a double-click by the real clock.
         for _ in 0..3 {
-            rt.frame(1.0 / 18.0);
+            rt.step_headless(1.0 / 18.0);
         }
     }
     settle(rt);
@@ -361,10 +361,10 @@ fn a_click_that_wobbles_still_counts() {
     settle(&mut rt);
     let (x, y) = rt.find("tile-s2").unwrap();
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_down(x, y);
     rt.pointer_move(x + 5.0, y + 2.0);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_up(x + 5.0, y + 2.0);
     settle(&mut rt);
     assert_eq!(rt.state.server().streaming.focused.as_deref(), Some("s2"));
@@ -434,11 +434,11 @@ fn the_mouse_switches_layouts_focuses_and_rearranges_streams() {
     // brings them back, and the grid button returns to the grid.
     let (x, y) = rt.find("tile-s4").unwrap();
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     for _ in 0..2 {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
     }
     settle(&mut rt);
     assert!(rt.state.ui.fullscreen.is_some());

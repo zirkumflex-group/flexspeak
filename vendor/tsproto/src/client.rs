@@ -1070,7 +1070,7 @@ mod tests {
 	}
 
 	/// Check if init packet is sent and connect timeout is working.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn connect_timeout() -> Result<()> {
 		let mut state = TestConnection::new()?;
 
@@ -1103,7 +1103,7 @@ mod tests {
 		Ok(())
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn disconnect_timeout() -> Result<()> {
 		let mut state = TestConnection::new()?;
 		state.set_connected();
@@ -1146,7 +1146,7 @@ mod tests {
 		Ok(())
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn timeout() -> Result<()> {
 		let mut state = TestConnection::new()?;
 		state.set_connected();

@@ -12,8 +12,7 @@ fn pressing_change_records_the_next_key_combination() {
     };
     let mut rt = runtime(settings_shortcuts, (900.0, 790.0));
     settle(&mut rt);
-    let root = std::env::temp_dir().join(format!("flexspeak-record-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::testing::folder("record");
     let path = root.join("settings.json");
     rt.state.settings_path = Some(path.clone());
     let before = rt.state.keybind_draft.clone();
@@ -89,8 +88,7 @@ fn pressing_change_records_the_next_key_combination() {
 fn extra_modifiers_are_chosen_on_the_page_and_saved_with_the_shortcuts() {
     let mut rt = runtime(settings_shortcuts, (900.0, 790.0));
     settle(&mut rt);
-    let root = std::env::temp_dir().join(format!("flexspeak-extra-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::testing::folder("extra");
     let path = root.join("settings.json");
     rt.state.settings_path = Some(path.clone());
     let saved = || crate::settings::load(&path).unwrap().unwrap().keybinds;

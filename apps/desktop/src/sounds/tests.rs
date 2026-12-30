@@ -49,8 +49,7 @@ fn anything_but_16_bit_pcm_wav_is_refused() {
 
 #[test]
 fn an_install_gives_only_the_sounds_it_can_read() {
-    let folder = std::env::temp_dir().join(format!("flexspeak-sounds-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = crate::testing::folder("sounds");
     std::fs::write(
         folder.join(Sound::Poke.file_name().unwrap()),
         wav(1, RATE as u32, &[16384]),
@@ -73,7 +72,7 @@ fn an_install_gives_only_the_sounds_it_can_read() {
 
 #[test]
 fn what_one_teamspeak_lacks_comes_from_the_other() {
-    let root = std::env::temp_dir().join(format!("flexspeak-both-{}", std::process::id()));
+    let root = crate::testing::folder("both");
     let (six, three) = (root.join("six"), root.join("three"));
     for folder in [&six, &three] {
         std::fs::create_dir_all(folder).unwrap();
@@ -307,8 +306,7 @@ fn wav_file(folder: &Path, sound: Sound, hertz: f32) {
 
 #[test]
 fn viewers_hear_teamspeaks_stream_sounds_a_little_higher() {
-    let folder = std::env::temp_dir().join(format!("flexspeak-viewers-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = crate::testing::folder("viewers");
     wav_file(&folder, Sound::StreamStarted, 622.0);
     wav_file(&folder, Sound::StreamStopped, 659.0);
     let bank = Bank::from_folder(folder.clone());
@@ -336,8 +334,7 @@ fn viewers_hear_teamspeaks_stream_sounds_a_little_higher() {
     std::fs::remove_dir_all(&folder).unwrap();
 
     // Without the stream sound there is nothing to make it from.
-    let folder = std::env::temp_dir().join(format!("flexspeak-viewer-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = crate::testing::folder("viewer");
     wav_file(&folder, Sound::StreamStarted, 622.0);
     let bank = Bank::from_folder(folder.clone());
     assert!(bank.get(Sound::ViewerJoined).is_some());

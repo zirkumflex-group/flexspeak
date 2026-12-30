@@ -8,6 +8,16 @@ use super::settings_pages::{settings_at, settings_page};
 use super::tree::channel_tree_large;
 use crate::{App, SettingsPage, client, settings};
 
+scenes! {
+    settings_auto_connect, settings_default_channel, server_add, server_add_connect, server_edit,
+    server_edit_connected, server_edit_remove, server_edit_identity, server_edit_identities,
+    server_edit_nickname, settings_server_nickname, home_server_nickname, home_identities,
+    home_many_servers, server_add_import, settings_identities, settings_identities_none,
+    account_identities, account_identities_unlinking, home_connecting, server_edit_connecting,
+    server_add_saved, home_no_servers, home_connecting_waiting, home_connecting_several,
+    home_microphone_test,
+}
+
 /// Adding a server, from the home card's + or Settings.
 pub fn settings_auto_connect(s: &mut App) {
     settings_page(s);
@@ -192,11 +202,6 @@ pub fn settings_identities(s: &mut App) {
     settings_at(s, SettingsPage::Profile);
     identities(s);
     s.identities.note = Some(Ok("3 identities added.".into()));
-}
-
-pub fn settings_identities_light(s: &mut App) {
-    settings_identities(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// An import that found nothing.

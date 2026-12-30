@@ -18,11 +18,11 @@ fn side(rt: &Runtime<App>) -> f32 {
 fn pull(rt: &mut Runtime<App>, by: f32) {
     let (x, y) = rt.find("sidebar-handle").expect("the line");
     rt.pointer_move(x, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_down(x, y);
     for step in 1..=10 {
         rt.pointer_move(x + by * step as f32 / 10.0, y);
-        rt.frame(1.0 / 60.0);
+        rt.step_headless(1.0 / 60.0);
     }
     rt.pointer_up(x + by, y);
     settle(rt);

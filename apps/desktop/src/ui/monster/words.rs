@@ -52,7 +52,7 @@ pub fn moment(at: i64) -> String {
     let Some(time) = local(at) else {
         return String::new();
     };
-    let day = day(time.date_naive(), Local::now().date_naive());
+    let day = day(time.date_naive(), crate::clock::now().date_naive());
     format!("{day}, {}", time.format("%H:%M"))
 }
 

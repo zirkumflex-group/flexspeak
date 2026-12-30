@@ -12,6 +12,18 @@ use crate::alerts::Source;
 use crate::updater::{self, Build, Phase, Progress, Retry};
 use crate::{App, SettingsPage, client, hub, settings};
 
+scenes! {
+    install, close_prompt, close_prompt_no_tray, close_prompt_live, close_prompt_connecting,
+    close_prompt_files, close_prompt_transfers, disconnect_files, password, server_password,
+    server_password_wrong, alert, alert_dropped, alert_kicked, alert_banned, alert_nickname_taken,
+    alert_audio_fallback, alert_no_audio, alert_no_microphone, alert_microphone_fallback,
+    alert_shortcut_taken, alert_several, alert_move, alert_details, update_available,
+    update_whats_new, update_downloading, update_ready, update_restart_files, update_installing,
+    update_download_failed, update_install_failed, update_installed, update_settings,
+    update_settings_first_check, update_settings_changelog, update_settings_downloading,
+    update_check_failed,
+}
+
 pub fn install(s: &mut App) {
     home(s);
     s.install_offer = Some(crate::install::Offer {
@@ -238,11 +250,6 @@ pub fn alert_no_microphone(s: &mut App) {
     microphone_missing(s);
 }
 
-pub fn alert_no_microphone_light(s: &mut App) {
-    alert_no_microphone(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// The chosen microphone unplugged, and the system's default in its place.
 pub fn alert_microphone_fallback(s: &mut App) {
     connected(s);
@@ -361,11 +368,6 @@ pub fn update_available(s: &mut App) {
 pub fn update_downloading(s: &mut App) {
     connected(s);
     with_update(s, downloading());
-}
-
-pub fn update_downloading_light(s: &mut App) {
-    update_downloading(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 pub fn update_ready(s: &mut App) {

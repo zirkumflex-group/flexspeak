@@ -10,6 +10,15 @@ use super::tree::server_log_lines;
 use super::watching::watching_solo_wide;
 use crate::{App, chat, client, settings};
 
+scenes! {
+    evening, evening_watching, evening_talking, evening_game, evening_share_open,
+    evening_share_another, sharing_open, sharing_two_open, evening_log, evening_no_log,
+    evening_servers, channel_tree_folded, stream_playing, evening_chat_hidden, evening_chat_private,
+    evening_chat_waiting, evening_chat_open, evening_chat_log, evening_fullscreen,
+    evening_fullscreen_heard_elsewhere, evening_more, evening_live, evening_quiet,
+    evening_quiet_sound, evening_server_switch,
+}
+
 /// A usual evening, for the frame around the picture: one server whose channels are mostly empty,
 /// your share running while you watch a friend's, caffeine beside names, and the log and the chat
 /// folded away. Render at `--size 2560x1440 --scale 1` as well as at the usual size.
@@ -19,7 +28,7 @@ pub fn evening(s: &mut App) {
     s.chat_options.tab_bar = chat::TabBar::Grouped;
     server_log_lines(s);
     s.log_pane.collapsed = true;
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::timestamp();
     s.monster.cans.push(crate::monster::Can {
         id: 1,
         flavour: "ultra-white".into(),
@@ -66,11 +75,6 @@ pub fn evening(s: &mut App) {
             ..live_share()
         },
     );
-}
-
-pub fn evening_light(s: &mut App) {
-    evening(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// The evening as it looks most of the time: watching a friend's screen with your microphone
@@ -203,11 +207,6 @@ pub fn evening_chat_open(s: &mut App) {
     s.ui.chat_input.focused = true;
 }
 
-pub fn evening_chat_open_light(s: &mut App) {
-    evening_chat_open(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// The log and the chat open at once, each in its own place.
 pub fn evening_chat_log(s: &mut App) {
     evening_chat_open(s);
@@ -269,11 +268,6 @@ pub fn evening_server_switch(s: &mut App) {
     s.ui.servers_menu = Some(super::super::state::ServersMenu::Name);
 }
 
-pub fn evening_watching_light(s: &mut App) {
-    evening_watching(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// Your share's name pressed: who watches it, and the way to its options.
 pub fn evening_share_open(s: &mut App) {
     evening(s);
@@ -310,11 +304,6 @@ pub fn sharing_two_open(s: &mut App) {
 pub fn sharing_open(s: &mut App) {
     sharing(s);
     s.ui.share_menu = Some(super::super::ShareMenu::Share(1));
-}
-
-pub fn evening_share_open_light(s: &mut App) {
-    evening_share_open(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// The same with a game running, so there are two ways to go live with one click.

@@ -242,7 +242,7 @@ fn panel(
     let head = Head::of(s);
     let finding = s.chat_finding();
     let view = view(s);
-    let today = chrono::Local::now().date_naive();
+    let today = crate::clock::now().date_naive();
     let new = chat.new_line(layout).filter(|_| !finding);
     let found = s.ui.chat_found;
     // Rebuilt only when a line arrives or the view changes, not with every meter reading.

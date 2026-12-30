@@ -11,7 +11,7 @@ fn dragging_a_bars_volume_slider_moves_only_the_slider() {
     let (x, y) = rt.find("stream-volume").expect("a slider in the bar");
     rt.pointer_down(x, y);
     rt.pointer_move(x + 30.0, y);
-    rt.frame(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
     rt.pointer_up(x + 30.0, y);
     settle(&mut rt);
     assert_ne!(rt.state.server().streaming.volume("s2"), before);
@@ -24,7 +24,7 @@ fn resting_on_a_picture_shows_no_tooltip() {
     let mut rt = runtime(watching_five, (1400.0, 900.0));
     settle(&mut rt);
     hover(&mut rt, "tile-s1");
-    rt.frame(rt.help_delay + 0.2);
+    rt.step_headless(rt.help_delay + 0.2);
     assert!(rt.help_tooltip().is_none());
 }
 
@@ -72,7 +72,7 @@ fn every_button_on_a_full_screen_bar_can_be_reached() {
         for step in 1..=20 {
             let part = step as f32 / 20.0;
             rt.pointer_move(1280.0 + (x - 1280.0) * part, 500.0 + (y - 500.0) * part);
-            rt.frame(1.0 / 60.0);
+            rt.step_headless(1.0 / 60.0);
             assert!(rt.find("solo-bar").is_some(), "gone on the way to {to}");
         }
         // Resting on the bar keeps it, however long.
@@ -202,7 +202,7 @@ fn a_streams_bar_stays_while_its_menu_closes() {
         if let Some(pick) = pick {
             let (x, y) = rt.find(pick).unwrap();
             rt.pointer_move(x, y);
-            rt.frame(1.0 / 60.0);
+            rt.step_headless(1.0 / 60.0);
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
         } else {
@@ -212,7 +212,7 @@ fn a_streams_bar_stays_while_its_menu_closes() {
             });
         }
         for frame in 0..30 {
-            rt.frame(1.0 / 60.0);
+            rt.step_headless(1.0 / 60.0);
             assert!(rt.find("solo-bar").is_some(), "gone in frame {frame}");
         }
         assert!(rt.state.ui.stream_menu.is_none());

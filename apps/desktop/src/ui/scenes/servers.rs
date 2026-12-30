@@ -6,6 +6,16 @@ use super::connected::{add_session, connected, connected_quiet, member};
 use super::dialogs::microphone_missing;
 use crate::{App, client, hub, settings};
 
+scenes! {
+    servers, server_switch, server_switch_two, server_switch_saved, server_switch_several,
+    servers_poked, servers_switched, servers_blocked, servers_connecting,
+    servers_connecting_waiting, server_reconnecting, server_reconnecting_waiting,
+    server_reconnecting_notices, server_reconnecting_requested, server_unstable,
+    server_unstable_severe, servers_add, servers_eight, servers_heard, servers_nobody_hears,
+    servers_no_microphone, servers_live_elsewhere, servers_reconnecting, servers_rail_menu,
+    servers_rail_menu_waiting, servers_found_me,
+}
+
 /// One more server, connected, with nothing on screen for it yet.
 pub fn another_server(s: &mut App, name: &str, address: &str) -> hub::SessionId {
     let id = add_session(s, name, address);
@@ -17,7 +27,7 @@ pub fn another_server(s: &mut App, name: &str, address: &str) -> hub::SessionId 
 }
 
 /// Four servers at once, showing each kind of state the rail draws.
-pub fn servers(s: &mut App) -> [hub::SessionId; 3] {
+pub fn four_servers(s: &mut App) -> [hub::SessionId; 3] {
     connected(s);
     let mine = s.server_mut();
     mine.muted = false;
@@ -78,18 +88,13 @@ pub fn server_switch_several(s: &mut App) {
     s.ui.servers_menu = Some(super::super::state::ServersMenu::Name);
 }
 
-pub fn server_switch_light(s: &mut App) {
-    server_switch(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
-pub fn servers_rail(s: &mut App) {
-    servers(s);
+pub fn servers(s: &mut App) {
+    four_servers(s);
 }
 
 /// Someone poked you twice on a server you aren't looking at.
 pub fn servers_poked(s: &mut App) {
-    let [_, work, _] = servers(s);
+    let [_, work, _] = four_servers(s);
     if let Some(session) = s.session_mut(work) {
         session.unseen_pokes = 2;
     }
@@ -97,7 +102,7 @@ pub fn servers_poked(s: &mut App) {
 
 /// Eight servers, each in a colour of its own, with every kind of thing that can wait there.
 pub fn servers_eight(s: &mut App) {
-    let [raid, work, _] = servers(s);
+    let [raid, work, _] = four_servers(s);
     let names = [
         ("Friday Squad", "friday.example"),
         ("Minecraft", "craft.example"),
@@ -120,14 +125,9 @@ pub fn servers_eight(s: &mut App) {
     });
 }
 
-pub fn servers_eight_light(s: &mut App) {
-    servers_eight(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// You speak and two servers hear you; on one of them, off screen, somebody answers.
 pub fn servers_heard(s: &mut App) {
-    let [raid, ..] = servers(s);
+    let [raid, ..] = four_servers(s);
     let me = s.server().own_id().expect("you are in the channel");
     s.server_mut().talking = [me].into();
     let session = s.session_mut(raid).expect("raid");
@@ -145,11 +145,6 @@ pub fn servers_heard(s: &mut App) {
     session.state.channels = vec![lobby.clone()];
     session.state.current = Some(lobby);
     session.talking = [1, 2].into();
-}
-
-pub fn servers_heard_light(s: &mut App) {
-    servers_heard(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// Muted on each of them: every mark on the rail is struck, and the button with them.
@@ -172,7 +167,7 @@ pub fn servers_no_microphone(s: &mut App) {
 
 /// Your screen goes out on a server that isn't on screen, and two watch it.
 pub fn servers_live_elsewhere(s: &mut App) {
-    let [raid, ..] = servers(s);
+    let [raid, ..] = four_servers(s);
     let session = s.session_mut(raid).expect("raid");
     session.muted = false;
     let sharing = &mut session.streaming.sharing;
@@ -187,7 +182,7 @@ pub fn servers_live_elsewhere(s: &mut App) {
 
 /// The server on screen dropped out: its page is dimmed, the rail beside it isn't.
 pub fn servers_reconnecting(s: &mut App) {
-    servers(s);
+    four_servers(s);
     drop_connection(s, client::Cause::Restarting, Duration::from_millis(11_500));
 }
 
@@ -216,7 +211,7 @@ pub fn servers_rail_menu(s: &mut App) {
 
 /// The same on one that never got through and waits for its next try.
 pub fn servers_rail_menu_waiting(s: &mut App) {
-    let [.., friends] = servers(s);
+    let [.., friends] = four_servers(s);
     s.servers.push(settings::Server {
         name: "Friends".into(),
         ..settings::Server::new("friends.example")
@@ -231,7 +226,7 @@ pub fn servers_rail_menu_waiting(s: &mut App) {
 
 /// Find Me was just picked: your own row is marked for a moment.
 pub fn servers_found_me(s: &mut App) {
-    let [raid, ..] = servers(s);
+    let [raid, ..] = four_servers(s);
     many_channels(s, raid);
     s.activate(Some(raid));
     let session = s.server_mut();
@@ -276,7 +271,7 @@ pub fn many_channels(s: &mut App, id: hub::SessionId) {
 /// Switched to a server where the mic is off, and the button with it: the marks on the rail say
 /// who still hears you.
 pub fn servers_switched(s: &mut App) {
-    let [raid, ..] = servers(s);
+    let [raid, ..] = four_servers(s);
     s.activate(Some(raid));
     if let Some(session) = s.session_mut(raid) {
         let lobby = client::Channel {
@@ -313,7 +308,7 @@ pub fn servers_blocked(s: &mut App) {
 
 /// A second server still connecting, chosen from the rail.
 pub fn servers_connecting(s: &mut App) {
-    let [.., friends] = servers(s);
+    let [.., friends] = four_servers(s);
     s.activate(Some(friends));
 }
 
@@ -357,12 +352,6 @@ pub fn server_reconnecting_requested(s: &mut App) {
     drop_connection(s, client::Cause::Requested, Duration::ZERO);
 }
 
-pub fn server_reconnecting_waiting_light(s: &mut App) {
-    server_reconnecting_waiting(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-    s.appearance.light_theme = settings::ThemeName::Ocean;
-}
-
 /// Still connected, but the server has answered nothing for a while: a strip with an amber dot
 /// over the window, which stays usable, and the ping says so.
 pub fn server_unstable(s: &mut App) {
@@ -377,13 +366,8 @@ pub fn server_unstable_severe(s: &mut App) {
     s.server_mut().connection_usage.server_silent_seconds = Some(18);
 }
 
-pub fn server_unstable_severe_light(s: &mut App) {
-    server_unstable_severe(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// The rail's +: the saved servers you aren't on, beside it.
 pub fn servers_add(s: &mut App) {
-    servers(s);
+    four_servers(s);
     s.ui.servers_menu = Some(super::super::state::ServersMenu::Rail);
 }

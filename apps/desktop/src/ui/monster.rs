@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Local, NaiveDate};
+use chrono::NaiveDate;
 use rune::{Color, Cursor, Cx, El, Transition, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
@@ -153,7 +153,7 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
             .child(needs_account(s, t));
         return scroll_page(k, "monster-scroll-sign-in", content);
     }
-    let today = Local::now().date_naive();
+    let today = crate::clock::now().date_naive();
     let section = s.monster.section;
     let room = room(s, cx);
     let (key, sections) = match section {

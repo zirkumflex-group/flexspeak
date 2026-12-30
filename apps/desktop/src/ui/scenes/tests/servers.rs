@@ -167,7 +167,7 @@ fn a_servers_name_and_its_menu_are_there_from_the_first_try_on() {
 /// The menu under a server's name ends in what the rail's own menu ends in, in the same words.
 #[test]
 fn the_menu_under_a_servers_name_ends_in_edit_and_disconnect() {
-    let mut rt = runtime(servers_rail, WIDE);
+    let mut rt = runtime(servers, WIDE);
     settle(&mut rt);
     let shown = rt.state.active.unwrap();
     right_click(&mut rt, &format!("rail-{}", shown.0));
@@ -317,7 +317,7 @@ fn a_row_on_home_has_room_for_why_its_server_isnt_there() {
     const WHY: &str = "server-status-why";
     let tip = |rt: &mut Runtime<App>| {
         hover(rt, WHY);
-        rt.frame(rt.help_delay + 0.2);
+        rt.step_headless(rt.help_delay + 0.2);
         rt.help_tooltip().map(|(tip, _)| tip.to_owned())
     };
     let mut rt = runtime(home_connecting, crate::MIN_SIZE);
@@ -355,7 +355,7 @@ fn a_long_address_on_home_leaves_room_for_who_you_are_there() {
     settle(&mut rt);
     let mut tip = |key: &str| {
         hover(&mut rt, key);
-        rt.frame(rt.help_delay + 0.2);
+        rt.step_headless(rt.help_delay + 0.2);
         rt.help_tooltip().map(|(tip, _)| tip.to_owned())
     };
     assert_eq!(tip("server-place-0"), None);
@@ -382,7 +382,7 @@ fn a_new_servers_address_can_be_typed_as_the_dialog_opens() {
     for (scene, way) in [
         (home as fn(&mut App), &["add-server"][..]),
         (connected_quiet, &["server-switch", "servers-add"]),
-        (servers_rail, &["rail-add", "servers-add"]),
+        (servers, &["rail-add", "servers-add"]),
         (settings_page, &["add-server-settings"]),
     ] {
         let mut rt = runtime(scene, crate::MIN_SIZE);
@@ -484,7 +484,7 @@ fn editing_a_server_starts_in_no_field() {
 /// Under the dialog, the keys that mean something in the window behind it don't.
 #[test]
 fn the_dialog_for_a_server_has_the_keys_to_itself() {
-    let mut rt = runtime(servers_rail, WIDE);
+    let mut rt = runtime(servers, WIDE);
     settle(&mut rt);
     let open = place(&rt);
     let _ = rt.state.update(crate::Message::EditServer(1));
@@ -525,7 +525,7 @@ fn servers_that_ask_for_their_passwords_are_answered_one_press_each() {
         };
         rt.key(press());
         for _ in 0..20 {
-            rt.frame(1.0 / 60.0);
+            rt.step_headless(1.0 / 60.0);
             rt.repeat_key(press());
         }
         settle(&mut rt);
@@ -558,7 +558,7 @@ fn the_questions_before_leaving_say_what_it_ends() {
         ),
         (
             |s| {
-                servers(s);
+                four_servers(s);
                 closing(s, settings::CloseButton::Ask);
             },
             "Still connected",

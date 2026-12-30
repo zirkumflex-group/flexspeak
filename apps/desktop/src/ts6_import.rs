@@ -515,6 +515,7 @@ fn address(typed: &str, port: u64) -> Option<String> {
 pub(crate) mod tests {
     use super::*;
     use crate::identities::tests::{made, record_with, scrambled};
+    use crate::testing::folder;
     use std::collections::BTreeSet;
 
     /// Where a program would keep its settings, had it this folder for its own.
@@ -588,13 +589,6 @@ pub(crate) mod tests {
         let mut item = field(2, b"bookmark-id");
         item.extend(field(SERVER_BOOKMARK, &inner));
         item
-    }
-
-    fn folder(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("flexspeak-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        root
     }
 
     fn server(name: &str, address: &str, identity: &str) -> Bookmark {

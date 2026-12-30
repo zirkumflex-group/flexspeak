@@ -336,16 +336,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::chat::{Chat, Incoming};
-
-    fn folder(name: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "flexspeak-chat-{name}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        root
-    }
+    use crate::testing::folder;
 
     fn said(chat: &mut Chat, scope: Scope, from: &str, text: &str) {
         chat.receive(

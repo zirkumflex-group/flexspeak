@@ -5,6 +5,17 @@ use super::people::go_away;
 use super::sharing::share_quick_no_game;
 use crate::{App, client, settings};
 
+scenes! {
+    server_log, server_log_tall, server_log_by, server_log_folded, server_log_search,
+    server_log_search_line, server_log_people, server_log_person, server_log_none, channel_tree,
+    channel_tree_folded_below, channel_tree_away, channel_tree_spacers, channel_tree_spacer_lobby,
+    channel_tree_large, channel_tree_large_open, channel_tree_large_narrowed,
+    channel_tree_large_menu, channel_tree_mic_deactivated, channel_menu, channel_menu_default,
+    channel_menu_full, channel_menu_denied, channel_menu_everyone, channel_tree_range, passing_name,
+    passing_name_short, passing_name_lyl, channel_codec, channel_about, channel_about_long,
+    channel_about_loading, channel_about_none, channel_about_refused, channel_about_failed,
+}
+
 /// A fuller server, as an evening looks: people in some channels and none in others, most of
 /// them muted, and a subchannel. You are muted and deafened and no one is sharing.
 pub fn channel_tree(s: &mut App) {
@@ -105,11 +116,6 @@ pub fn channel_tree_away(s: &mut App) {
     s.server_mut().away = Some(String::new());
 }
 
-pub fn channel_tree_away_light(s: &mut App) {
-    channel_tree_away(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// The evening tree with Kofi's microphone switched off in their client rather than muted, beside
 /// Noor and Lena who muted theirs, so the two marks compare in one column.
 pub fn channel_tree_mic_deactivated(s: &mut App) {
@@ -121,12 +127,6 @@ pub fn channel_tree_mic_deactivated(s: &mut App) {
             }
         }
     }
-}
-
-pub fn channel_tree_mic_deactivated_light(s: &mut App) {
-    channel_tree_mic_deactivated(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-    s.appearance.light_theme = settings::ThemeName::Ocean;
 }
 
 /// A server that parts its tree into sections with spacer channels: centred, left, right and
@@ -314,11 +314,6 @@ pub fn channel_tree_large_narrowed(s: &mut App) {
         .store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub fn channel_tree_large_light(s: &mut App) {
-    channel_tree_large_open(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
-}
-
 /// The servers' menu there: both servers with their pictures, a saved one you named yourself, and
 /// the switch for every section at once.
 pub fn channel_tree_large_menu(s: &mut App) {
@@ -408,11 +403,6 @@ pub fn channel_about(s: &mut App) {
          food and a flask[/b][/size][/center]\n[hr]\nWe start on time.\n[list]\n[*]Tank: \
          Noor\n[*]Healer: Kofi\n[/list]\nThe plan: [url]https://example.org/raids/plan[/url]",
     );
-}
-
-pub fn channel_about_light(s: &mut App) {
-    channel_about(s);
-    s.appearance.scheme = settings::ColorScheme::Light;
 }
 
 /// Everything about it is long, and it needs a password.

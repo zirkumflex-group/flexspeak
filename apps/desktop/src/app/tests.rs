@@ -81,15 +81,9 @@ fn bookmarked(servers: &[&str]) -> ts6_import::Imported {
     }
 }
 
+/// An app before its first setup, and the folder for its files, which isn't there yet.
 pub(super) fn setup_fixture(name: &str) -> (App, PathBuf) {
-    let root = std::env::temp_dir().join(format!(
-        "flexspeak-setup-{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = crate::testing::folder(name).join("data");
     let input = audio::DeviceChoice {
         id: "mic-a".into(),
         name: "Microphone A".into(),
@@ -435,12 +429,7 @@ fn session_fixture() -> (App, mpsc::Receiver<client::Command>) {
 
 /// An app with a valid saved profile written to a temporary settings file.
 fn saved_app(name: &str) -> (App, PathBuf) {
-    let root = std::env::temp_dir().join(format!(
-        "flexspeak-{name}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::testing::folder(name);
     let mut app = App::with_devices(audio::Devices::default(), None);
     let saved = settings::Settings {
         servers: vec![settings::Server::new("ts.example")],

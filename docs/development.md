@@ -18,14 +18,15 @@ On Windows the app is a GUI-subsystem executable, so a release launch opens no c
 python scripts/ship.py check
 ```
 
-runs what CI runs, for the parts the branch changes (uncommitted files included): formatting, Clippy and tests for the app (Clippy beside the running tests), the backend and the update mirror, and the release scripts' own tests. The output goes to `target/ship/`. Files that already passed aren't checked twice. While working, the single commands are quicker:
+runs what CI runs, for the parts the branch changes (uncommitted files included): formatting, Clippy and tests for the app (Clippy beside the running tests), the backend and the update mirror, and the release scripts' own tests. The patched TeamSpeak library's tests run with the app's when `vendor/` changed. The output goes to `target/ship/`. Files that already passed aren't checked twice. While working, the single commands are quicker:
 
 ```sh
 cargo test --locked -p flexspeak -p flexspeak-api -p flexspeak-fluid -p flexspeak-leveler -p flexspeak-synth <name>
 cargo clippy --locked -p flexspeak -p flexspeak-api -p flexspeak-fluid -p flexspeak-leveler -p flexspeak-synth --all-targets -- -D warnings
+cargo test --locked -p tsclientlib -p tsproto
 ```
 
-Dependencies are built optimized in debug builds too, because the UI tests spend their time there: the first build in a new `target/` takes several minutes longer, and every test run after it a fraction. The liquid of a can being opened (`apps/desktop/fluid`), the leveler (`apps/desktop/leveler`) and what makes up the app's sounds (`apps/desktop/synth`) are crates of their own for the same reason. The live-server and native-media tests are opt-in and skipped by default. The vendored TeamSpeak library has tests CI doesn't run, for its jitter buffer, reconnecting and reading of messages: after editing `vendor/tsclientlib`, run `cargo test --release --features audio --lib -- audio:: tests::` in that folder.
+Dependencies are built optimized in debug builds too, because the UI tests spend their time there: the first build in a new `target/` takes several minutes longer, and every test run after it a fraction. The liquid of a can being opened (`apps/desktop/fluid`), the leveler (`apps/desktop/leveler`) and what makes up the app's sounds (`apps/desktop/synth`) are crates of their own for the same reason. A debug build knows files and lines, but nothing else for a debugger, as that made every build slower; the root `Cargo.toml` says how to get it back. The live-server and native-media tests are opt-in and skipped by default. A test that needs files asks `testing::folder` for a place, which a later run deletes.
 
 ## Command-line tools
 
@@ -41,12 +42,20 @@ cargo run --locked -- --settings-path
 ## Previews
 
 ```sh
-cargo run --release --locked --features tooling -- --snap out.png --scene connected
+cargo run --locked -- --snap out.png --scene connected --scale 1
 ```
 
-renders a screen headlessly with demo data. `--list-scenes` lists every scene. A new UI state gets a new scene: a function in the file of its topic under `apps/desktop/src/ui/scenes/`, and a line for it in the list in `ui/scenes.rs`. Common starting points are `setup`, `home`, `servers`, `connected`, `settings`, `statistics`, `sharing`, `watching` and `alert`. `--size 760x560` and `--at 1.5` set the window size and scale. Shipped builds leave the tooling out.
+renders a screen headlessly with demo data. `--list-scenes` lists every scene, and `-light` after a scene's name shows it in light mode. Common starting points are `setup`, `home`, `servers`, `connected`, `settings-page`, `statistics`, `sharing`, `watching` and `alert`. `--size 760x560` sets the size of the window; without `--scale 1` a picture has twice its pixels in each direction. Shipped builds leave the tooling out, and `--features tooling` puts it into a release build.
 
-A scene shows the switches of the settings it loads, and the share dialog the outputs of the computer it runs on. For a before and after that compare fairly, point `NATIVE_VOICE_SETTINGS` at one scratch copy of `settings.json` (without `backend_session`) for both, and `NATIVE_VOICE_LOGS` at a scratch folder.
+```sh
+python scripts/scenes.py --pictures out --before
+```
+
+says which scenes look different from `main` and takes a picture of each, before and after. It compares what the test below draws in each of its windows, without what a shader paints by itself, such as a can or a video. The first run builds a copy of `main` in `~/.fs-builds/scenes`, which takes six minutes and 5 GB; later ones take as long as a build of your own. Delete the folder whenever you like.
+
+A scene is a function in the file of its topic under `apps/desktop/src/ui/scenes/`, named in the `scenes!` list at the top of that file. A new state gets one when no other scene shows it. More than that costs time on every test run and shows nothing new: `scenes/tests/fit.rs` draws each scene in five windows, one with the longest names and one in light mode, and fails where something doesn't fit. In a scene the clock stands still (`clock.rs`), so it looks the same on every day.
+
+By hand, a scene shows the switches of your own settings, and the share dialog the outputs of your computer. Point `NATIVE_VOICE_SETTINGS` at a file that isn't there for the ones Flexspeak starts with, as `scenes.py` does.
 
 ## Source map
 
@@ -100,6 +109,7 @@ Tests of a module are in its `tests.rs`, or in a folder `tests/` by topic. Those
 - `notify.rs`, `tray.rs`: system notifications with what a click on one opens, and the tray icon. Windows keeps two entries for them under `HKCU\Software\Classes`: `AppUserModelId\io.venator.flexspeak` for the name on a notification, and `flexspeak-notice` for the link a click opens. Both are written with the first notification of a run and removed by `--uninstall`.
 - `chat.rs`, `chat/`, `chat_store.rs`, `chat_share.rs`, `chat_files.rs`, `folder_zip.rs`, `chat_preview.rs`: the conversations, their file on this computer, the channel history shared through the backend, the files sent in chat by way of Zirkumflex Files, the zipping of folders sent there (its `times_a_folder` test measures it), and the previews and downloads of files sent to you (drawn by `ui/file_card.rs`).
 - `diagnostics.rs`, `memory_log.rs`: the log file.
+- `clock.rs`: the time as the screen shows it, which a scene stops. `testing.rs`: folders for the files of the tests.
 - `recap.rs` with `recap/`, `recap_app.rs`: usage data. `recap.rs` counts what goes on, `store.rs` keeps it in `recap.sqlite`, `sending.rs` decides when a day goes to the account, and `recap_app.rs` ties them to the app.
 - `reports.rs`: finds crashes and problems in the logs of finished runs and sends them without names, chat or servers.
 - `updater.rs`, `updater/`, `install.rs`, `changelog.rs`, `resume.rs`: in-app updates (looking for one, the download, putting it in place) and self-install (see [releases](releases.md)). `stamp.rs` reads the build number and the newest notes, which a release writes into the finished program.

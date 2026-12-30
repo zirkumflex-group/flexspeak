@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use chrono::{Local, NaiveDateTime};
+use chrono::NaiveDateTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Source {
@@ -465,7 +465,7 @@ impl Alerts {
             .filter(|entry| entry.detail == detail && !entry.resolved)
         {
             entry.reports = entry.reports.saturating_add(1);
-            entry.at = Local::now().naive_local();
+            entry.at = crate::clock::now().naive_local();
             return;
         }
         if self.history.len() == HISTORY {
@@ -473,7 +473,7 @@ impl Alerts {
         }
         self.history.push_back(Logged {
             incident,
-            at: Local::now().naive_local(),
+            at: crate::clock::now().naive_local(),
             source,
             heading,
             detail,

@@ -12,10 +12,11 @@ use super::install::{prepare, swap_app};
 #[cfg(unix)]
 use super::install::{sibling, swap_file};
 use super::releases::{checksum_for, notes_between, select};
+use crate::testing;
 
 #[test]
 fn the_download_a_build_came_from_goes_and_a_newer_one_stays() {
-    let cache = scratch("forget-installed");
+    let cache = testing::folder("forget-installed");
     for tag in [
         "v0.1.0-build.5",
         "v0.1.0-build.6",
@@ -45,7 +46,7 @@ fn the_download_a_build_came_from_goes_and_a_newer_one_stays() {
 #[test]
 fn a_download_in_use_is_left_for_the_next_launch() {
     use std::os::windows::fs::OpenOptionsExt;
-    let cache = scratch("forget-installed-in-use");
+    let cache = testing::folder("forget-installed-in-use");
     let folder = cache.join("v0.1.0-build.6");
     fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join(VERIFIED), "digest").unwrap();
@@ -571,7 +572,7 @@ fn a_download_that_is_gone_is_fetched_again() {
     u.handle(fetched(generation), now);
     assert_eq!(u.phase, Phase::Ready);
 
-    let folder = scratch("still-there");
+    let folder = testing::folder("still-there");
     let file = folder.join("Flexspeak.exe");
     assert_eq!(still_there(&file, "It"), Err(Stopped::Gone));
     fs::write(&file, "new").unwrap();
@@ -764,7 +765,7 @@ fn the_release_a_real_mirror_names_is_the_one_github_has() {
     let old = Build::parse_tag("v0.1.0-build.1").unwrap();
     let named = block_on(async { Ok(announced(url, old).await) }).unwrap();
     println!("{} named after {:?}", named.label(), started.elapsed());
-    let cache = std::env::temp_dir().join(format!("flexspeak-live-{}", std::process::id()));
+    let cache = testing::folder("live");
     let api = format!("https://api.github.com/repos/{REPOSITORY}/releases/latest");
     let found = block_on(check_at(&api, old, Package::WindowsExe, &cache)).unwrap();
     println!("found after {:?}", started.elapsed());
@@ -924,7 +925,7 @@ fn the_mirror_is_tried_first_and_github_takes_over_when_it_fails() {
         let github = serve(routes);
         let mut release = windows_release(&github, &archive, Some(digest(&archive)));
         release.asset.mirror = Some(format!("{mirror}/zip"));
-        let dir = scratch("mirror");
+        let dir = testing::folder("mirror");
         let staged_path = block_on(download_into(
             &dir,
             &release,
@@ -967,7 +968,7 @@ fn downloads_come_in_parallel_parts_retry_a_dropped_one_and_fall_back_to_one_pie
             flaky,
         );
         let release = windows_release(&base, &archive, Some(digest(&archive)));
-        let dir = scratch("parts");
+        let dir = testing::folder("parts");
         let staged_path = block_on(download_into(
             &dir,
             &release,
@@ -997,21 +998,6 @@ fn downloads_come_in_parallel_parts_retry_a_dropped_one_and_fall_back_to_one_pie
     }
 }
 
-/// A fresh directory per call. Only digits after the name: `{:?}` of an `Instant` has
-/// `:` and spaces, which Windows refuses in a directory name.
-fn scratch(name: &str) -> PathBuf {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "flexspeak-update-{name}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    // A reused process id may have left one behind.
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 #[test]
 fn downloads_are_verified_staged_and_found_again_after_a_restart() {
     let payload = b"#!/bin/sh\necho new flexspeak\n".repeat(4096);
@@ -1022,7 +1008,7 @@ fn downloads_are_verified_staged_and_found_again_after_a_restart() {
         ("/zip", archive.clone()),
     ]);
     let release = windows_release(&base, &archive, Some(digest(&archive)));
-    let cache = scratch("verified");
+    let cache = testing::folder("verified");
     let dir = cache.join(&release.tag);
     let reports = std::cell::RefCell::new(Vec::new());
     let staged_path = block_on(download_into(
@@ -1076,7 +1062,7 @@ fn a_corrupt_download_is_discarded() {
         ("/zip", archive.clone()),
     ]);
     let release = windows_release(&base, &archive, None);
-    let dir = scratch("corrupt");
+    let dir = testing::folder("corrupt");
     let error = block_on(download_into(
         &dir,
         &release,
@@ -1138,7 +1124,7 @@ fn github_s_website_answers_once_its_api_allows_no_more_requests() {
             base,
             RUNNING,
             package,
-            &scratch("website"),
+            &testing::folder("website"),
         ))
     };
 
@@ -1204,7 +1190,7 @@ fn the_website_has_the_same_latest_release_as_the_api() {
     let old = Build::parse_tag("v0.1.0-build.1").unwrap();
     let api = format!("https://api.github.com/repos/{REPOSITORY}/releases/latest");
     let site = format!("https://github.com/{REPOSITORY}/releases");
-    let cache = scratch("same");
+    let cache = testing::folder("same");
     let by_api = block_on(check_at(&api, old, Package::WindowsExe, &cache))
         .unwrap()
         .unwrap()
@@ -1230,7 +1216,7 @@ fn a_missing_release_explains_private_repositories() {
         &format!("{base}/latest"),
         RUNNING,
         Package::MacApp,
-        &scratch("missing"),
+        &testing::folder("missing"),
     ))
     .unwrap_err();
     assert!(error.contains("private"), "{error}");
@@ -1240,7 +1226,7 @@ fn a_missing_release_explains_private_repositories() {
 #[test]
 fn swapping_a_file_replaces_it_executable() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = scratch("swap");
+    let dir = testing::folder("swap");
     let (staged, exe) = (dir.join("staged"), dir.join("flexspeak"));
     fs::write(&staged, b"new").unwrap();
     fs::write(&exe, b"old").unwrap();
@@ -1258,7 +1244,7 @@ fn swapping_a_file_replaces_it_executable() {
 #[test]
 #[ignore = "Downloads the latest release from GitHub"]
 fn the_latest_github_release_downloads_and_unpacks() {
-    let cache = scratch("github");
+    let cache = testing::folder("github");
     let oldest = Build {
         number: 0,
         ..RUNNING
@@ -1300,7 +1286,7 @@ fn macos_dmg_is_unpacked_verified_and_swapped() {
     let Some(dmg) = std::env::var_os("FLEXSPEAK_TEST_DMG") else {
         return;
     };
-    let dir = scratch("dmg");
+    let dir = testing::folder("dmg");
     let archive = dir.join(MACOS_DMG);
     fs::copy(&dmg, &archive).unwrap();
     let app = prepare(&dir, &archive, Package::MacApp).unwrap();

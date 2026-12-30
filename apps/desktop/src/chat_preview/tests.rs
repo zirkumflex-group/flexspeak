@@ -342,8 +342,7 @@ fn stopping_a_download_tells_it_to_stop() {
 /// Also while the download still has the file open.
 #[test]
 fn a_download_given_up_as_the_app_ends_leaves_no_part_of_a_file() {
-    let folder = std::env::temp_dir().join(format!("flexspeak-given-up-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = crate::testing::folder("given-up");
     let path = folder.join("a.bin");
     let mut previews = Previews::default();
     let shared = file(0, "a.bin");
@@ -585,8 +584,7 @@ fn a_real_link_previews_and_saves() {
         open(token.clone()).await.map_err(|failure| failure.text())
     })
     .expect("open");
-    let folder = std::env::temp_dir().join(format!("flexspeak-live-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = crate::testing::folder("live");
     let path = folder.join("saved");
     let stop = AtomicBool::new(false);
     crate::updater::block_on(async {

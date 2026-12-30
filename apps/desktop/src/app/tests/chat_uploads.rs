@@ -147,8 +147,7 @@ fn an_upload_is_held_back_only_while_you_are_on_a_server() {
 #[test]
 fn a_dropped_file_waits_in_the_box_until_sent() {
     let (mut app, _id, mut commands) = ready();
-    let folder = std::env::temp_dir().join(format!("flexspeak-drop-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = crate::testing::folder("drop");
     let file = folder.join("notes.txt");
     std::fs::write(&file, b"pull left").unwrap();
     let _ = app.update(Message::ChatFiles(vec![file]));
@@ -174,8 +173,7 @@ fn a_dropped_file_waits_in_the_box_until_sent() {
 
 /// A folder in the box, not counted yet: its id there, and its path.
 fn dropped_folder(app: &mut App, name: &str) -> (u64, PathBuf) {
-    let folder = std::env::temp_dir().join(format!("flexspeak-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = crate::testing::folder(name);
     let _ = app.update(Message::ChatFiles(vec![folder.clone()]));
     assert!(app.alerts.current().is_none(), "it isn't turned away");
     (*app.server().chat.attached.last().unwrap(), folder)
@@ -309,8 +307,7 @@ fn a_message_goes_with_its_files() {
 #[test]
 fn a_message_whose_files_cant_go_stays_in_the_box() {
     let (mut app, _id, mut commands) = ready();
-    let dropped =
-        std::env::temp_dir().join(format!("flexspeak-chat-gone-{}.txt", std::process::id()));
+    let dropped = crate::testing::folder("chat-gone").join("a.txt");
     std::fs::write(&dropped, b"hello").unwrap();
     let _ = app.update(Message::ChatFiles(vec![dropped.clone()]));
     let _ = app.update(Message::Chat(chat::Action::Draft("here you go".into())));
@@ -401,10 +398,7 @@ fn a_backend_that_takes_no_files_is_sent_none() {
     assert!(!app.server().files_ready);
     assert_eq!(app.server().share_logged, "on", "history is shared");
     let _ = app.update(Message::ChatImage(Arc::from(vec![7u8; 16])));
-    let dropped = std::env::temp_dir().join(format!(
-        "flexspeak-chat-file-test-{}.txt",
-        std::process::id()
-    ));
+    let dropped = crate::testing::folder("chat-file-test").join("a.txt");
     std::fs::write(&dropped, b"hello").unwrap();
     let _ = app.update(Message::ChatFiles(vec![dropped.clone()]));
     let _ = std::fs::remove_file(&dropped);
