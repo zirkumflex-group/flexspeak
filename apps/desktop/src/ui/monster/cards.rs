@@ -8,7 +8,7 @@ use super::super::can3d::{self, HOVERED, REDUCED};
 use super::super::fx::{CardFx, card_fx, card_layers};
 use super::super::theme::{Theme, motion, radius, rgb, ty};
 use crate::App;
-use crate::monster::{Can, Flavour, Rarity};
+use crate::monster::{Can, Flavour, OTHER, Rarity, flavour_index};
 
 const CABINET: u32 = 0x0b0c10;
 pub const LARGE_CARD: f32 = 236.0;
@@ -130,6 +130,19 @@ pub fn flavour_can(index: usize, h: f32, lively: bool) -> El {
     can3d::can(index, Rarity::Common, index as u16, look)
         .size(h * can3d::WIDTH_RATIO, h)
         .a11y_hidden()
+}
+
+/// This very can on its own, `h` points tall, as rare as it is: a Legendary's is gold. It stands
+/// still but for what `look` says.
+pub fn own_can(can: &Can, h: f32, look: u32) -> El {
+    can3d::can(can.flavour_index(), can.rarity(), can.seed(), look)
+        .size(h * can3d::WIDTH_RATIO, h)
+        .a11y_hidden()
+}
+
+/// A can in the dark, where there is none yet.
+pub fn no_can(h: f32) -> El {
+    flavour_can(flavour_index(OTHER), h, false).opacity(0.12)
 }
 
 /// The outline of a card that isn't there.

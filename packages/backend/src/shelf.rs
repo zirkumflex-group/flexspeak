@@ -1,4 +1,4 @@
-//! Cans: adding, rolling, removing and importing them, and ranking collections.
+//! Cans: adding, rolling, removing and importing them, and ranking the people they belong to.
 
 use std::collections::{HashMap, HashSet};
 
@@ -7,6 +7,7 @@ use flexspeak_api::{
     AddCan, CAFFEINE_REACH, CAFFEINE_UIDS, CaffeineLevels, CaffeinePerson, CaffeineQuery, Can,
     Cans, Collection, Import, Imported, Leaderboard, LeaderboardQuery, LeaderboardRow,
     monster::{Rarity, Standing, draw},
+    points::{self, Month},
     tracker::Tracker,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -237,48 +238,39 @@ pub async fn leaderboard(
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<Result<_, _>>()?;
     // Only the cards the server rolled count: legacy cans came with their rarity.
-    let mut cards: HashMap<i64, Vec<(String, Rarity)>> = HashMap::new();
-    let mut stmt = db.prepare(
-        "SELECT c.user_id, c.flavour, c.rarity FROM cans c JOIN users u ON u.id = c.user_id
-         WHERE u.hidden = 0 AND c.legacy = 0 AND c.removed_at IS NULL",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
+    let mut cans: HashMap<i64, Vec<Can>> = HashMap::new();
+    let mut stmt = db.prepare(&format!(
+        "SELECT {CAN_COLUMNS}, user_id FROM cans
+         WHERE legacy = 0 AND removed_at IS NULL
+           AND user_id IN (SELECT id FROM users WHERE hidden = 0)"
+    ))?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(6)?, can_from(row)?)))?;
     for row in rows {
-        let (user, flavour, rarity) = row?;
-        cards
-            .entry(user)
-            .or_default()
-            .push((flavour, rarity_from(&rarity)));
+        let (user, can) = row?;
+        cans.entry(user).or_default().push(can);
     }
-    let standing = |user: i64| match cards.get(&user) {
-        Some(cans) => Standing::count(cans.iter().map(|(f, r)| (f.as_str(), *r))),
-        None => Standing::default(),
-    };
-    let by = query.by;
+    let (by, month) = (query.by, Month::of(state.now()));
     let mut rows: Vec<(i64, LeaderboardRow)> = people
         .drain(..)
         .map(|(id, name, created_at)| {
+            let cans = cans.remove(&id).unwrap_or_default();
             (
                 created_at,
                 LeaderboardRow {
                     user: id,
                     name,
                     you: id == caller.user,
-                    standing: standing(id),
+                    standing: Standing::count(
+                        cans.iter().map(|can| (can.flavour.as_str(), can.rarity)),
+                    ),
+                    months: points::months(&cans),
                 },
             )
         })
         .collect();
     rows.sort_by(|(a_age, a), (b_age, b)| {
-        b.standing
-            .score(by)
-            .cmp(&a.standing.score(by))
+        b.score(by, month)
+            .cmp(&a.score(by, month))
             .then(a_age.cmp(b_age))
             .then(a.user.cmp(&b.user))
     });

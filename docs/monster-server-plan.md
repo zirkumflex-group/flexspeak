@@ -185,7 +185,7 @@ All JSON over HTTPS. Everything after sign-in needs the bearer token.
 | `POST /v1/cans` | Adds a can of a flavour, drunk now. Returns it with its number and rarity |
 | `GET /v1/cans?since=` | The collection, or what changed since a moment |
 | `DELETE /v1/cans/{id}` | Removes a can |
-| `GET /v1/leaderboard?by=collection\|legendary\|flavours` | Everyone not hidden, ranked, with their totals |
+| `GET /v1/leaderboard?by=month\|total\|collection` | Everyone not hidden, ranked, with their totals and the points of each month (`legendary` and `flavours` are for apps from before the points) |
 | `GET /v1/users/{id}/board`, `GET /v1/users/{id}/cans` | Someone's board and cards, if they aren't hidden |
 | `PATCH /v1/me` | Name, and whether to be hidden |
 | `GET /health` | For the host |
@@ -208,7 +208,7 @@ Nothing proves a can was drunk: a person can tap a flavour without one. What the
 1. **Secret roll on the server.** Nobody can predict or choose a card.
 2. **Server-held collection.** Ends editing the local database.
 3. **Rate limit**: a few adds a minute for each user and IP, against scripts. No daily cap and nothing based on how much someone drinks.
-4. **The leaderboard ranks collections, not counts.** Tapping a hundred times mostly adds Commons of flavours already held, so padding a count barely moves a place.
+4. **The leaderboard doesn't stop a tapper.** Since December 2026 every can brings points, by the maintainer's wish, so only the rate limit and the review flags stand in the way; it is a leaderboard among friends. The Collection ranking is harder to pad: tapping adds mostly Commons of flavours already held.
 5. **Review flags.** Bursts of adds, or totals far above everyone else's, are flagged for a look, never refused automatically.
 
 ## Offline and the reveal
@@ -271,20 +271,19 @@ Decided on 2026-11-12: **no scanning.** A person picks the flavour they just dra
 
 ## Leaderboard and other people's boards
 
-A third tab on the page, beside Overview and Flavours. Its screens exist as preview scenes (`monster-leaderboard`, `-legendary`, `-hidden`, `monster-person`), with made-up people until the server exists.
+A third tab on the page, beside Overview and Flavours. Its screens exist as preview scenes (`monster-leaderboard`, `-total`, `-collection`, `-past`, `-begun`, `-hidden`, `monster-person`), with made-up people until the server exists.
 
-- **Ranked by collection, never by cans drunk.** Three rankings: different cards (each flavour at each rarity, out of 5 per flavour), Legendary cards, and different flavours. A hundred cans of one flavour don't beat three different flavours. This keeps the page from rewarding drinking more, in line with "Not in this plan" below.
+- **Ranked by points since December 2026**, at first by collection only. Every can brings points by its rarity (100, 250, 500, 1,000, 2,500), a repeat of a flavour as many as the first. Days and months are those of Central European time for everybody. The rankings are this month (each starts at zero), all months together, and different cards (each flavour at each rarity, out of 5 per flavour). Limits on how many cans of a day count were tried in the design and dropped by the maintainer's wish.
 - Ties share a place. The top three show in gold, silver and bronze.
 - **Clicking a person opens their board:** the same stats, heatmap, flavour mix and card collection as your own Overview, read-only. Their cards can't be featured, replayed or removed. Back returns to the leaderboard.
 - Your own row is marked You and opens your Overview.
 - **Share what you track** off takes you off the leaderboard and stops others opening your board; on puts you back.
-- The server answers the leaderboard from stored totals, recomputed when a can is added or removed, so it doesn't scan every can on each request.
+- The server counts the leaderboard from the cans on each request, with the same code as the app (`packages/api/src/points.rs`).
 
 ## Not in this plan
 
 - Passwords.
 - Backing up a TeamSpeak identity's private key on the server.
 - Trading, gifting or selling cards.
-- Leaderboards that rank by cans drunk.
-- Anything that changes with how much someone drinks in a day.
+- Odds or cards that change with how much someone drinks in a day.
 - Hosting Monster's artwork.

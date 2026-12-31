@@ -210,7 +210,7 @@ impl Server {
 
     pub async fn leaderboard(&self, by: Ranking) -> Result<Leaderboard, Problem> {
         // The query value is the ranking's serde name: its name in lower case.
-        let path = format!("/v1/leaderboard?by={}", by.name().to_lowercase());
+        let path = format!("/v1/leaderboard?by={}", by.id());
         self.call(Method::GET, &path, None::<&()>).await
     }
 

@@ -1,6 +1,7 @@
 use super::super::{FoundIdentity, PasskeyStep};
 use super::*;
-use crate::monster::{Rarity, Standing};
+use crate::monster::Rarity;
+use crate::monster::api::monster::Standing;
 
 const SERVER: &str = "https://collection.example.com";
 const UID: &str = "Zk3vQ0pT8mYw1LhNf6RdXc2Ae9s=";
@@ -125,7 +126,8 @@ fn a_collection_that_was_not_heard_of_yet_is_unknown_and_not_empty() {
     assert!(t.unread() && !t.loading);
     t.add_online(0, NOW);
     let next = t.answer(Answer::Added(Ok(can(3, "khaotic", Rarity::Rare))));
-    assert_eq!(next, [Effect::Cans]);
+    let board = Effect::Leaderboard(Ranking::Month);
+    assert_eq!(next, [Effect::Cans, board.clone()]);
     assert!(!t.unread(), "one of them is known");
     t.answer(Answer::Cans(Ok(api::Cans {
         cans: vec![can(1, "original", Rarity::Common)],
@@ -133,7 +135,7 @@ fn a_collection_that_was_not_heard_of_yet_is_unknown_and_not_empty() {
     assert_eq!(t.cans.iter().map(|can| can.id).collect::<Vec<_>>(), [1, 3]);
     t.add_online(0, NOW);
     let next = t.answer(Answer::Added(Ok(can(4, "khaotic", Rarity::Rare))));
-    assert!(next.is_empty(), "nothing more to ask");
+    assert_eq!(next, [board], "only where it got you");
 
     // Another account's cans are unknown again, and without a server none ever are.
     t.answer(Answer::Me(Err(problem(problem::SIGNED_OUT))));
@@ -800,7 +802,7 @@ fn a_signed_out_answer_mid_session_returns_to_sign_in() {
     t.cans = vec![can(1, "original", Rarity::Common).into()];
     t.section = Section::Leaderboard;
     let effects = t.answer(Answer::Leaderboard(
-        Ranking::Collection,
+        Ranking::Month,
         Err(problem(problem::SIGNED_OUT)),
     ));
     assert_eq!(effects, [Effect::Keep(None)]);
@@ -899,12 +901,14 @@ fn a_can_tried_again_after_a_lost_answer_is_the_same_can() {
     // A can of another flavour in between is its own.
     assert_ne!(tap(&mut t, 1, NOW + 70), first);
     let other = Answer::Added(Ok(can(8, "ultra-gold", Rarity::Rare)));
-    assert_eq!(t.answer(other), [Effect::Cans], "is the first one there?");
+    let board = Effect::Leaderboard(Ranking::Month);
+    let asked = [Effect::Cans, board.clone()];
+    assert_eq!(t.answer(other), asked, "is the first one there?");
     assert!(std::mem::take(&mut t.fresh));
 
     assert_eq!(tap(&mut t, 0, NOW + 80), first);
     let saved = Answer::Added(Ok(can(7, "original", Rarity::Common)));
-    assert!(t.answer(saved).is_empty());
+    assert_eq!(t.answer(saved), [board]);
     assert_eq!(t.notice, Some(Notice::Added(Rarity::Common)));
     assert_eq!(t.selected.as_deref(), Some("can-7"));
     assert!(t.fresh, "its card is opened");
@@ -1182,7 +1186,7 @@ fn the_leaderboard_comes_from_the_server_and_a_board_opens_from_it() {
     let mut t = signed_in();
     assert_eq!(
         t.show(Section::Leaderboard),
-        [Effect::Leaderboard(Ranking::Collection)]
+        [Effect::Leaderboard(Ranking::Month)]
     );
     let row = |user: i64, name: &str, cards: usize| api::LeaderboardRow {
         user,
@@ -1193,9 +1197,10 @@ fn the_leaderboard_comes_from_the_server_and_a_board_opens_from_it() {
             legendary: 0,
             flavours: 1,
         },
+        months: Vec::new(),
     };
     t.answer(Answer::Leaderboard(
-        Ranking::Collection,
+        Ranking::Month,
         Ok(api::Leaderboard {
             rows: vec![row(7, "robin", 9), row(1, "sam", 4)],
         }),
@@ -1205,11 +1210,11 @@ fn the_leaderboard_comes_from_the_server_and_a_board_opens_from_it() {
     assert_eq!(t.people[0].standing.cards, 9);
     // An answer for a ranking no longer asked for is dropped.
     assert_eq!(
-        t.rank(Ranking::Legendary),
-        [Effect::Leaderboard(Ranking::Legendary)]
+        t.rank(Ranking::Total),
+        [Effect::Leaderboard(Ranking::Total)]
     );
     t.answer(Answer::Leaderboard(
-        Ranking::Collection,
+        Ranking::Month,
         Ok(api::Leaderboard { rows: Vec::new() }),
     ));
     assert_eq!(t.people.len(), 2);
@@ -1249,7 +1254,7 @@ fn hide_shows_at_once_and_goes_back_if_refused() {
     hidden.hidden = true;
     assert_eq!(
         t.answer(Answer::Hidden(true, Ok(hidden))),
-        [Effect::Leaderboard(Ranking::Collection)],
+        [Effect::Leaderboard(Ranking::Month)],
         "the board without you"
     );
     assert!(t.me.as_ref().unwrap().hidden);

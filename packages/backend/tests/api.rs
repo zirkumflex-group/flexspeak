@@ -6,8 +6,9 @@ use axum::http::{Method, StatusCode};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use common::{CODE, Server};
 use flexspeak_api::{
-    CAFFEINE_REACH, CAFFEINE_UIDS, LEGACY_LINK_PREFIX, link_message,
-    monster::{Rarity, Standing},
+    CAFFEINE_REACH, CAFFEINE_UIDS, Cans, LEGACY_LINK_PREFIX, Leaderboard, link_message,
+    monster::{Ranking, Rarity, Standing},
+    points::{self, Month},
 };
 use serde_json::{Value, json};
 use tsproto_types::crypto::EccKeyPrivP256;
@@ -452,6 +453,9 @@ async fn an_import_happens_once_and_isnt_counted() {
     let expected = Standing::count(server_rolled.iter().map(|r| ("original", *r)));
     assert_eq!(row["standing"]["legendary"], expected.legendary);
     assert_eq!(row["standing"]["cards"], expected.cards);
+    // Nor is there a point for a card that came with its rarity.
+    let months: Vec<points::MonthScore> = serde_json::from_value(row["months"].clone()).unwrap();
+    assert_eq!(months.iter().flat_map(|month| month.cans.0).sum::<u32>(), 2);
 }
 
 #[tokio::test]
@@ -617,8 +621,7 @@ async fn the_leaderboard_ranks_collections_and_leaves_out_hidden_people() {
         );
     }
 
-    // The default ranking is by collection, and it is sorted.
-    let board = server.get("/v1/leaderboard", ann).await;
+    let board = server.get("/v1/leaderboard?by=collection", ann).await;
     let scores: Vec<i64> = board.body["rows"]
         .as_array()
         .unwrap()
@@ -644,6 +647,47 @@ async fn the_leaderboard_ranks_collections_and_leaves_out_hidden_people() {
             .iter()
             .all(|r| r["you"] == false)
     );
+}
+
+#[tokio::test]
+async fn points_count_every_can_in_its_month() {
+    let server = Server::new();
+    let (ann, ann_id) = server.sign_in("ann@example.com").await;
+    server.clock.advance(61);
+    let (bob, bob_id) = server.sign_in("bob@example.com").await;
+    let day = 24 * 3600;
+    // Ann has four cans of one flavour a day, Bob two.
+    for n in 0..40 {
+        for i in 0..4 {
+            server.add_can(&ann, "original", &format!("a{n}-{i}")).await;
+        }
+        for i in 0..2 {
+            server.add_can(&bob, "original", &format!("b{n}-{i}")).await;
+        }
+        server.clock.advance(day);
+    }
+    let now = Month::of(common::START + 61 + 40 * day);
+
+    // By month unless asked for another.
+    let board = server.get("/v1/leaderboard", &bob).await;
+    let board: Leaderboard = serde_json::from_value(board.body).unwrap();
+    let row = |user: i64| board.rows.iter().find(|row| row.user == user).unwrap();
+    for (session, user, had) in [(&ann, ann_id, 160), (&bob, bob_id, 80)] {
+        let cans = server.get("/v1/cans", session).await.body;
+        let cans: Cans = serde_json::from_value(cans).unwrap();
+        assert_eq!(row(user).months, points::months(&cans.cans));
+        // Also those of the same flavour on the same day.
+        let counted: u32 = row(user).months.iter().flat_map(|m| m.cans.0).sum();
+        assert_eq!(counted, had);
+        assert!(row(user).months.len() >= 2);
+    }
+    let scores = |by| board.rows.iter().map(move |row| row.score(by, now));
+    assert!(scores(Ranking::Month).is_sorted_by(|a, b| a >= b));
+
+    let board = server.get("/v1/leaderboard?by=total", &bob).await;
+    let board: Leaderboard = serde_json::from_value(board.body).unwrap();
+    let mut scores = board.rows.iter().map(|row| row.score(Ranking::Total, now));
+    assert!(scores.next() >= scores.next());
 }
 
 #[tokio::test]

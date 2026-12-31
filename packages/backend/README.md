@@ -4,7 +4,7 @@ The server behind Flexspeak's online features. It holds accounts and sign-in (co
 
 To host it, see [`DEPLOY.md`](DEPLOY.md): a step-by-step guide for a server owner, with the production setup in [`deploy/`](deploy/). This file is for working on the server.
 
-Every call the app makes is specified in [`packages/api/src/lib.rs`](../api/src/lib.rs); the Monster rules both sides share (flavours, rarities, the roll, the rankings) are in [`packages/api/src/monster.rs`](../api/src/monster.rs).
+Every call the app makes is specified in [`packages/api/src/lib.rs`](../api/src/lib.rs); the Monster rules both sides share are in [`packages/api/src/monster.rs`](../api/src/monster.rs) (flavours, rarities, the roll, the rankings) and [`points.rs`](../api/src/points.rs) (what a can is worth on the leaderboard).
 
 ## Running it locally
 

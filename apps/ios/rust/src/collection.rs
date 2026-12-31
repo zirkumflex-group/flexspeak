@@ -139,6 +139,8 @@ struct Page {
 impl Page {
     fn new(server: Option<String>, sink: Sink, answers: mpsc::UnboundedSender<Input>) -> Self {
         let mut tracker = Tracker::default();
+        // Its page has no points yet, only the rankings from before them.
+        tracker.ranking = monster::Ranking::Collection;
         tracker.server = server;
         Self {
             tracker,
@@ -490,7 +492,7 @@ impl Page {
                 Notice::Failed(why) | Notice::NotLoaded(why) => json!({ "failed": why }),
             }),
             "ranking": t.ranking,
-            "people": monster::ranked(&t.people, t.ranking, !t.hidden)
+            "people": monster::ranked(&t.people, t.ranking, monster::Month::of(now), !t.hidden)
                 .into_iter()
                 .map(|person| json!({
                     "user": person.user,

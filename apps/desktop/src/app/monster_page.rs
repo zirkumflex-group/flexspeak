@@ -327,6 +327,25 @@ impl App {
             && self.monster.opens_here(identity)
     }
 
+    /// Shows how a month went on the leaderboard, from its arrows or the winners' shelf below.
+    pub(super) fn monster_month(&mut self, month: monster::Month) -> Task {
+        self.ui.monster.leave();
+        let now = monster::Month::of(crate::clock::timestamp());
+        self.ui.monster.month = Some(month).filter(|month| *month != now);
+        let effects = if self.monster.ranking == monster::Ranking::Month {
+            Vec::new()
+        } else {
+            self.monster.rank(monster::Ranking::Month)
+        };
+        Task::batch([
+            self.monster_effects(effects),
+            Task::ScrollTo(
+                "monster-scroll-leaderboard",
+                "monster-leaderboard-head".into(),
+            ),
+        ])
+    }
+
     /// Starts opening a card, with its sound. With animations off there is nothing
     /// to watch: the card is just there, with a short sound, and this returns false.
     fn begin_reveal(&mut self, identity: String, again: bool) -> bool {

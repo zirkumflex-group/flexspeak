@@ -12,11 +12,13 @@ use super::super::can3d::SHOWCASE;
 use super::super::dispatch::send;
 use super::super::icons;
 use super::super::opening;
-use super::super::theme::{Theme, motion, radius, ty};
+use super::super::theme::{Theme, motion, radius, rgb, ty};
 use super::super::widgets::{Variant, icon_button};
 use super::cards::{CARD_RATIO, LARGE_CARD, cabinet, card, card_label, slot};
+use super::leaderboard::month_name;
 use super::words::{moment, ordinal};
-use crate::monster::{Beat, Can, Rarity, Reveal, clues};
+use crate::monster::places::Gain;
+use crate::monster::{Beat, Can, Rarity, Reveal, clues, facts::thousands};
 use crate::{App, Message};
 
 /// The cabinet around one card at rest, and the room between it and what is beside it.
@@ -215,12 +217,29 @@ fn skip_hint(beat: Beat) -> El {
 
 /// What the card on show is to you, under it: whether it was new, and when you drank it. As it
 /// comes out of its can it says instead what the clues before it meant, so that you know them
-/// the next time.
+/// the next time, and after that what the can did for you on the leaderboard.
 fn caption(s: &App, can: &Can, reveal: Option<&Reveal>) -> El {
     let (line, about) = about(&s.monster.cans, can, true);
-    let (key, detail) = match reveal {
-        Some(reveal) => ("stage-clues", clues::told(reveal)),
-        None => ("stage-about", about),
+    let quiet = |line: String| {
+        text(line)
+            .font(ty::SMALL)
+            .color(Color::WHITE.alpha(0.6))
+            .min_w(0.0)
+            .truncate()
+    };
+    let detail = match (reveal, s.monster.gain(can)) {
+        (Some(reveal), _) => quiet(clues::told(reveal)).key("stage-clues"),
+        (None, Some(gain)) => row()
+            .key("stage-points")
+            .max_w(WIDTH - 24.0)
+            .gap(5.0)
+            .child(
+                text(format!("+{}", thousands(gain.points)))
+                    .font(ty::SMALL_STRONG)
+                    .color(rgb(can.rarity().color())),
+            )
+            .child(quiet(gained(&gain))),
+        (None, None) => quiet(about).key("stage-about"),
     };
     col()
         .key(format!("stage-caption-{}", can.identity()))
@@ -232,13 +251,19 @@ fn caption(s: &App, can: &Can, reveal: Option<&Reveal>) -> El {
         .transition(Transition::opacity().combined(Transition::offset(0.0, 8.0)))
         .motion(motion::SETTLE)
         .child(text(line).font(ty::HEADING).color(Color::WHITE).truncate())
-        .child(
-            text(detail)
-                .key(key)
-                .font(ty::SMALL)
-                .color(Color::WHITE.alpha(0.6))
-                .truncate(),
-        )
+        .child(detail)
+}
+
+/// What a new can did for you on the leaderboard, after its points.
+fn gained(gain: &Gain) -> String {
+    let place = gain.place.map(ordinal);
+    match (place, &gain.passed) {
+        (Some(place), Some(passed)) => format!("points · {place} now, past {passed}"),
+        (Some(place), None) => {
+            format!("points · {place} in {}", month_name(gain.month))
+        }
+        (None, _) => format!("points in {}", month_name(gain.month)),
+    }
 }
 
 /// Which can of its flavour it was to its owner, or the first of its card; and when, with how

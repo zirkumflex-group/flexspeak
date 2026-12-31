@@ -1,8 +1,8 @@
 //! The contract between the Flexspeak app and its backend (`packages/backend`): everything the
 //! two say to each other, JSON over HTTP under `/v1`. Both compile this crate, so a change here
-//! changes both sides at once. The Monster collection's shared rules are in [`monster`], what it
-//! has in common with other trackers in [`tracker`], the rules for usage data in [`usage`] and
-//! those for problem reports in [`report`].
+//! changes both sides at once. The Monster collection's shared rules are in [`monster`], what its
+//! cans are worth on the leaderboard in [`points`], what it has in common with other trackers in
+//! [`tracker`], the rules for usage data in [`usage`] and those for problem reports in [`report`].
 //!
 //! After signing in, every call carries `Authorization: Bearer <session>`, except
 //! `POST /v1/reports`, which never does. A call that fails answers with a 4xx or 5xx status and
@@ -25,7 +25,7 @@
 //! | `POST /v1/cans` | [`AddCan`] | [`Can`] |
 //! | `DELETE /v1/cans/{id}` | | 204 |
 //! | `POST /v1/cans/import` | [`Import`] | [`Imported`]; once for each account |
-//! | `GET /v1/leaderboard?by=collection` | | [`Leaderboard`], best first |
+//! | `GET /v1/leaderboard?by=month` | | [`Leaderboard`], best first |
 //! | `GET /v1/users/{id}/cans` | | [`Collection`]; 404 if that person is hidden |
 //! | `GET /v1/trackers/{tracker}/items` | | [`Items`](tracker::Items), what can be added to that tracker; 404 if there is none by that [`id`](tracker::Tracker::id) |
 //! | `POST /v1/caffeine` | [`CaffeineQuery`] | [`CaffeineLevels`]; hidden people are left out |
@@ -143,6 +143,7 @@
 //! the person they are about but shouldn't rank people by them.
 
 pub mod monster;
+pub mod points;
 pub mod report;
 pub mod tracker;
 pub mod usage;
@@ -417,6 +418,16 @@ pub struct LeaderboardRow {
     pub you: bool,
     /// Counted from the cans the server rolled; legacy cans are left out.
     pub standing: Standing,
+    /// The points of each month there are any in, oldest first, from the same cans.
+    #[serde(default)]
+    pub months: Vec<points::MonthScore>,
+}
+
+impl LeaderboardRow {
+    /// What this ranking goes by; `now` is the month it is.
+    pub fn score(&self, by: Ranking, now: points::Month) -> usize {
+        monster::score(self.standing, &self.months, by, now)
+    }
 }
 
 /// Someone's collection, for their board.

@@ -276,11 +276,15 @@ impl Tracker {
                         self.added(identity);
                         // The server is there again after it wasn't: the rest of the cans too,
                         // and whether it has the others that got no answer.
-                        if self.cans_known && self.unanswered.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![Effect::Cans]
+                        let mut effects = Vec::new();
+                        if !self.cans_known || !self.unanswered.is_empty() {
+                            effects.push(Effect::Cans);
                         }
+                        // Its card says where it got you.
+                        if !self.hidden {
+                            effects.push(Effect::Leaderboard(self.ranking));
+                        }
+                        effects
                     }
                     Err(problem) if signed_out(&problem) => self.ended(),
                     Err(problem) => {
