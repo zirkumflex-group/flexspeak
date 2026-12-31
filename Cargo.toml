@@ -4,7 +4,7 @@
 # Not members:
 #   packages/backend   the backend server, a workspace of its own with its own lock file,
 #                      so its image builds without the app
-#   infra/mirror       the update mirror's sync job, built on the Beelink, with its own lock file
+#   infra/mirror       the update mirror's sync job, built on its own host, with its own lock file
 #
 # The vendored TeamSpeak protocol crates are members, as they were when the app sat at the
 # root (a root package's path dependencies join its workspace): the lock file keeps their

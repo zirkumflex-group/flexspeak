@@ -1,4 +1,4 @@
-# Makes sure the compiler rust-toolchain.toml names is on the Beelink's runner, for the jobs in
+# Makes sure the compiler rust-toolchain.toml names is on the self-hosted runner, for the jobs in
 # ci.yml that do without an action for it. A new version is installed once. Both jobs of a pull
 # request then want it at the same moment and in the same folder, and two rustups there leave a
 # toolchain without half its programs that later ones take for complete. So they take turns.

@@ -342,7 +342,7 @@ class OpusBuildTests(unittest.TestCase):
         stamp.write_text(stamp.read_text(encoding="utf-8").replace(release.OPUS_VERSION, "0.0.0"), encoding="utf-8")
         (self.work / "build").mkdir()
         self.assertEqual(self.build(), 3)
-        # CMake refuses the folder of another version, and on the Beelink it is still there.
+        # CMake refuses the folder of another version, and on the self-hosted runner it is still there.
         self.assertFalse((self.work / "build").exists())
 
     def test_a_program_with_another_opus_is_not_released(self):
@@ -541,10 +541,10 @@ class InAppUpdaterContractTests(unittest.TestCase):
         # rust-cache keys on Cargo's environment and the workspace: the cache is only found
         # with the checks' own setup, on whichever platform the test lands.
         checks = (release.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        beelink = checks.split("\n  beelink:\n")[1].split("\n  prebuild:\n")[0]
+        self_hosted = checks.split("\n  self-hosted:\n")[1].split("\n  prebuild:\n")[0]
         prebuild = checks.split("\n  prebuild:\n")[1].split("\n  check:\n")[0]
         check = checks.split("\n  check:\n")[1].split("\n  passed:\n")[0]
-        for job in (beelink, check):
+        for job in (self_hosted, check):
             env = re.search(r"\n    env:\n((?:      .+\n)+)", job)[1]
             for line in env.splitlines():
                 if not line.lstrip().startswith("#"):
@@ -555,7 +555,7 @@ class InAppUpdaterContractTests(unittest.TestCase):
             self.assertIn(setup, check)
             self.assertIn(setup, test)
         self.assertIn("shared-key: ${{ matrix.cache }}\n", check)
-        self.assertIn(directory, beelink)
+        self.assertIn(directory, self_hosted)
         # Both workflows build their matrix from the switch file.
         self.assertIn("matrix: ${{ fromJSON(needs.platforms.outputs.matrix) }}\n", check)
         build = workflow.split("\n  build:\n")[1].split("\n  publish:\n")[0]
@@ -581,7 +581,7 @@ class InAppUpdaterContractTests(unittest.TestCase):
         self.assertIn("\n  pull_request:\n  push:\n    branches: [main]\n", checks)
         self.assertNotIn("workflow_call", checks)
         self.assertIn(
-            "    name: Checks passed\n    needs: [platforms, format, beelink, check]\n    if: always()\n", checks)
+            "    name: Checks passed\n    needs: [platforms, format, self-hosted, check]\n    if: always()\n", checks)
         # The self-hosted runner's platform has a job of its own; an empty matrix skips the job
         # for the others, and only then does a skipped job pass.
         self.assertIn("release.py platforms --hosted $ALL | tee", checks)
@@ -595,14 +595,14 @@ class InAppUpdaterContractTests(unittest.TestCase):
         passed = checks.split("\n  passed:\n")[1].split("\n  mark:\n")[0]
         script = textwrap.dedent(passed.split("        run: |\n")[1])
         good = {"PLATFORMS": "success", "FORMAT": "success", "RESULT": "skipped", "EXPECTED": "skipped",
-                "BEELINK": "success", "NEEDED": "true"}
+                "SELF_HOSTED": "success", "NEEDED": "true"}
         cases = [(good, True)]
-        for name in ("PLATFORMS", "FORMAT", "RESULT", "BEELINK"):
+        for name in ("PLATFORMS", "FORMAT", "RESULT", "SELF_HOSTED"):
             cases += [({**good, name: result}, False) for result in ("failure", "cancelled")]
         # Skipped is fine only for what had nothing to do.
-        cases += [({**good, "PLATFORMS": "skipped"}, False), ({**good, "BEELINK": "skipped"}, False),
-                  ({**good, "BEELINK": "skipped", "NEEDED": "false"}, True),
-                  ({**good, "BEELINK": "failure", "NEEDED": "false"}, False),
+        cases += [({**good, "PLATFORMS": "skipped"}, False), ({**good, "SELF_HOSTED": "skipped"}, False),
+                  ({**good, "SELF_HOSTED": "skipped", "NEEDED": "false"}, True),
+                  ({**good, "SELF_HOSTED": "failure", "NEEDED": "false"}, False),
                   ({**good, "RESULT": "success"}, False), ({**good, "RESULT": "success", "EXPECTED": "success"}, True),
                   ({**good, "EXPECTED": "success"}, False)]
         # All in one bash, as GitHub runs each: starting one takes a moment on Windows.
@@ -649,7 +649,7 @@ class InAppUpdaterContractTests(unittest.TestCase):
             names = re.findall(r"^    name: (.+ passed)$", path.read_text(encoding="utf-8"), re.M)
             self.assertLessEqual(set(names), {"Checks passed", "Backend passed", "Description passed"}, path.name)
 
-    def test_the_beelink_works_for_the_same_people_everywhere(self):
+    def test_the_self_hosted_runner_works_for_the_same_people_everywhere(self):
         lists = []
         for path in ("workflows/ci.yml", "workflows/release.yml"):
             text = (release.ROOT / ".github" / path).read_text(encoding="utf-8")
@@ -662,7 +662,7 @@ class InAppUpdaterContractTests(unittest.TestCase):
             self.assertEqual(json.loads(people), allowed)
         self.assertEqual(list(publish.TRUSTED), allowed)
         checks = (release.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        for job in ("beelink", "prebuild"):
+        for job in ("self-hosted", "prebuild"):
             condition = checks.split(f"\n  {job}:\n")[1].split("\n    runs-on:")[0]
             self.assertIn("vars.WINDOWS_RUNNER != ''", condition)
             self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", condition)

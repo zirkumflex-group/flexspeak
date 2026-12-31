@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 description = "Copies the latest Flexspeak release from GitHub to the update mirror"
 
-# Its own workspace and lock file, built on the Beelink and nowhere else (see README.md).
+# Its own workspace and lock file, built on its host and nowhere else (see README.md).
 # The root workspace lists this directory under `exclude`.
 [workspace]
 

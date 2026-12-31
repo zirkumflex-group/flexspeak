@@ -19,11 +19,11 @@ on:
       - '!packages/backend/**'
       - '!.dockerignore'
       - '!.github/workflows/backend.yml'
-      # The Beelink runner's setup lives on the Beelink, not in the app.
+      # The self-hosted runner's setup lives on its host, not in the app.
       - '!.github/runner/**'
       # The iOS app isn't released from here (yet).
       - '!apps/ios/**'
-      # The update mirror runs on the Beelink and is built there, not shipped in the app.
+      # The update mirror runs on its own host and is built there, not shipped in the app.
       - '!infra/**'
       - '!.github/workflows/mirror.yml'
       # What only checks, describes or ships a change is not in the app.
@@ -126,7 +126,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - id: platforms
         env:
-          # The Beelink's Windows runner (.github/runner/README.md), named in the repo variable
+          # The self-hosted Windows runner (.github/runner/README.md), named in the repo variable
           # WINDOWS_RUNNER, takes runs by the people it trusts and never a fork's pull request;
           # everything else stays on GitHub's runner. The runner's own job hook checks again.
           FLEXSPEAK_WINDOWS_RUNNER: >-
@@ -143,7 +143,7 @@ jobs:
   # The platforms are checked on every PR before it merges (ci.yml), so a release does not
   # repeat them. This catches what a PR cannot: a direct push, or two merges that each passed
   # alone. When the PR passed on exactly the files that are on main now there is nothing to
-  # catch, and it is skipped: on the Beelink it would only take CPU from the build. On one
+  # catch, and it is skipped: on the self-hosted runner it would only take CPU from the build. On one
   # platform (the first that is on, Linux when it is), from the cache the checks save.
   test:
     needs: [platforms]

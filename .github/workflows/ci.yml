@@ -2,7 +2,7 @@ name: Checks
 
 # No paths filter: these checks are required on main, and a filtered-out PR would never
 # report them and could not merge. They run again on main after every merge: that run is
-# the one that saves the build caches PRs start from on GitHub's runners. The Beelink's
+# the one that saves the build caches PRs start from on GitHub's runners. The self-hosted
 # runner has no cache to save, so its platform is left out of that run; the release's test
 # (release.yml) is what shows a merge that only broke in combination with another.
 on:
@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   # Which platforms are checked on GitHub's runners: the ones .github/platforms.json turns on
-  # (runners and caches are in scripts/release.py), without the one the Beelink takes. A manual
+  # (runners and caches are in scripts/release.py), without the one the self-hosted runner takes. A manual
   # run can check all of them, to see how far a platform that is off has drifted before turning
   # it back on.
   platforms:
@@ -47,7 +47,7 @@ jobs:
       - id: platforms
         env:
           ALL: ${{ inputs.all-platforms && '--all' || '' }}
-          # The Beelink's Windows runner (.github/runner/README.md), named in the repo variable
+          # The self-hosted Windows runner (.github/runner/README.md), named in the repo variable
           # WINDOWS_RUNNER, takes runs by the people it trusts and never a fork's pull request;
           # everything else stays on GitHub's runner. The runner's own job hook checks again.
           FLEXSPEAK_WINDOWS_RUNNER: >-
@@ -78,12 +78,12 @@ jobs:
       - name: Release script tests
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
-  # Windows on the Beelink's runner. By itself, so that it starts at once instead of waiting for
+  # Windows on the self-hosted runner. By itself, so that it starts at once instead of waiting for
   # the platforms job on another machine: that took 10 seconds of every pull request. `if` is the
   # rule for whom that runner works (FLEXSPEAK_WINDOWS_RUNNER above); the runner checks it again.
   # Not after a merge: it has no cache to save.
-  beelink:
-    name: Lint and test (Beelink)
+  self-hosted:
+    name: Lint and test (Windows, self-hosted)
     if: >-
       vars.WINDOWS_RUNNER != '' && github.event_name != 'push'
       && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -211,7 +211,7 @@ jobs:
     # the macOS app), so every platform that ships lints and tests before anything merges.
     name: Lint and test (${{ matrix.os }})
     needs: [platforms]
-    # Empty while the Beelink's runner takes every platform that is on.
+    # Empty while the self-hosted runner takes every platform that is on.
     if: needs.platforms.outputs.matrix != '{"include":[]}'
     strategy:
       fail-fast: false
@@ -267,7 +267,7 @@ jobs:
   # wherever Windows is checked.
   passed:
     name: Checks passed
-    needs: [platforms, format, beelink, check]
+    needs: [platforms, format, self-hosted, check]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -279,16 +279,16 @@ jobs:
           RESULT: ${{ needs.check.result }}
           # Nothing to lint and test (see the check job), which is not a failure.
           EXPECTED: ${{ needs.platforms.outputs.matrix == '{"include":[]}' && 'skipped' || 'success' }}
-          BEELINK: ${{ needs.beelink.result }}
-          # The platforms job left Windows to the Beelink, so there it has to have passed. Only
+          SELF_HOSTED: ${{ needs.self-hosted.result }}
+          # The platforms job left Windows to the self-hosted runner, so there it has to have passed. Only
           # after a merge did nobody check it again.
           NEEDED: ${{ needs.platforms.outputs.self-hosted == 'true' && github.event_name != 'push' }}
         run: |
           echo "Platforms: $PLATFORMS, format: $FORMAT, lint and test: $RESULT (expected $EXPECTED)," \
-            "on the Beelink: $BEELINK (needed: $NEEDED)"
+            "self-hosted: $SELF_HOSTED (needed: $NEEDED)"
           # One command: only the last one's answer counts.
           [ "$PLATFORMS" = success ] && [ "$FORMAT" = success ] && [ "$RESULT" = "$EXPECTED" ] &&
-            { [ "$BEELINK" = success ] || { [ "$BEELINK" = skipped ] && [ "$NEEDED" = false ]; }; }
+            { [ "$SELF_HOSTED" = success ] || { [ "$SELF_HOSTED" = skipped ] && [ "$NEEDED" = false ]; }; }
 
   # Says that exactly these files passed. A pull request's checkout is what its merge will be, so
   # when nothing else reached main in between, the release finds this mark and doesn't run the

@@ -1,268 +1,519 @@
 # Setup, controls and saved settings
 
+How Flexspeak behaves, setting by setting. Streams have [a page of their own](streaming.md).
+
 ## First launch
 
-When `settings.json` does not exist, the app opens setup: **Name and Server**, **Audio** and **Account**. Only the nickname is required; without a server, the home screen offers to add one. Everything else has a default and is in Settings. **Permissions** comes before Audio only where the system still has to be asked for something, a build without a backend has no account step, and the row of steps counts only the ones you get. The account step signs in to the backend or creates an account, the same way as **Settings → Profile**; **Skip** goes on without one. Somebody who has an account already presses **Have an Account? Sign In** on the first step instead: the servers and settings in it become this computer's, and setup goes on from them. The configuration is written when the Audio step is done, so leaving the account step either way only closes setup, and a change made after going back from it takes the place of what was written. Closing an unfinished setup leaves no default file behind, so the next launch starts setup again, unless an account's settings were taken over by then. A valid existing configuration skips setup. A malformed or unreadable file is preserved instead of being replaced by onboarding: a card says so and leads to **Settings → General → Settings File**, which says what is wrong and in which line. Repair the file, and Flexspeak reads it by itself; or choose **Start Over**, which puts it aside as `settings.damaged.json` and runs setup again. Until one of the two is done nothing you change is saved, and the first change says so.
+Without a `settings.json`, the app opens setup. Only the nickname is required.
 
-If TeamSpeak 3 or 6 is found on the computer, the first step offers **Use My TeamSpeak Settings**. Nothing is read until that button is pressed. Your name, the server bookmarks with their names, the microphone and speakers (matched by name; one TeamSpeak leaves to the system is **System default** here too) and how you talk, with push-to-talk's release delay, then fill in setup; what you had typed already stays. Your [identities](#teamspeak-identities) come over with the same button, and from TeamSpeak 3 your [friends and blocked people](#friends-and-blocked-people). With both installed, each bookmarked server comes once, and the rest is TeamSpeak 6's where it has it. The card then lists what came over and names what couldn't be read; everything else comes over anyway.
+| Step | What it does |
+| --- | --- |
+| **Name and Server** | Your nickname and the servers to save, by address or `ts3server://` invitation |
+| **Permissions** | Shown only where the system still has to be asked for something |
+| **Audio** | Devices, volume and how you talk |
+| **Account** | Signs in or creates an account; **Skip** goes on without one. Missing in a build without a backend |
 
-Under the nickname stand the servers setup will leave you with: those saved already, and TeamSpeak's bookmarks, each with **×** to leave it out. The field below adds one more, by its address or a `ts3server://` invitation. It asks for a password only when the invitation has one: any other server that wants one asks as you connect. A bookmark is saved with the identity TeamSpeak uses there, and a server you type in with the one TeamSpeak uses where none is chosen. Server passwords and shortcuts are not imported, so the Audio step asks you to choose push to talk's key, and neither is TeamSpeak's level for voice activation, which is on a scale of its own. **Settings → General → Run setup again** goes through setup over what is saved, and **Cancel** there puts everything back as it was.
+- **Have an Account? Sign In** on the first step takes over the settings and servers of your account, then setup goes on.
+- Settings are written when the Audio step is done. If you close setup before that, the next launch starts it again, unless an account's settings were taken over.
+- A server that needs a password asks for it as you connect. Setup asks only if an invitation contains one.
+- **Settings → General → Run setup again** repeats setup over what is saved. **Cancel** there changes nothing.
 
-TeamSpeak documents neither file, so anything unexpected is skipped. TeamSpeak 6's display name shares a record with login data: only that field is copied out, and the rest is neither kept nor logged. The location of TeamSpeak 6's file is confirmed on macOS (`~/Library/Preferences/TeamSpeak/Default/settings.db`) and Windows (`%APPDATA%\TeamSpeak\Default\settings.db`); the Linux equivalent is assumed. TeamSpeak 3's is `%APPDATA%\TS3Client\settings.db` on Windows.
+### A settings file that can't be read
 
-The microphone and the output start with **System default**: Flexspeak uses the one the system does, names it under the label and moves along within a few seconds when the system's choice changes. Only choosing a device from the list saves it, by its ID. While that one isn't connected the list says so, and the system's default [stands in](error-handling.md#missing-devices) until it is back. The lists follow what is plugged in while they are on screen. The local microphone test makes no server connection and needs both devices; stop it before advancing setup. In push-to-talk mode it listens for the key chosen in setup. The server's password is kept until you quit, or on Windows for good with **Remember password**.
+The file is kept, and a card leads to **Settings → General → Settings File**, which names the error and its line. Repair the file and Flexspeak reads it by itself, or choose **Start Over**, which keeps it as `settings.damaged.json` and runs setup. Until then, nothing you change is saved.
 
-The Permissions step, and on a Mac the page of that name in Settings, shows what the operating system currently allows for microphone, screen sharing and your PC's sound: **Allowed**, **Not allowed**, **Not allowed yet** (never asked), **Not needed** or **Unknown**. Reading the status never prompts. It is re-read while the section is visible, so a change made in the OS privacy settings shows up on return. **Give Access** appears only when access is missing. If the user has never been asked, it shows the system prompt. If access was denied, it opens the matching privacy pane, because the OS will not ask again; that works while you're on a server too. Windows has a say only about the microphone, so it has no such page: while it refuses the microphone, **Microphone access** says so under the microphone in **Settings → Audio** and in setup, with the same button. Mac reads the microphone from `AVAudioApplication.recordPermission`, screen recording from `CGPreflightScreenCaptureAccess`, and system audio (which has no public status call) from TCC's `TCCAccessPreflight`, loaded at runtime with an **Unknown** fallback. Requests use the native audio permission request, the Core Graphics screen-access request, and a brief output-loopback check whose callback discards samples. macOS may need the app reopened before a new screen-recording grant takes effect. Windows reads the microphone privacy switches (device, apps and desktop apps) from the CapabilityAccessManager consent store in the registry; desktop screen capture and output loopback need no grant and show **Not needed**, though system policy can still restrict them. Permission denial can be handled later in Settings and does not trap the user in setup. Camera access is not part of setup: it is requested only when you go live with a camera (Mac shows the system prompt; Windows applies its camera privacy switch when the device opens). Accessibility permission is never requested.
+### Settings from TeamSpeak
 
-## Server view and window bounds
+If TeamSpeak 3 or 6 is found, the first step offers **Use My TeamSpeak Settings**. Nothing is read before you press it.
 
-The window has a **760 × 560 logical-pixel minimum**. It opens where it was last closed, at the same size and maximized if it was, unless that place is no longer on a connected display. Its place is saved as it closes or hides, and once a minute if it moved. Only one copy runs: opening Flexspeak again brings the running window to the front, from the notification area too. The window's **×** disconnects and quits right away, also while you talk, share or are still connecting, and with Settings or a dialog open. It asks first only while files are being sent or downloaded, since they wouldn't get through: **Cancel**, **Quit**, or **Hide to Tray** (only while the notification-area icon is on), where they go on. **Settings → General → When you close the window** can have × hide to the tray instead (**Minimize** without the icon) while you are on a server or on your way to one, or ask each time, with **Don't ask again** to keep the answer. Without a server it quits whatever is set there, also during the microphone test. Alt+F4 and **Close window** on the taskbar button do what × does; **Quit** in the tray menu always quits, and asks about files alone. A question brings the window up. Hidden, every server stays connected; the tray icon's click or **Show Flexspeak** brings the window back, and its menu has **Disconnect** while connected or coming back. On Windows, **Start with Windows** opens Flexspeak at sign-in (a Run entry for the current user, which always names the installed copy). The switch shows what Windows will really do, so it is off when Task Manager's list of startup apps switched it off, and turning it on clears that. **Start minimized** has it wait in the notification area. **Disconnect**, in the window and in the tray menu, asks first only while files are still being sent to the chat there.
+- It brings over your name, server bookmarks, [identities](#teamspeak-identities), microphone and speakers (matched by name), how you talk and the push-to-talk release delay. TeamSpeak 3 also has [friends and blocked people](#friends-and-blocked-people).
+- What you had typed stays. With both versions installed, each server comes once, and TeamSpeak 6 wins for the rest.
+- A server keeps the identity TeamSpeak uses there. A server you type in gets TeamSpeak's default identity.
+- Server passwords, shortcuts and the voice activation level are not imported. Choose the push-to-talk key in the Audio step.
+- TeamSpeak documents neither file, so anything unexpected is skipped and the card names what couldn't be read. TeamSpeak 6 keeps the display name in one record with login data: only the name is copied, the rest is neither kept nor logged.
 
-The top bar has the reading of your connection while there is one, which leads to Statistics, the Monster collection if you have that [extra](#extras) on, and Settings. The disconnected home screen centers a **Servers** card: one row per server (its name, or address, with the address beneath a name, and who you are there where that isn't as everywhere), a pencil that opens everything about it, and its own **Connect** button. **Connect as** and your nickname, in the card's top line, lead to where that is changed. The card is as tall as the list, which scrolls where the window hasn't the room. The first server's Connect is the default button, so Return connects to it; **Add Server…** adds one. While a server connects, its row says so in place of its address and offers **Cancel**; the other servers stay available. One that connects by itself and can't get through says there why, and when it is tried next, and its **Try Now** doesn't wait.
+| | Settings file |
+| --- | --- |
+| TeamSpeak 6, Windows | `%APPDATA%\TeamSpeak\Default\settings.db` |
+| TeamSpeak 6, macOS | `~/Library/Preferences/TeamSpeak/Default/settings.db` |
+| TeamSpeak 3, Windows | `%APPDATA%\TS3Client\settings.db` |
 
-A saved server has one dialog, wherever you open it from: the pencil on its row, on the home screen or in **Settings → Servers**. It has the server's **Name** with an icon beside it, its **Address** (required, unique in the list) and **Password**; then who you are there, **Your nickname** and **Your identity** (see [TeamSpeak identities](#teamspeak-identities)); and the switch **Connect when Flexspeak opens**. **Add Server…**, in the same places and in the list the server's name opens, asks for the address alone. The server says itself what it is called, and asks for a password if it has one; the rest is under **More options**. From Settings it only joins the list, and from anywhere else Flexspeak connects to it as you add it.
+The Linux location of TeamSpeak 6's file is assumed, not confirmed.
 
-Without a name of yours, a server goes by its own, which Flexspeak learns when you connect, and until then by its address; with one, its own name stands under yours. The icon is a picture you choose, or the server's initials on a colour; servers Flexspeak knows, ts.zirkumflex.io and ts.lyl.gg, bring their own. A chosen picture is copied beside your settings and stays on this computer. The password is kept per server until the app quits. On Windows, **Remember password** (here and in the password prompt) keeps it in the settings file, sealed with DPAPI for the signed-in user; other systems don't offer it. Saving the dialog writes the list straight away. **Remove** asks for a second press. While you are on a server its address and password can't be changed, nor can it be removed; a new identity there takes a new connection, and the button says **Save and Reconnect**. The row of a server in use is marked **Connected**, or with how far it has got.
+### Devices
 
-Your **Nickname** (Settings → Profile) is used on every server that has none of its own in its dialog, where the field shows the usual one while it is empty; a server's own is saved as `nickname` on its entry, syncs with your account, and is named on its row here and on the home screen. **Change Nickname…**, on your own row in the channel tree, opens whichever of the two counts there. The usual one is saved on Return, when the field loses the keyboard, when Settings closes and when you connect. While you are connected a new nickname takes effect at once, the usual one on every server without one of its own, whether you change it here, in the settings file or on another computer of your account. After a crash or a cut line the server may hold your name for the connection that broke off: you come in under another one, and get yours back by itself once that connection is gone. If a server doesn't take it, a card says so with the server's name, and you keep the old one there. An empty nickname isn't kept: the field says so underneath, and the saved name comes back when Settings closes.
+Microphone and output start as **System default** and follow the system's choice within a few seconds. A device you pick from the list is saved by its ID. While it isn't connected, the system's default [stands in](error-handling.md#missing-devices).
 
-With **Connect when Flexspeak opens** on, a server is connected to at every start; the first such server is the one shown. If it can't be reached yet, as before the internet is up, Flexspeak keeps trying until you cancel. A server with a password connects this way only if **Remember password** keeps it, so on Windows alone. A restart for an update returns to the servers you were on instead.
+The microphone test makes no server connection and needs both devices. It uses the way of talking you chose, so with Push to Talk you hold the key.
 
-Where there is a TeamSpeak on the computer, **Import From TeamSpeak…** beside **Add Server…**, in the Add dialog opened from the home screen and on an empty home screen brings over the servers it has bookmarked: pick from those that aren't saved yet, and each comes with its name and the identity you use there, but without its password. A `ts3server://` invitation pasted as the address in the Add dialog, or in setup, fills in the password, your nickname and the channel to join on connect where those are still empty. Connecting with an invitation to a server you have already goes there, or to its window if you are on it or on your way, into that channel; what is saved for the server stays. While it isn't connected yet, the invitation's password is tried should the server refuse the one in use. With a name, nickname, identity, icon or automatic connection chosen in the dialog it stays open instead, and points to the saved server's pencil.
+### Permissions
 
-Right-click a channel and tick **Join on Connect** to make it that server's default channel: every connection to the server, by hand or by itself, moves you there as soon as the server lets you in. Its row in the server list then reads **Joins** and the channel's name. Untick it to clear it; one channel per saved server. A channel that has since been removed or that you may no longer join is skipped, and one with a password asks for it. A restart for an update still returns to the channel you were in. It is saved as `default_channel` (`id` and `name`) on the server's entry.
+The Permissions step, and the page of that name in Settings on a Mac, show what the system allows for microphone, screen sharing and your PC's sound: **Allowed**, **Not allowed**, **Not allowed yet** (never asked), **Not needed** or **Unknown**. Reading the status never prompts.
 
-Once connected, the window is the sidebar and the stage. The sidebar holds the channel tree, then the server log, then your screen share, Mute, Deafen and Disconnect; everything else is the stage, where streams play. The sidebar is 208 pixels wide, whatever is open in it, which lets a 16:9 screen span the stage of a maximised 2560 × 1440 window from side to side; only on a server with the [large chat](#large-chat) can you drag it. A stream is always shown whole, with thin bars where the stage isn't quite its shape.
+- **Give Access** shows the system's prompt, or opens the privacy settings if access was denied before.
+- macOS may need the app reopened before a screen recording grant takes effect.
+- Windows restricts only the microphone. If it refuses it, **Microphone access** shows under the microphone in **Settings → Audio** and in setup.
+- Camera access is requested when you go live with a camera. Accessibility permission is never requested.
 
-The **log** is at the sidebar's foot: press **Log** or its chevron to open or fold it, and drag the line above to size it. It lists who connected, moved and left, who was moved, kicked or banned and by whom, with the reason and how long a ban lasts where there is one, and who started or stopped sharing, under pinned hour headings; it keeps the last 1000 entries of each server. Its magnifier searches the lines as they read ("mara conn" finds "Mara connected") and filters to one person; Esc closes the search, also while you type in it. A stream's controls are in one bar that appears over it while the pointer is on it. The share dialog shows one still picture of the chosen source (screens and windows on Windows, cameras on both; on a Mac, the system picker has its own previews), and sharing starts with the access and sound you last used, and the quality kept for that kind of source (a screen or window, a game, a camera). The right pane contains stream publishing and available streams. Opening Statistics leaves your share and the streams you watch running, and they are on screen again when you return; Settings floats over the server view and leaves streams, sharing and peer polling running. Peer connection details and voice packet counts are in Statistics; sidebar health dots remain on the server view. On a TeamSpeak 6 server, while you aren't sharing, **Share** above the voice buttons goes live with your main screen in one click and no confirmation, and a button above it does so with the game you're playing. The speaker beside it is lit while your PC's sound goes along, which is remembered, and the sliders open the share dialog. The empty stage has the same three: **Share Your Screen**, **Share Options…** and the switch **Include your PC's sound**. These streams are always public, whatever the share dialog is set to.
+For contributors: macOS has no public status call for system audio, so it is read with TCC's `TCCAccessPreflight`, loaded at runtime, and falls back to **Unknown**. Requesting it runs a brief output loopback whose samples are discarded.
+
+## Window and tray
+
+The window is at least **760 × 560** logical pixels. On Windows it reopens where it was last closed, unless that place is no longer on a connected display. Only one copy runs: opening Flexspeak again brings the running window to the front.
+
+- **×**, Alt+F4 and **Close window** on the taskbar button disconnect and quit at once. They ask only while files are being sent or downloaded.
+- **Settings → General → When you close the window** can hide the window to the tray instead (**Minimize** without the tray icon), or ask each time. Without a server, × always quits.
+- Hidden, every server stays connected. Click the tray icon or choose **Show Flexspeak** to return. **Quit Flexspeak** in the tray menu always quits, and asks only about files.
+- **Disconnect** asks first only while files are still being sent to that server's chat.
+- **Start with Windows** opens Flexspeak at sign-in through a Run entry for the current user. It shows off if Task Manager disabled it, and turning it on clears that. **Start minimized** starts in the notification area.
+
+## Saved servers
+
+The home screen has a card with one row per server, each with a pencil and its own **Connect** button. Return connects to the first one. **Settings → Servers** has the same list.
+
+**Add Server…** asks only for the address; the rest is under **More options**. Added from Settings, a server only joins the list. Added anywhere else, Flexspeak connects to it.
+
+The pencil opens everything about a server:
+
+- **Name**: without one, the server's own name shows, and its address until you have connected once.
+- Icon: a picture you choose, or the server's initials. A few known servers bring their own. A chosen picture stays on this computer.
+- **Address**: a hostname or IP address, with a port if needed. It must be unique in the list.
+- **Password**: kept until the app quits. On Windows, **Remember password** keeps it in the settings file, sealed with DPAPI for the signed-in user. Other systems don't offer that.
+- **Your nickname** and **Your identity** on this server.
+- **Connect when Flexspeak opens**.
+
+While you are on a server, its address and password can't be changed and it can't be removed. A new identity there needs a new connection: the button says **Save and Reconnect**. **Remove** asks for a second press.
+
+### Nickname
+
+**Nickname** in **Settings → Profile** counts on every server without a nickname of its own. A new one takes effect at once while connected. **Change Nickname…** on your own row in the channel tree opens the one that counts there.
+
+- If a server refuses a nickname, a card says so and you keep the old one there.
+- After a crash or a cut line, the server may still hold your name. You then have another one until the old connection is gone.
+
+### Connecting by itself
+
+A server with **Connect when Flexspeak opens** is connected to at every start, and the first such server is shown. Flexspeak keeps trying until you cancel; its row says why it can't connect and when it tries next, and **Try Now** skips the wait. A server with a password needs **Remember password**, so this works on Windows only. A restart for an update returns to the servers and channels you were in instead.
+
+Right-click a channel and tick **Join on Connect** to join it on every connection to that server. There is one such channel per server. A channel that was removed or that you may not join is skipped, and one with a password asks for it.
+
+### Bookmarks and invitations
+
+**Import From TeamSpeak…** beside **Add Server…** lists the bookmarks that aren't saved yet. They come with name and identity, but without the password.
+
+A `ts3server://` invitation pasted as the address fills in the password, nickname and channel where those are empty. If you already have the server, the invitation takes you there, into its channel, and leaves what is saved unchanged. If you chose a name, nickname, identity, icon or automatic connection in the dialog, it stays open and points to the saved server instead.
+
+## Server view
+
+The sidebar holds the channel tree, the server log, your screen share and the voice buttons. The rest of the window is the stage, where streams play. The sidebar is 208 pixels wide, and can be dragged only with the [large chat](#large-chat).
+
+**Log** lists who connected, moved and left, kicks and bans with their reason, and who shared. It keeps the last 1000 entries of each server. Its magnifier searches the lines as they read and can filter to one person.
+
+**Share**, on a TeamSpeak 6 server, goes live with your main screen in one click and no confirmation. A button above it does the same with the game you are playing. The speaker beside it includes your PC's sound, which is remembered, and the sliders open the share dialog.
+
+These one-click shares are **public**, unless you last picked **Private** yourself in the share dialog or a private share is already running. See [streaming](streaming.md).
+
+Opening Statistics or Settings leaves your share and the streams you watch running.
 
 ## TeamSpeak identities
 
-A server knows you, and the groups it gave you, by your identity: a private key, not your name. Flexspeak makes one of its own at the first launch and uses it everywhere until you choose another. To be the person a server already knows, you need the identity TeamSpeak has for you there. There are three ways to it:
+A server knows you, and the groups it gave you, by your identity: a private key, not your name. Flexspeak makes one at the first launch and uses it everywhere until you choose another. To be the person a server already knows, bring over the identity TeamSpeak has:
 
-- **Setup** brings it over with everything else from TeamSpeak.
-- **On the server itself**, Flexspeak asks. If you arrive as a guest (in no group but those everybody is in) and TeamSpeak is on this computer, a card says **Used TeamSpeak here before?** **Use My Identity** then reads your identities from TeamSpeak, takes the one its bookmark for this server uses, or else the one it uses where none is chosen, and goes back in with it, into the channel you were in. The card says which groups you are back in, or that the server doesn't know that one either, with the way to choose another. **No** doesn't ask on this server again, and it isn't asked either once you went back to **Flexspeak's Own** there yourself. Closing the card leaves it for now; it comes back when the server refuses you something. Nothing of TeamSpeak's is read before you press the button.
-- **In the server's dialog**, under **Your identity**: the list has **Flexspeak's Own** and every identity that came over, with **TeamSpeak:** before its name since TeamSpeak calls most people's Default, and brings over more, **From TeamSpeak** or **From a File…**. **Import From TeamSpeak…** stands under it until the first one is here. **Change Identity…**, on your own row in the channel tree, opens the dialog there.
+- **In setup**, with everything else from TeamSpeak.
+- **On the server**: if you arrive as a guest and TeamSpeak is on this computer, a card asks **Used TeamSpeak here before?** **Use My Identity** reads your identities, takes the one TeamSpeak uses for this server and reconnects you into the same channel. **No** doesn't ask on this server again. Nothing of TeamSpeak's is read before you press the button.
+- **In the server's dialog**, under **Your identity**: the list has **Flexspeak's Own**, every identity that came over (marked **TeamSpeak:**), and more **From TeamSpeak** or **From a File…**.
 
-A server can have a different identity than the next, and a new server starts with the one most of the others use. A change on a server you are on takes a new connection: you come back to the channel you were in, and what you typed, the chat and the window stay as they are. A server's row, in Settings and on the home screen, names its identity where that isn't the one most of the others use.
+Each server can have its own identity. A new server starts with the one more than half of the others use, else with Flexspeak's own. Changing it on a server you are on reconnects you to the same channel; the chat and what you typed stay.
 
-**Settings → Profile → TeamSpeak Identities** lists the ones that came over, and brings over more: **Import From TeamSpeak…** copies every identity TeamSpeak 3 and 6 have on this computer, and **From a File…** reads one TeamSpeak 3 exported (Tools → Identities → Export), for one that is on another computer. TeamSpeak's own files are only read. Importing again adds only what is new, or takes over a higher security level.
+**Settings → Profile → TeamSpeak Identities** lists and imports them:
 
-An identity can be removed (a second press confirms) once no saved server uses it. That removes Flexspeak's copy only. If the file of a chosen identity is missing, Flexspeak doesn't connect to that server and says so, rather than arriving as someone else; the card's **Choose Identity…** opens the list. The choice and the identities stay on this computer and are not part of settings sync: a server added on another computer starts here with the one most of the others use. A server lets one identity connect only so often at a time, so TeamSpeak running with the same one there can keep you out, as can an earlier connection the server hasn't dropped yet; the card then says so.
+- **Import From TeamSpeak…** copies every identity TeamSpeak 3 and 6 have here. TeamSpeak's own files are only read. Importing again adds what is new, or takes over a higher security level.
+- **From a File…** reads one that TeamSpeak 3 exported (Tools → Identities → Export).
+- An identity can be removed once no saved server uses it. That removes Flexspeak's copy only.
 
-**Settings → Profile → Linked identities** links the ones brought over to your account, or unlinks them again. Shared channel history, and what your channel sees of your collection, go by the identity you are on the server with, so link the one you use.
+**Settings → Profile → Linked identities** links them to your account. Shared channel history, and what your channel sees of your collection, need the identity you use on that server to be linked.
 
-Identities are kept as one file each in `identities`, beside Flexspeak's own `identity.txt` (`--identity-path` shows where), saved with owner-only permissions on Unix. They are private keys: whoever has the file can be you on a server. They are never logged and not part of Save Diagnostics.
+Good to know:
+
+- If the file of a chosen identity is missing, Flexspeak doesn't connect to that server, rather than arriving as someone else.
+- A server lets one identity connect only so often at a time. TeamSpeak running with the same identity, or an old connection the server hasn't dropped, can keep you out.
+- Identities, and which server uses which, stay on this computer.
+- They are saved as one file each in `identities`, beside Flexspeak's own `identity.txt` (`--identity-path` prints where), with owner-only permissions on Unix. **They are private keys: whoever has the file can be you on a server.** They are never logged and not part of Save Diagnostics.
 
 ## Extras
 
-**Settings → Extras** has a switch for each part of Flexspeak that not everyone wants. One that is off shows nowhere: no button, menu entry, notice, sound or page of settings, and the backend isn't asked anything for it. What you saved in it stays and is there when you switch it on again. An extra that is on and has settings of its own has a page under **Extras**.
+**Settings → Extras** has a switch for each optional part. One that is off shows nowhere, and the backend isn't asked anything for it. What you saved in it stays.
 
-| Extra | At first | Off |
+| Extra | At first | When off |
 | --- | --- | --- |
-| **Whisper** | Off, unless you have a list or a key to whisper back | Lists stay and their shortcuts are free for something else. Whispers *to* you still play |
-| **Friends and blocked people** | Off | Marks stay, and somebody blocked stays muted |
-| **Monster** | Off, until your account has a can | Neither the button in the title bar nor caffeine beside names. A card somebody opens is an ordinary line in the chat, without a sound or a pop-up |
-| **Large Chat** | Off, with a switch for each saved server | The chat opens over the stage's corner, and the sidebar has its usual width |
+| **Whisper** | Off, unless you have a list or a whisper-back key | Lists stay, their shortcuts are free for something else. Whispers *to* you still play |
+| **Friends and blocked people** | Off | Marks stay, and blocked people stay muted |
+| **Monster** | Off, until your account has a can | No button in the title bar and no caffeine beside names. A card somebody opens is an ordinary chat line, without sound or pop-up |
+| **Large Chat** | Off, with a switch for each saved server | The chat opens over the stage's corner |
 | **LiveYourLife** | On as soon as you are on that server | Its channels and people show as on any other server |
 
-LiveYourLife's row is there while you are on that server or have it saved. Bringing friends over from TeamSpeak switches theirs on. If something else took a whisper shortcut in the meantime, it keeps it, and the list stands there without one.
+- LiveYourLife's row shows only while you are on that server or have it saved.
+- If something else took a whisper shortcut in the meantime, it keeps it and the list has none.
+- Switches you set travel with your account. What is on by itself is worked out on each computer.
 
-**Share what you track** is on: others can open your Monster board and see your caffeine beside your name. The same switch stands under the leaderboard. The row is there while you are signed in, also after you switch Monster off: what your account has can be seen until you say otherwise. If the server doesn't take a change, the switch goes back and the reason stands under it.
+Two more switches are there while you are signed in, both on by default:
 
-**Tell my channel about new cards** is on too: opening a card writes a line in your channel's chat, once an identity is linked to your account. The row is there while you are signed in and Monster is on. The sound another person's card makes follows **Play sounds** and the volume in **Settings → Notifications**.
-
-The switches travel with your account, like most settings. Only what you switched yourself does; what is on by itself is worked out on each computer.
+- **Share what you track**: others can open your Monster board and see your caffeine beside your name. This holds even while Monster is off, until you switch it off here.
+- **Tell my channel about new cards** (while Monster is on): opening a card writes a line in your channel's chat, once an identity is linked to your account.
 
 ### Large chat
 
-For a server where people talk and write but nobody shares a screen. Switch it on for that server under **Large Chat** in **Settings → Extras**; the others stay as they are. The chat then fills the window beside the channels, from the top down. **Ctrl+Shift+C** (**⇧⌘C** on a Mac) puts the cursor in the message box and takes it out again.
+For servers where people write but nobody shares a screen. On a server switched on under **Large Chat**, the chat fills the window beside the channels. Ctrl+Shift+C (⇧⌘C on a Mac) moves the cursor into the message box and out again.
 
-Drag the line between the channels and the chat to make the channels wider or narrower; double-click it for the usual width. The width counts for all servers with the large chat. It stays on this computer, while the switches travel with your account.
+Drag the line between channels and chat to change the width, and double-click it to reset. The width counts for all servers with the large chat and stays on this computer.
 
-If somebody does share their screen there, **Watch** with their name stands beside the search. While you watch, the stream has the window and the chat stands over its corner as on any other server; the large chat comes back when you stop. If you were writing when it gave way, the small chat opens for you to finish, even where you keep it folded.
+If somebody shares their screen, **Watch** with their name stands beside the search. While you watch, the stream has the window and the chat moves to its corner.
 
 ## Friends and blocked people
 
-Switch them on in **Settings → Extras**. On, the menu on a person in the channel tree has **Add Friend** and **Block**:
+An [extra](#extras). When on, a person's menu in the channel tree has **Add Friend** and **Block**.
 
-- A friend's name is green and a blocked person's red, in the channel tree and in the chat. Both stay the same in every theme.
-- Each has a sound of their own for joining and leaving your channel, whether they switched, connected or were moved. Being kicked, banned or losing the connection keeps its own sound, since that says more. TeamSpeak's recordings always say what happened: a friend who is moved in is announced as moved, not as joining. **Settings → Notifications → What makes a sound** has a group for the four while marks are on.
-- Blocking someone also mutes them. The mute stays a setting of its own: **Unmute** in the same menu lets you hear them, and they are still blocked. Unblocking them, or making them a friend, unmutes them. Blocking doesn't hide what they write or stop their pokes.
+- A friend's name is green and a blocked person's red, in the tree and in the chat.
+- Both have their own sounds for joining and leaving your channel. Being kicked, banned or losing the connection keeps its usual sound.
+- Blocking someone also mutes them. **Unmute** lets you hear them while they stay blocked. Unblocking them, or making them a friend, unmutes them.
+- Blocking doesn't hide what they write and doesn't stop their pokes.
 
-A mark goes with the person's identity, so it holds on every server that knows them by it. A TeamSpeak 3 server and a TeamSpeak 6 server know the same person by different ones, so mark them once on each. The page lists everyone you marked, here or not, friends first, with an X to take the mark back, which asks for a second press. Of a long list it shows the first few until you ask for all; searching Settings for a name finds anyone. Turning marks off keeps the list, and the mutes. Marks travel with your account's settings.
+A mark goes by the person's identity and holds on every server that knows them by it. TeamSpeak 3 and TeamSpeak 6 servers know the same person by different identities, so mark them once on each. Marks travel with your account. Turning the extra off keeps the marks and the mutes.
 
-**Import From TeamSpeak…** on that page reads the ones TeamSpeak 3 has on this computer, whether it is running or not, and never changes them. You pick whom to bring over, one by one or all at once, and importing turns marks on. Someone you marked differently here is not picked at first, and the row says both marks. A blocked person you unmuted in TeamSpeak stays unmuted. Custom names, volumes and what else TeamSpeak ignores of someone stay there. TeamSpeak 6 keeps its contacts with your account online, so there is nothing on the computer to read.
+**Import From TeamSpeak…** on the page reads the ones TeamSpeak 3 has on this computer and never changes them. Someone you marked differently here is not preselected. A blocked person you unmuted in TeamSpeak stays unmuted. Custom names and volumes aren't imported. TeamSpeak 6 keeps its contacts online, so there is nothing to read.
 
-TeamSpeak's sound pack has recordings for friends and blocked people only in TeamSpeak 3. With both installed, Flexspeak takes these from TeamSpeak 3 and the rest from TeamSpeak 6; it is the same voice. With TeamSpeak 6 alone, Flexspeak's own sounds play for them.
+Only TeamSpeak 3 has recordings for these sounds. With TeamSpeak 6 alone, Flexspeak's own sounds play.
 
 ## Several servers at once
 
-Connect to as many servers as you like. The server's name in the title bar is also the list of servers: press it for your saved servers, each with its icon and one press from connected, and **Add Server…**. At its end are **Edit Server…** and **Disconnect** for the server on screen. **Show Every Channel's People** in the same list narrows the channel tree to your own channel. Each server keeps its own choice, and a button beside the name says so while it's narrowed. The new one comes to the front once it has connected, unless you've picked a server in the meantime or are in full screen. With one server connected that is all there is, and nothing sits on the window's left edge. Once a second one is connected, a rail runs down the far left of the window with a tile for each, and the name's list also holds the servers you are on, to switch between. If the second one drops out by itself, the rail stays until you leave, so what you are watching doesn't jump.
+The server's name in the title bar opens the list of servers, with **Add Server…**, **Edit Server…**, **Disconnect** and, for the server on screen, **Show Every Channel's People**. Unticked, that narrows the tree to your own channel; each server keeps its own choice. A new server comes to the front once connected, unless you picked another meanwhile or are in full screen.
 
-**Your microphone goes to every server you are unmuted on**, at the same time, whichever is on screen, and you **hear every server you haven't deafened**. The mark under each tile says how that server has you: an open microphone means people there hear you (green while your voice goes out), a struck one that you are muted, struck headphones that you are deafened, and a microphone with a lock that you are unmuted but the channel you are in there doesn't let you talk. Press the mark to change just that server, without switching to it. For the server on screen, the big mute button and your own row in the channels show the lock as well.
+**Your microphone goes to every server you are unmuted on, whichever is on screen, and you hear every server you haven't deafened.**
 
-The **big mute and deafen buttons, the global shortcuts and the tray menu are about the server on screen alone**, the one Flexspeak shows when you bring it forward. Whoever hears you on another server goes on hearing you, and you go on hearing them; the notification-area icon keeps its ring as long as any server hears you. While you are connecting to the server on screen for the first time, they do nothing. While a lost connection to it comes back they work as ever, and the server hears of the change once it is back. **Talk Only Here** in a tile's right-click menu mutes you on all the others.
+**The mute and deafen buttons, the global shortcuts and the tray menu change only the server on screen.** People on other servers go on hearing you.
 
-Each tile has its server's icon. Click one to show that server, or press **Ctrl+1** to **Ctrl+8** (⌘ on a Mac) for its place in the rail. The sidebar, channel tree, stage and connection reading then show it; its tile stands on a tinted plate. A green ring around another tile means someone is talking there, a number that messages are waiting for you, a hand that someone poked you, a small screen that you are live there, and an amber dot that it is still connecting or coming back. The tooltip says all of that in words. A tile's right-click menu mutes, deafens, stops your share on or disconnects that one server, and opens its settings. For one that is down it has **Try Now**, and **Stop Connecting** instead of Disconnect while you have never got through to it. The **+** at the bottom lists the saved servers you aren't on, to connect another.
+With two or more servers connected, a rail on the left has a tile for each. Click it, or press Ctrl+1 to Ctrl+8 (⌘ on a Mac), to show that server.
 
-The streams you watch belong to the server on screen: they stop when you switch away and come back by themselves when you return, if they are still live. One whose streamer let you in by hand doesn't, since they would be asked again each time. Your own share keeps running.
+| On a tile | Meaning |
+| --- | --- |
+| Open microphone | People there hear you; green while your voice goes out |
+| Struck microphone | You are muted there |
+| Microphone with a lock | You are unmuted, but the channel doesn't let you talk |
+| Struck headphones | You are deafened there |
+| Green ring | Someone is talking there |
+| Number | Messages wait for you |
+| Hand | Someone poked you |
+| Small screen | You are live there |
+| Amber dot | Connecting or coming back |
 
-The microphone, playback device, echo cancellation and audio buffers are shared: they open with the first connection and close with the last, and a device that goes [disconnects nobody](error-handling.md#missing-devices). Disconnect ends the server on screen and brings the one you looked at last to the front, or returns to the saved-server home when it was the last.
-
-A poke on a server you aren't looking at waits there: its tile has a hand, and the poke's dialog opens once you switch. Every poke shows a system notification, also while Flexspeak is in front, and names the server; while Flexspeak is in the background the taskbar button flashes until you come back. While Flexspeak is in the background, a server that throws you off, asks for a password or can't be reached says so in a system notification as well, which goes again once you are back there or have looked. An error from another server names that server in its dialog instead of looking like the one on screen failing. A server you deafened makes no sounds for people coming and going or streams starting while it is off screen.
-
-Audio devices, microphone processing and transmission can change while servers are connected or the local microphone test runs: the new choice opens while the devices in use play on, and a new threshold or release delay applies without opening any. The local microphone test runs only when no server is connected, and connecting ends it first. An update's restart reconnects every server, muted, deafened and away as each was, and returns to the one on screen.
+- Press the microphone or headphones under a tile to change just that server, without switching to it.
+- A tile's right-click menu also has **Find Me** (scrolls to your row in the tree), **Talk Only Here** (mutes you on all the others), **Stop Sharing** and **Disconnect**. A server that is down has **Try Now**. With one server there is no rail; right-click its name in the title bar.
+- The streams you watch stop when you switch away and come back when you return, if they are still live. A stream whose streamer let you in by hand doesn't come back. Your own share keeps running.
+- All servers share the microphone, playback device and echo cancellation. A device that goes [disconnects nobody](error-handling.md#missing-devices).
+- A poke on another server waits until you switch to it. A server you deafened makes no sounds for people or streams while it is off screen.
+- Devices, processing and transmission can be changed while connected, without a gap.
+- The microphone test runs only without a server; connecting ends it.
+- An update's restart reconnects every server, muted, deafened and away as before.
 
 ## Global shortcuts
 
-Default global shortcuts:
+They work while any app is in front, on every page, for the [server on screen](#several-servers-at-once), and only while connected. Set them in **Settings → Shortcuts**.
 
-- `Ctrl+Shift+M`: toggle microphone mute.
-- `Ctrl+Shift+D`: toggle deafen. Deafening stops playback and microphone transmission; undeafening restores the existing microphone-mute choice.
+| Action | Default |
+| --- | --- |
+| **Mute microphone** | `Ctrl+Shift+M` |
+| **Deafen** (stops playback and your microphone; undeafening restores the mute state from before) | `Ctrl+Shift+D` |
+| **Push-to-talk key**, see [voice transmission](#voice-transmission) | `Ctrl+Shift+Space` |
 
-Both work on every page, for the server on screen (see [several servers](#several-servers-at-once)). They act only during a connected voice session, not during connection setup, shutdown or the local microphone test. Push to talk listens in its own way on Windows (see [voice transmission](#voice-transmission)). Holding a key does not repeatedly toggle it: macOS/X11 events are filtered by press/release state; Windows registration uses `MOD_NOREPEAT`.
+**Change** records a new shortcut and saves it at once. Escape cancels, Backspace clears it.
 
-Lucide icons accompany the CPU, memory, server, channel, microphone, playback and volume labels. The microphone icon and the bar under it reflect the effective transmission state on the server on screen, including deafen and server restrictions; the crossed-out headphones indicate deafen. The microphone button's tooltip says why it is off (muted, deafened or blocked by the server) and names the push-to-talk or voice activation mode and key; the mute and deafen tooltips end with their global keys.
+- Each action needs a different shortcut, or none.
+- A single key works, but no other app gets that key while Flexspeak runs. Function keys avoid the problem.
+- On Windows a shortcut can also be the middle or a side mouse button, with or without modifiers. Those are only listened to, so other apps get them as well.
+- A key that another app holds says **In use by another app**, and Flexspeak takes it once it is free. A failed change keeps the previous shortcut.
+- In the settings file, shortcuts look like `Ctrl+Alt+D`, `F8` or `CmdOrCtrl+Shift+M` (Command on macOS, Control elsewhere).
 
-## Whispering
+A shortcut needs exactly its own modifiers. **Also while holding Shift, Ctrl or Alt** (off by default) lets all of them work while one of those is held for something else, such as Shift to run in a game:
 
-A whisper goes to chosen people, channels or a group, wherever they are, instead of your channel. While you whisper, **nobody else hears you, on any server**. Your microphone opens for it by itself, also in push to talk, and in a channel that doesn't let you talk; muted or deafened, you stay unheard. Whispering is an [extra](#extras), switched on in **Settings → Extras**.
+- Each extra combination is then taken from other apps too. One that another app holds is skipped without a message.
+- A combination that is set for something keeps its own action. If two shortcuts match, the one that names more of the combination wins.
+- The Windows key (⌘) never counts, and `Alt+F4` still closes windows.
+- On Windows, Shift with a number pad digit does nothing, because Windows reports it as another key.
 
-Whisper in any of these ways:
+### Platforms
 
-- **Hold a list's shortcut**, or press it once to start and again to stop, as the list is set.
-- **Right-click a person or a channel → Whisper → Whisper Now**. With several people selected it goes to all of them. **Stop** in the bar over your voice buttons ends it. This needs no global shortcut, so it works on Wayland too; lists need one.
-- **Whisper back**, a held key in **Settings → Whisper**, answers whoever whispered to you last. It stays with that person until you let go, even if someone else whispers meanwhile.
-
-A bar over your voice buttons says who hears you, and an ear marks them in the channel tree. If nobody does (they aren't connected, you are muted, or you aren't on the list's server), the bar turns yellow and says why, and what you say goes **nowhere**: a whisper never falls back to your channel. Nor does it when its list changes meanwhile: it goes on to whoever is on the list now, and to nobody once the list is deleted, until you press **Stop**. It ends with your last connection. When you let go, what you said last still goes to the people you whispered to, including the push-to-talk release delay, and your channel hears you again after that. Whoever whispers to you has a speech bubble in the tree.
-
-The quickest way to a list is that same menu. **New List…** under **Whisper** opens a new one with them on it, already waiting for its shortcut: press the key, then Enter. The menu also ticks them onto the lists you have, or takes them off, and stays open for the next one.
-
-**Settings → Whisper** holds the lists, each with its shortcut on its row, which is set there and saved at once. The pencil, or **New List…**, opens the list:
-
-- **Who hears you** is all it needs. Everyone on the server and its channels stand in one list to tick; from 13 on there is a search, where Enter takes the only match. A ticked channel can take its subchannels along. **A Group** has the server's groups instead (a server group, a channel group, channel commanders or everyone), and how far around your channel the whisper reaches.
-- **Name** can stay empty: the list then goes by who is on it, such as `Mara and Theo`, and is called something else as that changes. A name you type stays.
-- **Server** is only asked while you are on several, or if the list is for one already. A new list is for the server you picked its channels on, and one with nothing but people is for any.
-
-People are remembered by their identity and channels by their names, so a list keeps working after someone reconnects, and on any server with the same channels unless it is for one. One for any server goes where somebody on it is, and to the server on screen first. A server or channel group is a number that means another group on every server, so a list for one always belongs to a server. When you give a saved server another address, its lists follow, except one for a group, whose number may mean another there. The list offers what its server has while you are connected there, whichever server is on screen; for one for any server, that is the one on screen. A whisper names at most 64 people and channels, as TeamSpeak 3 servers are said to drop one with more; past that, the last ones are left out and the list says so.
-
-**Import From TeamSpeak…** offers the lists in the settings of TeamSpeak 3 and 6 on this computer, or a `.whisperlist` file TeamSpeak 3 exported, which can also be dropped on the page. TeamSpeak isn't changed. A list stays with the server it was for, also one that isn't saved here: until you are connected there, it whispers to nobody and says so. A shortcut that is taken here or can't be carried over, such as one on a mouse button, is left out, and the dialog says so beforehand. Afterwards the page says how many lists came over; if TeamSpeak's settings can't be read, the dialog says that.
-
-Whispers to you are heard whether whispering is switched on or not, so what happens to them is under **Advanced** in **Settings → Audio**: **Accept whispers** off drops them with no sound, and **Quieter channel while someone whispers** plays everyone else at half volume meanwhile. Whisper settings stay on this computer, like the shortcuts.
-
-## Change and save controls
-
-Open **Settings** using the gear icon at the top right, or **⌘,** (**Ctrl+,** on Windows and Linux). It opens as a window over the app: categories on the left (**Profile**, **Servers**, **Audio**, **Shortcuts**, **Notifications**, **Chat**, **Streaming**, **Appearance**, **Extras**, with **Whisper** and **Friends** after it while they are on, **Permissions** and **General**) and the chosen category's settings on the right. **Permissions** is there where the system has any to give besides the microphone's, which shows in **Audio** while it is refused. **General** holds how Flexspeak starts and closes, the tray icon, updates, setup, the bug report and the Error Log; under **Advanced** it has debug logging, the log files and the settings file, whose **Open Folder** shows where it is. A file that can't be read stands at the top of the page instead. **Search** at the top of the sidebar (or press **/**) lists what it finds in the categories' place, such as for `mic`, `deafen`, `bitrate` or `ember`: each result names a setting and the category it is in, with the closest names first, and TeamSpeak's words for things find them too. The words can be spread over a setting and its category, so `audio output` finds Headphones or speakers. **↑** and **↓** move through the results, and **Enter** or a click opens the result's category at that setting, which stays marked for a moment; the category on the right doesn't change until then. **Escape** clears a search first, then closes the window; **×** or a click outside the panel also closes it, and the gear reopens it on the category last used. Every setting saves as it changes; there is no Save button. The file is written in the background, so a slow disk never holds up the window, and quitting waits up to five seconds for it. Sliders write the file when Settings closes or the app quits. Settings is unavailable during setup. **Statistics** opens from the connection reading beside it. A hostname, IP address, or address with a port can be used. Examples of shortcut text include `Ctrl+Shift+M`, `Ctrl+Alt+D`, `F8`, and `CmdOrCtrl+Shift+M`. The latter uses Command on macOS and Control on other platforms.
-
-The actions must use different shortcuts, and any of them can be left unset. Invalid syntax is rejected. New keys are registered before old keys are released; an ordinary registration conflict preserves the previous working keys and leaves the file unchanged. A key another app holds says **In use by another app** on its row, and Flexspeak takes it once it's free. When global shortcuts can't work at all, the page says why under the rows.
-
-Each shortcut has a **Change** button: press it, then press the new key combination, and it is recorded and saved at once. On Windows a shortcut means the key your keyboard layout has it on, and is shown as what that key types: `#`, `Ctrl+Ö` or `^` on a German keyboard (see [below](#keys-and-keyboard-layouts)). A single key works as a shortcut, but a global shortcut takes that key from every other app while Flexspeak runs, so a plain letter can no longer be typed elsewhere; function keys avoid this. On Windows the push-to-talk key is the exception: it is only listened to, so other apps get it as well, and it can be Shift, Ctrl or Alt by itself, the left or the right one, recorded as you let go of it. Every shortcut can be a mouse button there (the middle one or either of the two at the side), with or without modifiers, which is only listened to as well. Escape cancels, and Backspace clears the shortcut. The existing shortcuts are released while recording, so they can be pressed and reassigned. Going to another window ends a recording, and they work again.
-
-A shortcut needs exactly its own modifiers, so with `#` for mute, `Shift+#` does nothing. **Also while holding Shift, Ctrl or Alt** under the shortcuts changes that for all of them, the whisper keys included: they also work while any of those three is held for something else, such as Shift to run in a game. It is off by default, because each of these combinations is then taken from other apps like the shortcut itself. A combination that is set for something keeps its own action, and one that could be two shortcuts' is the one's that names more of it (with `M` and `Ctrl+M` set, `Ctrl+Shift+M` counts as `Ctrl+M`). The Windows key (⌘ on a Mac) is never among them, and `Alt+F4` goes on closing windows. If another app holds one of the extra combinations, the rest work and nothing is reported. While a key is held, adding or letting go of a modifier isn't another press. On Windows, Shift with a digit of the number pad still does nothing: with Num Lock on, Windows reports those as Insert, the arrows and so on, without the Shift, and taking them would take the real ones as well.
-
-Global shortcuts use the native event loop on macOS and Windows, and X11 on Linux. Native Wayland is not supported by the selected hotkey library and is reported as unavailable; settings can still be saved there. The app's event bridge is driven by key presses, with no periodic hotkey polling.
-
-A Windows game can turn off every other program's hotkeys while it is in front (`RIDEV_NOHOTKEYS`, or taking the keyboard for itself in DirectInput). Flexspeak therefore also hears the mute, deafen and whisper keys through the raw input thread that push-to-talk uses. A shortcut on a mouse button is only ever heard there, as Windows has no hotkeys for those. It works out by itself: Windows doesn't send a press that sets off a hotkey as raw input, so one press never counts twice. In such a game the key isn't taken, so the game gets it as well. The modifier rules are the same as for the hotkey. If the game also runs as administrator, neither way works, unless Flexspeak runs as administrator too.
+- macOS and Windows use the native hotkeys, Linux uses X11. Native Wayland isn't supported and is reported as unavailable.
+- Some Windows games turn off other programs' hotkeys (`RIDEV_NOHOTKEYS` or exclusive DirectInput). Mute, deafen and whisper keys still work there, because Flexspeak also hears them through raw input. The game then gets the key too.
+- If the game runs as administrator, the shortcuts work only if Flexspeak does too.
 
 ### Keys and keyboard layouts
 
-The settings file names keys as a US keyboard does (`Slash`, `Backslash`, `Z`). On Windows each name stands for a virtual key code, which is what hotkeys are registered with, and the keyboard layout decides which key has it: on a German one `Slash` is `#`, `Backslash` is `^`, and Y and Z are where they are printed. `keyboard.rs` translates both ways. Recording asks Windows for the code of the key that was pressed, and the app shows a saved name as what its key types. If you switch to another layout, a shortcut stays with its code, as Windows' own shortcuts do, and is shown as what that types there.
+The settings file names keys as a US keyboard does (`Slash`, `Backslash`, `Z`).
 
-Builds up to 170 named a key by where it sits on a US keyboard, so on a German one `#` was recorded as `Backslash` and `^` set it off. Such a shortcut still works with the key that set it off before, and now says which one that is; press **Change** to choose the one you meant.
+- **Windows**: a name stands for a virtual key code, and your layout decides which key has it. On a German layout, `Slash` is `#` and `Backslash` is `^`. The app shows what the key types. After a layout change, a shortcut stays with its code. `keyboard.rs` translates both ways, also for shortcuts imported from TeamSpeak.
+- **macOS**: a name is a position, shown by its US name.
+- **X11**: a name is the character a key types, which recording doesn't take into account yet.
 
-AltGr counts as Ctrl and Alt, as it does to Windows, so `AltGr+E` is recorded as `Ctrl+Alt+E` and can no longer type `€`. A few layouts have a key without a name here, such as `!` on a French one; pressing it says that it can't be a shortcut. Shortcuts imported from TeamSpeak, which remembers where a key sits, are translated the same way. On macOS a hotkey is a position, and shortcuts are shown by their US names. X11 goes by the character a key types, which recording doesn't take into account yet.
+AltGr counts as Ctrl and Alt: `AltGr+E` is recorded as `Ctrl+Alt+E` and can then no longer type `€`. A few keys have no name here, such as `!` on a French layout, and can't be a shortcut.
+
+## Whispering
+
+A whisper goes to chosen people, channels or a group instead of your channel. While you whisper, **nobody else hears you, on any server**. Your microphone opens for it, also with Push to Talk and in a channel that doesn't let you talk. Muted or deafened, you stay unheard. Whispering is an [extra](#extras).
+
+Three ways to whisper:
+
+- **A list's shortcut**, held, or pressed to start and again to stop, as the list is set.
+- **Whisper → Whisper Now** in the menu of a person, a channel or several selected people. **Stop** in the bar over the voice buttons ends it. This needs no global shortcut, so it also works on Wayland.
+- **Whisper back**, a held key in **Settings → Whisper**, answers whoever whispered to you last, and stays with them until you let go.
+
+The bar over the voice buttons says who hears you. If nobody does, it turns yellow and says why, and what you say goes **nowhere**: a whisper never falls back to your channel, also when its list changes or is deleted meanwhile. After you let go, the end of your sentence, including the push-to-talk release delay, still goes to the people you whispered to.
+
+### Whisper lists
+
+**New List…** under **Whisper** in a person's or channel's menu starts a list with them on it. The same menu adds them to lists you have. **Settings → Whisper** holds all lists.
+
+- **Who hears you**: people and channels, each channel optionally with its subchannels. **A Group** has a server group, a channel group, channel commanders or everyone, and how far around your channel the whisper reaches.
+- **Name**: if empty, the list goes by who is on it.
+- **Server**: a list with only people is for any server. One with channels is for the server you picked them on. A list for a group always belongs to one server, since group numbers differ between servers.
+
+People are remembered by identity and channels by name. A list for any server goes where somebody on it is, and to the server on screen first. If you change a saved server's address, its lists follow, except those for a group.
+
+A whisper names at most **64** people and channels, because TeamSpeak 3 servers may drop larger ones. The last ones are left out, and the list says so.
+
+**Import From TeamSpeak…** offers the lists of TeamSpeak 3 and 6 on this computer, or an exported `.whisperlist` file, which can also be dropped on the page. TeamSpeak isn't changed. A shortcut that is taken here or can't be carried over is left out, and the dialog says so beforehand.
+
+### Whispers to you
+
+They are heard whether the extra is on or not. Under **Advanced** in **Settings → Audio**:
+
+- **Accept whispers**: off drops them with no sound.
+- **Quieter channel while someone whispers** plays everyone else at half volume meanwhile.
+
+Whisper settings stay on this computer.
+
+## The Settings window
+
+Open it with the gear or Ctrl+, (⌘, on a Mac). It isn't available during setup.
+
+- **Search** (or press `/`) finds settings on all pages, also by TeamSpeak's words for them. ↑ and ↓ move through the results, Enter opens one.
+- Escape clears the search, then closes the window.
+- Every setting saves as it changes; sliders save when Settings closes or the app quits. Quitting waits up to five seconds for the file.
+- **General** has starting and closing, updates, setup, the bug report and the Error Log. Its **Advanced** part has **Debug logging**, and **Log files** and **Settings file** with **Open Folder**.
 
 ## Microphone activity
 
-In **Settings → Audio**, the **Input level** bar below the microphone shows the captured microphone level during a microphone test or while unmuted and allowed to speak in a call. It remains empty while disconnected, muted, deafened, blocked by the server, or stopping. **Test** beside it checks the microphone without connecting; **Stop Test** ends it.
+**Input level** in **Settings → Audio** shows the level during a test, or while you are unmuted and allowed to speak in a call. **Test** checks the microphone without connecting.
 
-**When you connect**, on the same page, decides how your microphone starts. **Start Muted**, the default, mutes it on every server you connect to. **As I Left It** goes back to how the microphone and the sound were when you were last on that server, noted by its address on this computer; a server you haven't been on since choosing it starts muted. Whenever a connection comes up with the microphone open, a notice says so for eight seconds, with **Mute** on it, unless **Tell me when my microphone is on** in **Settings → Notifications** is off, and a system notification does while the window is minimized or hidden. It names the server that came up, on screen or not, and those that come up together share one notice. It also comes when settings synced from another computer turn push to talk off and that opens the microphone. A dropped connection that comes back, and a restart for an update, keep what you had either way.
-- **Tell me when my microphone is on** (on by default) is that notice and its system notification. **Don't Show Again** on the notice turns it off too. The microphone itself starts as chosen above either way.
-**Tell me when I talk while muted**, in **Settings → Notifications** (on by default, Mac and Windows), shows a notice with **Unmute** once you have talked for about a second with the microphone muted, at most once a minute. While the window is out of sight (on Windows also behind a full-screen game) a sound can say it instead: **Talking while muted**, under **What makes a sound** and **Controls**. That one is off until you switch it on, and it plays with the notice off too. Either listens for speech, not noise. It stays away for ten seconds after you mute yourself, while you hear others or a stream, since that may be what the microphone picks up, and in push-to-talk unless the key is held. What the microphone hears for this is looked at on this computer and thrown away at once.
+**When you connect** decides how the microphone starts:
+
+- **Start Muted** (default) mutes it on every server you connect to.
+- **As I Left It** restores microphone and sound as they were when you were last on that server. A server you haven't been on since choosing this starts muted.
+
+A dropped connection that comes back, and a restart for an update, keep what you had either way.
+
+Two notices in **Settings → Notifications**, both on by default:
+
+- **Tell me when my microphone is on**: when a connection comes up with the microphone open, a notice with **Mute** shows for eight seconds, or a system notification if the window is minimized or hidden. It also shows when settings synced from another computer open the microphone.
+- **Tell me when I talk while muted** (macOS and Windows): shows **Unmute** after about a second of talking, at most once a minute. It pauses for ten seconds after you mute yourself, while you hear others or a stream, and with Push to Talk unless the key is held.
+
+While the window is out of sight, on Windows also behind a full-screen game, the sound **Talking while muted** can say it instead, also with the notice off. It is off by default. What the microphone hears for this is looked at on this computer and discarded at once.
 
 ## Playback volume
 
-**Settings → Audio → Volume** controls this app from 0–100%, starting at 100%. It works before connecting, during a session, and during the microphone test. It applies output gain immediately through an atomic value read by the playback callback, with a short ramp to avoid abrupt changes. No allocation or lock is added to the audio callback.
-
-0% silences playback while continuing to drain queued samples. It does not mute the microphone or change system volume. The volume is saved when Settings closes or the app quits.
+**Settings → Audio → Volume** sets this app's volume from 0 to 100% (default 100%). It doesn't change the system volume, and 0% doesn't mute your microphone.
 
 ## Channels and clients
 
-While connected, the foot of the sidebar has icon-only Mute, Deafen and Disconnect controls. Hover to see their actions. Headphones with a small cross mean that nothing to play through is connected, and a microphone with one that there is no microphone. Channel headings use speaker icons, clear spacing and a border on hover; clicking the heading (or pressing Return on it) joins the channel; right-clicking it offers Join, Collapse or Expand and About Channel, and its separate arrow expands/collapses the hierarchy. Top-level channels named as TeamSpeak spacers (`[cspacer]`, `[lspacer]`, `[rspacer]`, `[*spacer]`, `[spacer]`, with an optional counter) draw as centred, left, right or repeated section labels that cannot be joined or dropped onto; people the server puts in one, as in a lobby everyone arrives in, are listed under its label. A server with 40 or more channels is drawn more quietly: its lines and empty spacers become space, its labels stand at the left without what was drawn around them, and a channel nobody is in is one low grey row. Three or more such channels in a row that differ only in a number (Support 1 to Support 10) share one: their name, and under it a number for each, after those of them with people in them. A row or a number joins its channel on a click and has its menu on a right-click. Click a label to leave out the channels under it with nobody to see in them, and again to show them; the label then says how many there are, and Flexspeak remembers it per server. A section starts closed only if you can't join any of those. Channels you see people in, your own and those above the first label always show. **Show Empty Channels**, in the list the server's name opens, does it for all labels at once. The current channel stays highlighted. User avatars and separate Join/Joined buttons are omitted, and only a folded channel has a number: how many people are in it and in the channels below it. Client rows show a health dot before the name and microphone/sound icons only while muted or deafened (including unavailable audio hardware). Someone who is away has a grey name and a moon; what they left as a message is in the row's tooltip and in their Stats. The app subscribes to channel updates once per connection. A channel whose members are not visible is explicitly marked rather than reported as empty.
+Click a channel to join it. Right-click it for **Join**, **Collapse** or **Expand**, **Join on Connect**, **Move Everyone Here** and **About Channel**, which has its topic, limit, password and description.
 
-Channel names can be joined when the server allows access or access is not known in advance; the server accepts or rejects the request. Explicit denials and unsupported voice codecs disable joining, and the channel's menu says which it is. If you end up in a channel with one of TeamSpeak's old codecs all the same, because it is the server's default or somebody moves you there, you stay connected: a notice says that you can't talk or hear anyone there, and the microphone button shows that the channel doesn't let you talk. Password-protected channels prompt only after you join the channel; passwords remain in memory and are cleared after submission or cancellation. Missing/incorrect passwords reopen the prompt with an error. Press Escape or Cancel to dismiss it. The server always makes the final decision, including passwords, channel capacity and permission changes. A channel that turned you away as full is greyed until somebody leaves it, or its limit or your groups change.
+- A health dot stands before each name, and microphone or sound icons only while someone is muted or deafened. Someone away has a grey name and a moon. The tooltip has their groups and away message.
+- Headphones or a microphone with a small cross mean that the device is missing.
+- Only a folded channel has a number: the people in it and below it.
+- A channel whose members the server doesn't show is marked as such, not shown as empty.
+- The server decides about joining. A channel that turned you away as full stays grey until somebody leaves, or its limit or your groups change. Channel passwords are kept in memory only.
+- Flexspeak doesn't support TeamSpeak's old voice codecs, so you can't join such a channel. If you end up in one, you stay connected, but can neither talk nor hear anyone there.
 
-A channel's tooltip has its topic and, where the channel has a limit, how many of how many people are in it. **About Channel** in its menu shows these too, whether the channel needs a password, and its description, which the server is asked for as the page opens. The description is shown as text, without its pictures, and its web addresses are links.
+### Spacers and large servers
 
-**Away…** in the menu on your own row tells the people on that server that you are away, with a message if you like, and **I'm Back** in the same place ends it. It lasts through a dropped connection and an update's restart, until you disconnect. Your microphone and what you hear stay as they are. **Change Nickname…** beside it opens the field for what you are called there, with the old name selected.
+Channels named as TeamSpeak spacers (`[cspacer]`, `[lspacer]`, `[rspacer]`, `[*spacer]`, `[spacer]`, with an optional counter) show as section labels that can't be joined.
 
-For another name only for now, double-click your own row (or press Return on it) and type it there. Return or a click elsewhere takes it, Escape leaves the old one. It is asked of that one server and saved nowhere: it lasts through a dropped connection, and once you disconnect, or an update restarts the app, you are back under your saved name. Leaving the field empty brings that back at once, and so does changing the saved name there.
+A server with **40 or more channels** is drawn more quietly:
 
-On LiveYourLife (ts.lyl.gg) Flexspeak knows the server's own order, unless you switch that off in **Settings → Extras**. All its channels show, each in its place, and there is nothing to open or close. A channel with people in it stands out as a block with them, and an empty one is a low grey row. The heading of the section you are looking at stays at the top while you scroll through it. Names lose their emoji and what their heading says already, and what only describes a room, such as its floor, a date or that nobody should disturb, stands beside the name in grey or, where that has no room, in the tooltip, which has the full name. Rooms that differ in a number share one line of numbers: those with people in them stand out there, and their people follow under it. Someone who comes or goes adds or takes away one row. What you point at stays under the pointer meanwhile, or else your own channel does where you see yourself in it, or else what you have scrolled to. **Collapse** in a channel's menu puts its people and the channels in it away until you expand it again. People carry the server's own icons for who they are: team role, what they look after, rank with the police or the THW, taxi, streamer, VIP and bot, the highest of each and at most three on the row. Within a channel the highest rank is on top, you at your own: by talk power, as TeamSpeak lists people, then by the server's order of its roles, then by name. Their tooltip has all of them in words. Medals, rankings, ages, bans and joke roles are left out. An icon is fetched from the server the first time someone with that role is seen, and kept in `role-icons` beside the settings file.
+- Lines and empty spacers become space, and an empty channel is one low grey row.
+- Three or more empty channels in a row that differ only in a number share one row, with a number for each.
+- Click a label to hide the empty channels under it; the label says how many. A section starts closed only if you can't join any of them. **Show Empty Channels** in the server name's list shows them all.
+
+### Yourself
+
+Your own row's menu has:
+
+- **Away…** with an optional message, ended by **I'm Back**. It lasts until you disconnect. Your microphone and sound stay as they are.
+- **Change Nickname…** and **Change Identity…**.
+
+For a name that is only for now, double-click your own row, or press Return on it. It is saved nowhere and lasts until you disconnect or an update restarts the app. An empty field brings the saved name back.
+
+### Other people
+
+Right-click someone, or a selection:
+
+- **Mute** and **Volume…** (0 to 200%) change only what you hear. They are remembered by identity, across servers.
+- **Message**, **Poke…**, **Stats**.
+- **Move to Your Channel** and **Move to Channel**.
+- **Manage** has **Groups…**, **Kick From Channel…**, **Kick From Server…** and **Ban…**. Kick and ban show only where the server allows them for everyone selected, and ask for a reason and confirmation.
+
+Select as in a file list: click, Ctrl-click (⌘), Shift-click for a range, Space on the keyboard, Escape to clear. A range skips people who are folded away.
+
+**Move Everyone Here** in a channel's menu takes everybody in your channel there, yourself included. People you can't move stay behind and are named in the menu.
+
+**Groups…** applies each change at once:
+
+- **Server Groups** can be ticked in any number. **Some** means that only some of the selected people have the group.
+- **Channel Group** is a single choice, for the channel they are in.
+- The server's default group is greyed out, since nobody can be added to or removed from it.
+
+### LiveYourLife
+
+An [extra](#extras) for the community server `ts.lyl.gg`. While it is on:
+
+- All channels show in the server's order, with nothing to open or close. Rooms that differ in a number share one line.
+- Names lose their emoji and what their heading already says. The tooltip has the full name.
+- People carry up to three of the server's role icons. Within a channel they are sorted by talk power, then by role, then by name.
+- Only roles that say who someone is are shown.
+- Icons are fetched from the server when first needed and kept in `role-icons` beside the settings file.
 
 ## Text chat
 
-The chat opens over the stage's bottom right corner while you are connected (or fills the window, on a server with the [large chat](#large-chat)). It lies over the stream rather than beside it, so opening it never moves or resizes the picture; drag its top edge to make it taller or shorter, and double-click that edge for the usual height. It carries the three places TeamSpeak sends text to: your channel, the whole server, and one person. **Settings → Chat** picks its layout, and the choice is saved at once:
+The chat opens over the stage's bottom right corner and never resizes a stream. On a server with the [large chat](#large-chat) it fills the window. Ctrl+Shift+C (⇧⌘C on a Mac) or the chat button opens and folds it, and Escape in the message box folds it too. Drag its top edge to change the height, and double-click it to reset.
 
-- **Tabs** shows one conversation at a time: a tab for the channel, one for the server, and one per person you message. A channel you leave keeps a fainter tab for as long as it has something to read; you can't write there, but its tab can be closed and the message box offers **Join**. Going back makes it the channel tab again, with what was said before. An **All** tab at the far left shows every conversation together, tagged as One Feed tags them, with the message box choosing where it sends; pressing a line's tag opens that conversation. **Conversations in the bar**, under **Advanced** in **Settings → Chat**, chooses how many tabs fit: **Side by Side** scrolls the bar sideways, and **Grouped** shows one tab each for channels, the server and people, listing a group's conversations when you point at it or press it. A conversation with someone, or of a channel you left, closes with the **×** on its open tab or, while you point at it, on its row in a list; a middle click on its tab or row closes it too, as does Delete while it has the keyboard.
-- **One Feed** shows every line in one stream, tagged `#Channel`, `Server` or `to you` / `to Name`, with private lines on a tint. Chips narrow it to one kind. With **Grouped** chosen in Settings, the **Channels** and **People** chips also list each channel (the ones you left included) and each person: picking one narrows the feed to it alone, the chip then carries its name, and pressing the chip, or the list's first row, widens to its kind again. Narrowed to a person, the message box writes to them and is ready to type in; narrowed to private messages as a whole it writes to whoever the newest one is with, and back on **All** or **Channels** to the channel again. If you had already started a message, it stays with whoever it was for: the message box names them, and once you send it the feed widens to everything if it wouldn't show your line. A chip counts what is unread beyond what the feed shows. Pointing at or pressing the channel's **#** at the start of the message box lists where it can send; what you have written goes along. Pressing a heading points the box there too, and Escape returns it to the channel; what you had written then waits for whoever it was for.
+It has three places: your channel, the whole server, and single people.
 
-The empty message box names who gets the message: the channel, the server or the person. In One Feed, writing to anyone but the channel shows them on a **To** line above the field for as long as it does. Double-click someone in the channel tree, or right-click them and choose **Message**, to write to them; Return does the same for whoever has the keyboard focus in the tree. In Tabs each conversation keeps what you were writing to it: switching tabs puts the text aside, a pencil marks the tab, and it comes back when you return; One Feed has one box, which takes your text along only when you pick who gets it from its list, and brings back what was put aside for whoever you point it at. If you change channels, or are moved, with a message to the channel half written, the **To** line names the channel it goes to now. When a server throws you off, what was in its message box comes back once you are on it again; attached files don't. Up in an empty box brings back your last message in that conversation. A channel or server line that names you (your whole name, or its first word of three letters or more, in any case, skipping a clan tag in brackets and small words such as "The" or "Der") sits on an accent tint with your name in the accent. Unread lines stay with the channel they were said in: leave it and its tab keeps the count. While Flexspeak isn't the window in front (another app is, or it is minimized or hidden in the tray), new messages wait as unread; a private one, or a line that names you, also flashes the taskbar button, while other channel and server messages only wait. The **Private message or mention you don't see** sound plays for those two whenever their conversation isn't on screen, also while Flexspeak is in front. Coming back, a line marked **New** shows where the unread ones start. Minimized or hidden in the tray, a system notification also says who wrote to you or mentioned you, never what they wrote: one for each conversation until you come back. A notification leaves Windows' notification centre once what it is about is dealt with: the message read, the poke closed, the request answered. **Settings → Notifications → Notify me in the background** switches these off. The tray icon has a dot, and its tooltip the number of messages, until the window is in front again. On Windows a click on a notification opens what it is about, a poke or a request to watch included; if none come at all, look at Flexspeak's own switch under Windows' **Settings → System → Notifications**. A private conversation is filed under the person's identity, so it survives them reconnecting, and goes by the name they have now; the message box locks while they are off the server. Someone the channel tree doesn't show, such as a server query bot (or one **Hide system clients** hides), can be written back to once they have written to you or poked you. Clicking a name on a line, or **Message** on its menu, writes to whoever wrote that line, not to someone who took the name since. Once they have left, it opens what you wrote each other, if there is anything. Web addresses are links, and TeamSpeak's links to a person or a channel read as their names. A TeamSpeak server keeps no history, so Flexspeak keeps its own: messages and pokes are saved in `chat.db` beside `settings.json` (SQLite, plain text like the settings; the file stays on this computer) and come back when you next connect to that server, with a line between days. They are filed under the server's own identity, so a server reached by another address or port keeps its conversations; what earlier versions filed under the address moves over the first time you connect. The channel tabs that were open come back, with the channel you are in; other channels' lines wait in the history, for One Feed and for when you go back there. Each conversation brings back its latest 200 lines, and a server keeps its latest 10,000. A tab you closed stays closed until something new is said there. **Settings → Chat → History** switches keeping it off, which also stops reading it, and **Clear History** asks first and then forgets every server's conversations; what you are still writing stays. On your account's TeamSpeak server, the one the Flexspeak backend keeps channel chat for, a channel also shows what was said there before you joined: up to 30 days back, its latest 200 lines, above what you see live. The Flexspeak apps in a channel send the backend what is said there, by everyone, and before it keeps or shows anything the backend checks that the identity you use is linked to your account and asks the TeamSpeak server that it is in that channel. It needs you signed in; on any other server nothing is sent, and private messages and pokes never are. Lines read back this way stay with the backend, not in `chat.db`. **Share channel history** in the same section turns it off. Messages are sent as the server takes them (up to 1024 bytes, a tab as four spaces, addresses wrapped in `[URL]` for TeamSpeak's own clients), and a refusal shows as a "Message not sent" notice, with the refused message back in its box. If you have started another one there by then, it stays in the conversation, marked **Not sent**, until you press **Try Again** under it or **Remove** on its menu. When you connect, the server's welcome message (and its host message, where it asks for one) shows once in the server's conversation, ahead of what is said there from then on; it isn't saved, since the server says it again next time.
+### Layout
 
-On your account's TeamSpeak server, signed in, chat also takes files: drop them on the chat, paste them into the message box (files copied in Explorer, Finder or a file manager, or a picture such as a screenshot), or press the paperclip beside the send arrow to pick them. They wait in the message box, under who gets them, with a thumbnail for a picture, until you send the message: **Enter** or the send arrow sends them with whatever you wrote (or on their own), and **×** beside one, or **Remove All**, takes it out first. Nothing about a file leaves your computer before then. In Tabs, files wait with the conversation they were added to, as its text does. If one of them can't go (it was moved or deleted, or you were signed out), nothing is sent, the box keeps the text and the files, and the app says why. A message can carry 20 files. Each then goes to Zirkumflex Files, and once all of it is there the conversation the message box points at gets a line with its name, its size, the day it is kept until and a link anyone can open in a browser, people on other TeamSpeak clients included. A file is kept 7 days and can be up to 25 GB; an account can send up to 50 GB a day. Over the message box, a list shows the files on their way, sent one at a time: how far each got and how fast, or why it stopped, with **×** to stop or remove it. While you are on a server, a file goes only as fast as it can without delaying your voice, which the ping tells; the first one starts slowly and speeds up over some seconds. One that broke off can be tried again and carries on where it stopped. The files waiting, being sent and being saved take up to half of the chat between them and scroll; in a small window each list is one line ("5 files · 700 KB of 6.6 MB") that opens when you press it. A file still sending when you leave its channel isn't posted in the new one; it waits in the list, with its link to copy, and **Try again** posts it once you are back. A folder can be dropped or pasted too. It waits in the message box with the number of files in it and their size, and is sent as one zip: press Send, and the list shows how much of it is zipped, then how much is sent, each with **×** to stop it. Other files go up while a folder is being zipped. The zip holds what is in the folder at that moment, with paths starting inside it; links and junctions are left out, and if a file can't be read (another program has it locked, say) the folder isn't sent and the list says which file it was. A folder whose files come to more than 25 GB is turned away before anything is zipped. The zip is a temporary file in `zips` beside the logs, so it needs that much free disk space, and it is deleted once it is sent or removed, or when the app ends. TeamSpeak's own file transfer isn't used, and on other servers the paperclip doesn't show; a file dropped or pasted there is turned down with the reason.
+**Settings → Chat** picks one of two:
 
-⌘F (Ctrl+F), or the magnifier in its top line, searches them. The field takes the tabs' place and finds lines from every conversation at once: those that hold each word you type, in the text or in the sender's name, in any order and case. Each says where it was said, and **Show** opens it there, among the lines around it. The **×** clears the field, then closes it; Escape closes it at once. It looks through everything `chat.db` keeps for this server and what was said since you connected. **Show** marks the line for a moment, and the next search offers your last words again. What arrives meanwhile waits as unread. The chat draws a conversation's latest 300 lines; at the top, **Show Earlier Messages** adds 300 more at a time and keeps your place.
+- **Tabs**: a tab for each conversation, and **All** for every one together. A channel you left keeps a fainter tab while it has something to read; you can't write there. **Conversations in the bar**, under **Advanced**, is **Side by Side** (the bar scrolls) or **Grouped** (one tab each for channels, the server and people).
+- **One Feed**: every line in one stream, tagged `#Channel`, `Server`, `to you` or `to Name`. Chips narrow it to one kind. The channel's **#** at the start of the message box chooses where it sends, and Escape there returns to the channel.
 
-Pokes you receive and send are kept in the conversation as faded lines with a bell, one of yours once the server has taken it. They still chime and open their dialog. A poke's message reads as chat does, without its BBCode, and its web addresses are links. Right-click a poke to write to them, poke them back or copy its message.
+Close a conversation with **×**, a middle click or Delete.
 
-The chat button on that corner, or ⇧⌘C (Ctrl+Shift+C), opens the chat, on a private message that waits if there is one, and the chevron in its top line, the same keys or Escape in the message box fold it. Over a stream the button shows along with the stream's bar, and stays while something waits: a violet count for private messages, a dot for the rest. With several streams it is in the line above them. While the chat is folded a new message shows on that corner for five seconds; press it to answer. All of this is the same in full screen, where only a private message keeps the button over the picture. Behind Settings or on Statistics it is a notice instead; pressing it, or its **Reply**, takes you back to answer. **Settings → Notifications** can limit these to private messages or turn them off. Unread private messages also show as a count on the person in the tree, and on the server's tile in the rail while another server is on screen.
+### Writing
+
+- The empty message box names who gets the message. A **To** line shows where the message goes if that isn't the obvious place, such as after you changed channels with a message half written.
+- Double-click someone in the channel tree, or choose **Message**, to write to them. You can write back to someone the tree doesn't show, such as a query bot, once they wrote to or poked you.
+- Unsent text waits with its conversation. If a server throws you off, the text comes back once you are on it again; attached files don't.
+- ↑ in an empty box brings back your last message.
+- A message holds up to 1024 bytes. If the server refuses it, you get the text back, or the line is marked **Not sent** with **Try Again**.
+- A private conversation is filed under the person's identity. The message box locks while they are off the server.
+- A line's sender is who wrote it, even if someone else has the name now.
+
+### Unread messages and mentions
+
+A line that names you is tinted. Your whole name counts, or its first word of three letters or more, in any case. A clan tag in brackets and small words such as "The" or "Der" are skipped.
+
+- While Flexspeak isn't the window in front, new messages wait as unread. A private message or a mention also flashes the taskbar button. **New** marks where the unread ones start. The sound **Private message or mention you don't see** plays whenever the conversation isn't on screen, also while Flexspeak is in front.
+- Minimized or hidden, a system notification says who wrote to you or mentioned you, never what they wrote. **Settings → Notifications → Notify me in the background** switches these off.
+- On Windows a click on a notification opens what it is about. If none come, check Flexspeak's switch under Windows' **Settings → System → Notifications**.
+- While the chat is folded, a new message shows on its corner for five seconds. **Show while chat is folded** and **Only private messages** in **Settings → Notifications** change that.
+
+### History
+
+TeamSpeak servers keep no history, so Flexspeak keeps its own in `chat.db` beside `settings.json`: SQLite, **plain text**, on this computer only. It has messages and pokes, filed under the server's identity, so another address or port of the same server finds them.
+
+- Each conversation brings back its latest 200 lines. A server keeps its latest 10,000.
+- **Keep chat history** in **Settings → Chat** turns off both saving and reading. **Clear History…** forgets every server's conversations.
+- The server's welcome message, and its host message if it asks for one, shows once when you connect and isn't saved.
+
+**Shared channel history.** On your account's TeamSpeak server, the one the Flexspeak backend keeps channel chat for, a channel also shows what was said before you joined: up to 30 days back, its latest 200 lines.
+
+- The Flexspeak apps in a channel send the backend what is said there, **by everyone**.
+- Before it keeps or shows anything, the backend checks that the identity you use is linked to your account, and asks the TeamSpeak server whether it is in that channel.
+- It needs you signed in. On any other server nothing is sent, and private messages and pokes never are.
+- Lines read back this way stay with the backend, not in `chat.db`.
+- **Share channel history** in **Settings → Chat** turns it off.
+
+### Files
+
+On your account's TeamSpeak server, signed in, chat takes files and folders: drop them on the chat, paste them, or press the paperclip. They wait in the message box, and nothing leaves your computer until you send the message. On other servers the paperclip doesn't show, and a dropped file is turned down with the reason. TeamSpeak's own file transfer isn't used.
+
+Each file goes to Zirkumflex Files. Once it is there, the conversation gets a line with its name, size, the day it is kept until and a link that **anyone can open** in a browser.
+
+| Limit | |
+| --- | --- |
+| Files in a message | 20 |
+| Size of a file, or of a folder's files | 25 GB |
+| Sent per account | 50 GB a day |
+| Kept | 7 days |
+
+- Files are sent one at a time, only as fast as your voice allows. A transfer that broke off can be tried again and carries on where it stopped.
+- If one of the attached files can't go, nothing is sent and the box keeps text and files.
+- A file still sending when you leave its channel isn't posted in the new one. It waits with its link, and **Try again** posts it once you are back.
+- A folder is sent as one zip. Links and junctions are left out. If a file in it can't be read, the folder isn't sent and the list names the file.
+- The zip is a temporary file in `zips` beside the logs, so it needs that much free disk space. It is deleted once sent or removed, or when the app ends.
+
+### Search and pokes
+
+Ctrl+F (⌘F), or the magnifier, searches all conversations of this server at once: everything in `chat.db` and what was said since you connected. It finds lines that hold every word you type, in the text or the sender's name. **Show** opens a line in its conversation.
+
+The chat draws a conversation's latest 300 lines, and **Show Earlier Messages** adds 300 more at a time.
+
+Pokes you receive and send stay in the conversation as faded lines with a bell. Right-click one to write to them, poke them back or copy its message.
+
+## Notifications and sounds
+
+**Play sounds** in **Settings → Notifications** switches all sounds on or off. A poke always shows a system notification, also while Flexspeak is in front.
+
+**What makes a sound** has the sounds in groups, each with a switch, and every sound with its own switch and a button to hear it. A group's switch keeps the switches of its sounds.
+
+**Sound volume**: 100% plays the sounds as they are, every tenth below that is 4 dB quieter, and 0% is silent. A new install starts at 50%, which is 20 dB under full. All packs play equally loud.
+
+**Sound pack** is Flexspeak's own, Soft, TeamSpeak's, or another one TeamSpeak 3 has:
+
+- TeamSpeak's sounds aren't shipped with Flexspeak. They are read from a TeamSpeak install on this computer, and the choice shows only if there is one. With both versions installed, TeamSpeak 6's come first.
+- The install location is confirmed on Windows and macOS for TeamSpeak 6, and on Windows for TeamSpeak 3. The others are assumed.
+- TeamSpeak 3's male voice and downloaded packs (`%APPDATA%\TS3Client\sound`) are listed by name. Their `settings.ini` says which file is for what, and nothing outside TeamSpeak's `sound` folders is read.
+- An event a pack has no file for plays Flexspeak's own sound. For people joining or leaving your stream, TeamSpeak's pack plays its stream sounds, slightly raised.
+- A chosen pack that is gone plays as TeamSpeak's until it is back. The settings file has its folder in `sounds.folder`.
+
+How sounds play:
+
+- One sound waits for the one before it. At most two wait, the same sound isn't repeated within a second, and one that would start more than three seconds late is skipped.
+- Your own mute, deafen, channel switch and disconnect play at once, in place of whatever was playing.
+- People joining or leaving your stream play 6 dB under the other sounds.
 
 ## Connection health
 
-While connected, the title bar shows a dot and your ping, or what is wrong instead; pointing at it opens incoming and outgoing packet loss and ping with variation, each with its value and a 60-second line whose color indicates health. Statistics has the same readings with larger charts and thresholds on hover: samples move left as time passes, continuous colored lines join adjacent measured values and a translucent purple band shows ping ± variation. Each chart scales vertically to its data. Missing samples and intervals longer than 15 seconds leave gaps. Loss is Good below 1%, Fair from 1%, and Poor from 5%. Ping reads as round trip ± variation, both in milliseconds (`23 ± 11.2 ms`), and is Fair from 100 ms or 20 ms variation, and Poor from 200 ms or 50 ms variation. These are UI guidelines, not server guarantees; hover over a reading for its thresholds. Idle time has a neutral Active/Idle label and is not treated as a network fault.
+The title bar shows a dot and your ping, or what is wrong: packet loss, a server that doesn't answer, or one that limits your requests. Point at it for loss in both directions and ping, each with a minute of history, and the app's CPU and memory (resident memory, RSS). **All Statistics** opens the [Statistics](statistics.md) page.
 
-**Channel connections**, in Statistics, lists only the other clients in your current channel. Every row shows a health dot before the name even while collapsed: Good (green), Fair (amber), Poor (red), or Unknown (neutral). The repeated channel name is omitted. Hover the dot for its health label and only problematic or unavailable measurements, using the same explanation as your own connection. Sidebar client dots use the same data; your own dot uses your local connection metrics, and clients outside your channel show Unknown with an explanation that they are not sampled. The worst available loss/ping/variation rating wins; idle time is not a fault. Good requires all primary readings. Click a row to expand the same four charts; one client is expanded at a time. The channel tree keeps its normal names and mute indicators.
+| | Good | Fair | Poor |
+| --- | --- | --- | --- |
+| Packet loss | below 1% | from 1% | from 5% |
+| Ping | below 100 ms | from 100 ms | from 200 ms |
+| Ping variation | below 20 ms | from 20 ms | from 50 ms |
 
-While the server view or Statistics is visible, the worker refreshes all current-channel clients, including collapsed ones. Requests are staggered: at most one statistics request per second and one outstanding request across your own server statistics and all peers. Each peer is requested no more often than every five seconds, with the oldest request first. Your own five-second statistics retain priority. Small channels therefore refresh in roughly five seconds; large channels take longer, and samples older than 15 seconds become Unknown until refreshed. Settings floats over the server view and leaves peer polling running. Membership and channel changes remove obsolete samples and polling targets.
+These are guidelines of the app, not guarantees of a server. The worst reading decides, and Good needs all of them. Missing readings, and those older than 15 seconds, show as `—` and **Unavailable**, never as healthy. Idle time is no fault.
 
-For a small channel, each peer adds up to 12 requests per minute, but the shared cap stays at 60 total requests per minute including your own. The pinned protocol's example plaintext reply is 314 bytes; a synthetic reply containing all declared fields with ten-character values is 2,012 bytes. At the shared one-request/second cap those examples represent about 0.3–2 KB/s of response payload total, before transport framing, acknowledgements, retries and any server-to-peer exchange. These are size estimates, not measured live traffic or guaranteed bounds. Roster/mute-state subscriptions remain separate.
+**People in Your Channel**, in Statistics, has the same readings for everyone else in your channel; click a row for its charts. The dots in the channel tree use the same data. People in other channels aren't sampled.
 
-Only the latest sample/error is cached for each current-channel peer. Histories retain at most 60 samples each for your connection and the expanded client. They reuse existing update events, add no audio-callback work, and are included in the known-history buffer count in Statistics. Opening a different client starts a fresh history rather than retaining a growing history per user.
+How it is sampled, while the server view or Statistics is visible:
 
-Missing or stale values show `—` and overall Unknown, never a fabricated healthy reading. Remote idle time is sampled rather than extrapolated. Denials/timeouts appear inside the details and stop that peer's requests until a new channel membership or reconnection resets them. The app copies displayed metrics from connection-info responses, not client IP addresses.
-
-## Your connection
-
-The title bar shows your connection as a dot and your ping. While something is wrong it says what instead, in its colour: packet loss, a server that doesn't answer, or a server that limits your requests. Point at it, or press it to keep it open, for its health in words, incoming and outgoing loss and ping with a minute of history each, and the app's CPU and memory; **All Statistics** opens the page with the rest. These are the same readings Statistics uses, refreshed every second; missing data shows as such, never as healthy. RAM here means resident memory (RSS).
-
-The [design system](design-system.md) defines shared button geometry, typography, spacing and surface colors in `apps/desktop/src/ui/theme.rs`.
+- At most one statistics request per second and one outstanding, for you and everyone in your channel together.
+- Your own readings every five seconds, with priority. Each other person at most every five seconds, the oldest first, so a large channel takes longer.
+- A refusal or timeout stops the requests for that person until they or you rejoin.
+- Only displayed figures are kept from the server's answers, not client IP addresses.
 
 ## Appearance
 
-**Settings → Appearance** holds **Colour Scheme** (System, Light or Dark) and **Themes**. Five themes ship with the app — Flexspeak (blue), Grove (green), Ocean (teal), Ember (orange) and Iris (violet) — and each has a light and a dark palette. Each theme card shows two swatches: press the light one to use that theme while the window is light, and the dark one for while it is dark. The two choices are independent, so Grove can be the light theme and Ember the dark one. With the scheme fixed to Light or Dark, a swatch for the other mode switches to it, so the choice shows at once. System follows the computer's appearance: on macOS the app's effective appearance (including Auto), on Windows the app mode in Personalisation, and on Linux GNOME's `color-scheme`, read once at launch. macOS and Windows are checked with each usage tick, so a change shows within a second.
+**Settings → Appearance** has **Colour Scheme** (System, Light or Dark) and **Themes**: Flexspeak (blue), Grove (green), Ocean (teal), Ember (orange) and Iris (violet). Each has a light and a dark swatch, and you choose one theme for light and one for dark.
 
-Right-click a server in the rail to **Disconnect** from it without switching to it. With one server there is no rail: right-click its name in the title bar instead.
+System follows the computer within a second on macOS and Windows. On Linux it reads GNOME's `color-scheme` once at launch.
 
-**Find Me**, first in that menu, is for servers with many channels. It names the channel you are in, and picking it shows that server, unfolds whatever hides you, scrolls the channels to your row and marks it for a moment.
+**Interface size** is 100, 110, 125 or 150%, also with Ctrl+Plus and Ctrl+Minus (⌘ on a Mac). A size the window is too small for takes effect once there is room. **Disable animations** (off by default) stops movement; without it, the system's Reduce Motion setting applies. **Hide system clients** (on by default), under **Advanced**, leaves server query logins out of the channel tree.
 
-Right-click someone in another channel and choose **Move to Your Channel** to bring them to you, or **Move to Channel** for any other, listed under the labels of the channel tree. On your own name that list is **Join Channel**, with what you can't join greyed out. Several people picked have the same, and **Poke…** and **Mute** for all of them at once.
+On an Omarchy desktop, Flexspeak follows the active Omarchy theme. Turn off **Match Omarchy theme** to use the themes here instead.
 
-Picking works as in a list of files. A click picks one person, ⌘/Ctrl-click adds or leaves out one, and Shift-click picks everyone from the last one you clicked to this one, in the order of the tree and across channels, but nobody who is folded away. Another Shift-click makes that range longer or shorter; with ⌘/Ctrl held as well, it joins what is picked already. With the keyboard, Space does the same as a click. Escape lets go of them all.
+### More themes
 
-Right-click a channel and choose **Move Everyone Here** to take everybody in your own channel there, yourself included. Whoever the server has said you can't move stays behind and is named in the menu; it is greyed out where you can't go yourself.
-
-Right-click someone in the channel tree, or a selection, and open **Manage** for **Groups…**, **Kick From Channel…**, **Kick From Server…** and **Ban…**. Kick and ban only appear when the server allows them for everyone selected but yourself, and ask for a reason and confirmation first. Where they don't, **Groups…** is in the menu itself. If the server refuses a poke, a kick or a ban, opening the same dialog for the same people brings back what you wrote.
-
-**Groups…** lists every group the server has. In **Server Groups**, tick or untick any number of groups; each one applies straight away and the dialog stays open. The groups they are in come first. With more than a dozen there is a search: type part of a name, and Enter ticks the group once it is the only one left or is called exactly that. Escape empties the search first and closes the dialog next. **Some** means only some of the selected people have that group. Each person has one channel group per channel, so **Channel Group** is a single choice, for the channel they are in. The server's default group is shown greyed out, because nobody can be added to or removed from it. The server decides whether you may change a group, and the dialog says so if you may not.
-
-All the groups somebody is in are in the tooltip of their row, and on their **Stats** page.
-
-Right-click someone in the channel tree to **Mute** them or set their **Volume** from 0 to 200%. This only changes what you hear, is remembered by their identity across servers and reconnects, and a person you muted shows a red speaker icon on their row. **Settings → Notifications** has a sound for your own mute, unmute, deafen and undeafen, talking while muted, being poked, joining or being moved to a channel, and people joining or leaving your stream. There is one for connecting, disconnecting, losing and regaining the connection, people joining or leaving your channel, starting and stopping your stream, and being kicked or banned, too. **Play sounds** switches them all off, and there is one volume and one **Sound pack** for all of them: Flexspeak's own, Soft, TeamSpeak's, or another one TeamSpeak 3 has. The volume moves in even steps of loudness: 100% plays the sounds as they are, every tenth below that is 4 dB quieter, and 0% is silent. A new install starts at 50%, which is 20 dB under full. The packs play equally loud, so changing the pack doesn't change how loud the sounds are. A volume saved by an earlier version, when it was a plain percentage and the packs differed, is converted to the setting that sounds the same. The sounds are in eight groups, one of them only there while [friends and blocked people](#friends-and-blocked-people) are marked, each with a switch, folded under **What makes a sound**. Pressing a group's name opens it to its sounds, each with its own switch and a button to hear it, connected or not, unless the volume is at 0%; searching Settings for a sound lists it, and choosing it opens its group. A group's switch silences all of its sounds and keeps their own switches for when it comes back. Settings files from when each sound chose its own pack are read as the pack most sounds used, with the sounds that were off still off. TeamSpeak's sounds are not shipped with Flexspeak: they are read from a TeamSpeak install on your computer, and the choice only appears when one is found. TeamSpeak 6 and TeamSpeak 3 both count, and with both installed TeamSpeak 6's are used first. The location is confirmed on macOS and Windows for TeamSpeak 6 and on Windows for TeamSpeak 3; the others are assumed. TeamSpeak 3's other packs, its male voice and those you downloaded (`%APPDATA%\TS3Client\sound`), are listed by their own names if they have a recording of their own for anything that plays here. Which file is for what comes from the pack's `settings.ini`, nothing outside TeamSpeak's `sound` folders is read, and what a pack has no file for plays Flexspeak's own sound. A chosen pack that is gone plays as TeamSpeak's until it is back. The settings file has it as TeamSpeak's with the pack's folder in `sounds.folder`, so an earlier version plays TeamSpeak's own. Someone in your channel connecting, disconnecting, losing connection, being moved in or out, being kicked or being banned each has its own sound. Sounds also cover someone recording in your channel, a whisper to you, your talk power and groups changing, and the server refusing an action. Someone else in your channel starting or stopping a stream has its own sound, and with TeamSpeak's sounds it is the one TeamSpeak plays for any stream. TeamSpeak has no sound for people joining or leaving your stream, so with its sounds chosen Flexspeak plays its own stream sounds for them, raised a little: **Stream started** a whole tone higher as someone arrives and **Stream stopped** a semitone higher as they leave, with the room after the notes cut short. In every pack, these two play 6 dB under the other sounds, because they come often. TeamSpeak's files differ a lot in loudness, so Flexspeak plays them all equally loud and without the silence at their ends. A sound waits for the one before it to finish instead of cutting it off. At most two wait, the same sound isn't repeated within a second, and one that would start more than three seconds late is skipped, so a burst of events doesn't play on after it is over. Your own mute, deafen, channel switch and disconnect are heard at once, in place of whatever was playing. The last sound finishes before the audio device closes, so **Disconnected** and **Kicked** are heard in full.
-
-On an Omarchy desktop, Flexspeak follows the active Omarchy theme and updates within a second of a switch, including themes you installed yourself. An **Omarchy** section appears at the top of Appearance only there; turn off **Match Omarchy theme** to use the themes below instead.
-
-**More Themes**, folded until you open it, lists the bundled Tokyo Night, Catppuccin and Omarchy palettes, each marked light or dark, and any themes you add under `custom_themes` in the settings file. **Open Folder** shows the folder holding it. A theme added there appears as you save the file, while Flexspeak runs. The format is T3 Code's, and its roles beyond these are ignored, so its themes can be pasted in:
+**More Themes** lists the bundled Tokyo Night, Catppuccin and Omarchy palettes, and your own from `custom_themes` in the settings file. A theme added there appears as you save the file. The format is T3 Code's; roles beyond these are ignored:
 
 ```json
 {
@@ -282,44 +533,47 @@ On an Omarchy desktop, Flexspeak follows the active Omarchy theme and updates wi
 }
 ```
 
-`canvas`, `surface`, `text` and `accent` are required; the rest fall back sensibly. Colours may be `#rgb`, `#rrggbb` (either with alpha), `rgb()` or `oklch()`. A theme that can't be read is skipped and named under the section, and never stops the settings from loading. A theme with the same `id` as a bundled one replaces it. Palettes are derived from [Tokyo Night](https://github.com/folke/tokyonight.nvim) (Apache-2.0), [Catppuccin](https://github.com/catppuccin/palette) (MIT) and [Omarchy](https://github.com/basecamp/omarchy) (MIT), with neutrals and contrast adjusted to Flexspeak's roles. A colour that would be hard to read on a theme's own backgrounds is darkened or lightened until it can be read; this goes for your own themes too.
+- `canvas`, `surface`, `text` and `accent` are required.
+- Colours may be `#rgb`, `#rrggbb` (either with alpha), `rgb()` or `oklch()`. One that would be hard to read on the theme's backgrounds is darkened or lightened.
+- A theme that can't be read is skipped and named under the section. It never stops the settings from loading.
+- A theme with the `id` of a bundled one replaces it.
 
-**Interface** has the size of everything in the window and **Disable animations**, and **Advanced** has what the channel tree leaves out (**Hide system clients**, on by default). A size the window is too small for says so and takes effect once there is room. **Disable animations** is off by default; turning it on stops movement and pulsing across the app; opacity and colour changes keep a very brief fade. Left off, the system's Reduce Motion setting still applies.
-
-Appearance applies and saves immediately. It is stored as an optional `appearance` object and left out of the file while it is the default:
-
-```json
-"appearance": { "scheme": "system", "light_theme": "grove", "dark_theme": "ember" }
-```
+The bundled palettes are derived from [Tokyo Night](https://github.com/folke/tokyonight.nvim) (Apache-2.0), [Catppuccin](https://github.com/catppuccin/palette) (MIT) and [Omarchy](https://github.com/basecamp/omarchy) (MIT). The [design system](design-system.md) describes the app's own colours, type and spacing.
 
 ## Account and privacy
 
-**Settings → Profile** has your account: it signs you in and out, changes your username, links and unlinks TeamSpeak identities and deletes the account. The Monster page leads there while you are signed out, and so does a card when the server ended your session. In a build without a backend that page is about your name and identities alone.
+**Settings → Profile** signs you in and out, changes your username, links identities and deletes the account. A build without a backend has only your name and identities there.
 
-Others only ever see your username, on the leaderboard and over your collection, never your email address. A new account picks one while signing in, starting from your nickname. Until you do, it is `User` and a number. Two accounts can't have the same one.
+Others see your username, on the leaderboard and over your collection, **never your email address**. Until you pick one, it is `User` and a number. Usernames are unique.
 
-Signed in, your settings are the same on all your computers, apart from what belongs to one of them, such as its devices and shortcuts. If this computer and your account have different settings when they first meet, Flexspeak asks which to keep: one set replaces the other, servers included, and nothing syncs before you answer. From then on, what you change on two computers is joined, down to a single server, person or switch. Where both changed the same thing, the change that reached the account first stays.
+### Settings sync
 
-Under **Privacy** are two switches, both preset to on: **Usage data** (statistics for a recap) and **Crash and problem reports**. Nothing is counted or sent before you press OK on the card about them, or switch one on yourself; what they hold is in the [README](../README.md#usage-data-and-problem-reports).
+Signed in, your settings are the same on all your computers. What belongs to one computer stays there, such as devices, shortcuts, whisper settings, identities, chosen server icons and server passwords.
 
-- Usage data is counted into `recap.sqlite` beside `settings.json` and sent to the account a day at a time. Each account signed in on a computer has its own counts and its own switch. Switching it off keeps what was counted; **Delete usage data** removes it here and from the account, and stops the account's other computers too.
-- The reports' switch is `problem_reports` in `settings.json` (`true`, `false`, or absent before you answered), for this computer only. `reports.json` beside it holds a random number for this computer and which runs were looked at; switching reports off deletes it.
+If this computer and your account have different settings when they first meet, Flexspeak asks which to keep. One set replaces the other, servers included, and nothing syncs before you answer. After that, changes from two computers are joined, down to a single server, person or switch. Where both changed the same thing, the change that reached the account first stays.
+
+### Usage data and reports
+
+**Usage data** (statistics for a recap) and **Crash and problem reports** are preset to on, but nothing is counted or sent before you press OK on the card about them, or switch one on yourself. See [what they hold](usage-data.md).
+
+- Usage data is counted into `recap.sqlite` beside `settings.json` and sent to the account a day at a time. Each account on a computer has its own counts and switch. Switching it off keeps what was counted. **Delete usage data** removes it here and from the account, and stops the account's other computers too.
+- Reports are switched for this computer only, as `problem_reports` in `settings.json` (`true`, `false`, or absent before you answered). `reports.json` beside it holds a random number for this computer and which runs were looked at. Switching reports off deletes it.
 
 ## Errors and rate limiting
 
-Connection, audio, command, settings, trace and streaming failures show as notices in a corner of the window, each with a close button and, where it helps, one action such as **Try Again** or **Choose Microphone**; the window behind stays usable. Repeats are grouped and dismissed incidents stay suppressed until a retry or relevant recovery. Wrong channel passwords stay in the password dialog; missing telemetry remains a status/tooltip.
+Problems show as cards in a corner of the window, each with a close button and, where it helps, one action such as **Try Again**. The window behind stays usable. A closed problem stays quiet until you retry or it recovers.
 
-Server commands share a bounded scheduler with acknowledgement tracking. Rapid mute/deafen changes retain only the latest unsent state while applying local protection immediately; a single one goes to the server at once. Several people are moved with one command, right behind you if you go along; if the server refuses it, whoever isn't there yet is asked for one by one, so the message can say who couldn't be moved. Pending/unconfirmed server state is shown separately. Flood responses pause optional work, use a 10–60 second cooldown (a mute or unmute is tried again after 1.5 seconds) and a single acknowledged recovery probe, and lower the command rate. Server permissions and thresholds are unchanged. See [error lifetime and pacing](error-handling.md).
+If a server says you send too much, Flexspeak pauses optional requests for 10 to 60 seconds and slows down. Muting takes effect locally at once, and a refused mute or unmute is sent again after 1.5 seconds. See [errors and command pacing](error-handling.md).
 
 ## JSON file
 
-The default file is `settings.json` beside the local identity file. **Settings file**, under **Advanced** in **Settings → General**, says where it is, with **Open Folder** beside it, and `--settings-path` prints it. On macOS it is:
+The file is `settings.json` beside the local identity file. **Settings file**, under **Advanced** in **Settings → General**, shows where, and `--settings-path` prints it. `NATIVE_VOICE_SETTINGS` sets another path. On macOS it is:
 
 ```text
 ~/Library/Application Support/io.Venator.TeamSpeakNative/settings.json
 ```
 
-The portable format is shown in [`settings.example.json`](../apps/desktop/settings.example.json):
+[`settings.example.json`](../apps/desktop/settings.example.json) shows the portable format:
 
 ```json
 {
@@ -349,63 +603,104 @@ The portable format is shown in [`settings.example.json`](../apps/desktop/settin
 }
 ```
 
-Copy the JSON to the settings location on another computer, or set `NATIVE_VOICE_SETTINGS` to a custom JSON path. What you change in the file while Flexspeak runs is taken over within a second, connected or not, and at once as you come back to its window. What you changed in the app a moment before and isn't in the file yet stays, unless the edit is about the same setting. An edit that can't be read is named by a card and under **Settings File**, and is copied aside as `settings.damaged.json` before the next save, so it isn't lost. Each entry in `servers` has an `address` and an optional `name`, in the order the home screen lists them. A file written before the server list, with one `server_address`, still loads: that server becomes the first in the list, and the next save writes `servers` instead. The file may also contain optional `input_device_id` and `output_device_id` strings, and `share_output`, the output a share takes your PC's sound from. These are machine-specific: choose devices again, or omit the fields to use defaults, when copying settings to another computer. Channel passwords and the private TeamSpeak identity are not saved in this file; server passwords are only when remembered on Windows, and a sealed one does not open on another computer or account. `"auto_download_updates": false` turns off background update downloads (see [releases](releases.md#in-app-updates)); like `footer_hidden`, the Settings switch saves it immediately. `"share_after_update": false` keeps your shares from going live again after an update's restart.
+Optional keys, most of them written only once they differ from the default:
 
-Every change is saved as it is made. Missing files start onboarding; missing known fields in an existing file receive defaults. Invalid JSON, unknown field names, invalid shortcuts and out-of-range volume produce an error. Loading an invalid file does not rewrite it. Each save writes a complete temporary file and renames it into place; failed writes do not leave partially written settings. `message_notices`, `mic_start` (`"muted"` or `"as_left"`), `mic_left`, `mic_on_notice`, `muted_notice`, `share_after_update`, `share_output`, `announce_cards`, `closed_sections`, `own_channel_only` and a server's own `nickname` are in the file only once they differ from the default. Builds from before them, or from before mouse buttons (`"Mouse3"` to `"Mouse5"`) for push to talk and later for every shortcut, refuse a file that has one.
+| Key | Meaning |
+| --- | --- |
+| `name`, `nickname`, `default_channel` (`id` and `name`) in a server's entry | Its name, your nickname there, the channel to join |
+| `input_device_id`, `output_device_id` | Chosen devices, for this computer only |
+| `share_output` | The output a share takes your PC's sound from, for this computer only |
+| `appearance` | `scheme`, `light_theme` and `dark_theme`, such as `"system"`, `"grove"` and `"ember"` |
+| `auto_download_updates` | `false` stops background [update downloads](releases.md#in-app-updates) |
+| `share_after_update` | `false` keeps your shares from going live again after an update's restart |
+| `mic_start` | `"muted"` or `"as_left"`; `mic_left` holds how each server was left |
+| `mic_on_notice`, `muted_notice`, `message_notices` | The notices about your microphone and messages |
+| `announce_cards` | **Tell my channel about new cards** |
+| `own_channel_only`, `closed_sections` | Servers narrowed to your channel, and closed sections in the tree |
+
+- **Edits while Flexspeak runs** are taken over within a second. A change you just made in the app stays, unless the edit is about the same setting. An edit that can't be read is named by a card and copied aside as `settings.damaged.json` before the next save.
+- **Missing keys** get their defaults. Invalid JSON, unknown keys, invalid shortcuts and an out-of-range volume are errors, and the file isn't rewritten. An older build refuses a file with a key it doesn't know.
+- **Saving** writes a temporary file and renames it into place, so a failed write leaves no half-written settings.
+- **Copying to another computer**: leave out the device keys or choose devices again. A remembered server password doesn't open on another computer or account.
+- **Not in the file**: channel passwords and the private TeamSpeak identity. Server passwords are in it only if remembered, on Windows.
+- A file with one `server_address` instead of `servers` still loads and is converted.
+- Mouse buttons in shortcuts are `"Mouse3"` to `"Mouse5"`.
 
 ## Audio processing options
 
-**Settings → Audio** offers **Noise suppression** under **Talking** and the rest under **Advanced**:
+In **Settings → Audio**, **Noise suppression** is under **Talking** and the rest under **Advanced**:
 
-- **Noise suppression** (Rauschunterdrückung), one of:
-  - **Off**.
-  - **Standard**, WebRTC's suppressor, for little CPU: fans, hum and other steady noise. It has a **Suppression level** of Low, Moderate, High or Very high; stronger levels can affect voice quality. Mac and Windows only.
-  - **Strong**, [RNNoise](https://github.com/xiph/rnnoise) (the pure-Rust `nnnoiseless` port): steady noise too, and keyboard clicks and other clatter. It is the counterpart of TeamSpeak's typing suppression, but a different algorithm. It needs no native library, so it also works on Linux.
-- **Automatic gain** applies adaptive digital gain to keep voice levels more consistent. It does not change the operating system’s microphone volume. What it settles at for each microphone is kept on this computer, in `microphone-gain.json` beside the settings file, so the next connection starts at the right level instead of finding it again. Mac and Windows only.
-- **Echo cancellation (experimental)** reduces this app’s speaker playback returning through the microphone. Its reference includes received voice and stream audio, after app volume, channel mapping and device-format conversion. Audio played independently by other apps is outside that reference.
+| Setting | Effect | Platforms |
+| --- | --- | --- |
+| **Noise suppression: Standard** | WebRTC's suppressor, for little CPU: fans, hum and other steady noise. **Suppression level** is Low, Moderate, High or Very high; higher levels take some voice with them | macOS, Windows |
+| **Noise suppression: Strong** | [RNNoise](https://github.com/xiph/rnnoise) through the pure-Rust `nnnoiseless`: also keyboard clicks and other clatter | All |
+| **Automatic gain** | Keeps your voice at one level. Doesn't change the system's microphone volume | macOS, Windows |
+| **Echo cancellation** (experimental) | Removes this app's own playback, voices and streams, from the microphone. Sound of other apps isn't removed | macOS, Windows |
 
-A new install starts with Strong noise suppression and automatic gain on (where they are available), along with voice activation and **Even out voices**; echo cancellation starts off. That goes for the first run only, before there is a settings file: setup's own steps and what comes over from TeamSpeak come after it, and an effect that an existing file leaves out is **off**, as it always was. Effects save as they change and apply at once, during a call or the local test too. The local headphone test previews suppression and gain but bypasses echo cancellation: listening to your own microphone through speakers is a feedback loop, not a useful echo test. Linux retains saved preferences but does not apply the WebRTC effects; its settings explain that they are unavailable and still offer Strong noise suppression.
+- A **new install** starts with Strong noise suppression, automatic gain, voice activation and **Even out voices** on where available, and echo cancellation off. An effect that an existing settings file leaves out is **off**.
+- Changes apply at once, also during a call or test.
+- The microphone test bypasses echo cancellation, since hearing yourself through speakers is a feedback loop.
+- Automatic gain remembers its level for each microphone in `microphone-gain.json` beside the settings file.
+- On Linux, WebRTC preferences are kept but not applied.
+- Shared system audio is never processed.
+- If echo cancellation can't work with an output, the audio stops and a card says to turn it off or choose another output. Your voice is never sent unprocessed instead.
+- A microphone channel that stays more than 20 dB below the loudest, such as the empty input of an audio interface, is left out.
 
-The noise suppression choice is saved in two fields, `noise_suppression` and `typing_suppression`, which were separate switches in earlier versions: `typing_suppression` on means Strong whatever the other says, and `noise_suppression` alone means Standard. Strong writes both on Mac and Windows, so a computer that syncs with this one and still has the two switches keeps suppressing noise.
+For contributors:
 
-The order is: high-pass filter, echo cancellation and Standard suppression; Strong suppression; automatic gain. Echo cancellation compares the unaltered microphone with what you hear, and the gain comes last because WebRTC won't raise a voice when that would lift the noise beside it above −50 dBFS: with the noise gone first, a quiet voice in a loud room still comes up.
-
-Microphone processing runs on the existing voice worker in 10 ms / 480-sample frames after resampling to 48 kHz and before local monitoring or 20 ms Opus encoding. Nonfinite and out-of-range input is bounded; when effects are off, the original samples pass through untouched. WebRTC works at the full 48 kHz inside, so a voice keeps everything Opus can carry. Enabling any WebRTC effect also enables WebRTC’s high-pass filter. Shared music/system-audio publishing is not processed. Microphone meters remain input meters. Transmission mode is applied after processing and before Opus encoding; mute, deafen and server restrictions remain authoritative.
-
-Echo reference samples are copied into a bounded queue from the actual playback buffer, including silence on underrun. Each callback maps its own CPAL clock to the worker’s monotonic clock; the worker accounts for resampling latency and both capture/playback delays. Reference processing precedes capture processing. Capture generations reject in-flight pre-mute samples. The processors keep what they have learned while the devices are open. Changing servers throws away the 70 ms they still hold, so nothing said to one server reaches the next. When the system loses a buffer of microphone audio (usually 10 ms), the utterance goes on across the hole, joined smoothly, and echo cancellation only finds its timing again; only a microphone queue that has run a quarter second behind is dropped and ends the utterance. Echo cancellation needs a short reconvergence period after resets; startup capture is discarded until usable reference timing arrives (at most 500 ms).
-
-Processor errors, unavailable timestamps, a stale reference or out-of-range echo delay stop the audio, and a card says what to do about it: turn echo cancellation off, or choose another output. Until then it is tried again, less and less often. Nothing silently falls back to unprocessed transmission. Buffer glitches are not treated as device loss.
-
-A microphone with several channels is folded into one. A channel that stays more than 20 dB below the loudest one while there is sound, as the empty second input of an audio interface does, is left out within about a second; otherwise it would halve the voice and add its own noise.
-
-Automated checks cover the pinned native processor, irregular frame sizes, silence/reset behavior, exact bypass, PCM bounds, independent timestamp origins, reference timing failures, post-volume/mono/stereo output references, overflow and pre-mute sample rejection. A generated delayed-echo test verifies attenuation through the native AEC. These are synthetic checks, not proof of real speaker, Bluetooth or Windows hardware quality; echo cancellation stays labeled experimental. No new SDK/provider dependency or Krisp integration was added. See the [research and integration evidence](audio-processing-research.md).
+- `noise_suppression` and `typing_suppression` hold one choice. `typing_suppression` on means Strong, whatever the other says. `noise_suppression` alone means Standard. Strong writes both on macOS and Windows, for builds that still have two switches.
+- The order is: high-pass filter (with any WebRTC effect), echo cancellation, Standard suppression; then Strong suppression; then automatic gain; then the transmission mode; then Opus. Gain comes last because WebRTC doesn't raise a voice if that lifts the noise beside it above −50 dBFS.
+- Processing runs in 10 ms frames of 480 samples at 48 kHz, Opus in 20 ms frames. With all effects off, samples pass through untouched.
+- Echo cancellation's reference is the actual playback buffer, after volume, channel mapping and format conversion. After a reset, capture is discarded until reference timing arrives, at most 500 ms.
+- Changing servers throws away the 70 ms the processors still hold, so nothing said to one server reaches the next.
 
 ## Voice transmission
 
-**How you talk**, in **Settings → Audio** and in setup, offers:
+**How you talk**, in **Settings → Audio** and in setup:
 
-- **Always On**: while you're unmuted, everything is sent. `continuous` in the settings file.
-- **Push to Talk** captures/transmits while the assigned key, or on Windows a mouse button, is held, whatever window is in front, followed by the chosen **0–500 ms release delay** (default 150 ms). Set the key in the **Push-to-talk key** row that appears under the mode, or in the same row on the **Shortcuts** page; the delay is under **Advanced**. Then unmute before holding it during a call. New profiles suggest `Ctrl+Shift+Space`; older two-key profiles retain their existing bindings and leave PTT unassigned until you choose a key. Empty PTT bindings do not disable mute/deafen. Without a PTT key you still connect and hear everyone; a notice says that nobody hears you, once Settings is closed, and goes as soon as a key is set or the mode changes. The local microphone test does need a working key. Duplicate bindings are rejected.
-- **Voice Activation** requires both detected speech and a level above the **−60 to 0 dBFS** threshold (default −40), which is the **Sensitivity** slider. Level is RMS after microphone processing, so it differs from the raw peak input meter. While the devices are open, the threshold's slider shows it in its own track, grey up to the handle and green past it, also while you're muted. With Strong noise suppression, RNNoise says how likely each frame is speech: 0.8 opens the gate and 0.4 holds it, and 100 ms in a row that WebRTC's detector takes for speech count too, which lets whispering through and key presses not. Otherwise WebRTC's detector decides alone, and typing opens it more often. An open gate also holds down to 6 dB under the threshold. It keeps a 400 ms tail, which bridges the pauses inside a sentence, and up to 60 ms from before a word (100 ms with Strong, which recognises soft consonants later). Of that, silence at the start is not sent, since a listener would stay that far behind. Speech detection is not a guarantee against every background sound; low, ringing key sounds in particular can pass for a voice.
+- **Always On** (`continuous`): everything is sent while you are unmuted.
+- **Push to Talk**: sent while the key is held, whatever window is in front, and for the **Release delay** after it (0–500 ms, default 150 ms, under **Advanced**). You must be unmuted as well.
+- **Voice Activation** (macOS and Windows): sent while you speak and are louder than **Sensitivity** (−60 to 0 dBFS, default −40).
 
-The local headphone test uses the selected transmission mode without connecting: hold the PTT key in PTT mode, or speak above the threshold in voice-activation mode. Echo cancellation remains bypassed in this feedback test. Always On stays the default for older configurations, and for a new install where Voice Activation is unavailable; imported unsupported modes never silently switch to it.
+A new install starts with Voice Activation, or with Always On where that isn't available. A settings file that names no mode means Always On.
 
-PTT state reaches the voice worker directly from where the key is heard, so a delayed UI queue cannot miss a release or reopen the microphone. A release closes capture after its configured tail. Mute/deafen, unavailable talk permission, stop and disconnect override it.
+Mute, deafen, a channel that doesn't let you talk and disconnecting override all modes. Without a push-to-talk key you still connect and hear everyone, and a notice says that nobody hears you. The same goes for Push to Talk on native Wayland.
 
-On Windows the key is heard through raw input on a thread of its own (`push_to_talk.rs`), and only while the mode is push to talk. It isn't taken from the app in front, so a game that uses the key too still gets it, and in Flexspeak's own message box it types as usual. Elsewhere in Flexspeak's window it only talks while you're connected: it presses no button and works none of the window's own shortcuts. Other modifiers may be held along with it: with `F8` chosen, `Shift+F8` talks too, but a mute or deafen shortcut that contains the key doesn't. With Shift, Ctrl or Alt by itself as the key, every combination with it talks; AltGr doesn't count as the left Ctrl it presses along. Its release is heard at once; while you talk, a look every 50 ms at whether the key is still down catches one that never arrives, and locking the screen, an administrator prompt or unplugging the keyboard ends talking as well. Windows doesn't let an ordinary app hear keys while a program running as administrator is in front: a key then works as a global shortcut, taken from that program and only with exactly its own modifiers, and a mouse button, or Shift, Ctrl or Alt by itself, doesn't work there. If raw input can't be used at all, a key stays a global shortcut. On Mac and Linux it always is one.
+### Push to talk on Windows
 
-Global PTT is supported on Mac, Windows and Linux X11. On native Wayland nobody hears you in this mode, which the same notice says. Speech detection and selectable WebRTC suppression are currently Mac/Windows only.
+The key is only listened to, through raw input (`push_to_talk.rs`) and only in this mode:
 
-The worker gates complete 20 ms frames, bounds pre-roll, clears it on mute/reset, resets the Opus encoder at utterance starts and sends an empty TeamSpeak voice packet at utterance ends. Waiting/transmit status changes are reported independently of the meter. Shared stream/system audio remains outside microphone processing and transmission gating.
+- Other apps get the key as well. In Flexspeak's message box it types as usual; elsewhere in Flexspeak's window it only talks while you are connected.
+- It can be a mouse button, or Shift, Ctrl or Alt by itself, left or right.
+- Other modifiers may be held along with it: with `F8`, `Shift+F8` talks too. A mute or deafen shortcut that contains the key doesn't.
+- Locking the screen, an administrator prompt or unplugging the keyboard ends talking. While you talk, the key is checked every 50 ms in case its release got lost.
+- While a program running as administrator is in front, a key works only as a global shortcut, with exactly its own modifiers. A mouse button, or Shift, Ctrl or Alt by itself, doesn't work there.
 
-While the server reports more than 1% of your voice packets lost on the way to it, each packet also carries a rougher copy of the one before (Opus in-band recovery data), which a listener plays when that one is missing. It takes its room from the same bitrate, so it stops after a minute without loss. Only Opus Voice at quality 6 and above has room for it. The log says `voice recovery data` when it changes.
+On macOS and Linux (X11) the key is always a global shortcut.
 
-`apps/desktop/native/audio.cpp` is a small fixed-frame C interface to the existing pinned WebRTC binary. It exposes two WebRTC processors, one with echo cancellation and suppression and one with only gain, and WebRTC VAD; it does not add a second DSP engine, model download or Krisp. Build-time `cc` and `webrtc-sys-build` use the same headers, defines and artifact as `libwebrtc`; keep their pins aligned when upgrading. `webrtc-sys` and `webrtc-sys-build` are patched to the zirkumflex-group fork (see `[patch.crates-io]` in the root `Cargo.toml`); an upgrade means rebasing that fork branch onto the new release tag. Native errors stop the audio session rather than bypassing the selected speech gate.
+### Voice activation
 
-What everybody needs of this stands under **Talking** and **Listening** in **Settings → Audio**, and is the Audio step of setup too: the devices, how loud they are, **How you talk** and what belongs to the way you chose. Settings adds **Noise suppression**, **When you connect** and **Even out voices** there, and folds the rest under **Advanced**. The voice panel's green edge lights only while the transmission gate is open. Preview scenes: `audio-processing`, `audio-processing-standard`, `push-to-talk`, `push-to-talk-connected`, `push-to-talk-no-key`, `settings-audio-ptt-recording`, `settings-audio-as-left`, `settings-audio-devices`, `settings-audio-voice`, `microphone-on` and `talking-while-muted`.
+- The level is measured after microphone processing, so it differs from **Input level**. The slider shows it in its track, also while you are muted.
+- With Strong noise suppression, RNNoise's speech probability opens the gate at 0.8 and holds it at 0.4. Speech for 100 ms in a row by WebRTC's detector counts too, which lets whispering through. Without Strong, WebRTC's detector decides alone, and typing opens the gate more often.
+- An open gate holds down to 6 dB under the threshold and for 400 ms after the last speech. Up to 60 ms from before a word is sent along, 100 ms with Strong.
+- Some background sounds, such as low, ringing key sounds, can still pass for a voice.
+
+### Packet loss
+
+While the server reports more than 1% of your voice packets lost, each packet also carries a rougher copy of the one before (Opus in-band recovery data). It uses part of the same bitrate and stops after a minute without loss. It needs a channel with Opus Voice at quality 6 or above. The log says `voice recovery data` when it changes.
+
+### Native code
+
+`apps/desktop/native/audio.cpp` is a small C interface to the WebRTC binary the app already links: two processors (echo cancellation with suppression, and gain alone) and speech detection.
+
+- `cc` and `webrtc-sys-build` must use the same headers, defines and artifact as `libwebrtc`, so keep their pins aligned.
+- `webrtc-sys` and `webrtc-sys-build` are patched to a fork (`[patch.crates-io]` in the root `Cargo.toml`). An upgrade means rebasing that fork's branch onto the new release tag.
+- A native error stops the audio session instead of bypassing the speech gate.
 
 ## The voices you hear
 
-**Settings → Audio → Even out voices** (on for a new installation; a settings file from before keeps its choice) brings everyone to one level, −20 LKFS, before the volume you set for each of them; **Even out with everyone else**, a tick in someone's **Volume** dialog, leaves them out. It works as for streams (see [streaming](streaming.md)), with 3 s of being louder before that is taken for their new level. Someone you have heard before starts at the volume they ended with, after a reconnect or a restart too: `voice-levels.json` beside `settings.json` holds the level of the last 300 people, by the start of their identity. It is not part of the settings and stays on this computer; deleting it only means that the levels are learned again.
+**Even out voices** in **Settings → Audio** (on for a new install) brings everyone to −20 LKFS, before the volume you set for each of them. **Even out with everyone else** in someone's **Volume** dialog leaves them out.
 
-Each talker has a buffer of their own (`vendor/tsclientlib/src/audio.rs`). Packets at the start of an utterance may come in any order. A packet that comes after its turn was filled in makes that person's buffer longer, and it gets shorter again once packets come in good time. After a stall everything held up is played, a little faster by leaving out single periods of the voice, until the delay is gone: about 3 s after a stall of 0.3 s, under 6 s after one of 0.9 s. With debug logging on, the `levels` line (`flexspeak::voice`) shows each person's rebuilt, filled in, dropped and late packets and how much longer their buffer is.
+`voice-levels.json` beside `settings.json` holds the level of the last 300 people, by the start of their identity, so they start at the right volume. It stays on this computer. If you delete it, the levels are learned again.
+
+Each talker has their own buffer (`vendor/tsclientlib/src/audio.rs`). It grows when packets come late and shrinks once they come in time. After a stall, everything held up is played slightly faster until the delay is gone: about 3 s after a stall of 0.3 s, under 6 s after one of 0.9 s. With debug logging on, the `levels` line (`flexspeak::voice`) shows each person's rebuilt, filled in, dropped and late packets.
