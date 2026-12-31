@@ -76,6 +76,7 @@ fn changing_the_ranking_asks_the_server_again() {
 /// A month looked at stays through a visit to somebody's board, and no longer than that.
 #[test]
 fn an_earlier_month_is_a_press_away_and_stays_for_a_visit() {
+    use crate::monster::points::Day;
     let title = |rt: &Runtime<App>| {
         let all = rt.elements().into_iter();
         let mut titles = all.filter(|e| e.key.as_deref() == Some("monster-leaderboard-title"));
@@ -84,7 +85,9 @@ fn an_earlier_month_is_a_press_away_and_stays_for_a_visit() {
     let mut rt = runtime(monster_leaderboard, (1100.0, 1200.0));
     settle(&mut rt);
     assert_eq!(title(&rt), "December");
-    assert!(says(&rt, "23 days left"));
+    // By its own calendar: the scene's evening is the 9th there, west of here.
+    let today = Day::of(crate::clock::timestamp()).day;
+    assert!(says(&rt, &format!("{} days left", 31 - today)));
     click(&mut rt, "monster-month-back");
     settle(&mut rt);
     assert_eq!(title(&rt), "November");
