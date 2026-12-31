@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds a signed App Store archive of the iPhone app and exports it, or sends it to TestFlight.
-# Run on a Mac with Xcode signed in to the RIDR GmbH team (UZ6LYKHA7N). Over SSH, unlock the
+# Run on a Mac with Xcode signed in to the Apple developer team below. Over SSH, unlock the
 # login keychain in the same session first.
 #
 #   apps/ios/scripts/archive.sh            # archive + export to apps/ios/build/

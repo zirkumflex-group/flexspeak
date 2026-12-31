@@ -381,9 +381,9 @@ pub fn caffeine_names(s: &mut App) {
 pub fn caffeine_names_long(s: &mut App) {
     caffeine_names(s);
     let names = [
-        "Tristan_Wild1",
-        "Low Cortisol | Es eskaliert",
-        "Totalverweigerer Florian",
+        "Marlene_Wild7",
+        "Slow Morning | Bin gleich da",
+        "Kaffeetrinker Valentin",
     ];
     let state = &mut s.server_mut().state;
     for channel in state.channels.iter_mut().chain(state.current.as_mut()) {

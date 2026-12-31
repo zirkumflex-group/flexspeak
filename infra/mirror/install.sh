@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs or updates the Flexspeak update mirror on the Beelink. Build and test first, as
+# Installs or updates the Flexspeak update mirror on its host. Build and test first, as
 # yourself (not root), then install, from this directory:
 #   cargo test --locked && cargo build --release --locked && sudo ./install.sh
 # Safe to run again. DNS (updates.zirkumflex.io, proxied) is set up separately; see README.md.

@@ -21,7 +21,7 @@ import zipfile
 import release
 import ship
 
-# The people the Beelink's runner works for (ci.yml, .github/runner/oem/allow-job.ps1).
+# The people the self-hosted runner works for (ci.yml, .github/runner/oem/allow-job.ps1).
 TRUSTED = ("yungtristxn", "Jan-GJ")
 # ci.yml's job that compiles the release, and the one that says every check passed.
 PREBUILD = "Release build"
@@ -82,7 +82,7 @@ def pull_request(commit):
 
 def check_runs(head):
     """The runs of ci.yml on `head`, the last commit of a merged pull request, by people whose jobs
-    the Beelink takes. A pull request runs its own ci.yml, but one that was merged runs the one that
+    the self-hosted runner takes. A pull request runs its own ci.yml, but one that was merged runs the one that
     is on main now: whoever could change what these runs hand over has changed main already."""
     runs = api(f"actions/workflows/ci.yml/runs?event=pull_request&head_sha={head}")["workflow_runs"]
     return [run for run in runs

@@ -18,7 +18,7 @@ class PublishTests(unittest.TestCase):
     def test_the_last_matching_pattern_decides(self):
         patterns = ["**", "!docs/**", "!**.md", "docs/releases.md", "!scripts/test_*.py"]
         for path, wanted in {"apps/desktop/src/main.rs": True, "docs/a.png": False, "AGENTS.md": False,
-                             "apps/ios/HANDOFF.md": False, "docs/releases.md": True,
+                             "apps/ios/README.md": False, "docs/releases.md": True,
                              "scripts/test_ship.py": False, "scripts/test/x.py": True}.items():
             self.assertEqual(ship.matches(path, patterns), wanted, path)
 
@@ -48,7 +48,7 @@ class PublishTests(unittest.TestCase):
         for path in ("apps/ios/project.yml", "apps/ios/rust/src/lib.rs", ".github/workflows/ios.yml"):
             self.assertTrue(ship.triggers("ios.yml", [path]), path)
         for path in ("apps/desktop/src/client.rs", "packages/api/src/lib.rs", "vendor/tsclientlib/src/lib.rs",
-                     "Cargo.lock", "apps/ios/HANDOFF.md"):
+                     "Cargo.lock", "apps/ios/README.md"):
             self.assertFalse(ship.triggers("ios.yml", [path]), path)
         workflow = (ship.WORKFLOWS / "ios.yml").read_text(encoding="utf-8")
         lists = re.findall(r"    paths:\n((?:      .+\n)+)", workflow)

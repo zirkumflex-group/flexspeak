@@ -13,7 +13,7 @@ use crate::{
 
 /// Where the project lists what is counted and sent, one by one.
 const WHAT_IS_SENT: &str =
-    "https://github.com/zirkumflex-group/flexspeak#usage-data-and-problem-reports";
+    "https://github.com/zirkumflex-group/flexspeak/blob/main/docs/usage-data.md";
 
 impl App {
     pub(crate) fn update(&mut self, message: Message) -> Task {

@@ -4,7 +4,7 @@
 $allowed = @('yungtristxn', 'Jan-GJ')
 $repository = 'zirkumflex-group/flexspeak'
 function Refuse($why) {
-    Write-Output "::error::The Beelink runner only takes $repository jobs started by $($allowed -join ' or '): $why"
+    Write-Output "::error::The self-hosted runner only takes $repository jobs started by $($allowed -join ' or '): $why"
     exit 1
 }
 if ($env:GITHUB_REPOSITORY -ne $repository) { Refuse "this job is from $env:GITHUB_REPOSITORY" }

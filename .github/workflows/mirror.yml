@@ -1,6 +1,6 @@
 name: Mirror
 
-# The update mirror (infra/mirror): its own Cargo project, built and run on the Beelink, so
+# The update mirror (infra/mirror): its own Cargo project, built and run on its own host, so
 # nothing here deploys it. Not a required check, so it runs only when the mirror changes.
 on:
   pull_request:

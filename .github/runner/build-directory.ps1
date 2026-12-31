@@ -1,4 +1,4 @@
-# Tells the rest of a job on the Beelink's runner where it keeps what it builds:
+# Tells the rest of a job on the self-hosted runner where it keeps what it builds:
 #   ./.github/runner/build-directory.ps1 checks|release
 # "checks" is also the release's test, which builds the same things the same way.
 param([Parameter(Mandatory)][ValidateSet('checks', 'release')][string]$Kind)

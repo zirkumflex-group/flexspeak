@@ -1,44 +1,42 @@
 # Hosting the Flexspeak backend
 
-This guide is for the person who runs the server. You don't need to know Rust or how the server is built. You need to be comfortable typing commands on a Linux machine over SSH.
+For the person who runs the server. You need to be comfortable with a Linux shell over SSH; you don't need to know Rust.
 
-Wherever you see `collection.example.com`, use your own server name. Wherever you see `example.com`, use your own domain.
+Replace `collection.example.com` with your server's name and `example.com` with your domain everywhere.
 
 ## 1. What this is, and what you need
 
-Flexspeak is a TeamSpeak client. Its backend is a small server that keeps people's accounts, their synced settings and their Monster collections. This guide sets up that server.
+The backend keeps people's Flexspeak accounts, their synced settings and their Monster collections. It runs as three Docker containers:
 
-**Set up before the backend was renamed** (the folder `/opt/flexspeak-monster`, a service called `monster`)? Section 11 moves it to the new names, keeping all data.
-
-The setup has three parts, each running in its own Docker container:
-
-- **backend**: the server itself. It keeps everything in one database file.
-- **Caddy**: a web server in front of it. It is the only part reachable from the internet, and it gets and renews the HTTPS certificate by itself.
-- **Watchtower**: checks every 5 minutes whether a new version of the server was published, and if so, installs it and restarts the server.
+- **backend**: the server. It keeps everything in one database file.
+- **Caddy**: the web server in front of it, and the only part reachable from the internet. It gets and renews the HTTPS certificate by itself.
+- **Watchtower**: checks every 5 minutes for a new version of the server and installs it.
 
 You need:
 
-1. **A Linux machine with Docker** that is on all the time and has a public IP address. A small virtual server is enough: the server uses very little memory and disk.
-2. **A domain name** you control, so you can add DNS records to it (for example `example.com`). The server will live at a name under it, such as `collection.example.com`.
-3. **An account with Resend** (resend.com), which sends the emails with sign-in codes. Section 3 explains how to set it up.
+1. **A Linux machine with Docker** that is always on and has a public IP address. A small virtual server is enough.
+2. **A domain name** whose DNS records you can change.
+3. **An account with Resend** (resend.com), which sends the emails with sign-in codes.
+
+If your server was set up before the backend was renamed (folder `/opt/flexspeak-monster`, a service called `monster`), go to [section 11](#11-moving-a-server-from-before-the-rename).
 
 ## 2. Point a name at the machine (DNS)
 
-1. Find the public IP address of your machine. Your hosting provider shows it, or run this on the machine:
+1. Find the machine's public IP address. Run this on it, or look it up at your hosting provider:
 
    ```sh
    curl -4 https://ifconfig.me
    ```
 
-2. In the DNS settings of your domain (at the company where you registered it, or wherever its DNS is managed), add a record:
+2. Add a record in your domain's DNS settings:
 
    | Type | Name | Value |
    | --- | --- | --- |
    | `A` | `collection` | the IP address from step 1 |
 
-   The name `collection` makes `collection.example.com`. You can choose another name, but choose carefully: **it must never change later**, because the app is built with it, and passkeys are tied to it (see [Troubleshooting](#passkeys-stop-working-after-the-address-changed)).
+   This makes `collection.example.com`. You can choose another name, but **it must never change later**: the app is built with it, and passkeys are tied to it (see [Troubleshooting](#passkeys-stop-working-after-the-address-changed)).
 
-3. Wait until the name answers with your IP address. This can take from a few minutes to a few hours. Check it with:
+3. Wait until the name answers with your IP address. This takes from minutes to a few hours:
 
    ```sh
    nslookup collection.example.com
@@ -46,31 +44,31 @@ You need:
 
 ## 3. Set up email sending with Resend
 
-People sign in with a six-digit code the server emails them. Resend sends these emails. The menus below were right at the time of writing; if something looks different, check Resend's current documentation.
+If Resend's menus look different, check its current documentation.
 
 1. Create an account at https://resend.com.
-2. In the dashboard, open **Domains** and choose **Add Domain**. Enter the domain the emails should come from, such as `example.com`.
-3. Resend shows a list of DNS records (usually a few `TXT` records and one `MX` record). Add each of them, exactly as shown, in the DNS settings of that domain, the same place as in section 2. These records prove to other mail servers that Resend may send for your domain.
-4. Back in Resend, start the verification on the domain's page. Wait until the domain shows as **Verified**. This can take from minutes to a few hours.
-5. On the same domain's page, turn **click tracking** off (and open tracking too, if it is on). Click tracking rewrites links in emails, which the sign-in emails don't need and which makes them look less trustworthy.
-6. Open **API Keys** and choose **Create API Key**. Give it a name such as `flexspeak-collection`. Set its permission to **Sending access** only, and if offered, limit it to the domain from step 2.
-7. Copy the key. It starts with `re_` and is shown only once. You will put it in the `.env` file in section 4.
-8. Choose the sender address for the emails, such as `collection@example.com`. It must be on the domain you verified. It doesn't need a real mailbox.
+2. Open **Domains**, choose **Add Domain** and enter the domain the emails should come from, such as `example.com`.
+3. Add every DNS record Resend shows (usually a few `TXT` and one `MX`), exactly as shown, in that domain's DNS settings. They prove that Resend may send for your domain.
+4. Start the verification on the domain's page. Wait until the domain shows as **Verified**, which takes from minutes to a few hours.
+5. On the same page, turn **click tracking** off, and open tracking too. It rewrites the links in emails.
+6. Open **API Keys** and choose **Create API Key**. Name it, for example `flexspeak-collection`, set its permission to **Sending access**, and if offered, limit it to your domain.
+7. Copy the key. It starts with `re_` and is shown only once. It goes into `.env` in section 4.
+8. Choose a sender address on the verified domain, such as `collection@example.com`. It doesn't need a mailbox.
 
-Resend's free plan allowed about 100 emails a day at the time of writing; check their pricing page. Each sign-in with a code sends one email; signing in with a passkey sends none.
+Each sign-in with a code sends one email; a passkey sends none. Resend's free plan has a daily limit, about 100 emails when this was written.
 
 ## 4. First start on the machine
 
-All commands below are run on the machine, over SSH. They use `sudo` because Docker needs administrator rights.
+Run all commands on the machine.
 
-1. Install Docker Engine with its Compose plugin. Follow the instructions for your Linux distribution at https://docs.docker.com/engine/install/. Then check that both work:
+1. Install Docker Engine with its Compose plugin as https://docs.docker.com/engine/install/ says for your distribution. Check both:
 
    ```sh
    sudo docker version
    sudo docker compose version
    ```
 
-2. Make sure the machine accepts connections on ports 80 and 443. If your hosting provider has a firewall in its web dashboard, allow incoming TCP on ports 80 and 443 there (and UDP on 443, which makes HTTPS a little faster but isn't required). Port 80 is needed for getting the certificate.
+2. Allow incoming TCP on ports 80 and 443, also in your provider's firewall. Port 80 is needed for the certificate. UDP on 443 is optional and makes HTTPS a little faster.
 
 3. Make a folder for the server and go into it:
 
@@ -90,59 +88,55 @@ All commands below are run on the machine, over SSH. They use `sudo` because Doc
    sudo chmod +x backup.sh
    ```
 
-5. Make your own settings file from the example, and make it readable only by administrators, since it holds your Resend key:
+5. Make your settings file. Only administrators may read it, since it holds your Resend key:
 
    ```sh
    sudo cp .env.example .env
    sudo chmod 600 .env
    ```
 
-6. Open it in a text editor:
+6. Fill it in:
 
    ```sh
    sudo nano .env
    ```
 
-   Fill in every value. Each one has a comment above it saying what it is:
-
-   - `DOMAIN`: the name from section 2, such as `collection.example.com`, without `https://`.
-   - `ACME_EMAIL`: your own email address. The certificate authority writes to it only if something is wrong with the certificate.
-   - `RESEND_API_KEY`: the key from section 3, step 7.
-   - `MAIL_FROM`: a name and the sender address from section 3, step 8, in double quotes, such as `"Flexspeak <collection@example.com>"`.
+   | Setting | Value |
+   | --- | --- |
+   | `DOMAIN` | The name from section 2, such as `collection.example.com`, without `https://` |
+   | `ACME_EMAIL` | Your own email address. The certificate authority writes to it only if something is wrong with the certificate |
+   | `RESEND_API_KEY` | The key from section 3, step 7 |
+   | `MAIL_FROM` | A name and the sender address from section 3, step 8, in double quotes, such as `"Flexspeak <collection@example.com>"` |
 
    In nano, save with Ctrl+O and Enter, and leave with Ctrl+X.
 
-7. Start everything:
+7. Start everything. The first time, this downloads the images:
 
    ```sh
    sudo docker compose up -d
    ```
 
-   The first time, this downloads the images, which takes a minute or two. Caddy starts only once the server reports itself healthy.
+   If it fails with "pull access denied" or "unauthorized", the server's image isn't public; see section 5.
 
-8. Check that all three containers are running:
+8. Check that all three containers run. `backend` says `healthy` after about half a minute, and Caddy starts only then:
 
    ```sh
    sudo docker compose ps
    ```
 
-   `backend` should say `healthy` after about half a minute.
-
-9. Check the server from the internet. Run this on any computer:
+9. Check the server from any computer:
 
    ```sh
    curl -i https://collection.example.com/health
    ```
 
-   The first line of the answer should be `HTTP/2 200`. Getting the certificate can take a minute after the first start; if this fails at first, wait and try again. If it keeps failing, see [Troubleshooting](#the-https-certificate-isnt-issued).
+   The first line should be `HTTP/2 200`. The certificate can take a minute after the first start. If it keeps failing, see [Troubleshooting](#the-https-certificate-isnt-issued).
 
-10. Set up nightly backups now, as described in [section 8](#8-backups).
-
-If step 7 fails right away with "pull access denied" or "unauthorized", the server's image isn't public yet. See section 5.
+10. Set up nightly backups now ([section 8](#8-backups)).
 
 ## 5. Access to the server's image
 
-GitHub publishes the server as a container image at `ghcr.io/zirkumflex-group/flexspeak-backend`. Your machine downloads it from there. Whether it can do so without a password depends on the package's visibility, which a GitHub administrator of the repository sets once. The steps below match GitHub at the time of writing; check GitHub's current documentation if they differ.
+The machine downloads the server from `ghcr.io/zirkumflex-group/flexspeak-backend`. Whether that needs a password depends on the package's visibility on GitHub.
 
 **Option A, recommended: make the package public.** An administrator of the `zirkumflex-group` organisation does this once, after the first image was published:
 
@@ -150,18 +144,18 @@ GitHub publishes the server as a container image at `ghcr.io/zirkumflex-group/fl
 2. Open **Package settings**.
 3. Under **Danger Zone**, choose **Change visibility** and set it to **Public**.
 
-If public packages aren't offered, the organisation's settings may forbid them (organisation **Settings**, then **Packages**). A public package only lets people download the server, which is open source anyway; it doesn't let anyone change it.
+If public packages aren't offered, the organisation's settings may forbid them (**Settings**, then **Packages**). A public package can be downloaded by anyone but not changed.
 
 **Option B: keep it private and give the machine a read-only token.**
 
-1. A GitHub user with access to the package creates a personal access token (classic) with only the `read:packages` permission: GitHub, **Settings**, **Developer settings**, **Personal access tokens**, **Tokens (classic)**.
-2. On the machine, sign Docker in with it. Replace `GITHUB_USER` with that user's GitHub name; paste the token when asked for a password:
+1. A GitHub user with access to the package creates a personal access token (classic) with only the `read:packages` permission: **Settings**, **Developer settings**, **Personal access tokens**, **Tokens (classic)**.
+2. Sign Docker in on the machine. Replace `GITHUB_USER` with that user's name, and paste the token as the password:
 
    ```sh
    sudo docker login ghcr.io -u GITHUB_USER
    ```
 
-3. Watchtower needs the same sign-in to download updates. In `compose.yaml`, under `watchtower:` and its `volumes:`, add this line below the existing one (check Watchtower's documentation if updates still fail to download):
+3. Watchtower needs the same sign-in. In `compose.yaml`, under `watchtower:` and its `volumes:`, add this line below the existing one (check Watchtower's documentation if updates still fail):
 
    ```yaml
          - /root/.docker/config.json:/config.json:ro
@@ -176,25 +170,26 @@ If public packages aren't offered, the organisation's settings may forbid them (
 
 ## 6. Point the app at it
 
-The address is built into Flexspeak, and people can't change it in the app. It is set in `.cargo/config.toml` at the top of the repository:
+The address is built into Flexspeak and can't be changed in the app. It is set in `.cargo/config.toml` at the top of the repository:
 
 ```toml
 [env]
 FLEXSPEAK_BACKEND_URL = "https://collection.zirkumflex.io"
 ```
 
-Use exactly this form: with `https://`, without a slash or anything else at the end. Every build reads it, on your computer, in CI and for releases, so a moved server needs a change there and a new release. To try another server on your own computer, set the variable when building, which wins over the file: `FLEXSPEAK_BACKEND_URL=https://collection.example.com cargo run`. Set it to nothing for a build that keeps the cans on the computer and never goes online.
+- Write it with `https://` and nothing after the name, not even a slash.
+- Every build reads it, in CI and for releases too. A moved server needs a change there and a new release.
+- An environment variable wins over the file: `FLEXSPEAK_BACKEND_URL=https://collection.example.com cargo run`.
+- Set to nothing, the build keeps the cans on the computer and never goes online.
 
 ## 7. How updates arrive
 
-You don't need to do anything for updates:
+Updates install themselves:
 
-1. When a change to the server is merged into the `main` branch on GitHub, a GitHub workflow tests it, builds a new image and publishes it with two names: `latest` and the commit's ID (a long string of letters and digits, called the commit SHA).
-2. Watchtower, on your machine, checks every 5 minutes whether `latest` changed. When it did, it downloads the new image, restarts the server with it, and deletes the old image.
+1. A change to the server is merged into `main` on GitHub. A workflow tests it and publishes a new image with two names: `latest` and the commit's ID (its SHA).
+2. Watchtower sees the new `latest` at its next check, downloads it, restarts the server and deletes the old image.
 
-A change usually reaches your machine within about half an hour of being merged: the workflow needs some minutes to test and build, then Watchtower notices it at its next check. During the restart the server is unavailable for a few seconds.
-
-To see what Watchtower did:
+This usually takes less than half an hour. The server is away for a few seconds during the restart. To see what Watchtower did:
 
 ```sh
 cd /opt/flexspeak
@@ -203,7 +198,7 @@ sudo docker compose logs --tail 50 watchtower
 
 ### Updating by hand
 
-To get the newest version immediately instead of waiting:
+To get the newest version at once:
 
 ```sh
 cd /opt/flexspeak
@@ -211,7 +206,7 @@ sudo docker compose pull backend
 sudo docker compose up -d backend
 ```
 
-To update Caddy and Watchtower themselves (they don't update automatically; doing this every few months is enough):
+Caddy and Watchtower don't update themselves. Every few months, run:
 
 ```sh
 cd /opt/flexspeak
@@ -221,20 +216,22 @@ sudo docker compose up -d
 
 ### Going back to an earlier version
 
-If a new version misbehaves, you can run the build of any earlier commit.
+You can run the build of any earlier commit.
 
-1. Find the commit's SHA. On GitHub, the package page (organisation, **Packages**, `flexspeak-backend`) lists the published versions with their tags; or open the repository's commit list and copy the full SHA of the commit you want.
-2. Take a backup first (see section 8):
+1. Find the commit's full SHA: on the package page (organisation, **Packages**, `flexspeak-backend`), where it is a tag, or in the repository's commit list.
+2. Take a backup:
 
    ```sh
    sudo /opt/flexspeak/backup.sh
    ```
 
-3. Open `.env` and add a line at the end, with the SHA in place of `<commit sha>`:
+3. Open `.env`:
 
    ```sh
    sudo nano /opt/flexspeak/.env
    ```
+
+   Add this line at the end, with the SHA in place of `<commit sha>`:
 
    ```
    BACKEND_IMAGE=ghcr.io/zirkumflex-group/flexspeak-backend:<commit sha>
@@ -247,15 +244,15 @@ If a new version misbehaves, you can run the build of any earlier commit.
    sudo docker compose up -d backend
    ```
 
-The server now stays on that version: Watchtower watches that exact tag, which never changes. To follow new versions again, delete the `BACKEND_IMAGE` line from `.env` and run `sudo docker compose up -d backend` again.
+The server stays on that version. To follow new versions again, delete the `BACKEND_IMAGE` line and run `sudo docker compose up -d backend` again.
 
-A newer version may have changed the database in a way an older one doesn't understand. If the older version doesn't start, restore the backup from step 2 (section 8).
+A newer version may have changed the database in a way the older one doesn't understand. If the older version doesn't start, [restore](#restoring-a-backup) a backup taken before the newer version first ran; what was saved since is then lost.
 
 ## 8. Backups
 
-All accounts, collections and settings are in one database file inside a Docker volume (a storage area Docker manages) named `flexspeak_backend-data`. If the machine's disk is lost, so is everything, unless you have backups.
+All accounts, collections and settings are in one database file in the Docker volume `flexspeak_backend-data`. Without backups, losing the disk loses everything.
 
-`backup.sh` asks the running server for a consistent copy of the database (copying the file directly while the server writes to it could give a broken copy), saves it as a dated file such as `backups/flexspeak-2026-11-12-031500.sqlite`, and deletes copies older than 14 days.
+`backup.sh` asks the running server for a consistent copy and saves it as a dated file, such as `backups/flexspeak-2026-11-12-031500.sqlite`. It deletes copies older than 14 days. Don't copy the database file directly while the server runs: that copy can be broken.
 
 ### Taking a backup by hand
 
@@ -263,19 +260,17 @@ All accounts, collections and settings are in one database file inside a Docker 
 sudo /opt/flexspeak/backup.sh
 ```
 
-It prints where it saved the copy. To keep copies somewhere else, give a folder: `sudo /opt/flexspeak/backup.sh /path/to/folder`. To keep them longer than 14 days, set `KEEP_DAYS`: `sudo KEEP_DAYS=30 /opt/flexspeak/backup.sh`.
+It prints where it saved the copy. For another folder: `sudo /opt/flexspeak/backup.sh /path/to/folder`. To keep copies longer than 14 days: `sudo KEEP_DAYS=30 /opt/flexspeak/backup.sh`.
 
 ### Every night, automatically
 
-1. Open the administrator's scheduled tasks (cron):
+1. Open the administrator's scheduled tasks. If it asks for an editor, choose `nano`:
 
    ```sh
    sudo crontab -e
    ```
 
-   If it asks which editor to use, choose `nano`.
-
-2. Add this line at the end. It runs the backup every night at 03:15, machine time, and writes what happened to a log file:
+2. Add this line at the end. It takes a backup every night at 03:15, machine time, and writes a log:
 
    ```
    15 3 * * * /opt/flexspeak/backup.sh >> /opt/flexspeak/backup.log 2>&1
@@ -283,20 +278,20 @@ It prints where it saved the copy. To keep copies somewhere else, give a folder:
 
 3. Save and leave (in nano: Ctrl+O, Enter, Ctrl+X).
 
-4. The next day, check that it worked:
+4. Check the next day that it worked:
 
    ```sh
    sudo tail /opt/flexspeak/backup.log
    sudo ls -l /opt/flexspeak/backups
    ```
 
-Backups on the same machine don't help if the machine is lost. Copy the `backups` folder to another place regularly, for example with your hosting provider's snapshot feature or by downloading it with `scp`. The copies hold every account's email address: keep them private.
+Copy the `backups` folder to another place regularly, for example with your provider's snapshots or `scp`: backups on the same machine are lost with it. The copies hold every account's email address, so keep them private.
 
 ### Restoring a backup
 
-This replaces everything on the server with the backup. Anything that happened after the backup was taken is lost.
+This replaces everything on the server. Whatever happened after the backup is lost.
 
-1. Go to the folder and see which copies you have:
+1. See which copies you have:
 
    ```sh
    cd /opt/flexspeak
@@ -309,14 +304,14 @@ This replaces everything on the server with the backup. Anything that happened a
    sudo docker compose stop backend
    ```
 
-3. Put the copy in place. Replace `flexspeak-2026-11-12-031500.sqlite` with the file you chose in step 1 (a copy from before the rename, named `monster-…`, works the same). This removes the database's working files and gives the copy to the server's user:
+3. Put the copy in place. Replace `flexspeak-2026-11-12-031500.sqlite` with the file you chose; a copy named `monster-…`, from before the rename, works the same. This removes the database's working files and gives the copy to the server's user:
 
    ```sh
    sudo docker compose run --rm --no-deps --user root -v "$PWD/backups:/backups:ro" backend \
      sh -c "rm -f /data/flexspeak.sqlite-wal /data/flexspeak.sqlite-shm && cp /backups/flexspeak-2026-11-12-031500.sqlite /data/flexspeak.sqlite && chown backend:backend /data/flexspeak.sqlite"
    ```
 
-4. Start the server again, and check it:
+4. Start the server again and check it:
 
    ```sh
    sudo docker compose up -d backend
@@ -325,45 +320,48 @@ This replaces everything on the server with the backup. Anything that happened a
 
 ## 9. What the server stores about people
 
-For each account, the server stores:
+For each account:
 
-- the email address, which no other user is shown, and a username, which they are. It is `User` and a number until the person picks one;
-- passkeys: their public key and when they were made and last used (no secrets: the private part of a passkey never leaves the person's device);
-- linked TeamSpeak identities: their ID and public key, never a private key;
-- the person's collection;
-- usage data, if the person has it switched on: for each day, totals such as time in calls by the hour, and with whom and in which channels, by name and TeamSpeak ID. The people named may not use Flexspeak. Only the person whose account it is can fetch it, and they can delete it in the app;
-- the app's settings, as the app sends them. The server never looks inside them; which settings these are is decided by the app;
-- sessions and sign-in codes, only as hashes (scrambled one-way, so they can't be read back), which run out after 30 days and 10 minutes respectively.
+- the email address, which no other user sees, and a username, which they do. It is `User` and a number until the person picks one
+- passkeys: their public key and when they were made and last used. The private part never leaves the person's device
+- linked TeamSpeak identities: their ID and public key, never a private key
+- the person's collection
+- usage data, if the person has it switched on: for each day, totals such as time in calls by the hour, and with whom and in which channels, by name and TeamSpeak ID. The people named may not use Flexspeak. Only the account's owner can fetch it, and they can delete it in the app
+- the app's settings, which the server never looks inside
+- sessions and sign-in codes, only as hashes that can't be read back. They run out after 30 days and 10 minutes
 
-If you turn on saved channel chat (the `TEAMSPEAK_WEBQUERY_*` settings in `.env`; [`README.md`](README.md#saved-channel-chat) says how), it also keeps what is said in your TeamSpeak server's channels: the text, when, and the writer's name and ID, including people who don't use Flexspeak. Lines are kept 30 days, at most 500 per channel; backups keep their copies as long as the backups are kept.
+If you turn on saved channel chat (the `TEAMSPEAK_WEBQUERY_*` settings in `.env`; see [`README.md`](README.md#saved-channel-chat)), it also keeps what is said in your TeamSpeak server's channels: the text, when, and the writer's name and ID, including people who don't use Flexspeak. Lines are kept 30 days, at most 500 per channel. Backups keep their copies for as long as the backups are kept.
 
-Not tied to any account, it keeps reports of crashes and problems from people's apps for 90 days: the app's version, the operating system, processor and memory size, and what failed where in the code, under a random number for each computer. To read them:
+Not tied to any account:
+
+- reports of crashes and problems from people's apps, kept 90 days: the app's version, the operating system, processor and memory size, and what failed where in the code, under a random number for each computer
+- for rate limits (for example, at most 5 sign-in codes per address per hour), records naming an email address or an IP address, kept about an hour
+
+To read the reports of the last 7 days:
 
 ```sh
 cd /opt/flexspeak
 sudo docker compose exec backend flexspeak-backend reports 7
 ```
 
-For its rate limits (for example, at most 5 sign-in codes per address per hour), it also keeps short-lived records naming an email address or a network (IP) address, for about an hour.
-
-The server's log lists each request's method, path and result. It doesn't record settings, codes or session tokens. Caddy, as set up here, keeps no access log.
+The server's log lists each request's method, path and result, never settings, codes or session tokens. Caddy, as set up here, keeps no access log.
 
 ### Deleting someone's data on request
 
-People can delete their own account in Flexspeak, if the app version they use offers it. If someone asks you instead, run this with their email address:
+People can delete their account in Flexspeak. If someone asks you instead, run this with their email address; the server keeps running:
 
 ```sh
 cd /opt/flexspeak
 sudo docker compose exec backend flexspeak-backend delete-account person@example.com
 ```
 
-It answers `deleted the account of ... and everything in it`, or `there is no account with the address ...`. It removes the account, the collection, the usage data, the settings, the passkeys, the linked identities and the sessions, the same as when people delete their account themselves. The server keeps running.
+It answers `deleted the account of ... and everything in it`, or `there is no account with the address ...`. It removes the account, the collection, the usage data, the settings, the passkeys, the linked identities, the sessions and the saved chat lines those identities wrote.
 
-Backups taken before still contain the account until they are deleted after 14 days (or whatever `KEEP_DAYS` is). Tell the person so, or delete older backups by hand.
+Backups from before still contain the account until they are deleted after 14 days (or whatever `KEEP_DAYS` is). Tell the person so, or delete older backups by hand.
 
 ## 10. Troubleshooting
 
-To see what a part is doing, read its log. These show the last 100 lines of each:
+Read the logs first:
 
 ```sh
 cd /opt/flexspeak
@@ -374,34 +372,34 @@ sudo docker compose logs --tail 100 watchtower
 
 ### The server doesn't start
 
-Run `sudo docker compose up -d` again and read the message. "Set DOMAIN in .env" (or another name) means that value is missing from `.env`. Otherwise, the server's log (above) says what is wrong on a line starting with `not starting:`.
+Run `sudo docker compose up -d` again and read the message. "Set DOMAIN in .env" (or another name) means that value is missing from `.env`. Otherwise, the server's log says why on a line starting with `not starting:`.
 
 ### The HTTPS certificate isn't issued
 
-Caddy's log mentions `certificate` or `acme` with an error. Check, in this order:
+Caddy's log mentions `certificate` or `acme` with an error. Check in this order:
 
-1. The name points at this machine: `nslookup collection.example.com` shows the machine's IP address.
-2. Ports 80 and 443 are open to the internet, in the provider's firewall and on the machine. Nothing else on the machine uses them (for example another web server): `sudo ss -tlnp | grep -E ':(80|443) '` should show only Docker.
+1. `nslookup collection.example.com` shows the machine's IP address.
+2. Ports 80 and 443 are open, in the provider's firewall and on the machine, and only Docker uses them: `sudo ss -tlnp | grep -E ':(80|443) '`.
 3. `DOMAIN` in `.env` is exactly the name, without `https://` and without a slash.
 
-After fixing something, restart Caddy with `sudo docker compose restart caddy`. If you tried many times, the certificate authority may make you wait up to an hour before trying again.
+Then restart Caddy with `sudo docker compose restart caddy`. After many tries, the certificate authority may make you wait up to an hour.
 
 ### Sign-in emails don't arrive
 
 1. Ask the person to look in their spam folder.
-2. In the Resend dashboard, open the list of sent emails (**Emails** or **Logs**). If the email is listed as delivered, the problem is on the receiving side. If it bounced, Resend says why.
-3. If it isn't listed at all, look in the server's log for `sign-in code not sent`. Common causes: the API key is wrong or was deleted; the address in `MAIL_FROM` isn't on the verified domain; the domain isn't verified (yet); the daily limit of your Resend plan is used up.
+2. Look for the email in Resend's dashboard (**Emails** or **Logs**). If it was delivered, the problem is on the receiving side. If it bounced, Resend says why.
+3. If it isn't listed, look in the server's log for `sign-in code not sent`. Common causes: a wrong or deleted API key, a `MAIL_FROM` address outside the verified domain, a domain that isn't verified, or Resend's daily limit.
 4. After changing `.env`, apply it with `sudo docker compose up -d backend`.
 
-The server sends at most one code per address per minute, and a few per hour, so asking again and again doesn't help.
+The server sends one address at most one code a minute and 5 an hour.
 
 ### Passkeys stop working after the address changed
 
-Every passkey is tied to the server's name (`DOMAIN`). If the name changes, all existing passkeys stop working, and people can't sign in with them. There is no way to move passkeys to a new name. So keep the name. If it has to change anyway, everyone signs in with an emailed code; their accounts and collections are kept.
+Passkeys are tied to the server's name (`DOMAIN`) and can't be moved to a new one, so keep the name. If it has to change, everyone signs in with an emailed code; accounts and collections are kept.
 
 ### "permission denied" or "unable to open database file" in the server's log
 
-The server runs as an unprivileged user (user ID 10001), not as root, and must be able to write to `/data`. The named volume this setup uses is set up correctly by Docker. The problem appears when `/data` is replaced with a folder of the machine that root owns. Either go back to the named volume, or give the folder to that user:
+The server runs as user ID 10001, not as root, and must be able to write to `/data`. The volume in this setup is right by itself. The problem appears when `/data` is a folder of the machine that root owns. Go back to the named volume, or give the folder to that user:
 
 ```sh
 sudo chown -R 10001:10001 /path/to/the/folder
@@ -409,16 +407,16 @@ sudo chown -R 10001:10001 /path/to/the/folder
 
 ## 11. Moving a server from before the rename
 
-The backend used to be called the Monster server. A server set up then runs as the compose project `flexspeak-monster`, with a service `monster`, the volumes `flexspeak-monster_monster-data`, `…_caddy-data` and `…_caddy-config`, and the image `ghcr.io/zirkumflex-group/flexspeak-monster`, which no longer gets new versions. `migrate.sh` moves it to the current names once. No account, collection or setting is lost, the HTTPS certificate comes along, and the old volumes stay untouched until you remove them.
+The backend used to be called the Monster server: compose project `flexspeak-monster`, service `monster`, volumes `flexspeak-monster_monster-data`, `…_caddy-data` and `…_caddy-config`, and the image `ghcr.io/zirkumflex-group/flexspeak-monster`, which gets no new versions. `migrate.sh` moves it to the current names once. Accounts, collections, settings and the HTTPS certificate come along, and the old volumes stay untouched until you remove them.
 
-1. Make sure the machine can download the new image, `flexspeak-backend`: it is a new package on GitHub, so an administrator sets its visibility once, as in section 5 (or the machine's read-only token covers it already).
-2. Take a backup, to be safe:
+1. Make sure the machine can download the new image, `flexspeak-backend` (section 5). It is a new package on GitHub with a visibility of its own.
+2. Take a backup:
 
    ```sh
    sudo /opt/flexspeak-monster/backup.sh
    ```
 
-3. In the server's folder, replace the setup's files with the new ones. `.env` stays as it is:
+3. Replace the setup's files with the new ones. `.env` stays as it is:
 
    ```sh
    cd /opt/flexspeak-monster
@@ -429,38 +427,38 @@ The backend used to be called the Monster server. A server set up then runs as t
    sudo chmod +x backup.sh migrate.sh
    ```
 
-4. If `.env` has a `MONSTER_IMAGE` line (section 7, "Going back to an earlier version"), delete it.
-5. Run the move. It stops the old server, copies its volumes to the new names, and starts the new one; the server renames its database file on first start:
+4. If `.env` has a `MONSTER_IMAGE` line, delete it.
+5. Run the move. It stops the old server, copies its volumes to the new names and starts the new one, which renames its database file:
 
    ```sh
    sudo ./migrate.sh
    ```
 
-6. Check the server as in section 4 (`sudo docker compose ps`, then `/health` in a browser), and that the app still signs in and shows your collection.
-7. Once all is well, remove the old volumes, as the script's last lines say:
+6. Check the server as in section 4, steps 8 and 9, and that the app still signs in and shows your collection.
+7. Then remove the old volumes:
 
    ```sh
    sudo docker volume rm flexspeak-monster_monster-data flexspeak-monster_caddy-data flexspeak-monster_caddy-config
    ```
 
-The folder can keep its old name: nothing depends on it except your nightly backup line in cron, which keeps working. Backups now come out as `flexspeak-….sqlite`; `backup.sh` cleans up old `monster-….sqlite` copies too.
+The folder can keep its old name, and your nightly backup line in cron keeps working. In this guide's commands, use `/opt/flexspeak-monster` instead of `/opt/flexspeak`. New backups are named `flexspeak-….sqlite`; `backup.sh` cleans up old `monster-….sqlite` copies too.
 
-To go back before step 7: `sudo docker compose down`, put the old files back, and `sudo docker compose up -d`. The old server then runs on its untouched volume, without anything saved since the move.
+To go back before step 7: `sudo docker compose down`, put the old files back, and `sudo docker compose up -d`. The old server runs on its untouched volume, without anything saved since the move.
 
 ## Hosting on Railway instead
 
-Railway (railway.com) is a hosting service that builds and runs the server for you, so you don't need your own machine, Caddy or Watchtower: Railway provides HTTPS and redeploys on every push to `main` by itself. It costs money depending on use. The menus and options below are as understood at the time of writing; check Railway's current documentation for each step.
+Railway (railway.com) builds and runs the server for you. You need no machine, Caddy or Watchtower: it provides HTTPS and redeploys on every push to `main`. It costs money depending on use. Check its current documentation where a step looks different.
 
-1. Create a Railway project and add a service from the GitHub repository `zirkumflex-group/flexspeak` (Railway asks for access to GitHub).
-2. In the service's settings, set the Dockerfile path to `packages/backend/Dockerfile`. The build must use the repository's root folder, not `packages/backend/`, because it needs a shared folder outside it.
-3. Add a volume to the service, mounted at `/data`.
-4. Set **watch paths** so that only server changes cause a new deploy: `packages/backend/**` and `packages/api/**`.
-5. Give the service a domain: either Railway's own generated one, or your own name with the DNS record Railway shows. Decide once: as with any host, passkeys are tied to the name.
+1. Create a Railway project and add a service from the GitHub repository `zirkumflex-group/flexspeak`.
+2. Set the Dockerfile path to `packages/backend/Dockerfile`. The build must use the repository's root folder, not `packages/backend/`, because it needs a shared folder outside it.
+3. Add a volume, mounted at `/data`.
+4. Set **watch paths** so that only server changes cause a deploy: `packages/backend/**` and `packages/api/**`.
+5. Give the service a domain: Railway's own, or yours with the DNS record Railway shows. Decide once: passkeys are tied to the name.
 6. Set the variables:
-   - `PUBLIC_URL`: `https://` followed by that domain, such as `https://collection.example.com`;
-   - `RESEND_API_KEY` and `MAIL_FROM`, as in section 3;
-   - don't set `PORT` yourself. The server listens on the port in `PORT`, or `8787` if there is none. Make sure Railway sends traffic to the port the server listens on; its networking settings show which port it uses (check Railway's documentation).
-7. If Railway's volume is owned by root, the server can't write to it. Then set the variable `RAILWAY_RUN_UID=0` to run it as root (check Railway's documentation on volume permissions).
+   - `PUBLIC_URL`: `https://` followed by that domain, such as `https://collection.example.com`
+   - `RESEND_API_KEY` and `MAIL_FROM`, as in section 3
+   - not `PORT`. The server listens on the port in `PORT`, or `8787` if there is none. Make sure Railway's networking settings send traffic to that port
+7. If the volume is owned by root, the server can't write to it. Then set `RAILWAY_RUN_UID=0` to run it as root.
 8. Deploy, and check `https://<your domain>/health` as in section 4, step 9.
 
-Railway then deploys every push to `main` that changes those paths. It doesn't use the image GitHub publishes, and `backup.sh` doesn't apply there: use Railway's own volume backups (check whether your plan includes them).
+Railway doesn't use the image GitHub publishes, and `backup.sh` doesn't apply there. Use Railway's volume backups, if your plan includes them.
