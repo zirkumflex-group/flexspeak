@@ -18,7 +18,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 pub use flexspeak_api as api;
-pub use flexspeak_api::monster::{Flavour, OTHER, Ranking, Rarity, Standing, draw, from_hash};
+pub use flexspeak_api::monster::{Flavour, OTHER, Ranking, Rarity, draw, from_hash};
+pub use flexspeak_api::points::{self, Month, Tally};
 pub use list::{cards, flavour_by_id, flavour_index, flavour_or_other, flavours, offered};
 #[allow(unused_imports)] // The iPhone app has only its own identity.
 pub use online::TEAMSPEAK_SOURCE;
@@ -37,6 +38,8 @@ pub mod facts;
 pub mod list;
 #[path = "monster/online.rs"]
 mod online;
+#[path = "monster/places.rs"]
+pub mod places;
 #[path = "monster/reveal.rs"]
 mod reveal;
 #[path = "monster/storage.rs"]
@@ -49,6 +52,9 @@ pub use caffeine::{
     CAFFEINE_WEIGHT_KG, CAFFEINE_WEIGHT_RANGE, Caffeine, DRINKING_MINUTES, Levels,
     caffeine_half_life_hours, caffeine_text,
 };
+#[allow(unused_imports)] // Only the iPhone app lists people by their rank alone.
+pub use places::ranked;
+pub use places::{Person, standing};
 pub use reveal::{Beat, DRIP_MS, Lit, Reveal, Unboxed, gather_ms};
 pub use storage::path;
 use storage::{UNREADABLE, open_database, read_collection, read_local};
@@ -278,55 +284,6 @@ impl Section {
             Self::Person(_) => Some(Self::Leaderboard),
         }
     }
-}
-
-/// Someone on the leaderboard, as the server ranks them. Their cans aren't in the list; opening
-/// their board fetches them (`Visit`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Person {
-    /// Their account's id on the server.
-    pub user: i64,
-    pub name: String,
-    /// The person signed in, among the rest.
-    pub you: bool,
-    /// Counted by the server from the cards it rolled.
-    pub standing: Standing,
-}
-
-impl From<api::LeaderboardRow> for Person {
-    fn from(row: api::LeaderboardRow) -> Self {
-        Self {
-            user: row.user,
-            name: row.name,
-            you: row.you,
-            standing: row.standing,
-        }
-    }
-}
-
-/// Where a collection stands on the leaderboard.
-pub fn standing(cans: &[Can]) -> Standing {
-    Standing::count(cans.iter().map(|can| (can.flavour.as_str(), can.rarity)))
-}
-
-/// The people on the leaderboard, best first. The server sends them in this order already;
-/// sorting again keeps a list fetched for another ranking right until the new one arrives. Ties
-/// keep the order they come in, so a tie never shuffles. You are left out unless `listed`, so
-/// Hide Me takes effect before the server answers. Others are there once they have a card: the
-/// server lists every account, also one that only keeps settings.
-pub fn ranked(people: &[Person], ranking: Ranking, listed: bool) -> Vec<&Person> {
-    let mut rows: Vec<&Person> = people
-        .iter()
-        .filter(|person| {
-            if person.you {
-                listed
-            } else {
-                person.standing.cards > 0
-            }
-        })
-        .collect();
-    rows.sort_by_key(|person| std::cmp::Reverse(person.standing.score(ranking)));
-    rows
 }
 
 /// The rarest of these cans, and of those the newest.

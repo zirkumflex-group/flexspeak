@@ -68,7 +68,7 @@ impl Day {
         Self(self.0 + days)
     }
 
-    fn from_date(year: i64, month: i64, day: i64) -> Self {
+    pub(crate) fn from_date(year: i64, month: i64, day: i64) -> Self {
         // Counts from the first of March, so a leap day is a year's last day.
         let year = if month <= 2 { year - 1 } else { year };
         let era = year.div_euclid(400);
@@ -77,7 +77,16 @@ impl Day {
         Self(era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468)
     }
 
-    fn date(self) -> (i64, i64, i64) {
+    /// Its number, counted from 1 January 1970, and the day with a number.
+    pub(crate) fn number(self) -> i64 {
+        self.0
+    }
+
+    pub(crate) fn numbered(days: i64) -> Self {
+        Self(days)
+    }
+
+    pub(crate) fn date(self) -> (i64, i64, i64) {
         let shifted = self.0 + 719_468;
         let era = shifted.div_euclid(146_097);
         let of_era = shifted.rem_euclid(146_097);

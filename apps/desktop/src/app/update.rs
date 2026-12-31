@@ -166,6 +166,11 @@ impl App {
             Message::MonsterMore => self.monster.shown += monster::PAGE,
             Message::MonsterShow(section) => {
                 self.ui.monster.leave();
+                // The month looked at stays for a visit to somebody's board and back.
+                let visit = |section| matches!(section, monster::Section::Person(_));
+                if !visit(section) && !visit(self.monster.section) {
+                    self.ui.monster.month = None;
+                }
                 self.monster.shown = monster::PAGE;
                 let effects = self.monster.show(section);
                 return self.monster_effects(effects);
@@ -174,9 +179,11 @@ impl App {
             Message::Monster(action) => return self.monster_action(action),
             Message::MonsterAnswer(answer) => return self.monster_answer(answer),
             Message::MonsterRanking(ranking) => {
+                self.ui.monster.month = None;
                 let effects = self.monster.rank(ranking);
                 return self.monster_effects(effects);
             }
+            Message::MonsterMonth(month) => return self.monster_month(month),
             Message::MonsterHidden(hidden) => {
                 let effects = self.monster.hide(hidden);
                 return self.monster_effects(effects);

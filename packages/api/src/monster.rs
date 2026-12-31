@@ -7,7 +7,10 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::tracker::Item;
+use crate::{
+    points::{Month, MonthScore, Tally},
+    tracker::Item,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Flavour {
@@ -313,26 +316,36 @@ pub fn draw(key: &[u8; 32], flavour: &str, at: i64, number: i64) -> (Rarity, u16
     from_hash(&hash.finalize())
 }
 
-/// What the leaderboard ranks by. Never by how many cans someone drinks: a bigger collection
-/// ranks higher, not a bigger habit.
+/// What the leaderboard ranks by: points, which every can brings ([`crate::points`]), or how many
+/// different cards there are.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Ranking {
-    /// Different cards: each flavour at each rarity.
+    /// The points of a month.
     #[default]
+    Month,
+    /// The points of every month together.
+    Total,
+    /// Different cards: each flavour at each rarity.
     Collection,
+    /// The app offered this one and the next before there were points. Older ones, and the
+    /// iPhone app, still ask for them.
     Legendary,
     Flavours,
 }
 
 impl Ranking {
-    pub const ALL: [Self; 3] = [Self::Collection, Self::Legendary, Self::Flavours];
+    /// The ones to choose from.
+    pub const ALL: [Self; 3] = [Self::Month, Self::Total, Self::Collection];
 
-    pub fn name(self) -> &'static str {
+    /// Its name in an address, the same as in JSON.
+    pub fn id(self) -> &'static str {
         match self {
-            Self::Collection => "Collection",
-            Self::Legendary => "Legendary",
-            Self::Flavours => "Flavours",
+            Self::Month => "month",
+            Self::Total => "total",
+            Self::Collection => "collection",
+            Self::Legendary => "legendary",
+            Self::Flavours => "flavours",
         }
     }
 }
@@ -364,13 +377,26 @@ impl Standing {
             flavours: flavours.len(),
         }
     }
+}
 
-    pub fn score(self, ranking: Ranking) -> usize {
-        match ranking {
-            Ranking::Collection => self.cards,
-            Ranking::Legendary => self.legendary,
-            Ranking::Flavours => self.flavours,
+/// What someone comes to in a ranking: their points in `month`, or in all of them, or what they
+/// have collected.
+pub fn score(standing: Standing, months: &[MonthScore], by: Ranking, month: Month) -> usize {
+    let points = |only: Option<Month>| {
+        let mut cans = Tally::default();
+        for one in months {
+            if only.is_none_or(|only| one.month == only) {
+                cans += one.cans;
+            }
         }
+        cans.points() as usize
+    };
+    match by {
+        Ranking::Month => points(Some(month)),
+        Ranking::Total => points(None),
+        Ranking::Collection => standing.cards,
+        Ranking::Legendary => standing.legendary,
+        Ranking::Flavours => standing.flavours,
     }
 }
 
@@ -432,7 +458,33 @@ mod tests {
             (standing.cards, standing.legendary, standing.flavours),
             (3, 2, 2)
         );
-        assert_eq!(standing.score(Ranking::Flavours), 2);
+    }
+
+    #[test]
+    fn a_ranking_goes_by_a_month_all_of_them_or_the_collection() {
+        let can = |id, at, rarity| crate::Can {
+            id,
+            flavour: "original".into(),
+            at,
+            rarity,
+            seed: 0,
+            legacy: false,
+        };
+        const DECEMBER: i64 = 1_796_122_800;
+        let cans = [
+            can(1, DECEMBER - 7 * 86_400, Rarity::Rare),
+            can(2, DECEMBER, Rarity::Common),
+            can(3, DECEMBER + 60, Rarity::Common),
+        ];
+        let standing = Standing::count(cans.iter().map(|can| (can.flavour.as_str(), can.rarity)));
+        let months = crate::points::months(&cans);
+        let by = |by, at| score(standing, &months, by, Month::of(at));
+        assert_eq!(by(Ranking::Month, DECEMBER), 200);
+        assert_eq!(by(Ranking::Month, DECEMBER - 7 * 86_400), 500);
+        assert_eq!(by(Ranking::Month, DECEMBER + 40 * 86_400), 0);
+        assert_eq!(by(Ranking::Total, DECEMBER), 700);
+        assert_eq!(by(Ranking::Collection, DECEMBER), 2);
+        assert_eq!(by(Ranking::Flavours, DECEMBER), 1);
     }
 
     #[test]
@@ -441,9 +493,9 @@ mod tests {
             serde_json::to_string(&Rarity::Legendary).unwrap(),
             "\"legendary\""
         );
-        assert_eq!(
-            serde_json::from_str::<Ranking>("\"collection\"").unwrap(),
-            Ranking::Collection
-        );
+        for ranking in Ranking::ALL {
+            let json = format!("\"{}\"", ranking.id());
+            assert_eq!(serde_json::from_str::<Ranking>(&json).unwrap(), ranking);
+        }
     }
 }

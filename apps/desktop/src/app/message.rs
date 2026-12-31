@@ -274,6 +274,8 @@ pub enum Message {
     /// The collection server answered.
     MonsterAnswer(monster::Answer),
     MonsterRanking(monster::Ranking),
+    /// Show how a month went on the leaderboard.
+    MonsterMonth(monster::Month),
     MonsterHidden(bool),
     /// Once at launch: read your cans, so your caffeine is known before the page opens.
     MonsterWarm,

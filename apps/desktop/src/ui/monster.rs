@@ -19,7 +19,7 @@ use super::widgets::{
     Variant, button, error_text, faint, field, flush_end, flush_start, muted, scroll_page, title,
     well,
 };
-use crate::monster::{self, Action, Board, Gate, PasskeyStep, Rarity, Section, flavours};
+use crate::monster::{self, Action, Board, Gate, Month, PasskeyStep, Rarity, Section, flavours};
 use crate::{App, Message};
 pub(super) use caffeine::this_minute;
 use figures::ByDay;
@@ -32,7 +32,10 @@ pub(super) mod cards;
 pub mod collection;
 mod figures;
 pub mod flavours;
+mod leaderboard;
 mod people;
+mod podium;
+mod race;
 mod stage;
 pub(super) mod words;
 pub mod year;
@@ -67,6 +70,10 @@ pub struct Page {
     pub album: flavours::Album,
     /// What is typed in the album's search.
     pub album_query: String,
+    /// The month the leaderboard shows, when it isn't this one.
+    pub month: Option<Month>,
+    /// The day of it the pointer is on in the race.
+    pub race_day: Option<u32>,
     /// The cabinet is to be scrolled into view: a card was just put in it, or is being opened.
     pub show_stage: bool,
 }
@@ -112,6 +119,7 @@ impl Page {
         self.lit = None;
         self.viewing = None;
         self.rarity = None;
+        self.race_day = None;
     }
 }
 
@@ -169,7 +177,10 @@ pub fn view(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit) -> El {
             format!("flavour-{index}"),
             flavours::page(s, t, index, room, today, reduced),
         ),
-        Section::Leaderboard => ("leaderboard".to_owned(), people::leaderboard(s, t)),
+        Section::Leaderboard => (
+            "leaderboard".to_owned(),
+            leaderboard::view(s, cx, t, room, reduced),
+        ),
         Section::Person(user) => (
             format!("person-{user}"),
             people::person(s, t, k, user, room, today, reduced),

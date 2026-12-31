@@ -11,7 +11,9 @@ scenes! {
     account_sync_syncing, account_sync_up_to_date, account_sync_choose, account_sync_offline,
     account_sync_notice, account_sync_notice_data, monster_flavours_unreachable,
     monster_flavour_failed, monster_leaderboard_failed, monster_leaderboard,
-    monster_leaderboard_legendary, monster_leaderboard_hidden, monster_leaderboard_local,
+    monster_leaderboard_total, monster_leaderboard_collection, monster_leaderboard_past,
+    monster_leaderboard_begun, monster_leaderboard_hidden, monster_leaderboard_local,
+    monster_points,
     monster_person_loading, monster_person, monster_signed_in, monster_signed_out,
     account_signed_in, account_erasing, account_delete, account_delete_failed, account_deleting,
     account_delete_usage_data, data_notice, data_notice_usage, data_notice_reports,
@@ -219,27 +221,43 @@ pub fn scene_cans(user: i64) -> Vec<crate::monster::Can> {
     sample_cans(11 + n * 37, busy[n as usize % busy.len()])
 }
 
+/// Someone on the leaderboard, counted from these cans as the server does.
+pub fn on_the_leaderboard(
+    user: i64,
+    name: &str,
+    cans: &[crate::monster::Can],
+) -> crate::monster::Person {
+    use crate::monster::{api, points, standing};
+    let rolled: Vec<api::Can> = cans
+        .iter()
+        .map(|can| api::Can {
+            id: can.id,
+            flavour: can.flavour.clone(),
+            at: can.at,
+            rarity: can.rarity,
+            seed: can.seed,
+            legacy: false,
+        })
+        .collect();
+    crate::monster::Person {
+        user,
+        name: name.into(),
+        you: user == 1,
+        standing: standing(cans),
+        months: points::months(&rolled),
+    }
+}
+
 /// You and five others, ranked by the server; their standings counted from their cans.
 fn with_people(s: &mut App) {
-    use crate::monster::{Person, standing};
     signed_in(s);
-    let mut people = vec![Person {
-        user: 1,
-        name: "Sam".into(),
-        you: true,
-        standing: standing(&s.monster.cans),
-    }];
+    let mut people = vec![on_the_leaderboard(1, "Sam", &s.monster.cans)];
     for (n, name) in ["Robin", "Kai", "Noor", "Alex", "Mika"]
         .into_iter()
         .enumerate()
     {
         let user = n as i64 + 2;
-        people.push(Person {
-            user,
-            name: name.into(),
-            you: false,
-            standing: standing(&scene_cans(user)),
-        });
+        people.push(on_the_leaderboard(user, name, &scene_cans(user)));
     }
     s.monster.people = people;
 }
@@ -249,9 +267,43 @@ pub fn monster_leaderboard(s: &mut App) {
     s.monster.section = crate::monster::Section::Leaderboard;
 }
 
-pub fn monster_leaderboard_legendary(s: &mut App) {
+pub fn monster_leaderboard_total(s: &mut App) {
     monster_leaderboard(s);
-    s.monster.ranking = crate::monster::Ranking::Legendary;
+    s.monster.ranking = crate::monster::Ranking::Total;
+}
+
+pub fn monster_leaderboard_collection(s: &mut App) {
+    monster_leaderboard(s);
+    s.monster.ranking = crate::monster::Ranking::Collection;
+}
+
+/// A month that is over, with the pointer on a day of its race.
+pub fn monster_leaderboard_past(s: &mut App) {
+    monster_leaderboard(s);
+    s.ui.monster.month = "2026-10".parse().ok();
+    s.ui.monster.race_day = Some(17);
+}
+
+/// The month has just begun: one had a can, and the steps beside theirs are still open.
+pub fn monster_leaderboard_begun(s: &mut App) {
+    monster_leaderboard(s);
+    let now = crate::monster::Month::of(crate::clock::timestamp());
+    for person in s.monster.people.iter_mut().filter(|one| one.user != 2) {
+        person.months.retain(|month| month.month != now);
+    }
+}
+
+/// A can just added, whose points took you past somebody.
+pub fn monster_points(s: &mut App) {
+    with_people(s);
+    // Without today's Legendary you were behind Robin.
+    let robin = &mut s.monster.people[1];
+    if let Some(month) = robin.months.last_mut() {
+        month.cans.0[4] += 1;
+    }
+    s.monster.notice = Some(crate::monster::Notice::Added(
+        crate::monster::Rarity::Legendary,
+    ));
 }
 
 pub fn monster_leaderboard_hidden(s: &mut App) {
