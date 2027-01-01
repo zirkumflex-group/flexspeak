@@ -164,6 +164,13 @@ impl Ui {
             None => self.shares.push(status),
         }
     }
+    /// What the dialog is about: the running share's source, else the one picked.
+    pub fn shown_kind(&self) -> Option<&SourceKind> {
+        match self.editing_share() {
+            Some(share) => share.kind.as_ref(),
+            None => self.selected.as_ref().map(|source| &source.kind),
+        }
+    }
     fn chose_camera(&self) -> bool {
         self.selected
             .as_ref()

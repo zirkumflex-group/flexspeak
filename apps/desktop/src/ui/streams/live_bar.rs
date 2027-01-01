@@ -657,16 +657,23 @@ pub(super) fn sound_toggle(t: &Theme, status: &Status, lit: Variant) -> Option<E
     if status.kind.as_ref().is_some_and(SourceKind::is_camera) && !asked {
         return None;
     }
-    let help = if status.sound_lost {
-        "Your PC's sound can't be recorded right now. It follows as soon as it can. Stop sharing it"
-    } else if status.sound_starting {
-        "Your PC's sound is about to go out. Stop sharing it"
-    } else if !asked {
-        "Your PC's sound isn't shared. Share it"
-    } else if status.audio_level > 0.01 {
-        "Your PC's sound is shared. Stop sharing it"
+    let whose = if status.kind.as_ref().is_some_and(SourceKind::sounds_alone) {
+        "This app's"
     } else {
-        "Your PC's sound is shared, and nothing is playing right now. Stop sharing it"
+        "Your PC's"
+    };
+    let help = if status.sound_lost {
+        format!(
+            "{whose} sound can't be recorded right now. It follows as soon as it can. Stop sharing it"
+        )
+    } else if status.sound_starting {
+        format!("{whose} sound is about to go out. Stop sharing it")
+    } else if !asked {
+        format!("{whose} sound isn't shared. Share it")
+    } else if status.audio_level > 0.01 {
+        format!("{whose} sound is shared. Stop sharing it")
+    } else {
+        format!("{whose} sound is shared, and nothing is playing right now. Stop sharing it")
     };
     let variant = if status.system_audio {
         lit

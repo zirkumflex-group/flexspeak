@@ -110,6 +110,11 @@ pub(super) const INCLUDE_SOUND: &str = "Include your PC's sound";
 /// What it sends.
 pub(super) const SYSTEM_AUDIO_NOTE: &str = "Everything your PC plays, except Flexspeak.";
 
+/// The same switch for a window, whose app is all that is heard.
+pub(super) const INCLUDE_APP_SOUND: &str = "Include this app's sound";
+
+pub(super) const APP_AUDIO_NOTE: &str = "Only what this app plays, nothing else on your PC.";
+
 /// A quick source's icon: a game is a window, the main screen a screen.
 pub fn quick_icon(source: &ShareSource) -> &'static rune::Icon {
     if matches!(source.kind, SourceKind::Window(_)) {
@@ -196,7 +201,12 @@ pub(super) fn go_live(s: &App, t: &Theme, lead: bool) -> El {
             [&icons::VOLUME_2, &icons::VOLUME_OFF],
             INCLUDE_SOUND,
             if sound {
-                format!("Your PC's sound goes along when you share. {SYSTEM_AUDIO_NOTE}")
+                let window = if quick.iter().any(|source| source.kind.sounds_alone()) {
+                    " A game sends only its own."
+                } else {
+                    ""
+                };
+                format!("Your PC's sound goes along when you share. {SYSTEM_AUDIO_NOTE}{window}")
             } else {
                 "Only the picture goes out when you share.".to_owned()
             },

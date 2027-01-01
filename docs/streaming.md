@@ -105,9 +105,11 @@ All presets send sound at 128 kbit/s. **Advanced** sets each value by itself; th
 
 ### Your PC's sound
 
-**Include your PC's sound** sends everything your PC plays except Flexspeak, notifications and calls in other apps included, even when you share a single window. Your microphone is separate. For a camera the switch starts off.
+**Include your PC's sound** sends everything your PC plays except Flexspeak, notifications and calls in other apps included. Your microphone is separate. For a camera the switch starts off.
 
-**Take the sound from**, under **Advanced**, chooses the output to record. It is remembered on this computer; at first it is the system's default output.
+**A single window on Windows** sends only the sound of its app, and the switch reads **Include this app's sound**. That covers every window of the app and the programs it started, on whichever output they play. It needs Windows build 20348 or later. Where the app can't be recorded by itself, as with File Explorer, the share has no sound rather than everything else's, and a notice says so. On macOS a window still sends everything.
+
+**Take the sound from**, under **Advanced**, chooses the output to record for everything but such a window. It is remembered on this computer; at first it is the system's default output.
 
 - **Windows:** if that output is the one Flexspeak plays to, every other app is recorded and Flexspeak is left out. This needs Windows build 20348 or later; older versions record the whole output, so viewers also hear the voices in your channel and the streams you watch. If you choose another output, only that one is recorded.
 - **macOS:** that output is recorded without Flexspeak's own sound. It must not have a microphone of its own; use the built-in speakers, for example. Flexspeak refuses other outputs, so it can't record a microphone by accident. macOS may ask for the Screen Recording and System Audio Recording permissions.
