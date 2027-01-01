@@ -1,13 +1,18 @@
-//! System audio without this app's own sound, for sharing (Windows only).
+//! System audio without this app's own sound, or one app's sound alone, for sharing
+//! (Windows only).
 //!
 //! A plain loopback of an output records everything played on it, voices of the people in
 //! the channel and the app's sounds included, so viewers heard the call twice. Windows' process
 //! loopback (Windows 10 build 20348 and later) records what every *other* process plays
 //! instead. Where it is unavailable the caller falls back to the plain loopback.
+//!
+//! The same records one process with everything it started, for a shared window. Nothing
+//! stands in for that: the whole output would carry what the sharer didn't mean to share.
 
 use anyhow::{Context, Result, ensure};
 use crossbeam_queue::ArrayQueue;
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -27,6 +32,7 @@ use windows::{
             IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
             IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
             PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX,
         },
         System::{
@@ -40,6 +46,7 @@ use windows::{
     },
     core::{HRESULT, IUnknown, Interface, PCWSTR, Ref, implement},
 };
+use windows_sys::Win32::Foundation::HWND;
 
 /// The format asked of Windows, which converts to it: what the share sends.
 pub const RATE: u32 = 48_000;
@@ -47,7 +54,101 @@ const CHANNELS: u16 = 2;
 /// How long the activation may take; it is normally a few milliseconds.
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Records every other process's sound while it is held.
+/// Whose sound is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heard {
+    /// Every process but this one and what it started.
+    Others,
+    /// This process and what it started, as browsers play sound from a process of their own.
+    App(u32),
+}
+
+/// The process whose sound belongs to a window. Fails where that can't be recorded alone: what
+/// the desktop or a terminal started counts as theirs, and this app may be among it.
+pub fn app_of(window: u64) -> Result<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetShellWindow;
+    let app = window_process(window as usize as HWND).context("The window has no process")?;
+    // SAFETY: no arguments.
+    let desktop = window_process(unsafe { GetShellWindow() });
+    ensure!(
+        desktop != Some(app) && !lineage(std::process::id(), &parents()?).contains(&app),
+        "The window's process started this app, or is the desktop"
+    );
+    Ok(app)
+}
+
+/// The process that made a window. Store apps show theirs inside a frame that belongs to
+/// Windows, so there it is the one that made what is in the frame.
+fn window_process(window: HWND) -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetClassNameW, GetWindowThreadProcessId,
+    };
+    let process = |window| {
+        let mut process = 0;
+        // SAFETY: a window that is gone only makes the call fail; the pointer is valid.
+        unsafe { GetWindowThreadProcessId(window, &mut process) };
+        (process != 0).then_some(process)
+    };
+    let wide = |name: &str| -> Vec<u16> { name.encode_utf16().chain([0]).collect() };
+    let mut class = [0_u16; 64];
+    // SAFETY: the buffer is as long as it says.
+    let length = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };
+    if String::from_utf16_lossy(&class[..length.max(0) as usize]) == "ApplicationFrameWindow" {
+        // SAFETY: the class name ends with a zero and outlives the call.
+        let inside = unsafe {
+            FindWindowExW(
+                window,
+                std::ptr::null_mut(),
+                wide("Windows.UI.Core.CoreWindow").as_ptr(),
+                std::ptr::null(),
+            )
+        };
+        // Without it the frame's own process would be recorded, which never plays anything.
+        return process(inside);
+    }
+    process(window)
+}
+
+/// Every running process with the one that started it.
+fn parents() -> Result<HashMap<u32, u32>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut parents = HashMap::new();
+    // SAFETY: zeroed is valid for this plain struct, whose size is set as the calls need, and
+    // the snapshot is closed once.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        ensure!(
+            snapshot != INVALID_HANDLE_VALUE,
+            "Could not list the running processes"
+        );
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    Ok(parents)
+}
+
+/// A process and those it descends from. Ids are used again, so it can lead in a circle.
+fn lineage(process: u32, parents: &HashMap<u32, u32>) -> Vec<u32> {
+    let mut line = vec![process];
+    while let Some(parent) = line.last().and_then(|last| parents.get(last))
+        && !line.contains(parent)
+    {
+        line.push(*parent);
+    }
+    line
+}
+
+/// Records the sound of [`Heard`] while it is held.
 pub struct Capture {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -66,6 +167,7 @@ impl Capture {
     /// Starts recording into `queue` at [`RATE`] in stereo; errors after the start go to
     /// `errors`. While `active` is false the sound is read and thrown away.
     pub fn open(
+        heard: Heard,
         queue: Arc<ArrayQueue<[f32; 2]>>,
         errors: Arc<ArrayQueue<String>>,
         active: Arc<AtomicBool>,
@@ -78,7 +180,7 @@ impl Capture {
             .spawn(move || {
                 // SAFETY: paired with `CoUninitialize` below, on this thread.
                 let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-                match Stream::open() {
+                match Stream::open(heard) {
                     Ok(stream) => {
                         let _ = started.send(Ok(()));
                         if let Err(error) = stream.run(&queue, &stopping, &active) {
@@ -143,13 +245,20 @@ impl Drop for Stream {
 }
 
 impl Stream {
-    fn open() -> Result<Self> {
+    fn open(heard: Heard) -> Result<Self> {
+        let (process, mode) = match heard {
+            Heard::Others => (
+                std::process::id(),
+                PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            ),
+            Heard::App(process) => (process, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE),
+        };
         let params = AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                 ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                    TargetProcessId: std::process::id(),
-                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                    TargetProcessId: process,
+                    ProcessLoopbackMode: mode,
                 },
             },
         };
@@ -287,11 +396,80 @@ mod tests {
     fn opens_the_capture_of_every_other_app_and_stops_cleanly() {
         let queue = Arc::new(ArrayQueue::new(RATE as usize));
         let errors = Arc::new(ArrayQueue::new(4));
-        let capture = Capture::open(queue, errors.clone(), Arc::new(AtomicBool::new(true)))
+        let active = Arc::new(AtomicBool::new(true));
+        let capture = Capture::open(Heard::Others, queue, errors.clone(), active)
             .expect("process loopback opens");
         std::thread::sleep(Duration::from_millis(500));
         drop(capture);
         assert!(errors.pop().is_none(), "the capture ran without errors");
+    }
+
+    #[test]
+    fn a_line_of_processes_ends_where_ids_repeat() {
+        let parents = HashMap::from([(9, 5), (5, 2), (2, 9), (7, 5)]);
+        assert_eq!(lineage(9, &parents), [9, 5, 2]);
+        assert_eq!(lineage(7, &parents), [7, 5, 2, 9]);
+        assert_eq!(lineage(4, &parents), [4]);
+    }
+
+    #[test]
+    fn a_window_of_this_app_or_of_none_has_no_sound_to_share() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_POPUP,
+        };
+        assert!(app_of(0).is_err());
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: the class is one of the system's, its name ends with a zero, and the window is
+        // made and destroyed on this thread.
+        unsafe {
+            let none = std::ptr::null_mut;
+            let window = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                none(),
+                none(),
+                none(),
+                std::ptr::null(),
+            );
+            assert_eq!(window_process(window), Some(std::process::id()));
+            assert!(app_of(window as usize as u64).is_err());
+            DestroyWindow(window);
+        }
+    }
+
+    /// Only the process asked for is heard: this one's tone is, and not while another
+    /// process is the one recorded. Quiet and short, but audible.
+    #[test]
+    #[ignore = "Native audio: plays sound on the default output"]
+    fn records_one_app_and_nothing_else() {
+        let mut other = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let heard = [std::process::id(), other.id()].map(|process| {
+            let queue = Arc::new(ArrayQueue::new(RATE as usize * 4));
+            let errors = Arc::new(ArrayQueue::new(4));
+            let active = Arc::new(AtomicBool::new(true));
+            let _capture =
+                Capture::open(Heard::App(process), queue.clone(), errors.clone(), active).unwrap();
+            let samples = record(&queue, play_tone);
+            assert!(errors.pop().is_none());
+            let peak = samples.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+            (tone_share(&samples, 1000.0), peak)
+        });
+        let _ = other.kill();
+        let _ = other.wait();
+        println!("tone share and peak, own process then another: {heard:?}");
+        assert!(heard[0].0 > 0.5, "the app's own tone was not recorded");
+        // Windows dithers what it converts to 16 bits, by one step.
+        assert!(heard[1].1 < 0.001, "another app's sound was recorded");
     }
 
     /// The share of `samples`' energy at `frequency` (Goertzel), 0 to 1.
@@ -369,6 +547,7 @@ mod tests {
         let queue = Arc::new(ArrayQueue::new(RATE as usize * 4));
         let errors = Arc::new(ArrayQueue::new(4));
         let _capture = Capture::open(
+            Heard::Others,
             queue.clone(),
             errors.clone(),
             Arc::new(AtomicBool::new(true)),

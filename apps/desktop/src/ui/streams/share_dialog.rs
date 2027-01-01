@@ -11,7 +11,7 @@ use super::super::widgets::{
     faint, fold_button, icon_button, lit_dot, meter, muted, picker, pulse, slider,
 };
 use super::live_bar::{request_inline, share_name, watching_words};
-use super::quick_share::{INCLUDE_SOUND, SYSTEM_AUDIO_NOTE};
+use super::quick_share::{APP_AUDIO_NOTE, INCLUDE_APP_SOUND, INCLUDE_SOUND, SYSTEM_AUDIO_NOTE};
 use crate::monster::facts::thousands;
 use crate::streaming::publishing::{
     Access, CAMERA_QUALITY, Preset, PreviewState, Resolution, ShareSource, SourceGroup, SourceKind,
@@ -370,10 +370,16 @@ pub fn share_dialog(s: &App, cx: &mut Cx<App>, t: &Theme, k: &Kit, layer: &mut V
             .child(source_picker(s, t, k, rows))
             .child(privacy_field(s, t))
             .child(audio_field(s, t, k));
-        if sharing.audio && sharing.shares.iter().any(|share| share.asks_sound()) {
+        // Two windows each send their own app's sound.
+        let alone = |kind: Option<&SourceKind>| kind.is_some_and(SourceKind::sounds_alone);
+        let window = alone(sharing.shown_kind());
+        if sharing.audio
+            && (sharing.shares.iter())
+                .any(|share| share.asks_sound() && !(window && alone(share.kind.as_ref())))
+        {
             body = body.child(faint(
                 t,
-                "Your other share sends your PC's sound already; whoever watches both hears it twice.",
+                "Your other share sends this sound already; whoever watches both hears it twice.",
             ));
         }
         // The keyboard is with the dialog as it opens, not on its close button, so that Return
@@ -684,44 +690,48 @@ fn advanced_fields(s: &App, t: &Theme, k: &Kit, body: El, menus: &mut Vec<El>) -
                 format!("{} (not connected)", device.name)
             }
         });
-        body = body
-            .child(field_label(t, "Take the sound from"))
-            .child(picker(
-                k,
-                s,
-                "share-output",
-                outputs,
-                current.as_deref(),
-                "Headphones or speakers",
-                true,
-                SHARE_WIDTH,
-                {
-                    let outputs = s.devices.outputs.clone();
-                    move |index| Message::ShareAudioOutput(outputs[index].clone())
-                },
-                menus,
-            ))
-            .child(quality_slider(
-                t,
-                "share-audio-bitrate",
-                "Sound bitrate per viewer",
-                quality.audio_kbps as i32,
-                format!("{} kbit/s", quality.audio_kbps),
-                Range {
-                    min: 32,
-                    max: 320,
-                    step: 16,
-                    key_step: 16,
-                },
-                |s: &App| s.server().streaming.sharing.quality.audio_kbps as i32,
-                |value| Message::ShareAudioBitrate(value as u32),
-            ));
+        // An app is recorded on whichever output it plays.
+        if !sharing.shown_kind().is_some_and(SourceKind::sounds_alone) {
+            body = body
+                .child(field_label(t, "Take the sound from"))
+                .child(picker(
+                    k,
+                    s,
+                    "share-output",
+                    outputs,
+                    current.as_deref(),
+                    "Headphones or speakers",
+                    true,
+                    SHARE_WIDTH,
+                    {
+                        let outputs = s.devices.outputs.clone();
+                        move |index| Message::ShareAudioOutput(outputs[index].clone())
+                    },
+                    menus,
+                ));
+        }
+        body = body.child(quality_slider(
+            t,
+            "share-audio-bitrate",
+            "Sound bitrate per viewer",
+            quality.audio_kbps as i32,
+            format!("{} kbit/s", quality.audio_kbps),
+            Range {
+                min: 32,
+                max: 320,
+                step: 16,
+                key_step: 16,
+            },
+            |s: &App| s.server().streaming.sharing.quality.audio_kbps as i32,
+            |value| Message::ShareAudioBitrate(value as u32),
+        ));
     }
     body
 }
 
-/// Whether your PC's sound goes along, in the words the stage's switch has. While a share runs
-/// with it, how loud it is shows right under, or that it can't be had at the moment.
+/// Whether your PC's sound goes along, in the words the stage's switch has, or for a window
+/// its app's. While a share runs with it, how loud it is shows right under, or that it can't be
+/// had at the moment.
 fn audio_field(s: &App, t: &Theme, k: &Kit) -> El {
     let sharing = &s.server().streaming.sharing;
     let now = sharing.editing_share().and_then(|share| {
@@ -733,13 +743,18 @@ fn audio_field(s: &App, t: &Theme, k: &Kit) -> El {
             (share.system_audio).then(|| meter(t, "share-audio-level", level, t.live))
         }
     });
+    let (label, note) = if sharing.shown_kind().is_some_and(SourceKind::sounds_alone) {
+        (INCLUDE_APP_SOUND, APP_AUDIO_NOTE)
+    } else {
+        (INCLUDE_SOUND, SYSTEM_AUDIO_NOTE)
+    };
     let line = row()
         .w_full()
         .gap(16.0)
         .center_y()
-        .help(SYSTEM_AUDIO_NOTE)
+        .help(note)
         .child(
-            text(INCLUDE_SOUND)
+            text(label)
                 .font(ty::BODY)
                 .color(t.text)
                 .grow(1.0)
@@ -747,7 +762,7 @@ fn audio_field(s: &App, t: &Theme, k: &Kit) -> El {
         )
         .child(
             Switch::new(sharing.audio)
-                .label(INCLUDE_SOUND)
+                .label(label)
                 .hide_label()
                 .on_toggle_tx(move |s: &mut App, tx| {
                     let next = !s.server().streaming.sharing.audio;

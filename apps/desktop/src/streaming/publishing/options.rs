@@ -38,6 +38,11 @@ impl SourceKind {
     pub fn is_camera(&self) -> bool {
         matches!(self, Self::Camera(_))
     }
+    /// Whether its sound is that of the window's app alone, not of the whole computer. Only
+    /// Windows records one app by itself.
+    pub fn sounds_alone(&self) -> bool {
+        cfg!(target_os = "windows") && matches!(self, Self::Window(_))
+    }
 }
 
 /// The share dialog's three kinds of source, one shown at a time.

@@ -19,9 +19,9 @@ use crate::audio::{self, RateConverter};
 pub(super) enum Recording {
     /// Everything played on one output.
     Output(cpal::Stream),
-    /// Everything every other app plays (see `process_audio`).
+    /// Everything every other app plays, or one app alone (see `process_audio`).
     #[cfg(target_os = "windows")]
-    Others(super::super::super::process_audio::Capture),
+    Apps(super::super::super::process_audio::Capture),
 }
 
 /// The samples of one block for viewers: 10 ms in stereo, the only size WebRTC takes without
@@ -40,7 +40,7 @@ pub(super) fn block(samples: Vec<i16>) -> AudioFrame<'static> {
 pub(super) struct SystemAudio {
     /// `None` only in tests, which fill the queue themselves.
     _recording: Option<Recording>,
-    /// The id of the one output it records, or `None` while it records every other app.
+    /// The id of the one output it records, or `None` while it records apps wherever they play.
     output: Option<String>,
     queue: Arc<ArrayQueue<[f32; 2]>>,
     errors: Arc<ArrayQueue<String>>,
@@ -84,9 +84,11 @@ impl SystemAudio {
             use super::super::super::process_audio;
             let queue = Arc::new(ArrayQueue::new(process_audio::RATE as usize / 4));
             let errors = Arc::new(ArrayQueue::new(4));
-            match process_audio::Capture::open(queue.clone(), errors.clone(), active.clone()) {
+            let heard = process_audio::Heard::Others;
+            match process_audio::Capture::open(heard, queue.clone(), errors.clone(), active.clone())
+            {
                 Ok(capture) => {
-                    let recording = Some(Recording::Others(capture));
+                    let recording = Some(Recording::Apps(capture));
                     return Self::new(recording, None, queue, errors, process_audio::RATE);
                 }
                 Err(error) => tracing::warn!(
@@ -138,6 +140,18 @@ impl SystemAudio {
             errors,
             config.sample_rate(),
         )
+    }
+    /// Records the app a window belongs to, on whichever output it plays. Where that can't be
+    /// had the share stays silent: everything else playing is not what the sharer chose.
+    #[cfg(target_os = "windows")]
+    fn open_app(window: u64, active: Arc<AtomicBool>) -> Result<Self> {
+        use super::super::super::process_audio::{Capture, Heard, RATE, app_of};
+        let queue = Arc::new(ArrayQueue::new(RATE as usize / 4));
+        let errors = Arc::new(ArrayQueue::new(4));
+        let capture = app_of(window)
+            .and_then(|app| Capture::open(Heard::App(app), queue.clone(), errors.clone(), active))
+            .context(Plain("Windows can't record this app's sound by itself."))?;
+        Self::new(Some(Recording::Apps(capture)), None, queue, errors, RATE)
     }
     /// The next 10 ms and its peak. With nobody to hear it (`wanted` false) the sound is
     /// only measured for the meter, not converted: there is no frame.
@@ -196,8 +210,14 @@ pub(super) trait Outputs {
     ) -> Result<SystemAudio>;
 }
 
-/// This computer's outputs. A false flag discards every sample.
-pub(super) struct Speakers(pub(super) Arc<AtomicBool>);
+/// This computer's outputs, or the sound of one window's app.
+pub(super) struct Speakers {
+    /// False discards every sample.
+    pub(super) active: Arc<AtomicBool>,
+    /// The shared window, where its app can be recorded alone.
+    #[cfg(target_os = "windows")]
+    pub(super) window: Option<u64>,
+}
 
 impl Outputs for Speakers {
     fn stand_in(&self, chosen: &audio::DeviceChoice) -> audio::DeviceChoice {
@@ -208,7 +228,11 @@ impl Outputs for Speakers {
         device: &audio::DeviceChoice,
         voice_output: Option<&audio::DeviceChoice>,
     ) -> Result<SystemAudio> {
-        SystemAudio::open(device, voice_output, self.0.clone())
+        #[cfg(target_os = "windows")]
+        if let Some(window) = self.window {
+            return SystemAudio::open_app(window, self.active.clone());
+        }
+        SystemAudio::open(device, voice_output, self.active.clone())
     }
 }
 

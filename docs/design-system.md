@@ -543,7 +543,7 @@ Springs, not curves:
 - Buttons, menu entries, headings and the dialogs they open use title case (Kick From Channel…, Join on Connect), except a title that is a question (Delete your account?). Everything else is sentence case, an icon button's tooltip too (Stop sending).
 - A menu entry ends in … only when a dialog follows.
 - What went wrong is told in the app's words: what didn't work, and why if that is known ("Can't read that file: it isn't there any more."). `file_words::sentence` makes that sentence of an error. What the system, a library or a server says goes to the log.
-- The same thing has one name everywhere: Include your PC's sound, Share Options…, Always Watch, tray icon.
+- The same thing has one name everywhere: Include your PC's sound (Include this app's sound for a window on Windows), Share Options…, Always Watch, tray icon.
 - Spelling is British, with -ize: colour, flavour, grey, recognize. Settings are found by the American words too.
 - A date has its day first and a time 24 hours: "12 Dec", "Yesterday, 21:40". The year is only there when it isn't this one ("14 Mar 2024").
 - Thousands have a comma ("1,284"). Sizes are in KB, MB and GB, bitrates in kbit/s and Mbit/s.

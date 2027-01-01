@@ -253,7 +253,15 @@ pub async fn run(
     };
     // What the sound has to tell the sharer, sent on after each step.
     let mut said: Vec<Output> = Vec::new();
-    let mut sound = Sound::new(Speakers(active.clone()), options.voice_output.clone());
+    let speakers = Speakers {
+        active: active.clone(),
+        #[cfg(target_os = "windows")]
+        window: match options.source.kind {
+            SourceKind::Window(id) => Some(id),
+            _ => None,
+        },
+    };
+    let mut sound = Sound::new(speakers, options.voice_output.clone());
     if options.audio.is_some() {
         sound.set(options.audio.clone(), Instant::now(), &mut said);
     }
